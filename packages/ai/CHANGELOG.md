@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Reject undeclared tool arguments on closed schemas instead of silently removing them ([#756](https://github.com/Wladefant/veyyon/issues/756)).
+
 ## [1.12.5] - 2026-12-03
 
 - GitHub Copilot GPT-6.2 Sol Responses requests default to detailed reasoning summaries when no summary level is configured.
