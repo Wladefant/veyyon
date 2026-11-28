@@ -71,7 +71,7 @@ function textOnlyModel(): Model {
 	return { ...found, id: "mock-text-only", input: ["text"] };
 }
 
-function makeStream(reply: string, stopReason: AssistantMessage["stopReason"] = "stop"): AssistantMessageEventStream {
+function makeStream(reply: string, stopReason: "stop" | "error" = "stop"): AssistantMessageEventStream {
 	const stream = new AssistantMessageEventStream();
 	queueMicrotask(() => {
 		const message: AssistantMessage = {
@@ -85,7 +85,7 @@ function makeStream(reply: string, stopReason: AssistantMessage["stopReason"] = 
 		if (stopReason === "error") {
 			stream.push({ type: "error", reason: "error", error: message });
 		} else {
-			stream.push({ type: "done", reason: stopReason === "aborted" ? "aborted" : "stop", message });
+			stream.push({ type: "done", reason: "stop", message });
 		}
 	});
 	return stream;
@@ -155,18 +155,13 @@ describe("automatic user screenshot compaction", () => {
 		blueVariants.add(blueCanonical.data);
 		const blueResized = await resizeImage(BLUE_1X1_PNG);
 		blueVariants.add(blueResized.data);
-		blueVariants.add(
-			(await canonicalizeImageContent({ type: "image", data: blueResized.data, mimeType: blueResized.mimeType }))
-				.data,
-		);
+		blueVariants.add((await canonicalizeImageContent(blueResized)).data);
 
 		const sideStreamFn: StreamFn = (requestModel, context) => {
 			const recorded = { model: requestModel, context };
 			sideRequests.push(recorded);
 			if (options.sideHandler) return options.sideHandler(recorded);
-			const img = context.messages
-				.flatMap(m => (Array.isArray(m.content) ? m.content : []))
-				.find((part): part is ImageContent => part.type === "image");
+			const img = context.messages.flatMap(imageBlocks)[0];
 			const tag = img && blueVariants.has(img.data) ? "Blue 1x1 pixel panel." : "Red 1x1 pixel dialog.";
 			return makeStream(tag);
 		};
@@ -408,7 +403,7 @@ describe("automatic user screenshot compaction", () => {
 			role: "user",
 			content: [{ type: "text", text: "responses-payload" }, RED_1X1_PNG],
 			attribution: "user",
-			providerPayload: { provider: "openai", items: [] },
+			providerPayload: { type: "openaiResponsesHistory", provider: "openai", items: [] },
 			timestamp: 4,
 		};
 		const derivedFromCustomAndMention = convertToLlm([
@@ -558,21 +553,11 @@ describe("automatic user screenshot compaction", () => {
 		partialBlueVariants.add((await canonicalizeImageContent(BLUE_1X1_PNG)).data);
 		const partialBlueResized = await resizeImage(BLUE_1X1_PNG);
 		partialBlueVariants.add(partialBlueResized.data);
-		partialBlueVariants.add(
-			(
-				await canonicalizeImageContent({
-					type: "image",
-					data: partialBlueResized.data,
-					mimeType: partialBlueResized.mimeType,
-				})
-			).data,
-		);
+		partialBlueVariants.add((await canonicalizeImageContent(partialBlueResized)).data);
 		const partial = await createHarness({
 			settings: { "images.compactAfterTurns": 1 },
 			sideHandler: ({ context }) => {
-				const img = context.messages
-					.flatMap(m => (Array.isArray(m.content) ? m.content : []))
-					.find((part): part is ImageContent => part.type === "image");
+				const img = context.messages.flatMap(imageBlocks)[0];
 				if (img && partialBlueVariants.has(img.data)) return makeStream("", "error");
 				return makeStream("Red succeeded.");
 			},
