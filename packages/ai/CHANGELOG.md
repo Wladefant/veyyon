@@ -64,6 +64,7 @@
 - Retry Cloud Code Assist Gemini turns whose only output was a discarded planning leak instead of treating the dropped leak as delivered content ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi c1b8070ef575).
 - Expose active per-scope credential quota blocks across in-memory and persisted stores while excluding plan restrictions and reconciled predictions ([Refs #611](https://github.com/Wladefant/veyyon/issues/611)).
 - Send the runtime-resolved Codex client version in OpenAI Codex Responses requests so GPT-6.3 Astra and newer Codex SKUs are not gated behind a stale client version ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
+- Reject undeclared tool arguments on closed schemas instead of silently removing them ([#756](https://github.com/Wladefant/veyyon/issues/756)).
 
 ## [1.12.5] - 2026-12-03
 
