@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Emit one `[image omitted: provider image limit]` marker per affected message when the provider image cap drops images from a mixed message, while preserving existing `no-vision` and `images.blockImages` behavior ([Refs #1323](https://github.com/Wladefant/veyyon/issues/1323)).
 ### Added
 
 - Opt in to compacting older user screenshots after `images.compactAfterTurns` later user turns. A saved session replaces screenshots only after the summary syncs to disk. Add `[keep-originals]` to a visual follow-up to keep earlier pixels in the request. The transcript keeps every original ([Refs #1326](https://github.com/Wladefant/veyyon/issues/1326)).
