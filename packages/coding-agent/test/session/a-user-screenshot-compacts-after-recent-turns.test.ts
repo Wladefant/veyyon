@@ -247,7 +247,11 @@ describe("automatic user screenshot compaction", () => {
 		).toBe(false);
 	});
 
-	it("restores cached screenshot pixels for an explicit visual follow-up in an opted-in session", async () => {
+	it.each([
+		"What exact number was shown in my first screenshot?",
+		"Please zoom in on the attachment above and transcribe the serial number.",
+		"[keep-originals] What number did it show?",
+	])("restores cached screenshots for a visual follow-up: %s", async referencePrompt => {
 		const { session, mainRequests } = await createHarness({
 			fileBacked: true,
 			settings: { "images.compactAfterTurns": 1 },
@@ -258,7 +262,7 @@ describe("automatic user screenshot compaction", () => {
 		await session.prompt("Prepare the next report");
 		expect(imageBlocks(mainRequests.at(-1)!.context.messages.find(m => m.role === "user")!)).toEqual([]);
 
-		for (const prompt of ["What exact number was shown in my first screenshot?", "Use that number in the answer"]) {
+		for (const prompt of [referencePrompt, "Use that number in the answer"]) {
 			await session.prompt(prompt);
 			expect(imageBlocks(mainRequests.at(-1)!.context.messages.find(m => m.role === "user")!)).toEqual(original);
 		}
