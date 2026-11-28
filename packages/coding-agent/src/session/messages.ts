@@ -611,7 +611,6 @@ function isUserInvokedSkillPrompt(message: CustomMessage): boolean {
 	return message.customType === SKILL_PROMPT_MESSAGE_TYPE && message.attribution === "user";
 }
 
-
 /**
  * LLM `role: "user"` messages synthesized from non-`UserMessage` `AgentMessage` roles
  * (`fileMention`, `custom`, `hookMessage`, `skill-prompt`) so outbound-only transforms can

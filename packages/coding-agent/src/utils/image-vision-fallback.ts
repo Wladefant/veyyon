@@ -41,7 +41,6 @@ const DESCRIPTION_UNAVAILABLE_NOTE =
 /** Registry surface needed to resolve a vision model and authorize requests. */
 export type VisionFallbackRegistry = Pick<ModelRegistry, "getAvailable" | "getApiKey" | "resolver">;
 
-
 export interface DescribeImageWithModelDeps {
 	readonly modelRegistry: Pick<ModelRegistry, "resolver">;
 	readonly telemetryConfig?: AgentTelemetryConfig;
