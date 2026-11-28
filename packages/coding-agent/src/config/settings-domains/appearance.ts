@@ -383,7 +383,7 @@ export const APPEARANCE_SETTINGS = {
 			group: "Vision",
 			label: "Compact Old Screenshots After",
 			description:
-				"Opt in to compacting older user screenshots in saved sessions. Mention the original screenshot in a visual follow-up to keep its pixels. Set to 0 to keep originals.",
+				"Opt in to compacting older user screenshots in saved sessions. Add [keep-originals] to a prompt to retain earlier screenshots. Set to 0 to keep originals by default.",
 			min: 0,
 			max: 100,
 			options: [

@@ -41,7 +41,7 @@ const SCREENSHOT_SUMMARY_CONCURRENCY = 3;
 // Opt-in compaction must keep originals on an explicit visual follow-up. Preserve all
 // preceding screenshots rather than guessing which attachment the user meant.
 const ORIGINAL_IMAGE_REFERENCE =
-	/\b(?:screen[ -]?shots?|images?|pictures?|photos?|figures?|diagrams?|pixels?|(?:upper|lower|top|bottom)[ -]+(?:left|right))\b/i;
+	/\[keep-originals\]|\b(?:attachments?|screen[ -]?shots?|images?|pictures?|photos?|figures?|diagrams?|pixels?|zoom[ -]+in|(?:upper|lower|top|bottom)[ -]+(?:left|right))\b/i;
 
 export interface ScreenshotCompactionCacheEntryData {
 	readonly version: typeof SCREENSHOT_COMPACTION_ENTRY_VERSION;
