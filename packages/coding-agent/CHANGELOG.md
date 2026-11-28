@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Opt in to compacting older user screenshots after `images.compactAfterTurns` later user turns. A saved session replaces screenshots only after the summary syncs to disk. Add `[keep-originals]` to a visual follow-up to keep earlier pixels in the request. The transcript keeps every original ([Refs #1326](https://github.com/Wladefant/veyyon/issues/1326)).
+
 ## [1.12.4] - 2026-11-28
 
 ### Added
