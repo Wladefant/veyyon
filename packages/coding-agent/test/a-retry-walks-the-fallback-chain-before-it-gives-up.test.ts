@@ -2561,4 +2561,435 @@ describe("AgentSession retry fallback", () => {
 		]);
 		expect(session.isRetrying).toBe(false);
 	});
+
+	describe("W2295 primary outage window and turn-boundary restore", () => {
+		function createFakeClock(initialMs = 1_700_000_000_000) {
+			let nowMs = initialMs;
+			let monoMs = 10_000;
+			const advance = (ms: number) => {
+				nowMs += ms;
+				monoMs += ms;
+			};
+			vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+			vi.spyOn(performance, "now").mockImplementation(() => monoMs);
+			vi.spyOn(Math, "random").mockReturnValue(1);
+			vi.spyOn(scheduler, "wait").mockImplementation(async (delayMs = 0, options) => {
+				if (options?.signal?.aborted) {
+					throw new DOMException("Aborted", "AbortError");
+				}
+				advance(Math.max(0, delayMs));
+			});
+			return {
+				now: () => nowMs,
+				mono: () => monoMs,
+				advance,
+			};
+		}
+
+		it("holds primary on 502 until configured retry exhaustion before switching to fallback", async () => {
+			const primary = requireBundledModel("anthropic", "claude-sonnet-4-5");
+			const fallback = requireBundledModel("openai", "gpt-4o-mini");
+			const primarySelector = `${primary.provider}/${primary.id}`;
+			const fallbackSelector = `${fallback.provider}/${fallback.id}`;
+			const requests: string[] = [];
+			const mock = createMockModel();
+			createFakeClock();
+
+			const agent = new Agent({
+				getApiKey: model => `${model.provider}-test-key`,
+				initialState: { model: primary, systemPrompt: ["Test"], tools: [], messages: [] },
+				streamFn: (model, context, options) => {
+					const selector = `${model.provider}/${model.id}`;
+					requests.push(selector);
+					if (selector === primarySelector) {
+						mock.push({ throw: "502 Bad Gateway" });
+					} else {
+						mock.push({ content: ["Recovered on fallback"] });
+					}
+					return mock.stream(model, context, options);
+				},
+			});
+
+			session = new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(),
+				settings: Settings.isolated({
+					"compaction.enabled": false,
+					"retry.baseDelayMs": 100,
+					"retry.maxRetries": 2,
+					"retry.fallbackChains": { [primarySelector]: [fallbackSelector] },
+				}),
+				modelRegistry,
+			});
+			const { retryEndEvents } = trackRetryEvents(session);
+
+			await session.prompt("Hold primary on 502 until retry exhaustion");
+			await session.waitForIdle();
+
+			expect(requests).toEqual([primarySelector, primarySelector, primarySelector, fallbackSelector]);
+			expect(session.model?.id).toBe(fallback.id);
+			expect(retryEndEvents.map(event => event.success)).toEqual([true]);
+			expect(getLastAssistantMessage(session).stopReason).toBe("stop");
+		});
+
+		it.each([
+			"daily-cloudcode-pa.googleapis.com",
+			"daily-cloudcode-pa.sandbox.googleapis.com",
+			"cloudcode-pa.googleapis.com",
+		])("retries known Cloud Code wrapped ENOTFOUND beyond first failure: %s", async host => {
+			const primary = requireBundledModel("google-antigravity", "gemini-3.8-flash");
+			const fallback = requireBundledModel("openai", "gpt-4o-mini");
+			const fallbackSelector = `${fallback.provider}/${fallback.id}`;
+			const requests: string[] = [];
+			const mock = createMockModel();
+			createFakeClock();
+
+			const agent = new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model: primary, systemPrompt: ["Test"], tools: [], messages: [] },
+				streamFn: (model, context, options) => {
+					requests.push(model.id);
+					if (model.id === primary.id && requests.length <= 2) {
+						const error: AssistantMessage = {
+							role: "assistant",
+							api: model.api,
+							provider: model.provider,
+							model: model.id,
+							content: [],
+							usage: emptyUsage(),
+							stopReason: "error",
+							errorMessage: `502 upstream request failed: getaddrinfo ENOTFOUND ${host}`,
+							errorStatus: 502,
+							timestamp: Date.now(),
+						};
+						const stream = new AssistantMessageEventStream();
+						stream.push({ type: "error", reason: "error", error });
+						stream.end(error);
+						return stream;
+					}
+					mock.push({ content: ["Recovered on primary"] });
+					return mock.stream(model, context, options);
+				},
+			});
+
+			session = new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(),
+				settings: Settings.isolated({
+					"compaction.enabled": false,
+					"retry.baseDelayMs": 50,
+					"retry.maxRetries": 2,
+					"retry.fallbackChains": { [`${primary.provider}/*`]: [fallbackSelector] },
+				}),
+				modelRegistry,
+			});
+
+			await session.prompt("Retry wrapped Cloud Code DNS beyond first failure");
+			await session.waitForIdle();
+
+			expect(requests).toEqual([primary.id, primary.id, primary.id]);
+			expect(session.model?.id).toBe(primary.id);
+			expect(getLastAssistantMessage(session).stopReason).toBe("stop");
+		});
+
+		it("switches to fallback when the 60-second monotonic window expires with retries still available", async () => {
+			const primary = requireBundledModel("anthropic", "claude-sonnet-4-5");
+			const fallback = requireBundledModel("openai", "gpt-4o-mini");
+			const primarySelector = `${primary.provider}/${primary.id}`;
+			const fallbackSelector = `${fallback.provider}/${fallback.id}`;
+			const requests: string[] = [];
+			const mock = createMockModel();
+			const clock = createFakeClock();
+
+			const agent = new Agent({
+				getApiKey: model => `${model.provider}-test-key`,
+				initialState: { model: primary, systemPrompt: ["Test"], tools: [], messages: [] },
+				streamFn: (model, context, options) => {
+					const selector = `${model.provider}/${model.id}`;
+					requests.push(selector);
+					if (selector === primarySelector) {
+						if (requests.length === 2) {
+							clock.advance(59_000);
+						} else if (requests.length === 3) {
+							clock.advance(970);
+						}
+						mock.push({ throw: "502 Bad Gateway" });
+					} else {
+						mock.push({ content: ["Recovered after 60s window"] });
+					}
+					return mock.stream(model, context, options);
+				},
+			});
+
+			session = new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(),
+				settings: Settings.isolated({
+					"compaction.enabled": false,
+					"retry.baseDelayMs": 10,
+					"retry.maxDelayMs": 120_000,
+					"retry.maxRetries": 10,
+					"retry.fallbackChains": { [primarySelector]: [fallbackSelector] },
+				}),
+				modelRegistry,
+			});
+
+			await session.prompt("Expire 60-second primary outage window");
+			await session.waitForIdle();
+
+			expect(requests).toEqual([primarySelector, primarySelector, primarySelector, fallbackSelector]);
+			expect(session.model?.id).toBe(fallback.id);
+			expect(getLastAssistantMessage(session).stopReason).toBe("stop");
+		});
+
+		it.each([
+			{ name: "genuine 429 usage limit", error: "429 usage_limit_reached" },
+			{ name: "401 auth failure", error: "401 unauthorized" },
+		])("bypasses primary retry window immediately on $name", async test => {
+			const primary = requireBundledModel("anthropic", "claude-sonnet-4-5");
+			const fallback = requireBundledModel("openai", "gpt-4o-mini");
+			const primarySelector = `${primary.provider}/${primary.id}`;
+			const fallbackSelector = `${fallback.provider}/${fallback.id}`;
+			const requests: string[] = [];
+			const mock = createMockModel();
+			createFakeClock();
+
+			const agent = new Agent({
+				getApiKey: model => `${model.provider}-test-key`,
+				initialState: { model: primary, systemPrompt: ["Test"], tools: [], messages: [] },
+				streamFn: (model, context, options) => {
+					const selector = `${model.provider}/${model.id}`;
+					requests.push(selector);
+					if (selector === primarySelector) {
+						mock.push({ throw: test.error });
+					} else {
+						mock.push({ content: ["Recovered immediately on fallback"] });
+					}
+					return mock.stream(model, context, options);
+				},
+			});
+
+			session = new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(),
+				settings: Settings.isolated({
+					"compaction.enabled": false,
+					"retry.baseDelayMs": 100,
+					"retry.maxRetries": 3,
+					"retry.fallbackChains": { [primarySelector]: [fallbackSelector] },
+				}),
+				modelRegistry,
+			});
+			const { retryStartEvents } = trackRetryEvents(session);
+
+			await session.prompt("Switch immediately on quota or auth failure");
+			await session.waitForIdle();
+
+			expect(requests).toEqual([primarySelector, fallbackSelector]);
+			expect(retryStartEvents.map(event => event.delayMs)).toEqual([0]);
+			expect(session.model?.id).toBe(fallback.id);
+			expect(getLastAssistantMessage(session).stopReason).toBe("stop");
+		});
+
+		it("restores non-quota 503 fallback at the 300,000 ms boundary and not at 299,999 ms", async () => {
+			const primary = requireBundledModel("anthropic", "claude-sonnet-4-5");
+			const fallback = requireBundledModel("openai", "gpt-4o-mini");
+			const primarySelector = `${primary.provider}/${primary.id}`;
+			const fallbackSelector = `${fallback.provider}/${fallback.id}`;
+			const requests: string[] = [];
+			let primaryFailures = 0;
+			const mock = createMockModel();
+			const clock = createFakeClock();
+
+			const agent = new Agent({
+				getApiKey: model => `${model.provider}-test-key`,
+				initialState: { model: primary, systemPrompt: ["Test"], tools: [], messages: [] },
+				streamFn: (model, context, options) => {
+					const selector = `${model.provider}/${model.id}`;
+					requests.push(selector);
+					if (selector === primarySelector && primaryFailures < 2) {
+						primaryFailures += 1;
+						mock.push({ throw: "overloaded_error: provider returned error 503" });
+					} else {
+						mock.push({ content: [`ok:${selector}`] });
+					}
+					return mock.stream(model, context, options);
+				},
+			});
+
+			const settings = Settings.isolated({
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 5,
+				"retry.maxRetries": 1,
+				"retry.fallbackChains": { default: [fallbackSelector] },
+				"retry.fallbackRevertPolicy": "cooldown-expiry",
+			});
+			settings.setDefaultModel(primarySelector);
+
+			session = new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(),
+				settings,
+				modelRegistry,
+			});
+
+			await session.prompt("Turn 1 trips 503 fallback");
+			await session.waitForIdle();
+			expect(requests).toEqual([primarySelector, primarySelector, fallbackSelector]);
+			expect(session.model?.id).toBe(fallback.id);
+
+			clock.advance(299_999);
+			await session.prompt("Turn 2 just before 5-minute boundary");
+			await session.waitForIdle();
+			expect(requests).toEqual([primarySelector, primarySelector, fallbackSelector, fallbackSelector]);
+			expect(session.model?.id).toBe(fallback.id);
+
+			clock.advance(1);
+			await session.prompt("Turn 3 at 5-minute boundary");
+			await session.waitForIdle();
+			expect(requests).toEqual([
+				primarySelector,
+				primarySelector,
+				fallbackSelector,
+				fallbackSelector,
+				primarySelector,
+			]);
+			expect(session.model?.id).toBe(primary.id);
+		});
+
+		it("does not restore non-quota 503 fallback mid-turn when 300,000 ms elapses before a retry, only on a new turn", async () => {
+			const primary = requireBundledModel("anthropic", "claude-sonnet-4-5");
+			const fallback = requireBundledModel("openai", "gpt-4o-mini");
+			const primarySelector = `${primary.provider}/${primary.id}`;
+			const fallbackSelector = `${fallback.provider}/${fallback.id}`;
+			const requests: string[] = [];
+			let primaryFailures = 0;
+			let fallbackTransientFails = 0;
+			const mock = createMockModel();
+			const clock = createFakeClock();
+
+			const agent = new Agent({
+				getApiKey: model => `${model.provider}-test-key`,
+				initialState: { model: primary, systemPrompt: ["Test"], tools: [], messages: [] },
+				streamFn: (model, context, options) => {
+					const selector = `${model.provider}/${model.id}`;
+					requests.push(selector);
+					if (selector === primarySelector && primaryFailures < 2) {
+						primaryFailures += 1;
+						mock.push({ throw: "overloaded_error: provider returned error 503" });
+					} else if (selector === fallbackSelector && requests.length === 4 && fallbackTransientFails === 0) {
+						fallbackTransientFails += 1;
+						clock.advance(300_000);
+						mock.push({ throw: "503 Service Unavailable" });
+					} else {
+						mock.push({ content: [`ok:${selector}`] });
+					}
+					return mock.stream(model, context, options);
+				},
+			});
+
+			const settings = Settings.isolated({
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 5,
+				"retry.maxRetries": 1,
+				"retry.fallbackChains": { default: [fallbackSelector] },
+				"retry.fallbackRevertPolicy": "cooldown-expiry",
+			});
+			settings.setDefaultModel(primarySelector);
+
+			session = new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(),
+				settings,
+				modelRegistry,
+			});
+
+			await session.prompt("Turn 1 trips 503 fallback");
+			await session.waitForIdle();
+			expect(requests).toEqual([primarySelector, primarySelector, fallbackSelector]);
+
+			await session.prompt("Turn 2 crosses 5m mid-turn during fallback retry");
+			await session.waitForIdle();
+			expect(requests).toEqual([
+				primarySelector,
+				primarySelector,
+				fallbackSelector,
+				fallbackSelector,
+				fallbackSelector,
+			]);
+			expect(session.model?.id).toBe(fallback.id);
+
+			await session.prompt("Turn 3 restores primary at new turn boundary");
+			await session.waitForIdle();
+			expect(requests).toEqual([
+				primarySelector,
+				primarySelector,
+				fallbackSelector,
+				fallbackSelector,
+				fallbackSelector,
+				primarySelector,
+			]);
+			expect(session.model?.id).toBe(primary.id);
+		});
+
+		it("keeps genuine usage reset suppression beyond 5 minutes until the quota reset expires", async () => {
+			const primary = requireBundledModel("anthropic", "claude-sonnet-4-5");
+			const fallback = requireBundledModel("openai", "gpt-4o-mini");
+			const primarySelector = `${primary.provider}/${primary.id}`;
+			const fallbackSelector = `${fallback.provider}/${fallback.id}`;
+			const requests: string[] = [];
+			let primaryFailures = 0;
+			const mock = createMockModel();
+			const clock = createFakeClock();
+
+			const agent = new Agent({
+				getApiKey: model => `${model.provider}-test-key`,
+				initialState: { model: primary, systemPrompt: ["Test"], tools: [], messages: [] },
+				streamFn: (model, context, options) => {
+					const selector = `${model.provider}/${model.id}`;
+					requests.push(selector);
+					if (selector === primarySelector && primaryFailures === 0) {
+						primaryFailures += 1;
+						mock.push({ throw: "429 usage_limit_reached retry-after-ms=600000" });
+					} else {
+						mock.push({ content: [`ok:${selector}`] });
+					}
+					return mock.stream(model, context, options);
+				},
+			});
+
+			const settings = Settings.isolated({
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 5,
+				"retry.maxRetries": 1,
+				"retry.fallbackChains": { default: [fallbackSelector] },
+				"retry.fallbackRevertPolicy": "cooldown-expiry",
+			});
+			settings.setDefaultModel(primarySelector);
+
+			session = new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(),
+				settings,
+				modelRegistry,
+			});
+
+			await session.prompt("Turn 1 trips 10m usage limit fallback");
+			await session.waitForIdle();
+			expect(requests).toEqual([primarySelector, fallbackSelector]);
+			expect(session.model?.id).toBe(fallback.id);
+
+			clock.advance(300_001);
+			await session.prompt("Turn 2 past 5m must stay on fallback");
+			await session.waitForIdle();
+			expect(requests).toEqual([primarySelector, fallbackSelector, fallbackSelector]);
+			expect(session.model?.id).toBe(fallback.id);
+
+			clock.advance(300_000);
+			await session.prompt("Turn 3 past 10m quota reset restores primary");
+			await session.waitForIdle();
+			expect(requests).toEqual([primarySelector, fallbackSelector, fallbackSelector, primarySelector]);
+			expect(session.model?.id).toBe(primary.id);
+		});
+	});
 });
