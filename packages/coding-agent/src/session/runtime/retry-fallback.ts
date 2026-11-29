@@ -115,10 +115,8 @@ export class RetryFallback {
 		return this.#session.settings.get("retry.fallbackRevertPolicy") === "never" ? "never" : "cooldown-expiry";
 	}
 
-	#isSuppressed(
-		selector: RetryFallbackSelector,
-		key = this.#session.modelRegistry.normalizeSuppressedSelector(selector.raw),
-	): boolean {
+	#isSuppressed(selector: RetryFallbackSelector): boolean {
+		const key = this.#session.modelRegistry.normalizeSuppressedSelector(selector.raw);
 		const sessionUntil = this.#sessionCooldowns.get(key);
 		if (sessionUntil !== undefined) {
 			if (sessionUntil > Date.now()) return true;
@@ -202,11 +200,17 @@ export class RetryFallback {
 	}
 
 	/** The registry model a fallback selector names, when it resolves and has a credential. */
-	async #usableModel(selector: RetryFallbackSelector): Promise<Model | undefined> {
+	async #usableModel(selector: RetryFallbackSelector, excludedModelKey?: string): Promise<Model | undefined> {
 		const registry = this.#session.modelRegistry;
 		const resolved = resolveModelOverride([selector.raw], registry, this.#session.settings);
 		const model = resolved.model ?? registry.find(selector.provider, selector.id);
 		if (!model) return undefined;
+		if (
+			excludedModelKey !== undefined &&
+			registry.normalizeSuppressedSelector(formatModelStringWithRouting(model)).toLowerCase() === excludedModelKey
+		) {
+			return undefined;
+		}
 		return (await registry.getApiKey(model, this.#session.sessionId)) ? model : undefined;
 	}
 
@@ -216,13 +220,13 @@ export class RetryFallback {
 		const role = activeFallback?.role ?? resolveRetryFallbackKey(source, currentSelector);
 		if (!role) return false;
 		const registry = this.#session.modelRegistry;
-		// Only turn-boundary restoration may return to the primary, even after its cooldown.
-		const primaryKey = activeFallback && registry.normalizeSuppressedSelector(activeFallback.originalSelector);
+		// Check the resolved model, not the spelling in the chain. Only a turn boundary can restore it.
+		const primaryKey =
+			activeFallback && registry.normalizeSuppressedSelector(activeFallback.originalSelector).toLowerCase();
 
 		for (const selector of findRetryFallbackCandidates(source, role, currentSelector)) {
-			const key = registry.normalizeSuppressedSelector(selector.raw);
-			if (key === primaryKey || this.#isSuppressed(selector, key)) continue;
-			const candidate = await this.#usableModel(selector);
+			if (this.#isSuppressed(selector)) continue;
+			const candidate = await this.#usableModel(selector, primaryKey);
 			if (!candidate) continue;
 			await this.#applyCandidate(role, selector, candidate, currentSelector, options);
 			return true;
