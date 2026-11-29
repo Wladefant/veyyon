@@ -115,8 +115,10 @@ export class RetryFallback {
 		return this.#session.settings.get("retry.fallbackRevertPolicy") === "never" ? "never" : "cooldown-expiry";
 	}
 
-	#isSuppressed(selector: RetryFallbackSelector): boolean {
-		const key = this.#session.modelRegistry.normalizeSuppressedSelector(selector.raw);
+	#isSuppressed(
+		selector: RetryFallbackSelector,
+		key = this.#session.modelRegistry.normalizeSuppressedSelector(selector.raw),
+	): boolean {
 		const sessionUntil = this.#sessionCooldowns.get(key);
 		if (sessionUntil !== undefined) {
 			if (sessionUntil > Date.now()) return true;
@@ -164,7 +166,8 @@ export class RetryFallback {
 		if (!this.#activeFallback) {
 			if (!options?.usageLimited && !options?.pinFallback) {
 				const key = this.#session.modelRegistry.normalizeSuppressedSelector(currentSelector);
-				this.#sessionCooldowns.set(key, Date.now() + PRIMARY_PROBE_DELAY_MS);
+				const probeAt = Date.now() + PRIMARY_PROBE_DELAY_MS;
+				this.#sessionCooldowns.set(key, Math.max(probeAt, this.#sessionCooldowns.get(key) ?? 0));
 			}
 			this.#activeFallback = {
 				role,
@@ -209,11 +212,16 @@ export class RetryFallback {
 
 	async tryChain(currentSelector: string, options?: FallbackSwitchOptions): Promise<boolean> {
 		const source = this.#source();
-		const role = this.#activeFallback?.role ?? resolveRetryFallbackKey(source, currentSelector);
+		const activeFallback = this.#activeFallback;
+		const role = activeFallback?.role ?? resolveRetryFallbackKey(source, currentSelector);
 		if (!role) return false;
+		const registry = this.#session.modelRegistry;
+		// Only turn-boundary restoration may return to the primary, even after its cooldown.
+		const primaryKey = activeFallback && registry.normalizeSuppressedSelector(activeFallback.originalSelector);
 
 		for (const selector of findRetryFallbackCandidates(source, role, currentSelector)) {
-			if (this.#isSuppressed(selector)) continue;
+			const key = registry.normalizeSuppressedSelector(selector.raw);
+			if (key === primaryKey || this.#isSuppressed(selector, key)) continue;
 			const candidate = await this.#usableModel(selector);
 			if (!candidate) continue;
 			await this.#applyCandidate(role, selector, candidate, currentSelector, options);

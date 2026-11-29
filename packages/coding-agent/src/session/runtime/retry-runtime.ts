@@ -209,8 +209,11 @@ export class RetryRuntime {
 					},
 					trace,
 				);
-		if (!message.errorMessage && id >= 500 && id < 600) {
-			trace.push("bare-server-error");
+		const bareServerError = !message.errorMessage && id >= 500 && id < 600;
+		// A numeric id means no classifier flag took precedence over the gateway status.
+		const unclassifiedBadGateway = id === 502 && message.errorStatus === 502;
+		if (bareServerError || unclassifiedBadGateway) {
+			trace.push(bareServerError ? "bare-server-error" : "structured-bad-gateway");
 			id = AIError.create(AIError.Flag.Transient);
 		}
 		// The rules that decided it, not only what it decided: a retry nobody expected, or a failure
@@ -749,6 +752,7 @@ export class RetryRuntime {
 			(closeCode === undefined || retryableClose) &&
 			!isUsageLimit &&
 			!authFailed &&
+			!AIError.is(attempt.id, AIError.Flag.MalformedFunctionCall) &&
 			status !== 429 &&
 			parseRateLimitReason(attempt.errorMessage) !== "RATE_LIMIT_EXCEEDED" &&
 			(attempt.options?.knownEndpointDns || AIError.is(attempt.id, AIError.Flag.Transient));
