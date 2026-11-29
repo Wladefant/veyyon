@@ -636,7 +636,7 @@ it("bounds relocation-gate release while keeping queued opens and moves fenced u
 	}
 }, 20_000);
 
-it("hands off relocation-gate turns after detached retirement even when old cleanup outlives the 15s watchdog", async () => {
+it("hands off relocation-gate turns after detach even when old cleanup outlives the 15s watchdog", async () => {
 	const dir = TempDir.createSync("native-transcript-detached-retirement-");
 	const cwdA = dir.join("cwd-a");
 	const cwdB = dir.join("cwd-b");

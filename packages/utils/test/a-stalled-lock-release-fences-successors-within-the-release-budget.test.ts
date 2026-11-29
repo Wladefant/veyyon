@@ -6,9 +6,11 @@
  *
  * Class closed: `handle.release()` settles within the 2s release budget, one deadline governs
  * retirement and transition work, in-process contenders (`acquireFileLock`, `tryWithFileLock`, and
- * sync liveness checks) stay fenced until any in-flight filesystem mutation settles and disk state
- * is verified, abandoned transitions from this process recover without waiting out the grace window,
- * and stall/failure diagnostics report per-step release timings across `RELEASE_STEPS`.
+ * sync liveness checks) stay fenced while shared lifecycle renames are unresolved, verified owner
+ * releases detach into lease-scoped retirement slots so slow post-detach cleanup or pre-rename
+ * probes cannot stall queued successors past the native gate wait or touch a successor's lease,
+ * abandoned transitions from this process recover without waiting out the grace window, and
+ * stall/failure diagnostics report per-step release timings across `RELEASE_STEPS`.
  * Gap: a lock held or actively mutated by another live OS process remains exclusive until that
  * process releases or exits.
  */
@@ -24,7 +26,7 @@ import { removeWithRetries } from "../src/temp";
 import { driveFakeTime, installFakeTime } from "./helpers/fake-time";
 import { restorePlatform, setPlatform } from "./helpers/platform-override";
 
-const { getLockPath, getTransitionPath, isLockStaleSync } = __internalsForTesting;
+const { getLockPath, getTransitionPath, isLockStaleSync, readLockInfo } = __internalsForTesting;
 
 const ROOTS: string[] = [];
 const PACE_CELL = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
@@ -145,12 +147,12 @@ describe("bounded file-lock release and successor fencing", () => {
 		}
 	});
 
-	test("retries transient Windows EPERM during transition removal within the single 2s deadline", async () => {
+	test("retries transient Windows sharing errors across detach and removal within the 2s deadline", async () => {
 		installFakeTime();
 		const target = await mkTarget("transient-transition-removal");
 		const lockPath = getLockPath(target);
 		const transitionPath = getTransitionPath(lockPath);
-		const transitionInfoPath = path.join(transitionPath, "info");
+		const retiredPrefix = `${lockPath}.retired-`;
 		const warnings: Array<{ message: string; fields: Record<string, unknown> }> = [];
 		vi.spyOn(logger, "warn").mockImplementation((message: string, fields?: Record<string, unknown>) => {
 			warnings.push({ message, fields: fields ?? {} });
@@ -158,19 +160,30 @@ describe("bounded file-lock release and successor fencing", () => {
 
 		const handle = await driveFakeTime(acquireFileLock(target));
 		setPlatform("win32");
+		const realRename = fs.rename;
 		const realUnlink = fs.unlink;
 		const realRmdir = fs.rmdir;
+		let detachAttempts = 0;
 		let unlinkAttempts = 0;
 		let rmdirAttempts = 0;
+		spyOn(fs, "rename").mockImplementation(async (from, to) => {
+			if (String(from) === transitionPath && String(to).startsWith(retiredPrefix)) {
+				detachAttempts += 1;
+				if (detachAttempts < 3) throw windowsSharingError("rename", "EACCES");
+			}
+			return realRename(from, to);
+		});
 		spyOn(fs, "unlink").mockImplementation(async filePath => {
-			if (String(filePath) === transitionInfoPath) {
+			const file = String(filePath);
+			if (file.startsWith(retiredPrefix) && path.basename(file) === "info") {
 				unlinkAttempts += 1;
 				if (unlinkAttempts < 3) throw windowsSharingError("unlink");
 			}
 			return realUnlink(filePath);
 		});
 		spyOn(fs, "rmdir").mockImplementation(async dirPath => {
-			if (String(dirPath) === transitionPath) {
+			const dir = String(dirPath);
+			if (dir.startsWith(retiredPrefix) && path.basename(dir) === "lease") {
 				rmdirAttempts += 1;
 				if (rmdirAttempts < 3) throw windowsSharingError("rmdir", "EBUSY");
 			}
@@ -178,18 +191,21 @@ describe("bounded file-lock release and successor fencing", () => {
 		});
 
 		await driveFakeTime(handle.release());
+		expect(detachAttempts).toBe(3);
 		expect(unlinkAttempts).toBe(3);
 		expect(rmdirAttempts).toBe(3);
 		expect(warnings).toEqual([]);
 		expect(fsSync.existsSync(lockPath)).toBe(false);
 		expect(fsSync.existsSync(transitionPath)).toBe(false);
+		expect(fsSync.readdirSync(path.dirname(lockPath)).filter(name => name.includes(".lock"))).toEqual([]);
 	});
 
-	test("enforces one 2s deadline across transition removal retries and recovers an abandoned transition", async () => {
+	test("enforces one 2s deadline across detach retries and recovers an abandoned transition", async () => {
 		installFakeTime();
-		const target = await mkTarget("abandoned-ownerless-transition");
+		const target = await mkTarget("abandoned-shared-transition");
 		const lockPath = getLockPath(target);
 		const transitionPath = getTransitionPath(lockPath);
+		const retiredPrefix = `${lockPath}.retired-`;
 		const warnings: Array<{ message: string; fields: Record<string, unknown> }> = [];
 		vi.spyOn(logger, "warn").mockImplementation((message: string, fields?: Record<string, unknown>) => {
 			warnings.push({ message, fields: fields ?? {} });
@@ -197,10 +213,12 @@ describe("bounded file-lock release and successor fencing", () => {
 
 		const handle = await driveFakeTime(acquireFileLock(target));
 		setPlatform("win32");
-		const realRmdir = fs.rmdir;
-		const rmdirSpy = spyOn(fs, "rmdir").mockImplementation(async dirPath => {
-			if (String(dirPath) === transitionPath) throw windowsSharingError("rmdir");
-			return realRmdir(dirPath);
+		const realRename = fs.rename;
+		const renameSpy = spyOn(fs, "rename").mockImplementation(async (from, to) => {
+			if (String(from) === transitionPath && String(to).startsWith(retiredPrefix)) {
+				throw windowsSharingError("rename");
+			}
+			return realRename(from, to);
 		});
 
 		const startedAt = Date.now();
@@ -209,7 +227,6 @@ describe("bounded file-lock release and successor fencing", () => {
 		expect(elapsedMs).toBeGreaterThan(500);
 		expect(elapsedMs).toBeLessThanOrEqual(2_050);
 		expect(fsSync.existsSync(transitionPath)).toBe(true);
-		expect(fsSync.existsSync(path.join(transitionPath, "info"))).toBe(false);
 
 		const failure = warnings.find(entry => entry.message.includes("could not remove the lock"));
 		expect(failure).toBeDefined();
@@ -217,7 +234,7 @@ describe("bounded file-lock release and successor fencing", () => {
 		expect(typeof failure?.fields.releaseAgeMs).toBe("number");
 		expect(failure?.fields.releaseStepsMs).toBeDefined();
 
-		rmdirSpy.mockRestore();
+		renameSpy.mockRestore();
 		const transitionStat = await fs.lstat(transitionPath);
 		const dateSpy = vi.spyOn(Date, "now").mockReturnValue(Math.ceil(transitionStat.ctimeMs) + 100);
 		try {
@@ -228,6 +245,52 @@ describe("bounded file-lock release and successor fencing", () => {
 		}
 		expect(fsSync.existsSync(lockPath)).toBe(false);
 		expect(fsSync.existsSync(transitionPath)).toBe(false);
+	});
+
+	test("keeps lock paths free when detached lease removal exhausts the 2s Windows retry budget", async () => {
+		installFakeTime();
+		const target = await mkTarget("failed-detached-removal");
+		const lockPath = getLockPath(target);
+		const transitionPath = getTransitionPath(lockPath);
+		const retiredPrefix = `${lockPath}.retired-`;
+		const warnings: Array<{ message: string; fields: Record<string, unknown> }> = [];
+		vi.spyOn(logger, "warn").mockImplementation((message: string, fields?: Record<string, unknown>) => {
+			warnings.push({ message, fields: fields ?? {} });
+		});
+
+		const handle = await driveFakeTime(acquireFileLock(target));
+		setPlatform("win32");
+		const realRmdir = fs.rmdir;
+		let blockedLeasePath: string | undefined;
+		const rmdirSpy = spyOn(fs, "rmdir").mockImplementation(async dirPath => {
+			const dir = String(dirPath);
+			if (
+				(blockedLeasePath === undefined && dir.startsWith(retiredPrefix) && path.basename(dir) === "lease") ||
+				dir === blockedLeasePath
+			) {
+				blockedLeasePath = dir;
+				throw windowsSharingError("rmdir");
+			}
+			return realRmdir(dirPath);
+		});
+
+		const startedAt = Date.now();
+		await driveFakeTime(handle.release());
+		const elapsedMs = Date.now() - startedAt;
+		expect(elapsedMs).toBeGreaterThan(500);
+		expect(elapsedMs).toBeLessThanOrEqual(2_050);
+		expect(fsSync.existsSync(lockPath)).toBe(false);
+		expect(fsSync.existsSync(transitionPath)).toBe(false);
+		expect(blockedLeasePath).toBeDefined();
+		expect(fsSync.existsSync(blockedLeasePath!)).toBe(true);
+
+		// Even while the old detached lease still rejects rmdir, a successor takes and releases its own lease cleanly.
+		const next = await driveFakeTime(acquireFileLock(target, { retries: 1, retryDelayMs: 0 }));
+		await driveFakeTime(next.release());
+		expect(fsSync.existsSync(lockPath)).toBe(false);
+		expect(fsSync.existsSync(transitionPath)).toBe(false);
+		expect(warnings.some(entry => entry.message.includes("could not remove the lock"))).toBe(true);
+		rmdirSpy.mockRestore();
 	});
 
 	test("clears a dead transition blocking release instead of spinning until the busy budget expires", async () => {
@@ -263,7 +326,7 @@ describe("bounded file-lock release and successor fencing", () => {
 		expect(fsSync.existsSync(transitionPath)).toBe(false);
 	});
 
-	test("sweeps every registered release step and surfaces active step timing on a stalled queue", async () => {
+	test("sweeps every registered release step and surfaces active step timing on a stalled shared rename", async () => {
 		const releaseSteps = Reflect.get(__internalsForTesting, "RELEASE_STEPS") as readonly string[] | undefined;
 		expect(Array.isArray(releaseSteps)).toBe(true);
 		expect((releaseSteps ?? []).length).toBeGreaterThanOrEqual(7);
@@ -277,17 +340,17 @@ describe("bounded file-lock release and successor fencing", () => {
 			warnings.push({ message, fields: fields ?? {} });
 		});
 
-		const rmdirEntered = Promise.withResolvers<void>();
-		const rmdirBarrier = Promise.withResolvers<void>();
-		const realRmdir = fs.rmdir;
+		const renameEntered = Promise.withResolvers<void>();
+		const renameBarrier = Promise.withResolvers<void>();
+		const realRename = fs.rename;
 		let delayedOnce = false;
-		spyOn(fs, "rmdir").mockImplementation(async dirPath => {
-			if (!delayedOnce && String(dirPath) === transitionPath) {
+		spyOn(fs, "rename").mockImplementation(async (from, to) => {
+			if (!delayedOnce && String(from) === lockPath && String(to) === transitionPath) {
 				delayedOnce = true;
-				rmdirEntered.resolve();
-				await rmdirBarrier.promise;
+				renameEntered.resolve();
+				await renameBarrier.promise;
 			}
-			return realRmdir(dirPath);
+			return realRename(from, to);
 		});
 
 		const holder = await driveFakeTime(
@@ -298,7 +361,7 @@ describe("bounded file-lock release and successor fencing", () => {
 		let releasePromise: Promise<void> | undefined;
 		try {
 			releasePromise = holder.release();
-			await driveFakeTime(rmdirEntered.promise);
+			await driveFakeTime(renameEntered.promise);
 
 			const waiterOutcome = acquireFileLock(target, { queueWaitMs: 3_000 }).then(
 				async acquired => {
@@ -312,12 +375,12 @@ describe("bounded file-lock release and successor fencing", () => {
 			const settledWaiter = await driveFakeTime(waiterOutcome);
 			expect(settledWaiter.ok).toBe(false);
 			expect(String(settledWaiter.error)).toMatch(
-				/in-process queue made no progress for 3000ms \(owner=native-transcript, site=native-transcript-open, ageMs=\d+, phase=releasing, releaseAgeMs=\d+, releaseAttempts=1, releaseStep=remove-transition, releaseStepMs=\d+; reap not attempted\)/,
+				/in-process queue made no progress for 3000ms \(owner=native-transcript, site=native-transcript-open, ageMs=\d+, phase=releasing, releaseAgeMs=\d+, releaseAttempts=1, releaseStep=claim-transition, releaseStepMs=\d+; reap not attempted\)/,
 			);
 
 			const stallWarning = warnings.find(entry => entry.message.includes("in-process queue stalled"));
 			expect(stallWarning).toBeDefined();
-			expect(stallWarning?.fields.releaseStep).toBe("remove-transition");
+			expect(stallWarning?.fields.releaseStep).toBe("claim-transition");
 			expect(stallWarning?.fields.releaseAttempts).toBe(1);
 			expect(typeof stallWarning?.fields.releaseStepElapsedMs).toBe("number");
 			const recordedSteps = stallWarning?.fields.releaseStepsMs as Record<string, number> | undefined;
@@ -328,7 +391,7 @@ describe("bounded file-lock release and successor fencing", () => {
 				expect(recordedSteps?.[step]).toBeGreaterThanOrEqual(0);
 			}
 
-			rmdirBarrier.resolve();
+			renameBarrier.resolve();
 			const recovered = await driveFakeTime(
 				acquireFileLock(target, { retries: 5, retryDelayMs: 10, queueWaitMs: 15_000 }),
 			);
@@ -336,7 +399,184 @@ describe("bounded file-lock release and successor fencing", () => {
 			expect(fsSync.existsSync(lockPath)).toBe(false);
 			expect(fsSync.existsSync(transitionPath)).toBe(false);
 		} finally {
+			renameBarrier.resolve();
+			if (releasePromise !== undefined) await driveFakeTime(releasePromise.catch(() => {}));
+		}
+	});
+
+	test("hands off to successors when detached rmdir stalls past 15s without touching successor lease", async () => {
+		installFakeTime();
+		const target = await mkTarget("detached-rmdir-past-15s");
+		const lockPath = getLockPath(target);
+		const transitionPath = getTransitionPath(lockPath);
+		const retiredPrefix = `${lockPath}.retired-`;
+
+		const rmdirEntered = Promise.withResolvers<void>();
+		const rmdirBarrier = Promise.withResolvers<void>();
+		const rmdirFinished = Promise.withResolvers<void>();
+		const realRmdir = fs.rmdir;
+		let stalledLeasePath: string | undefined;
+		let stalledSlotPath: string | undefined;
+		let rmdirCompleted = false;
+		spyOn(fs, "rmdir").mockImplementation(async dirPath => {
+			const dir = String(dirPath);
+			if (stalledLeasePath === undefined && dir.startsWith(retiredPrefix) && path.basename(dir) === "lease") {
+				stalledLeasePath = dir;
+				stalledSlotPath = path.dirname(dir);
+				rmdirEntered.resolve();
+				await rmdirBarrier.promise;
+				try {
+					return await realRmdir(dirPath);
+				} finally {
+					rmdirCompleted = true;
+					rmdirFinished.resolve();
+				}
+			}
+			return realRmdir(dirPath);
+		});
+
+		const holder = await driveFakeTime(
+			acquireFileLock(target, {
+				queueContext: { owner: "native-transcript", site: "native-transcript-open" },
+			}),
+		);
+		let releasePromise: Promise<void> | undefined;
+		let successorHandle: FileLockHandle | undefined;
+		try {
+			releasePromise = holder.release();
+			await driveFakeTime(rmdirEntered.promise);
+			const startedAt = Date.now();
+
+			const successorPromise = acquireFileLock(target, { queueWaitMs: 15_000 });
+			await driveFakeTime(releasePromise);
+			successorHandle = await driveFakeTime(successorPromise);
+			expect(rmdirCompleted).toBe(false);
+
+			// Hold the old detached rmdir pending across the 15s native queue wait while successor holds its live lease.
+			const successorInfoBefore = await readLockInfo(lockPath);
+			const successorStatBefore = await fs.lstat(lockPath);
+			expect(successorInfoBefore).not.toBeNull();
+			expect(await advanceFakeTimeUntil(new Promise<void>(() => {}), 15_500)).toBe(false);
+			expect(Date.now() - startedAt).toBeGreaterThanOrEqual(15_500);
+			expect(rmdirCompleted).toBe(false);
+
+			// Now let the late retirement complete while successor still holds its live lock.
 			rmdirBarrier.resolve();
+			await driveFakeTime(rmdirFinished.promise);
+			expect(rmdirCompleted).toBe(true);
+			// Allow the old release's finally block to remove its empty private slot.
+			await driveFakeTime(
+				(async () => {
+					for (let attempt = 0; attempt < 200; attempt++) {
+						if (stalledSlotPath && !fsSync.existsSync(stalledSlotPath)) return;
+						const turn = Promise.withResolvers<void>();
+						setImmediate(turn.resolve);
+						await turn.promise;
+					}
+				})(),
+			);
+
+			expect(stalledLeasePath && fsSync.existsSync(stalledLeasePath)).toBe(false);
+			expect(stalledSlotPath && fsSync.existsSync(stalledSlotPath)).toBe(false);
+			const successorInfoAfter = await readLockInfo(lockPath);
+			const successorStatAfter = await fs.lstat(lockPath);
+			expect(successorInfoAfter?.token).toBe(successorInfoBefore?.token);
+			expect(successorStatAfter.ino).toBe(successorStatBefore.ino);
+
+			await driveFakeTime(successorHandle.release());
+			successorHandle = undefined;
+			expect(fsSync.existsSync(lockPath)).toBe(false);
+			expect(fsSync.existsSync(transitionPath)).toBe(false);
+			expect(fsSync.readdirSync(path.dirname(lockPath)).filter(name => name.includes(".lock"))).toEqual([]);
+		} finally {
+			rmdirBarrier.resolve();
+			if (successorHandle !== undefined) await driveFakeTime(successorHandle.release().catch(() => {}));
+			if (releasePromise !== undefined) await driveFakeTime(releasePromise.catch(() => {}));
+		}
+	});
+
+	test("abandons a pre-rename probe stalled past 15s without touching the successor lease", async () => {
+		installFakeTime();
+		const target = await mkTarget("stalled-pre-rename-probe");
+		const lockPath = getLockPath(target);
+		const transitionPath = getTransitionPath(lockPath);
+		const warnings: Array<{ message: string; fields: Record<string, unknown> }> = [];
+		vi.spyOn(logger, "warn").mockImplementation((message: string, fields?: Record<string, unknown>) => {
+			warnings.push({ message, fields: fields ?? {} });
+		});
+
+		const holder = await driveFakeTime(
+			acquireFileLock(target, {
+				queueContext: { owner: "native-transcript", site: "native-transcript-open" },
+			}),
+		);
+
+		const probeEntered = Promise.withResolvers<void>();
+		const probeBarrier = Promise.withResolvers<void>();
+		const probeFinished = Promise.withResolvers<void>();
+		const realLstat = fs.lstat;
+		let probeBlockedOnce = false;
+		let probeCompleted = false;
+		const observeLstat = async (...args: Parameters<typeof realLstat>) => {
+			if (!probeBlockedOnce && String(args[0]) === lockPath) {
+				probeBlockedOnce = true;
+				probeEntered.resolve();
+				await probeBarrier.promise;
+				try {
+					return await realLstat(...args);
+				} finally {
+					probeCompleted = true;
+					probeFinished.resolve();
+				}
+			}
+			return realLstat(...args);
+		};
+		spyOn(fs, "lstat").mockImplementation(observeLstat as typeof realLstat);
+
+		let releasePromise: Promise<void> | undefined;
+		let successorHandle: FileLockHandle | undefined;
+		try {
+			releasePromise = holder.release();
+			await driveFakeTime(probeEntered.promise);
+			const startedAt = Date.now();
+
+			const successorPromise = acquireFileLock(target, { queueWaitMs: 15_000 });
+			await driveFakeTime(releasePromise);
+			successorHandle = await driveFakeTime(successorPromise);
+			expect(probeCompleted).toBe(false);
+
+			const successorInfoBefore = await readLockInfo(lockPath);
+			const successorStatBefore = await realLstat(lockPath);
+			expect(successorInfoBefore).not.toBeNull();
+
+			expect(await advanceFakeTimeUntil(new Promise<void>(() => {}), 15_500)).toBe(false);
+			expect(Date.now() - startedAt).toBeGreaterThanOrEqual(15_500);
+			expect(probeCompleted).toBe(false);
+
+			// Resume the old stalled probe while successor holds its own live lock.
+			probeBarrier.resolve();
+			await driveFakeTime(probeFinished.promise);
+			// Flush microtasks so the late release returns cleanly without renaming lockPath.
+			for (let step = 0; step < 20; step++) {
+				const tick = Promise.withResolvers<void>();
+				setImmediate(tick.resolve);
+				await tick.promise;
+			}
+
+			const successorInfoAfter = await readLockInfo(lockPath);
+			const successorStatAfter = await realLstat(lockPath);
+			expect(successorInfoAfter?.token).toBe(successorInfoBefore?.token);
+			expect(successorStatAfter.ino).toBe(successorStatBefore.ino);
+			expect(warnings.filter(entry => entry.message.includes("taken by another process"))).toEqual([]);
+
+			await driveFakeTime(successorHandle.release());
+			successorHandle = undefined;
+			expect(fsSync.existsSync(lockPath)).toBe(false);
+			expect(fsSync.existsSync(transitionPath)).toBe(false);
+			expect(fsSync.readdirSync(path.dirname(lockPath)).filter(name => name.includes(".lock"))).toEqual([]);
+		} finally {
+			probeBarrier.resolve();
+			if (successorHandle !== undefined) await driveFakeTime(successorHandle.release().catch(() => {}));
 			if (releasePromise !== undefined) await driveFakeTime(releasePromise.catch(() => {}));
 		}
 	});
