@@ -2566,7 +2566,7 @@ describe("AgentSession retry fallback", () => {
 			maxRetries = 1,
 			primary: Model = requireBundledModel("anthropic", "claude-sonnet-4-5"),
 			options?: {
-				includePrimaryInChain?: boolean;
+				chainPrimarySelector?: string;
 				fallbackRevertPolicy?: "cooldown-expiry" | "never";
 			},
 		) {
@@ -2624,8 +2624,8 @@ describe("AgentSession retry fallback", () => {
 					"retry.maxDelayMs": 120_000,
 					"retry.maxRetries": maxRetries,
 					"retry.fallbackChains": {
-						[`${primary.provider}/*`]: options?.includePrimaryInChain
-							? [`${primary.provider}/${primary.id}`, `${fallback.provider}/${fallback.id}`]
+						[`${primary.provider}/*`]: options?.chainPrimarySelector
+							? [`${fallback.provider}/${fallback.id}`, options.chainPrimarySelector]
 							: [`${fallback.provider}/${fallback.id}`],
 					},
 					...(options?.fallbackRevertPolicy
@@ -2777,7 +2777,7 @@ describe("AgentSession retry fallback", () => {
 					},
 					1,
 					undefined,
-					{ includePrimaryInChain: true, fallbackRevertPolicy: revertPolicy },
+					{ chainPrimarySelector: "anthropic/claude-sonnet-4-5", fallbackRevertPolicy: revertPolicy },
 				);
 				await prompt("Trigger a fallback");
 				await prompt("Cross five minutes during a fallback retry");
@@ -2786,6 +2786,26 @@ describe("AgentSession retry fallback", () => {
 				expect(requests.at(-1)).toBe(expectedNextPrompt === "primary" ? primary : fallback);
 			},
 		);
+
+		it("does not restore a differently cased wildcard primary during fallback retry", async () => {
+			const { prompt, primary, fallback, requests } = setup(
+				(isPrimary, call, advance) => {
+					if (isPrimary && call <= 2) return "503 Service Unavailable";
+					if (!isPrimary && call === 4) {
+						advance(300_000);
+						return "503 Service Unavailable";
+					}
+				},
+				1,
+				undefined,
+				{ chainPrimarySelector: "anthropic/CLAUDE-SONNET-4-5" },
+			);
+			await prompt("Trigger a fallback");
+			await prompt("Keep retrying the fallback after primary cooldown expires");
+			expect(requests).toEqual([primary, primary, fallback, fallback, fallback]);
+			await prompt("Restore only at the next turn boundary");
+			expect(requests.at(-1)).toBe(primary);
+		});
 
 		it("bypasses the primary hold on Gemini MALFORMED_FUNCTION_CALL without backoff", async () => {
 			const { prompt, primary, fallback, requests, retryStartEvents } = setup(
