@@ -229,6 +229,26 @@
       "risk": "high",
       "components": ["coding-agent", "supervisor"]
     },
+    "session-retry-fallback": {
+      "name": "Session retry fallback",
+      "description": "Keep the primary through a short provider outage and restore it from fallback only at a turn boundary.",
+      "entry_files": [
+        "packages/coding-agent/src/session/runtime/retry-runtime.ts",
+        "packages/coding-agent/src/session/runtime/retry-fallback.ts"
+      ],
+      "tests": [
+        "packages/coding-agent/test/a-retry-walks-the-fallback-chain-before-it-gives-up.test.ts",
+        "packages/coding-agent/test/a-non-usage-limit-fallback-does-not-suppress-selector.test.ts",
+        "packages/coding-agent/test/agent-session-retry-cap.test.ts",
+        "packages/coding-agent/test/agent-session-retry-recovery.test.ts",
+        "packages/coding-agent/test/turn-recovery-replay-unsafe.test.ts",
+        "tests/simulations/src/turn-sim/retry-model-fallback.test.ts"
+      ],
+      "owning_issue": "https://github.com/Wladefant/veyyon/issues/1284",
+      "risk": "high",
+      "components": ["coding-agent", "session"],
+      "docs": ["docs/handbook/src/reference/settings.md"]
+    },
       "read-url-lists": {
         "name": "Read lists with web URLs",
         "description": "Read semicolon-delimited targets separately without splitting semicolons inside a URL.",
