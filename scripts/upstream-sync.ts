@@ -266,9 +266,7 @@ export async function run(ports: Ports, policy: PortPolicy, live: boolean): Prom
 
 	const upstreamFailure = ports.upstreamFailure;
 	const plan = upstreamFailure ? null : await ports.syncPlan();
-	let sync = upstreamFailure
-		? `santhreal/veyyon unavailable; ${upstreamFailure}`
-		: "in step with origin/main";
+	let sync = upstreamFailure ? `santhreal/veyyon unavailable; ${upstreamFailure}` : "in step with origin/main";
 	if (plan) {
 		const existing = await ports.syncExisting(plan);
 		sync = plan.conflicts.length
@@ -303,7 +301,12 @@ export async function run(ports: Ports, policy: PortPolicy, live: boolean): Prom
 }
 
 async function exec(cmd: string, args: string[], input?: string, okCodes: number[] = [0]) {
-	const child = execFileAsync(cmd, args, { maxBuffer: 1 << 30, timeout: 25 * 60_000, encoding: "utf8" });
+	const child = execFileAsync(cmd, args, {
+		maxBuffer: 1 << 30,
+		timeout: 25 * 60_000,
+		encoding: "utf8",
+		env: cmd === "git" ? { ...process.env, GIT_TERMINAL_PROMPT: "0" } : process.env,
+	});
 	if (input !== undefined) child.child.stdin?.end(input);
 	try {
 		return { stdout: (await child).stdout, code: 0 };
@@ -478,15 +481,18 @@ async function main(argv: string[]): Promise<void> {
 	await git(["fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"]);
 	const upstreamFailure = await git(["fetch", "upstream", "+refs/heads/main:refs/remotes/upstream/main"])
 		.then(() => null)
-		.catch(error => error instanceof Error ? error.message : String(error));
+		.catch(error => (error instanceof Error ? error.message : String(error)));
 	await git(["fetch", "omp", "--no-tags", "+refs/heads/main:refs/remotes/omp/main"]);
-	const cachedTip = upstreamFailure
-		? await git(["rev-parse", "--verify", "upstream/main"]).catch(() => null)
-		: null;
+	const cachedTip = upstreamFailure ? await git(["rev-parse", "--verify", "upstream/main"]).catch(() => null) : null;
 	const out = await run(gitPorts(issue, upstreamFailure), loadPolicy(), live);
 	process.stdout.write(
 		`${live ? "LIVE" : "DRY-RUN"} ${JSON.stringify(
-			{ ...out, santhreal: upstreamFailure ? { status: "upstream_unreachable", error: upstreamFailure, cachedTip } : { status: "available" } },
+			{
+				...out,
+				santhreal: upstreamFailure
+					? { status: "upstream_unreachable", error: upstreamFailure, cachedTip }
+					: { status: "available" },
+			},
 			null,
 			"\t",
 		)}\n`,

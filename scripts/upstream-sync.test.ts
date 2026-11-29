@@ -1,8 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import { loadPolicy } from "./upstream-radar";
+import type { OmpClass } from "./upstream-status";
 import type { Facts, Ports, State, SyncPlan } from "./upstream-sync";
 import { run } from "./upstream-sync";
-import type { OmpClass } from "./upstream-status";
 
 const sha = "1234567890abcdef1234567890abcdef12345678";
 const facts: Facts = {
@@ -12,7 +12,13 @@ const facts: Facts = {
 	files: ["packages/ai/src/auth.ts"],
 	added: 2,
 };
-const cleanPlan: SyncPlan = { tip: "abcdefabcdefabcdefabcdefabcdefabcdefabcd", behind: 1, ahead: 0, tree: "tree", conflicts: [] };
+const cleanPlan: SyncPlan = {
+	tip: "abcdefabcdefabcdefabcdefabcdefabcdefabcd",
+	behind: 1,
+	ahead: 0,
+	tree: "tree",
+	conflicts: [],
+};
 
 function ports(): Ports & { opened: number; classified: number; digests: number } {
 	const data: { tsv: string; state: State | null } = {
