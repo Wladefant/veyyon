@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, spyOn, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test, vi } from "bun:test";
 import { randomUUID } from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
@@ -9,6 +9,7 @@ import { pathToFileURL } from "node:url";
 import {
 	__internalsForTesting,
 	acquireFileLock,
+	type FileLockHandle,
 	tryWithFileLock,
 	withFileLock,
 	withFileLockSync,
@@ -16,6 +17,7 @@ import {
 import { getProcessStartIdentity } from "../src/process-liveness";
 import * as sleepHelpers from "../src/sleep";
 import { removeWithRetries } from "../src/temp";
+import { driveFakeTime, installFakeTime } from "./helpers/fake-time";
 
 const {
 	tryAcquireLock,
@@ -627,6 +629,80 @@ describe("acquireFileLock lease handle (F5)", () => {
 		);
 		await handle.release();
 	});
+
+	test("release settles by the 2s budget while fencing an in-process successor until retirement finishes", async () => {
+		installFakeTime();
+		const root = await mkRoot();
+		const target = path.join(root, "lease-release-budget.json");
+		const lockPath = getLockPath(target);
+		const transitionPath = `${lockPath}.transition`;
+		const renameEntered = Promise.withResolvers<void>();
+		const renameBarrier = Promise.withResolvers<void>();
+		const realRename = fs.rename;
+		let delayedOnce = false;
+		const renameSpy = spyOn(fs, "rename").mockImplementation(async (source, destination) => {
+			if (!delayedOnce && source === lockPath && destination === transitionPath) {
+				delayedOnce = true;
+				renameEntered.resolve();
+				await renameBarrier.promise;
+			}
+			return await realRename(source, destination);
+		});
+		const lstat = fs.lstat;
+		let probesDuringRelease = 0;
+		const observeLstat = (...args: Parameters<typeof lstat>) => {
+			if (delayedOnce && args[0] === transitionPath) probesDuringRelease++;
+			return lstat(...args);
+		};
+		const lstatSpy = spyOn(fs, "lstat").mockImplementation(observeLstat as typeof lstat);
+
+		let releasePromise: Promise<void> | undefined;
+		let successorPromise: Promise<FileLockHandle> | undefined;
+		let successorEntered = false;
+		try {
+			const handle = await driveFakeTime(acquireFileLock(target));
+			releasePromise = handle.release();
+			await driveFakeTime(renameEntered.promise);
+
+			successorPromise = acquireFileLock(target, { queueWaitMs: 15_000 }).then(nextHandle => {
+				successorEntered = true;
+				return nextHandle;
+			});
+			expect(successorEntered).toBe(false);
+
+			const { promise: releaseTimedOut, resolve: expireRelease } = Promise.withResolvers<"timed-out">();
+			const releaseTimer = setTimeout(() => expireRelease("timed-out"), 2_500);
+			let releaseOutcome: "settled" | "timed-out";
+			try {
+				releaseOutcome = await driveFakeTime(
+					Promise.race([releasePromise.then(() => "settled" as const), releaseTimedOut]),
+				);
+			} finally {
+				clearTimeout(releaseTimer);
+			}
+			expect(releaseOutcome).toBe("settled");
+			await driveFakeTime(Bun.sleep(20));
+			expect(successorEntered).toBe(false);
+			expect(probesDuringRelease).toBe(0);
+
+			renameBarrier.resolve();
+			const successorHandle = await driveFakeTime(successorPromise);
+			expect(successorEntered).toBe(true);
+			await driveFakeTime(successorHandle.release());
+		} finally {
+			renameBarrier.resolve();
+			renameSpy.mockRestore();
+			lstatSpy.mockRestore();
+			const pending: Promise<unknown>[] = [];
+			if (releasePromise !== undefined) pending.push(releasePromise);
+			if (successorPromise !== undefined) {
+				pending.push(successorPromise.then(nextHandle => nextHandle.release()));
+			}
+			await driveFakeTime(Promise.allSettled(pending));
+			vi.restoreAllMocks();
+			vi.useRealTimers();
+		}
+	}, 8_000);
 });
 
 // Public acquisition calls must treat platform contention codes as bounded retries
