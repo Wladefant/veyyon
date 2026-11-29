@@ -718,7 +718,7 @@ it("hands off relocation-gate turns after detach even when old cleanup outlives 
 		const realRmdir = fs.rmdir;
 		let rmdirDelayedOnce = false;
 		let matchedGateRmdirPath: string | undefined;
-		spyOn(fs, "rmdir").mockImplementation(async (targetPath, options) => {
+		spyOn(fs, "rmdir").mockImplementation(async targetPath => {
 			const target = String(targetPath);
 			if (!rmdirDelayedOnce && (target === gateTransitionPath || target.startsWith(gateRetiredPrefix))) {
 				rmdirDelayedOnce = true;
@@ -728,7 +728,7 @@ it("hands off relocation-gate turns after detach even when old cleanup outlives 
 					gateRmdirEntered.resolve();
 					await gateRmdirBarrier.promise;
 					try {
-						return await realRmdir(targetPath, options);
+						return await realRmdir(targetPath);
 					} finally {
 						gateRmdirCompleted.resolve();
 					}
@@ -736,7 +736,7 @@ it("hands off relocation-gate turns after detach even when old cleanup outlives 
 				pendingRmdirHooks.push(hook.catch(() => undefined));
 				return hook;
 			}
-			return realRmdir(targetPath, options);
+			return realRmdir(targetPath);
 		});
 
 		const openChild = (name: string) => {

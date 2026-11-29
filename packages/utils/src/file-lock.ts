@@ -443,6 +443,7 @@ interface ReleaseRetirement {
 	readonly slot: string;
 	readonly directory: string;
 	readonly markDetached: () => void;
+	readonly isAbandoned: () => boolean;
 	state: RetirementState;
 	pendingDetach?: FileIdentity;
 	detached: boolean;
@@ -800,14 +801,14 @@ async function retireObservedLock(
 	if (expected.kind === "unsafe") return "not-authorized";
 	const retirement = trace?.retirement;
 	const current = await runReleaseStep(trace, "inspect-lock", () => inspectLockDirectory(lockPath));
-	if (retirement?.state === "abandoned-pre-rename") return "abandoned";
+	if (retirement?.isAbandoned()) return "abandoned";
 	if (current === null || !sameObservationIdentity(current, expected)) return "changed";
 	const transitionPath = getTransitionPath(lockPath);
 	let parentIdentity: FileIdentity | null;
 	try {
 		parentIdentity = await runReleaseStep(trace, "claim-transition", async () => {
 			const observedParent = await inspectParent(lockPath);
-			if (retirement?.state === "abandoned-pre-rename") return null;
+			if (retirement?.isAbandoned()) return null;
 			if (retirement) retirement.state = "claiming";
 			try {
 				await fs.rename(lockPath, transitionPath);
@@ -1321,7 +1322,7 @@ async function releaseLock(
 	let reservedSlot = false;
 	try {
 		const observation = await runReleaseStep(trace, "inspect-lock", () => inspectLockDirectory(lockPath));
-		if (retirement?.state === "abandoned-pre-rename") return;
+		if (retirement?.isAbandoned()) return;
 		const observed = leaseFor(observation, expectedToken);
 		if (observation === null || observed === undefined) {
 			reportLostLockOwnership(lockPath, expectedToken, observation?.info?.token);
@@ -1331,7 +1332,7 @@ async function releaseLock(
 		if (retirement && removalIsAuthorized(observation, { kind: "owner", lease })) {
 			await runReleaseStep(trace, "claim-transition", () => fs.mkdir(retirement.slot, { mode: 0o700 }));
 			reservedSlot = true;
-			if (retirement.state === "abandoned-pre-rename") return;
+			if (retirement.isAbandoned()) return;
 		}
 		let accessError: unknown;
 		let lastAttemptBudgetMs = RELEASE_BUSY_DELAY_MS;
@@ -1365,7 +1366,7 @@ async function releaseLock(
 			}
 			lastAttemptBudgetMs = Math.max(lastAttemptBudgetMs, Date.now() - attemptStartedAt + RELEASE_BUSY_DELAY_MS);
 			if (trace.deadline - Date.now() <= lastAttemptBudgetMs) break;
-			if (retirement?.state === "abandoned-pre-rename") return;
+			if (retirement?.isAbandoned()) return;
 			if (retirement) retirement.state = "settling";
 			try {
 				await runReleaseStep(trace, "settle-transition", () =>
@@ -1381,7 +1382,7 @@ async function releaseLock(
 		}
 		throw releaseBusyError(accessError, trace);
 	} catch (error) {
-		if (retirement?.state === "abandoned-pre-rename") return;
+		if (retirement?.isAbandoned()) return;
 		if (!retirement?.detached && trace.claimedTransition !== undefined) {
 			abandonedOwnTransitionKeys.add(transitionIdentityKey(trace.claimedTransition));
 		}
@@ -1521,6 +1522,9 @@ function startFencedRelease(
 			retirement.detached = true;
 			retirement.state = "detached";
 			if (trace.budgetExpired) handOff();
+		},
+		isAbandoned() {
+			return retirement.state === "abandoned-pre-rename";
 		},
 	};
 	trace.retirement = retirement;
