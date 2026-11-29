@@ -485,7 +485,7 @@ it("bounds relocation-gate release while keeping queued opens and moves fenced u
 		});
 		for (let step = 0; !settled; step++) {
 			if (step === 10_000) throw new Error("work did not settle within fake clock budget");
-			Atomics.wait(paceCell, 0, 0, 0.1);
+			Atomics.wait(paceCell, 0, 0, 1);
 			const turn = Promise.withResolvers<void>();
 			setImmediate(turn.resolve);
 			await turn.promise;
@@ -513,7 +513,12 @@ it("bounds relocation-gate release while keeping queued opens and moves fenced u
 		const gateTransitionPath = `${gateLockPath}.transition`;
 
 		vi.useFakeTimers();
-		const advanceFakeClockUntil = async (work: Promise<unknown>, maxFakeMs: number): Promise<boolean> => {
+		vi.spyOn(Bun, "sleep").mockImplementation(((ms: number) => {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			setTimeout(resolve, ms);
+			return promise;
+		}) as typeof Bun.sleep);
+		const flushRealIoUntil = async (work: Promise<unknown>, maxTurns: number): Promise<boolean> => {
 			let settled = false;
 			void work.then(
 				() => {
@@ -523,13 +528,11 @@ it("bounds relocation-gate release while keeping queued opens and moves fenced u
 					settled = true;
 				},
 			);
-			const maxSteps = Math.ceil(maxFakeMs / 10);
-			for (let step = 0; step < maxSteps && !settled; step++) {
-				Atomics.wait(paceCell, 0, 0, 0.1);
+			for (let step = 0; step < maxTurns && !settled; step++) {
+				Atomics.wait(paceCell, 0, 0, 1);
 				const turn = Promise.withResolvers<void>();
 				setImmediate(turn.resolve);
 				await turn.promise;
-				if (!settled) vi.advanceTimersByTime(10);
 			}
 			return settled;
 		};
@@ -561,6 +564,7 @@ it("bounds relocation-gate release while keeping queued opens and moves fenced u
 
 		const wave1 = openChild("child-1.jsonl");
 		await driveFakeClock(gateRetireEntered.promise);
+		const releaseStartedAt = Date.now();
 
 		let wave2Count = 0;
 		const observeWave2 = (opening: Promise<SessionManager>) =>
@@ -578,11 +582,12 @@ it("bounds relocation-gate release while keeping queued opens and moves fenced u
 			(error: unknown) => ({ ok: false as const, error: String(error) }),
 		);
 
-		const wave1Settled = await advanceFakeClockUntil(wave1, 2_500);
+		vi.advanceTimersByTime(2_050);
+		const wave1Settled = await flushRealIoUntil(wave1, 5_000);
 		expect(wave1Settled).toBe(true);
-		const child1 = await driveFakeClock(wave1);
+		expect(Date.now() - releaseStartedAt).toBe(2_050);
+		const child1 = await wave1;
 		await driveFakeClock(child1.ensureOnDisk());
-
 		const duplicateActiveResult = await driveFakeClock(duplicateChild1);
 		expect(duplicateActiveResult.ok).toBe(false);
 		if (!duplicateActiveResult.ok) expect(duplicateActiveResult.error).toContain("Failed to acquire lock");
