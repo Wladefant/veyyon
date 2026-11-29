@@ -329,7 +329,9 @@ describe("bounded file-lock release and successor fencing", () => {
 			}
 
 			rmdirBarrier.resolve();
-			const recovered = await driveFakeTime(acquireFileLock(target, { retries: 5, retryDelayMs: 10 }));
+			const recovered = await driveFakeTime(
+				acquireFileLock(target, { retries: 5, retryDelayMs: 10, queueWaitMs: 15_000 }),
+			);
 			await driveFakeTime(recovered.release());
 			expect(fsSync.existsSync(lockPath)).toBe(false);
 			expect(fsSync.existsSync(transitionPath)).toBe(false);
