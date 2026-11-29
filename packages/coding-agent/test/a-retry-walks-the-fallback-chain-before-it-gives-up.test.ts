@@ -2565,6 +2565,10 @@ describe("AgentSession retry fallback", () => {
 				| undefined,
 			maxRetries = 1,
 			primary: Model = requireBundledModel("anthropic", "claude-sonnet-4-5"),
+			options?: {
+				includePrimaryInChain?: boolean;
+				fallbackRevertPolicy?: "cooldown-expiry" | "never";
+			},
 		) {
 			let elapsed = 0;
 			let waitElapsed = 0;
@@ -2619,7 +2623,14 @@ describe("AgentSession retry fallback", () => {
 					"retry.baseDelayMs": 10,
 					"retry.maxDelayMs": 120_000,
 					"retry.maxRetries": maxRetries,
-					"retry.fallbackChains": { [`${primary.provider}/*`]: [`${fallback.provider}/${fallback.id}`] },
+					"retry.fallbackChains": {
+						[`${primary.provider}/*`]: options?.includePrimaryInChain
+							? [`${primary.provider}/${primary.id}`, `${fallback.provider}/${fallback.id}`]
+							: [`${fallback.provider}/${fallback.id}`],
+					},
+					...(options?.fallbackRevertPolicy
+						? { "retry.fallbackRevertPolicy": options.fallbackRevertPolicy }
+						: {}),
 				}),
 				modelRegistry,
 			});
@@ -2642,6 +2653,7 @@ describe("AgentSession retry fallback", () => {
 		it.each([
 			{ name: "502", error: "502 Bad Gateway" },
 			{ name: "status-only 502", error: { status: 502 } },
+			{ name: "structured 502", error: { status: 502, text: "Bad Gateway" } },
 			{ name: "ECONNRESET", error: "socket disconnected: ECONNRESET" },
 			{ name: "timeout", error: "connection timed out" },
 		])("holds primary on $name until configured retry exhaustion", async ({ error }) => {
@@ -2729,6 +2741,61 @@ describe("AgentSession retry fallback", () => {
 			advance(300_000);
 			await prompt("Restore after quota reset");
 			expect(requests).toEqual([primary, fallback, fallback, primary]);
+		});
+
+		it("preserves non-quota 503 retry-after-ms=600000 across the five-minute boundary", async () => {
+			const { prompt, primary, fallback, requests, retryStartEvents, advance } = setup((isPrimary, call) =>
+				isPrimary && call === 1 ? "503 Service Unavailable retry-after-ms=600000" : undefined,
+			);
+			await prompt("Trigger immediate fallback with a ten-minute 503 retry hint");
+			expect(requests).toEqual([primary, fallback]);
+			expect(retryStartEvents.map(event => event.delayMs)).toEqual([0]);
+			advance(300_000);
+			await prompt("Keep fallback at five minutes");
+			expect(requests.at(-1)).toBe(fallback);
+			advance(299_999);
+			await prompt("Keep fallback at 599,999 ms");
+			expect(requests.at(-1)).toBe(fallback);
+			advance(1);
+			await prompt("Restore primary at 600,000 ms");
+			expect(requests).toEqual([primary, fallback, fallback, fallback, primary]);
+		});
+
+		it.each([
+			{ revertPolicy: "cooldown-expiry" as const, expectedNextPrompt: "primary" as const },
+			{ revertPolicy: "never" as const, expectedNextPrompt: "fallback" as const },
+		])(
+			"retries fallback rather than switching mid-turn to an explicit primary in a wildcard chain ($revertPolicy)",
+			async ({ revertPolicy, expectedNextPrompt }) => {
+				const { prompt, primary, fallback, requests } = setup(
+					(isPrimary, call, advance) => {
+						if (isPrimary && call <= 2) return "503 Service Unavailable";
+						if (!isPrimary && call === 4) {
+							advance(300_000);
+							return "503 Service Unavailable";
+						}
+					},
+					1,
+					undefined,
+					{ includePrimaryInChain: true, fallbackRevertPolicy: revertPolicy },
+				);
+				await prompt("Trigger a fallback");
+				await prompt("Cross five minutes during a fallback retry");
+				expect(requests).toEqual([primary, primary, fallback, fallback, fallback]);
+				await prompt("Check turn-boundary restoration policy");
+				expect(requests.at(-1)).toBe(expectedNextPrompt === "primary" ? primary : fallback);
+			},
+		);
+
+		it("bypasses the primary hold on Gemini MALFORMED_FUNCTION_CALL without backoff", async () => {
+			const { prompt, primary, fallback, requests, retryStartEvents } = setup(
+				isPrimary => (isPrimary ? "Provider finish_reason: MALFORMED_FUNCTION_CALL" : undefined),
+				1,
+				requireBundledModel("google-antigravity", "gemini-3.8-flash"),
+			);
+			await prompt("Fall back immediately on malformed function call");
+			expect(requests).toEqual([primary, fallback]);
+			expect(retryStartEvents.map(event => event.delayMs)).toEqual([0]);
 		});
 	});
 });
