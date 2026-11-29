@@ -635,3 +635,194 @@ it("bounds relocation-gate release while keeping queued opens and moves fenced u
 		dir.removeSync();
 	}
 }, 20_000);
+
+it("hands off relocation-gate turns after detached retirement even when old cleanup outlives the 15s watchdog", async () => {
+	const dir = TempDir.createSync("native-transcript-detached-retirement-");
+	const cwdA = dir.join("cwd-a");
+	const cwdB = dir.join("cwd-b");
+	const sessionDirA = dir.join("sessions-a");
+	const sessionDirB = dir.join("sessions-b");
+	const paceCell = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+	const driveFakeClock = async <T>(work: Promise<T>): Promise<T> => {
+		let settled = false;
+		const outcome = work.then(
+			value => ({ ok: true as const, value }),
+			(error: unknown) => ({ ok: false as const, error }),
+		);
+		void outcome.then(() => {
+			settled = true;
+		});
+		for (let step = 0; !settled; step++) {
+			if (step === 10_000) throw new Error("work did not settle within fake clock budget");
+			Atomics.wait(paceCell, 0, 0, 1);
+			const turn = Promise.withResolvers<void>();
+			setImmediate(turn.resolve);
+			await turn.promise;
+			if (!settled) vi.advanceTimersByTime(10);
+		}
+		const result = await outcome;
+		if (!result.ok) throw result.error;
+		return result.value;
+	};
+
+	let root: SessionManager | undefined;
+	const openedManagers: SessionManager[] = [];
+	const gateRmdirEntered = Promise.withResolvers<void>();
+	const gateRmdirBarrier = Promise.withResolvers<void>();
+	const gateRmdirCompleted = Promise.withResolvers<void>();
+	let gateRmdirStarted = false;
+	const pendingOpens: Promise<unknown>[] = [];
+	const pendingRmdirHooks: Promise<unknown>[] = [];
+	try {
+		await fs.mkdir(cwdA, { recursive: true });
+		await fs.mkdir(cwdB, { recursive: true });
+		root = SessionManager.create(cwdA, sessionDirA);
+		await root.ensureOnDisk();
+		const source = root.getArtifactsDir()!;
+		await fs.mkdir(source, { recursive: true });
+		const canonicalSource = await fs.realpath(source);
+		const gateLockPath = `${canonicalSource}.native-relocation.lock`;
+		const gateTransitionPath = `${gateLockPath}.transition`;
+		const gateRetiredPrefix = `${gateLockPath}.retired-`;
+
+		vi.useFakeTimers();
+		vi.spyOn(Bun, "sleep").mockImplementation(((ms: number) => {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			setTimeout(resolve, ms);
+			return promise;
+		}) as typeof Bun.sleep);
+		const flushRealIoUntil = async (work: Promise<unknown>, maxTurns: number): Promise<boolean> => {
+			let settled = false;
+			void work.then(
+				() => {
+					settled = true;
+				},
+				() => {
+					settled = true;
+				},
+			);
+			for (let step = 0; step < maxTurns && !settled; step++) {
+				Atomics.wait(paceCell, 0, 0, 1);
+				const turn = Promise.withResolvers<void>();
+				setImmediate(turn.resolve);
+				await turn.promise;
+			}
+			return settled;
+		};
+
+		let cleanupCompleted = false;
+		void gateRmdirCompleted.promise.then(() => {
+			cleanupCompleted = true;
+		});
+
+		const realRmdir = fs.rmdir;
+		let rmdirDelayedOnce = false;
+		let matchedGateRmdirPath: string | undefined;
+		spyOn(fs, "rmdir").mockImplementation(async (targetPath, options) => {
+			const target = String(targetPath);
+			if (!rmdirDelayedOnce && (target === gateTransitionPath || target.startsWith(gateRetiredPrefix))) {
+				rmdirDelayedOnce = true;
+				gateRmdirStarted = true;
+				matchedGateRmdirPath = target;
+				const hook = (async () => {
+					gateRmdirEntered.resolve();
+					await gateRmdirBarrier.promise;
+					try {
+						return await realRmdir(targetPath, options);
+					} finally {
+						gateRmdirCompleted.resolve();
+					}
+				})();
+				pendingRmdirHooks.push(hook.catch(() => undefined));
+				return hook;
+			}
+			return realRmdir(targetPath, options);
+		});
+
+		const openChild = (name: string) => {
+			const opening = SessionManager.open(path.join(canonicalSource, name), undefined, undefined, {
+				initialCwd: cwdA,
+				suppressBreadcrumb: true,
+				exclusiveOwner: true,
+				requireNew: true,
+			}).then(manager => {
+				openedManagers.push(manager);
+				return manager;
+			});
+			pendingOpens.push(opening.catch(() => undefined));
+			return opening;
+		};
+
+		const wave1 = openChild("child-1.jsonl");
+		await driveFakeClock(gateRmdirEntered.promise);
+		const releaseStartedAt = Date.now();
+
+		// Queue additional native transcript opens before the 2s release budget elapses.
+		const child2Open = openChild("child-2.jsonl");
+		const child3Open = openChild("child-3.jsonl");
+
+		const [child1, child2, child3] = await driveFakeClock(Promise.all([wave1, child2Open, child3Open]));
+		expect(cleanupCompleted).toBe(false);
+
+		// Advance past the gate's 15s virtual watchdog while old cleanup remains pending.
+		for (let elapsed = 0; elapsed < 15_500; elapsed += 500) {
+			Atomics.wait(paceCell, 0, 0, 1);
+			const turn = Promise.withResolvers<void>();
+			setImmediate(turn.resolve);
+			await turn.promise;
+			vi.advanceTimersByTime(500);
+		}
+		expect(Date.now() - releaseStartedAt).toBeGreaterThanOrEqual(15_500);
+		expect(cleanupCompleted).toBe(false);
+
+		await driveFakeClock(Promise.all([child1.ensureOnDisk(), child2.ensureOnDisk(), child3.ensureOnDisk()]));
+		for (const name of ["child-1.jsonl", "child-2.jsonl", "child-3.jsonl"]) {
+			expect(await fs.readFile(path.join(canonicalSource, name), "utf8")).toContain('"type":"session"');
+		}
+
+		const duplicateChild1 = await driveFakeClock(
+			openChild("child-1.jsonl").then(
+				() => ({ ok: true as const }),
+				(error: unknown) => ({ ok: false as const, error: String(error) }),
+			),
+		);
+		expect(duplicateChild1.ok).toBe(false);
+		if (!duplicateChild1.ok) expect(duplicateChild1.error).toContain("Failed to acquire lock");
+
+		const activeMove = await driveFakeClock(
+			root.moveTo(cwdB, sessionDirB).then(
+				() => ({ ok: true as const }),
+				(error: unknown) => ({ ok: false as const, error: String(error) }),
+			),
+		);
+		expect(activeMove.ok).toBe(false);
+		if (!activeMove.ok) expect(activeMove.error).toMatch(/active native transcript/);
+
+		gateRmdirBarrier.resolve();
+		expect(await flushRealIoUntil(gateRmdirCompleted.promise, 1_000)).toBe(true);
+		expect(cleanupCompleted).toBe(true);
+		if (matchedGateRmdirPath) {
+			await expect(fs.lstat(matchedGateRmdirPath)).rejects.toThrow();
+		}
+
+		vi.restoreAllMocks();
+		vi.useRealTimers();
+		await Promise.all(openedManagers.splice(0).map(manager => manager.close()));
+		await root.moveTo(cwdB, sessionDirB);
+		const movedArtifacts = root.getArtifactsDir()!;
+		for (const name of ["child-1.jsonl", "child-2.jsonl", "child-3.jsonl"]) {
+			expect(await fs.readFile(path.join(movedArtifacts, name), "utf8")).toContain('"type":"session"');
+		}
+	} finally {
+		if (!gateRmdirStarted) {
+			gateRmdirEntered.resolve();
+			gateRmdirCompleted.resolve();
+		}
+		gateRmdirBarrier.resolve();
+		vi.restoreAllMocks();
+		vi.useRealTimers();
+		await Promise.allSettled([...pendingRmdirHooks, ...pendingOpens]);
+		await Promise.allSettled([...openedManagers.map(manager => manager.close()), root?.close()]);
+		dir.removeSync();
+	}
+}, 20_000);
