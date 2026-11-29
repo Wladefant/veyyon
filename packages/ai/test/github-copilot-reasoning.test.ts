@@ -62,6 +62,7 @@ describe("GitHub Copilot reasoning request construction", () => {
 		expect(payload.include).toContain("reasoning.encrypted_content");
 		expect(payload.reasoning).toEqual({ effort: "high", summary: "auto" });
 	});
+
 	it("defaults Copilot GPT-6.2 Sol to detailed summaries and preserves explicit choices", async () => {
 		const bundled = getBundledModel("github-copilot", "gpt-5.4");
 		const model = {
@@ -84,7 +85,6 @@ describe("GitHub Copilot reasoning request construction", () => {
 		};
 		expect(omittedPayload.reasoning).toEqual({ effort: "high" });
 	});
-
 
 	it("keeps thinking controls for Claude Opus 4.6 anthropic requests", async () => {
 		const model = getBundledModel("github-copilot", "claude-opus-4.6") as Model<"anthropic-messages">;
