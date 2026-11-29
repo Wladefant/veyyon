@@ -34,6 +34,13 @@ import {
 import type { AgentSessionEvent } from "../agent-session-types";
 import { hasReplayUnsafeOutput } from "../failed-turn";
 
+const PRIMARY_PROBE_DELAY_MS = 300_000;
+
+interface FallbackSwitchOptions {
+	pinFallback?: boolean;
+	usageLimited?: boolean;
+}
+
 /** What {@link RetryFallback} reads from the session's public surface. */
 export interface RetryFallbackSession {
 	readonly agent: Agent;
@@ -127,7 +134,10 @@ export class RetryFallback {
 		const cooldownMs =
 			retryAfterMs && retryAfterMs > 0
 				? retryAfterMs
-				: calculateRateLimitBackoffMs(parseRateLimitReason(errorMessage), "selector-suppression");
+				: calculateRateLimitBackoffMs(
+						parseRateLimitReason(errorMessage),
+						options?.scope === "session" ? "selector-suppression" : "credential-park",
+					);
 		const until = Date.now() + cooldownMs;
 		if (options?.scope === "session") {
 			const key = this.#session.modelRegistry.normalizeSuppressedSelector(currentSelector);
@@ -143,7 +153,7 @@ export class RetryFallback {
 		selector: RetryFallbackSelector,
 		candidate: Model,
 		currentSelector: string,
-		options?: { pinFallback?: boolean },
+		options?: FallbackSwitchOptions,
 	): Promise<void> {
 		// Capture the configured selector (auto-aware) so a fallback chain preserves
 		// `auto` instead of collapsing it to the level it resolved to this turn.
@@ -152,6 +162,10 @@ export class RetryFallback {
 		this.#switchModel(candidate);
 		this.#session.setThinkingLevel(nextThinkingLevel, false, "resolved");
 		if (!this.#activeFallback) {
+			if (!options?.usageLimited && !options?.pinFallback) {
+				const key = this.#session.modelRegistry.normalizeSuppressedSelector(currentSelector);
+				this.#sessionCooldowns.set(key, Date.now() + PRIMARY_PROBE_DELAY_MS);
+			}
 			this.#activeFallback = {
 				role,
 				originalSelector: currentSelector,
@@ -193,7 +207,7 @@ export class RetryFallback {
 		return (await registry.getApiKey(model, this.#session.sessionId)) ? model : undefined;
 	}
 
-	async tryChain(currentSelector: string, options?: { pinFallback?: boolean }): Promise<boolean> {
+	async tryChain(currentSelector: string, options?: FallbackSwitchOptions): Promise<boolean> {
 		const source = this.#source();
 		const role = this.#activeFallback?.role ?? resolveRetryFallbackKey(source, currentSelector);
 		if (!role) return false;
@@ -295,17 +309,14 @@ export class RetryFallback {
 		return true;
 	}
 
-	/** Restore the primary model a fallback replaced, once its cooldown has expired between retry sequences. */
+	/** Restore the primary at a turn boundary, once its cooldown has expired. */
 	async maybeRestorePrimary(): Promise<void> {
-		if (!this.#activeFallback) return;
-		if (this.#activeFallback.pinned) return;
+		const fallback = this.#activeFallback;
+		if (!fallback || fallback.pinned || this.#session.agent.state.isStreaming) return;
 		if (this.#revertPolicy() !== "cooldown-expiry") return;
 
-		const {
-			originalSelector: originalSelectorRaw,
-			originalThinkingLevel,
-			lastAppliedFallbackThinkingLevel,
-		} = this.#activeFallback;
+		const { originalSelector: originalSelectorRaw, originalThinkingLevel, lastAppliedFallbackThinkingLevel } =
+			fallback;
 		const originalSelector = parseRetryFallbackSelector(originalSelectorRaw, this.#session.modelRegistry);
 		if (!originalSelector) {
 			this.clear();
@@ -324,6 +335,8 @@ export class RetryFallback {
 		if (this.#isSuppressed(originalSelector)) return;
 
 		const primaryModel = await this.#usableModel(originalSelector);
+		// Credential resolution can yield to a new turn or an explicit model switch.
+		if (this.#activeFallback !== fallback || this.#session.agent.state.isStreaming) return;
 		if (!primaryModel) return;
 
 		const currentThinkingLevel = this.#session.configuredThinkingLevel();
