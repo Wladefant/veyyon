@@ -230,6 +230,7 @@ export interface Ports {
 	syncPlan(): Promise<SyncPlan | null>;
 	syncExisting(plan: SyncPlan): Promise<SyncExisting>;
 	openSync(plan: SyncPlan): Promise<string>;
+	upstreamFailure?: string;
 }
 
 export interface Outcome {
@@ -263,8 +264,9 @@ export async function run(ports: Ports, policy: PortPolicy, live: boolean): Prom
 	const rows = missing.map(c => firstPass(c, policy, forkPaths));
 	const from = data.state?.ompWatermark ?? fresh[0]?.sha ?? tip;
 
-	const plan = await ports.syncPlan();
-	let sync = "in step with origin/main";
+	const upstreamFailure = ports.upstreamFailure;
+	const plan = upstreamFailure ? null : await ports.syncPlan();
+	let sync = upstreamFailure ? `santhreal/veyyon unavailable; ${upstreamFailure}` : "in step with origin/main";
 	if (plan) {
 		const existing = await ports.syncExisting(plan);
 		sync = plan.conflicts.length
@@ -279,7 +281,6 @@ export async function run(ports: Ports, policy: PortPolicy, live: boolean): Prom
 			sync = `${plan.behind} commits behind; sync PR opened: ${url}`;
 		}
 	}
-
 	const out: Outcome = { rows: rows.length, digest: null, sync, watermark: data.state?.ompWatermark ?? "" };
 	if (!live) return { ...out, watermark: tip };
 	const body = renderDigest({
@@ -300,7 +301,12 @@ export async function run(ports: Ports, policy: PortPolicy, live: boolean): Prom
 }
 
 async function exec(cmd: string, args: string[], input?: string, okCodes: number[] = [0]) {
-	const child = execFileAsync(cmd, args, { maxBuffer: 1 << 30, timeout: 25 * 60_000, encoding: "utf8" });
+	const child = execFileAsync(cmd, args, {
+		maxBuffer: 1 << 30,
+		timeout: 25 * 60_000,
+		encoding: "utf8",
+		env: cmd === "git" ? { ...process.env, GIT_TERMINAL_PROMPT: "0" } : process.env,
+	});
 	if (input !== undefined) child.child.stdin?.end(input);
 	try {
 		return { stdout: (await child).stdout, code: 0 };
@@ -331,7 +337,7 @@ function parseFacts(log: string): Facts[] {
 		});
 }
 
-function gitPorts(issue: string): Ports {
+function gitPorts(issue: string, upstreamFailure: string | null = null): Ports {
 	const show = async (path: string) => {
 		try {
 			return await git(["show", path]);
@@ -339,7 +345,7 @@ function gitPorts(issue: string): Ports {
 			return null;
 		}
 	};
-	return {
+	const ports: Ports = {
 		async readData() {
 			await git(["fetch", "origin", `+refs/heads/${DATA_BRANCH}:refs/remotes/origin/${DATA_BRANCH}`]).catch(
 				() => "",
@@ -463,7 +469,9 @@ function gitPorts(issue: string): Ports {
 				body,
 			]);
 		},
+		upstreamFailure: upstreamFailure ?? undefined,
 	};
+	return ports;
 }
 
 async function main(argv: string[]): Promise<void> {
@@ -471,10 +479,24 @@ async function main(argv: string[]): Promise<void> {
 	const i = argv.indexOf("--issue");
 	const issue = i >= 0 ? argv[i + 1] : "107";
 	await git(["fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"]);
-	await git(["fetch", "upstream", "+refs/heads/main:refs/remotes/upstream/main"]);
+	const upstreamFailure = await git(["fetch", "upstream", "+refs/heads/main:refs/remotes/upstream/main"])
+		.then(() => null)
+		.catch(error => (error instanceof Error ? error.message : String(error)));
 	await git(["fetch", "omp", "--no-tags", "+refs/heads/main:refs/remotes/omp/main"]);
-	const out = await run(gitPorts(issue), loadPolicy(), live);
-	process.stdout.write(`${live ? "LIVE" : "DRY-RUN"} ${JSON.stringify(out, null, "\t")}\n`);
+	const cachedTip = upstreamFailure ? await git(["rev-parse", "--verify", "upstream/main"]).catch(() => null) : null;
+	const out = await run(gitPorts(issue, upstreamFailure), loadPolicy(), live);
+	process.stdout.write(
+		`${live ? "LIVE" : "DRY-RUN"} ${JSON.stringify(
+			{
+				...out,
+				santhreal: upstreamFailure
+					? { status: "upstream_unreachable", error: upstreamFailure, cachedTip }
+					: { status: "available" },
+			},
+			null,
+			"\t",
+		)}\n`,
+	);
 }
 
 if (import.meta.main) {
