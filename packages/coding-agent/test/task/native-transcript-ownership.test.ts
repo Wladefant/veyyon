@@ -555,22 +555,24 @@ it("bounds relocation-gate release while keeping queued opens and moves fenced u
 				openedManagers.push(manager);
 				return manager;
 			});
-			pendingOpens.push(opening);
+			pendingOpens.push(opening.catch(() => undefined));
 			return opening;
 		};
 
-		const wave1 = Promise.all([openChild("child-1.jsonl"), openChild("child-2.jsonl")]);
+		const wave1 = openChild("child-1.jsonl");
 		await driveFakeClock(gateRetireEntered.promise);
 
-		let wave2Opened = false;
-		const wave2Open = openChild("child-3.jsonl").then(manager => {
-			wave2Opened = true;
-			return manager;
-		});
-		const duplicateChild3 = openChild("child-3.jsonl").then(
-			() => ({ ok: true as const }),
-			(error: unknown) => ({ ok: false as const, error: String(error) }),
-		);
+		let wave2Count = 0;
+		const observeWave2 = (opening: Promise<SessionManager>) =>
+			opening.then(manager => {
+				wave2Count += 1;
+				return manager;
+			});
+		const child2Open = observeWave2(openChild("child-2.jsonl"));
+		const child3Contenders = Promise.allSettled([
+			observeWave2(openChild("child-3.jsonl")),
+			observeWave2(openChild("child-3.jsonl")),
+		]);
 		const duplicateChild1 = openChild("child-1.jsonl").then(
 			() => ({ ok: true as const }),
 			(error: unknown) => ({ ok: false as const, error: String(error) }),
@@ -578,21 +580,30 @@ it("bounds relocation-gate release while keeping queued opens and moves fenced u
 
 		const wave1Settled = await advanceFakeClockUntil(wave1, 2_500);
 		expect(wave1Settled).toBe(true);
-		const [child1, child2] = await driveFakeClock(wave1);
-		await Promise.all([driveFakeClock(child1.ensureOnDisk()), driveFakeClock(child2.ensureOnDisk())]);
+		const child1 = await driveFakeClock(wave1);
+		await driveFakeClock(child1.ensureOnDisk());
 
 		const duplicateActiveResult = await driveFakeClock(duplicateChild1);
 		expect(duplicateActiveResult.ok).toBe(false);
 		if (!duplicateActiveResult.ok) expect(duplicateActiveResult.error).toContain("Failed to acquire lock");
-		expect(wave2Opened).toBe(false);
+		expect(wave2Count).toBe(0);
 
 		gateRetireBarrier.resolve();
-		const [child3, duplicateQueuedResult] = await driveFakeClock(Promise.all([wave2Open, duplicateChild3]));
-		expect(wave2Opened).toBe(true);
-		await driveFakeClock(child3.ensureOnDisk());
-		expect(duplicateQueuedResult.ok).toBe(false);
-		if (!duplicateQueuedResult.ok) expect(duplicateQueuedResult.error).toContain("Failed to acquire lock");
-
+		const [child2, child3Settled] = await driveFakeClock(Promise.all([child2Open, child3Contenders]));
+		expect(wave2Count).toBe(2);
+		const child3Fulfilled = child3Settled.filter(
+			(result): result is PromiseFulfilledResult<SessionManager> => result.status === "fulfilled",
+		);
+		const child3Rejected = child3Settled.filter(
+			(result): result is PromiseRejectedResult => result.status === "rejected",
+		);
+		expect(child3Fulfilled).toHaveLength(1);
+		expect(child3Rejected).toHaveLength(1);
+		expect(String(child3Rejected[0]!.reason)).toContain("Failed to acquire lock");
+		await Promise.all([
+			driveFakeClock(child2.ensureOnDisk()),
+			driveFakeClock(child3Fulfilled[0]!.value.ensureOnDisk()),
+		]);
 		const activeMove = await driveFakeClock(
 			root.moveTo(cwdB, sessionDirB).then(
 				() => ({ ok: true as const }),
