@@ -46,8 +46,8 @@ import { sameMessageContent, sessionMessagePersistenceKey } from "../turn-persis
 import { parkUsageLimitedCredential } from "./provider-usage";
 import { RetryFallback, type RetryFallbackSession } from "./retry-fallback";
 
-// Match the exact socket-close error that the Codex transport emits.
-const CODEX_RETRYABLE_CLOSE = /^websocket closed \((?:1000|1006|1012)\)$/;
+// Match the exact close that the WebSocket transport emits.
+const WEBSOCKET_CLOSE = /^websocket closed \((\d+)\)$/;
 const PRIMARY_OUTAGE_WINDOW_MS = 60_000;
 const DNS_LOOKUP_FAILURE = /\bENOTFOUND[\s"']+([a-z0-9.-]+)/i;
 const CLOUD_CODE_DNS_HOSTS = [CLOUD_CODE_ENDPOINT, ...ANTIGRAVITY_ENDPOINTS].map(
@@ -736,6 +736,9 @@ export class RetryRuntime {
 		const chainEnabled = this.#fallback.chainEnabled;
 		const isUsageLimit = AIError.is(attempt.id, AIError.Flag.UsageLimit);
 		const status = attempt.message.errorStatus ?? AIError.status({ message: attempt.errorMessage });
+		const closeCode = WEBSOCKET_CLOSE.exec(attempt.errorMessage)?.[1];
+		const retryableClose = closeCode === "1000" || closeCode === "1006" || closeCode === "1012";
+		const authFailed = status === 401 || status === 403 || AIError.is(attempt.id, AIError.Flag.AuthFailed);
 		const primaryOutage =
 			allowModelFallback &&
 			chainEnabled &&
@@ -743,8 +746,9 @@ export class RetryRuntime {
 			!attempt.classifierRefusal &&
 			!attempt.options?.hardErrorFallback &&
 			!attempt.options?.fireworksFastFallback &&
+			(closeCode === undefined || retryableClose) &&
 			!isUsageLimit &&
-			!AIError.is(attempt.id, AIError.Flag.AuthFailed) &&
+			!authFailed &&
 			status !== 429 &&
 			parseRateLimitReason(attempt.errorMessage) !== "RATE_LIMIT_EXCEEDED" &&
 			(attempt.options?.knownEndpointDns || AIError.is(attempt.id, AIError.Flag.Transient));
@@ -790,7 +794,7 @@ export class RetryRuntime {
 			!attempt.classifierRefusal &&
 			!this.#retriedCodexClose &&
 			activeModel.api === "openai-codex-responses" &&
-			CODEX_RETRYABLE_CLOSE.test(attempt.errorMessage)
+			retryableClose
 		) {
 			// Do not cool down the model until it has had one chance to recover.
 			this.#retriedCodexClose = true;

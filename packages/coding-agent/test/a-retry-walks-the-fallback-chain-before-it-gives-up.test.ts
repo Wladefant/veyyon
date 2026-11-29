@@ -2564,18 +2564,20 @@ describe("AgentSession retry fallback", () => {
 				| { status: number; text?: string }
 				| undefined,
 			maxRetries = 1,
-			primary = requireBundledModel("anthropic", "claude-sonnet-4-5") as Model,
+			primary: Model = requireBundledModel("anthropic", "claude-sonnet-4-5"),
 		) {
 			let elapsed = 0;
+			let waitElapsed = 0;
 			const advance = (ms: number) => {
 				elapsed += ms;
 			};
 			vi.spyOn(Date, "now").mockImplementation(() => 1_700_000_000_000 + elapsed);
-			vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+			vi.spyOn(performance, "now").mockImplementation(() => elapsed + waitElapsed);
 			vi.spyOn(Math, "random").mockReturnValue(1);
 			vi.spyOn(scheduler, "wait").mockImplementation(async (delayMs = 0, options) => {
 				options?.signal?.throwIfAborted();
-				advance(delayMs);
+				// The 1 ms continuation defer is a scheduler tick, not provider backoff.
+				if (delayMs > 1) waitElapsed += delayMs;
 			});
 
 			const fallback = requireBundledModel("openai", "gpt-4o-mini");
@@ -2666,12 +2668,15 @@ describe("AgentSession retry fallback", () => {
 		});
 
 		it("switches to fallback at 60 seconds with primary retries still available", async () => {
-			const { prompt, primary, fallback, requests } = setup((isPrimary, call, advance) => {
-				if (!isPrimary) return undefined;
-				if (call === 2) advance(59_000);
-				if (call === 3) advance(970);
-				return call <= 3 ? "502 Bad Gateway" : undefined;
-			}, 10);
+			const { prompt, primary, fallback, requests } = setup(
+				(isPrimary, call, advance) => {
+					if (!isPrimary) return undefined;
+					if (call === 2) advance(59_000);
+					if (call === 3) advance(970);
+					return call <= 3 ? "502 Bad Gateway" : undefined;
+				},
+				10,
+			);
 			await prompt("Expire the outage window before exhausting the retry count");
 			expect(requests).toEqual([primary, primary, primary, fallback]);
 		});
