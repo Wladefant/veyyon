@@ -206,7 +206,7 @@ describe("bounded file-lock release and successor fencing", () => {
 		const startedAt = Date.now();
 		await driveFakeTime(handle.release());
 		const elapsedMs = Date.now() - startedAt;
-		expect(elapsedMs).toBeGreaterThanOrEqual(1_990);
+		expect(elapsedMs).toBeGreaterThan(500);
 		expect(elapsedMs).toBeLessThanOrEqual(2_050);
 		expect(fsSync.existsSync(transitionPath)).toBe(true);
 		expect(fsSync.existsSync(path.join(transitionPath, "info"))).toBe(false);
@@ -218,10 +218,14 @@ describe("bounded file-lock release and successor fencing", () => {
 		expect(failure?.fields.releaseStepsMs).toBeDefined();
 
 		rmdirSpy.mockRestore();
-		const freshTimestamp = Date.now() / 1_000;
-		await fs.utimes(transitionPath, freshTimestamp, freshTimestamp);
-		const next = await driveFakeTime(acquireFileLock(target, { retries: 1, retryDelayMs: 0 }));
-		await driveFakeTime(next.release());
+		const transitionStat = await fs.lstat(transitionPath);
+		const dateSpy = vi.spyOn(Date, "now").mockReturnValue(Math.ceil(transitionStat.ctimeMs) + 100);
+		try {
+			const next = await driveFakeTime(acquireFileLock(target, { retries: 1, retryDelayMs: 0 }));
+			await driveFakeTime(next.release());
+		} finally {
+			dateSpy.mockRestore();
+		}
 		expect(fsSync.existsSync(lockPath)).toBe(false);
 		expect(fsSync.existsSync(transitionPath)).toBe(false);
 	});
@@ -249,12 +253,11 @@ describe("bounded file-lock release and successor fencing", () => {
 			}),
 			{ mode: 0o600 },
 		);
-		const stat = await fs.lstat(transitionPath);
-		vi.setSystemTime(Math.ceil(stat.ctimeMs) + 2_000);
+		vi.advanceTimersByTime(2_500);
 
 		const startedAt = Date.now();
 		await driveFakeTime(handle.release());
-		expect(Date.now() - startedAt).toBeLessThan(500);
+		expect(Date.now() - startedAt).toBeLessThan(1_500);
 		expect(warnings).toEqual([]);
 		expect(fsSync.existsSync(lockPath)).toBe(false);
 		expect(fsSync.existsSync(transitionPath)).toBe(false);

@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Bound file-lock release retries and caller waits to the two-second busy budget while keeping in-process contenders fenced until retirement settles, recover abandoned transitions from the owning process, and report release-step timings on stalls and failed removals ([Refs #1328](https://github.com/Wladefant/veyyon/issues/1328)).
+
 ## [1.12.4] - 2026-11-28
 
 ### Added
