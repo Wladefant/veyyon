@@ -452,11 +452,7 @@ function createReleaseTrace(deadline: number): ReleaseTrace {
 	};
 }
 
-async function runReleaseStep<T>(
-	trace: ReleaseTrace | undefined,
-	step: ReleaseStep,
-	op: () => Promise<T>,
-): Promise<T> {
+async function runReleaseStep<T>(trace: ReleaseTrace | undefined, step: ReleaseStep, op: () => Promise<T>): Promise<T> {
 	if (!trace) return op();
 	const previousStep = trace.step;
 	const previousStartedAt = trace.stepStartedAt;
@@ -619,11 +615,7 @@ function removeObservedDirectorySync(directoryPath: string, expected: LockObserv
 	assertParentIdentitySync(directoryPath, parentIdentity);
 }
 
-async function restoreTransition(
-	lockPath: string,
-	expected: LockObservation,
-	deadline?: number,
-): Promise<boolean> {
+async function restoreTransition(lockPath: string, expected: LockObservation, deadline?: number): Promise<boolean> {
 	const transitionPath = getTransitionPath(lockPath);
 	const parentIdentity = await inspectParent(lockPath);
 	for (let attempt = 0; attempt < RESTORE_ATTEMPTS; attempt++) {
@@ -760,9 +752,7 @@ async function retireObservedLock(
 			const remainingMs = deadline - Date.now();
 			await runReleaseStep(trace, "retry-delay", () => sleepMs(Math.min(RELEASE_BUSY_DELAY_MS, remainingMs)));
 			const verifyStartedAt = Date.now();
-			const refreshed = await runReleaseStep(trace, "verify-transition", () =>
-				inspectLockDirectory(transitionPath),
-			);
+			const refreshed = await runReleaseStep(trace, "verify-transition", () => inspectLockDirectory(transitionPath));
 			if (refreshed === null) {
 				if (trace) trace.claimedTransition = undefined;
 				return "removed";
@@ -1160,12 +1150,7 @@ function reportLostLockOwnership(lockPath: string, expectedToken: string, actual
 	);
 }
 
-function reportFailedRelease(
-	lockPath: string,
-	token: string | undefined,
-	error: unknown,
-	trace?: ReleaseTrace,
-): void {
+function reportFailedRelease(lockPath: string, token: string | undefined, error: unknown, trace?: ReleaseTrace): void {
 	if (isEnoent(error)) return;
 	if (token !== undefined) abandonedOwnTokens.add(token);
 	const diag = trace ? snapshotReleaseDiagnostics(trace) : undefined;
@@ -1290,13 +1275,7 @@ function releaseLockSync(lockPath: string, expected: LockLease | string): void {
 		let accessError: unknown;
 		for (;;) {
 			trace.attempts += 1;
-			const result = retireObservedLockSync(
-				lockPath,
-				observation,
-				{ kind: "owner", lease },
-				trace.deadline,
-				trace,
-			);
+			const result = retireObservedLockSync(lockPath, observation, { kind: "owner", lease }, trace.deadline, trace);
 			if (result === "removed") return;
 			if (result === "changed" || result === "not-authorized") {
 				const actual = runReleaseStepSync(trace, "inspect-lock", () => readLockInfoSync(lockPath));
