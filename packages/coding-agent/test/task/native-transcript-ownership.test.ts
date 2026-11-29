@@ -466,3 +466,156 @@ test.each([false, true])(
 	},
 	20_000,
 );
+
+it("bounds relocation-gate release while keeping queued opens and moves fenced until retirement finishes", async () => {
+	const dir = TempDir.createSync("native-transcript-delayed-release-");
+	const cwdA = dir.join("cwd-a");
+	const cwdB = dir.join("cwd-b");
+	const sessionDirA = dir.join("sessions-a");
+	const sessionDirB = dir.join("sessions-b");
+	const paceCell = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+	const driveFakeClock = async <T>(work: Promise<T>): Promise<T> => {
+		let settled = false;
+		const outcome = work.then(
+			value => ({ ok: true as const, value }),
+			(error: unknown) => ({ ok: false as const, error }),
+		);
+		void outcome.then(() => {
+			settled = true;
+		});
+		for (let step = 0; !settled; step++) {
+			if (step === 10_000) throw new Error("work did not settle within fake clock budget");
+			Atomics.wait(paceCell, 0, 0, 0.1);
+			const turn = Promise.withResolvers<void>();
+			setImmediate(turn.resolve);
+			await turn.promise;
+			if (!settled) vi.advanceTimersByTime(10);
+		}
+		const result = await outcome;
+		if (!result.ok) throw result.error;
+		return result.value;
+	};
+
+	let root: SessionManager | undefined;
+	const openedManagers: SessionManager[] = [];
+	const gateRetireEntered = Promise.withResolvers<void>();
+	const gateRetireBarrier = Promise.withResolvers<void>();
+	const pendingOpens: Promise<unknown>[] = [];
+	try {
+		await fs.mkdir(cwdA, { recursive: true });
+		await fs.mkdir(cwdB, { recursive: true });
+		root = SessionManager.create(cwdA, sessionDirA);
+		await root.ensureOnDisk();
+		const source = root.getArtifactsDir()!;
+		await fs.mkdir(source, { recursive: true });
+		const canonicalSource = await fs.realpath(source);
+		const gateLockPath = `${canonicalSource}.native-relocation.lock`;
+		const gateTransitionPath = `${gateLockPath}.transition`;
+
+		vi.useFakeTimers();
+		const advanceFakeClockUntil = async (work: Promise<unknown>, maxFakeMs: number): Promise<boolean> => {
+			let settled = false;
+			void work.then(
+				() => {
+					settled = true;
+				},
+				() => {
+					settled = true;
+				},
+			);
+			const maxSteps = Math.ceil(maxFakeMs / 10);
+			for (let step = 0; step < maxSteps && !settled; step++) {
+				Atomics.wait(paceCell, 0, 0, 0.1);
+				const turn = Promise.withResolvers<void>();
+				setImmediate(turn.resolve);
+				await turn.promise;
+				if (!settled) vi.advanceTimersByTime(10);
+			}
+			return settled;
+		};
+
+		const realRename = fs.rename;
+		let delayedOnce = false;
+		spyOn(fs, "rename").mockImplementation(async (from, to) => {
+			if (!delayedOnce && String(from) === gateLockPath && String(to) === gateTransitionPath) {
+				delayedOnce = true;
+				gateRetireEntered.resolve();
+				await gateRetireBarrier.promise;
+			}
+			return realRename(from, to);
+		});
+
+		const openChild = (name: string) => {
+			const opening = SessionManager.open(path.join(canonicalSource, name), undefined, undefined, {
+				initialCwd: cwdA,
+				suppressBreadcrumb: true,
+				exclusiveOwner: true,
+				requireNew: true,
+			}).then(manager => {
+				openedManagers.push(manager);
+				return manager;
+			});
+			pendingOpens.push(opening);
+			return opening;
+		};
+
+		const wave1 = Promise.all([openChild("child-1.jsonl"), openChild("child-2.jsonl")]);
+		await driveFakeClock(gateRetireEntered.promise);
+
+		let wave2Opened = false;
+		const wave2Open = openChild("child-3.jsonl").then(manager => {
+			wave2Opened = true;
+			return manager;
+		});
+		const duplicateChild3 = openChild("child-3.jsonl").then(
+			() => ({ ok: true as const }),
+			(error: unknown) => ({ ok: false as const, error: String(error) }),
+		);
+		const duplicateChild1 = openChild("child-1.jsonl").then(
+			() => ({ ok: true as const }),
+			(error: unknown) => ({ ok: false as const, error: String(error) }),
+		);
+
+		const wave1Settled = await advanceFakeClockUntil(wave1, 2_500);
+		expect(wave1Settled).toBe(true);
+		const [child1, child2] = await driveFakeClock(wave1);
+		await Promise.all([driveFakeClock(child1.ensureOnDisk()), driveFakeClock(child2.ensureOnDisk())]);
+
+		const duplicateActiveResult = await driveFakeClock(duplicateChild1);
+		expect(duplicateActiveResult.ok).toBe(false);
+		if (!duplicateActiveResult.ok) expect(duplicateActiveResult.error).toContain("Failed to acquire lock");
+		expect(wave2Opened).toBe(false);
+
+		gateRetireBarrier.resolve();
+		const [child3, duplicateQueuedResult] = await driveFakeClock(Promise.all([wave2Open, duplicateChild3]));
+		expect(wave2Opened).toBe(true);
+		await driveFakeClock(child3.ensureOnDisk());
+		expect(duplicateQueuedResult.ok).toBe(false);
+		if (!duplicateQueuedResult.ok) expect(duplicateQueuedResult.error).toContain("Failed to acquire lock");
+
+		const activeMove = await driveFakeClock(
+			root.moveTo(cwdB, sessionDirB).then(
+				() => ({ ok: true as const }),
+				(error: unknown) => ({ ok: false as const, error: String(error) }),
+			),
+		);
+		expect(activeMove.ok).toBe(false);
+		if (!activeMove.ok) expect(activeMove.error).toMatch(/active native transcript/);
+
+		vi.restoreAllMocks();
+		vi.useRealTimers();
+		await Promise.all(openedManagers.splice(0).map(manager => manager.close()));
+		await root.moveTo(cwdB, sessionDirB);
+		const movedArtifacts = root.getArtifactsDir()!;
+		for (const name of ["child-1.jsonl", "child-2.jsonl", "child-3.jsonl"]) {
+			expect(await fs.readFile(path.join(movedArtifacts, name), "utf8")).toContain('"type":"session"');
+		}
+	} finally {
+		gateRetireBarrier.resolve();
+		vi.restoreAllMocks();
+		vi.useRealTimers();
+		await Promise.allSettled(pendingOpens);
+		await Promise.allSettled([...openedManagers.map(manager => manager.close()), root?.close()]);
+		dir.removeSync();
+	}
+}, 20_000);
