@@ -743,13 +743,18 @@ async function detachClaimedTransition(
 	retirement: ReleaseRetirement,
 	deadline: number | undefined,
 	trace: ReleaseTrace,
-): Promise<"detached" | "removed" | "changed" | { accessError: unknown }> {
+): Promise<"detached" | "removed" | "changed" | "abandoned" | { accessError: unknown }> {
 	let lastStepBudgetMs = RELEASE_BUSY_DELAY_MS;
 	for (;;) {
 		const stepStartedAt = Date.now();
 		try {
-			await runReleaseStep(trace, "detach-transition", async () => {
+			const detached = await runReleaseStep(trace, "detach-transition", async () => {
+				retirement.beginClaimVerification();
+				if (retirement.isAbandoned()) return false;
 				await assertParentIdentity(lockPath, parentIdentity);
+				if (retirement.isAbandoned()) return false;
+				// Fence again before the shared rename. No await separates this check from the mutation.
+				retirement.state = "claimed";
 				retirement.pendingDetach = claimed.directoryIdentity;
 				try {
 					await fs.rename(transitionPath, retirement.directory);
@@ -757,9 +762,11 @@ async function detachClaimedTransition(
 				} finally {
 					retirement.pendingDetach = undefined;
 				}
+				return true;
 			});
-			return "detached";
+			return detached ? "detached" : "abandoned";
 		} catch (error) {
+			if (retirement.isAbandoned()) return "abandoned";
 			if (retirement.detached) return "detached";
 			if (isEnoent(error)) {
 				const detached = await inspectLockDirectory(retirement.directory).catch(() => null);
@@ -849,8 +856,7 @@ async function retireObservedLock(
 	}
 	if (trace && authorization.kind === "owner") {
 		trace.claimedTransition = claimed.directoryIdentity;
-		// The verified owner keeps the shared transition fenced until this rename.
-		// After it commits, every pending mutation targets a path no successor uses.
+		// Fence the shared rename. Once it commits, cleanup only touches the private slot.
 		if (retirement) {
 			const detachResult = await detachClaimedTransition(
 				lockPath,
