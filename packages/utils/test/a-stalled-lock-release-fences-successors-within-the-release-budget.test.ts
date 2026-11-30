@@ -580,4 +580,72 @@ describe("bounded file-lock release and successor fencing", () => {
 			if (releasePromise !== undefined) await driveFakeTime(releasePromise.catch(() => {}));
 		}
 	});
+
+	test("hands off a stalled post-claim verification without a late shared rename", async () => {
+		installFakeTime();
+		const target = await mkTarget("stalled-post-claim-probe");
+		const lockPath = getLockPath(target);
+		const transitionPath = getTransitionPath(lockPath);
+		const holder = await driveFakeTime(acquireFileLock(target));
+		const probeEntered = Promise.withResolvers<void>();
+		const probeBarrier = Promise.withResolvers<void>();
+		const oldSlotRemoved = Promise.withResolvers<void>();
+		const realOpen = fs.open;
+		const realRename = fs.rename;
+		const realRmdir = fs.rmdir;
+		let stalled = false;
+		let lateSharedRename = false;
+		let resumed = false;
+		spyOn(fs, "open").mockImplementation(async (...args) => {
+			const file = await realOpen(...args);
+			if (!stalled && String(args[0]) === path.join(transitionPath, "info")) {
+				stalled = true;
+				const close = file.close.bind(file);
+				spyOn(file, "close").mockImplementation(async () => {
+					// Keep the completed observation pending without holding a file open.
+					await close();
+					probeEntered.resolve();
+					await probeBarrier.promise;
+				});
+			}
+			return file;
+		});
+		spyOn(fs, "rename").mockImplementation(async (from, to) => {
+			if (resumed && (String(from) === transitionPath || String(from) === lockPath)) lateSharedRename = true;
+			return realRename(from, to);
+		});
+		spyOn(fs, "rmdir").mockImplementation(async dirPath => {
+			try {
+				await realRmdir(dirPath);
+			} finally {
+				if (String(dirPath).startsWith(`${lockPath}.retired-`)) oldSlotRemoved.resolve();
+			}
+		});
+
+		const release = holder.release();
+		let successor: FileLockHandle | undefined;
+		try {
+			await driveFakeTime(probeEntered.promise);
+			expect(fsSync.existsSync(lockPath)).toBe(false);
+			expect(fsSync.existsSync(transitionPath)).toBe(true);
+
+			const waiting = acquireFileLock(target, { queueWaitMs: 15_000 });
+			await driveFakeTime(release);
+			successor = await driveFakeTime(waiting);
+			const successorInfo = await readLockInfo(lockPath);
+			expect(successorInfo).not.toBeNull();
+			vi.advanceTimersByTime(15_000);
+
+			resumed = true;
+			probeBarrier.resolve();
+			await driveFakeTime(oldSlotRemoved.promise);
+			expect(lateSharedRename).toBe(false);
+			expect(await readLockInfo(lockPath)).toEqual(successorInfo);
+			expect(fsSync.existsSync(transitionPath)).toBe(false);
+		} finally {
+			probeBarrier.resolve();
+			await driveFakeTime(oldSlotRemoved.promise);
+			if (successor) await driveFakeTime(successor.release());
+		}
+	});
 });
