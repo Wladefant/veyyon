@@ -437,11 +437,19 @@ interface ReleaseDiagnostics {
 	stepMs: ReleaseStepTotals;
 }
 
-type RetirementState = "pre-rename" | "claiming" | "claimed" | "settling" | "detached" | "abandoned-pre-rename";
+type RetirementState =
+	| "pre-rename"
+	| "claiming"
+	| "verifying-claim"
+	| "claimed"
+	| "settling"
+	| "detached"
+	| "abandoned";
 
 interface ReleaseRetirement {
 	readonly slot: string;
 	readonly directory: string;
+	readonly beginClaimVerification: () => void;
 	readonly markDetached: () => void;
 	readonly isAbandoned: () => boolean;
 	state: RetirementState;
@@ -816,7 +824,7 @@ async function retireObservedLock(
 				if (retirement) retirement.state = "pre-rename";
 				throw error;
 			}
-			if (retirement) retirement.state = "claimed";
+			retirement?.beginClaimVerification();
 			return observedParent;
 		});
 	} catch (error) {
@@ -826,11 +834,14 @@ async function retireObservedLock(
 		if (isWindowsRetirementAccessConflict(error)) return { accessError: error };
 		throw error;
 	}
-	if (parentIdentity === null) return "abandoned";
+	if (parentIdentity === null || retirement?.isAbandoned()) return "abandoned";
 	const claimed = await runReleaseStep(trace, "verify-transition", async () => {
 		await assertParentIdentity(lockPath, parentIdentity);
+		if (retirement?.isAbandoned()) return null;
 		return inspectLockDirectory(transitionPath);
 	});
+	if (retirement?.isAbandoned()) return "abandoned";
+	if (retirement) retirement.state = "claimed";
 	if (claimed === null) return "changed";
 	if (!sameObservationIdentity(claimed, expected) || !removalIsAuthorized(claimed, authorization)) {
 		await runReleaseStep(trace, "restore-transition", () => restoreTransition(lockPath, claimed, deadline));
@@ -1513,18 +1524,34 @@ function startFencedRelease(
 		onSettled();
 	};
 	const slot = getRetirementSlot(lockPath, lease.token);
+	const abandonIfExpired = () => {
+		if (!trace.budgetExpired || (retirement.state !== "pre-rename" && retirement.state !== "verifying-claim")) {
+			return false;
+		}
+		// Only the original token is known here. A successor must verify the on-disk
+		// owner before reaping; the abandoned continuation must not mutate either path.
+		retirement.state = "abandoned";
+		reportFailedRelease(lockPath, lease.token, releaseBusyError(trace.lastAccessError, trace), trace);
+		handOff();
+		return true;
+	};
 	const retirement: ReleaseRetirement = {
 		slot,
 		directory: path.join(slot, "lease"),
 		state: "pre-rename",
 		detached: false,
+		beginClaimVerification() {
+			retirement.state = "verifying-claim";
+			// The budget may have expired while the claim rename was still pending.
+			abandonIfExpired();
+		},
 		markDetached() {
 			retirement.detached = true;
 			retirement.state = "detached";
 			if (trace.budgetExpired) handOff();
 		},
 		isAbandoned() {
-			return retirement.state === "abandoned-pre-rename";
+			return retirement.state === "abandoned";
 		},
 	};
 	trace.retirement = retirement;
@@ -1533,11 +1560,7 @@ function startFencedRelease(
 		callerBudget.resolve();
 		if (retirement.detached) {
 			handOff();
-		} else if (retirement.state === "pre-rename") {
-			retirement.state = "abandoned-pre-rename";
-			reportFailedRelease(lockPath, lease.token, releaseBusyError(trace.lastAccessError, trace), trace);
-			handOff();
-		} else if (retirement.pendingDetach) {
+		} else if (!abandonIfExpired() && retirement.pendingDetach) {
 			// The rename can be visible before its promise settles. Only the claimed
 			// inode at this private destination proves the shared mutation committed.
 			const expected = retirement.pendingDetach;

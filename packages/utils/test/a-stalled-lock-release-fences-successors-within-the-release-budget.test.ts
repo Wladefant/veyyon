@@ -7,8 +7,8 @@
  * Class closed: `handle.release()` settles within the 2s release budget, one deadline governs
  * retirement and transition work, in-process contenders (`acquireFileLock`, `tryWithFileLock`, and
  * sync liveness checks) stay fenced while shared lifecycle renames are unresolved, verified owner
- * releases detach into lease-scoped retirement slots so slow post-detach cleanup or pre-rename
- * probes cannot stall queued successors past the native gate wait or touch a successor's lease,
+ * releases detach into lease-scoped retirement slots so slow post-detach cleanup or read-only
+ * claim probes cannot stall queued successors past the native gate wait or touch a successor's lease,
  * abandoned transitions from this process recover without waiting out the grace window, and
  * stall/failure diagnostics report per-step release timings across `RELEASE_STEPS`.
  * Gap: a lock held or actively mutated by another live OS process remains exclusive until that
