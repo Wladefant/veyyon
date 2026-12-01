@@ -581,7 +581,7 @@ describe("bounded file-lock release and successor fencing", () => {
 		}
 	});
 
-	test.each(["post-claim verification", "pre-detach parent check"])(
+	test.each(["post-claim verification", "pre-detach parent check", "detach retry read", "busy claim recovery read"])(
 		"hands off a stalled %s without a late shared rename",
 		async probe => {
 			installFakeTime();
@@ -589,6 +589,7 @@ describe("bounded file-lock release and successor fencing", () => {
 			const lockPath = getLockPath(target);
 			const transitionPath = getTransitionPath(lockPath);
 			const holder = await driveFakeTime(acquireFileLock(target));
+			setPlatform("win32");
 			const probeEntered = Promise.withResolvers<void>();
 			const probeBarrier = Promise.withResolvers<void>();
 			const oldSlotRemoved = Promise.withResolvers<void>();
@@ -597,6 +598,7 @@ describe("bounded file-lock release and successor fencing", () => {
 			let claimRenamed = false;
 			let lateSharedRename = false;
 			let resumed = false;
+			let rejectedRename = false;
 			if (probe === "pre-detach parent check") {
 				const realLstat = fs.lstat;
 				const parentPath = path.dirname(lockPath);
@@ -609,6 +611,18 @@ describe("bounded file-lock release and successor fencing", () => {
 						await probeBarrier.promise;
 					}
 					return stat;
+				};
+				spyOn(fs, "lstat").mockImplementation(observeLstat as typeof realLstat);
+			} else if (probe === "detach retry read" || probe === "busy claim recovery read") {
+				const realLstat = fs.lstat;
+				let stalled = false;
+				const observeLstat = async (...args: Parameters<typeof realLstat>) => {
+					if (rejectedRename && !stalled && String(args[0]) === transitionPath) {
+						stalled = true;
+						probeEntered.resolve();
+						await probeBarrier.promise;
+					}
+					return realLstat(...args);
 				};
 				spyOn(fs, "lstat").mockImplementation(observeLstat as typeof realLstat);
 			} else {
@@ -631,6 +645,14 @@ describe("bounded file-lock release and successor fencing", () => {
 			}
 			spyOn(fs, "rename").mockImplementation(async (from, to) => {
 				if (resumed && (String(from) === transitionPath || String(from) === lockPath)) lateSharedRename = true;
+				if (!rejectedRename) {
+					const busyClaim = probe === "busy claim recovery read" && String(from) === lockPath;
+					const busyDetach = probe === "detach retry read" && String(from) === transitionPath;
+					if (busyClaim || busyDetach) {
+						rejectedRename = true;
+						throw windowsSharingError("rename", "EACCES");
+					}
+				}
 				await realRename(from, to);
 				if (String(from) === lockPath && String(to) === transitionPath) claimRenamed = true;
 			});
@@ -646,8 +668,8 @@ describe("bounded file-lock release and successor fencing", () => {
 			let successor: FileLockHandle | undefined;
 			try {
 				await driveFakeTime(probeEntered.promise);
-				expect(fsSync.existsSync(lockPath)).toBe(false);
-				expect(fsSync.existsSync(transitionPath)).toBe(true);
+				expect(fsSync.existsSync(lockPath)).toBe(probe === "busy claim recovery read");
+				expect(fsSync.existsSync(transitionPath)).toBe(probe !== "busy claim recovery read");
 
 				const waiting = acquireFileLock(target, { queueWaitMs: 15_000 });
 				await driveFakeTime(release);

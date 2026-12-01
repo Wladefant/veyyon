@@ -6,7 +6,7 @@
 
 ### Fixed
 
-- Bound file-lock release retries and caller waits to two seconds. Let queued contenders recover when a read-only claim probe stalls before or after the rename. Keep contenders fenced during pending shared renames, and use lease-scoped slots so later cleanup cannot touch a successor's lock. Report release-step timings when a wait stalls or removal fails ([Refs #1328](https://github.com/Wladefant/veyyon/issues/1328)).
+- Bound file-lock release retries and caller waits to two seconds. Let queued contenders recover when a read-only release probe stalls, including during Windows sharing-error recovery. Keep contenders fenced during pending shared mutations, and use lease-scoped slots so later cleanup cannot touch a successor's lock. Report release-step timings when a wait stalls or removal fails ([Refs #1328](https://github.com/Wladefant/veyyon/issues/1328)).
 
 ## [1.12.4] - 2026-11-28
 
