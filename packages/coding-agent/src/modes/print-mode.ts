@@ -57,6 +57,17 @@ function stripProviderPayload<T extends AgentMessage>(message: T): T {
 	return rest as T;
 }
 
+/**
+ * `--account N` selects the Nth stored OAuth account (1-based) through
+ * `listOAuthAccounts`. Report that ordinal, never the storage row id.
+ */
+function oauthAccountOrdinal(session: AgentSession, provider: string, credentialId: string): number | undefined {
+	const account = session.modelRegistry.authStorage
+		.listOAuthAccounts(provider)
+		.find(candidate => String(candidate.credentialId) === credentialId);
+	return account === undefined ? undefined : account.position + 1;
+}
+
 /** Named so a failed redaction says which sink refused to emit. */
 const JSON_OUTPUT_BOUNDARY = "print mode --mode json output";
 
@@ -360,7 +371,9 @@ async function runPrintModeCore(session: PrintModeSession, options: PrintModeOpt
 			!isSilentAbort(finalAssistant)
 		) {
 			const { provider, model, errorStatus, usage } = finalAssistant;
-			const account = usage.credentialId === undefined ? "" : `account #${usage.credentialId}, `;
+			const ordinal =
+				usage.credentialId === undefined ? undefined : oauthAccountOrdinal(session, provider, usage.credentialId);
+			const account = ordinal === undefined ? "" : `account #${ordinal}, `;
 			const source = errorStatus === undefined ? "" : `${provider}/${model} (${account}HTTP ${errorStatus}): `;
 			const errorLine = sanitizeText(source + (finalAssistant.errorMessage || `Request ${finalAssistant.stopReason}`));
 			// Flush before this hard exit — it bypasses the awaited postmortem.quit()
