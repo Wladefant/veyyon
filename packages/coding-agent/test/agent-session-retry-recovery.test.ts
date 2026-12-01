@@ -286,6 +286,8 @@ describe("AgentSession retry recovery", () => {
 			modelRegistry,
 			settings: Settings.isolated({
 				"compaction.enabled": false,
+				// Exercise the fallback's setup deadline, not the primary's retry budget.
+				"retry.perProvider": { anthropic: { maxRetries: 0 } },
 				"retry.fallbackChains": { "anthropic/*": [`${codex.provider}/${codex.id}`, `${next.provider}/${next.id}`] },
 			}),
 		});
