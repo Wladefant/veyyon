@@ -11,6 +11,7 @@ import { scheduler } from "node:timers/promises";
 import { isProviderRefusalMessage } from "@veyyon/agent-core/replay-policy";
 import type { AssistantMessage, AssistantRetryRecovery, Model } from "@veyyon/ai";
 import * as AIError from "@veyyon/ai/error";
+import { parseRateLimitReason } from "@veyyon/ai/error/rate-limit";
 import { ANTHROPIC_API_ENDPOINT, ANTIGRAVITY_ENDPOINTS, CLOUD_CODE_ENDPOINT } from "@veyyon/catalog/provider-endpoints";
 import type { OperatorNotices } from "@veyyon/kernel/session/operator-notices";
 import {
@@ -45,10 +46,10 @@ import { sameMessageContent, sessionMessagePersistenceKey } from "../turn-persis
 import { parkUsageLimitedCredential } from "./provider-usage";
 import { RetryFallback, type RetryFallbackSession } from "./retry-fallback";
 
-// Match the exact socket-close error that the Codex transport emits.
-const CODEX_RETRYABLE_CLOSE = /^websocket closed \((?:1000|1006|1012)\)$/;
+// Match the exact close that the WebSocket transport emits.
+const WEBSOCKET_CLOSE = /^websocket closed \((\d+)\)$/;
+const PRIMARY_OUTAGE_WINDOW_MS = 60_000;
 const DNS_LOOKUP_FAILURE = /\bENOTFOUND[\s"']+([a-z0-9.-]+)/i;
-const ANTHROPIC_DNS_HOST = new URL(ANTHROPIC_API_ENDPOINT).hostname;
 const CLOUD_CODE_DNS_HOSTS = [CLOUD_CODE_ENDPOINT, ...ANTIGRAVITY_ENDPOINTS].map(
 	endpoint => new URL(endpoint).hostname,
 );
@@ -58,14 +59,9 @@ function isKnownEndpointDnsFailure(message: AssistantMessage, model: Model): boo
 	const host = DNS_LOOKUP_FAILURE.exec(text)?.[1]?.toLowerCase();
 	if (!host) return false;
 	const status = message.errorStatus ?? AIError.status({ message: text });
-	if (model.api === "anthropic-messages") {
-		return (
-			status === undefined &&
-			host === ANTHROPIC_DNS_HOST &&
-			URL.parse(model.baseUrl || ANTHROPIC_API_ENDPOINT)?.origin === ANTHROPIC_API_ENDPOINT
-		);
-	}
-	// The Cloud Code Assist sidecar reports the upstream lookup failure in an HTTP 502.
+	const baseUrl = model.baseUrl || (model.api === "anthropic-messages" ? ANTHROPIC_API_ENDPOINT : "");
+	if (status === undefined && host === URL.parse(baseUrl)?.hostname) return true;
+	// The Cloud Code Assist sidecar can wrap the upstream lookup failure in a 502.
 	return (
 		(model.provider === "google-antigravity" || model.provider === "google-gemini-cli") &&
 		(status === undefined || status === 502) &&
@@ -140,6 +136,7 @@ export class RetryRuntime {
 	readonly #host: RetryHost;
 	#abortController: AbortController | undefined = undefined;
 	#attempt = 0;
+	#primaryOutageDeadline: number | undefined;
 	#retriedCodexClose = false;
 	readonly #retriedDnsSelectors = new Set<string>();
 	/** Continuations spent on transport deaths inside an unreplayable tool batch;
@@ -188,6 +185,7 @@ export class RetryRuntime {
 		// provider that dies every attempt.
 		this.#batchContinues = 0;
 		this.#retriedCodexClose = false;
+		this.#primaryOutageDeadline = undefined;
 		this.#retriedDnsSelectors.clear();
 	}
 
@@ -200,7 +198,7 @@ export class RetryRuntime {
 		const activeModel = this.#session.model;
 		const trace: string[] = [];
 		const sameApi = !activeModel || message.api === activeModel.api;
-		const id = sameApi
+		let id = sameApi
 			? AIError.classifyMessage(message, trace)
 			: AIError.classifyMessage(
 					{
@@ -211,6 +209,13 @@ export class RetryRuntime {
 					},
 					trace,
 				);
+		const bareServerError = !message.errorMessage && id >= 500 && id < 600;
+		// A numeric id means no classifier flag took precedence over the gateway status.
+		const unclassifiedBadGateway = id === 502 && message.errorStatus === 502;
+		if (bareServerError || unclassifiedBadGateway) {
+			trace.push(bareServerError ? "bare-server-error" : "structured-bad-gateway");
+			id = AIError.create(AIError.Flag.Transient);
+		}
 		// The rules that decided it, not only what it decided: a retry nobody expected, or a failure
 		// that surfaced when a retry was due, is diagnosed from this line instead of by re-running the
 		// classifier's conditions by hand against the provider's sentence.
@@ -292,11 +297,10 @@ export class RetryRuntime {
 		if (AIError.isContextOverflow(message, contextWindow)) return false;
 
 		if (isProviderRefusalMessage(message)) return true;
-		return AIError.retriable(id, {
-			replayUnsafe:
-				!this.#canRestartSocketResetDraft(message) &&
-				hasReplayUnsafeOutput(message, this.#session.agent.state.messages),
-		});
+		const replayUnsafe =
+			!this.#canRestartSocketResetDraft(message) &&
+			hasReplayUnsafeOutput(message, this.#session.agent.state.messages);
+		return AIError.retriable(id, { replayUnsafe });
 	}
 
 	/**
@@ -397,20 +401,15 @@ export class RetryRuntime {
 
 	/** Forget the active fallback: an explicit model change supersedes it. */
 	clearActiveFallback(): void {
+		this.#primaryOutageDeadline = undefined;
 		this.#fallback.clear();
 	}
 
 	/** Restore the primary model a fallback replaced, once its cooldown has expired between retry sequences. */
 	async maybeRestoreFallbackPrimary(): Promise<void> {
-		// Restoring the primary means "the fallback is no longer needed", which is
-		// only ever true between retry sequences, never inside one. The cooldown
-		// that guards this is shorter than a retry budget takes to burn
-		// (SERVER_ERROR suppresses for 20s; ten retries capped at
-		// RETRY_BACKOFF_MAX_DELAY_MS run ~55s), so without this check the primary
-		// came back mid-sequence, the next failure hopped away again on a budget
-		// freshly reset to 1, and the pair cycled for as long as the fault lasted.
-		// Every lap re-sent the whole prompt at full input rate.
-		if (this.#attempt > 0) return;
+		// An expired cooldown can start a new turn on the primary, but must not
+		// restart the same failing turn on a fresh retry budget.
+		if (this.#attempt > 0 || this.#batchContinues > 0) return;
 		await this.#fallback.maybeRestorePrimary();
 	}
 
@@ -736,39 +735,75 @@ export class RetryRuntime {
 		const activeModel = this.#session.model;
 		if (!activeModel) return;
 		const currentSelector = formatRetryFallbackSelector(activeModel, this.#session.thinkingLevel);
-		if (
-			attempt.options?.knownEndpointDns &&
-			!attempt.budgetExhausted &&
-			!this.#retriedDnsSelectors.has(currentSelector)
-		) {
-			const delayMs = Math.max(1, attempt.delayMs, attempt.parsedRetryAfterMs ?? 0);
-			if (maxDelayMs <= 0 || delayMs <= maxDelayMs) {
+		const allowModelFallback = attempt.options?.allowModelFallback !== false;
+		const chainEnabled = this.#fallback.chainEnabled;
+		const isUsageLimit = AIError.is(attempt.id, AIError.Flag.UsageLimit);
+		const status = attempt.message.errorStatus ?? AIError.status({ message: attempt.errorMessage });
+		const closeCode = WEBSOCKET_CLOSE.exec(attempt.errorMessage)?.[1];
+		const retryableClose = closeCode === "1000" || closeCode === "1006" || closeCode === "1012";
+		const authFailed = status === 401 || status === 403 || AIError.is(attempt.id, AIError.Flag.AuthFailed);
+		const primaryOutage =
+			allowModelFallback &&
+			chainEnabled &&
+			this.#fallback.activeRole === undefined &&
+			!attempt.classifierRefusal &&
+			!attempt.options?.hardErrorFallback &&
+			!attempt.options?.fireworksFastFallback &&
+			(closeCode === undefined || retryableClose) &&
+			!isUsageLimit &&
+			!authFailed &&
+			!AIError.is(attempt.id, AIError.Flag.MalformedFunctionCall) &&
+			status !== 429 &&
+			parseRateLimitReason(attempt.errorMessage) !== "RATE_LIMIT_EXCEEDED" &&
+			(attempt.options?.knownEndpointDns || AIError.is(attempt.id, AIError.Flag.Transient));
+		const delayWithHint = Math.max(attempt.delayMs, attempt.parsedRetryAfterMs ?? 0);
+		if (primaryOutage) {
+			const now = performance.now();
+			this.#primaryOutageDeadline ??= now + PRIMARY_OUTAGE_WINDOW_MS;
+			const delayMs = Math.max(1, delayWithHint);
+			if (
+				!attempt.budgetExhausted &&
+				now + delayMs < this.#primaryOutageDeadline &&
+				(maxDelayMs <= 0 || delayMs <= maxDelayMs)
+			) {
 				attempt.delayMs = delayMs;
-				this.#retriedDnsSelectors.add(currentSelector);
-				attempt.retryingDnsSelector = true;
+				attempt.retryingDnsSelector = attempt.options?.knownEndpointDns;
 				return;
 			}
+		} else {
+			this.#primaryOutageDeadline = undefined;
+			if (
+				attempt.options?.knownEndpointDns &&
+				!attempt.budgetExhausted &&
+				!this.#retriedDnsSelectors.has(currentSelector)
+			) {
+				const delayMs = Math.max(1, delayWithHint);
+				if (maxDelayMs <= 0 || delayMs <= maxDelayMs) {
+					attempt.delayMs = delayMs;
+					this.#retriedDnsSelectors.add(currentSelector);
+					attempt.retryingDnsSelector = true;
+					return;
+				}
+			}
 		}
-		const allowModelFallback = attempt.options?.allowModelFallback !== false;
 		// A refusal chain stops at the retry budget: the exhausted-attempt
 		// last resort is for provider failures, not classifier decisions.
-		const chainEnabled = this.#fallback.chainEnabled;
 		if (
 			allowModelFallback &&
 			chainEnabled &&
 			!attempt.budgetExhausted &&
 			(maxDelayMs <= 0 || attempt.delayMs <= maxDelayMs) &&
 			!attempt.options?.hardErrorFallback &&
+			!primaryOutage &&
 			!attempt.classifierRefusal &&
 			!this.#retriedCodexClose &&
 			activeModel.api === "openai-codex-responses" &&
-			CODEX_RETRYABLE_CLOSE.test(attempt.errorMessage)
+			retryableClose
 		) {
 			// Do not cool down the model until it has had one chance to recover.
 			this.#retriedCodexClose = true;
 			return;
 		}
-		const isUsageLimit = AIError.is(attempt.id, AIError.Flag.UsageLimit);
 		if (allowModelFallback && !attempt.classifierRefusal && (chainEnabled || isUsageLimit)) {
 			this.#fallback.noteCooldown(currentSelector, attempt.parsedRetryAfterMs, attempt.errorMessage, {
 				scope: isUsageLimit ? "global" : "session",
@@ -777,6 +812,7 @@ export class RetryRuntime {
 		if (allowModelFallback && chainEnabled && !(attempt.budgetExhausted && attempt.classifierRefusal)) {
 			attempt.switchedModel = await this.#fallback.tryChain(currentSelector, {
 				pinFallback: attempt.classifierRefusal,
+				usageLimited: isUsageLimit,
 			});
 		}
 		// Auto fallback from a Fireworks Fast variant to its base model. Independent
@@ -992,6 +1028,7 @@ export class RetryRuntime {
 
 		// Reset retry budget for a fresh attempt
 		this.#attempt = 0;
+		this.#primaryOutageDeadline = undefined;
 		this.#retriedCodexClose = false;
 		this.#retriedDnsSelectors.clear();
 
@@ -1019,6 +1056,7 @@ export class RetryRuntime {
 
 	/** Resolve the pending retry gate. */
 	resolve(): void {
+		this.#primaryOutageDeadline = undefined;
 		if (this.#release) {
 			this.#release();
 			this.#release = undefined;
@@ -1041,6 +1079,7 @@ export class RetryRuntime {
 			// not that evidence: clearing the counter on one would leave the end event below nothing
 			// to fire on once the empty-stop ladder produced a real turn.
 			this.#batchContinues = 0;
+			this.#primaryOutageDeadline = undefined;
 			this.#retriedCodexClose = false;
 		}
 		// An unreplayable-batch continuation announces its wait through the same event as the retry
