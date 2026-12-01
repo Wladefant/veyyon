@@ -85,6 +85,20 @@ veyyon config set startup.showSplash true
 
 This only controls the startup splash animation. It does not rerun setup or change setup state, and `startup.quiet: true` still suppresses all startup chrome including the splash.
 
+### Per-model compaction thresholds
+
+Set `compaction.thresholdByModel` in `config.yml` to override the threshold for specific models. Use the exact `provider/model-id` as the key.
+
+```yaml
+compaction:
+  threshold: "85%"
+  thresholdByModel:
+    anthropic/claude-sonnet-4-5: "70%"
+    openai/gpt-5: 64000
+```
+
+An override accepts `auto`, a percentage, or a token count. Models without an entry keep the base `compaction.threshold`.
+
 ### Subcommands
 
 | Command | Effect |
@@ -478,9 +492,11 @@ retry:
 | `retry.maxDelayMs` | number | `300000` | Backoff ceiling (5 min). |
 | `retry.modelFallback` | boolean | `true` | Fall back to another model when one is unavailable. |
 | `retry.fallbackChains` | record | `{}` | Maps `default`, model selectors, or `provider/*` wildcards to ordered fallback selectors. `provider/model-id` matches that exact model, and `provider/*` matches every model of the provider. A `provider/*` *entry* keeps the failing model's id and swaps the provider. The `default` chain applies while the `defaultModel` primary is active, or to any model when `defaultModel` is unset. Unknown models/providers or malformed chains are reported as config warnings at startup. |
-| `retry.fallbackRevertPolicy` | enum | `cooldown-expiry` | `cooldown-expiry` returns to the primary model once its suppression window ends; `never` stays on the fallback until switched manually. |
+| `retry.fallbackRevertPolicy` | enum | `cooldown-expiry` | `cooldown-expiry` checks the primary at the next turn boundary after five minutes on a non-quota fallback, or later if the provider asks for a longer wait. A quota fallback waits for the quota reset. `never` keeps the primary out of the chain until switched manually. |
 
 When the active model keeps failing (429s, quota walls, provider outages) and `retry.modelFallback` is on, the session picks the chain that includes the failing model, by specificity: an exact `provider/model-id` key, then a `provider/*` wildcard, then `default`. It skips models whose selectors are still cooling down and switches for the rest of the turn. Agents get their own per-spawn chains when their agent definition lists multiple model patterns, the first resolvable pattern is primary and the rest become its fallbacks; there is no `agent:<name>` key in `fallbackChains`.
+
+On a transient provider outage, the primary uses its configured retry budget for up to 60 seconds before the session consults the chain. Quota failures, authentication failures, and malformed function calls bypass this wait.
 
 ### Tools and approvals
 
