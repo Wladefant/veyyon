@@ -20,7 +20,7 @@ const PROVIDER = "openai-codex";
 const AUTH_FIXTURE = "explicit-print-account-fixture";
 const PRIMARY = `${PROVIDER}/gpt-5.6-sol`;
 const FALLBACK = `${PROVIDER}/gpt-5.5`;
-const HTTP_ERROR = 'Provider request failed (404): Requested entity was not found. NOT_FOUND';
+const HTTP_ERROR = "Provider request failed (404): Requested entity was not found. NOT_FOUND";
 const EXIT = new Error("print process exited");
 
 const launchModes = [["-p"], ["--mode", "json"]];
@@ -33,6 +33,7 @@ describe("print-mode model availability", () => {
 	let exit: number | undefined;
 	let requested: string[];
 	let requestKeys: (string | undefined)[];
+	let pinnedCredentialId: string | undefined;
 
 	beforeEach(async () => {
 		temp = TempDir.createSync("@veyyon-print-404-");
@@ -42,6 +43,7 @@ describe("print-mode model availability", () => {
 		exit = undefined;
 		requested = [];
 		requestKeys = [];
+		pinnedCredentialId = undefined;
 		vi.spyOn(process.stdout, "write").mockImplementation((chunk, callback) => {
 			stdout += String(chunk);
 			if (typeof callback === "function") callback();
@@ -109,14 +111,19 @@ describe("print-mode model availability", () => {
 							provider: model.provider,
 							model: model.id,
 							content: failed ? [] : [{ type: "text", text: "FALLBACK ANSWER" }],
-							usage: { ...emptyUsage(), credentialId: "23" },
+							usage: {
+								...emptyUsage(),
+								credentialId: args.includes("--account") ? pinnedCredentialId : undefined,
+							},
 							timestamp: Date.now(),
 							stopReason: failed ? "error" : "stop",
 							...(failed ? { errorStatus: 404, errorMessage: HTTP_ERROR } : {}),
 						};
 						const stream = new AssistantMessageEventStream();
 						stream.push(
-							failed ? { type: "error", reason: "error", error: message } : { type: "done", reason: "stop", message },
+							failed
+								? { type: "error", reason: "error", error: message }
+								: { type: "done", reason: "stop", message },
 						);
 						stream.end(message);
 						return stream;
@@ -135,7 +142,7 @@ describe("print-mode model availability", () => {
 			await launch([...mode, "--model", PRIMARY]);
 			expect(requested).toEqual([PRIMARY]);
 			expect(exit).toBe(1);
-			expect(stderr).toContain(`${PRIMARY} (account #23, HTTP 404)`);
+			expect(stderr).toContain(`${PRIMARY} (HTTP 404)`);
 			expect(stdout).not.toContain("FALLBACK ANSWER");
 		});
 
@@ -146,12 +153,19 @@ describe("print-mode model availability", () => {
 			expect(stderr).toContain("Warning: Model fallback");
 			expect(stderr).toContain(PRIMARY);
 			expect(stderr).toContain(FALLBACK);
-			if (mode[0] === "--mode") expect(() => stdout.trim().split("\n").map(line => JSON.parse(line))).not.toThrow();
+			if (mode[0] === "--mode")
+				expect(() =>
+					stdout
+						.trim()
+						.split("\n")
+						.map(line => JSON.parse(line)),
+				).not.toThrow();
 		});
 	}
 
 	it("sends the print request with only the explicitly pinned account", async () => {
 		auth.removeRuntimeApiKey(PROVIDER);
+		await auth.set("openai", [{ type: "api_key", key: "unrelated-fixture-key" }]);
 		await auth.set(
 			PROVIDER,
 			["first", "second"].map(accountId => ({
@@ -175,9 +189,14 @@ describe("print-mode model availability", () => {
 			getApiKey: credential => credential.access,
 		});
 		expect(await auth.getOAuthAccessAt(PROVIDER, 1)).toMatchObject({ ok: true, accountId: "second" });
+		const selected = auth.listOAuthAccounts(PROVIDER)[1];
+		expect(selected?.credentialId).toBeDefined();
+		pinnedCredentialId = String(selected?.credentialId);
+		expect(pinnedCredentialId).not.toBe("2");
 		await launch(["-p", "--model", PRIMARY, "--account", "2"]);
 		expect(requested).toEqual([PRIMARY]);
 		expect(requestKeys).toEqual(["access-second"]);
 		expect(exit).toBe(1);
+		expect(stderr).toContain(`${PRIMARY} (account #2, HTTP 404)`);
 	});
 });
