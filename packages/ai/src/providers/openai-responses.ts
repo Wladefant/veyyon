@@ -1224,7 +1224,11 @@ export function buildParams(
 			? options?.reasoning === undefined
 				? undefined
 				: null
-			: options?.reasoningSummary;
+			: options?.reasoningSummary !== undefined
+				? options.reasoningSummary
+				: model.provider === "github-copilot" && modelId === "gpt-6.2-sol"
+					? "detailed"
+					: undefined;
 	applyResponsesCompatPolicy(params, reasoningPolicy, {
 		reasoningSummary,
 		mapEffort: effort =>
