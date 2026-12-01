@@ -862,7 +862,9 @@ async function retireObservedLock(
 	if (retirement?.isAbandoned()) return "abandoned";
 	if (claimed === null) return "changed";
 	if (!sameObservationIdentity(claimed, expected) || !removalIsAuthorized(claimed, authorization)) {
-		await runReleaseStep(trace, "restore-transition", () => restoreTransition(lockPath, claimed, deadline, retirement));
+		await runReleaseStep(trace, "restore-transition", () =>
+			restoreTransition(lockPath, claimed, deadline, retirement),
+		);
 		if (retirement?.isAbandoned()) return "abandoned";
 		return sameObservationIdentity(claimed, expected) ? "not-authorized" : "changed";
 	}
