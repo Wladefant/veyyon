@@ -73,7 +73,7 @@ describe("retry fallback selector suppression", () => {
 		await session.prompt("Trigger transient 502 fallback");
 		await session.waitForIdle();
 
-		expect(requestedModels).toEqual([primarySelector, fallbackSelector]);
+		expect(requestedModels).toEqual([primarySelector, primarySelector, fallbackSelector]);
 		expect(modelRegistry.isSelectorSuppressed(primarySelector)).toBe(false);
 	});
 
@@ -151,7 +151,7 @@ describe("retry fallback selector suppression", () => {
 
 		await session.prompt("Prompt 1 hits 502 and falls back");
 		await session.waitForIdle();
-		expect(requestedModels).toEqual([primarySelector, fallbackSelector]);
+		expect(requestedModels).toEqual([primarySelector, primarySelector, fallbackSelector]);
 		expect(modelRegistry.isSelectorSuppressed(primarySelector)).toBe(false);
 
 		requestedModels.length = 0;
@@ -239,10 +239,10 @@ describe("retry fallback selector suppression", () => {
 		await session.waitForIdle();
 		expect(requestedModels).toEqual([primarySelector, middleSelector, lastSelector]);
 
-		// Advance past the 1s cooldown: primary is restored and succeeds.
+		// The original selector's probe window is five minutes, regardless of the short hint.
 		requestedModels.length = 0;
 		failPrimaryAndMiddle = false;
-		now += 5_000;
+		now += 300_000;
 		await session.prompt("Primary restored after cooldown expiry");
 		await session.waitForIdle();
 		expect(requestedModels).toEqual([primarySelector]);

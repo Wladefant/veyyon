@@ -10,10 +10,11 @@ import { Agent } from "@veyyon/agent-core";
 import type { AssistantMessage, Model, ProviderSessionState } from "@veyyon/ai";
 import { AuthStorage } from "@veyyon/ai/auth-storage";
 import { createMockModel } from "@veyyon/ai/providers/mock";
+import { AssistantMessageEventStream } from "@veyyon/ai/utils/event-stream";
 import { buildModel } from "@veyyon/catalog/build";
 import { Effort } from "@veyyon/catalog/effort";
 import { writeModelCache } from "@veyyon/catalog/model-cache";
-import { getBundledModel } from "@veyyon/catalog/models";
+import { emptyUsage, getBundledModel } from "@veyyon/catalog/models";
 import { ModelRegistry } from "@veyyon/coding-agent/config/model-registry";
 import { parseModelPattern, parseModelString } from "@veyyon/coding-agent/config/model-resolver";
 import { Settings } from "@veyyon/coding-agent/config/settings";
@@ -93,6 +94,7 @@ describe("AgentSession retry fallback", () => {
 		authStorage.setRuntimeApiKey("anthropic", "anthropic-test-key");
 		authStorage.setRuntimeApiKey("openai", "openai-test-key");
 		authStorage.setRuntimeApiKey("google", "google-test-key");
+		authStorage.setRuntimeApiKey("google-antigravity", "antigravity-test-key");
 		authStorage.setRuntimeApiKey("google-vertex", "google-vertex-test-key");
 		authStorage.setRuntimeApiKey("openrouter", "openrouter-test-key");
 		sharedRegistry = new ModelRegistry(authStorage);
@@ -117,6 +119,83 @@ describe("AgentSession retry fallback", () => {
 			session = undefined;
 		}
 		vi.restoreAllMocks();
+	});
+
+	it.each([
+		{ name: "direct Anthropic DNS", wrapped: false, failures: 1, retries: 1 },
+		{ name: "sidecar-wrapped Cloud Code DNS", wrapped: true, failures: 1, retries: 1 },
+		{ name: "persistent DNS", wrapped: true, failures: 3, retries: 2 },
+		{ name: "Cloud Code DNS with no fallback", wrapped: true, failures: 2, retries: 2, noFallback: true },
+		{ name: "unknown hostname", wrapped: false, failures: 1, retries: 0, unknownHost: true },
+	])("retries the current selector before fallback only for known endpoints: $name", async test => {
+		const primary = test.wrapped
+			? requireBundledModel("google-antigravity", "gemini-3.8-flash")
+			: requireBundledModel("anthropic", "claude-sonnet-4-5");
+		const fallback = requireBundledModel("openai", "gpt-4o-mini");
+		const fallbackSelector = `${fallback.provider}/${fallback.id}`;
+		const requests: string[] = [];
+		const mock = createMockModel();
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: primary, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: (model, context, options) => {
+				requests.push(model.id);
+				if (model.id !== primary.id || requests.length > test.failures) {
+					mock.push({ content: ["Recovered"] });
+					return mock.stream(model, context, options);
+				}
+				const host = test.wrapped
+					? "daily-cloudcode-pa.googleapis.com"
+					: test.unknownHost
+						? "api.anthorpic.invalid"
+						: "api.anthropic.com";
+				const error: AssistantMessage = {
+					role: "assistant",
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					content: [],
+					usage: emptyUsage(),
+					stopReason: "error",
+					errorMessage: `${test.wrapped ? "502 upstream request failed: " : ""}getaddrinfo ENOTFOUND ${host}`,
+					errorStatus: test.wrapped ? 502 : undefined,
+					timestamp: Date.now(),
+				};
+				const stream = new AssistantMessageEventStream();
+				stream.push({ type: "error", reason: "error", error });
+				stream.end(error);
+				return stream;
+			},
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated({
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 5,
+				"retry.maxRetries": 2,
+				"retry.fallbackChains": test.noFallback ? {} : { [`${primary.provider}/*`]: [fallbackSelector] },
+			}),
+			modelRegistry,
+		});
+		const { retryStartEvents, retryEndEvents } = trackRetryEvents(session);
+		await session.prompt("Retry a failed provider lookup");
+		await session.waitForIdle();
+
+		const switched = !test.noFallback && test.failures > test.retries;
+		expect(requests).toEqual([
+			...Array<string>(test.retries + 1).fill(primary.id),
+			...(switched ? [fallback.id] : []),
+		]);
+		expect(retryStartEvents).toHaveLength(test.retries + Number(switched));
+		for (let index = 0; index < test.retries; index++) {
+			const maxDelayMs = 5 * 2 ** index;
+			expect(retryStartEvents[index]?.delayMs).toBeGreaterThanOrEqual(maxDelayMs * 0.75);
+			expect(retryStartEvents[index]?.delayMs).toBeLessThanOrEqual(maxDelayMs);
+		}
+		if (switched) expect(retryStartEvents.at(-1)?.delayMs).toBe(0);
+		expect(retryEndEvents.map(event => event.success)).toEqual([true]);
+		expect(getLastAssistantMessage(session).stopReason).toBe("stop");
 	});
 
 	it("advances through a role-keyed fallback chain across retries", async () => {
@@ -145,7 +224,7 @@ describe("AgentSession retry fallback", () => {
 			streamFn: (model, context, options) => {
 				requestedModels.push(`${model.provider}/${model.id}`);
 				if (model.provider === primaryModel.provider && model.id === primaryModel.id) {
-					mock.push({ throw: "overloaded_error: provider returned error 503" });
+					mock.push({ throw: "401 unauthorized" });
 				} else if (model.provider === firstFallback.provider && model.id === firstFallback.id) {
 					mock.push({ throw: "service unavailable: 503 overloaded" });
 				} else if (model.provider === secondFallback.provider && model.id === secondFallback.id) {
@@ -591,7 +670,10 @@ describe("AgentSession retry fallback", () => {
 	 * error on the same batch switches when no call in it ran, and surfaces without a switch once a
 	 * call carries a real result, because re-sending that batch could apply the call twice.
 	 */
-	it("switches models on a hard error only while no call in the failed batch has run", async () => {
+	it.each([
+		{ name: "hard error", message: "unrecoverable model quirk", dnsRetry: false },
+		{ name: "known DNS error", message: "getaddrinfo ENOTFOUND api.anthropic.com", dnsRetry: true },
+	])("does not replay an executed tool after a $name", async failure => {
 		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
 		if (!primaryModel || !fallbackModel) {
@@ -615,7 +697,7 @@ describe("AgentSession retry fallback", () => {
 								{ type: "toolCall", id: "tc-write", name: "write", arguments: { path: "doc/report.md" } },
 							],
 							stopReason: "error",
-							errorMessage: "unrecoverable model quirk",
+							errorMessage: failure.message,
 						});
 					} else {
 						mock.push({ content: ["Recovered on fallback"] });
@@ -639,6 +721,7 @@ describe("AgentSession retry fallback", () => {
 				settings: Settings.isolated({
 					"compaction.enabled": false,
 					"retry.baseDelayMs": 5,
+					"retry.maxRetries": 1,
 					"retry.fallbackChains": { "anthropic/*": [fallback] },
 				}),
 				modelRegistry,
@@ -658,7 +741,7 @@ describe("AgentSession retry fallback", () => {
 		};
 
 		expect(await hardErrorOnBatch(false)).toEqual({
-			requestedModels: [primary, fallback],
+			requestedModels: [primary, ...(failure.dnsRetry ? [primary] : []), fallback],
 			switches: [`${primary} -> ${fallback}`],
 			stopReason: "stop",
 		});
@@ -1019,7 +1102,7 @@ describe("AgentSession retry fallback", () => {
 			streamFn: (model, context, options) => {
 				requestedModels.push(`${model.provider}/${model.id}`);
 				if (model.provider === primaryModel.provider && model.id === primaryModel.id) {
-					mock.push({ throw: "overloaded_error: provider returned error 503" });
+					mock.push({ throw: "401 unauthorized" });
 				} else if (model.provider === firstFallback.provider && model.id === firstFallback.id) {
 					mock.push({
 						stopReason: "error",
@@ -1921,7 +2004,7 @@ describe("AgentSession retry fallback", () => {
 		expect(session.model?.provider).toBe(fallbackModel.provider);
 		expect(session.model?.id).toBe(fallbackModel.id);
 
-		now += 240;
+		now += 300_000;
 		await session.prompt("Third prompt should lazily revert to primary");
 		await session.waitForIdle();
 		expect(requestedModels).toEqual([
@@ -2003,7 +2086,7 @@ describe("AgentSession retry fallback", () => {
 			`${fallbackModel.provider}/${fallbackModel.id}`,
 		]);
 
-		now += 240;
+		now += 300_000;
 		await session.prompt("Second prompt should restore routed primary");
 		await session.waitForIdle();
 		expect(requestedModels).toEqual([
@@ -2058,7 +2141,7 @@ describe("AgentSession retry fallback", () => {
 		expect(session.thinkingLevel).toBeUndefined();
 
 		session.setThinkingLevel(Effort.Low);
-		now += 240;
+		now += 300_000;
 		await session.prompt("Second prompt should restore model but preserve user thinking change");
 		await session.waitForIdle();
 		expect(requestedModels).toEqual([
@@ -2342,14 +2425,8 @@ describe("AgentSession retry fallback", () => {
 		await session.prompt("Every model in the chain is failing");
 		await session.waitForIdle();
 
-		// A SERVER_ERROR suppresses the primary for 20s, which is less than a spent
-		// retry budget takes to burn. Restoring the primary mid-sequence handed the
-		// next failure a budget freshly reset to 1, and the pair cycled for as long
-		// as the outage lasted, re-sending the whole prompt at full input rate every
-		// lap. The chain is walked once per turn; it does not loop back.
-		// Measured: without the guard this oscillates primary/fallback for 26 calls
-		// and is stopped only by CALL_CAP. With it, the chain hops once and the
-		// sequence burns out on the fallback in 5.
+		// Even when the cooldown expires, a retry sequence must not start over
+		// on the primary with a fresh budget.
 		expect(requestedModels.length).toBeLessThan(CALL_CAP);
 		const firstFallback = requestedModels.indexOf(`${fallbackModel.provider}/${fallbackModel.id}`);
 		expect(firstFallback).toBeGreaterThanOrEqual(0);
@@ -2478,5 +2555,267 @@ describe("AgentSession retry fallback", () => {
 			}),
 		]);
 		expect(session.isRetrying).toBe(false);
+	});
+
+	describe("primary outage window and turn-boundary restore", () => {
+		function setup(
+			fail: (primary: boolean, call: number, advance: (ms: number) => void) =>
+				| string
+				| { status: number; text?: string }
+				| undefined,
+			maxRetries = 1,
+			primary: Model = requireBundledModel("anthropic", "claude-sonnet-4-5"),
+			options?: {
+				chainPrimarySelector?: string;
+				fallbackRevertPolicy?: "cooldown-expiry" | "never";
+			},
+		) {
+			let elapsed = 0;
+			let waitElapsed = 0;
+			const advance = (ms: number) => {
+				elapsed += ms;
+			};
+			vi.spyOn(Date, "now").mockImplementation(() => 1_700_000_000_000 + elapsed);
+			vi.spyOn(performance, "now").mockImplementation(() => elapsed + waitElapsed);
+			vi.spyOn(Math, "random").mockReturnValue(1);
+			vi.spyOn(scheduler, "wait").mockImplementation(async (delayMs = 0, options) => {
+				options?.signal?.throwIfAborted();
+				// The 1 ms continuation defer is a scheduler tick, not provider backoff.
+				if (delayMs > 1) waitElapsed += delayMs;
+			});
+
+			const fallback = requireBundledModel("openai", "gpt-4o-mini");
+			const requests: string[] = [];
+			const mock = createMockModel();
+			const agent = new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model: primary, systemPrompt: ["Test"], tools: [], messages: [] },
+				streamFn: (model, context, options) => {
+					requests.push(model.id);
+					const error = fail(model.id === primary.id, requests.length, advance);
+					if (error && typeof error !== "string") {
+						const message: AssistantMessage = {
+							role: "assistant",
+							api: model.api,
+							provider: model.provider,
+							model: model.id,
+							content: [],
+							usage: emptyUsage(),
+							stopReason: "error",
+							errorStatus: error.status,
+							errorMessage: error.text,
+							timestamp: Date.now(),
+						};
+						const stream = new AssistantMessageEventStream();
+						stream.push({ type: "error", reason: "error", error: message });
+						stream.end(message);
+						return stream;
+					}
+					mock.push(error ? { throw: error } : { content: [`ok:${model.id}`] });
+					return mock.stream(model, context, options);
+				},
+			});
+			const run = new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(),
+				settings: Settings.isolated({
+					"compaction.enabled": false,
+					"retry.baseDelayMs": 10,
+					"retry.maxDelayMs": 120_000,
+					"retry.maxRetries": maxRetries,
+					"retry.fallbackChains": {
+						[`${primary.provider}/*`]: options?.chainPrimarySelector
+							? [`${fallback.provider}/${fallback.id}`, options.chainPrimarySelector]
+							: [`${fallback.provider}/${fallback.id}`],
+					},
+					...(options?.fallbackRevertPolicy
+						? { "retry.fallbackRevertPolicy": options.fallbackRevertPolicy }
+						: {}),
+				}),
+				modelRegistry,
+			});
+			session = run;
+			const { retryStartEvents } = trackRetryEvents(run);
+			return {
+				primary: primary.id,
+				fallback: fallback.id,
+				requests,
+				retryStartEvents,
+				advance,
+				async prompt(text: string) {
+					await run.prompt(text);
+					await run.waitForIdle();
+					expect(getLastAssistantMessage(run).stopReason).toBe("stop");
+				},
+			};
+		}
+
+		it.each([
+			{ name: "502", error: "502 Bad Gateway" },
+			{ name: "status-only 502", error: { status: 502 } },
+			{ name: "structured 502", error: { status: 502, text: "Bad Gateway" } },
+			{ name: "ECONNRESET", error: "socket disconnected: ECONNRESET" },
+			{ name: "timeout", error: "connection timed out" },
+		])("holds primary on $name until configured retry exhaustion", async ({ error }) => {
+			const { prompt, primary, fallback, requests } = setup(isPrimary => (isPrimary ? error : undefined), 2);
+			await prompt("Recover after exhausting primary retries");
+			expect(requests).toEqual([primary, primary, primary, fallback]);
+		});
+
+		it.each([
+			"daily-cloudcode-pa.googleapis.com",
+			"daily-cloudcode-pa.sandbox.googleapis.com",
+			"cloudcode-pa.googleapis.com",
+		])("retries Cloud Code wrapped ENOTFOUND beyond first failure: %s", async host => {
+			const { prompt, primary, requests } = setup(
+				(isPrimary, call) =>
+					isPrimary && call <= 2
+						? { status: 502, text: `502 upstream request failed: getaddrinfo ENOTFOUND ${host}` }
+						: undefined,
+				2,
+				requireBundledModel("google-antigravity", "gemini-3.8-flash"),
+			);
+			await prompt("Recover from DNS without switching");
+			expect(requests).toEqual([primary, primary, primary]);
+		});
+
+		it("switches to fallback at 60 seconds with primary retries still available", async () => {
+			const { prompt, primary, fallback, requests } = setup(
+				(isPrimary, call, advance) => {
+					if (!isPrimary) return undefined;
+					if (call === 2) advance(59_000);
+					if (call === 3) advance(970);
+					return call <= 3 ? "502 Bad Gateway" : undefined;
+				},
+				10,
+			);
+			await prompt("Expire the outage window before exhausting the retry count");
+			expect(requests).toEqual([primary, primary, primary, fallback]);
+		});
+
+		it.each(["429 usage_limit_reached", "401 unauthorized"])("bypasses the primary hold on %s", async error => {
+			const { prompt, primary, fallback, requests, retryStartEvents } = setup(isPrimary =>
+				isPrimary ? error : undefined,
+			);
+			await prompt("Use fallback immediately");
+			expect(requests).toEqual([primary, fallback]);
+			expect(retryStartEvents.map(event => event.delayMs)).toEqual([0]);
+		});
+
+		it("restores non-quota fallback at 300,000 ms and not at 299,999 ms", async () => {
+			const { prompt, primary, fallback, requests, advance } = setup((isPrimary, call) =>
+				isPrimary && call <= 2 ? "503 Service Unavailable" : undefined,
+			);
+			await prompt("Trigger a fallback");
+			expect(requests.at(-1)).toBe(fallback);
+			advance(299_999);
+			await prompt("Stay on fallback until five minutes have elapsed");
+			expect(requests.at(-1)).toBe(fallback);
+			advance(1);
+			await prompt("Restore primary at the next boundary");
+			expect(requests.at(-1)).toBe(primary);
+		});
+
+		it("does not restore mid-turn when five minutes elapse during a fallback retry", async () => {
+			const { prompt, primary, fallback, requests } = setup((isPrimary, call, advance) => {
+				if (isPrimary && call <= 2) return "503 Service Unavailable";
+				if (!isPrimary && call === 4) {
+					advance(300_000);
+					return "503 Service Unavailable";
+				}
+			});
+			await prompt("Trigger a fallback");
+			await prompt("Cross the deadline while a fallback turn is retrying");
+			expect(requests).toEqual([primary, primary, fallback, fallback, fallback]);
+			await prompt("Restore at the new turn");
+			expect(requests.at(-1)).toBe(primary);
+		});
+
+		it("keeps fallback beyond five minutes until the provider quota resets", async () => {
+			const { prompt, primary, fallback, requests, advance } = setup((isPrimary, call) =>
+				isPrimary && call === 1 ? "429 usage_limit_reached retry-after-ms=600000" : undefined,
+			);
+			await prompt("Trigger fallback with ten minutes until quota reset");
+			advance(300_000);
+			await prompt("Keep using fallback after five minutes");
+			advance(300_000);
+			await prompt("Restore after quota reset");
+			expect(requests).toEqual([primary, fallback, fallback, primary]);
+		});
+
+		it("preserves non-quota 503 retry-after-ms=600000 across the five-minute boundary", async () => {
+			const { prompt, primary, fallback, requests, retryStartEvents, advance } = setup((isPrimary, call) =>
+				isPrimary && call === 1 ? "503 Service Unavailable retry-after-ms=600000" : undefined,
+			);
+			await prompt("Trigger immediate fallback with a ten-minute 503 retry hint");
+			expect(requests).toEqual([primary, fallback]);
+			expect(retryStartEvents.map(event => event.delayMs)).toEqual([0]);
+			advance(300_000);
+			await prompt("Keep fallback at five minutes");
+			expect(requests.at(-1)).toBe(fallback);
+			advance(299_999);
+			await prompt("Keep fallback at 599,999 ms");
+			expect(requests.at(-1)).toBe(fallback);
+			advance(1);
+			await prompt("Restore primary at 600,000 ms");
+			expect(requests).toEqual([primary, fallback, fallback, fallback, primary]);
+		});
+
+		it.each([
+			{ revertPolicy: "cooldown-expiry" as const, expectedNextPrompt: "primary" as const },
+			{ revertPolicy: "never" as const, expectedNextPrompt: "fallback" as const },
+		])(
+			"retries fallback rather than switching mid-turn to an explicit primary in a wildcard chain ($revertPolicy)",
+			async ({ revertPolicy, expectedNextPrompt }) => {
+				const { prompt, primary, fallback, requests } = setup(
+					(isPrimary, call, advance) => {
+						if (isPrimary && call <= 2) return "503 Service Unavailable";
+						if (!isPrimary && call === 4) {
+							advance(300_000);
+							return "503 Service Unavailable";
+						}
+					},
+					1,
+					undefined,
+					{ chainPrimarySelector: "anthropic/claude-sonnet-4-5", fallbackRevertPolicy: revertPolicy },
+				);
+				await prompt("Trigger a fallback");
+				await prompt("Cross five minutes during a fallback retry");
+				expect(requests).toEqual([primary, primary, fallback, fallback, fallback]);
+				await prompt("Check turn-boundary restoration policy");
+				expect(requests.at(-1)).toBe(expectedNextPrompt === "primary" ? primary : fallback);
+			},
+		);
+
+		it("does not restore a differently cased wildcard primary during fallback retry", async () => {
+			const { prompt, primary, fallback, requests } = setup(
+				(isPrimary, call, advance) => {
+					if (isPrimary && call <= 2) return "503 Service Unavailable";
+					if (!isPrimary && call === 4) {
+						advance(300_000);
+						return "503 Service Unavailable";
+					}
+				},
+				1,
+				undefined,
+				{ chainPrimarySelector: "anthropic/CLAUDE-SONNET-4-5" },
+			);
+			await prompt("Trigger a fallback");
+			await prompt("Keep retrying the fallback after primary cooldown expires");
+			expect(requests).toEqual([primary, primary, fallback, fallback, fallback]);
+			await prompt("Restore only at the next turn boundary");
+			expect(requests.at(-1)).toBe(primary);
+		});
+
+		it("bypasses the primary hold on Gemini MALFORMED_FUNCTION_CALL without backoff", async () => {
+			const { prompt, primary, fallback, requests, retryStartEvents } = setup(
+				isPrimary => (isPrimary ? "Provider finish_reason: MALFORMED_FUNCTION_CALL" : undefined),
+				1,
+				requireBundledModel("google-antigravity", "gemini-3.8-flash"),
+			);
+			await prompt("Fall back immediately on malformed function call");
+			expect(requests).toEqual([primary, fallback]);
+			expect(retryStartEvents.map(event => event.delayMs)).toEqual([0]);
+		});
 	});
 });
