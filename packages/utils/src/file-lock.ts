@@ -617,20 +617,32 @@ async function removeObservedDirectory(
 	if (!(await directoryHasOnlyInfo(directoryPath, hasInfo))) {
 		throw new Error("file-lock: refusing to remove a lock directory with unexpected entries");
 	}
-	try {
-		if (hasInfo) {
-			const currentInfo = await fs.lstat(path.join(directoryPath, "info"));
-			if (currentInfo.nlink !== 1 || !sameIdentity(identityOf(currentInfo), expected.infoIdentity!)) {
-				throw new Error("file-lock: refusing to unlink owner info whose identity changed");
-			}
-			await assertParentIdentity(directoryPath, parentIdentity);
-			// Fence the whole unlink/rmdir sequence once it starts.
-			if (retirement && !retirement.beginSharedMutation()) return;
-			await fs.unlink(path.join(directoryPath, "info"));
-			if (expected.info?.pid === process.pid) abandonedOwnTokens.delete(expected.info.token);
+	if (hasInfo) {
+		const currentInfo = await fs.lstat(path.join(directoryPath, "info"));
+		if (currentInfo.nlink !== 1 || !sameIdentity(identityOf(currentInfo), expected.infoIdentity!)) {
+			throw new Error("file-lock: refusing to unlink owner info whose identity changed");
 		}
 		await assertParentIdentity(directoryPath, parentIdentity);
-		if (!hasInfo && retirement && !retirement.beginSharedMutation()) return;
+		if (retirement && !retirement.beginSharedMutation()) return;
+		try {
+			await fs.unlink(path.join(directoryPath, "info"));
+			if (expected.info?.pid === process.pid) abandonedOwnTokens.delete(expected.info.token);
+		} finally {
+			retirement?.endSharedMutation();
+		}
+	}
+	if (retirement?.isAbandoned()) return;
+	await assertParentIdentity(directoryPath, parentIdentity);
+	if (retirement && hasInfo) {
+		// Once info is gone, an abandoned cleanup leaves an ownerless transition
+		// for normal recovery. Never rmdir a different directory at that path.
+		const directory = await fs.lstat(directoryPath);
+		if (!isPlainDirectory(directory) || !sameIdentity(identityOf(directory), expected.directoryIdentity)) {
+			throw new Error("file-lock: refusing to remove a directory whose identity changed");
+		}
+	}
+	if (retirement && !retirement.beginSharedMutation()) return;
+	try {
 		await fs.rmdir(directoryPath);
 		abandonedOwnTransitionKeys.delete(transitionIdentityKey(expected.directoryIdentity));
 	} finally {
