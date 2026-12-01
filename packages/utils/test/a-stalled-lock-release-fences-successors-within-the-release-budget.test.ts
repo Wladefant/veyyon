@@ -37,6 +37,22 @@ async function mkTarget(name: string): Promise<string> {
 	return path.join(root, `${name}.json`);
 }
 
+async function seedDeadTransition(transitionPath: string): Promise<void> {
+	await fs.mkdir(transitionPath);
+	await fs.writeFile(
+		path.join(transitionPath, "info"),
+		JSON.stringify({
+			version: 1,
+			pid: 0x7fffffff,
+			timestamp: 0,
+			token: randomUUID(),
+			processIdentity: null,
+		}),
+		{ mode: 0o600 },
+	);
+	vi.advanceTimersByTime(2_500);
+}
+
 function windowsSharingError(op: string, code: "EPERM" | "EACCES" | "EBUSY" = "EPERM"): Error {
 	return Object.assign(new Error(`${code}: operation not permitted, ${op}`), { code });
 }
@@ -304,19 +320,7 @@ describe("bounded file-lock release and successor fencing", () => {
 		});
 
 		const handle = await driveFakeTime(acquireFileLock(target));
-		await fs.mkdir(transitionPath);
-		await fs.writeFile(
-			path.join(transitionPath, "info"),
-			JSON.stringify({
-				version: 1,
-				pid: 0x7fffffff,
-				timestamp: 0,
-				token: randomUUID(),
-				processIdentity: null,
-			}),
-			{ mode: 0o600 },
-		);
-		vi.advanceTimersByTime(2_500);
+		await seedDeadTransition(transitionPath);
 
 		const startedAt = Date.now();
 		await driveFakeTime(handle.release());
@@ -581,8 +585,14 @@ describe("bounded file-lock release and successor fencing", () => {
 		}
 	});
 
-	test.each(["post-claim verification", "pre-detach parent check", "detach retry read", "busy claim recovery read"])(
-		"hands off a stalled %s without a late shared rename",
+	test.each([
+		"post-claim verification",
+		"pre-detach parent check",
+		"detach retry read",
+		"busy claim recovery read",
+		"recovery read after unlink",
+	])(
+		"hands off a stalled %s without a late shared mutation",
 		async probe => {
 			installFakeTime();
 			const target = await mkTarget("stalled-post-claim-probe");
@@ -596,7 +606,7 @@ describe("bounded file-lock release and successor fencing", () => {
 			const realRename = fs.rename;
 			const realRmdir = fs.rmdir;
 			let claimRenamed = false;
-			let lateSharedRename = false;
+			let lateSharedMutation = false;
 			let resumed = false;
 			let rejectedRename = false;
 			if (probe === "pre-detach parent check") {
@@ -611,6 +621,26 @@ describe("bounded file-lock release and successor fencing", () => {
 						await probeBarrier.promise;
 					}
 					return stat;
+				};
+				spyOn(fs, "lstat").mockImplementation(observeLstat as typeof realLstat);
+			} else if (probe === "recovery read after unlink") {
+				await seedDeadTransition(transitionPath);
+				const infoPath = path.join(transitionPath, "info");
+				const realUnlink = fs.unlink;
+				const realLstat = fs.lstat;
+				let removedInfo = false;
+				let stalled = false;
+				spyOn(fs, "unlink").mockImplementation(async file => {
+					await realUnlink(file);
+					if (String(file) === infoPath) removedInfo = true;
+				});
+				const observeLstat = async (...args: Parameters<typeof realLstat>) => {
+					if (removedInfo && !stalled && String(args[0]) === path.dirname(transitionPath)) {
+						stalled = true;
+						probeEntered.resolve();
+						await probeBarrier.promise;
+					}
+					return realLstat(...args);
 				};
 				spyOn(fs, "lstat").mockImplementation(observeLstat as typeof realLstat);
 			} else if (probe === "detach retry read" || probe === "busy claim recovery read") {
@@ -644,7 +674,7 @@ describe("bounded file-lock release and successor fencing", () => {
 				});
 			}
 			spyOn(fs, "rename").mockImplementation(async (from, to) => {
-				if (resumed && (String(from) === transitionPath || String(from) === lockPath)) lateSharedRename = true;
+				if (resumed && (String(from) === transitionPath || String(from) === lockPath)) lateSharedMutation = true;
 				if (!rejectedRename) {
 					const busyClaim = probe === "busy claim recovery read" && String(from) === lockPath;
 					const busyDetach = probe === "detach retry read" && String(from) === transitionPath;
@@ -657,6 +687,7 @@ describe("bounded file-lock release and successor fencing", () => {
 				if (String(from) === lockPath && String(to) === transitionPath) claimRenamed = true;
 			});
 			spyOn(fs, "rmdir").mockImplementation(async dirPath => {
+				if (resumed && String(dirPath) === transitionPath) lateSharedMutation = true;
 				try {
 					await realRmdir(dirPath);
 				} finally {
@@ -668,7 +699,9 @@ describe("bounded file-lock release and successor fencing", () => {
 			let successor: FileLockHandle | undefined;
 			try {
 				await driveFakeTime(probeEntered.promise);
-				expect(fsSync.existsSync(lockPath)).toBe(probe === "busy claim recovery read");
+				expect(fsSync.existsSync(lockPath)).toBe(
+					probe === "busy claim recovery read" || probe === "recovery read after unlink",
+				);
 				expect(fsSync.existsSync(transitionPath)).toBe(probe !== "busy claim recovery read");
 
 				const waiting = acquireFileLock(target, { queueWaitMs: 15_000 });
@@ -681,7 +714,7 @@ describe("bounded file-lock release and successor fencing", () => {
 				resumed = true;
 				probeBarrier.resolve();
 				await driveFakeTime(oldSlotRemoved.promise);
-				expect(lateSharedRename).toBe(false);
+				expect(lateSharedMutation).toBe(false);
 				expect(await readLockInfo(lockPath)).toEqual(successorInfo);
 				expect(fsSync.existsSync(transitionPath)).toBe(false);
 			} finally {
