@@ -34,7 +34,7 @@ const cli = buildModel({
 });
 const schemas = z.object({ value: z.string() });
 
-type Ending = "complete" | "eof" | "mismatched model" | "incomplete response" | "incomplete event";
+type Ending = "complete" | "eof" | "mismatched model" | "unrelated model" | "incomplete response" | "incomplete event";
 
 function responsesFrames(ending: Ending, follow: boolean): unknown[] {
 	const item = { id: "msg_1", type: "message", role: "assistant", content: [] };
@@ -71,9 +71,12 @@ function responsesFrames(ending: Ending, follow: boolean): unknown[] {
 }
 
 function googleFrames(ending: Ending, follow: boolean, reported = `${google.id}-001`, reportEarly = true): unknown[] {
+	// "unrelated model": every chunk names one different family, so no chunk contradicts another.
+	const consistent = ending === "unrelated model";
+	const identity = consistent ? "gemini-4-neon" : reported;
 	return [
 		{
-			modelVersion: reportEarly ? reported : undefined,
+			modelVersion: reportEarly || consistent ? identity : undefined,
 			candidates: [
 				{
 					content: {
@@ -89,7 +92,7 @@ function googleFrames(ending: Ending, follow: boolean, reported = `${google.id}-
 			? []
 			: [
 					{
-						modelVersion: ending === "mismatched model" ? "gemini-4-neon" : reported,
+						modelVersion: ending === "mismatched model" ? "gemini-4-neon" : identity,
 						candidates: [{ finishReason: "STOP" }],
 					},
 				]),
@@ -130,6 +133,7 @@ const providers = {
 for (const [name, provider] of Object.entries(providers)) {
 	const endings: Ending[] = ["complete", "eof", "mismatched model"];
 	if (name === "Responses") endings.push("incomplete response", "incomplete event");
+	else endings.push("unrelated model");
 	for (const ending of endings) {
 		test(`${name}: ${ending === "complete" ? "dispatches a verified tool call" : `blocks tools after ${ending}`}`, async () => {
 			let requests = 0;
