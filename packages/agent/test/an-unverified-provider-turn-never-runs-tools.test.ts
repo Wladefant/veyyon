@@ -25,6 +25,7 @@ const modelSpec = {
 };
 const responses = buildModel({ ...modelSpec, id: "gpt-test", api: "openai-responses", provider: "openai" });
 const google = buildModel({ ...modelSpec, id: "gemini-4-hydrogen", api: "google-generative-ai", provider: "google" });
+const googleFlashAlias = buildModel({ ...google, id: "gemini-flash-latest" });
 const cli = buildModel({
 	...modelSpec,
 	id: "gemini-4-hydrogen-xhigh",
@@ -69,10 +70,10 @@ function responsesFrames(ending: Ending, follow: boolean): unknown[] {
 	];
 }
 
-function googleFrames(ending: Ending, follow: boolean, reported = `${google.id}-001`): unknown[] {
+function googleFrames(ending: Ending, follow: boolean, reported = `${google.id}-001`, reportEarly = true): unknown[] {
 	return [
 		{
-			modelVersion: reported,
+			modelVersion: reportEarly ? reported : undefined,
 			candidates: [
 				{
 					content: {
@@ -107,6 +108,12 @@ const providers = {
 		frames: googleFrames,
 		stream: (context: Context, options: SimpleStreamOptions) =>
 			streamGoogle(google, context, { ...options, apiKey: "offline" }),
+	},
+	GeminiFlashAlias: {
+		model: googleFlashAlias,
+		frames: (ending: Ending, follow: boolean) => googleFrames(ending, follow, "gemini-3.8-flash-001", false),
+		stream: (context: Context, options: SimpleStreamOptions) =>
+			streamGoogle(googleFlashAlias, context, { ...options, apiKey: "offline" }),
 	},
 	Antigravity: {
 		model: cli,
