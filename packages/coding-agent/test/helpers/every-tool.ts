@@ -7,13 +7,18 @@
  * `search_tool_bm25` needs the three discovery callbacks, `ssh` resolves its hosts from `ssh.json`
  * and `debug` its adapters from `dap.json`, both in the profile directory the caller supplies.
  */
-import * as fs from "node:fs/promises";
+import "../../../utils/test/helpers/real-data-tripwire";
 import * as path from "node:path";
-import type { AgentTool } from "@veyyon/agent-core";
-import { AgentRegistry } from "@veyyon/coding-agent/registry/agent-registry";
-import { BUILTIN_TOOLS, HIDDEN_TOOLS } from "@veyyon/coding-agent/tools/index";
-import { ArgotSession } from "argot";
+import type { Tool, ToolFactory, ToolSession } from "@veyyon/coding-agent/tools/index";
 import { makeToolSession } from "./tool-session";
+
+// Link the filesystem and production imports after the tripwire runs.
+const fs = await import("node:fs/promises");
+const { AgentRegistry } = await import("@veyyon/coding-agent/registry/agent-registry");
+const { SecretRequestTool } = await import("@veyyon/coding-agent/tools/agent/secret-request");
+const { BUILTIN_TOOLS, HIDDEN_TOOLS } = await import("@veyyon/coding-agent/tools/index");
+const { GithubTool } = await import("@veyyon/coding-agent/tools/web/gh");
+const { ArgotSession } = await import("argot");
 
 /**
  * Settings the sweep session answers, so a tool gated behind a feature flag is swept rather than
@@ -33,9 +38,29 @@ const SWEEP_SETTINGS: Record<string, unknown> = {
 	"tools.discoveryMode": "all",
 };
 
+/**
+ * Constructs the two tools whose factories can return null without a `gh` CLI or a secret intake
+ * broker. The sweep reads their schemas without making a GitHub call or opening a broker.
+ * A factory that throws still counts as a construction failure.
+ */
+const CONSTRUCTOR_FALLBACKS: Partial<Record<string, (session: ToolSession) => Tool>> = {
+	github: session => new GithubTool(session),
+	secret_request: session => new SecretRequestTool(session),
+};
+
+export async function constructToolForSchemaSweep(
+	name: string,
+	factory: ToolFactory,
+	session: ToolSession,
+): Promise<Tool | null> {
+	const tool = await factory(session);
+	if (tool || !Object.hasOwn(CONSTRUCTOR_FALLBACKS, name)) return tool;
+	return CONSTRUCTOR_FALLBACKS[name]!(session);
+}
+
 export interface EveryToolSweep {
 	/** Every tool a factory returned, in factory order. */
-	tools: AgentTool[];
+	tools: Tool[];
 	/** Factory names that threw. */
 	unconstructable: string[];
 	/** Factory names that returned null for this session. */
@@ -71,9 +96,9 @@ export async function constructEveryTool(profileDir: string): Promise<EveryToolS
 	});
 	const sweep: EveryToolSweep = { tools: [], unconstructable: [], notRegistered: [] };
 	for (const [name, factory] of Object.entries({ ...BUILTIN_TOOLS, ...HIDDEN_TOOLS })) {
-		let tool: AgentTool | null;
+		let tool: Tool | null;
 		try {
-			tool = await factory(session);
+			tool = await constructToolForSchemaSweep(name, factory, session);
 		} catch {
 			sweep.unconstructable.push(name);
 			continue;

@@ -5,6 +5,7 @@
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { isEnoent } from "./fs-error";
 import { tryParseJson } from "./json";
 import * as logger from "./logger";
@@ -19,8 +20,12 @@ export interface FileLockOptions {
 	retryDelayMs?: number;
 	/** Maximum time an async queue may make no progress, separate from filesystem retries. */
 	queueWaitMs?: number;
+	/** Async filesystem wait budget after the local turn starts. Replaces the attempt count when set. */
+	contentionTimeoutMs?: number;
 	/** Non-secret labels for the asynchronous transaction, used only on a stall. */
 	queueContext?: { owner?: string; site: string };
+	/** For async locks, run validated publication under a caller's guard. Await and return the callback once. */
+	publishUnder?: <T>(publish: () => Promise<T>) => Promise<T>;
 }
 
 /** An exclusive advisory lock handle. Releasing an already-released handle is idempotent and safe. */
@@ -151,6 +156,12 @@ function validateOptions(options: FileLockOptions): FilesystemLockOptions {
 	}
 	if (options.queueWaitMs !== undefined && (!Number.isSafeInteger(options.queueWaitMs) || options.queueWaitMs < 1)) {
 		throw new TypeError("file-lock: queueWaitMs must be a positive safe integer");
+	}
+	if (
+		options.contentionTimeoutMs !== undefined &&
+		(!Number.isSafeInteger(options.contentionTimeoutMs) || options.contentionTimeoutMs < 1)
+	) {
+		throw new TypeError("file-lock: contentionTimeoutMs must be a positive safe integer");
 	}
 	return opts;
 }
@@ -364,11 +375,9 @@ function closeObservedInfoSync(fd: number | undefined): void {
 }
 
 /**
- * Tokens of locks this process acquired and then failed to remove. The owner record still names
- * this live process, so liveness alone can never prove them abandoned: before this set existed one
- * failed release (a Windows sharing violation while another participant read the owner record)
- * blocked every later acquire in the same process until it exited. The owner gave the lock up, so
- * its own process may reap it; no other process can observe or forge membership.
+ * Tokens of locks this process published, then failed to hand off or remove. The live PID alone
+ * cannot prove that these locks are abandoned. Only this process can record that it gave up a
+ * lease and recover that lock without waiting for the process to exit.
  */
 const abandonedOwnTokens = new Set<string>();
 
@@ -501,7 +510,11 @@ async function restoreTransition(lockPath: string, expected: LockObservation): P
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
 			if (code === "ENOENT") return false;
-			if (code !== "EEXIST" && code !== "ENOTEMPTY") throw error;
+			if (isWindowsRetirementAccessConflict(error)) {
+				if (attempt + 1 === RESTORE_ATTEMPTS) throw error;
+			} else if (code !== "EEXIST" && code !== "ENOTEMPTY") {
+				throw error;
+			}
 			await Bun.sleep(1);
 		}
 	}
@@ -524,7 +537,11 @@ function restoreTransitionSync(lockPath: string, expected: LockObservation): boo
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
 			if (code === "ENOENT") return false;
-			if (code !== "EEXIST" && code !== "ENOTEMPTY") throw error;
+			if (isWindowsRetirementAccessConflict(error)) {
+				if (attempt + 1 === RESTORE_ATTEMPTS) throw error;
+			} else if (code !== "EEXIST" && code !== "ENOTEMPTY") {
+				throw error;
+			}
 			sleepSync(1);
 		}
 	}
@@ -662,9 +679,17 @@ async function prepareCandidate(lockPath: string): Promise<{
 	observation: LockObservation;
 	lease: LockLease;
 	parentIdentity: FileIdentity;
-}> {
-	const candidatePath = `${lockPath}.candidate-${process.pid}-${crypto.randomUUID()}`;
+} | null> {
 	const parentIdentity = await inspectParent(lockPath);
+	// Do not flush a speculative owner record while another process holds the pathname.
+	// The checks after preparation still fence races before publication.
+	try {
+		await fs.lstat(lockPath);
+		return null;
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+	const candidatePath = `${lockPath}.candidate-${process.pid}-${crypto.randomUUID()}`;
 	await fs.mkdir(candidatePath, { mode: 0o700 });
 	await assertParentIdentity(lockPath, parentIdentity);
 	try {
@@ -729,29 +754,33 @@ function prepareCandidateSync(lockPath: string): {
 	}
 }
 
-async function withdrawCandidate(lockPath: string, candidatePath: string, expected: LockObservation): Promise<void> {
+async function withdrawCandidate(lockPath: string, candidatePath: string, expected: LockObservation): Promise<boolean> {
 	const parentIdentity = await inspectParent(lockPath);
 	const current = await inspectLockDirectory(lockPath);
-	if (current === null || !sameObservationIdentity(current, expected)) return;
+	if (current === null || !sameObservationIdentity(current, expected)) return false;
 	try {
 		await assertParentIdentity(lockPath, parentIdentity);
 		await fs.rename(lockPath, candidatePath);
 		await assertParentIdentity(lockPath, parentIdentity);
+		return true;
 	} catch (error) {
 		if (!isEnoent(error)) throw error;
+		return false;
 	}
 }
 
-function withdrawCandidateSync(lockPath: string, candidatePath: string, expected: LockObservation): void {
+function withdrawCandidateSync(lockPath: string, candidatePath: string, expected: LockObservation): boolean {
 	const parentIdentity = inspectParentSync(lockPath);
 	const current = inspectLockDirectorySync(lockPath);
-	if (current === null || !sameObservationIdentity(current, expected)) return;
+	if (current === null || !sameObservationIdentity(current, expected)) return false;
 	try {
 		assertParentIdentitySync(lockPath, parentIdentity);
 		fsSync.renameSync(lockPath, candidatePath);
 		assertParentIdentitySync(lockPath, parentIdentity);
+		return true;
 	} catch (error) {
 		if (!isEnoent(error)) throw error;
+		return false;
 	}
 }
 
@@ -788,10 +817,15 @@ function isWindowsRetirementAccessConflict(error: unknown): boolean {
 	return process.platform === "win32" && isPublicationAccessConflict(error);
 }
 
-async function tryAcquireLock(lockPath: string): Promise<LockLease | null> {
+async function tryAcquireLock(
+	lockPath: string,
+	publishUnder?: FileLockOptions["publishUnder"],
+): Promise<LockLease | null> {
 	const candidate = await prepareCandidate(lockPath);
+	if (candidate === null) return null;
 	let published = false;
-	try {
+	let handedOff = false;
+	const publish = async () => {
 		await assertParentIdentity(lockPath, candidate.parentIdentity);
 		if ((await inspectLockDirectory(getTransitionPath(lockPath))) !== null) return null;
 		if ((await inspectLockDirectory(lockPath)) !== null) return null;
@@ -811,21 +845,34 @@ async function tryAcquireLock(lockPath: string): Promise<LockLease | null> {
 		published = true;
 		await assertParentIdentity(lockPath, candidate.parentIdentity);
 		const current = await inspectLockDirectory(lockPath);
-		if (current === null || !sameObservationIdentity(current, candidate.observation)) return null;
+		if (current === null || !removalIsAuthorized(current, { kind: "owner", lease: candidate.lease })) return null;
 		if ((await inspectLockDirectory(getTransitionPath(lockPath))) !== null) {
-			await withdrawCandidate(lockPath, candidate.path, candidate.observation);
-			published = false;
+			published = !(await withdrawCandidate(lockPath, candidate.path, candidate.observation));
 			return null;
 		}
+		// Transfer ownership only after the caller's publication guard has completed.
 		return candidate.lease;
+	};
+	try {
+		const lease = publishUnder ? await publishUnder(publish) : await publish();
+		handedOff = lease !== null;
+		return lease;
 	} finally {
-		if (!published) await discardCandidate(candidate.path, candidate.observation);
+		if (!published) {
+			await discardCandidate(candidate.path, candidate.observation);
+		} else if (!handedOff) {
+			// Rename succeeded, but no callback received the lease. If cleanup still
+			// cannot read the owner record, a later acquire can recover our own token.
+			abandonedOwnTokens.add(candidate.lease.token);
+			await releaseLock(lockPath, candidate.lease);
+		}
 	}
 }
 
 function tryAcquireLockSync(lockPath: string): LockLease | null {
 	const candidate = prepareCandidateSync(lockPath);
 	let published = false;
+	let handedOff = false;
 	try {
 		assertParentIdentitySync(lockPath, candidate.parentIdentity);
 		if (inspectLockDirectorySync(getTransitionPath(lockPath)) !== null) return null;
@@ -846,15 +893,20 @@ function tryAcquireLockSync(lockPath: string): LockLease | null {
 		published = true;
 		assertParentIdentitySync(lockPath, candidate.parentIdentity);
 		const current = inspectLockDirectorySync(lockPath);
-		if (current === null || !sameObservationIdentity(current, candidate.observation)) return null;
+		if (current === null || !removalIsAuthorized(current, { kind: "owner", lease: candidate.lease })) return null;
 		if (inspectLockDirectorySync(getTransitionPath(lockPath)) !== null) {
-			withdrawCandidateSync(lockPath, candidate.path, candidate.observation);
-			published = false;
+			published = !withdrawCandidateSync(lockPath, candidate.path, candidate.observation);
 			return null;
 		}
+		handedOff = true;
 		return candidate.lease;
 	} finally {
-		if (!published) discardCandidateSync(candidate.path, candidate.observation);
+		if (!published) {
+			discardCandidateSync(candidate.path, candidate.observation);
+		} else if (!handedOff) {
+			abandonedOwnTokens.add(candidate.lease.token);
+			releaseLockSync(lockPath, candidate.lease);
+		}
 	}
 }
 
@@ -966,12 +1018,16 @@ function releaseLockSync(lockPath: string, expected: LockLease | string): void {
  * to be fixed in the acquire loop. The grace that IS consulted is 1s against a
  * default retry window of 50 x 100ms, so it stays reachable inside one acquire.
  */
-async function reapStaleAndAcquire(lockPath: string, opts: FilesystemLockOptions): Promise<LockLease | null> {
+async function reapStaleAndAcquire(
+	lockPath: string,
+	opts: FilesystemLockOptions,
+	publishUnder?: FileLockOptions["publishUnder"],
+): Promise<LockLease | null> {
 	const observation = await inspectLockDirectory(lockPath);
 	if (!observation || !observationIsStale(observation, opts.staleMs, Date.now())) return null;
 	const retired = await retireObservedLock(lockPath, observation, { kind: "stale", staleMs: opts.staleMs });
 	if (retired !== "removed") return null;
-	return await tryAcquireLock(lockPath);
+	return tryAcquireLock(lockPath, publishUnder);
 }
 
 /** Synchronous twin of {@link reapStaleAndAcquire}. */
@@ -1082,9 +1138,14 @@ async function acquireLock(filePath: string, options: FileLockOptions = {}): Pro
 		};
 		active = turn;
 		turnQueue.active = turn;
-		for (let attempt = 0; attempt < opts.retries; attempt++) {
+		const timeoutMs = options.contentionTimeoutMs;
+		const deadline = timeoutMs === undefined ? undefined : performance.now() + timeoutMs;
+		for (let attempt = 0; ; attempt++) {
+			if (attempt > 0 && deadline !== undefined && performance.now() >= deadline) break;
 			await settleTransition(lockPath, opts.staleMs);
-			const lease = (await tryAcquireLock(lockPath)) ?? (await reapStaleAndAcquire(lockPath, opts));
+			const lease =
+				(await tryAcquireLock(lockPath, options.publishUnder)) ??
+				(await reapStaleAndAcquire(lockPath, opts, options.publishUnder));
 			if (lease !== null) {
 				turn.phase = "holding";
 				return async () => {
@@ -1096,7 +1157,21 @@ async function acquireLock(filePath: string, options: FileLockOptions = {}): Pro
 					}
 				};
 			}
-			if (attempt + 1 < opts.retries) await Bun.sleep(opts.retryDelayMs);
+			if (deadline === undefined) {
+				if (attempt + 1 >= opts.retries) break;
+				await Bun.sleep(opts.retryDelayMs);
+			} else {
+				const remaining = deadline - performance.now();
+				if (remaining <= 0) break;
+				// Other processes poll the same pathname. Give them different wake times.
+				const interval = Math.max(1, opts.retryDelayMs);
+				await delay(Math.min(remaining, interval * (1 + Math.random())));
+			}
+		}
+		if (timeoutMs !== undefined) {
+			throw new Error(
+				`Failed to acquire lock for ${escapeTerminalText(filePath)} within ${timeoutMs} ms under filesystem contention`,
+			);
 		}
 		throw new Error(`Failed to acquire lock for ${escapeTerminalText(filePath)} after ${opts.retries} attempts`);
 	} catch (error) {
@@ -1105,7 +1180,8 @@ async function acquireLock(filePath: string, options: FileLockOptions = {}): Pro
 	}
 }
 
-function acquireLockSync(filePath: string, options: FileLockOptions = {}): () => void {
+/** Acquire a synchronous advisory lock. Call the returned release function when finished. */
+export function acquireFileLockSync(filePath: string, options: FileLockOptions = {}): () => void {
 	const opts = validateOptions(options);
 	const lockPath = getLockPath(filePath);
 	for (let attempt = 0; attempt < opts.retries; attempt++) {
@@ -1175,7 +1251,7 @@ export async function tryWithFileLock<T>(
 	const lockPath = getLockPath(filePath);
 	for (let attempt = 0; attempt < 2; attempt++) {
 		await settleTransition(lockPath, opts.staleMs);
-		const lease = await tryAcquireLock(lockPath);
+		const lease = await tryAcquireLock(lockPath, options.publishUnder);
 		if (lease !== null) {
 			try {
 				return { acquired: true, value: await fn() };
@@ -1196,7 +1272,7 @@ export async function tryWithFileLock<T>(
  * publication and inode-authorized transition protocol.
  */
 export function withFileLockSync<T>(filePath: string, fn: () => T, options: FileLockOptions = {}): T {
-	const release = acquireLockSync(filePath, options);
+	const release = acquireFileLockSync(filePath, options);
 	try {
 		return fn();
 	} finally {
