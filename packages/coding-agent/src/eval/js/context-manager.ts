@@ -17,7 +17,7 @@ import { JS_EVAL_PROCESS_ARG, JS_EVAL_WORKER_ARG } from "../../worker-args";
 import { attachSessionOwner } from "../executor-base";
 import { shouldDetachKernel } from "../py/spawn-options";
 import { errorFromPayload, toErrorPayload } from "./error-payload";
-import { callSessionTool, type JsStatusEvent } from "./tool-bridge";
+import { callSessionTool, type JsStatusEvent, sanitizeEvalStatus } from "./tool-bridge";
 import { WorkerCore } from "./worker-core";
 import type {
 	EvalWorkerInbound,
@@ -71,7 +71,6 @@ interface JsSession {
 	 */
 	ownerIds: Set<string>;
 	/** True while the only owner is the fallback `sessionKey` (no real owner attached yet). */
-	hasFallbackOwner: boolean;
 }
 
 const sessions = new Map<string, JsSession>();
@@ -320,7 +319,6 @@ export async function smokeTestJsEvalWorker(): Promise<void> {
 		state: "alive",
 		pending: new Map(),
 		ownerIds: new Set(),
-		hasFallbackOwner: false,
 	};
 	try {
 		await initWorker(session, { cwd: process.cwd(), sessionId: "smoke" }, WORKER_INIT_TIMEOUT_MS);
@@ -434,7 +432,6 @@ async function acquireSession(sessionKey: string, snapshot: SessionSnapshot, tim
 			state: "alive",
 			pending: new Map(),
 			ownerIds: new Set(),
-			hasFallbackOwner: false,
 		};
 		// Init headroom is the fixed infrastructure floor; the caller's per-cell timeout
 		// dominates when larger so users can grant more by raising `timeout` on a cell.
@@ -532,7 +529,16 @@ function handleSessionMessage(session: JsSession, msg: EvalWorkerOutbound): void
 		}
 		case "display": {
 			const pending = session.pending.get(msg.runId);
-			pending?.runState.onDisplay?.(msg.output);
+			if (!pending?.runState.onDisplay) return;
+			const { output } = msg;
+			pending.runState.onDisplay(
+				output.type === "status"
+					? {
+							type: "status",
+							event: sanitizeEvalStatus(output.event, pending.toolSession.obfuscateProviderText, "worker"),
+						}
+					: output,
+			);
 			return;
 		}
 		case "tool-call":

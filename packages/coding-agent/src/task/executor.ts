@@ -4,14 +4,13 @@
  * Runs each agent on the main thread and forwards AgentEvents for progress tracking.
  */
 
-import * as fs from "node:fs/promises";
 import path from "node:path";
 import { type AgentIdentity, type AgentTelemetryConfig, recordHandoff, resolveTelemetry } from "@veyyon/agent-core";
 import { ThinkingLevel } from "@veyyon/agent-core/thinking";
 import type { Api, Model, ServiceTierByFamily, ToolChoice } from "@veyyon/ai";
 import type { AuthStorage } from "@veyyon/ai/auth-storage";
 import type { ArtifactManager } from "@veyyon/kernel/session/artifacts";
-import { SessionManager } from "@veyyon/kernel/session/session-manager";
+import type { SessionManager } from "@veyyon/kernel/session/session-manager";
 import type { SideCompleteImpl } from "@veyyon/kernel/session/side-complete";
 import {
 	collapseWhitespace,
@@ -83,6 +82,8 @@ import {
 	resolveAgentPruneBudget,
 } from "./agent-settings";
 import { type AutoloadSkillPlan, settleAutoloadSkills } from "./inherited-collections";
+import { reserveNativeLane } from "./native-lane-capacity";
+import { openNativeTranscript, readNativeReviveInit } from "./native-transcript";
 import { reportProviderError } from "./provider-error-reporter";
 import { selectRoleContext } from "./role-context";
 import { type AbortReason, type AgentRunMonitor, createAgentRunMonitor } from "./run-monitor";
@@ -97,6 +98,7 @@ import {
 	type SalvageState,
 	type SingleResult,
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+	type TaskStartupPhase,
 	type YieldItem,
 } from "./types";
 import { arrayValuedLabels, assembleYieldResult } from "./yield-assembly";
@@ -298,6 +300,10 @@ export interface ExecutorOptions {
 	index: number;
 	id: string;
 	parentToolCallId?: string;
+	/** Root-only startup gate, after reserving a fresh transcript and before constructing the child. */
+	beforeChildStart?: (childSessionId: string, sessionFile: string) => Promise<void>;
+	/** Synchronous observation only; must not hold up readiness or grant publication. */
+	onStartupPhase?: (phase: TaskStartupPhase) => void;
 	/**
 	 * Spawn runs as a detached background job (parent turn not blocked on it).
 	 * Rides the agent lifecycle/progress payloads so HUD-style surfaces can
@@ -1623,89 +1629,142 @@ export async function runSubagentFollowUpTurn(options: FollowUpTurnOptions): Pro
 	const { id, agent, message, signal } = options;
 	const index = options.index ?? 0;
 	const startTime = Date.now();
-	const session = await AgentLifecycleManager.global().ensureLive(id);
-	const ref = AgentRegistry.global().get(id);
-	const sessionFile = ref?.sessionFile ?? undefined;
-
-	const monitor = createAgentRunMonitor({
-		index,
-		id,
-		agent,
-		task: message,
-		description: options.description,
-		signal,
-		onProgress: options.onProgress,
-		eventBus: options.eventBus,
-		parentToolCallId: options.parentToolCallId,
-		detached: true,
-		sessionFile,
-		softRequestBudget: 0,
-		softRequestBudgetNotice: false,
-		maxRuntimeMs: options.maxRuntimeMs ?? 0,
-	});
-	// A follow-up turn's progress snapshot replaces the spawn's in every observer,
-	// so it carries the same badge or the row loses it the moment the agent is
-	// woken. The live session is the one authority on what it runs.
-	if (session.model) {
-		monitor.progress.resolvedModel = resolvedModelBadge(session.model, session.thinkingLevel);
-	}
-
-	if (options.eventBus) {
-		options.eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
+	if (signal?.aborted) {
+		return {
+			index,
 			id,
 			agent: agent.name,
+			agentSource: agent.source,
+			task: message,
+			description: options.description,
+			exitCode: 1,
+			output: "",
+			stderr: CANCELLED_BEFORE_START,
+			truncated: false,
+			durationMs: 0,
+			tokens: 0,
+			requests: 0,
+			terminalOutcome: "cancelled",
+			error: CANCELLED_BEFORE_START,
+			aborted: true,
+			abortReason: CANCELLED_BEFORE_START,
+			cancellationAcknowledged: false,
+		};
+	}
+
+	let releaseLane: () => void;
+	try {
+		releaseLane = reserveNativeLane(
+			id,
+			path.resolve(AgentRegistry.global().get(id)?.sessionFile ?? path.join(getSessionsDir(), sessionFileName(id))),
+		);
+	} catch (error) {
+		const reason = errorMessage(error);
+		return {
+			index,
+			id,
+			agent: agent.name,
+			agentSource: agent.source,
+			task: message,
+			description: options.description,
+			exitCode: 1,
+			output: "",
+			stderr: reason,
+			truncated: false,
+			durationMs: Date.now() - startTime,
+			tokens: 0,
+			requests: 0,
+			terminalOutcome: "startup-failed",
+			error: reason,
+		};
+	}
+	try {
+		const session = await AgentLifecycleManager.global().ensureLive(id);
+		const ref = AgentRegistry.global().get(id);
+		const sessionFile = ref?.sessionFile ?? undefined;
+
+		const monitor = createAgentRunMonitor({
+			index,
+			id,
+			agent,
+			task: message,
+			description: options.description,
+			signal,
+			onProgress: options.onProgress,
+			eventBus: options.eventBus,
 			parentToolCallId: options.parentToolCallId,
 			detached: true,
-			agentSource: agent.source,
-			description: options.description,
-			status: "started",
 			sessionFile,
-			index,
+			softRequestBudget: 0,
+			softRequestBudgetNotice: false,
+			maxRuntimeMs: options.maxRuntimeMs ?? 0,
 		});
-	}
+		// A follow-up turn's progress snapshot replaces the spawn's in every observer,
+		// so it carries the same badge or the row loses it the moment the agent is
+		// woken. The live session is the one authority on what it runs.
+		if (session.model) {
+			monitor.progress.resolvedModel = resolvedModelBadge(session.model, session.thinkingLevel);
+		}
 
-	monitor.setActiveSession(session);
-	const unsubscribe = monitor.attach(session);
-	let outcome: DriveOutcome;
-	try {
-		outcome = await driveSessionToYield(session, monitor, message, agent.output);
+		if (options.eventBus) {
+			options.eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
+				id,
+				agent: agent.name,
+				parentToolCallId: options.parentToolCallId,
+				detached: true,
+				agentSource: agent.source,
+				description: options.description,
+				status: "started",
+				sessionFile,
+				index,
+			});
+		}
+
+		monitor.setActiveSession(session);
+		const unsubscribe = monitor.attach(session);
+		let outcome: DriveOutcome;
+		try {
+			outcome = await driveSessionToYield(session, monitor, message, agent.output);
+		} finally {
+			await settleActiveSessionAbort(monitor);
+			unsubscribe();
+			const active = monitor.takeActiveSession();
+			if (active) monitor.captureSalvage(active);
+			monitor.finish();
+			// The waiting flag describes the agent's LATEST word, not its first. A follow-up
+			// turn does not go through `finalizeSubagentLifecycle`, so without this an agent
+			// that once signed off "waiting on X" and has since reported done keeps the
+			// longer close grace for the rest of the session, and the operator's ordinary
+			// budget is never applied to it again.
+			//
+			// Inside the `finally`, and after `captureSalvage`, on purpose. It used to sit
+			// after the whole try/finally, which relied on `driveSessionToYield` never
+			// throwing. That happens to hold today (it catches every path into a
+			// `DriveOutcome`), so this placement fixes no reachable bug, and that is exactly
+			// why it belongs here: "the flag always tracks the latest word" was true only
+			// because of an invariant of a different 160-line function, stated nowhere, and
+			// one added `throw` there would have made it quietly false.
+			AgentRegistry.global().setWaitingOnPeer(id, saysItIsWaitingOnAPeer(agentSignOffText(monitor)));
+		}
+
+		return await finalizeRunResult({
+			monitor,
+			done: { ...outcome, durationMs: Date.now() - startTime },
+			index,
+			id,
+			agent,
+			task: message,
+			signal,
+			artifactsDir: options.artifactsDir,
+			eventBus: options.eventBus,
+			parentToolCallId: options.parentToolCallId,
+			detached: true,
+			sessionFile,
+			startTime,
+		});
 	} finally {
-		await settleActiveSessionAbort(monitor);
-		unsubscribe();
-		const active = monitor.takeActiveSession();
-		if (active) monitor.captureSalvage(active);
-		monitor.finish();
-		// The waiting flag describes the agent's LATEST word, not its first. A follow-up
-		// turn does not go through `finalizeSubagentLifecycle`, so without this an agent
-		// that once signed off "waiting on X" and has since reported done keeps the
-		// longer close grace for the rest of the session, and the operator's ordinary
-		// budget is never applied to it again.
-		//
-		// Inside the `finally`, and after `captureSalvage`, on purpose. It used to sit
-		// after the whole try/finally, which relied on `driveSessionToYield` never
-		// throwing. That happens to hold today (it catches every path into a
-		// `DriveOutcome`), so this placement fixes no reachable bug, and that is exactly
-		// why it belongs here: "the flag always tracks the latest word" was true only
-		// because of an invariant of a different 160-line function, stated nowhere, and
-		// one added `throw` there would have made it quietly false.
-		AgentRegistry.global().setWaitingOnPeer(id, saysItIsWaitingOnAPeer(agentSignOffText(monitor)));
+		releaseLane();
 	}
-
-	return finalizeRunResult({
-		monitor,
-		done: { ...outcome, durationMs: Date.now() - startTime },
-		index,
-		id,
-		agent,
-		task: message,
-		signal,
-		artifactsDir: options.artifactsDir,
-		eventBus: options.eventBus,
-		parentToolCallId: options.parentToolCallId,
-		detached: true,
-		sessionFile,
-		startTime,
-	});
 }
 
 /**
@@ -1879,6 +1938,7 @@ function throwIfRunAborted(abortSignal: AbortSignal): void {
 interface LaunchMarks {
 	perfStart: number;
 	resolvedAt?: number;
+	transcriptOpenedAt?: number;
 	sessionOpenedAt?: number;
 	sessionCreatedAt?: number;
 	readyAt?: number;
@@ -2130,25 +2190,6 @@ function childSessionOptionsBuilder(ctx: ChildSessionContext, runModel: RunModel
 }
 
 /**
- * Create the child's session. When an abort races startup the session may still resolve later
- * holding live LSP/MCP child processes, so it is disposed when it does and a cancelled agent cannot
- * leak them.
- */
-async function createChildSession(
-	parentSessionId: string | undefined,
-	sessionOptions: CreateAgentSessionOptions,
-	awaitAbortable: AbortableAwaiter,
-): Promise<AgentSession> {
-	const sessionPromise = createSubagentSession(parentSessionId, sessionOptions);
-	try {
-		return (await awaitAbortable(sessionPromise)).session;
-	} catch (err) {
-		void sessionPromise.then(created => created.session.dispose()).catch(() => {});
-		throw err;
-	}
-}
-
-/**
  * Lifecycle reviver: park closed the JSONL writer, so reopening takes the single-writer lock cleanly
  * and restores the full message history (createAgentSession → agent.replaceMessages).
  */
@@ -2159,34 +2200,20 @@ function createSessionReviver(
 	// The reviver lives as long as the parked agent, so it captures the fields it reads, never `ctx`
 	// or `ctx.options`: see `childSessionOptionsBuilder`.
 	const { options, sessionFile, settings } = ctx;
+	const cwd = ctx.effectiveCwd;
 	const { id, parentArtifactManager, parentSessionId } = options;
-	return async () => {
-		const currentSessionFile = AgentRegistry.global().get(id)?.sessionFile ?? sessionFile;
-		// Re-peek as well as re-open on every use: /move and handoff can replace the transcript.
-		const current = await SessionManager.peekSessionInit(currentSessionFile);
-		if (!current?.init) {
-			throw new Error(`Cannot revive ${id}: persisted session contract is missing`);
-		}
-		try {
-			await fs.stat(current.cwd);
-		} catch {
-			throw new Error(`Cannot revive ${id}: persisted working directory is unavailable`);
-		}
-		const reopened = await SessionManager.open(currentSessionFile, undefined, undefined, {
-			initialCwd: current.cwd,
-			suppressBreadcrumb: true,
+	return () =>
+		openNativeTranscript(AgentRegistry.global().get(id)?.sessionFile ?? sessionFile, cwd, async reopened => {
+			await readNativeReviveInit(reopened, id);
+			if (parentArtifactManager) reopened.adoptArtifactManager(parentArtifactManager);
+			const revivedSettings = await settings.cloneForCwd(reopened.getCwd());
+			const { session: revived } = await createSubagentSession(
+				parentSessionId,
+				buildSessionOptions(reopened, revivedSettings),
+			);
+			syncStatusWithTurns(AgentRegistry.global(), id, revived);
+			return revived;
 		});
-		if (parentArtifactManager) {
-			reopened.adoptArtifactManager(parentArtifactManager);
-		}
-		const revivedSettings = await settings.cloneForCwd(reopened.getCwd());
-		const { session: revived } = await createSubagentSession(
-			parentSessionId,
-			buildSessionOptions(reopened, revivedSettings),
-		);
-		syncStatusWithTurns(AgentRegistry.global(), id, revived);
-		return revived;
-	};
 }
 
 interface OpenedChildSession {
@@ -2198,24 +2225,42 @@ interface OpenedChildSession {
 /** Open the child's durable session on its resolved model and register it with the monitor and the agent registry. */
 async function openChildSession(ctx: ChildSessionContext): Promise<OpenedChildSession> {
 	const { options, monitor, marks } = ctx;
+	options.onStartupPhase?.("resolve-model");
 	const runModel = await resolveRunModel(ctx);
+	monitor.abortSignal.throwIfAborted();
 	marks.resolvedAt = performance.now();
-	const sessionManager = await ctx.awaitAbortable(
-		SessionManager.open(ctx.sessionFile, undefined, undefined, {
-			initialCwd: ctx.effectiveCwd,
-			suppressBreadcrumb: true,
-		}),
-	);
-	if (options.parentArtifactManager) {
-		sessionManager.adoptArtifactManager(options.parentArtifactManager);
-	}
-	marks.sessionOpenedAt = performance.now();
 	const buildSessionOptions = childSessionOptionsBuilder(ctx, runModel);
-	const session = await createChildSession(
-		options.parentSessionId,
-		buildSessionOptions(sessionManager, ctx.settings),
-		ctx.awaitAbortable,
+	options.onStartupPhase?.("open-transcript");
+	const opening = openNativeTranscript(
+		ctx.sessionFile,
+		ctx.effectiveCwd,
+		async sessionManager => {
+			monitor.abortSignal.throwIfAborted();
+			marks.transcriptOpenedAt = performance.now();
+			if (options.beforeChildStart) {
+				options.onStartupPhase?.("record-launch-grant");
+				await options.beforeChildStart(sessionManager.getSessionId(), sessionManager.getSessionFile()!);
+				monitor.abortSignal.throwIfAborted();
+			}
+			if (options.parentArtifactManager) sessionManager.adoptArtifactManager(options.parentArtifactManager);
+			marks.sessionOpenedAt = performance.now();
+			options.onStartupPhase?.("create-session");
+			const { session } = await createSubagentSession(
+				options.parentSessionId,
+				buildSessionOptions(sessionManager, ctx.settings),
+			);
+			return session;
+		},
+		options.beforeChildStart !== undefined,
 	);
+	let session: AgentSession;
+	try {
+		session = await ctx.awaitAbortable(opening);
+	} catch (error) {
+		// Startup can still resolve after cancellation. The session owns its transcript until it closes.
+		void opening.then(created => created.dispose()).catch(() => {});
+		throw error;
+	}
 	if (runModel.skippedModelReasons.length > 0) {
 		session.sessionManager.appendCustomEntry("agent-model-resolution", {
 			skipped: runModel.skippedModelReasons,
@@ -2373,17 +2418,21 @@ async function startChildSession(
  * the spawner cannot match the declared names: it forwards them as a `deferred` plan and they are
  * judged present or missing against the tree the child was pointed at.
  */
-async function autoloadChildSkills(session: AgentSession, options: ExecutorOptions): Promise<void> {
+async function autoloadChildSkills(session: AgentSession, ctx: ChildSessionContext): Promise<void> {
+	const { options, monitor, awaitAbortable } = ctx;
 	for (const skill of settleAutoloadSkills(options.autoloadSkills, session.skills, options.agent.name)) {
-		const { message } = await buildSkillPromptMessage(skill, "", "autoload");
-		await session.sendCustomMessage(
-			{
-				customType: SKILL_PROMPT_MESSAGE_TYPE,
-				content: message,
-				display: false,
-				details: { name: skill.name, path: skill.filePath },
-			},
-			{ triggerTurn: false },
+		const { message } = await awaitAbortable(buildSkillPromptMessage(skill, "", "autoload"));
+		monitor.abortSignal.throwIfAborted();
+		await awaitAbortable(
+			session.sendCustomMessage(
+				{
+					customType: SKILL_PROMPT_MESSAGE_TYPE,
+					content: message,
+					display: false,
+					details: { name: skill.name, path: skill.filePath },
+				},
+				{ triggerTurn: false },
+			),
 		);
 	}
 }
@@ -2480,6 +2529,8 @@ function logLaunchTiming(options: ExecutorOptions, startTime: number, marks: Lau
 		preRunMs: elapsedMs(acquiredAt, startTime),
 		resolveMs: elapsedMs(marks.perfStart, marks.resolvedAt),
 		sessionOpenMs: elapsedMs(marks.resolvedAt, marks.sessionOpenedAt),
+		transcriptOpenMs: elapsedMs(marks.resolvedAt, marks.transcriptOpenedAt),
+		launchGrantMs: options.beforeChildStart ? elapsedMs(marks.transcriptOpenedAt, marks.sessionOpenedAt) : undefined,
 		createSessionMs: elapsedMs(marks.sessionOpenedAt, marks.sessionCreatedAt),
 		readyMs: elapsedMs(marks.sessionCreatedAt, marks.readyAt),
 		promptToFirstChatMs: elapsedMs(marks.readyAt, marks.firstChatDispatchAt),
@@ -2510,12 +2561,16 @@ async function driveChildRun(
 	try {
 		const opened = await openChildSession(ctx);
 		reviveSession = opened.reviveSession;
+		options.onStartupPhase?.("start-session");
 		await startChildSession(ctx, opened.session, sessionAbortController.signal);
 		unsubscribe = monitor.attach(opened.session);
 		throwIfRunAborted(abortSignal);
-		await autoloadChildSkills(opened.session, options);
+		options.onStartupPhase?.("autoload-skills");
+		await autoloadChildSkills(opened.session, ctx);
+		throwIfRunAborted(abortSignal);
 		ctx.marks.readyAt = performance.now();
 		driveStarted = true;
+		options.onStartupPhase?.("ready");
 		outcome = await driveSessionToYield(opened.session, monitor, options.task, options.outputSchema);
 		if (monitor.abortKind() === "stalled") {
 			if ((await settleActiveSessionAbort(monitor)) && monitor.prepareStallRecovery()) {
@@ -2597,71 +2652,82 @@ export async function runSubprocess(spawnOptions: ExecutorOptions): Promise<Sing
 	const childDepth = (options.taskDepth ?? 0) + 1;
 	const atMaxDepth = !canSpawnAtDepth(maxNestedSpawnDepth, childDepth);
 
-	const monitor = createAgentRunMonitor({
-		index: options.index,
-		id,
-		agent,
-		task: options.task,
-		assignment: options.assignment,
-		description: options.description,
-		modelRegistry: options.modelRegistry,
-		settings,
-		parentActiveModelPattern: options.parentActiveModelPattern,
-		obfuscateProviderText: options.obfuscateProviderText,
-		completeImpl: options.completeImpl,
-		modelOverride,
-		signal,
-		onProgress: options.onProgress,
-		eventBus: options.eventBus,
-		parentToolCallId: options.parentToolCallId,
-		detached: options.detached,
-		sessionFile,
-		softRequestBudget: resolveSoftRequestBudget(settings, agent.name),
-		softRequestBudgetNotice: settings.get("agent.softRequestBudgetNotice") ?? false,
-		maxRuntimeMs: nonNegativeInt(options.maxRuntimeMs ?? settings.get("agent.maxRuntimeMs")),
-	});
-	monitor.beginSessionInitialization();
-
-	const done = await driveChildRun(
-		{
-			options,
-			monitor,
+	if (signal?.aborted) return cancelledBeforeStart(options);
+	let releaseLane: () => void;
+	try {
+		releaseLane = reserveNativeLane(id, path.resolve(sessionFile));
+	} catch (error) {
+		return startupFailedBeforeMonitor(options, error, startTime);
+	}
+	try {
+		const monitor = createAgentRunMonitor({
+			index: options.index,
+			id,
+			agent,
+			task: options.task,
+			assignment: options.assignment,
+			description: options.description,
+			modelRegistry: options.modelRegistry,
 			settings,
+			parentActiveModelPattern: options.parentActiveModelPattern,
+			obfuscateProviderText: options.obfuscateProviderText,
+			completeImpl: options.completeImpl,
+			modelOverride,
+			signal,
+			onProgress: options.onProgress,
+			eventBus: options.eventBus,
+			parentToolCallId: options.parentToolCallId,
+			detached: options.detached,
 			sessionFile,
-			effectiveCwd,
-			// The caller resolved this through `resolveAgentModel`, the one owner of "what model does
-			// this agent run", and handed the patterns down. Falling back to `agent.model` here would let
-			// the definition's frontmatter decide on any path that forgot to resolve.
-			modelPatterns: normalizeModelPatterns(modelOverride),
-			toolNames: resolveChildToolNames(agent, atMaxDepth, settings),
-			spawnsEnv: childSpawnsEnv(agent, atMaxDepth),
-			childDepth,
-			maxNestedSpawnDepth,
-			ircEnabled: isIrcEnabled(settings, childDepth, maxNestedSpawnDepth),
-			awaitAbortable: createAbortableAwaiter(monitor.abortSignal),
-			marks: { perfStart: performance.now() },
-		},
-		startTime,
-		{ agentIdleTtlMs: resolveAgentIdleTtlMs(settings), prune: resolveAgentPruneBudget(settings) },
-	);
-	monitor.finish();
+			softRequestBudget: resolveSoftRequestBudget(settings, agent.name),
+			softRequestBudgetNotice: settings.get("agent.softRequestBudgetNotice") ?? false,
+			maxRuntimeMs: nonNegativeInt(options.maxRuntimeMs ?? settings.get("agent.maxRuntimeMs")),
+		});
+		monitor.beginSessionInitialization();
 
-	return finalizeRunResult({
-		monitor,
-		done,
-		index: options.index,
-		id,
-		agent,
-		task: options.task,
-		assignment: options.assignment,
-		modelOverride,
-		outputSchema: options.outputSchema,
-		signal,
-		artifactsDir: options.artifactsDir,
-		eventBus: options.eventBus,
-		parentToolCallId: options.parentToolCallId,
-		detached: options.detached,
-		sessionFile,
-		startTime,
-	});
+		const done = await driveChildRun(
+			{
+				options,
+				monitor,
+				settings,
+				sessionFile,
+				effectiveCwd,
+				// The caller resolved this through `resolveAgentModel`, the one owner of "what model does
+				// this agent run", and handed the patterns down. Falling back to `agent.model` here would let
+				// the definition's frontmatter decide on any path that forgot to resolve.
+				modelPatterns: normalizeModelPatterns(modelOverride),
+				toolNames: resolveChildToolNames(agent, atMaxDepth, settings),
+				spawnsEnv: childSpawnsEnv(agent, atMaxDepth),
+				childDepth,
+				maxNestedSpawnDepth,
+				ircEnabled: isIrcEnabled(settings, childDepth, maxNestedSpawnDepth),
+				awaitAbortable: createAbortableAwaiter(monitor.abortSignal),
+				marks: { perfStart: performance.now() },
+			},
+			startTime,
+			{ agentIdleTtlMs: resolveAgentIdleTtlMs(settings), prune: resolveAgentPruneBudget(settings) },
+		);
+		monitor.finish();
+
+		return await finalizeRunResult({
+			monitor,
+			done,
+			index: options.index,
+			id,
+			agent,
+			task: options.task,
+			assignment: options.assignment,
+			modelOverride,
+			outputSchema: options.outputSchema,
+			signal,
+			artifactsDir: options.artifactsDir,
+			eventBus: options.eventBus,
+			parentToolCallId: options.parentToolCallId,
+			detached: options.detached,
+			sessionFile,
+			startTime,
+		});
+	} finally {
+		releaseLane();
+	}
 }

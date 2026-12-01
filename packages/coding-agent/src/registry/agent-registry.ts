@@ -379,12 +379,20 @@ export class AgentRegistry {
 		return { selfId: id, parentId: ancestorIds[0], ancestorIds, scope: self?.scope };
 	}
 
-	relationTo(recipientId: string, senderId: string): "self" | "parent" | "ancestor" | "peer" | "unknown" {
-		if (!this.#refs.has(senderId) || !this.#refs.has(recipientId)) return "unknown";
+	relationTo(
+		recipientId: string,
+		senderId: string,
+	): "self" | "parent" | "ancestor" | "child" | "descendant" | "peer" | "unknown" {
+		const sender = this.#refs.get(senderId);
+		const recipient = this.#refs.get(recipientId);
+		if (!sender || !recipient || !AgentRegistry.sameScope(sender.scope, recipient.scope)) return "unknown";
 		if (recipientId === senderId) return "self";
-		const context = this.actorContext(recipientId);
-		if (context.parentId === senderId) return "parent";
-		if (context.ancestorIds.includes(senderId)) return "ancestor";
+		const recipientContext = this.actorContext(recipientId);
+		if (recipientContext.parentId === senderId) return "parent";
+		if (recipientContext.ancestorIds.includes(senderId)) return "ancestor";
+		const senderContext = this.actorContext(senderId);
+		if (senderContext.parentId === recipientId) return "child";
+		if (senderContext.ancestorIds.includes(recipientId)) return "descendant";
 		return "peer";
 	}
 
@@ -586,6 +594,14 @@ export class AgentRegistry {
 		if (sessionFile !== undefined) ref.sessionFile = sessionFile;
 		ref.lastActivity = Date.now();
 		this.#captureIdentity(ref, session, true);
+	}
+
+	/** Publish a live agent's new transcript without changing its status or scope. */
+	publishSessionFile(id: string, session: AgentSession, sessionFile: string | undefined): void {
+		const ref = this.#refs.get(id);
+		if (sessionFile === undefined || !ref || ref.session !== session || ref.sessionFile === sessionFile) return;
+		this.attachSession(id, session, sessionFile);
+		this.#emit({ type: "status_changed", ref });
 	}
 
 	detachSession(id: string): void {

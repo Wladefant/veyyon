@@ -19,7 +19,7 @@ import { type InstrumentationLevel, sessionTelemetryDetail } from "@veyyon/ai/in
 import { errorMessage, logger, Snowflake } from "@veyyon/utils";
 import { settingsOrNull } from "../config/settings-instance";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
-import { type AgentKind, AgentRegistry } from "../registry/agent-registry";
+import { type AgentActorContext, type AgentKind, AgentRegistry } from "../registry/agent-registry";
 import type { CustomMessage } from "../session/messages";
 
 export interface IrcMessage {
@@ -37,11 +37,13 @@ export interface IrcMessage {
 	/** Runtime-stamped identity; absent on legacy records, never inferred from body text. */
 	actor?: {
 		source: "agent";
-		relation: "self" | "parent" | "ancestor" | "peer" | "unknown";
+		relation: "self" | "parent" | "ancestor" | "child" | "descendant" | "peer" | "unknown";
 		selfId: string;
 		parentId?: string;
 		ancestorIds: string[];
 		scope?: string;
+		sender: AgentActorContext;
+		senderRegistered: boolean;
 	};
 }
 
@@ -268,6 +270,26 @@ export class IrcBus {
 		this.#instrumentationLevel = instrumentationLevel;
 	}
 
+	#bindArtifactLinks(body: string, from: string): string {
+		if (!body.includes("artifact://")) return body;
+		const sender = this.#registry.get(from);
+		const manager = sender?.session?.sessionManager;
+		if (!manager) return body;
+
+		// Native children share the root's artifact store. Name the root in
+		// that case so links still work after the sending child is released.
+		const dir = manager.getArtifactsDir();
+		const root = this.#registry.mainInScope(sender?.scope)?.session?.sessionManager;
+		const owner = root && dir && root.getArtifactsDir() === dir ? root : manager;
+		const session = encodeURIComponent(owner.getSessionId());
+		// Bind only unscoped numeric links. Keep existing owners, line selectors,
+		// and prose punctuation intact when a recipient forwards a link.
+		return body.replace(
+			/\bartifact:\/\/\d+(?:\?view=metadata)?(?=$|[\s`"'<>()[\]{},;!:]|\.(?![\w./]))/g,
+			link => `${link}${link.includes("?") ? "&" : "?"}session=${session}`,
+		);
+	}
+
 	/**
 	 * Fire-and-forget delivery. Never blocks on the recipient generating
 	 * anything: the receipt reports how the message reached the recipient
@@ -302,12 +324,15 @@ export class IrcBus {
 		// each of them is how a log silently loses the cases nobody tested.
 		const message: IrcMessage = {
 			...msg,
+			body: this.#bindArtifactLinks(msg.body, msg.from),
 			id: Snowflake.next(),
 			ts: Date.now(),
 			actor: {
 				source: "agent",
 				relation: this.#registry.relationTo(msg.to, msg.from),
 				...this.#registry.actorContext(msg.to),
+				sender: this.#registry.actorContext(msg.from),
+				senderRegistered: this.#registry.get(msg.from) !== undefined,
 			},
 			...(opts?.completion ? { completion: opts.completion } : {}),
 		};
@@ -642,7 +667,8 @@ export class IrcBus {
 
 		try {
 			const delivery = await session.deliverIrcMessage(message, opts);
-			if (message.completion) this.#takeMatchingWaiter(message.to, message.from, message.completion.id)?.resolve(message);
+			if (message.completion)
+				this.#takeMatchingWaiter(message.to, message.from, message.completion.id)?.resolve(message);
 			// A native result must reach durable context before a blocked caller consumes it.
 			if (!opts?.suppressRelay) this.#relayToMainUi(message, this.#scopeOf(message));
 			return {
@@ -729,7 +755,8 @@ export class IrcBus {
 
 		const visibleCompletionIds = new Set(
 			(this.#registry.get(agentId)?.session?.sessionManager?.getEntries() ?? []).flatMap(entry =>
-				entry.type === "custom_message" && entry.customType === "task:continuation" &&
+				entry.type === "custom_message" &&
+				entry.customType === "task:continuation" &&
 				typeof Reflect.get(entry.details ?? {}, "completionId") === "string"
 					? [Reflect.get(entry.details ?? {}, "completionId") as string]
 					: [],

@@ -363,6 +363,23 @@ describe("migrateLegacyDefaultProfileLayout", () => {
 		expect(fs.readFileSync(path.join(agents, "auditor.md"), "utf8")).toContain("name: auditor");
 	});
 
+	it("keeps host runtime files at the global root", () => {
+		const root = getGlobalConfigRootDir();
+		const runDir = path.join(root, "run");
+		fs.mkdirSync(path.join(root, "agent"), { recursive: true });
+		fs.writeFileSync(path.join(root, "agent", "agent.db"), "db");
+		const terminal = path.join(runDir, "terminals", "owner.json");
+		fs.mkdirSync(path.dirname(terminal), { recursive: true });
+		fs.writeFileSync(terminal, "host runtime state");
+
+		const result = migrateLegacyDefaultProfileLayout();
+
+		expect(result.migrated).toBe(true);
+		expect(result.movedEntries).not.toContain(path.basename(runDir));
+		expect(fs.existsSync(path.join(result.targetDir, path.basename(runDir)))).toBe(false);
+		expect(fs.readFileSync(terminal, "utf8")).toBe("host runtime state");
+	});
+
 	it("leaves named profiles untouched under profiles/", () => {
 		const root = getGlobalConfigRootDir();
 		fs.mkdirSync(path.join(root, "agent"), { recursive: true });

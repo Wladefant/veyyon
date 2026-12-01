@@ -13,12 +13,17 @@ import {
 	type ShellRunResult,
 } from "@veyyon/natives";
 import { isExecutable, type ShellConfig } from "@veyyon/utils/procmgr";
+import { settleWithin } from "@veyyon/utils/scoped-timeout";
 import { Settings, type ShellMinimizerSettings } from "../config/settings";
-import { ProducerOutputGuard } from "../secrets/producer-output";
+import { hasOversizedLine, ProducerOutputGuard } from "../secrets/producer-output";
 import { sessionCpuLimit } from "../session/cpu-limit";
-import { DEFAULT_MAX_BYTES, LIVE_OUTPUT_INTERVAL_MS, OutputSink } from "../session/streaming-output";
 import {
-	type OutputArtifactError,
+	DEFAULT_MAX_BYTES,
+	LIVE_OUTPUT_INTERVAL_MS,
+	OutputSink,
+	type OutputSummary,
+} from "../session/streaming-output";
+import {
 	resolveOutputMaxColumns,
 	resolveOutputSinkArtifactMaxBytes,
 	resolveOutputSinkWindow,
@@ -83,8 +88,7 @@ export interface BashExecutorOptions {
 	) => Promise<string | undefined>;
 }
 
-export interface BashResult {
-	output: string;
+export interface BashResult extends OutputSummary {
 	exitCode: number | undefined;
 	/**
 	 * The signal that killed the command, when it died from one.
@@ -98,14 +102,6 @@ export interface BashResult {
 	cancelled: boolean;
 	outputIncomplete?: boolean;
 	timedOut?: boolean;
-	truncated: boolean;
-	totalLines: number;
-	totalBytes: number;
-	outputLines: number;
-	outputBytes: number;
-	artifactId?: string;
-	artifactElidedBytes?: number;
-	artifactError?: OutputArtifactError;
 	workingDir?: string;
 }
 
@@ -390,6 +386,8 @@ async function releaseShell(sessionKey: string, lease: ShellLease, reset: boolea
 }
 
 const NATIVE_TIMEOUT_BACKSTOP_GRACE_MS = 200;
+// Cover the addon's 3 s absolute post-exit drain plus time to deliver its result to JS.
+const NATIVE_DRAIN_RECONCILE_MS = 3_250;
 
 /**
  * The two ways a run ends before its result: the caller's signal and the executor deadline. Either aborts
@@ -441,13 +439,9 @@ class RunStop {
 		return this.#shellAbort;
 	}
 
-	disarmDeadline(): void {
-		clearTimeout(this.#timer);
-		this.#timer = undefined;
-	}
-
 	dispose(): void {
 		clearTimeout(this.#timer);
+		this.#timer = undefined;
 		this.#userSignal?.removeEventListener("abort", this.#onUserAbort);
 	}
 
@@ -508,8 +502,13 @@ function interruptedRunAnnotation(result: ShellRunResult, timeoutMs: number | un
 
 const INCOMPLETE_CAPTURE_NOTICE = "Shell output capture is incomplete";
 
-function replaceIncompleteCapture(sink: OutputSink, capturedOutput: string | undefined): void {
-	if (capturedOutput !== undefined) sink.replace(capturedOutput);
+function replaceIncompleteCapture(
+	sink: OutputSink,
+	capturedOutput: string | undefined,
+	captureIsDrainPrefix: boolean | undefined,
+	acceptedOutput: boolean,
+): void {
+	if (capturedOutput !== undefined && !(captureIsDrainPrefix && acceptedOutput)) sink.replace(capturedOutput);
 }
 
 /**
@@ -524,6 +523,9 @@ async function spliceMinimizedOutput(
 	redactOutput?: (text: string) => string,
 ): Promise<void> {
 	if (!minimized || minimized.text === minimized.originalText) return;
+	// Wide records use the guarded stream for both capture and omission notices.
+	// Re-saving the minimizer snapshot could advertise a record the guard withheld.
+	if (hasOversizedLine(minimized.originalText)) return;
 	sink.replace(minimized.text);
 	if (!onMinimizedSave) return;
 	const artifactId = await onMinimizedSave(new ProducerOutputGuard(redactOutput).sanitize(minimized.originalText), {
@@ -614,7 +616,8 @@ async function runBash(
 	// Output sink for truncation and artifact handling. sink.push() is synchronous: buffer management,
 	// counters and onChunk all run inline, and artifact file writes run asynchronously inside the sink.
 	const sink = new OutputSink({
-		outputGuard: new ProducerOutputGuard(options?.redactOutput),
+		outputGuard: ProducerOutputGuard.forShellCapture(options?.redactOutput),
+		spillWideRecords: true,
 		onChunk: options?.onChunk,
 		artifactPath: options?.artifactPath,
 		artifactId: options?.artifactId,
@@ -642,6 +645,7 @@ async function runBash(
 	const setupElapsedMs = performance.now() - gate.startedAt;
 	const stop = new RunStop(lease.shell, options?.timeout, options?.signal, setupElapsedMs);
 	let acceptingChunks = true;
+	let acceptedOutput = false;
 
 	let resetSession = false;
 	try {
@@ -657,26 +661,52 @@ async function runBash(
 				...(cpuBudgetId ? { cpuBudgetId } : {}),
 			},
 			(err, chunk) => {
-				if (!err && acceptingChunks) sink.push(chunk);
+				if (!err && acceptingChunks) {
+					acceptedOutput = true;
+					sink.push(chunk);
+				}
 			},
 		);
-		const outcome = await new ExponentialYield().race<RunOutcome>([
+		let outcome = await new ExponentialYield().race<RunOutcome>([
 			runPromise.then(result => ({ result })),
 			stop.stopped.then(stopped => ({ stopped })),
 		]);
-		acceptingChunks = false;
 		if ("stopped" in outcome) {
-			resetSession = lease.persistent !== undefined;
-			abandonStoppedRun(sessionKey, lease, runPromise, stop);
-			const timedOut = outcome.stopped.startsWith("Command timed out");
-			return await cancelledResult(sink, `${outcome.stopped}\n${INCOMPLETE_CAPTURE_NOTICE}`, timedOut, true);
+			const reconciled = await settleWithin(
+				runPromise.then(result => ({ result })),
+				stop.nativeTimeoutMs !== undefined && stop.shellAbort === undefined
+					? NATIVE_DRAIN_RECONCILE_MS
+					: NATIVE_TIMEOUT_BACKSTOP_GRACE_MS,
+				undefined,
+			);
+			if (!reconciled) {
+				acceptingChunks = false;
+				stop.dispose();
+				resetSession = lease.persistent !== undefined;
+				abandonStoppedRun(sessionKey, lease, runPromise, stop);
+				const timedOut = outcome.stopped.startsWith("Command timed out");
+				return await cancelledResult(
+					sink,
+					`${outcome.stopped}\n${INCOMPLETE_CAPTURE_NOTICE}\nCommand outcome uncertain. Do not retry this write before reconciliation.`,
+					timedOut,
+					true,
+				);
+			}
+			outcome = reconciled;
 		}
-		stop.disarmDeadline();
+		// Native delivery has settled. Do not abort this shell during artifact writes.
+		acceptingChunks = false;
+		stop.dispose();
 		const { result } = outcome;
-		if (result.timedOut || result.cancelled) {
+		if (stop.shellAbort || result.timedOut || result.cancelled) {
 			resetSession = true;
 			if (lease.persistent) quarantineShellSession(sessionKey, runPromise, stop.shellAbort);
-			if (result.outputIncomplete) replaceIncompleteCapture(sink, result.capturedOutput);
+		}
+		if (result.timedOut || result.cancelled) {
+			if (result.outputIncomplete) {
+				replaceIncompleteCapture(sink, result.capturedOutput, result.captureIsDrainPrefix, acceptedOutput);
+			}
+			await spliceMinimizedOutput(sink, result.minimized, options?.onMinimizedSave, options?.redactOutput);
 			return await cancelledResult(
 				sink,
 				`${interruptedRunAnnotation(result, options?.timeout)}${result.outputIncomplete ? `\n${INCOMPLETE_CAPTURE_NOTICE}` : ""}`,
@@ -685,7 +715,8 @@ async function runBash(
 			);
 		}
 		if (result.outputIncomplete) {
-			replaceIncompleteCapture(sink, result.capturedOutput);
+			replaceIncompleteCapture(sink, result.capturedOutput, result.captureIsDrainPrefix, acceptedOutput);
+			await spliceMinimizedOutput(sink, result.minimized, options?.onMinimizedSave, options?.redactOutput);
 			return {
 				exitCode: result.exitCode,
 				signal: result.signal,

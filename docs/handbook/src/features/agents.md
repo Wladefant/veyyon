@@ -86,6 +86,21 @@ because no closer role is available.
 An agent role is routing guidance, not a security boundary. Use the
 [sandbox](./sandbox.md) when you need to restrict filesystem or process access.
 
+## Native agent capacity
+
+Each Veyyon process can run up to 100 native agent lanes at once.
+The per-session `agent.maxConcurrency` setting still applies to task scheduling.
+At the process limit, a new lane fails immediately. An idle retained agent does
+not use a lane until it runs another turn. A retained turn for an already active
+agent shares that agent's lane.
+
+Veyyon does not coordinate this limit across processes or with external workers.
+It ignores old lane ledgers on disk.
+
+A separate owner marker protects each native agent's transcript until that
+session closes. A second process cannot open the same native transcript for a
+turn. Sessions that use different transcripts do not share an owner marker.
+
 ## Choosing agents
 
 `agent.agents` holds one row per agent name. You choose initial permissions in

@@ -4,6 +4,166 @@
 
 ## [Unreleased]
 
+## [1.12.4] - 2026-11-28
+
+### Added
+
+- Set different auto-compaction thresholds by model with `compaction.thresholdByModel` ([#1088](https://github.com/Wladefant/veyyon/issues/1088)).
+- Expose a bounded live agent roster through the session owner's authenticated terminal control endpoint ([Refs Wladefant/superboard#3039](https://github.com/Wladefant/superboard/issues/3039)).
+- Resolve a model-specific compaction threshold before the profile threshold.
+- Preserve structured subagent launch grants in the issuing root journal without copying them to forks or branches.
+- Allow async file locks to prepare the owner record before entering a caller's publication guard ([#1183](https://github.com/Wladefant/veyyon/issues/1183)).
+
+### Fixed
+
+- Sanitize eval tool status, including shell commands and nested summaries, before sending live updates or retaining results ([Refs #939](https://github.com/Wladefant/veyyon/issues/939)).
+- Give forwarded browser extension CDP commands 30 seconds to receive a reply from Chrome ([Refs #709](https://github.com/Wladefant/veyyon/issues/709)).
+- Include source file, line, and column in legacy Pi export prepass errors when Bun provides them ([Refs #985](https://github.com/Wladefant/veyyon/issues/985)).
+- Report whether a launch broker candidate exited or startup timed out. Keep a missing endpoint separate from the unknown cause ([Refs Wladefant/superboard#2626](https://github.com/Wladefant/superboard/issues/2626)).
+- Bound stderr history across supervised child runs. Keep active files and seven days of sealed evidence when the profile reaches the cap ([Refs Wladefant/superboard#3367](https://github.com/Wladefant/superboard/issues/3367)).
+- Keep scanned long Bash output lines in a readable artifact without losing the command's exit status ([Refs Wladefant/superboard#2616](https://github.com/Wladefant/superboard/issues/2616)).
+- Report terminal queue capacity while delivery is blocked. Keep durable Telegram input IDs separate from confirmed journal entries ([Refs Wladefant/superboard#3473](https://github.com/Wladefant/superboard/issues/3473)).
+- Show detached child startup phases in `job list` and `irc list`, even before the child registers. Measure transcript open and launch-grant publication separately ([Refs Wladefant/superboard#3081](https://github.com/Wladefant/superboard/issues/3081)).
+- Report when a detached child cannot receive IRC yet, with its job ID and confirmation that no message was buffered ([Refs Wladefant/superboard#3110](https://github.com/Wladefant/superboard/issues/3110)).
+- Retry known provider DNS failures on the current model before trying a fallback, and keep the remaining retry budget for retryable errors when no fallback can switch ([Refs #1274](https://github.com/Wladefant/veyyon/issues/1274)).
+- Settle failed turns when the scheduler skips their automatic retry continuation ([Refs #1273](https://github.com/Wladefant/veyyon/issues/1273)).
+- Report cancelled children separately from failures in inline task batches ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- Honor configured OAuth scopes when reauthorizing MCP servers and prefer protected-resource scopes over a general supported scope list ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- Stop MCP HTTP responses from starting a JSON body read after cancellation ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- Reject invalid browser app routes before launch, cache IRC schemas across launches, and repair tool and trust regression coverage ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- Keep the default and allowed agent types in the shorter task prompt ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- Return promptly when a Python eval cell does not acknowledge cancellation. Report that the cell may still be running without stopping the kernel ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- Restore idle queue delivery, bounded `/btw` promotion, terminal error records, raw SSE capture access, and TTSR rules from approved plugins. Let print mode exit past untimed bash jobs and log failed extension aborts in spawned agents ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- Keep MCP authentication refresh within the request deadline ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- Repair nine headless regression suites for OVH CI without changing runtime behavior ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- Bind native worker claims before accepting detached dispatch, retain the previous stage on rejected dispatch, and restore task lifecycle notifications ([Refs #1110](https://github.com/Wladefant/veyyon/issues/1110)).
+- Reject all queued ACP prompts when their session closes ([#851](https://github.com/Wladefant/veyyon/issues/851)).
+- Stage Windows WriteTool edits and archive rewrites with the existing file's DACL. Write archive bytes through the staging handle instead of reopening the temp path ([Refs #1157](https://github.com/Wladefant/veyyon/issues/1157)).
+- Fence synchronized sessions after an invalid initial lease, and wait for queued message writes before deduplicating results ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- Defer ArkType schema creation for BTW history and the browser extension relay until validation needs it ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- Keep large bash output streams draining while retaining bounded inline and artifact output ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- Keep long streamed tool previews current without repeatedly parsing the whole call. ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- Match CLI help and completion to command metadata, including the terminal-control summary. Separate MCP event wiring from startup and account for more session subprocesses in the CPU budget ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- Track refusal fence installation sites after the session split ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- Restore the raw SSE debug viewer and tell agents to use verified IRC names ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- Restore automatic handoff for expensive child sessions without requiring mid-turn compaction or terminating active descendants ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- Retry assistant drafts interrupted by a socket reset when their text can be retracted, without replaying dispatched tool calls ([Refs #1278](https://github.com/Wladefant/veyyon/issues/1278)).
+- Keep Windows release preparation running by leaving Rust checks to release CI ([Refs #728](https://github.com/Wladefant/veyyon/issues/728)).
+- Raise `TimeoutError` when a delegated Python eval `read()` stalls on the tool bridge. Keep `local://` reads on disk ([Refs #1086](https://github.com/Wladefant/veyyon/issues/1086)).
+- Keep saved output links tied to the sender's artifact store when agents share them over local IRC ([Refs #1080](https://github.com/Wladefant/veyyon/issues/1080)).
+- Let the retry ladder move past a Codex fallback when credential lookup stalls ([Refs #1273](https://github.com/Wladefant/veyyon/issues/1273)).
+- Exclude restated session blocks from the retained-history budget so manual compaction leaves genuinely small conversations alone ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- Require a per-attempt token for loopback OAuth launch shortcuts to protect the pending authorization URL ([#1149](https://github.com/Wladefant/veyyon/issues/1149)).
+- Recheck old Antigravity quota predictions against the same window in a fresh summary. Keep confirmed rate-limit holds in force ([Superboard #2679](https://github.com/Wladefant/superboard/issues/2679)).
+- Keep Gemini 4 tool history valid on Cloud Code Assist after a model switch or compaction ([#1284](https://github.com/Wladefant/veyyon/issues/1284)).
+- Cap new HTTP 400 and 413 request dumps at 256 files or 64 MiB per profile. Keep recent dumps for seven days and leave legacy files untouched ([Superboard #3367](https://github.com/Wladefant/superboard/issues/3367)).
+- Time out stalled Codex request setup without cutting off active thinking or tool responses ([Refs #1273](https://github.com/Wladefant/veyyon/issues/1273)).
+- Defer ArkType schema creation until the first OpenAI transcription response needs validation ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- Retry empty provider responses without treating them as account plan denials ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- With load balancing on, a saved Codex account leads when eligible and yields to another enabled login when blocked.
+- Preserve a draft session when reloading its planned transcript path before the first write ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- Drain queued appends before locking a rewrite, then scan a fixed journal snapshot and replay later appends without rereading the full file ([#1225](https://github.com/Wladefant/veyyon/issues/1225)).
+- Publish queued sibling launch grants in one durable root journal replacement instead of copying the transcript for each child ([#1232](https://github.com/Wladefant/veyyon/issues/1232)).
+- Let sibling native transcripts open while another transcript's owner record is still syncing ([#1183](https://github.com/Wladefant/veyyon/issues/1183)).
+- Use the shared session filename rule when publishing a staged journal ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- Keep compacted tool results on disk when their codec has no migration to run ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- A Windows shell timeout stops descendants even if an intermediate process has exited ([#1182](https://github.com/Wladefant/veyyon/issues/1182)).
+- Show `secret_request` status and metadata without printing raw tool output or secret handles ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- Apply the destination's Windows DACL when creating an opt-in atomic write stage and refuse to overwrite a file that appears during a create ([Refs #1157](https://github.com/Wladefant/veyyon/issues/1157)).
+- Keep Windows NTFS replacement to one rename, and reject new alternate streams or changed attributes before publication ([Refs #1157](https://github.com/Wladefant/veyyon/issues/1157)).
+
+## [1.12.3] - 2026-11-21
+
+### Added
+
+- Allow a root task dispatch to grant a child explicit GitHub merge or review dismissal access to named repositories. Wait for the grant receipt to reach disk before starting the child.
+
+### Fixed
+
+- Return unconfirmed IRC delivery promptly when a local send without `await` cannot get a receipt ([#1224](https://github.com/Wladefant/veyyon/issues/1224)).
+
+## [1.12.2] - 2026-11-21
+
+### Added
+
+- Add Claude Fable 5.2 and Claude Mythos 5.2 to the first-party Anthropic catalog, with 1M context, 128k output, image input, and adaptive thinking.
+
+### Fixed
+
+- Share one relocation gate acquisition across overlapping native agent starts in the same session. Each transcript still has its own lease.
+- Align Anthropic OAuth with Claude Code 2.1.321 and remove the retired mid-conversation system beta from requests.
+
+## [1.12.1] - 2026-11-20
+
+### Added
+
+- Expose a synchronous advisory lock handle for session journal append batches ([#1194](https://github.com/Wladefant/veyyon/issues/1194)).
+
+### Removed
+
+- Remove the lane ledger path helper and keep the host `run` directory exempt from profile migration.
+
+### Fixed
+
+- Refresh the foreground conversation's Herdr resume command while Veyyon runs. This lets Veyyon replace a lost command before Herdr restarts.
+- Wait for pending journal writes during session disposal and awaitable process shutdown ([#1194](https://github.com/Wladefant/veyyon/issues/1194)).
+- Replace the shared lane ledger and its CLI with a 100-lane limit per Veyyon process, so native spawns, wakes, and exits do not wait for a ledger lock.
+- Reject concurrent opens of the same native transcript without blocking other transcripts.
+- Retry the current Codex model once after a replay-safe WebSocket close before switching models ([Refs #1203](https://github.com/Wladefant/veyyon/issues/1203)).
+- Strip unsupported array validation keywords from Gemini tool declarations while retaining local argument validation ([#1190](https://github.com/Wladefant/veyyon/issues/1190)).
+- Share one file lock across a synchronous burst of session journal appends without delaying their visibility ([#1194](https://github.com/Wladefant/veyyon/issues/1194)).
+- Wait for the session's own queued journal append before rejecting an operator answer as stale ([#1211](https://github.com/Wladefant/veyyon/pull/1211)).
+- Allow native agent sessions to reserve their transcript until close, so a second process cannot open the same transcript for a concurrent turn.
+- Refuse to move session artifacts while a native child owns its transcript. Retry the move after the child closes.
+- A stalled shell output callback no longer hides a completed command's exit status. Results mark incomplete capture and retain up to 64 KiB of diagnostics when no callback succeeded.
+- Wait for callbacks registered during process cleanup before shutdown ([#1194](https://github.com/Wladefant/veyyon/issues/1194)).
+- Queue same-process Windows file-lock contenders, retry sharing errors at release, and recover failed releases from the owning process.
+- Fixed lock waits that exceeded their retry budget when other waiters timed out while the holder still held the lock.
+- File-lock release warnings now keep the underlying Windows access error when cleanup stays blocked.
+- Report the owner, age, and phase when an asynchronous file-lock queue stalls ([Refs #1183](https://github.com/Wladefant/veyyon/issues/1183)).
+- Skip speculative owner writes while a lock is held, and let async callers opt into a bounded contention wait ([#1183](https://github.com/Wladefant/veyyon/issues/1183)).
+- Retry transient Windows access errors when restoring a live file lock from its transition directory ([Refs #1183](https://github.com/Wladefant/veyyon/issues/1183)).
+- Retire newly acquired file locks when validation after publication fails so later callers can acquire the lock ([#1213](https://github.com/Wladefant/veyyon/pull/1213)).
+
+## [1.12.0] - 2026-11-18
+
+### Added
+
+- Enforce host-wide shared lane admission ledger (cap 100) and `veyyon lane-admission` CLI ([Refs #1113](https://github.com/Wladefant/veyyon/issues/1113)).
+
+### Fixed
+
+- Keep admission limits read-only during ordinary calls, add explicit host-cap updates, and bound failed release attempts with fenced reconciliation.
+- Keep parent IRC delivery and retained result receipts durable while an asynchronous session rewrite holds the journal lock ([Refs #774](https://github.com/Wladefant/veyyon/issues/774)).
+- Give every native result wake one durable continuation phase. Keep pending tool results ahead of completion notices and prevent reuse of an earlier phase's terminal result ([Refs #1159](https://github.com/Wladefant/veyyon/issues/1159)).
+- Wait for result and parent-target journal writes before retained IRC delivery. Queue parent sends while asynchronous rewrites hold the journal lock ([Refs #774](https://github.com/Wladefant/veyyon/issues/774)).
+- Persistence for journal-lock result targets and busyparent queueing ([Refs #774](https://github.com/Wladefant/veyyon/issues/774)).
+- Block common Bash tool commands that stop host processes by name or pattern while preserving verified PID cleanup ([#751](https://github.com/Wladefant/veyyon/issues/751)).
+
+## [1.11.1] - 2026-11-17
+
+### Fixed
+
+- Finish working-directory changes even when background agent results continue to arrive. Append new session entries without republishing the transcript for each one.
+
+## [1.11.0] - 2026-11-17
+
+### Added
+
+- Native `BashTool` commands attest the live main or subagent caller through `VEYYON_CALLER_URL` and `VEYYON_CALLER_TOKEN` over a lazy loopback HTTP endpoint, rejecting user `env` overrides and clearing inherited receipt variables when no live actor owns the session.
+
+### Fixed
+
+- Python eval cancellation targets the request without killing the shared kernel, and only its live primary owner can reset it.
+- Shared eval kernels retain implicit owners when explicit co-owners join or leave during startup and active use.
+- Python eval cancellation releases queued worker custody and completed cancellation records while suppressing output from workers still running.
+
+## [1.10.12] - 2026-11-17
+
+### Fixed
+
+- Classify registered child and descendant IRC senders from registry ancestry, and render sender lineage separately from recipient identity while keeping external-session notices non-lineage.
+
 ## [1.10.11] - 2026-11-17
 
 ### Fixed

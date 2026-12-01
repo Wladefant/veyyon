@@ -52,7 +52,6 @@ with `--rung=microvm`.
 
 Some Linux hosts deny bwrap user namespaces through AppArmor despite the sysctl setting.
 The probe runs bubblewrap because the sysctl alone does not prove that it works.
-WSL on this PC supports the bwrap boundary.
 
 ## The contract
 
@@ -83,39 +82,60 @@ bash scripts/test-sandbox/leak-proof.sh             # the red run, every availab
 Package scripts wrap the common ones: `test:sandbox:probe`, `test:sandbox:build`,
 `test:sandbox:remote:build`, `test:sandbox:proof`.
 
-### Windows through WSL
+### Linux dependencies for the bwrap rung
 
-Use WSL when Windows has no available kernel sandbox. Do not run bare `bun test`.
-The bwrap guest uses Linux system paths, not the Windows PATH inherited by `wsl --exec`.
-Install the manifest's Bun version in `/usr/local/bin/bun`, outside the hidden home.
-Git and sh must also exist in the WSL distro.
+The bwrap rung needs a Linux host with `bwrap`, `git`, `sh`, and the Bun version named in the
+manifest. Install that Bun at `/usr/local/bin/bun`, outside the hidden home.
 
-If a Windows worktree has no Linux dependencies, install them in a separate WSL checkout.
-Use `bun install --frozen-lockfile` there, through a medium build slot.
-Never install through a shared Windows `node_modules` junction.
-Set `VEYYON_SANDBOX_NODE_MODULES` to that checkout's absolute Linux `node_modules` path.
-Bwrap binds that tree read-only over the tested worktree's `node_modules`. It also
-automatically binds the tested worktree's `packages` over the dependency checkout's
-workspace packages, so aliases such as `@veyyon/catalog/models` resolve to the code
-under test.
-Put the command in a shell script to keep `$?` from expanding on Windows:
+Dependencies come from a separate Linux checkout. Never install through a shared `node_modules`
+junction. In that checkout, run `bun install --frozen-lockfile`, then set
+`VEYYON_SANDBOX_NODE_MODULES` to its absolute `node_modules` path.
 
-```sh
-#!/bin/bash
-set -euo pipefail
-cd /mnt/c/Users/wkiri/development/<worktree>
-bash scripts/test-sandbox/run.sh --rung=bwrap bun test <paths>
+The bwrap rung binds that tree read-only over the tested worktree's `node_modules`. It also
+binds the tested worktree's `packages` over the dependency checkout's workspace packages, so
+aliases such as `@veyyon/catalog/models` resolve to the code under test.
+
+`bwrap-path-proof.sh` checks that `bun`, `git`, and `sh` still resolve inside the sandbox when
+the launcher passes a Windows-only `PATH`.
+
+Focused Linux evidence for pull requests runs on OVH CI. See [OVH CI](../../docs/internal/ovh-ci.md).
+
+
+### Native Windows AppContainer
+
+Native Windows execution runs inside a kernel AppContainer isolation profile.
+PowerShell launches `scripts/test-sandbox/run.ps1` with disposable scratch staging.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-sandbox/run.ps1 -- bun test <paths>
 ```
 
-Run that script through the PC's medium build slot:
+For the NTFS cross-volume case, pass `-ScratchRoot` and `-SecondaryScratchRoot`
+before `--`. Use existing scratch bases on different NTFS volumes. Pass the
+canonical local drive path for the secondary base. The runner creates a new
+private child relative to an open directory handle and grants access at
+creation. The guest must remove its own secondary fixtures. The runner removes
+the empty child by handle and reports a cleanup failure if entries remain.
+Without a secondary base, the cross-volume case reports a skip.
 
-```text
-python C:/Users/wkiri/.veyyon/workflows/build_slot.py run <lane>-tests --class medium --timeout 2400 -- wsl.exe --exec /bin/bash /mnt/c/<script-path>
-```
+Run `secondary-scratch-proof.ps1 -ScratchRoot <existing-scratch-base>` to check
+the native secondary scratch creation and cleanup rules.
 
-Read the Bun summary. A receipt passes only with `N pass`, `0 fail`, and `N > 0`.
-Exit status alone does not prove that tests ran.
-
+1. Built-in AppContainer constraints:
+   The Windows kernel enforces low integrity and capability sandboxing.
+   Network, host credentials, and user home directories remain inaccessible.
+   Access tokens pass through `UpdateProcThreadAttribute` with `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`.
+2. Clean environment and scratch staging:
+   Environment variables inherit an explicit whitelist (`SystemRoot`, `PATH`, `ComSpec`).
+   Directories (`HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `TMP`, `TEMP`) point to a private-DACL disposable scratch directory under `ProgramData` (inheritance disabled, no public ACEs, ancestor reparse points rejected).
+   Only allowlisted root runtime configs (`package.json`, `bunfig.toml`, `tsconfig*.json`, `biome.json*`, `Cargo.*`, lockfiles) and reparse-free workspace source trees stage into scratch; workspace aliases in `node_modules` are rebuilt from staged package manifests.
+3. Denied sentinel admission and job lifecycle:
+   `run.ps1` creates a temporary host sentinel in the operator's real user profile and removes only that file in `finally`.
+   The in-container guest entry tests real home and sentinel accessibility before admitting test execution; if any host path is readable, execution halts with code 126.
+   `AppContainerLauncher` assigns the suspended guest to a kill-on-close Windows Job Object (no breakaway) before resuming, terminating all descendants on exit or timeout.
+   Windows kernel isolation does not allow write access to `C:\` outside the granted scratch directories.
+   Tests that attempt `fs.mkdir` directly on `C:\` (such as `path-literal-colon-selector.test.ts` fixture `C:\veyyon-reg-*`) trigger real-data tripwires or filesystem permission errors.
+   Pure kernel isolation disallows runtime monkeypatching or fake redirection shims.
 ## The remote rung
 
 Set `VEYYON_SANDBOX_REMOTE_HOST=<user>@<host-or-address>` to enable it; there is no

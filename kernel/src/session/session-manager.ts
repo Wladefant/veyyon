@@ -16,6 +16,7 @@ import {
 	stringifyJson,
 	toError,
 } from "@veyyon/utils";
+import { acquireFileLock, type FileLockHandle, tryWithFileLock, withFileLock } from "@veyyon/utils/file-lock";
 import { pathStateSync } from "@veyyon/utils/fs-optional";
 import { sessionFileName, sessionFileStem } from "@veyyon/utils/session-file";
 import { ArtifactManager } from "./artifacts";
@@ -62,11 +63,19 @@ import {
 	type SessionLifecycleState,
 	type SessionTitleSource,
 	type SessionTreeNode,
+	SUBAGENT_LAUNCH_GRANT_ENTRY_TYPE,
+	type SubagentLaunchGrant,
 	TITLE_CHANGE_ENTRY_TYPE,
 	type TitleChangeEntry,
 	type UsageStatistics,
 } from "./session-entries";
 import { SessionEntryIndex } from "./session-entry-index";
+import {
+	hasDuplicateJsonMemberNames,
+	parseSubagentLaunchGrantLine,
+	serializeSubagentLaunchGrant,
+	validateSubagentLaunchGrant,
+} from "./session-launch-grants";
 import {
 	findMostRecentSession,
 	foreignSessionFileProfile,
@@ -75,6 +84,7 @@ import {
 	type SessionInfo,
 } from "./session-listing";
 import {
+	forEachFileLine,
 	type LoadedSessionFile,
 	loadEntriesFromFile,
 	loadSessionFile,
@@ -94,6 +104,8 @@ import {
 import { prepareEntryForPersistence } from "./session-persistence";
 import {
 	FileSessionStorage,
+	fileObjectIdentity,
+	type JournalSnapshot,
 	MemorySessionStorage,
 	type PinnedSessionReader,
 	type SessionFileBody,
@@ -118,48 +130,6 @@ const DRAFT_ONLY_SESSION_MARKER = ".draft-only-session";
  * bounded is bounded either way.
  */
 const CHUNK_TARGET_CHARS = 1 << 20;
-
-/**
- * JSON.parse silently takes the last duplicate object member. In a strict
- * failed-fork repair this could make a foreign line appear to have our ID.
- * Check raw member names after JSON syntax validation, including escaped-
- * equivalent names; nested objects retain independent name namespaces.
- */
-function hasDuplicateJsonMemberNames(raw: string): boolean {
-	const containers: Array<Set<string> | null> = [];
-	let index = 0;
-	while (index < raw.length) {
-		const char = raw[index];
-		if (char === '"') {
-			const start = index++;
-			while (index < raw.length) {
-				if (raw[index] === "\\") index += 2;
-				else if (raw[index] === '"') { index++; break; }
-				else index++;
-			}
-			const names = containers[containers.length - 1];
-			if (names) {
-				let following = index;
-				while (
-					raw[following] === " " || raw[following] === "\t" ||
-					raw[following] === "\r" || raw[following] === "\n"
-				) following++;
-				if (raw[following] === ":") {
-					const name = JSON.parse(raw.slice(start, index)) as string;
-					if (names.has(name)) return true;
-					names.add(name);
-				}
-			}
-			continue;
-		}
-		if (char === "{") containers.push(new Set<string>());
-		else if (char === "[") containers.push(null);
-		else if (char === "}" || char === "]") containers.pop();
-		index++;
-	}
-	return false;
-}
-
 
 /**
  * Where this manager's entry lines sit in the file it last published. Valid while that file is
@@ -212,6 +182,127 @@ function fileSafeTimestamp(iso: string): string {
 
 function artifactsDirectoryFor(sessionFile: string | undefined): string | null {
 	return sessionFile ? sessionFileStem(sessionFile) : null;
+}
+
+const NATIVE_OWNER_LOCK = ".lock";
+const NATIVE_OWNER_TRANSITION = `${NATIVE_OWNER_LOCK}.transition`;
+const nativeRelocationGate = (directory: string): string => `${directory}.native-relocation`;
+// Keep leases outside the artifact tree. Close can retire its lease without
+// the relocation gate, and a concurrent move cannot carry off a retiring lease.
+const nativeOwnerDirectory = (directory: string): string => `${directory}.native-owners`;
+
+// Leave room for one turn to finish filesystem work after its retry deadline.
+const NATIVE_RELOCATION_WAIT = { contentionTimeoutMs: 5_000, queueWaitMs: 15_000 };
+const NATIVE_OPEN_GATE_OPTIONS = {
+	...NATIVE_RELOCATION_WAIT,
+	queueContext: { owner: "native-transcript", site: "native-transcript-open" },
+};
+const NATIVE_MOVE_SOURCE_GATE_OPTIONS = {
+	...NATIVE_RELOCATION_WAIT,
+	queueContext: { owner: "session-move", site: "native-relocation-source" },
+};
+const NATIVE_MOVE_TARGET_GATE_OPTIONS = {
+	retries: 1,
+	queueWaitMs: 1,
+	queueContext: { owner: "session-move", site: "native-relocation-target" },
+};
+const NATIVE_OWNER_LOCK_OPTIONS = { retries: 1, queueWaitMs: 1 };
+
+interface GrantRequest {
+	record: SubagentLaunchGrant;
+	resolve(): void;
+	reject(error: unknown): void;
+}
+
+interface NativeOwnerBatch {
+	gate: Promise<FileLockHandle>;
+	directory?: Promise<fs.BigIntStats | undefined>;
+	released: PromiseWithResolvers<void>;
+	pending: number;
+}
+
+// Only ready publications awaiting the same gate acquisition share a batch.
+// Arrivals during publication take a new turn and do not delay a queued move.
+const pendingNativeOwnerBatches = new Map<string, NativeOwnerBatch>();
+
+async function publishNativeOwner<T>(
+	directory: string,
+	expected: fs.BigIntStats,
+	publish: () => Promise<T>,
+): Promise<T> {
+	let batch = pendingNativeOwnerBatches.get(directory);
+	if (!batch) {
+		const gate = acquireFileLock(nativeRelocationGate(directory), NATIVE_OPEN_GATE_OPTIONS).finally(() => {
+			pendingNativeOwnerBatches.delete(directory);
+		});
+		batch = { gate, released: Promise.withResolvers<void>(), pending: 0 };
+		pendingNativeOwnerBatches.set(directory, batch);
+	}
+	batch.pending++;
+	let gate: FileLockHandle | undefined;
+	try {
+		gate = await batch.gate;
+		// A move can replace the artifact directory while the sibling owner directory stays in place.
+		// Check the live directory once under the gate, against each opener's pre-sync snapshot.
+		batch.directory ??= fs.promises.lstat(directory, { bigint: true }).catch(error => {
+			if (!isEnoent(error)) throw error;
+			return undefined;
+		});
+		const current = await batch.directory;
+		if (
+			!current?.isDirectory() ||
+			current.dev !== expected.dev ||
+			current.ino !== expected.ino ||
+			current.birthtimeNs !== expected.birthtimeNs
+		) {
+			throw new Error("Cannot open native transcript: artifact directory changed before owner publication");
+		}
+		return await publish();
+	} finally {
+		if (--batch.pending === 0) {
+			try {
+				await gate?.release();
+				batch.released.resolve();
+			} catch (error) {
+				batch.released.reject(error);
+			}
+		}
+		// The opener cannot load or write its transcript before the batch returns the gate.
+		await batch.released.promise;
+	}
+}
+
+async function canonicalArtifactDirectory(directory: string): Promise<string> {
+	return fs.promises.realpath(directory).catch(async error => {
+		if (!isEnoent(error)) throw error;
+		return path.join(await fs.promises.realpath(path.dirname(directory)), path.basename(directory));
+	});
+}
+
+function nativeOwnerLockNames(directory: string): Promise<string[]> {
+	return fs.promises
+		.readdir(directory)
+		.then(names => names.filter(name => name.endsWith(NATIVE_OWNER_LOCK) || name.endsWith(NATIVE_OWNER_TRANSITION)))
+		.catch(error => {
+			if (!isEnoent(error)) throw error;
+			return [];
+		});
+}
+
+async function assertNoNativeOwners(directory: string): Promise<void> {
+	const owners = nativeOwnerDirectory(directory);
+	const names = await nativeOwnerLockNames(owners);
+	// Let the lock utility retire dead owners; never unlink a lease ourselves.
+	for (const name of names) {
+		const suffix = name.endsWith(NATIVE_OWNER_TRANSITION) ? NATIVE_OWNER_TRANSITION : NATIVE_OWNER_LOCK;
+		const transcript = name.slice(0, -suffix.length);
+		const owner = await tryWithFileLock(path.join(owners, transcript), async () => {});
+		if (!owner.acquired) throw new Error(`Cannot move session: active native transcript ${transcript}.`);
+	}
+	// Acquisition can succeed even if lock retirement later reports an error.
+	if (names.length && (await nativeOwnerLockNames(owners)).length) {
+		throw new Error(`Cannot move session: active native transcript in ${directory}.`);
+	}
 }
 
 /**
@@ -318,6 +409,7 @@ export type ReadonlySessionManager = Pick<
 	| "getEntriesThroughCheckpoint"
 	| "getTree"
 	| "getUsageStatistics"
+	| "getSubagentLaunchGrants"
 	| "putBlob"
 	| "putBlobSync"
 >;
@@ -327,6 +419,15 @@ export interface SessionManagerNoticeOptions {
 	operatorNotices?: OperatorNotices;
 	/** Canonical granularity controlling additive session telemetry. */
 	instrumentation?: InstrumentationLevel;
+}
+
+interface SessionOpenOptions extends SessionManagerNoticeOptions {
+	initialCwd?: string;
+	suppressBreadcrumb?: boolean;
+	/** Reserve this transcript until close. The caller must not switch to another transcript. */
+	exclusiveOwner?: boolean;
+	/** Refuse to bind a new launch to a transcript that already exists. Requires exclusive ownership. */
+	requireNew?: boolean;
 }
 
 export interface SessionManagerStateSnapshot {
@@ -347,6 +448,9 @@ export interface SessionManagerStateSnapshot {
 	lifecycleEnded: boolean;
 	header: SessionHeader;
 	entries: SessionEntry[];
+	receiptLines: string[];
+	grants: SubagentLaunchGrant[];
+	grantsAmbiguous: string | undefined;
 	publishedFileState?: { size: number; identity?: string; lines?: PublishedLines; ownedIds?: Set<string> } | null;
 }
 
@@ -460,6 +564,7 @@ export class SessionManager {
 
 	/** The single open append writer; the manager only ever writes one file at a time. */
 	#writer: SessionStorageWriter | undefined;
+	#exclusiveOwner: { handle: FileLockHandle; closing?: Promise<void> } | undefined;
 	/** Serializes async disk work (flush/close/atomic rewrite). Appends are synchronous and bypass it. */
 	#diskTail: Promise<void> = Promise.resolve();
 	#diskFailure: Error | undefined;
@@ -516,7 +621,17 @@ export class SessionManager {
 	 * without reading the file: a different inode means someone republished the
 	 * path, whether or not the body they wrote is the same length as ours.
 	 */
-	#publishedFileState: { size: number; identity?: string; lines?: PublishedLines; ownedIds?: Set<string> } | null = null;
+	#publishedFileState: { size: number; identity?: string; lines?: PublishedLines; ownedIds?: Set<string> } | null =
+		null;
+	/** Raw receipt lines this journal holds, in file order: ours and any preserved as read. Published in the head. */
+	#receiptLines: string[] = [];
+	/** The receipts in {@link #receiptLines} that validate for this root. */
+	#grants: SubagentLaunchGrant[] = [];
+	/** Why {@link #grants} cannot be trusted (malformed, stale, or duplicate receipt), or undefined. */
+	#grantsAmbiguous: string | undefined;
+	/** Serialize grant publication and rollback, independently of other entry writers. */
+	#grantTail = Promise.resolve();
+	#pendingGrants?: { file: string | undefined; requests: GrantRequest[] };
 	/**
 	 * The line layout the most recent {@link #fileLines} or {@link #tailLines} pass produced,
 	 * installed with {@link #lastBodyBytes} once that body is published.
@@ -812,7 +927,13 @@ export class SessionManager {
 		const lines: PublishedLines = { base: this.#entries, baseLength: 0, appended: [], entryOffsets: [] };
 		yield this.#titleSlotLine();
 		yield header;
-		let bytes = yield* this.#entryLines(lines, 0, SESSION_TITLE_SLOT_BYTES + Buffer.byteLength(header, "utf-8"));
+		let offset = SESSION_TITLE_SLOT_BYTES + Buffer.byteLength(header, "utf-8");
+		for (const receipt of this.#receiptLines) {
+			const line = `${receipt}\n`;
+			offset += Buffer.byteLength(line, "utf-8");
+			yield line;
+		}
+		let bytes = yield* this.#entryLines(lines, 0, offset);
 		for (const raw of foreign) {
 			const line = raw.endsWith("\n") ? raw : `${raw}\n`;
 			bytes += Buffer.byteLength(line, "utf-8");
@@ -912,10 +1033,12 @@ export class SessionManager {
 		sessionFile: string,
 		epoch: number,
 		updatedFrom: number,
+		sourceSnapshot: JournalSnapshot | null | undefined,
 		canPublishSource?: (sourcePath?: string) => boolean,
 	): Promise<number> {
 		const options = {
 			commitGuard: (sourcePath?: string) => this.#diskEpoch === epoch && (canPublishSource?.(sourcePath) ?? true),
+			sourceSnapshot,
 		};
 		const plan = this.#tailRewritePlan(updatedFrom);
 		if (!plan || !this.#storage.rewriteTailAtomic) {
@@ -929,7 +1052,7 @@ export class SessionManager {
 		// The first entry's line starts where the old title slot and header end. A header of another
 		// length moves every kept line by the difference, once, before the tail is written.
 		const headBytes = lines.entryOffsets[0]!;
-		const head = this.#titleSlotLine() + this.#headerLine();
+		const head = this.#titleSlotLine() + this.#headerLine() + this.#receiptLines.map(line => `${line}\n`).join("");
 		const shift = Buffer.byteLength(head, "utf-8") - headBytes;
 		if (shift !== 0) {
 			const offsets = lines.entryOffsets;
@@ -986,13 +1109,12 @@ export class SessionManager {
 	 * unknown identity (a backend that reports none) answers `false` and pays for
 	 * the read.
 	 */
-	#fileIsExactlyAsPublished(): boolean {
+	#fileIsExactlyAsPublished(current?: Pick<SessionStorageStat, "identity" | "size">): boolean {
 		const expected = this.#publishedFileState;
 		if (expected === null || !this.#sessionFile) return false;
 		if (expected.identity === undefined) return false;
-		let current: SessionStorageStat;
 		try {
-			current = this.#storage.statSync(this.#sessionFile);
+			current ??= this.#storage.statSync(this.#sessionFile);
 		} catch {
 			return false;
 		}
@@ -1003,18 +1125,24 @@ export class SessionManager {
 	 * Re-read the session file and record any line this manager never wrote, so
 	 * the publish that follows carries it instead of deleting it.
 	 *
-	 * A read failure leaves the previous knowledge in place rather than blocking
-	 * the publish: losing the elision a rewrite was asked for is worse than
-	 * carrying a slightly stale foreign tail, and an unreadable file is reported
-	 * by the read paths already.
+	 * For file rewrites, return the exact boundary we inspected. Publication
+	 * must replay anything appended after that boundary. If we cannot read
+	 * the snapshot, leave the original journal in place.
 	 *
 	 * The read is skipped when the file is still byte-for-byte the one we
 	 * published, which is the ordinary case: a second writer is rare, and reading
 	 * a large transcript back to learn nothing is the single most expensive step
 	 * of a rewrite (246ms and 322MiB of a 253MiB session's 778ms and 1056MiB).
 	 */
-	async #refreshForeignLines(requireReadable = false): Promise<void> {
+	async #refreshForeignLines(requireReadable = false): Promise<JournalSnapshot | null | undefined> {
 		if (!this.#persist || !this.#sessionFile) return;
+		if (!requireReadable && this.#storage instanceof FileSessionStorage) {
+			const snapshot = this.#storage.snapshotJournal(this.#sessionFile);
+			if (snapshot && !this.#fileIsExactlyAsPublished(snapshot)) {
+				await this.#refreshFileForeignLines(this.#sessionFile, snapshot);
+			}
+			return snapshot;
+		}
 		// A fixed-width title update writes in place: inode and byte count stay the
 		// same. Strict failed-fork recovery must inspect its actual contents.
 		if (!requireReadable && this.#fileIsExactlyAsPublished()) return;
@@ -1027,7 +1155,7 @@ export class SessionManager {
 		try {
 			// Strict failed-fork recovery may not fall back to a lossy text reader:
 			// a backend without byte-strict UTF-8 support cannot prove it retained
-			// independent source bytes. Ordinary rewrites remain best-effort.
+			// independent source bytes. Other backends remain best-effort.
 			if (requireReadable) {
 				if (!this.#storage.readTextStrict) throw new Error("Cannot verify current session journal");
 				text = await this.#storage.readTextStrict(this.#sessionFile);
@@ -1039,6 +1167,69 @@ export class SessionManager {
 			return;
 		}
 		this.#adoptForeignLines(text, requireReadable);
+	}
+
+	async #refreshFileForeignLines(file: string, snapshot: JournalSnapshot): Promise<void> {
+		const foreign: string[] = [];
+		let liveWriterEntries = 0;
+		let ownReceipts: Map<string, number> | undefined;
+		const aborted = this.#abortedForkLifecycleLinesByFile.get(file);
+		const handle = await fs.promises.open(
+			file,
+			fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
+		);
+		try {
+			const stats = await handle.stat();
+			if (!stats.isFile() || fileObjectIdentity(stats) !== snapshot.identity || stats.size < snapshot.size) {
+				throw new Error(`Session journal was replaced or truncated during refresh: ${file}`);
+			}
+			let firstLine = true;
+			await forEachFileLine(
+				handle,
+				0,
+				(bytes, start, end) => {
+					if (firstLine) {
+						firstLine = false;
+						if (
+							end - start >= 3 &&
+							bytes[start] === 0xef &&
+							bytes[start + 1] === 0xbb &&
+							bytes[start + 2] === 0xbf
+						) {
+							start += 3;
+						}
+					}
+					if (start === end) return;
+					// Decode only the prefix of ordinary entries we already hold.
+					const leadingId = LEADING_ENTRY_ID.exec(bytes.toString("utf8", start, Math.min(start + 64, end)))?.[1];
+					if (leadingId !== undefined && this.#isOwnId(leadingId)) return;
+					const raw = bytes.toString("utf8", start, end);
+					let entry: { id?: unknown; type?: unknown; customType?: unknown } | null;
+					try {
+						entry = JSON.parse(raw);
+					} catch {
+						return;
+					}
+					if (entry?.type === SUBAGENT_LAUNCH_GRANT_ENTRY_TYPE) {
+						// Match exact bytes with multiplicity: a duplicate must remain visible
+						// to the receipt validator on reopen, not disappear as an owned line.
+						ownReceipts ??= this.#ownReceiptCounts();
+						this.#retainForeignReceipt(raw, ownReceipts, foreign);
+						return;
+					}
+					const id = entry?.id;
+					if (typeof id !== "string" || !id || this.#isOwnId(id) || aborted?.has(id)) return;
+					if (entry?.type === "session" || entry?.type === SESSION_TITLE_SLOT_ENTRY_TYPE) return;
+					foreign.push(raw);
+					if (entry?.customType !== SESSION_EXIT_CUSTOM_TYPE) liveWriterEntries++;
+				},
+				undefined,
+				snapshot.size,
+			);
+		} finally {
+			await handle.close();
+		}
+		this.#recordForeignLines(foreign, liveWriterEntries);
 	}
 
 	/**
@@ -1076,6 +1267,25 @@ export class SessionManager {
 			return;
 		}
 		this.#adoptForeignLines(text, repairingFailedFork);
+	}
+
+	#ownReceiptCounts(): Map<string, number> {
+		const counts = new Map<string, number>();
+		for (const line of this.#receiptLines) counts.set(line, (counts.get(line) ?? 0) + 1);
+		return counts;
+	}
+
+	#retainForeignReceipt(raw: string, ownReceipts: Map<string, number>, foreign: string[], strict = false): void {
+		const ownCount = ownReceipts.get(raw) ?? 0;
+		if (ownCount > 0) {
+			ownReceipts.set(raw, ownCount - 1);
+			return;
+		}
+		if (strict) throw new Error("Cannot preserve unrecognized subagent launch grant during failed-fork repair");
+		// Preserve even invalid receipts verbatim. Only a fresh load can validate
+		// the complete receipt set and its identity collisions.
+		foreign.push(raw);
+		this.#grantsAmbiguous = "the journal contains an unrecognized subagent launch grant";
 	}
 
 	/**
@@ -1124,6 +1334,7 @@ export class SessionManager {
 				if (this.#isOwnId(entry.id)) missingPublishedIds.add(entry.id);
 			}
 		}
+		let ownReceipts: Map<string, number> | undefined;
 		const journalLines = text.split("\n");
 		for (let lineIndex = 0; lineIndex < journalLines.length; lineIndex++) {
 			const raw = journalLines[lineIndex]!;
@@ -1154,9 +1365,9 @@ export class SessionManager {
 				continue;
 			}
 			if (requireCompleteHistory && hasDuplicateJsonMemberNames(raw)) {
-			throw new Error("Cannot preserve ambiguous session journal during failed-fork repair");
-		}
-		if (requireCompleteHistory && (!parsed || typeof parsed !== "object" || Array.isArray(parsed))) {
+				throw new Error("Cannot preserve ambiguous session journal during failed-fork repair");
+			}
+			if (requireCompleteHistory && (!parsed || typeof parsed !== "object" || Array.isArray(parsed))) {
 				throw new Error("Cannot preserve unrecognized session journal entry during failed-fork repair");
 			}
 			// The title slot is a fixed-width line this manager rewrites every time,
@@ -1183,7 +1394,9 @@ export class SessionManager {
 					// The title slot is mutable in place. A peer can change its
 					// fixed-width bytes while inode and length still look unchanged.
 					if (`${raw}\n` !== this.#titleSlotLine()) {
-						throw new Error("Cannot preserve independently modified session title slot during failed-fork repair");
+						throw new Error(
+							"Cannot preserve independently modified session title slot during failed-fork repair",
+						);
 					}
 					seenTitleSlot = true;
 				}
@@ -1194,6 +1407,13 @@ export class SessionManager {
 			// precede every ordinary record; legacy title-slot-free sources qualify.
 			if (requireCompleteHistory && !seenSourceHeader) {
 				throw new Error("Cannot preserve journal entry before source header during failed-fork repair");
+			}
+			if (parsed.type === SUBAGENT_LAUNCH_GRANT_ENTRY_TYPE) {
+				// Our receipts are published from memory in the head. Any other receipt is another writer's:
+				// carried as-is, never adopted, and refused outright by a strict repair.
+				ownReceipts ??= this.#ownReceiptCounts();
+				this.#retainForeignReceipt(raw, ownReceipts, foreign, requireCompleteHistory);
+				continue;
 			}
 			const id = typeof parsed.id === "string" ? parsed.id : undefined;
 			if (requireCompleteHistory && !id) {
@@ -1212,14 +1432,18 @@ export class SessionManager {
 			if (id && seenStrictEntryIds && this.#isOwnId(id)) {
 				const owned = this.#index.get(id);
 				if (!owned || `${raw}\n` !== this.#lineFor(owned)) {
-					throw new Error("Cannot preserve independently modified session journal entry during failed-fork repair");
+					throw new Error(
+						"Cannot preserve independently modified session journal entry during failed-fork repair",
+					);
 				}
 				missingPublishedIds?.delete(id);
 			}
 			const abortedLine = id ? abortedForkLines?.get(id) : undefined;
 			// replace its bytes while retaining the ID, so ID-only matching loses history.
 			if (requireCompleteHistory && abortedLine !== undefined && `${raw}\n` !== abortedLine) {
-				throw new Error("Cannot preserve independently modified aborted fork lifecycle marker during failed-fork repair");
+				throw new Error(
+					"Cannot preserve independently modified aborted fork lifecycle marker during failed-fork repair",
+				);
 			}
 			// A strict repair republishes retained owned entries before its
 			// foreign tail. A peer row between owned messages would move.
@@ -1242,6 +1466,10 @@ export class SessionManager {
 		if (requireCompleteHistory && this.#hasTitleSlot && !seenTitleSlot) {
 			throw new Error("Cannot preserve missing session title slot during failed-fork repair");
 		}
+		this.#recordForeignLines(foreign, liveWriterEntries);
+	}
+
+	#recordForeignLines(foreign: string[], liveWriterEntries: number): void {
 		this.#foreignLines = foreign;
 		if (this.#reportedForeignWriter) return;
 		// A `session_exit` record is the last thing a run writes, so a foreign one is
@@ -1290,66 +1518,74 @@ export class SessionManager {
 	 * yielding carries only the foreign lines the last atomic publish learned
 	 * about, which is all a synchronous path can do there.
 	 */
-#rewriteSynchronously(): void {
-	if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
-	const sessionFile = this.#sessionFile;
-	const repairingFailedFork = this.#abortedForkLifecycleLinesByFile.has(sessionFile);
-	const runRewrite = (): void => {
-		try {
-			// Strict failed-fork repair must recheck the original object at publication,
-			// including its EPERM backup. This is not cross-process append-at-rename CAS.
-			let originalState: SessionStorageStat | undefined;
-			if (repairingFailedFork) {
-				try {
-					originalState = this.#storage.statSync(sessionFile);
-				} catch {
-					throw new Error("Cannot verify original journal before synchronous failed-fork repair");
+	#rewriteSynchronously(): void {
+		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
+		const sessionFile = this.#sessionFile;
+		const repairingFailedFork = this.#abortedForkLifecycleLinesByFile.has(sessionFile);
+		const runRewrite = (): void => {
+			try {
+				// Strict failed-fork repair must recheck the original object at publication,
+				// including its EPERM backup. This is not cross-process append-at-rename CAS.
+				let originalState: SessionStorageStat | undefined;
+				if (repairingFailedFork) {
+					try {
+						originalState = this.#storage.statSync(sessionFile);
+					} catch {
+						throw new Error("Cannot verify original journal before synchronous failed-fork repair");
+					}
 				}
+				this.#refreshForeignLinesSync();
+				const sourceUnchanged = (sourcePath = sessionFile): boolean => {
+					if (!originalState) return true;
+					try {
+						const current = this.#storage.statSync(sourcePath);
+						return (
+							current.identity === originalState.identity &&
+							current.size === originalState.size &&
+							current.mtimeMs === originalState.mtimeMs &&
+							// A strict reread alone cannot detect a peer restoring mtime after
+							// a same-size edit. A Windows EPERM move-aside can legitimately
+							// change ctime, so only compare it at the original path.
+							(sourcePath !== sessionFile ||
+								originalState.ctimeMs === undefined ||
+								current.ctimeMs === originalState.ctimeMs)
+						);
+					} catch {
+						return false;
+					}
+				};
+				const body = this.#fileBody();
+				this.#diskEpoch++;
+				this.#diskTail = Promise.resolve();
+				this.#closeWriterEventually();
+				this.#firstUpdatedEntry = Number.POSITIVE_INFINITY;
+				this.#storage.writeTextSync(
+					sessionFile,
+					body,
+					repairingFailedFork ? { commitGuard: sourceUnchanged } : undefined,
+				);
+				this.#notePublishedFile();
+				// The file matches memory again, so the fault episode is over and a later one
+				// is a new thing to report.
+				this.#clearDiskError();
+				this.#fileIsCurrent = true;
+				this.#materializeBreadcrumb();
+				this.#rewriteRequired = false;
+				this.#coolUnreachablePayloads();
+			} catch (err) {
+				this.#noteDiskFailure(err);
 			}
-			this.#refreshForeignLinesSync();
-			const sourceUnchanged = (sourcePath = sessionFile): boolean => {
-				if (!originalState) return true;
-				try {
-					const current = this.#storage.statSync(sourcePath);
-					return current.identity === originalState.identity && current.size === originalState.size &&
-						current.mtimeMs === originalState.mtimeMs &&
-						// A strict reread alone cannot detect a peer restoring mtime after
-						// a same-size edit. A Windows EPERM move-aside can legitimately
-						// change ctime, so only compare it at the original path.
-						(sourcePath !== sessionFile || originalState.ctimeMs === undefined ||
-							current.ctimeMs === originalState.ctimeMs);
-				} catch {
-					return false;
-				}
-			};
-			const body = this.#fileBody();
-			this.#diskEpoch++;
-			this.#diskTail = Promise.resolve();
-			this.#closeWriterEventually();
-			this.#firstUpdatedEntry = Number.POSITIVE_INFINITY;
-			this.#storage.writeTextSync(sessionFile, body, repairingFailedFork ? { commitGuard: sourceUnchanged } : undefined);
-			this.#notePublishedFile();
-			// The file matches memory again, so the fault episode is over and a later one
-			// is a new thing to report.
-			this.#clearDiskError();
-			this.#fileIsCurrent = true;
-			this.#materializeBreadcrumb();
-			this.#rewriteRequired = false;
-			this.#coolUnreachablePayloads();
-		} catch (err) {
-			this.#noteDiskFailure(err);
+		};
+		if (this.#storage.withJournalLockSync) {
+			try {
+				this.#storage.withJournalLockSync(sessionFile, runRewrite);
+			} catch (err) {
+				this.#noteDiskFailure(err);
+			}
+		} else {
+			runRewrite();
 		}
-	};
-	if (this.#storage.withJournalLockSync) {
-		try {
-			this.#storage.withJournalLockSync(sessionFile, runRewrite);
-		} catch (err) {
-			this.#noteDiskFailure(err);
-		}
-	} else {
-		runRewrite();
 	}
-}
 
 	/**
 	 * Republish the file atomically (temp-write + rename, EPERM-safe) on the
@@ -1373,9 +1609,7 @@ export class SessionManager {
 				if (await this.#runFencedAtomicRewrite(startEpoch)) {
 					// Same as the synchronous publish: the episode ends when the file is whole.
 					this.#clearDiskError();
-					this.#fileIsCurrent = true;
 					this.#materializeBreadcrumb();
-					this.#rewriteRequired = false;
 					this.#hasTitleSlot = true;
 					this.#coolUnreachablePayloads();
 				}
@@ -1405,23 +1639,22 @@ export class SessionManager {
 
 	/**
 	 * Shared fenced atomic-rewrite loop used by `#rewriteAtomically` and the
-	 * `#persistTitleChangeEntry` fallback. Holds `#atomicRewriteActive` across
-	 * the writer close and the full-file replace, and loops on
-	 * `#atomicRewriteDirty` so any fenced append that lands during the rewrite
-	 * is captured before the task resolves. Returns `false` when the disk epoch
-	 * moved (a superseding synchronous rewrite has taken over) so callers skip
-	 * their post-publish state updates.
+	 * `#persistTitleChangeEntry` fallback. Holds the append fence across
+	 * the writer close and the full-file replace. Drain ordinary late appends onto that
+	 * replacement under the same lock; only changes to published bytes need another pass.
+	 * Returns `false` when a superseding synchronous rewrite took over the disk epoch.
+	 * Callers then skip their post-publish state updates.
 	 */
 	async #runFencedAtomicRewrite(epoch: number): Promise<boolean> {
-		this.#atomicRewriteFenceEpoch = epoch;
 		const sessionFile = this.#sessionFile;
 		if (!sessionFile) return false;
+		this.#atomicRewriteFenceEpoch = epoch;
 		const repairingFailedFork = this.#abortedForkLifecycleLinesByFile.has(sessionFile);
 		const runRewrite = async (): Promise<boolean> => {
 			try {
 				do {
 					this.#atomicRewriteDirty = false;
-					await this.#closeWriterHandle();
+					if (this.#writer) await this.#closeWriterHandle();
 					if (!this.#sessionFile || this.#sessionFile !== sessionFile) return false;
 					if (this.#diskEpoch !== epoch) return false;
 					let originalState: SessionStorageStat | undefined;
@@ -1432,59 +1665,73 @@ export class SessionManager {
 							throw new Error("Cannot verify original journal before failed-fork repair");
 						}
 					}
-				const sourceUnchanged = (sourcePath = sessionFile): boolean => {
-					if (!originalState) return true;
-					try {
-						const current = this.#storage.statSync(sourcePath);
-						return (
-							current.identity === originalState.identity &&
-							current.size === originalState.size &&
-							current.mtimeMs === originalState.mtimeMs &&
-							// The optional POSIX change stamp also catches equal-length
-							// peer rewrites that restore their previous mtime.
-							(sourcePath !== sessionFile || originalState.ctimeMs === undefined ||
-								current.ctimeMs === originalState.ctimeMs)
-						);
-					} catch {
-						return false;
+					const sourceUnchanged = (sourcePath = sessionFile): boolean => {
+						if (!originalState) return true;
+						try {
+							const current = this.#storage.statSync(sourcePath);
+							return (
+								current.identity === originalState.identity &&
+								current.size === originalState.size &&
+								current.mtimeMs === originalState.mtimeMs &&
+								// The optional POSIX change stamp also catches equal-length
+								// peer rewrites that restore their previous mtime.
+								(sourcePath !== sessionFile ||
+									originalState.ctimeMs === undefined ||
+									current.ctimeMs === originalState.ctimeMs)
+							);
+						} catch {
+							return false;
+						}
+					};
+					const sourceSnapshot = await this.#refreshForeignLines(repairingFailedFork);
+					if (repairingFailedFork && !sourceUnchanged()) {
+						throw new Error("Original journal changed during failed-fork repair");
 					}
-				};
-				await this.#refreshForeignLines(repairingFailedFork);
-				if (repairingFailedFork && !sourceUnchanged()) {
-					throw new Error("Original journal changed during failed-fork repair");
-				}
-				if (this.#diskEpoch !== epoch) return false;
-				const updatedFrom = this.#firstUpdatedEntry;
-				this.#firstUpdatedEntry = Number.POSITIVE_INFINITY;
-				let published = false;
-				let foreignChangeRejected = false;
-				try {
-					const coldIdentity = this.#publishedFileState?.identity;
-					const shift = await this.#publishAtomically(
-						sessionFile,
-						epoch,
-						updatedFrom,
-						repairingFailedFork
-							? (sourcePath?: string) => {
-									const unchanged = sourceUnchanged(sourcePath);
-									if (!unchanged) foreignChangeRejected = true;
-									return unchanged;
-								}
-							: undefined,
-					);
-					// writeTextAtomic discards a rejected staged write without
-					// throwing. Do not mistake its successful return for a repair.
-					if (foreignChangeRejected) throw new Error("Original journal changed before failed-fork repair publication");
 					if (this.#diskEpoch !== epoch) return false;
-					this.#notePublishedFile();
-					this.#rebaseColdPayloads(coldIdentity, shift);
-					published = true;
-				} finally {
-					// Not written, so the next rewrite still owes these entries.
-					if (!published) this.#firstUpdatedEntry = Math.min(this.#firstUpdatedEntry, updatedFrom);
-				}
-			} while (this.#atomicRewriteDirty);
-			return true;
+					const updatedFrom = this.#firstUpdatedEntry;
+					this.#firstUpdatedEntry = Number.POSITIVE_INFINITY;
+					let published = false;
+					let foreignChangeRejected = false;
+					try {
+						const titleSlot = this.#titleSlotLine();
+						const coldIdentity = this.#publishedFileState?.identity;
+						const shift = await this.#publishAtomically(
+							sessionFile,
+							epoch,
+							updatedFrom,
+							sourceSnapshot,
+							repairingFailedFork
+								? (sourcePath?: string) => {
+										const unchanged = sourceUnchanged(sourcePath);
+										if (!unchanged) foreignChangeRejected = true;
+										return unchanged;
+									}
+								: undefined,
+						);
+						// writeTextAtomic discards a rejected staged write without
+						// throwing. Do not mistake its successful return for a repair.
+						if (foreignChangeRejected)
+							throw new Error("Original journal changed before failed-fork repair publication");
+						if (this.#diskEpoch !== epoch) return false;
+						this.#notePublishedFile();
+						this.#rebaseColdPayloads(coldIdentity, shift);
+						published = true;
+						if (
+							this.#atomicRewriteDirty &&
+							!repairingFailedFork &&
+							this.#storage.withJournalLock &&
+							!(await this.#appendAfterAtomicRewrite(sessionFile, epoch, titleSlot))
+						) {
+							return false;
+						}
+					} finally {
+						// Not written, so the next rewrite still owes these entries.
+						if (!published) this.#firstUpdatedEntry = Math.min(this.#firstUpdatedEntry, updatedFrom);
+					}
+				} while (this.#atomicRewriteDirty);
+				this.#fileIsCurrent = true;
+				this.#rewriteRequired = false;
+				return true;
 			} finally {
 				// Only relinquish the fence if we still own it. A superseding
 				// synchronous rewrite (`flushSync` → `#rewriteSynchronously`) may
@@ -1495,10 +1742,49 @@ export class SessionManager {
 				if (this.#atomicRewriteFenceEpoch === epoch) this.#atomicRewriteFenceEpoch = null;
 			}
 		};
-		if (this.#storage.withJournalLock) {
-			return await this.#storage.withJournalLock(sessionFile, runRewrite);
+		try {
+			// Pending appends may already be queued behind another journal holder.
+			// Close before queueing the rewrite, or a later append could queue
+			// behind the rewrite that waits for it. The fence absorbs new appends.
+			await this.#closeWriterHandle();
+			if (this.#diskEpoch !== epoch) return false;
+			if (this.#storage.withJournalLock) {
+				return await this.#storage.withJournalLock(sessionFile, runRewrite);
+			}
+			return await runRewrite();
+		} catch (error) {
+			// Failed before runRewrite's own finally could release the fence: release it here.
+			if (this.#atomicRewriteFenceEpoch === epoch) this.#atomicRewriteFenceEpoch = null;
+			throw error;
 		}
-		return await runRewrite();
+	}
+
+	/**
+	 * The staged body may already include appends that landed during the copy.
+	 * Write only the entries it missed; copying the journal again on each append
+	 * can keep a cwd change pending for as long as background agents report results.
+	 */
+	async #appendAfterAtomicRewrite(sessionFile: string, epoch: number, titleSlot: string): Promise<boolean> {
+		const state = this.#publishedFileState;
+		const from = state?.lines?.entryOffsets.length ?? state?.ownedIds?.size;
+		if (from === undefined || from > this.#entries.length || !this.#fileIsExactlyAsPublished()) return true;
+		for (let next = from; ; ) {
+			// A concurrent title update changes the header slot. An in-place entry
+			// update requires the ordinary rewrite, not just a suffix append.
+			if (titleSlot !== this.#titleSlotLine() || this.#firstUpdatedEntry !== Number.POSITIVE_INFINITY) return true;
+			const end = this.#entries.length;
+			if (next === end) {
+				this.#atomicRewriteDirty = false;
+				return true;
+			}
+			for (; next < end; next++) {
+				const entry = this.#entries[next]!;
+				const line = this.#lineFor(entry);
+				await this.#appendWriter().append(line);
+				if (this.#diskEpoch !== epoch || this.#sessionFile !== sessionFile) return false;
+				this.#notePublishedAppend(entry, line);
+			}
+		}
 	}
 
 	#appendToSessionFile(entry: SessionEntry): void {
@@ -1859,8 +2145,6 @@ export class SessionManager {
 					this.#firstUpdatedEntry = 0;
 					if (!(await this.#runFencedAtomicRewrite(epoch))) return;
 					this.#clearDiskError();
-					this.#fileIsCurrent = true;
-					this.#rewriteRequired = false;
 					this.#hasTitleSlot = true;
 				}
 			},
@@ -1902,6 +2186,7 @@ export class SessionManager {
 
 		this.#entries = [];
 		this.#index.clear();
+		this.#clearSubagentLaunchGrants();
 		this.#forgetForeignWriter();
 		this.#nextSequence = 1;
 		this.#lifecycleStarted = false;
@@ -1947,6 +2232,61 @@ export class SessionManager {
 		// Every loaded id is ours from here on, including one a later rewrite drops
 		// on purpose: that is what keeps the foreign-line merge from resurrecting it.
 		this.#forgetForeignWriter();
+	}
+
+	/** Forget every receipt: a fork, branch or new session starts with none of its source's. */
+	#clearSubagentLaunchGrants(): void {
+		this.#receiptLines = [];
+		this.#grants = [];
+		this.#grantsAmbiguous = undefined;
+	}
+
+	/**
+	 * Adopt the receipt lines a load read, keeping each line verbatim for the next publish. Receipts are
+	 * trusted only when every one validates, names this root, and has identities no other receipt holds.
+	 * Otherwise the session fails closed: reads and new receipts are refused until the journal is repaired.
+	 */
+	#adoptSubagentLaunchGrants(lines: readonly string[], rootSessionId: string): void {
+		const grants: SubagentLaunchGrant[] = [];
+		let problem: string | undefined;
+		for (const line of lines) {
+			const checked = parseSubagentLaunchGrantLine(line);
+			if (!checked.ok) {
+				problem ??= checked.problem;
+				continue;
+			}
+			const grant = checked.grant;
+			if (grant.rootSessionId !== rootSessionId) {
+				problem ??= "a receipt names another root session";
+				continue;
+			}
+			if (grant.childSessionId === rootSessionId || grant.agentId === rootSessionId) {
+				problem ??= "a receipt names the root session as its own child";
+				continue;
+			}
+			if (
+				(this.#sessionFile !== undefined && path.resolve(grant.sessionFile) === path.resolve(this.#sessionFile)) ||
+				grants.some(
+					held =>
+						held.agentId === grant.agentId ||
+						held.childSessionId === grant.childSessionId ||
+						held.sessionFile === grant.sessionFile,
+				)
+			) {
+				problem ??= "two receipts share an identity";
+				continue;
+			}
+			grants.push(grant);
+		}
+		this.#receiptLines = [...lines];
+		this.#grants = grants;
+		this.#grantsAmbiguous = problem;
+		if (problem === undefined) return;
+		logger.warn("Session subagent launch grants are unverified", { sessionFile: this.#sessionFile, problem });
+		this.#operatorNotices?.error(
+			"session",
+			`Subagent launch grants in ${this.#sessionFile} are unverified (${problem}). Child launches from this session are refused until its journal is repaired.`,
+		);
 	}
 
 	#allocateSequence(): number {
@@ -2128,6 +2468,9 @@ export class SessionManager {
 			// active header/array wholesale, so rollback needs no deep clone.
 			header: this.#header,
 			entries: this.#entries.slice(),
+			receiptLines: this.#receiptLines.slice(),
+			grants: this.#grants.slice(),
+			grantsAmbiguous: this.#grantsAmbiguous,
 			publishedFileState: this.#publishedFileState
 				? {
 						size: this.#publishedFileState.size,
@@ -2150,7 +2493,7 @@ export class SessionManager {
 							}
 							return undefined;
 						})(),
-				  }
+					}
 				: null,
 		};
 	}
@@ -2171,6 +2514,9 @@ export class SessionManager {
 		this.#forceFileCreation = snapshot.onDisk;
 		this.#draftOnlySessionCleanupArmed = snapshot.draftOnlySessionCleanupArmed;
 		this.#applyEntries(snapshot.header, snapshot.entries.slice());
+		this.#receiptLines = snapshot.receiptLines.slice();
+		this.#grants = snapshot.grants.slice();
+		this.#grantsAmbiguous = snapshot.grantsAmbiguous;
 		if (snapshot.publishedFileState !== undefined) {
 			this.#publishedFileState = snapshot.publishedFileState
 				? {
@@ -2178,7 +2524,7 @@ export class SessionManager {
 						ownedIds: snapshot.publishedFileState.ownedIds
 							? new Set(snapshot.publishedFileState.ownedIds)
 							: undefined,
-				  }
+					}
 				: null;
 		}
 		this.#nextSequence = snapshot.nextSequence;
@@ -2203,6 +2549,16 @@ export class SessionManager {
 			operatorNotices: this.#operatorNotices,
 			coolCompactedHistory: true,
 		});
+		// A draft can have a planned path before it is written. Reloading that path must not
+		// materialize a different transcript that cannot be rolled back to the draft's identity.
+		if (
+			resolvedSessionFile === this.#sessionFile &&
+			loaded.entries.length === 0 &&
+			!this.#shouldHaveSessionFile() &&
+			this.#storage.existsStateSync(resolvedSessionFile) === "absent"
+		) {
+			return;
+		}
 		await this.#switchToLoadedFile(resolvedSessionFile, loaded);
 	}
 
@@ -2266,6 +2622,7 @@ export class SessionManager {
 
 		if (cold !== undefined) this.#cold = cold.payloads;
 		this.#applyEntries(header, fileEntries.slice(1) as SessionEntry[], cold?.usage);
+		this.#adoptSubagentLaunchGrants(loaded.receiptLines, header.id);
 		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
 		this.#hasTitleSlot = titleSlot !== undefined;
 		this.#fileIsCurrent = true;
@@ -2326,12 +2683,17 @@ export class SessionManager {
 	}
 
 	/** Shared local-vs-explicit-foreign artifact URL scanner for forks and synchronous branches. */
-	static #localArtifactReferences(retainedEntries: readonly FileEntry[], parentSessionId: string | undefined): Set<string> {
+	static #localArtifactReferences(
+		retainedEntries: readonly FileEntry[],
+		parentSessionId: string | undefined,
+	): Set<string> {
 		const referencedIds = new Set<string>();
 		for (const entry of retainedEntries) {
 			// Artifact IDs are per session. An explicit foreign-session reference
 			// must not be checked or copied from this session's artifact store.
-			for (const match of JSON.stringify(entry).matchAll(/\bartifact:\/\/([^/?#\s"'\\<>)\]]+)(?:\?([^#\s"'\\<>)\],;]+))?/gi)) {
+			for (const match of JSON.stringify(entry).matchAll(
+				/\bartifact:\/\/([^/?#\s"'\\<>)\]]+)(?:\?([^#\s"'\\<>)\],;]+))?/gi,
+			)) {
 				let id = match[1];
 				if (!id) continue;
 				// The internal URL parser percent-decodes rawHost before checking
@@ -2350,7 +2712,8 @@ export class SessionManager {
 						sessions.length === 1 &&
 						/^[A-Za-z0-9_.:-]{1,128}$/.test(sessions[0]!) &&
 						sessions[0] !== parentSessionId
-					) continue;
+					)
+						continue;
 				}
 				referencedIds.add(id);
 			}
@@ -2547,7 +2910,9 @@ export class SessionManager {
 			await verifyDestinationParent();
 			for (const name of sourceNames) {
 				await fs.promises.cp(path.join(oldArtifactDir, name), path.join(nextArtifactDir, name), {
-					recursive: true, force: false, errorOnExist: true,
+					recursive: true,
+					force: false,
+					errorOnExist: true,
 					filter: async source => {
 						await assertSafeEntry(source);
 						return true;
@@ -2568,7 +2933,10 @@ export class SessionManager {
 			// opens it. Hash through one pinned descriptor, refusing a symlink,
 			// special file, hard link or substituted inode before reading bytes.
 			const sha256File = async (
-				filename: string, expected: fs.Stats, root: string, directories: Map<string, fs.Stats>,
+				filename: string,
+				expected: fs.Stats,
+				root: string,
+				directories: Map<string, fs.Stats>,
 			): Promise<string> => {
 				const changed = () => new Error("Cannot fork session: artifact changed during digest read");
 				const verifyAncestors = async () => {
@@ -2590,7 +2958,8 @@ export class SessionManager {
 							!actualDirectory.isDirectory() ||
 							actualDirectory.dev !== expectedDirectory.dev ||
 							actualDirectory.ino !== expectedDirectory.ino
-						) throw changed();
+						)
+							throw changed();
 					}
 				};
 				const matches = (actual: fs.Stats): boolean =>
@@ -2609,9 +2978,7 @@ export class SessionManager {
 				// This does not prove safety against all Windows reparse races.
 				const flags =
 					fs.constants.O_RDONLY |
-					(process.platform === "win32"
-						? 0
-						: (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+					(process.platform === "win32" ? 0 : (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
 				const file = await fs.promises.open(filename, flags);
 				try {
 					// O_NOFOLLOW covers only the leaf; refuse a changed parent
@@ -2644,7 +3011,8 @@ export class SessionManager {
 						afterRead.ctimeMs !== opened.ctimeMs ||
 						pathAfterRead.mtimeMs !== before.mtimeMs ||
 						pathAfterRead.ctimeMs !== before.ctimeMs
-					) throw changed();
+					)
+						throw changed();
 					await verifyAncestors();
 					return digest.digest("hex");
 				} finally {
@@ -2660,9 +3028,12 @@ export class SessionManager {
 				const original = sourceTree.files.get(filename);
 				const copied = copiedTree.files.get(filename);
 				if (
-					!original || !copied ||
-					!original.isFile() || !copied.isFile() ||
-					original.nlink > 1 || copied.nlink > 1 ||
+					!original ||
+					!copied ||
+					!original.isFile() ||
+					!copied.isFile() ||
+					original.nlink > 1 ||
+					copied.nlink > 1 ||
 					original.size !== copied.size
 				) {
 					throw new Error(
@@ -2691,16 +3062,31 @@ export class SessionManager {
 				sourceTree.entries.some((entry, index) => entry !== finalSourceTree.entries[index]) ||
 				[...sourceTree.directories].some(([relative, expected]) => {
 					const actual = finalSourceTree.directories.get(relative);
-					return !actual || actual.dev !== expected.dev || actual.ino !== expected.ino ||
-						actual.mode !== expected.mode || actual.uid !== expected.uid || actual.gid !== expected.gid ||
-						actual.mtimeMs !== expected.mtimeMs || actual.ctimeMs !== expected.ctimeMs;
+					return (
+						!actual ||
+						actual.dev !== expected.dev ||
+						actual.ino !== expected.ino ||
+						actual.mode !== expected.mode ||
+						actual.uid !== expected.uid ||
+						actual.gid !== expected.gid ||
+						actual.mtimeMs !== expected.mtimeMs ||
+						actual.ctimeMs !== expected.ctimeMs
+					);
 				}) ||
 				[...sourceTree.files].some(([relative, expected]) => {
 					const actual = finalSourceTree.files.get(relative);
-					return !actual || actual.dev !== expected.dev || actual.ino !== expected.ino ||
-						actual.nlink !== expected.nlink || actual.size !== expected.size ||
-						actual.mode !== expected.mode || actual.uid !== expected.uid || actual.gid !== expected.gid ||
-						actual.mtimeMs !== expected.mtimeMs || actual.ctimeMs !== expected.ctimeMs;
+					return (
+						!actual ||
+						actual.dev !== expected.dev ||
+						actual.ino !== expected.ino ||
+						actual.nlink !== expected.nlink ||
+						actual.size !== expected.size ||
+						actual.mode !== expected.mode ||
+						actual.uid !== expected.uid ||
+						actual.gid !== expected.gid ||
+						actual.mtimeMs !== expected.mtimeMs ||
+						actual.ctimeMs !== expected.ctimeMs
+					);
 				});
 			if (sourceTreeChanged) throw new Error("Cannot fork session: artifact source changed during copy");
 			// This narrows the copy window; it is not an interprocess lock. A peer
@@ -2708,10 +3094,8 @@ export class SessionManager {
 			// Recheck empty destination directories too: they have no file hash operation.
 			for (const [relative, expected] of copiedTree.directories) {
 				const actual = await fs.promises.lstat(path.join(nextArtifactDir, relative));
-				if (
-					!actual.isDirectory() || actual.dev !== expected.dev ||
-					actual.ino !== expected.ino
-				) throw new Error("Cannot fork session: artifact directory changed during verification");
+				if (!actual.isDirectory() || actual.dev !== expected.dev || actual.ino !== expected.ino)
+					throw new Error("Cannot fork session: artifact directory changed during verification");
 			}
 			await verifyDestinationParent();
 
@@ -2752,15 +3136,15 @@ export class SessionManager {
 			const flushCopiedFile = async (relative: string, expected: fs.Stats): Promise<void> => {
 				const filename = path.join(nextArtifactDir, relative);
 				const parentRelative = path.dirname(relative) === "." ? "" : path.dirname(relative);
-				const changed = () =>
-					new Error("Cannot fork session: copied artifact changed before durability flush");
+				const changed = () => new Error("Cannot fork session: copied artifact changed before durability flush");
 				await verifyCopiedDirectoryPath(parentRelative);
 				const before = await fs.promises.lstat(filename);
 				if (
 					!copiedFileMatches(before, expected) ||
 					before.mtimeMs !== expected.mtimeMs ||
 					before.ctimeMs !== expected.ctimeMs
-				) throw changed();
+				)
+					throw changed();
 				// Windows FlushFileBuffers requires GENERIC_WRITE. Use a write-only
 				// handle there; POSIX fsync permits the read-only handle used below.
 				// A read-only copied artifact therefore fails closed on Windows.
@@ -2780,7 +3164,8 @@ export class SessionManager {
 						opened.ctimeMs !== expected.ctimeMs ||
 						pathAfterOpen.mtimeMs !== expected.mtimeMs ||
 						pathAfterOpen.ctimeMs !== expected.ctimeMs
-					) throw changed();
+					)
+						throw changed();
 					await file.sync();
 					await verifyCopiedDirectoryPath(parentRelative);
 					const afterSync = await file.stat();
@@ -2792,12 +3177,15 @@ export class SessionManager {
 						afterSync.ctimeMs !== expected.ctimeMs ||
 						pathAfterSync.mtimeMs !== expected.mtimeMs ||
 						pathAfterSync.ctimeMs !== expected.ctimeMs
-					) throw changed();
+					)
+						throw changed();
 				} finally {
 					await file.close();
 				}
 			};
-			for (const [relative, expected] of [...copiedTree.files.entries()].sort(([left], [right]) => left.localeCompare(right))) {
+			for (const [relative, expected] of [...copiedTree.files.entries()].sort(([left], [right]) =>
+				left.localeCompare(right),
+			)) {
 				await flushCopiedFile(relative, expected);
 			}
 
@@ -2812,13 +3200,12 @@ export class SessionManager {
 						actual.isDirectory() &&
 						actual.dev === expected.dev &&
 						actual.ino === expected.ino &&
-						(!compareMetadata || (
-							actual.mode === expected.mode &&
-							actual.uid === expected.uid &&
-							actual.gid === expected.gid &&
-							actual.mtimeMs === expected.mtimeMs &&
-							actual.ctimeMs === expected.ctimeMs
-						));
+						(!compareMetadata ||
+							(actual.mode === expected.mode &&
+								actual.uid === expected.uid &&
+								actual.gid === expected.gid &&
+								actual.mtimeMs === expected.mtimeMs &&
+								actual.ctimeMs === expected.ctimeMs));
 					const changed = () =>
 						new Error("Cannot fork session: artifact directory changed before durability flush");
 					const before = await fs.promises.lstat(filename);
@@ -2844,7 +3231,7 @@ export class SessionManager {
 					}
 				};
 				const directories = [...copiedTree.directories.entries()].sort(([left], [right]) => {
-					const depth = (relative: string): number => relative ? relative.split(path.sep).length : 0;
+					const depth = (relative: string): number => (relative ? relative.split(path.sep).length : 0);
 					return depth(right) - depth(left) || left.localeCompare(right);
 				});
 				for (const [relative, expected] of directories) {
@@ -2852,12 +3239,7 @@ export class SessionManager {
 					await flushDirectory(filename, expected, () => verifyCopiedDirectoryPath(relative), true);
 				}
 				await verifyDestinationParent();
-				await flushDirectory(
-					destinationParentRealPath,
-					destinationParentStat,
-					verifyDestinationParent,
-					false,
-				);
+				await flushDirectory(destinationParentRealPath, destinationParentStat, verifyDestinationParent, false);
 				await verifyDestinationParent();
 			}
 			// Windows file contents are flushed above, but this portable Node path
@@ -2883,7 +3265,8 @@ export class SessionManager {
 		const sessionArtifactDir = artifactsDirectoryFor(oldSessionFile);
 		const effectiveArtifactDir = this.getArtifactsDir();
 		if (
-			!sessionArtifactDir || !effectiveArtifactDir ||
+			!sessionArtifactDir ||
+			!effectiveArtifactDir ||
 			path.resolve(effectiveArtifactDir) !== path.resolve(sessionArtifactDir)
 		) {
 			throw new Error("Cannot fork session: adopted artifact scope differs from session sidecar");
@@ -2899,12 +3282,7 @@ export class SessionManager {
 			sessionFileName(`${fileSafeTimestamp(timestamp)}_${nextSessionId}`),
 		);
 		const retainedEntries = this.#entries.filter(entry => !isSessionIncarnationTelemetry(entry));
-		await SessionManager.#copyForkArtifactEvidence(
-			oldSessionFile,
-			nextSessionFile,
-			retainedEntries,
-			parentSessionId,
-		);
+		await SessionManager.#copyForkArtifactEvidence(oldSessionFile, nextSessionFile, retainedEntries, parentSessionId);
 
 		const beforeSwitch = this.captureState();
 		try {
@@ -2932,7 +3310,10 @@ export class SessionManager {
 				// a process restart without a later caller flush must not see a
 				await this.flush();
 			} catch (restoreError) {
-				throw new AggregateError([error, restoreError], "Fork failed and could not durably restore the active source");
+				throw new AggregateError(
+					[error, restoreError],
+					"Fork failed and could not durably restore the active source",
+				);
 			}
 			throw error;
 		}
@@ -2948,6 +3329,7 @@ export class SessionManager {
 		this.#clearDiskError();
 		this.#entries = retainedEntries;
 		this.#index.rebuild(this.#entries);
+		this.#clearSubagentLaunchGrants();
 
 		this.#setSessionId(nextSessionId);
 		this.#sessionFile = nextSessionFile;
@@ -3044,6 +3426,41 @@ export class SessionManager {
 					? computeDefaultSessionDir(resolvedCwd, this.#storage, managedRoot)
 					: computeDefaultSessionDir(resolvedCwd, this.#storage));
 
+		if (this.#persist && this.#sessionFile && this.#storage instanceof FileSessionStorage) {
+			const nextFile = path.join(nextSessionDir, path.basename(this.#sessionFile));
+			const sourceDir = sessionFileStem(this.#sessionFile);
+			const relocating = nextFile !== this.#sessionFile;
+			if (relocating && this.#exclusiveOwner) throw new Error("Cannot move an active native transcript.");
+			if (relocating && sourceDir !== this.#sessionFile) {
+				await fs.promises.mkdir(path.dirname(sourceDir), { recursive: true });
+				const source = await canonicalArtifactDirectory(sourceDir);
+				// The gate is outside the tree being moved. Hold it across the scan,
+				// rename and header rewrite, including storage rollback on rewrite failure.
+				return withFileLock(
+					nativeRelocationGate(source),
+					async () => {
+						await assertNoNativeOwners(source);
+						await fs.promises.mkdir(nextSessionDir, { recursive: true });
+						const target = await canonicalArtifactDirectory(sessionFileStem(nextFile));
+						if (target === source) return this.#moveTo(resolvedCwd, nextSessionDir);
+						// Fail fast rather than deadlock with a competing move in the opposite direction.
+						return withFileLock(
+							nativeRelocationGate(target),
+							async () => {
+								await assertNoNativeOwners(target);
+								await this.#moveTo(resolvedCwd, nextSessionDir);
+							},
+							NATIVE_MOVE_TARGET_GATE_OPTIONS,
+						);
+					},
+					NATIVE_MOVE_SOURCE_GATE_OPTIONS,
+				);
+			}
+		}
+		return this.#moveTo(resolvedCwd, nextSessionDir);
+	}
+
+	async #moveTo(resolvedCwd: string, nextSessionDir: string): Promise<void> {
 		let sessionFileExisted = false;
 		const previousCwd = this.#cwd;
 		const previousSessionDir = this.#sessionDir;
@@ -3152,7 +3569,10 @@ export class SessionManager {
 		}
 		const retry = this.#retryPersistenceAfterFailure();
 		const dirty = this.#rewriteRequired && (!this.#deferredLegacyRewrite || !this.#fileIsCurrent);
-		if (retry || pendingMigration || dirty) {
+		// The active publish already owns entries that arrived under its append fence.
+		// Queue the flush behind it instead of asking for another full publish per child report.
+		const appendFence = this.#atomicRewriteFenceEpoch === this.#diskEpoch && this.#atomicRewriteDirty;
+		if (retry || pendingMigration || (dirty && !appendFence)) {
 			await this.#rewriteAtomically();
 			this.#deferredLegacyRewrite = false;
 		}
@@ -3211,6 +3631,33 @@ export class SessionManager {
 		if (this.#foreignLines.length > 0)
 			throw new Error("Operator-answer journal is stale; reopen session before accepting");
 		if (this.#fileIsExactlyAsPublished()) return;
+		// The append path records its expected byte count before a contended writer
+		// reaches disk. Drain only this manager's writer before treating that gap
+		// as foreign history. Do not rewrite or adopt the file to make it match.
+		const writer = this.#writer;
+		if (writer?.isOpen()) {
+			const sessionFile = this.#sessionFile;
+			const sessionId = this.getSessionId();
+			const timeout = Promise.withResolvers<never>();
+			const timer = setTimeout(() => {
+				timeout.reject(new Error("Operator-answer journal is stale: timed out draining owned appends"));
+			}, 1_000);
+			try {
+				for (;;) {
+					const publishedSize = this.#publishedFileState?.size;
+					await Promise.race([writer.flush(), timeout.promise]);
+					if (this.#sessionFile !== sessionFile || this.getSessionId() !== sessionId)
+						throw new Error("Operator-answer session changed before journaling");
+					if (this.#foreignLines.length > 0)
+						throw new Error("Operator-answer journal is stale; reopen session before accepting");
+					if (this.#fileIsExactlyAsPublished()) return;
+					// A flush covers one snapshot of the writer's tail.
+					if (this.#writer !== writer || this.#publishedFileState?.size === publishedSize) break;
+				}
+			} finally {
+				clearTimeout(timer);
+			}
+		}
 		const state = this.#storage.existsStateSync(this.#sessionFile);
 		if (state === "absent" && !this.#forceFileCreation && this.#publishedFileState === null) return;
 		if (state !== "present") throw new Error("Cannot verify current session journal");
@@ -3292,6 +3739,7 @@ export class SessionManager {
 		if (this.#index.leafId() !== capturedLeafId) return [];
 		if (loaded.cold !== undefined) this.#cold = loaded.cold.payloads;
 		this.#applyEntries(header, entries, loaded.cold?.usage);
+		this.#adoptSubagentLaunchGrants(loaded.receiptLines, header.id);
 		this.#lifecycleStarted = lifecycleStarted;
 		this.#lifecycleEnded = lifecycleEnded;
 		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
@@ -3412,7 +3860,16 @@ export class SessionManager {
 	}
 
 	/** Flush, then close the append writer. */
-	async close(): Promise<void> {
+	close(): Promise<void> {
+		const owner = this.#exclusiveOwner;
+		if (!owner) return this.#close();
+		if (!owner.closing) {
+			owner.closing = this.#close().finally(() => owner.handle.release());
+		}
+		return owner.closing;
+	}
+
+	async #close(): Promise<void> {
 		this.#endLifecycle("closed");
 		if (!this.#persist) return;
 		// A fault latched earlier in the session leaves entries that reached memory and
@@ -3872,6 +4329,188 @@ export class SessionManager {
 	}
 
 	/**
+	 * Durably record that this root authorized a child launch for the grants in `record`. Resolves only after
+	 * the receipt is published to this root's journal. Rejects, and keeps nothing in memory, when the receipt
+	 * is invalid, names another root, collides with this root's own identities, repeats an identity already
+	 * recorded, or the journal's receipts are unverified.
+	 * Sibling requests already waiting on the same root share one durable publication.
+	 */
+	appendSubagentLaunchGrant(record: SubagentLaunchGrant): Promise<void> {
+		const sessionFile = this.#sessionFile;
+		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		const request = { record, resolve, reject };
+		const pending = this.#pendingGrants;
+		if (pending && pending.file === sessionFile) {
+			pending.requests.push(request);
+		} else {
+			const batch = { file: sessionFile, requests: [request] };
+			this.#pendingGrants = batch;
+			this.#grantTail = this.#grantTail.then(async () => {
+				// Freeze membership before I/O. Later requests queue for the next durable publication.
+				if (this.#pendingGrants === batch) this.#pendingGrants = undefined;
+				try {
+					await this.#publishSubagentLaunchGrants(batch.requests, sessionFile);
+				} catch (error) {
+					for (const member of batch.requests) member.reject(error);
+				}
+			});
+		}
+		return promise;
+	}
+
+	#checkLaunchGrant(
+		record: SubagentLaunchGrant,
+		sessionFile: string,
+		rootDir: string,
+		heldGrants: readonly SubagentLaunchGrant[],
+	): SubagentLaunchGrant {
+		const checked = validateSubagentLaunchGrant(record);
+		if (!checked.ok) throw new Error(`Invalid subagent launch grant: ${checked.problem}`);
+		const grant = checked.grant;
+		if (grant.rootSessionId !== this.#sessionId) {
+			throw new Error("Subagent launch grant names a different root session");
+		}
+		const rootName = path.basename(sessionFile);
+		if (
+			this.#sessionFile !== sessionFile ||
+			path.basename(path.dirname(rootDir)).toLowerCase() !== "sessions" ||
+			!rootName.endsWith(`_${grant.rootSessionId}.jsonl`) ||
+			path.dirname(grant.sessionFile) !== path.join(rootDir, sessionFileStem(rootName))
+		) {
+			throw new Error("Subagent launch grants require the canonical root and child journal paths");
+		}
+		if (
+			grant.childSessionId === this.#sessionId ||
+			grant.agentId === this.#sessionId ||
+			path.resolve(grant.sessionFile) === path.resolve(sessionFile)
+		) {
+			throw new Error("Subagent launch grant identity collides with the root session");
+		}
+		for (const held of heldGrants) {
+			if (
+				held.agentId === grant.agentId ||
+				held.childSessionId === grant.childSessionId ||
+				held.sessionFile === grant.sessionFile
+			) {
+				throw new Error("Subagent launch grant repeats an identity already recorded for this root");
+			}
+		}
+		return grant;
+	}
+
+	async #publishSubagentLaunchGrants(requests: GrantRequest[], sessionFile: string | undefined): Promise<void> {
+		if (!this.#persist || !sessionFile || this.#sessionFile !== sessionFile) {
+			throw new Error("Cannot record a subagent launch grant in a non-persistent session");
+		}
+		const rootDir = await fs.promises.realpath(path.dirname(sessionFile));
+		if (this.#grantsAmbiguous !== undefined) {
+			throw new Error(`Subagent launch grants are unverified: ${this.#grantsAmbiguous}`);
+		}
+		const rootId = this.#sessionId;
+		const epoch = this.#diskEpoch;
+		const previousLines = this.#receiptLines;
+		const previousGrants = this.#grants;
+		const nextLines = [...previousLines];
+		const nextGrants = [...previousGrants];
+		const accepted: GrantRequest[] = [];
+		for (const request of requests) {
+			try {
+				const grant = this.#checkLaunchGrant(request.record, sessionFile, rootDir, nextGrants);
+				nextLines.push(serializeSubagentLaunchGrant(grant));
+				nextGrants.push(grant);
+				accepted.push(request);
+			} catch (error) {
+				request.reject(error);
+			}
+		}
+		if (accepted.length === 0) return;
+		const appendedLines = nextLines.slice(previousLines.length).map(line => `${line}\n`);
+		this.#forceFileCreation = true;
+		// Appending avoids relocating every entry when the receipt list, stored at the file head, grows.
+		// Fence synchronous appends until the receipt and every entry accumulated behind it are durable.
+		let appendAttempted = false;
+		this.#atomicRewriteFenceEpoch = epoch;
+		try {
+			await this.#scheduleDiskWork(async () => {
+				await this.#closeWriterHandle();
+				const append = async () => {
+					const published = this.#publishedFileState;
+					if (
+						!published ||
+						!this.#fileIsCurrent ||
+						this.#rewriteRequired ||
+						!this.#fileIsExactlyAsPublished()
+					) {
+						throw new Error("Cannot append a launch grant to a changed session journal");
+					}
+					if (this.#diskEpoch !== epoch || this.#sessionFile !== sessionFile || this.#sessionId !== rootId) {
+						throw new Error("Root session changed before recording launch grants");
+					}
+					this.#receiptLines = nextLines;
+					this.#grants = nextGrants;
+					this.#forceFileCreation = true;
+					let entryCount = published.lines?.entryOffsets.length ?? published.ownedIds?.size ?? 0;
+					const writer = this.#appendWriter();
+					appendAttempted = true;
+					for (const line of appendedLines) {
+						await writer.append(line);
+						published.size += Buffer.byteLength(line, "utf8");
+					}
+					for (; entryCount < this.#entries.length; entryCount++) {
+						const entry = this.#entries[entryCount]!;
+						const line = this.#lineFor(entry);
+						await writer.append(line);
+						this.#notePublishedAppend(entry, line);
+					}
+					await writer.sync();
+				};
+				if (this.#storage.withJournalLock) await this.#storage.withJournalLock(sessionFile, append);
+				else await append();
+				if (this.#diskEpoch !== epoch || this.#sessionFile !== sessionFile || this.#sessionId !== rootId) {
+					throw new Error("Root session changed before launch grant publication completed");
+				}
+				this.#atomicRewriteDirty = false;
+				this.#rewriteRequired = this.#firstUpdatedEntry !== Number.POSITIVE_INFINITY;
+				this.#fileIsCurrent = !this.#rewriteRequired;
+			});
+			if (
+				this.#diskEpoch !== epoch ||
+				this.#sessionFile !== sessionFile ||
+				this.#sessionId !== rootId ||
+				this.#grantsAmbiguous !== undefined
+			) {
+				throw new Error("Subagent launch grant was not published to the session journal");
+			}
+			for (const request of accepted) request.resolve();
+		} catch (error) {
+			if (appendAttempted) this.#grantsAmbiguous = "a launch grant append may not have reached durable storage";
+			if (!appendAttempted && this.#sessionFile === sessionFile && this.#sessionId === rootId) {
+				this.#receiptLines = previousLines;
+				this.#grants = previousGrants;
+			}
+			this.#rewriteRequired = true;
+			this.#fileIsCurrent = false;
+			throw error;
+		} finally {
+			if (this.#atomicRewriteFenceEpoch === epoch) this.#atomicRewriteFenceEpoch = null;
+		}
+	}
+
+	/**
+	 * This root's verified launch receipts. Throws, rather than answering, while the journal's receipts are
+	 * unverified, so a caller cannot dispatch on a receipt set it cannot trust.
+	 */
+	getSubagentLaunchGrants(): SubagentLaunchGrant[] {
+		if (this.#grantsAmbiguous !== undefined) {
+			throw new Error(`Subagent launch grants are unverified: ${this.#grantsAmbiguous}`);
+		}
+		return this.#grants.map(grant => ({
+			...grant,
+			grants: { mergeRepos: [...grant.grants.mergeRepos], dismissRepos: [...grant.grants.dismissRepos] },
+		}));
+	}
+
+	/**
 	 * Append an effective-settings snapshot recording the resolved config that
 	 * governed the run. `kind: "full"` is the complete config written at session
 	 * start; `kind: "diff"` carries only keys that changed since the prior snapshot.
@@ -4260,6 +4899,7 @@ export class SessionManager {
 		this.#titleUpdatedAt = timestamp;
 		this.#hasTitleSlot = true;
 		this.#index.rebuild(this.#entries);
+		this.#clearSubagentLaunchGrants();
 		// A branch is a new file holding a prefix of the source: the source's foreign
 		// tail stays behind, and the prefix we kept is ours here.
 		this.#forgetForeignWriter();
@@ -4431,12 +5071,7 @@ export class SessionManager {
 		if (path.resolve(nextSessionFile) === path.resolve(sourcePath)) {
 			throw new Error("Cannot fork session: destination must differ from source");
 		}
-		await SessionManager.#copyForkArtifactEvidence(
-			sourcePath,
-			nextSessionFile,
-			history,
-			sourceHeader?.id,
-		);
+		await SessionManager.#copyForkArtifactEvidence(sourcePath, nextSessionFile, history, sourceHeader?.id);
 		manager.#header.title = sourceHeader?.title;
 		manager.#header.titleSource = sourceHeader?.titleSource;
 		manager.#sessionName = manager.#header.title;
@@ -4462,12 +5097,44 @@ export class SessionManager {
 		filePath: string,
 		sessionDir?: string,
 		storage: SessionStorage = new FileSessionStorage(),
-		options?: {
-			initialCwd?: string;
-			suppressBreadcrumb?: boolean;
-			operatorNotices?: OperatorNotices;
-			instrumentation?: InstrumentationLevel;
-		},
+		options?: SessionOpenOptions,
+	): Promise<SessionManager> {
+		if (!options?.exclusiveOwner) return SessionManager.#open(filePath, sessionDir, storage, options);
+		const resolved = path.resolve(filePath);
+		const parent = path.dirname(resolved);
+		await fs.promises.mkdir(parent, { recursive: true });
+		const transcript = await fs.promises.realpath(resolved).catch(async error => {
+			if (isEnoent(error)) return path.join(await fs.promises.realpath(parent), path.basename(resolved));
+			throw error;
+		});
+		const directory = path.dirname(transcript);
+		const expectedDirectory = await fs.promises.lstat(directory, { bigint: true });
+		const owners = nativeOwnerDirectory(directory);
+		await fs.promises.mkdir(owners, { recursive: true });
+		// Stage and sync each candidate independently. A move scans only published
+		// leases and their transitions, and publication still takes the move gate.
+		const handle = await acquireFileLock(path.join(owners, path.basename(transcript)), {
+			...NATIVE_OWNER_LOCK_OPTIONS,
+			publishUnder: publish => publishNativeOwner(directory, expectedDirectory, publish),
+		});
+		try {
+			if (options.requireNew && storage.existsStateSync(transcript) !== "absent") {
+				throw new Error("A new launch grant requires a fresh child transcript");
+			}
+			const manager = await SessionManager.#open(transcript, sessionDir, storage, options);
+			manager.#exclusiveOwner = { handle };
+			return manager;
+		} catch (error) {
+			await handle.release();
+			throw error;
+		}
+	}
+
+	static async #open(
+		filePath: string,
+		sessionDir: string | undefined,
+		storage: SessionStorage,
+		options: SessionOpenOptions | undefined,
 	): Promise<SessionManager> {
 		await assertNotTerminalOwned(filePath);
 		const loaded = await loadSessionFile(filePath, storage, {
@@ -4505,9 +5172,9 @@ export class SessionManager {
 	/**
 	 * Lock-free peek for cold agent revival: returns the recorded working
 	 * directory (session header) and the latest `session_init` contract (system
-	 * prompt / tools / output schema) WITHOUT taking the single-writer lock that
-	 * {@link open} acquires — the caller re-opens for the actual revive. Returns
-	 * null when the file can't be read, and reports it first unless the file is
+	 * prompt / tools / output schema) without reserving exclusive ownership. The
+	 * caller must open the transcript exclusively before it attaches a native agent.
+	 * Returns null when the file can't be read, and reports it first unless the file is
 	 * simply absent, so an unreadable session is not silently a missing one;
 	 * `init` is null for files written before `session_init` was recorded (no
 	 * faithful contract to rebuild from).
