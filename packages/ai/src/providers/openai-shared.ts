@@ -2514,12 +2514,6 @@ export function applyResponsesReasoningParams<P extends ResponseCreateParamsStre
 	includeEncryptedReasoning?: boolean,
 	omitReasoningEffort?: boolean,
 ): void {
-	const reasoningSummary =
-		options?.reasoningSummary !== undefined
-			? options.reasoningSummary
-			: model.provider === "github-copilot" && model.requestModelId === "gpt-6.2-sol"
-				? "detailed"
-				: undefined;
 	return applyResponsesCompatPolicy(
 		params,
 		resolveOpenAICompatPolicy(model, {
@@ -2530,7 +2524,7 @@ export function applyResponsesReasoningParams<P extends ResponseCreateParamsStre
 			includeEncryptedReasoning,
 			omitReasoningEffort,
 		}),
-		{ reasoningSummary, mapEffort },
+		{ reasoningSummary: options?.reasoningSummary, mapEffort },
 	);
 }
 
