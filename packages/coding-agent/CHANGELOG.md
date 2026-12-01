@@ -43,6 +43,7 @@
 - Keep MCP authentication refresh within the request deadline ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Repair nine headless regression suites for OVH CI without changing runtime behavior ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Bind native worker claims before accepting detached dispatch, retain the previous stage on rejected dispatch, and restore task lifecycle notifications ([Refs #1110](https://github.com/Wladefant/veyyon/issues/1110)).
+- Keep credential requests available under full tool discovery when the session supports intake.
 - Reject all queued ACP prompts when their session closes ([#851](https://github.com/Wladefant/veyyon/issues/851)).
 - Refuse recognized recursive deletes in agent `bash` and `launch start` calls before starting a process ([Refs #1189](https://github.com/Wladefant/veyyon/issues/1189)).
 - Omit non-display custom messages when ACP replays history on `session/load` ([#990](https://github.com/Wladefant/veyyon/issues/990)).
