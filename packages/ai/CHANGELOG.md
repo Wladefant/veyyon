@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Reject a Gemini `-latest` alias whose reported model belongs to a different family, so tools no longer run on that turn.
+
 ## [1.12.4] - 2026-11-28
 
 ### Fixed

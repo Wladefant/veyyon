@@ -746,11 +746,15 @@ export function throwGoogleIncompleteStream(provider: string, surface: string): 
 
 function matchesGoogleModelVersion(reported: string, requested: string): boolean {
 	const expected = requested.replace(/^models\//, "");
-	return (
-		reported === expected ||
-		expected.endsWith("-latest") ||
-		(reported.startsWith(`${expected}-`) && /^\d{3}$/.test(reported.slice(expected.length + 1)))
-	);
+	if (reported === expected) return true;
+	// Google's "Latest" alias is hot-swapped to a concrete release of the same variant, so a
+	// `gemini-<variant>-latest` request accepts only `gemini-<major>[.<minor>]-<variant>` with an
+	// optional `-preview` and `-NNN` revision. Any other family is a different model.
+	const floating = /^gemini-([a-z-]+)-latest$/.exec(expected);
+	if (floating) {
+		return new RegExp(`^gemini-\\d+(\\.\\d+)?-${floating[1]}(-preview)?(-\\d{3})?$`).test(reported);
+	}
+	return reported.startsWith(`${expected}-`) && /^\d{3}$/.test(reported.slice(expected.length + 1));
 }
 
 /** Check reported identities without treating a missing modelVersion as an identity claim. */
