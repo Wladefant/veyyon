@@ -4,14 +4,13 @@
  * Runs each agent on the main thread and forwards AgentEvents for progress tracking.
  */
 
-import * as fs from "node:fs/promises";
 import path from "node:path";
 import { type AgentIdentity, type AgentTelemetryConfig, recordHandoff, resolveTelemetry } from "@veyyon/agent-core";
 import { ThinkingLevel } from "@veyyon/agent-core/thinking";
 import type { Api, Model, ServiceTierByFamily, ToolChoice } from "@veyyon/ai";
 import type { AuthStorage } from "@veyyon/ai/auth-storage";
 import type { ArtifactManager } from "@veyyon/kernel/session/artifacts";
-import { SessionManager } from "@veyyon/kernel/session/session-manager";
+import type { SessionManager } from "@veyyon/kernel/session/session-manager";
 import type { SideCompleteImpl } from "@veyyon/kernel/session/side-complete";
 import {
 	collapseWhitespace,
@@ -83,7 +82,8 @@ import {
 	resolveAgentPruneBudget,
 } from "./agent-settings";
 import { type AutoloadSkillPlan, settleAutoloadSkills } from "./inherited-collections";
-import { acquireSubagentHostLane, LaneAdmissionError, type NativeHostLaneLease } from "./lane-admission";
+import { reserveNativeLane } from "./native-lane-capacity";
+import { openNativeTranscript, readNativeReviveInit } from "./native-transcript";
 import { reportProviderError } from "./provider-error-reporter";
 import { selectRoleContext } from "./role-context";
 import { type AbortReason, type AgentRunMonitor, createAgentRunMonitor } from "./run-monitor";
@@ -98,6 +98,7 @@ import {
 	type SalvageState,
 	type SingleResult,
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+	type TaskStartupPhase,
 	type YieldItem,
 } from "./types";
 import { arrayValuedLabels, assembleYieldResult } from "./yield-assembly";
@@ -299,6 +300,10 @@ export interface ExecutorOptions {
 	index: number;
 	id: string;
 	parentToolCallId?: string;
+	/** Root-only startup gate, after reserving a fresh transcript and before constructing the child. */
+	beforeChildStart?: (childSessionId: string, sessionFile: string) => Promise<void>;
+	/** Synchronous observation only; must not hold up readiness or grant publication. */
+	onStartupPhase?: (phase: TaskStartupPhase) => void;
 	/**
 	 * Spawn runs as a detached background job (parent turn not blocked on it).
 	 * Rides the agent lifecycle/progress payloads so HUD-style surfaces can
@@ -1609,34 +1614,6 @@ export interface FollowUpTurnOptions {
 	maxRuntimeMs?: number;
 }
 
-async function runWithHostLaneRelease(
-	lease: NativeHostLaneLease,
-	run: () => Promise<SingleResult>,
-): Promise<SingleResult> {
-	let result: SingleResult | undefined;
-	let runError: unknown;
-	try {
-		result = await run();
-	} catch (error) {
-		runError = error;
-	}
-	try {
-		await lease.release();
-	} catch (releaseError) {
-		if (result?.exitCode === 0) throw releaseError;
-		const runFailure = result
-			? result.error || result.abortReason || result.stderr || `Agent exited with code ${result.exitCode}`
-			: runError;
-		const failure = new AggregateError(
-			[runFailure, releaseError],
-			`${errorMessage(releaseError)}\nAgent run also failed: ${errorMessage(runFailure)}`,
-		);
-		throw releaseError instanceof LaneAdmissionError ? Object.assign(failure, { code: releaseError.code }) : failure;
-	}
-	if (!result) throw runError;
-	return result;
-}
-
 /**
  * Continue a previously spawned (keep-alive) agent with one more monitored
  * turn: revive it if parked, send `message` as a real prompt, drive it to
@@ -1675,15 +1652,12 @@ export async function runSubagentFollowUpTurn(options: FollowUpTurnOptions): Pro
 		};
 	}
 
-	let hostLaneLease: NativeHostLaneLease | null = null;
+	let releaseLane: () => void;
 	try {
-		hostLaneLease = await acquireSubagentHostLane({
-			agentId: id,
-			owner: path.resolve(
-				AgentRegistry.global().get(id)?.sessionFile ?? path.join(getSessionsDir(), sessionFileName(id)),
-			),
-			signal,
-		});
+		releaseLane = reserveNativeLane(
+			id,
+			path.resolve(AgentRegistry.global().get(id)?.sessionFile ?? path.join(getSessionsDir(), sessionFileName(id))),
+		);
 	} catch (error) {
 		const reason = errorMessage(error);
 		return {
@@ -1704,30 +1678,7 @@ export async function runSubagentFollowUpTurn(options: FollowUpTurnOptions): Pro
 			error: reason,
 		};
 	}
-	if (!hostLaneLease) {
-		return {
-			index,
-			id,
-			agent: agent.name,
-			agentSource: agent.source,
-			task: message,
-			description: options.description,
-			exitCode: 1,
-			output: "",
-			stderr: CANCELLED_BEFORE_START,
-			truncated: false,
-			durationMs: Date.now() - startTime,
-			tokens: 0,
-			requests: 0,
-			terminalOutcome: "cancelled",
-			error: CANCELLED_BEFORE_START,
-			aborted: true,
-			abortReason: CANCELLED_BEFORE_START,
-			cancellationAcknowledged: false,
-		};
-	}
-
-	return runWithHostLaneRelease(hostLaneLease, async () => {
+	try {
 		const session = await AgentLifecycleManager.global().ensureLive(id);
 		const ref = AgentRegistry.global().get(id);
 		const sessionFile = ref?.sessionFile ?? undefined;
@@ -1796,7 +1747,7 @@ export async function runSubagentFollowUpTurn(options: FollowUpTurnOptions): Pro
 			AgentRegistry.global().setWaitingOnPeer(id, saysItIsWaitingOnAPeer(agentSignOffText(monitor)));
 		}
 
-		return finalizeRunResult({
+		return await finalizeRunResult({
 			monitor,
 			done: { ...outcome, durationMs: Date.now() - startTime },
 			index,
@@ -1811,7 +1762,9 @@ export async function runSubagentFollowUpTurn(options: FollowUpTurnOptions): Pro
 			sessionFile,
 			startTime,
 		});
-	});
+	} finally {
+		releaseLane();
+	}
 }
 
 /**
@@ -1985,6 +1938,7 @@ function throwIfRunAborted(abortSignal: AbortSignal): void {
 interface LaunchMarks {
 	perfStart: number;
 	resolvedAt?: number;
+	transcriptOpenedAt?: number;
 	sessionOpenedAt?: number;
 	sessionCreatedAt?: number;
 	readyAt?: number;
@@ -2236,25 +2190,6 @@ function childSessionOptionsBuilder(ctx: ChildSessionContext, runModel: RunModel
 }
 
 /**
- * Create the child's session. When an abort races startup the session may still resolve later
- * holding live LSP/MCP child processes, so it is disposed when it does and a cancelled agent cannot
- * leak them.
- */
-async function createChildSession(
-	parentSessionId: string | undefined,
-	sessionOptions: CreateAgentSessionOptions,
-	awaitAbortable: AbortableAwaiter,
-): Promise<AgentSession> {
-	const sessionPromise = createSubagentSession(parentSessionId, sessionOptions);
-	try {
-		return (await awaitAbortable(sessionPromise)).session;
-	} catch (err) {
-		void sessionPromise.then(created => created.session.dispose()).catch(() => {});
-		throw err;
-	}
-}
-
-/**
  * Lifecycle reviver: park closed the JSONL writer, so reopening takes the single-writer lock cleanly
  * and restores the full message history (createAgentSession → agent.replaceMessages).
  */
@@ -2265,34 +2200,20 @@ function createSessionReviver(
 	// The reviver lives as long as the parked agent, so it captures the fields it reads, never `ctx`
 	// or `ctx.options`: see `childSessionOptionsBuilder`.
 	const { options, sessionFile, settings } = ctx;
+	const cwd = ctx.effectiveCwd;
 	const { id, parentArtifactManager, parentSessionId } = options;
-	return async () => {
-		const currentSessionFile = AgentRegistry.global().get(id)?.sessionFile ?? sessionFile;
-		// Re-peek as well as re-open on every use: /move and handoff can replace the transcript.
-		const current = await SessionManager.peekSessionInit(currentSessionFile);
-		if (!current?.init) {
-			throw new Error(`Cannot revive ${id}: persisted session contract is missing`);
-		}
-		try {
-			await fs.stat(current.cwd);
-		} catch {
-			throw new Error(`Cannot revive ${id}: persisted working directory is unavailable`);
-		}
-		const reopened = await SessionManager.open(currentSessionFile, undefined, undefined, {
-			initialCwd: current.cwd,
-			suppressBreadcrumb: true,
+	return () =>
+		openNativeTranscript(AgentRegistry.global().get(id)?.sessionFile ?? sessionFile, cwd, async reopened => {
+			await readNativeReviveInit(reopened, id);
+			if (parentArtifactManager) reopened.adoptArtifactManager(parentArtifactManager);
+			const revivedSettings = await settings.cloneForCwd(reopened.getCwd());
+			const { session: revived } = await createSubagentSession(
+				parentSessionId,
+				buildSessionOptions(reopened, revivedSettings),
+			);
+			syncStatusWithTurns(AgentRegistry.global(), id, revived);
+			return revived;
 		});
-		if (parentArtifactManager) {
-			reopened.adoptArtifactManager(parentArtifactManager);
-		}
-		const revivedSettings = await settings.cloneForCwd(reopened.getCwd());
-		const { session: revived } = await createSubagentSession(
-			parentSessionId,
-			buildSessionOptions(reopened, revivedSettings),
-		);
-		syncStatusWithTurns(AgentRegistry.global(), id, revived);
-		return revived;
-	};
 }
 
 interface OpenedChildSession {
@@ -2304,24 +2225,42 @@ interface OpenedChildSession {
 /** Open the child's durable session on its resolved model and register it with the monitor and the agent registry. */
 async function openChildSession(ctx: ChildSessionContext): Promise<OpenedChildSession> {
 	const { options, monitor, marks } = ctx;
+	options.onStartupPhase?.("resolve-model");
 	const runModel = await resolveRunModel(ctx);
+	monitor.abortSignal.throwIfAborted();
 	marks.resolvedAt = performance.now();
-	const sessionManager = await ctx.awaitAbortable(
-		SessionManager.open(ctx.sessionFile, undefined, undefined, {
-			initialCwd: ctx.effectiveCwd,
-			suppressBreadcrumb: true,
-		}),
-	);
-	if (options.parentArtifactManager) {
-		sessionManager.adoptArtifactManager(options.parentArtifactManager);
-	}
-	marks.sessionOpenedAt = performance.now();
 	const buildSessionOptions = childSessionOptionsBuilder(ctx, runModel);
-	const session = await createChildSession(
-		options.parentSessionId,
-		buildSessionOptions(sessionManager, ctx.settings),
-		ctx.awaitAbortable,
+	options.onStartupPhase?.("open-transcript");
+	const opening = openNativeTranscript(
+		ctx.sessionFile,
+		ctx.effectiveCwd,
+		async sessionManager => {
+			monitor.abortSignal.throwIfAborted();
+			marks.transcriptOpenedAt = performance.now();
+			if (options.beforeChildStart) {
+				options.onStartupPhase?.("record-launch-grant");
+				await options.beforeChildStart(sessionManager.getSessionId(), sessionManager.getSessionFile()!);
+				monitor.abortSignal.throwIfAborted();
+			}
+			if (options.parentArtifactManager) sessionManager.adoptArtifactManager(options.parentArtifactManager);
+			marks.sessionOpenedAt = performance.now();
+			options.onStartupPhase?.("create-session");
+			const { session } = await createSubagentSession(
+				options.parentSessionId,
+				buildSessionOptions(sessionManager, ctx.settings),
+			);
+			return session;
+		},
+		options.beforeChildStart !== undefined,
 	);
+	let session: AgentSession;
+	try {
+		session = await ctx.awaitAbortable(opening);
+	} catch (error) {
+		// Startup can still resolve after cancellation. The session owns its transcript until it closes.
+		void opening.then(created => created.dispose()).catch(() => {});
+		throw error;
+	}
 	if (runModel.skippedModelReasons.length > 0) {
 		session.sessionManager.appendCustomEntry("agent-model-resolution", {
 			skipped: runModel.skippedModelReasons,
@@ -2479,17 +2418,21 @@ async function startChildSession(
  * the spawner cannot match the declared names: it forwards them as a `deferred` plan and they are
  * judged present or missing against the tree the child was pointed at.
  */
-async function autoloadChildSkills(session: AgentSession, options: ExecutorOptions): Promise<void> {
+async function autoloadChildSkills(session: AgentSession, ctx: ChildSessionContext): Promise<void> {
+	const { options, monitor, awaitAbortable } = ctx;
 	for (const skill of settleAutoloadSkills(options.autoloadSkills, session.skills, options.agent.name)) {
-		const { message } = await buildSkillPromptMessage(skill, "", "autoload");
-		await session.sendCustomMessage(
-			{
-				customType: SKILL_PROMPT_MESSAGE_TYPE,
-				content: message,
-				display: false,
-				details: { name: skill.name, path: skill.filePath },
-			},
-			{ triggerTurn: false },
+		const { message } = await awaitAbortable(buildSkillPromptMessage(skill, "", "autoload"));
+		monitor.abortSignal.throwIfAborted();
+		await awaitAbortable(
+			session.sendCustomMessage(
+				{
+					customType: SKILL_PROMPT_MESSAGE_TYPE,
+					content: message,
+					display: false,
+					details: { name: skill.name, path: skill.filePath },
+				},
+				{ triggerTurn: false },
+			),
 		);
 	}
 }
@@ -2586,6 +2529,8 @@ function logLaunchTiming(options: ExecutorOptions, startTime: number, marks: Lau
 		preRunMs: elapsedMs(acquiredAt, startTime),
 		resolveMs: elapsedMs(marks.perfStart, marks.resolvedAt),
 		sessionOpenMs: elapsedMs(marks.resolvedAt, marks.sessionOpenedAt),
+		transcriptOpenMs: elapsedMs(marks.resolvedAt, marks.transcriptOpenedAt),
+		launchGrantMs: options.beforeChildStart ? elapsedMs(marks.transcriptOpenedAt, marks.sessionOpenedAt) : undefined,
 		createSessionMs: elapsedMs(marks.sessionOpenedAt, marks.sessionCreatedAt),
 		readyMs: elapsedMs(marks.sessionCreatedAt, marks.readyAt),
 		promptToFirstChatMs: elapsedMs(marks.readyAt, marks.firstChatDispatchAt),
@@ -2616,12 +2561,16 @@ async function driveChildRun(
 	try {
 		const opened = await openChildSession(ctx);
 		reviveSession = opened.reviveSession;
+		options.onStartupPhase?.("start-session");
 		await startChildSession(ctx, opened.session, sessionAbortController.signal);
 		unsubscribe = monitor.attach(opened.session);
 		throwIfRunAborted(abortSignal);
-		await autoloadChildSkills(opened.session, options);
+		options.onStartupPhase?.("autoload-skills");
+		await autoloadChildSkills(opened.session, ctx);
+		throwIfRunAborted(abortSignal);
 		ctx.marks.readyAt = performance.now();
 		driveStarted = true;
+		options.onStartupPhase?.("ready");
 		outcome = await driveSessionToYield(opened.session, monitor, options.task, options.outputSchema);
 		if (monitor.abortKind() === "stalled") {
 			if ((await settleActiveSessionAbort(monitor)) && monitor.prepareStallRecovery()) {
@@ -2703,20 +2652,14 @@ export async function runSubprocess(spawnOptions: ExecutorOptions): Promise<Sing
 	const childDepth = (options.taskDepth ?? 0) + 1;
 	const atMaxDepth = !canSpawnAtDepth(maxNestedSpawnDepth, childDepth);
 
-	let hostLaneLease: NativeHostLaneLease | null = null;
+	if (signal?.aborted) return cancelledBeforeStart(options);
+	let releaseLane: () => void;
 	try {
-		hostLaneLease = await acquireSubagentHostLane({
-			agentId: id,
-			owner: path.resolve(sessionFile),
-			signal,
-			waitIfFull: (options.taskDepth ?? 0) === 0,
-		});
+		releaseLane = reserveNativeLane(id, path.resolve(sessionFile));
 	} catch (error) {
 		return startupFailedBeforeMonitor(options, error, startTime);
 	}
-	if (!hostLaneLease) return cancelledBeforeStart(options);
-
-	return runWithHostLaneRelease(hostLaneLease, async () => {
+	try {
 		const monitor = createAgentRunMonitor({
 			index: options.index,
 			id,
@@ -2766,7 +2709,7 @@ export async function runSubprocess(spawnOptions: ExecutorOptions): Promise<Sing
 		);
 		monitor.finish();
 
-		return finalizeRunResult({
+		return await finalizeRunResult({
 			monitor,
 			done,
 			index: options.index,
@@ -2784,5 +2727,7 @@ export async function runSubprocess(spawnOptions: ExecutorOptions): Promise<Sing
 			sessionFile,
 			startTime,
 		});
-	});
+	} finally {
+		releaseLane();
+	}
 }
