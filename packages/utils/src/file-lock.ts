@@ -437,19 +437,13 @@ interface ReleaseDiagnostics {
 	stepMs: ReleaseStepTotals;
 }
 
-type RetirementState =
-	| "pre-rename"
-	| "claiming"
-	| "verifying-claim"
-	| "claimed"
-	| "settling"
-	| "detached"
-	| "abandoned";
+type RetirementState = "probing" | "mutating" | "detached" | "abandoned";
 
 interface ReleaseRetirement {
 	readonly slot: string;
 	readonly directory: string;
-	readonly beginClaimVerification: () => void;
+	readonly beginSharedMutation: () => boolean;
+	readonly endSharedMutation: () => void;
 	readonly markDetached: () => void;
 	readonly isAbandoned: () => boolean;
 	state: RetirementState;
@@ -609,7 +603,11 @@ function directoryHasOnlyInfoSync(directoryPath: string, hasInfo: boolean): bool
 	}
 }
 
-async function removeObservedDirectory(directoryPath: string, expected: LockObservation): Promise<void> {
+async function removeObservedDirectory(
+	directoryPath: string,
+	expected: LockObservation,
+	retirement?: ReleaseRetirement,
+): Promise<void> {
 	const parentIdentity = await inspectParent(directoryPath);
 	const current = await inspectLockDirectory(directoryPath);
 	if (current === null || !sameObservationIdentity(current, expected) || current.kind === "unsafe") {
@@ -619,18 +617,25 @@ async function removeObservedDirectory(directoryPath: string, expected: LockObse
 	if (!(await directoryHasOnlyInfo(directoryPath, hasInfo))) {
 		throw new Error("file-lock: refusing to remove a lock directory with unexpected entries");
 	}
-	if (hasInfo) {
-		const currentInfo = await fs.lstat(path.join(directoryPath, "info"));
-		if (currentInfo.nlink !== 1 || !sameIdentity(identityOf(currentInfo), expected.infoIdentity!)) {
-			throw new Error("file-lock: refusing to unlink owner info whose identity changed");
+	try {
+		if (hasInfo) {
+			const currentInfo = await fs.lstat(path.join(directoryPath, "info"));
+			if (currentInfo.nlink !== 1 || !sameIdentity(identityOf(currentInfo), expected.infoIdentity!)) {
+				throw new Error("file-lock: refusing to unlink owner info whose identity changed");
+			}
+			await assertParentIdentity(directoryPath, parentIdentity);
+			// Fence the whole unlink/rmdir sequence once it starts.
+			if (retirement && !retirement.beginSharedMutation()) return;
+			await fs.unlink(path.join(directoryPath, "info"));
+			if (expected.info?.pid === process.pid) abandonedOwnTokens.delete(expected.info.token);
 		}
 		await assertParentIdentity(directoryPath, parentIdentity);
-		await fs.unlink(path.join(directoryPath, "info"));
-		if (expected.info?.pid === process.pid) abandonedOwnTokens.delete(expected.info.token);
+		if (!hasInfo && retirement && !retirement.beginSharedMutation()) return;
+		await fs.rmdir(directoryPath);
+		abandonedOwnTransitionKeys.delete(transitionIdentityKey(expected.directoryIdentity));
+	} finally {
+		retirement?.endSharedMutation();
 	}
-	await assertParentIdentity(directoryPath, parentIdentity);
-	await fs.rmdir(directoryPath);
-	abandonedOwnTransitionKeys.delete(transitionIdentityKey(expected.directoryIdentity));
 	await assertParentIdentity(directoryPath, parentIdentity);
 }
 
@@ -659,7 +664,12 @@ function removeObservedDirectorySync(directoryPath: string, expected: LockObserv
 	assertParentIdentitySync(directoryPath, parentIdentity);
 }
 
-async function restoreTransition(lockPath: string, expected: LockObservation, deadline?: number): Promise<boolean> {
+async function restoreTransition(
+	lockPath: string,
+	expected: LockObservation,
+	deadline?: number,
+	retirement?: ReleaseRetirement,
+): Promise<boolean> {
 	const transitionPath = getTransitionPath(lockPath);
 	const parentIdentity = await inspectParent(lockPath);
 	for (let attempt = 0; attempt < RESTORE_ATTEMPTS; attempt++) {
@@ -669,11 +679,18 @@ async function restoreTransition(lockPath: string, expected: LockObservation, de
 		if (!sameObservationIdentity(transition, expected)) return false;
 		try {
 			await assertParentIdentity(lockPath, parentIdentity);
-			await fs.rename(transitionPath, lockPath);
+			if (retirement && !retirement.beginSharedMutation()) return false;
+			try {
+				await fs.rename(transitionPath, lockPath);
+			} finally {
+				retirement?.endSharedMutation();
+			}
+			if (retirement?.isAbandoned()) return false;
 			await assertParentIdentity(lockPath, parentIdentity);
 			const restored = await inspectLockDirectory(lockPath);
 			return restored !== null && sameObservationIdentity(restored, expected);
 		} catch (error) {
+			if (retirement?.isAbandoned()) return false;
 			const code = (error as NodeJS.ErrnoException).code;
 			if (code === "ENOENT") return false;
 			if (isWindowsRetirementAccessConflict(error)) {
@@ -749,18 +766,15 @@ async function detachClaimedTransition(
 		const stepStartedAt = Date.now();
 		try {
 			const detached = await runReleaseStep(trace, "detach-transition", async () => {
-				retirement.beginClaimVerification();
-				if (retirement.isAbandoned()) return false;
 				await assertParentIdentity(lockPath, parentIdentity);
-				if (retirement.isAbandoned()) return false;
-				// Fence again before the shared rename. No await separates this check from the mutation.
-				retirement.state = "claimed";
+				if (!retirement.beginSharedMutation()) return false;
 				retirement.pendingDetach = claimed.directoryIdentity;
 				try {
 					await fs.rename(transitionPath, retirement.directory);
 					retirement.markDetached();
 				} finally {
 					retirement.pendingDetach = undefined;
+					retirement.endSharedMutation();
 				}
 				return true;
 			});
@@ -787,6 +801,7 @@ async function detachClaimedTransition(
 			await runReleaseStep(trace, "retry-delay", () => sleepMs(Math.min(RELEASE_BUSY_DELAY_MS, remainingMs)));
 			const verifyStartedAt = Date.now();
 			const refreshed = await runReleaseStep(trace, "verify-transition", () => inspectLockDirectory(transitionPath));
+			if (retirement.isAbandoned()) return "abandoned";
 			if (refreshed === null) {
 				const detached = await inspectLockDirectory(retirement.directory).catch(() => null);
 				if (detached !== null && sameObservationIdentity(detached, claimed)) {
@@ -823,15 +838,12 @@ async function retireObservedLock(
 	try {
 		parentIdentity = await runReleaseStep(trace, "claim-transition", async () => {
 			const observedParent = await inspectParent(lockPath);
-			if (retirement?.isAbandoned()) return null;
-			if (retirement) retirement.state = "claiming";
+			if (retirement && !retirement.beginSharedMutation()) return null;
 			try {
 				await fs.rename(lockPath, transitionPath);
-			} catch (error) {
-				if (retirement) retirement.state = "pre-rename";
-				throw error;
+			} finally {
+				retirement?.endSharedMutation();
 			}
-			retirement?.beginClaimVerification();
 			return observedParent;
 		});
 	} catch (error) {
@@ -848,10 +860,10 @@ async function retireObservedLock(
 		return inspectLockDirectory(transitionPath);
 	});
 	if (retirement?.isAbandoned()) return "abandoned";
-	if (retirement) retirement.state = "claimed";
 	if (claimed === null) return "changed";
 	if (!sameObservationIdentity(claimed, expected) || !removalIsAuthorized(claimed, authorization)) {
-		await runReleaseStep(trace, "restore-transition", () => restoreTransition(lockPath, claimed, deadline));
+		await runReleaseStep(trace, "restore-transition", () => restoreTransition(lockPath, claimed, deadline, retirement));
+		if (retirement?.isAbandoned()) return "abandoned";
 		return sameObservationIdentity(claimed, expected) ? "not-authorized" : "changed";
 	}
 	if (trace && authorization.kind === "owner") {
@@ -990,10 +1002,15 @@ function retireObservedLockSync(
 	}
 }
 
-async function settleTransition(lockPath: string, staleMs: number, deadline?: number): Promise<void> {
+async function settleTransition(
+	lockPath: string,
+	staleMs: number,
+	deadline?: number,
+	retirement?: ReleaseRetirement,
+): Promise<void> {
 	const transitionPath = getTransitionPath(lockPath);
 	const transition = await inspectLockDirectory(transitionPath);
-	if (transition === null || transition.kind === "unsafe") return;
+	if (transition === null || transition.kind === "unsafe" || retirement?.isAbandoned()) return;
 	// A transition is the brief atomic claim used by a release or stale reaper.
 	// Rename updates ctime, so contenders leave an active operation alone. If
 	// its process crashes, the same bounded grace turns it into recoverable
@@ -1003,7 +1020,7 @@ async function settleTransition(lockPath: string, staleMs: number, deadline?: nu
 		abandonedOwnTransitionKeys.has(transitionIdentityKey(transition.directoryIdentity));
 	if (!abandonedByOwner && Date.now() - transition.directoryCtimeMs <= OWNER_INFO_GRACE_MS) return;
 	if (abandonedByOwner || observationIsStale(transition, staleMs, Date.now())) {
-		await removeObservedDirectory(transitionPath, transition).catch(() => {
+		await removeObservedDirectory(transitionPath, transition, retirement).catch(() => {
 			// Another lifecycle participant won, or the inode changed. Either
 			// way, refusing the stale observation is the safe result.
 		});
@@ -1013,8 +1030,8 @@ async function settleTransition(lockPath: string, staleMs: number, deadline?: nu
 	// Do not restore that live owner's transition while its detach rename is pending.
 	if (transition.info && (await retirementSlotExists(lockPath, transition.info.token))) return;
 	const livePath = await inspectLockDirectory(lockPath);
-	if (livePath !== null) return;
-	await restoreTransition(lockPath, transition, deadline);
+	if (livePath !== null || retirement?.isAbandoned()) return;
+	await restoreTransition(lockPath, transition, deadline, retirement);
 }
 
 function settleTransitionSync(lockPath: string, staleMs: number, deadline?: number): void {
@@ -1384,18 +1401,15 @@ async function releaseLock(
 			lastAttemptBudgetMs = Math.max(lastAttemptBudgetMs, Date.now() - attemptStartedAt + RELEASE_BUSY_DELAY_MS);
 			if (trace.deadline - Date.now() <= lastAttemptBudgetMs) break;
 			if (retirement?.isAbandoned()) return;
-			if (retirement) retirement.state = "settling";
-			try {
-				await runReleaseStep(trace, "settle-transition", () =>
-					settleTransition(lockPath, Number.POSITIVE_INFINITY, trace.deadline),
-				);
-				const remainingMs = trace.deadline - Date.now();
-				if (remainingMs <= lastAttemptBudgetMs) break;
-				await runReleaseStep(trace, "retry-delay", () => sleepMs(Math.min(RELEASE_BUSY_DELAY_MS, remainingMs)));
-				if (trace.deadline - Date.now() <= lastAttemptBudgetMs) break;
-			} finally {
-				if (retirement && retirement.state === "settling") retirement.state = "pre-rename";
-			}
+			await runReleaseStep(trace, "settle-transition", () =>
+				settleTransition(lockPath, Number.POSITIVE_INFINITY, trace.deadline, retirement),
+			);
+			if (retirement?.isAbandoned()) return;
+			const remainingMs = trace.deadline - Date.now();
+			if (remainingMs <= lastAttemptBudgetMs) break;
+			await runReleaseStep(trace, "retry-delay", () => sleepMs(Math.min(RELEASE_BUSY_DELAY_MS, remainingMs)));
+			if (retirement?.isAbandoned()) return;
+			if (trace.deadline - Date.now() <= lastAttemptBudgetMs) break;
 		}
 		throw releaseBusyError(accessError, trace);
 	} catch (error) {
@@ -1531,9 +1545,7 @@ function startFencedRelease(
 	};
 	const slot = getRetirementSlot(lockPath, lease.token);
 	const abandonIfExpired = () => {
-		if (!trace.budgetExpired || (retirement.state !== "pre-rename" && retirement.state !== "verifying-claim")) {
-			return false;
-		}
+		if (!trace.budgetExpired || retirement.state !== "probing") return false;
 		// Only the original token is known here. A successor must verify the on-disk
 		// owner before reaping; the abandoned continuation must not mutate either path.
 		retirement.state = "abandoned";
@@ -1544,11 +1556,17 @@ function startFencedRelease(
 	const retirement: ReleaseRetirement = {
 		slot,
 		directory: path.join(slot, "lease"),
-		state: "pre-rename",
+		state: "probing",
 		detached: false,
-		beginClaimVerification() {
-			retirement.state = "verifying-claim";
-			// The budget may have expired while the claim rename was still pending.
+		beginSharedMutation() {
+			if (retirement.isAbandoned()) return false;
+			retirement.state = "mutating";
+			return true;
+		},
+		endSharedMutation() {
+			if (retirement.state !== "mutating") return;
+			retirement.state = "probing";
+			// The budget may have expired while the filesystem call was pending.
 			abandonIfExpired();
 		},
 		markDetached() {
