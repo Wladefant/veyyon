@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [1.12.4] - 2026-11-28
+
+### Added
+
+- Resolve a model-specific compaction threshold before the profile threshold.
+
 ### Fixed
 
 - Reject late staged summaries after cancellation so they cannot refill shared checkpoints ([Refs #1225](https://github.com/Wladefant/veyyon/issues/1225)).

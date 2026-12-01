@@ -4,6 +4,32 @@
   "repository": "Wladefant/veyyon",
   "description": "Feature map for Veyyon coding-agent capabilities.",
   "features": {
+    "acp-session-history-replay": {
+      "name": "ACP session history replay",
+      "description": "Replay the visible conversation in order when an ACP client loads a live or stored session.",
+      "entry_files": ["packages/coding-agent/src/modes/acp/acp-agent.ts"],
+      "tests": ["packages/coding-agent/test/acp-agent.test.ts"],
+      "owning_issue": "https://github.com/Wladefant/veyyon/issues/990",
+      "risk": "high",
+      "components": ["coding-agent", "ACP"],
+      "docs": ["docs/handbook/src/reference/acp.md"]
+    },
+    "irc-artifact-links": {
+      "name": "IRC artifact links",
+      "description": "Bind local IRC links to the artifact store that issued them.",
+      "entry_files": [
+        "packages/coding-agent/src/task/irc-bus.ts",
+        "packages/coding-agent/src/internal-urls/artifact-protocol.ts"
+      ],
+      "tests": [
+        "packages/coding-agent/test/tools/irc-artifact-link.test.ts",
+        "packages/coding-agent/src/internal-urls/__tests__/artifact-recovery-stays-with-its-session.test.ts"
+      ],
+      "owning_issue": "https://github.com/Wladefant/veyyon/issues/1080",
+      "risk": "low",
+      "components": ["coding-agent", "IRC"],
+      "docs": ["docs/tools/irc.md"]
+    },
     "irc-send-receipts": {
       "name": "IRC send receipts",
       "description": "Report confirmed, refused, or unconfirmed peer delivery, including detached children that cannot receive IRC yet.",
@@ -209,6 +235,59 @@
       "owning_issue": "https://github.com/Wladefant/superboard/issues/3367",
       "risk": "high",
       "components": ["coding-agent", "supervisor"]
+    },
+    "session-retry-fallback": {
+      "name": "Session retry fallback",
+      "description": "Keep the primary through a short provider outage and restore it from fallback only at a turn boundary.",
+      "entry_files": [
+        "packages/coding-agent/src/session/runtime/retry-runtime.ts",
+        "packages/coding-agent/src/session/runtime/retry-fallback.ts"
+      ],
+      "tests": [
+        "packages/coding-agent/test/a-retry-walks-the-fallback-chain-before-it-gives-up.test.ts",
+        "packages/coding-agent/test/a-non-usage-limit-fallback-does-not-suppress-selector.test.ts",
+        "packages/coding-agent/test/agent-session-retry-cap.test.ts",
+        "packages/coding-agent/test/agent-session-retry-recovery.test.ts",
+        "packages/coding-agent/test/turn-recovery-replay-unsafe.test.ts",
+        "tests/simulations/src/turn-sim/retry-model-fallback.test.ts"
+      ],
+      "owning_issue": "https://github.com/Wladefant/veyyon/issues/1284",
+      "risk": "high",
+      "components": ["coding-agent", "session"],
+      "docs": ["docs/handbook/src/reference/settings.md"]
+    },
+      "read-url-lists": {
+        "name": "Read lists with web URLs",
+        "description": "Read semicolon-delimited targets separately without splitting semicolons inside a URL.",
+        "entry_files": [
+          "packages/coding-agent/src/tools/fs/read.ts",
+          "packages/coding-agent/src/tools/fs/read-paths.ts"
+        ],
+        "tests": [
+          "packages/coding-agent/test/tools/a-url-read-degrades-on-a-payload-or-link-it-cannot-use.test.ts",
+          "packages/coding-agent/test/tools/a-read-of-a-semicolon-list-reaches-every-target.test.ts"
+        ],
+        "owning_issue": "https://github.com/Wladefant/veyyon/issues/1104",
+        "risk": "low",
+        "docs": [
+          "docs/handbook/src/context/reads-search.md"
+        ]
+      },
+    "eval-status-sanitization": {
+      "name": "Eval tool status sanitization",
+      "description": "Filter credential data from tool status before publishing live events or retaining results.",
+      "entry_files": [
+        "packages/coding-agent/src/eval/agent-bridge.ts",
+        "packages/coding-agent/src/eval/js/context-manager.ts",
+        "packages/coding-agent/src/eval/js/executor.ts",
+        "packages/coding-agent/src/eval/js/tool-bridge.ts",
+        "packages/coding-agent/src/secrets/producer-output.ts"
+      ],
+      "tests": ["packages/coding-agent/test/eval/an-eval-status-withholds-credential-data.test.ts"],
+      "owning_issue": "https://github.com/Wladefant/veyyon/issues/939",
+      "risk": "medium",
+      "components": ["coding-agent", "eval"],
+      "docs": ["docs/tools/eval.md"]
     }
   }
 }
