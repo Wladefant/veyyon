@@ -13,6 +13,7 @@ export function durableTerminalDeliveryId(text: string): string | undefined {
 export function withdrawTerminalSteering(journal: SessionManager, messages: readonly RestoredQueuedMessage[]): void {
 	for (const { text } of messages) {
 		const messageId = durableTerminalDeliveryId(text);
-		if (messageId) journal.appendCustomEntry(WITHDRAWN_TERMINAL_STEERING, { sessionId: journal.getSessionId(), messageId });
+		if (messageId)
+			journal.appendCustomEntry(WITHDRAWN_TERMINAL_STEERING, { sessionId: journal.getSessionId(), messageId });
 	}
 }

@@ -635,10 +635,13 @@ export class AgentLifecycleManager {
 			await manager.flush();
 			return "stalled";
 		} catch (error) {
-			logger.warn("AgentLifecycleManager: child outcome could not be verified or recorded; keeping agent registered", {
-				id: ref.id,
-				error: errorMessage(error),
-			});
+			logger.warn(
+				"AgentLifecycleManager: child outcome could not be verified or recorded; keeping agent registered",
+				{
+					id: ref.id,
+					error: errorMessage(error),
+				},
+			);
 			return undefined;
 		} finally {
 			if (child) {

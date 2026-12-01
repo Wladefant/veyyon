@@ -726,7 +726,10 @@ test("a saturated route recovers in order on reconnect and reads back each durab
 		if (text.startsWith("input ")) queued.push(text);
 		return "queued";
 	});
-	const other = await serve(async () => "started", () => "other");
+	const other = await serve(
+		async () => "started",
+		() => "other",
+	);
 	const inputs = Array.from({ length: 68 }, (_, index) => {
 		const messageId = `telegram-${index.toString(16).padStart(64, "0")}`;
 		return { messageId, text: `input ${index} reçu\n[telegram-delivery id=${messageId}]`, mode: "auto", ack: true };

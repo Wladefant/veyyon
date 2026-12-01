@@ -378,6 +378,14 @@ export async function serveTerminalControl(
 		}
 		socket.write(`${JSON.stringify(frame)}\n`);
 	};
+	const parseRequest = (socket: TerminalSocket, line: string) => {
+		try {
+			return JSON.parse(line);
+		} catch (error) {
+			send(socket, { ok: false, error: String(error) });
+			return undefined;
+		}
+	};
 	// Watcher, live and replay sends share one bounded receipt ledger per socket.
 	const receipts = new WeakMap<TerminalSocket, TerminalReceipts>();
 	const receiptFor = (socket: TerminalSocket): TerminalReceipts => {
@@ -657,13 +665,8 @@ export async function serveTerminalControl(
 				if (newline < 0) break;
 				const line = buffer.slice(0, newline);
 				buffer = buffer.slice(newline + 1);
-				let request;
-				try {
-					request = JSON.parse(line);
-				} catch (error) {
-					send(socket, { ok: false, error: String(error) });
-					continue;
-				}
+				const request = parseRequest(socket, line);
+				if (request === undefined) continue;
 				const id = request?.id;
 				const handle = async (): Promise<void> => {
 					if (socket.destroyed) return;
@@ -1040,7 +1043,11 @@ export async function serveTerminalControl(
 		nextToken,
 		expectedToken,
 		onAttempt,
-	}: { nextToken?: string; expectedToken?: string; onAttempt?: (sessionId: string) => void } = {}): Promise<void> => {
+	}: {
+		nextToken?: string;
+		expectedToken?: string;
+		onAttempt?: (sessionId: string) => void;
+	} = {}): Promise<void> => {
 		const run = publication.then(async () => {
 			if (closed) throw new Error("Terminal control is closed");
 			if (expectedToken !== undefined && expectedToken !== token) {
