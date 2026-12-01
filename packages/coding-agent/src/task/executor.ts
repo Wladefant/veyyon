@@ -2564,8 +2564,6 @@ function logLaunchTiming(options: ExecutorOptions, startTime: number, marks: Lau
 		transcriptOpenMs: elapsedMs(marks.resolvedAt, marks.transcriptOpenedAt),
 		launchGrantMs: elapsedMs(marks.transcriptOpenedAt, marks.grantRecordedAt),
 		sessionOpenMs: elapsedMs(marks.resolvedAt, marks.sessionOpenedAt),
-		transcriptOpenMs: elapsedMs(marks.resolvedAt, marks.transcriptOpenedAt),
-		launchGrantMs: options.beforeChildStart ? elapsedMs(marks.transcriptOpenedAt, marks.sessionOpenedAt) : undefined,
 		createSessionMs: elapsedMs(marks.sessionOpenedAt, marks.sessionCreatedAt),
 		readyMs: elapsedMs(marks.sessionCreatedAt, marks.readyAt),
 		promptToFirstChatMs: elapsedMs(marks.readyAt, marks.firstChatDispatchAt),
