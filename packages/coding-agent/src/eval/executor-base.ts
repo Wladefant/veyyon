@@ -1223,8 +1223,7 @@ export function createKernelExecutionDriver<
 			const managed = buildManagedKernelEnvPatch({ ...opts, evalSessionId: opts.sessionId });
 			const env = { ...managed, ...opts.env };
 			// Only the runtime can supply an ID, and only for its matching transcript.
-			env.VEYYON_AGENT_ID =
-				env.VEYYON_SESSION_FILE === managed.VEYYON_SESSION_FILE ? managed.VEYYON_AGENT_ID : null;
+			env.VEYYON_AGENT_ID = env.VEYYON_SESSION_FILE === managed.VEYYON_SESSION_FILE ? managed.VEYYON_AGENT_ID : null;
 			return env;
 		},
 		formatKernelTimeoutAnnotation: formatKernelTimeout = formatKernelTimeoutAnnotation,

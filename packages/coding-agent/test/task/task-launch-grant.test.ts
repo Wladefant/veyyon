@@ -138,7 +138,7 @@ describe("task launch grants", () => {
 								language: "py",
 								code: [
 									"import subprocess, sys",
-									"probe = 'import os, json; print(json.dumps([os.getenv(k) for k in (\"VEYYON_AGENT_ID\", \"VEYYON_SESSION_FILE\")]))'",
+									'probe = \'import os, json; print(json.dumps([os.getenv(k) for k in ("VEYYON_AGENT_ID", "VEYYON_SESSION_FILE")]))\'',
 									"print(subprocess.check_output([sys.executable, '-c', probe], text=True).strip())",
 								].join("\n"),
 							},
@@ -183,7 +183,7 @@ describe("task launch grants", () => {
 			promptTemplates: [],
 			slashCommands: [],
 		});
-		const children: typeof parent[] = [];
+		const children: (typeof parent)[] = [];
 		try {
 			vi.spyOn(sdk, "createAgentSession").mockImplementation(async options => {
 				const created = await create(options);
