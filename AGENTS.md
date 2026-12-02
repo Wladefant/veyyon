@@ -497,7 +497,7 @@ Follow the global `Benchmarks` rules on every task. Keep existing CI and QA gate
 
 1. Select one repo-specific observable metric before changing files (for example, failing-to-passing test count, `bun run check` pass/fail, ANSI/render byte delta, or token/latency delta).
 2. Pin the authorized base (`origin/main` SHA) or an immutable read-only reference (`origin/main` file, `tests/fixtures/` corpus, or `proof/captures/x11/before/` arm) and set the pass threshold up front.
-3. Run only a focused before/after check for deterministic work (affected `bun test <file>`, `bun run check:ts`, `bun run check:tools`, or `proof/record.sh --pair proof/scenes/<name>.sh`) and a check against the pinned reference for read-only work. Do not run a synthetic or blanket suite.
+3. Run only a focused before/after check for deterministic work (affected `bun test <file>` or `proof/record.sh --pair proof/scenes/<name>.sh`) and a check against the pinned reference for read-only work. Do not run a synthetic or blanket suite.
 4. For speed, cost, or quality comparisons, complete and freeze a `benchmark-checklist` Loop Card before editing and include `Benchmark receipt: <HTTPS evidence URL>` in the PR done report.
 5. Record the exact command, base and head SHAs (or served identity), observed result, verdict, and raw evidence link in the existing handoff.
 
