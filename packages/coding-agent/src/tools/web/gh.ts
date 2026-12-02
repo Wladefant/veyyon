@@ -829,12 +829,13 @@ async function resolveGitHubRepo(
 		throw new ToolError("run URL repository does not match the provided repo");
 	}
 
-	if (repo) {
-		return repo;
-	}
-
+	// A bare repo would let gh choose a configured host instead of the URL's host.
 	if (runRepo) {
 		return runRepo;
+	}
+
+	if (repo) {
+		return repo;
 	}
 
 	return resolveRepoFromCwd(cwd, signal);
