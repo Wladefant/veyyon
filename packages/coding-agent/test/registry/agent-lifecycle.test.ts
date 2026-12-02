@@ -667,6 +667,48 @@ describe("AgentLifecycleManager", () => {
 		expect(registry.get("Killed")?.session).toBeNull();
 	});
 
+	it("parks a replacement without letting the old close detach it", async () => {
+		const oldDisposing = deferred();
+		const oldGate = deferred();
+		const newDisposing = deferred();
+		const newGate = deferred();
+		const oldStub = makeSessionStub(() => {
+			oldDisposing.resolve();
+			return oldGate.promise;
+		});
+		const newStub = makeSessionStub(() => {
+			newDisposing.resolve();
+			return newGate.promise;
+		});
+		registerIdleSub("Race", oldStub.session);
+		lifecycle.adopt("Race", { idleTtlMs: 0 });
+		const oldPark = lifecycle.park("Race");
+		await oldDisposing.promise;
+
+		registry.unregister("Race");
+		const replacement = registerIdleSub("Race", newStub.session);
+		lifecycle.adopt("Race", { idleTtlMs: 0 });
+		const newPark = lifecycle.park("Race");
+		const duplicatePark = lifecycle.park("Race");
+
+		try {
+			expect(newStub.disposeCalls()).toBe(0);
+			oldGate.resolve();
+			await oldPark;
+			expect(replacement.session).toBe(newStub.session);
+			expect(replacement.status).toBe("idle");
+			await newDisposing.promise;
+		} finally {
+			oldGate.resolve();
+			newGate.resolve();
+			await Promise.all([oldPark, newPark, duplicatePark]);
+		}
+
+		expect(newStub.disposeCalls()).toBe(1);
+		expect(replacement.session).toBeNull();
+		expect(replacement.status).toBe("parked");
+	});
+
 	/**
 	 * BUG: `park()` disarmed the deadline and rescheduled BEFORE checking whether the
 	 * agent was parkable at all. Called on an already-parked agent it wiped the armed
