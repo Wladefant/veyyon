@@ -13,8 +13,8 @@ import * as utils from "@veyyon/utils";
 import {
 	serveTerminalControl,
 	type TerminalControlTarget,
-	TerminalNotReadyError,
 	type TerminalDeliveryOptions,
+	TerminalNotReadyError,
 	type TerminalOwner,
 } from "../src/launch/terminal-control";
 import { startTerminalControl } from "../src/launch/terminal-control-session";

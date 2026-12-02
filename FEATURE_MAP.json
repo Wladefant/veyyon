@@ -276,10 +276,6 @@
       ],
       "tests": [
         "packages/coding-agent/test/a-terminal-control-acks-a-delivery-before-the-terminal-does-the-work.test.ts",
-        "packages/coding-agent/test/a-telegram-delivery-trace-end-to-end.test.ts"
-      ],
-      "tests": [
-        "packages/coding-agent/test/a-terminal-control-acks-a-delivery-before-the-terminal-does-the-work.test.ts",
         "packages/coding-agent/test/a-telegram-delivery-trace-end-to-end.test.ts",
         "packages/coding-agent/test/agent-session-steer-idle-drain.test.ts",
         "packages/coding-agent/test/registry/agent-lifecycle.test.ts"

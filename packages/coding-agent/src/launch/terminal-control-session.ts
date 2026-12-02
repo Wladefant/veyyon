@@ -177,7 +177,15 @@ function createSteeringInbox(mode: InteractiveMode) {
 			if (!refresh()) return;
 			for (const record of pending.values()) {
 				if (mode.sessionManager !== owner || mode.isShuttingDown) return;
-				const options = { telegramTrace: parseTelegramTrace(record.telegramTrace) };
+				const options: TerminalDeliveryOptions = {
+					telegramTrace: parseTelegramTrace(record.telegramTrace),
+					provenance: {
+						version: 1,
+						origin: "terminal",
+						messageId: record.messageId,
+						targetSessionId: record.sessionId,
+					},
+				};
 				try {
 					if (record.mode === "followUp") await mode.session.followUp(record.text, undefined, undefined, options);
 					else await mode.session.steer(record.text, undefined, undefined, options);

@@ -327,12 +327,12 @@ describe("telegram delivery tracing end-to-end", () => {
 		client.send({ ...scheduler, id: "req-scheduler-trace", messageId: "scheduled-trace", telegramTrace: traceData });
 		expect(await client.next(f => f.id === "req-scheduler-trace")).toMatchObject({
 			ok: false,
-			error: "Invalid delivery",
+			error: "Error: Invalid delivery",
 		});
 		client.send({ ...scheduler, id: "req-scheduler-durable", messageId: durableId });
 		expect(await client.next(f => f.id === "req-scheduler-durable")).toMatchObject({
 			ok: false,
-			error: "Invalid delivery",
+			error: "Error: Invalid delivery",
 		});
 		expect(live).toHaveLength(1);
 
