@@ -1,6 +1,7 @@
 # Changelog
 
 ## [Unreleased]
+- GitHub Copilot GPT-6.2 Sol Responses requests default to detailed reasoning summaries when no summary level is configured.
 
 ## [1.12.4] - 2026-11-28
 

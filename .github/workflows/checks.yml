@@ -36,7 +36,8 @@ jobs:
   # same lesson its own "Biome check" step records below.
   lint-and-format:
     name: Lint & format
-    runs-on: ubuntu-latest
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, Linux, X64, ovh, veyyon]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -67,7 +68,8 @@ jobs:
     # lint noise, and this job is now the only place either runs: the duplicate
     # copy in actions/build-native was removed so the release path stops paying
     # for a workspace clippy build on a queue-bound runner.
-    runs-on: ubuntu-latest
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, Linux, X64, ovh, veyyon]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -106,7 +108,8 @@ jobs:
     # carries the allowlist and says what each entry gives up; a base that is
     # unavailable (a first push, a force push, a manual dispatch) falls back to
     # the whole history rather than to scanning nothing.
-    runs-on: ubuntu-latest
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, Linux, X64, ovh, veyyon]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -119,9 +122,11 @@ jobs:
           GITLEAKS_VERSION: 8.30.0
         run: |
           set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/gitleaks-bin"
           curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
-            | sudo tar -xz -C /usr/local/bin gitleaks
-          gitleaks version
+            | tar -xz -C "$RUNNER_TEMP/gitleaks-bin" gitleaks
+          "$RUNNER_TEMP/gitleaks-bin/gitleaks" version
+          echo "$RUNNER_TEMP/gitleaks-bin" >> "$GITHUB_PATH"
       - name: Scan the commits this change adds
         env:
           SCAN_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
@@ -139,7 +144,7 @@ jobs:
     name: Changelog entry
     # Gate BOTH PRs and direct pushes to main. This repo lands changes directly
     # on main (no PR), so a PR-only gate never fires and hundreds of commits
-    # shipped source with an empty `## [Unreleased]` section — releases then
+    # shipped source with an empty `## [Unreleased]` section â€” releases then
     # documented almost nothing. On a push the base is `github.event.before`
     # (the branch tip before the push); the gate fails when a publishable
     # package's shipped source changed with no `## [Unreleased]` entry.
@@ -153,11 +158,12 @@ jobs:
     # There is no per-commit escape hatch. Shipped source gets a changelog line,
     # including a line that says the change has no user-facing effect.
     if: >-
-      github.event_name == 'pull_request' ||
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name == 'pull_request' ||
       (github.event_name == 'push' &&
        github.event.before != '0000000000000000000000000000000000000000' &&
-       !startsWith(github.event.head_commit.message, 'chore: bump version to'))
-    runs-on: ubuntu-latest
+       !startsWith(github.event.head_commit.message, 'chore: bump version to')))
+    runs-on: [self-hosted, Linux, X64, ovh, veyyon]
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -199,10 +205,11 @@ jobs:
     # nothing about the tree. A pure move is excluded below, so an ordinary push still
     # answers in a minute or two and the ceiling only ever binds on a restructuring.
     if: >-
-      github.event_name == 'pull_request' ||
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name == 'pull_request' ||
       (github.event_name == 'push' &&
-       github.event.before != '0000000000000000000000000000000000000000')
-    runs-on: ubuntu-latest
+       github.event.before != '0000000000000000000000000000000000000000'))
+    runs-on: [self-hosted, Linux, X64, ovh, veyyon]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -245,7 +252,7 @@ jobs:
           #
           # A force-push makes `github.event.before` name a commit that no longer
           # exists, and the diff then dies with "Invalid symmetric difference
-          # expression" and exit 128 — a red gate that measured nothing and says
+          # expression" and exit 128 â€” a red gate that measured nothing and says
           # nothing about the tree. Rewriting history is legitimate, so fall back
           # to the parent commit and say which base was used. Never fall back to
           # "nothing changed": that is the silent green this gate exists to stop.
@@ -293,7 +300,8 @@ jobs:
     #
     # Separate from `test` because it needs no native addon and finishes in about
     # ten seconds, so a red gate here names itself instead of hiding in a long run.
-    runs-on: ubuntu-latest
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, Linux, X64, ovh, veyyon]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
