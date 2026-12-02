@@ -203,11 +203,14 @@ describe("telegram delivery tracing end-to-end", () => {
 		const owner = await readOwner(tempDir);
 		const client = connect(owner);
 
-		// Wire input callback to trigger submitInteractiveInput
+		// The interactive loop installs a fresh one-shot callback for every idle turn.
 		let submissionSettled: Promise<void> | undefined;
-		mode.onInputCallback = (input: SubmittedUserInput) => {
-			submissionSettled = submitInteractiveInput(mode, session, input);
+		const armInput = () => {
+			mode.onInputCallback = (input: SubmittedUserInput) => {
+				submissionSettled = submitInteractiveInput(mode, session, input);
+			};
 		};
+		armInput();
 
 		const SECRET_PROMPT_TEXT = "super-secret-user-prompt-12345";
 		const traceData: utils.TelegramDeliveryTraceData = {
@@ -322,6 +325,7 @@ describe("telegram delivery tracing end-to-end", () => {
 		// No new trace entries for dedup delivery!
 		expect(loggedTraces.length).toBe(countBefore);
 
+		armInput();
 		const scheduler = { op: "deliver", text: "Scheduled prompt", mode: "auto", origin: "scheduler" };
 		const durableId = `telegram-${"a".repeat(64)}`;
 		client.send({ ...scheduler, id: "req-scheduler-trace", messageId: "scheduled-trace", telegramTrace: traceData });
