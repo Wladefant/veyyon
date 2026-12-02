@@ -6,12 +6,12 @@
  *
  * Not covered: ties in request count, whose order SQLite leaves unspecified.
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { emptyUsage } from "@veyyon/catalog/models";
 import { syncAllSessions } from "@veyyon/stats/aggregator";
-import { getOverallStats, getStatsByFolder, getStatsByModel } from "@veyyon/stats/db";
+import { getOverallStats, getStatsByFolder, getStatsByModel, initDb } from "@veyyon/stats/db";
 import { DAY_MS, getSessionsDir } from "@veyyon/utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
@@ -82,5 +82,26 @@ describe("aggregate stats tables", () => {
 			["gpt-5.4", 1],
 		]);
 		expect(getStatsByFolder(cutoff).map(row => row.totalRequests)).toEqual([2, 1]);
+	});
+
+	it("seeks the timestamp range instead of scanning historical groups", async () => {
+		await seed();
+		const db = await initDb();
+		const cutoff = NOW - DAY_MS;
+		for (const aggregate of [getStatsByModel, getStatsByFolder]) {
+			// Capture the real query, then ask SQLite which rows it will visit.
+			const prepare = spyOn(db, "prepare");
+			let sql: string;
+			try {
+				aggregate(cutoff);
+				const calls = prepare.mock.calls;
+				expect(calls).toHaveLength(1);
+				sql = calls[0][0];
+			} finally {
+				prepare.mockRestore();
+			}
+			const plan = db.query<{ detail: string }, [number]>(`EXPLAIN QUERY PLAN ${sql}`).all(cutoff);
+			expect(plan.map(row => row.detail).join("\n")).toMatch(/SEARCH messages USING INDEX \S+ \(timestamp>\?\)/);
+		}
 	});
 });

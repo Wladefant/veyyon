@@ -4,6 +4,15 @@
   "repository": "Wladefant/veyyon",
   "description": "Feature map for Veyyon coding-agent capabilities.",
   "features": {
+    "stats-range-aggregates": {
+      "name": "Stats range aggregates",
+      "description": "Count and rank usage within the selected time range without scanning older messages for the model and folder totals.",
+      "entry_files": ["apps/stats/src/db.ts"],
+      "tests": ["apps/stats/test/model-and-folder-stats-list-the-busiest-first-within-the-range.test.ts"],
+      "owning_issue": "https://github.com/Wladefant/veyyon/issues/1338",
+      "risk": "low",
+      "components": ["stats"]
+    },
     "direct-recursive-shell-delete-refusal": {
       "name": "Direct recursive shell delete refusal",
       "description": "Refuse recognized direct recursive deletes in Bash and launch without granting an approval exception.",
@@ -234,6 +243,26 @@
       "owning_issue": "https://github.com/Wladefant/superboard/issues/3473",
       "risk": "high",
       "components": ["coding-agent", "terminal-control"]
+    },
+    "terminal-steering-recovery": {
+      "name": "Terminal steering recovery",
+      "description": "Restore accepted tagged Telegram input under the same terminal owner and reconcile parked child results before pruning.",
+      "entry_files": [
+        "packages/coding-agent/src/launch/terminal-control.ts",
+        "packages/coding-agent/src/launch/terminal-control-session.ts",
+        "packages/coding-agent/src/session/terminal-input.ts",
+        "packages/coding-agent/src/registry/agent-lifecycle.ts"
+      ],
+      "tests": [
+        "packages/coding-agent/test/a-terminal-control-acks-a-delivery-before-the-terminal-does-the-work.test.ts",
+        "packages/coding-agent/test/a-telegram-delivery-trace-end-to-end.test.ts",
+        "packages/coding-agent/test/agent-session-steer-idle-drain.test.ts",
+        "packages/coding-agent/test/registry/agent-lifecycle.test.ts"
+      ],
+      "owning_issue": "https://github.com/Wladefant/superboard/issues/3061",
+      "risk": "high",
+      "components": ["coding-agent", "terminal-control", "agent-registry"],
+      "docs": ["docs/internal/session.md"]
     },
     "session-stderr-retention": {
       "name": "Supervised child stderr retention",
