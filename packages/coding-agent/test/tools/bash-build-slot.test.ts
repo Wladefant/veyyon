@@ -22,7 +22,7 @@ function fixture() {
 		skills: [],
 		settings: {
 			get: () => undefined,
-			getShellConfig: () => ({ shell: "/bin/bash", args: ["-c"], env: {} }),
+			getShellConfig: () => ({ shell: "/bin/bash", args: ["-c"], env: {}, prefix: undefined }),
 		},
 		getClientBridge: () => ({ capabilities: { terminal: true }, createTerminal }),
 	});
