@@ -59,6 +59,7 @@ import { DaemonBroker } from "../../src/launch/broker";
 import { createDaemonBrokerClient, type DaemonBrokerClient } from "../../src/launch/client";
 import { daemonBrokerLeasePath, daemonBrokerTokenPath } from "../../src/launch/paths";
 import type { DaemonSpec } from "../../src/launch/protocol";
+import { waitForBrokerEndpoint } from "../helpers/daemon-broker";
 
 const TEST_PARENT = path.join(os.tmpdir(), "veyyon-launch-port-tree-tests");
 const WAIT_MS = 20_000;
@@ -373,6 +374,7 @@ async function startInProcessBroker(projectDir: string, runtimeDir: string): Pro
 	const run = broker.run();
 	void run.catch(() => {});
 	cleanupBrokers.push({ broker, run });
+	await Promise.race([waitForBrokerEndpoint(runtimeDir), run]);
 	return connect(projectDir, runtimeDir);
 }
 
@@ -594,7 +596,9 @@ describe("a root with no native handle is never proven dead", () => {
 					[rootScript, holderScript, String(port), pidFile, "exit-inherit", readyFile],
 					"always",
 				);
-				expect(await waitUntil(() => acceptsConnection(port), WAIT_MS)).toBeTrue();
+				if (!(await waitUntil(() => acceptsConnection(port), WAIT_MS))) {
+					throw new Error(`holder did not listen: ${await logText(client, name)}`);
+				}
 				const [holderPid] = await readNumbers(pidFile);
 				expect(holderPid).toBeDefined();
 

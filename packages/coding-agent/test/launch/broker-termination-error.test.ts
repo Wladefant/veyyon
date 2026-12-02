@@ -13,6 +13,7 @@ import { DaemonBroker } from "../../src/launch/broker";
 import { createDaemonBrokerClient, type DaemonBrokerClient } from "../../src/launch/client";
 import { daemonBrokerTokenPath, managedDaemonDir, managedDaemonMetaPath } from "../../src/launch/paths";
 import type { DaemonSnapshot, DaemonSpec } from "../../src/launch/protocol";
+import { waitForBrokerEndpoint } from "../helpers/daemon-broker";
 
 const realProcessHandle = nativeProcess.processHandle;
 let processHandleSpy: Mock<typeof nativeProcess.processHandle> | undefined;
@@ -72,6 +73,7 @@ async function startInProcessBroker(
 	const broker = new DaemonBroker(projectDir, runtimeDir, token, 10_000);
 	const run = broker.run();
 	cleanupBrokers.push({ broker, run });
+	await Promise.race([waitForBrokerEndpoint(runtimeDir), run]);
 	const client = await createDaemonBrokerClient(projectDir, { runtimeDir });
 	cleanupClients.push(client);
 	return { broker, client };
@@ -277,7 +279,11 @@ describe("daemon termination error resilience", () => {
 				await new Promise<void>((resolve, reject) => occupied.close(error => (error ? reject(error) : resolve())));
 				const replacement = await client.request({ op: "start", spec: replacementSpec });
 				if (replacement.op !== "start") throw new Error("expected start result");
-				expect(replacement.daemon.state).toBe("ready");
+				if (replacement.daemon.state !== "ready") {
+					throw new Error(
+						`replacement did not become ready: ${replacement.daemon.exitReason ?? replacement.daemon.state}`,
+					);
+				}
 				expect(replacement.daemon.ownershipUncertain).toBeUndefined();
 				expect(replacement.daemon.restartCount).toBe(0);
 			} finally {
