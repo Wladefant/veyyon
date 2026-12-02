@@ -119,7 +119,7 @@ describe("stats GPT cost correction", () => {
 		let db: Database;
 		let repairSql: string | undefined;
 		try {
-			db = await (initDb as (catalogCostCutoff?: number) => Promise<Database>)(cutoff);
+			db = await initDb(cutoff);
 			const sqls = prepare.mock.calls.map(([sql]) => sql).filter((sql): sql is string => typeof sql === "string");
 			repairSql = sqls.find(sql => /SELECT\b[\s\S]*\bFROM\s+messages\b[\s\S]*\bcost_total\s*=\s*0\b/i.test(sql));
 		} finally {
@@ -139,5 +139,12 @@ describe("stats GPT cost correction", () => {
 		const old = requests.find(r => r.entryId === "old-zero-cost");
 		expect(recent?.usage.cost.total).toBeCloseTo(expectedCodexGptCost().total, 8);
 		expect(old?.usage.cost.total).toBe(0);
+
+		// A later dashboard read on the same connection still repairs its older rows.
+		await initDb();
+		expect(getRecentRequests(10).find(r => r.entryId === "old-zero-cost")?.usage.cost.total).toBeCloseTo(
+			expectedCodexGptCost().total,
+			8,
+		);
 	});
 });

@@ -204,8 +204,11 @@ export async function smokeTestSyncWorker({ timeoutMs = 5_000 }: { timeoutMs?: n
  * `onProgress` fires once per completed file (skipped files included so the
  * bar walks at a steady rate).
  */
-export async function syncAllSessions(opts?: SyncOptions): Promise<{ processed: number; files: number }> {
-	await initDb();
+export async function syncAllSessions(
+	opts?: SyncOptions,
+	catalogCostCutoff?: number,
+): Promise<{ processed: number; files: number }> {
+	await initDb(catalogCostCutoff);
 
 	const files = await listAllSessionFiles();
 	if (files.length === 0) return { processed: 0, files: 0 };
@@ -380,6 +383,25 @@ export function getTimeRangeConfig(range?: string | null): TimeRangeConfig {
 	return {
 		...fallbackConfig,
 		cutoff: Date.now() - fallbackConfig.timeSeriesHours * 60 * 60 * 1000,
+	};
+}
+
+/** Sync new sessions and read only the totals printed by the 24-hour text summary. */
+export async function syncStatsSummary(opts?: SyncOptions): Promise<{
+	processed: number;
+	files: number;
+	stats: Pick<DashboardStats, "overall" | "byModel" | "byFolder">;
+}> {
+	const cutoff = Date.now() - DAY_MS;
+	const { processed, files } = await syncAllSessions(opts, cutoff);
+	return {
+		processed,
+		files,
+		stats: {
+			overall: getOverallStats(cutoff),
+			byModel: getStatsByModel(cutoff),
+			byFolder: getStatsByFolder(cutoff),
+		},
 	};
 }
 
