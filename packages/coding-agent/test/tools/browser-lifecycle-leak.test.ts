@@ -36,7 +36,7 @@ function makeToolSession(sessionId?: string): ToolSession {
 	return makeToolSessionAt("/tmp/test", {
 		hasUI: true,
 		getSessionSpawns: () => "*",
-		getSessionId: () => sessionId,
+		getSessionId: () => sessionId ?? null,
 	});
 }
 
