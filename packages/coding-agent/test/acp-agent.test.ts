@@ -2575,6 +2575,10 @@ describe("ACP agent", () => {
 					},
 				} as AgentSessionEvent);
 				listener({
+					type: "todo_reminder",
+					todos: [{ content: "Fix bug", status: "in_progress" }],
+				} as AgentSessionEvent);
+				listener({
 					type: "tool_execution_end",
 					toolCallId: "todo_empty",
 					toolName: "todo",
@@ -2596,14 +2600,16 @@ describe("ACP agent", () => {
 			prompt: [{ type: "text", text: "write todos" }],
 		} as PromptRequest);
 
-		expect(harness.updates.map(update => update.update)).toContainEqual({
-			sessionUpdate: "plan",
-			entries: [
-				{ content: "Fix bug", priority: "medium", status: "in_progress" },
-				{ content: "Run tests", priority: "medium", status: "completed" },
-			],
-		});
-		expect(harness.updates.map(update => update.update)).toContainEqual({ sessionUpdate: "plan", entries: [] });
+		expect(harness.updates.map(update => update.update).filter(update => update.sessionUpdate === "plan")).toEqual([
+			{
+				sessionUpdate: "plan",
+				entries: [
+					{ content: "Fix bug", priority: "medium", status: "in_progress" },
+					{ content: "Run tests", priority: "medium", status: "completed" },
+				],
+			},
+			{ sessionUpdate: "plan", entries: [] },
+		]);
 		expectAcpNotifications(harness.updates);
 
 		harness.abortController.abort();
@@ -2642,6 +2648,32 @@ describe("ACP agent", () => {
 
 		harness.abortController.abort();
 		await Bun.sleep(0);
+	});
+
+	it("replays the recorded clear instead of an obsolete todo result", async () => {
+		const harness = await createHarness();
+		const stored = new FakeAgentSession(harness.cwdA);
+		harness.sessions.push(stored);
+		stored.sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: "todo_old",
+			toolName: "todo",
+			content: [{ type: "text", text: "updated" }],
+			details: { phases: [{ name: "Replay", tasks: [{ content: "Removed task", status: "pending" }] }] },
+			isError: false,
+			timestamp: Date.now(),
+		});
+		stored.sessionManager.appendCustomEntry("user_todo_edit", { phases: [] });
+		await stored.sessionManager.ensureOnDisk();
+		await stored.sessionManager.flush();
+
+		await harness.agent.loadSession({ sessionId: stored.sessionId, cwd: harness.cwdA, mcpServers: [] });
+
+		expect(harness.updates.map(update => update.update).filter(update => update.sessionUpdate === "plan")).toEqual([
+			{ sessionUpdate: "plan", entries: [] },
+		]);
+		expectAcpNotifications(harness.updates);
+		harness.abortController.abort();
 	});
 
 	it("advertises ACP-safe builtins and skill commands", async () => {
