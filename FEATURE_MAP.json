@@ -4,6 +4,15 @@
   "repository": "Wladefant/veyyon",
   "description": "Feature map for Veyyon coding-agent capabilities.",
   "features": {
+    "stats-range-aggregates": {
+      "name": "Stats range aggregates",
+      "description": "Count and rank usage within the selected time range without scanning older messages for the model and folder totals.",
+      "entry_files": ["apps/stats/src/db.ts"],
+      "tests": ["apps/stats/test/model-and-folder-stats-list-the-busiest-first-within-the-range.test.ts"],
+      "owning_issue": "https://github.com/Wladefant/veyyon/issues/1338",
+      "risk": "low",
+      "components": ["stats"]
+    },
     "direct-recursive-shell-delete-refusal": {
       "name": "Direct recursive shell delete refusal",
       "description": "Refuse recognized direct recursive deletes in Bash and launch without granting an approval exception.",
