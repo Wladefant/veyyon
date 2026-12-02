@@ -276,7 +276,9 @@ import { TurnPreludes } from "./runtime/turn-preludes";
 import { TurnsInFlight } from "./runtime/turns-in-flight";
 import { UserExecutions } from "./runtime/user-executions";
 import { isTerminalYieldToolResult, YieldTracker } from "./runtime/yield-tracker";
+import { ScreenshotCompactor } from "./screenshot-compaction";
 import { SessionSpendLedger } from "./session-spend";
+import { withdrawTerminalSteering } from "./terminal-input";
 import { classifyUnexpectedStop } from "./unexpected-stop-classifier";
 import type { VibeModeState } from "./vibe-runtime";
 
@@ -310,10 +312,13 @@ export type { ShakeMode, ShakeResult };
 async function collectMemoryBackendContext(
 	session: AgentSession,
 	preparation: { messagesToSummarize: AgentMessage[]; turnPrefixMessages: AgentMessage[] },
+	signal: AbortSignal,
 ): Promise<string | undefined> {
 	const backend = await resolveMemoryBackend(session.settings);
+	signal.throwIfAborted();
 	if (!backend.preCompactionContext) return undefined;
 	await readCompactionSpanBack(preparation);
+	signal.throwIfAborted();
 	const messages = preparation.messagesToSummarize.concat(preparation.turnPrefixMessages);
 	try {
 		return await backend.preCompactionContext(messages, session.settings, session);
@@ -608,7 +613,7 @@ export class AgentSession {
 		nonMessageTokens: () => computeNonMessageTokens(this),
 		nonMessageBreakdown: () => computeNonMessageBreakdown(this),
 		estimateStoredContextTokens: () => this.#context.estimateStoredTokens(),
-		memoryBackendContext: preparation => collectMemoryBackendContext(this, preparation),
+		memoryBackendContext: (preparation, signal) => collectMemoryBackendContext(this, preparation, signal),
 		withPlanProtection: config => this.#planMode.withProtection(config),
 		offloadAndApplyShakeRegions: regions => this.#rewrites.offloadAndApply(regions),
 		rebasePendingContextSnapshotAfterHistoryRewrite: () => this.#context.rebaseAfterHistoryRewrite(),
@@ -1630,6 +1635,16 @@ export class AgentSession {
 			cwd: this.sessionManager.getCwd(),
 			upstream: config.transformProviderContext,
 			secrets: this.#secrets,
+			screenshotCompaction: new ScreenshotCompactor({
+				settings: this.settings,
+				sessionStore: this.sessionManager,
+				modelRegistry: config.modelRegistry,
+				completeImpl: this.#transport.sideComplete,
+				prepareOptions: (options, provider) => this.#transport.prepare(options, provider),
+				telemetryConfig: () => this.agent.telemetry,
+				sessionId: () => this.sessionId,
+				isDisposed: () => this.#isDisposed,
+			}),
 		});
 		// Agent was constructed before AgentSession; install the wire so the main loop, side
 		// requests and advisors share one session-local tool-call id map.
@@ -4591,7 +4606,10 @@ export class AgentSession {
 		steering: RestoredQueuedMessage[];
 		followUp: RestoredQueuedMessage[];
 	} {
-		return this.#queue.clear(options);
+		const restored = this.#queue.clear(options);
+		withdrawTerminalSteering(this.sessionManager, restored.steering);
+		withdrawTerminalSteering(this.sessionManager, restored.followUp);
+		return restored;
 	}
 
 	/** Number of pending displayable messages; see {@link QueuedMessages.count}. Feeds
@@ -4609,7 +4627,9 @@ export class AgentSession {
 	 * dequeue keybinding to restore messages to the editor one at a time.
 	 */
 	popLastQueuedMessage(): RestoredQueuedMessage | undefined {
-		return this.#queue.popLast();
+		const message = this.#queue.popLast();
+		if (message) withdrawTerminalSteering(this.sessionManager, [message]);
+		return message;
 	}
 
 	get skillsSettings(): SkillsSettings | undefined {

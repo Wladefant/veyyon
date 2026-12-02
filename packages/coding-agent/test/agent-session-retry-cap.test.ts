@@ -346,9 +346,9 @@ describe("AgentSession retry delay cap", () => {
 		{ name: "1006", responses: [codexClose(1006), recovered], order: ["primary", "primary"] },
 		{ name: "1012", responses: [codexClose(1012), recovered], order: ["primary", "primary"] },
 		{
-			name: "a second eligible close uses fallback",
-			responses: [codexClose(1006), codexClose(1012), recovered],
-			order: ["primary", "primary", "fallback"],
+			name: "repeated eligible closes exhaust primary retries before fallback",
+			responses: [codexClose(1006), codexClose(1012), codexClose(1006), recovered],
+			order: ["primary", "primary", "primary", "fallback"],
 		},
 		{
 			name: "a policy close uses fallback",
@@ -356,9 +356,9 @@ describe("AgentSession retry delay cap", () => {
 			order: ["primary", "fallback"],
 		},
 		{
-			name: "another provider uses fallback",
+			name: "another provider keeps its primary on a transient close",
 			responses: [codexClose(1006), recovered],
-			order: ["primary", "fallback"],
+			order: ["primary", "primary"],
 			otherProvider: true,
 		},
 		{
