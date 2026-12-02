@@ -215,17 +215,14 @@ describe("task launch grants", () => {
 	}, 30_000);
 
 	it("does not pass an unbound caller ID into an eval subprocess", async () => {
-		const result = await executePython(
-			"import os; print(os.getenv('VEYYON_AGENT_ID', 'missing'))",
-			{
-				cwd: process.cwd(),
-				kernelMode: "per-call",
-				sessionFile: rootFile,
-				agentId: lane.name,
-				env: { VEYYON_AGENT_ID: lane.name },
-				toolSession: makeToolSession({ getAgentId: () => lane.name, getSessionFile: () => rootFile }),
-			},
-		);
+		const result = await executePython("import os; print(os.getenv('VEYYON_AGENT_ID', 'missing'))", {
+			cwd: process.cwd(),
+			kernelMode: "per-call",
+			sessionFile: rootFile,
+			agentId: lane.name,
+			env: { VEYYON_AGENT_ID: lane.name },
+			toolSession: makeToolSession({ getAgentId: () => lane.name, getSessionFile: () => rootFile }),
+		});
 		expect(result.exitCode).toBe(0);
 		expect(result.output.trim()).toBe("missing");
 	});
@@ -359,7 +356,6 @@ describe("task launch grants", () => {
 		root = await SessionManager.open(rootFile);
 		expect(root.getSubagentLaunchGrants()).toHaveLength(1);
 	});
-
 
 	it("launches without granting authority from assignment text", async () => {
 		const start = observeChild(async () => expect(await receipts(rootFile)).toEqual([]));
