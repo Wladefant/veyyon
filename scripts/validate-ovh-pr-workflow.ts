@@ -209,12 +209,16 @@ function validate(workflow: Workflow): void {
 		}
 	});
 
-	check("automatic PR jobs stop at five minutes without shortening manual runs", () => {
-		for (const job of [workflow.jobs.prepare!, workflow.jobs.test!]) {
-			const limit = job["timeout-minutes"];
-			equal(evaluate(String(limit), context()), 5);
-			equal(evaluate(String(limit), context({ event: "workflow_dispatch" })), 15);
-		}
+	check("automatic PR prepare has ten minutes and manual prepare has fifteen", () => {
+		const limit = String(workflow.jobs.prepare!["timeout-minutes"]);
+		equal(evaluate(limit, context()), 10);
+		equal(evaluate(limit, context({ event: "workflow_dispatch" })), 15);
+	});
+
+	check("automatic PR shards keep five minutes and manual shards keep fifteen", () => {
+		const limit = String(workflow.jobs.test!["timeout-minutes"]);
+		equal(evaluate(limit, context()), 5);
+		equal(evaluate(limit, context({ event: "workflow_dispatch" })), 15);
 	});
 
 	check("PR shard plans reserve two minutes for setup while manual plans keep their budget", () => {
