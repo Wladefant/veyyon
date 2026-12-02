@@ -44,6 +44,7 @@ interface CostBackfillRow {
 }
 
 let db: Database | null = null;
+let catalogCostsRepairedSince: number | undefined;
 
 const BACKFILL_COMPLETE = "complete";
 const BACKFILL_PENDING = "pending";
@@ -80,24 +81,34 @@ const USER_MESSAGES_SCHEMA = `
 	CREATE INDEX IF NOT EXISTS idx_user_messages_timestamp_model ON user_messages(timestamp, model, provider);
 `;
 /**
- * Initialize the database and create tables.
+ * Open the database. A cutoff limits cost repair to the period a caller will read.
  */
-export async function initDb(): Promise<Database> {
-	if (db) return db;
+export async function initDb(catalogCostCutoff?: number): Promise<Database> {
+	if (db) {
+		if (
+			catalogCostsRepairedSince !== undefined &&
+			(catalogCostCutoff === undefined || catalogCostCutoff < catalogCostsRepairedSince)
+		) {
+			backfillMissingCatalogCosts(db, catalogCostCutoff);
+			catalogCostsRepairedSince = catalogCostCutoff;
+		}
+		return db;
+	}
 
 	// Ensure directory exists
 	await fs.mkdir(getConfigRootDir(), { recursive: true });
 
 	// Rows come from the live session files only: sessions the GC archived (archive/sessions/*.jsonl.gz) are
 	// not re-parsed, so a rebuilt stats.db would silently lose their history. Corruption is left untouched.
-	db = openSqliteDatabaseSync(getStatsDbPath(), prepareStatsDb, {
+	db = openSqliteDatabaseSync(getStatsDbPath(), database => prepareStatsDb(database, catalogCostCutoff), {
 		failClosedReason:
 			"stats.db holds usage history from GC-archived sessions that a rebuild cannot recover; restore it from a backup",
 	});
+	catalogCostsRepairedSince = catalogCostCutoff;
 	return db;
 }
 
-function prepareStatsDb(db: Database): Database {
+function prepareStatsDb(db: Database, catalogCostCutoff?: number): Database {
 	// Install the busy handler BEFORE any lock-taking statement.
 	db.run("PRAGMA busy_timeout = 5000");
 	db.run("PRAGMA journal_mode = WAL");
@@ -178,11 +189,13 @@ function prepareStatsDb(db: Database): Database {
 		);
 	`);
 
-	const messageColumns = db.prepare("PRAGMA table_info(messages)").all() as { name: string }[];
-	if (!messageColumns.some(column => column.name === "premium_requests")) {
+	const messageColumns = db.prepare("PRAGMA table_info(messages)").all() as { name: string; notnull: number }[];
+	const premiumRequests = messageColumns.find(column => column.name === "premium_requests");
+	if (!premiumRequests) {
 		db.run("ALTER TABLE messages ADD COLUMN premium_requests REAL NOT NULL DEFAULT 0");
+	} else if (!premiumRequests.notnull) {
+		db.run("UPDATE messages SET premium_requests = 0 WHERE premium_requests IS NULL");
 	}
-	db.run("UPDATE messages SET premium_requests = 0 WHERE premium_requests IS NULL");
 	// Token-usage-by-agent: each message is classified main / subagent / advisor
 	// from its transcript path. A brand-new table gets the column from CREATE
 	// TABLE and the parser labels rows at insert time; a pre-existing table gets
@@ -242,7 +255,7 @@ function prepareStatsDb(db: Database): Database {
 	repairUserMessageLinks(db);
 	backfillPriorityPremiumRequests(db);
 	backfillAgentType(db);
-	backfillMissingCatalogCosts(db);
+	backfillMissingCatalogCosts(db, catalogCostCutoff);
 	backfillForkDuplicates(db);
 	return db;
 }
@@ -297,14 +310,14 @@ function resolveStoredCost(stats: MessageStats): UsageCost {
 	return calculateCatalogCost(stats.provider, stats.model, stats.usage) ?? storedCost ?? emptyCost();
 }
 
-function backfillMissingCatalogCosts(database: Database): void {
-	const rows = database
-		.prepare(`
-			SELECT id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
-			FROM messages
-			WHERE cost_total = 0 AND total_tokens > 0
-		`)
-		.all() as CostBackfillRow[];
+function backfillMissingCatalogCosts(database: Database, cutoff?: number): void {
+	const ranged = cutoff !== undefined;
+	const stmt = database.prepare(`
+		SELECT id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
+		FROM messages${ranged ? " INDEXED BY idx_messages_timestamp" : ""}
+		WHERE ${ranged ? "timestamp >= ? AND " : ""}cost_total = 0 AND total_tokens > 0
+	`);
+	const rows = (ranged ? stmt.all(cutoff) : stmt.all()) as CostBackfillRow[];
 
 	if (rows.length === 0) return;
 

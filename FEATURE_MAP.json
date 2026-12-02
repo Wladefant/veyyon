@@ -13,6 +13,25 @@
       "risk": "low",
       "components": ["stats"]
     },
+    "stats-summary-startup": {
+      "name": "Stats summary startup",
+      "description": "Refresh sessions and print 24-hour totals without scanning historical usage to repair costs or count rows.",
+      "entry_files": [
+        "apps/stats/src/db.ts",
+        "apps/stats/src/aggregator.ts",
+        "apps/stats/src/index.ts",
+        "apps/stats/src/summary.ts",
+        "packages/coding-agent/src/cli/stats-cli.ts"
+      ],
+      "tests": [
+        "apps/stats/test/db-cost.test.ts",
+        "apps/stats/test/the-stats-summary-lists-the-busiest-ten-and-json-output-stays-parseable.test.ts"
+      ],
+      "owning_issue": "https://github.com/Wladefant/veyyon/issues/1338",
+      "risk": "medium",
+      "components": ["stats", "coding-agent"],
+      "docs": ["apps/stats/README.md"]
+    },
     "direct-recursive-shell-delete-refusal": {
       "name": "Direct recursive shell delete refusal",
       "description": "Refuse recognized direct recursive deletes in Bash and launch without granting an approval exception.",

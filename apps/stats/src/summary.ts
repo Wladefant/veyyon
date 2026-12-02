@@ -29,7 +29,10 @@ export const PLAIN_STATS_STYLE: StatsTextStyle = { heading: unstyled, dim: unsty
 const SUMMARY_TABLE_ROWS = 10;
 
 /** The summary, one line per `\n`-separated row, ending with an empty row. */
-export function formatStatsSummary(stats: DashboardStats, style: StatsTextStyle = PLAIN_STATS_STYLE): string {
+export function formatStatsSummary(
+	stats: Pick<DashboardStats, "overall" | "byModel" | "byFolder">,
+	style: StatsTextStyle = PLAIN_STATS_STYLE,
+): string {
 	const { overall, byModel, byFolder } = stats;
 	const lines = [
 		style.heading("\n=== AI Usage Statistics ===\n"),
