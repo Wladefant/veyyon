@@ -2,14 +2,14 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { Skill } from "../../src/extensibility/skills";
+import { getBundledAgent } from "../../src/task/agents";
 import {
 	applyContextVariant,
 	applySkillList,
 	contextVariantPath,
 	selectRoleContext,
 } from "../../src/task/role-context";
-import { getBundledAgent } from "../../src/task/agents";
-import type { Skill } from "../../src/extensibility/skills";
 
 let dir: string;
 
@@ -34,9 +34,7 @@ const makeSkill = (name: string, hide = false): Skill => ({
 describe("contextVariantPath", () => {
 	it("inserts the variant before the extension", () => {
 		for (const variant of ["lane", "Lane2", "worker-core", "task_v2", "7"]) {
-			expect(contextVariantPath(path.join("a", "AGENTS.md"), variant)).toBe(
-				path.join("a", `AGENTS.${variant}.md`),
-			);
+			expect(contextVariantPath(path.join("a", "AGENTS.md"), variant)).toBe(path.join("a", `AGENTS.${variant}.md`));
 		}
 	});
 	it("rejects a variant that could leave the directory", () => {
@@ -147,5 +145,4 @@ describe("selectRoleContext", () => {
 		expect(prompt).toContain("Do not re-review sync-only or metadata-only changes after base sync");
 		expect(prompt).toContain("one verdict per reviewed head and actionable findings only");
 	});
-
 });

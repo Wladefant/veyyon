@@ -261,7 +261,7 @@
         "packages/coding-agent/src/launch/terminal-control-session.ts",
         "packages/coding-agent/src/launch/terminal-registry-snapshot.ts"
       ],
-      "tests": ["packages/coding-agent/test/terminal-registry-snapshot.test.ts"],
+      "tests": ["packages/coding-agent/test/terminal-control-registry-snapshot.test.ts"],
       "owning_issue": "https://github.com/Wladefant/superboard/issues/3039",
       "risk": "high",
       "components": ["coding-agent", "terminal-control", "agent-registry"]
@@ -272,7 +272,7 @@
       "entry_files": ["packages/coding-agent/src/launch/terminal-control.ts"],
       "tests": [
         "packages/coding-agent/test/a-terminal-control-acks-a-delivery-before-the-terminal-does-the-work.test.ts",
-        "packages/coding-agent/test/cli/terminal-control.test.ts",
+        "packages/coding-agent/test/cli/terminal-control-cli-and-owner-discovery.test.ts",
         "packages/coding-agent/test/a-telegram-delivery-trace-end-to-end.test.ts"
       ],
       "owning_issue": "https://github.com/Wladefant/superboard/issues/3473",
