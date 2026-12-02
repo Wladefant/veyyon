@@ -162,7 +162,10 @@ for (const [name, provider] of Object.entries(providers)) {
 			await agent.prompt("Echo a value");
 
 			const messages = agent.state.messages.filter(message => message.role === "assistant");
-			expect(messages[0]?.content).toContainEqual(expect.objectContaining({ type: "text", text: partial }));
+			// A wrong identity on the first chunk rejects that chunk, so its text is never kept.
+			if (ending !== "unrelated model") {
+				expect(messages[0]?.content).toContainEqual(expect.objectContaining({ type: "text", text: partial }));
+			}
 			if (ending === "complete") {
 				expect(executions).toEqual([args.value]);
 				expect(requests).toBe(2);
