@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Persist daemon process start identities so a replacement broker can stop verified leftover daemons and their tracked descendants without signalling reused PIDs. Keep `process-exit` attribution for detached daemons whose root died while unsupervised. If the broker cannot account for the old tree, it refuses a replacement while the old ready port is in use ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Retry transient outages on the primary model for up to one minute before switching. After a fallback, retry the primary at a turn boundary once five minutes, a longer provider retry hint, or the quota reset allows it ([Refs #1284](https://github.com/Wladefant/veyyon/issues/1284)).
 - Emit one `[image omitted: provider image limit]` marker per affected message when the provider image cap drops images from a mixed message, while preserving existing `no-vision` and `images.blockImages` behavior ([Refs #1323](https://github.com/Wladefant/veyyon/issues/1323)).
 - Send workflow run, job, and log requests to the run URL's host even when a matching bare repository is supplied ([#1345](https://github.com/Wladefant/veyyon/pull/1345)).
