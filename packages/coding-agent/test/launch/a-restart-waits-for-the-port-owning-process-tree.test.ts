@@ -691,7 +691,16 @@ describe("broker recovery does not clear the guard over a surviving port holder"
 			await killBroker(runtimeDir, client);
 			const recovered = await connect(projectDir, runtimeDir);
 			await waitUntil(() => !isAlive(holderPid), WAIT_MS);
-			expect({ holder: await procStat(holderPid) }).toEqual({ holder: "missing" });
+			const diagDescribe = await recovered.request({ op: "describe", name: "stubborn-recover" });
+			const daemonDiag =
+				diagDescribe.op === "describe"
+					? { state: diagDescribe.daemon.state, reason: diagDescribe.daemon.exitReason, pid: diagDescribe.daemon.pid }
+					: diagDescribe.op;
+			expect({ holder: await procStat(holderPid), root: await procStat(started.daemon.pid ?? 0), daemonDiag }).toEqual({
+				holder: "missing",
+				root: "missing",
+				daemonDiag: "x",
+			});
 			expect(await waitUntil(() => canBind(port), WAIT_MS)).toBeTrue();
 			const described = await recovered.request({ op: "describe", name: "stubborn-recover" });
 			if (described.op !== "describe") throw new Error(`expected describe result, got ${described.op}`);
