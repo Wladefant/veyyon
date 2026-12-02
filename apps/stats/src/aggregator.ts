@@ -392,8 +392,10 @@ export async function syncStatsSummary(opts?: SyncOptions): Promise<{
 	files: number;
 	stats: Pick<DashboardStats, "overall" | "byModel" | "byFolder">;
 }> {
+	const repairCutoff = Date.now() - DAY_MS;
+	const { processed, files } = await syncAllSessions(opts, repairCutoff);
 	const cutoff = Date.now() - DAY_MS;
-	const { processed, files } = await syncAllSessions(opts, cutoff);
+	if (cutoff < repairCutoff) await initDb(cutoff);
 	return {
 		processed,
 		files,
