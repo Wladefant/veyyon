@@ -1814,10 +1814,7 @@ class SessionStartup {
 		}
 		this.#agentRegistry.attachSession(ref.id, session, this.#sessionManager.getSessionFile() ?? null);
 		session.subscribe(event => {
-			if (
-				(event.type === "agent_start" || event.type === "agent_end") &&
-				this.#agentRegistry.get(ref.id) === ref
-			) {
+			if ((event.type === "agent_start" || event.type === "agent_end") && this.#agentRegistry.get(ref.id) === ref) {
 				this.#agentRegistry.noteTurn(ref.id);
 			}
 		});
