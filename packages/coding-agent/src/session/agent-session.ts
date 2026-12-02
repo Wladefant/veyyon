@@ -155,7 +155,7 @@ import {
 	type IrcPersistedDeliveryTelemetry,
 	projectIrcDeliveryTelemetry,
 } from "../task/irc-bus";
-import { acquireSubagentHostLane, type NativeHostLaneLease } from "../task/lane-admission";
+import { reserveNativeLane } from "../task/native-lane-capacity";
 import type { YieldItem } from "../task/types";
 import { arrayValuedLabels, assembleYieldResult } from "../task/yield-assembly";
 import type { ConfiguredThinkingLevel } from "../thinking";
@@ -174,6 +174,7 @@ import { formatAdvisorStatus } from "./advisor-stats";
 import { throwIfExtensionCommand } from "./agent-session-commands";
 import { type EphemeralTurnArgs, type EphemeralTurnResult, runEphemeralTurn } from "./agent-session-ephemeral-turn";
 import { findLastAssistantMessage } from "./agent-session-message-shapes";
+import { compactionModelCandidates } from "./agent-session-model-targets";
 import { isAdvisorCard, isTerminalTextAssistantAnswer, type RestoredQueuedMessage } from "./agent-session-queue";
 import { retryFallbackChainWarnings } from "./agent-session-retry-fallback";
 import { buildGoalTodoContext, createMagicKeywordNotices, magicKeywordEnabled } from "./agent-session-turn-notices";
@@ -284,7 +285,9 @@ import { TurnPreludes } from "./runtime/turn-preludes";
 import { TurnsInFlight } from "./runtime/turns-in-flight";
 import { UserExecutions } from "./runtime/user-executions";
 import { isTerminalYieldToolResult, YieldTracker } from "./runtime/yield-tracker";
+import { ScreenshotCompactor } from "./screenshot-compaction";
 import { SessionSpendLedger } from "./session-spend";
+import { withdrawTerminalSteering } from "./terminal-input";
 import { classifyUnexpectedStop } from "./unexpected-stop-classifier";
 import type { VibeModeState } from "./vibe-runtime";
 
@@ -318,10 +321,13 @@ export type { ShakeMode, ShakeResult };
 async function collectMemoryBackendContext(
 	session: AgentSession,
 	preparation: { messagesToSummarize: AgentMessage[]; turnPrefixMessages: AgentMessage[] },
+	signal: AbortSignal,
 ): Promise<string | undefined> {
 	const backend = await resolveMemoryBackend(session.settings);
+	signal.throwIfAborted();
 	if (!backend.preCompactionContext) return undefined;
 	await readCompactionSpanBack(preparation);
+	signal.throwIfAborted();
 	const messages = preparation.messagesToSummarize.concat(preparation.turnPrefixMessages);
 	try {
 		return await backend.preCompactionContext(messages, session.settings, session);
@@ -533,14 +539,6 @@ async function sendModeContext(
 	);
 }
 
-function withIrcWakeReleaseFailure(wakeError: unknown, releaseError: unknown): unknown {
-	if (wakeError === undefined) return releaseError;
-	return new AggregateError(
-		[wakeError, releaseError],
-		`${errorMessage(releaseError)}\nIRC wake also failed: ${errorMessage(wakeError)}`,
-	);
-}
-
 export class AgentSession {
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
@@ -624,7 +622,7 @@ export class AgentSession {
 		nonMessageTokens: () => computeNonMessageTokens(this),
 		nonMessageBreakdown: () => computeNonMessageBreakdown(this),
 		estimateStoredContextTokens: () => this.#context.estimateStoredTokens(),
-		memoryBackendContext: preparation => collectMemoryBackendContext(this, preparation),
+		memoryBackendContext: (preparation, signal) => collectMemoryBackendContext(this, preparation, signal),
 		withPlanProtection: config => this.#planMode.withProtection(config),
 		offloadAndApplyShakeRegions: regions => this.#rewrites.offloadAndApply(regions),
 		rebasePendingContextSnapshotAfterHistoryRewrite: () => this.#context.rebaseAfterHistoryRewrite(),
@@ -641,6 +639,9 @@ export class AgentSession {
 		whileDisconnectedFromAgent: run => this.#whileDisconnectedFromAgent(run),
 		phaseChanged: () => this.#heartbeat?.update(),
 	});
+
+	/** Set once an automatic expensive-agent handoff has run for this session id, so it runs at most once. */
+	#lastLaneHandoffSessionId: string | undefined;
 
 	/** The end-of-turn context check and the recovery each of its cases runs. */
 	readonly #contextCheck = new TurnContextCheck(this, {
@@ -670,6 +671,7 @@ export class AgentSession {
 			this.#abortInProgress ||
 			this.#isDisposed ||
 			this.#streamingEdit.abortTriggered,
+		tryRetractRetryDraft: persistenceKey => this.#retryDraftRetraction?.(persistenceKey) === true,
 		setModelWithProviderSessionReset: model => this.#setModelWithProviderSessionReset(model),
 		resetCurrentResponsesProviderSession: reason => this.#providerSessions.resetResponses(this.model, reason),
 		maybeAutoRedeemCodexReset: () => this.#usage.maybeAutoRedeemCodexReset(),
@@ -878,7 +880,9 @@ export class AgentSession {
 	 * terminal displays. Undefined on a spawned agent's session unless the caller passes a buffer:
 	 * the displayed session is always a top-level one, so a spawned agent's capture has no reader.
 	 */
-	readonly rawSseDebugBuffer: RawSseDebugBuffer | undefined;
+	get rawSseDebugBuffer(): RawSseDebugBuffer | undefined {
+		return this.#transport.rawSse;
+	}
 
 	#resetPromptMaintenanceState(): void {
 		this.#stopRetries.resetForPrompt();
@@ -1163,40 +1167,27 @@ export class AgentSession {
 				? this.sessionManager.ensureOnDisk().then(() => this.sessionManager.sync())
 				: Promise.resolve();
 		const needsPrompt = !terminal && !recoveredTurnEnded;
-		const canPublishFailure = Boolean(selfId && typeof parentId === "string" && typeof phaseId === "string");
-		let wakeLease: NativeHostLaneLease | null = null;
 		let wakeAdmitted = false;
 		const wakeSignal = this.#wakeAbortController.signal;
 		let failure: unknown;
-		let releaseFailed = false;
 		const settled = ready
 			.catch(error => {
 				failure = error;
 			})
 			.then(async () => {
-				if (failure === undefined && !needsPrompt) {
-					wakeAdmitted = true;
-				} else if (failure === undefined && this.#config.agentKind === "sub") {
-					try {
-						const agentId = this.#config.agentId ?? this.sessionId;
-						wakeLease = await acquireSubagentHostLane({
-							agentId,
-							owner: path.resolve(this.sessionManager.getSessionFile() ?? this.sessionId),
-							signal: wakeSignal,
-						});
-					} catch (error) {
-						failure = error;
-					}
-				}
-				if (
-					needsPrompt &&
-					failure === undefined &&
-					(this.#isDisposed || wakeSignal.aborted || (this.#config.agentKind === "sub" && !wakeLease))
-				)
-					return;
+				if (!needsPrompt && failure === undefined) wakeAdmitted = true;
 				if (needsPrompt && failure === undefined) {
-					wakeAdmitted = true;
+					const subagent = this.#config.agentKind === "sub";
+					if (this.#isDisposed || wakeSignal.aborted) return;
+					let releaseLane: (() => void) | undefined;
 					try {
+						if (subagent) {
+							releaseLane = reserveNativeLane(
+								this.#config.agentId ?? this.sessionId,
+								path.resolve(this.sessionManager.getSessionFile() ?? this.sessionId),
+							);
+						}
+						wakeAdmitted = true;
 						if (inputs.length > 0) {
 							await this.agent.prompt(inputs);
 						} else {
@@ -1226,7 +1217,11 @@ export class AgentSession {
 						phaseTail =
 							this.agent.state.messages.length > phaseStart ? this.agent.state.messages.at(-1) : undefined;
 					} catch (error) {
+						// A refused reservation leaves the retained phase available for another activation.
+						if (!wakeAdmitted) return;
 						failure = error;
+					} finally {
+						releaseLane?.();
 					}
 				}
 				if (parkedFollowUps.length > 0) {
@@ -1240,15 +1235,6 @@ export class AgentSession {
 						failure ??= error;
 					}
 				}
-				if (wakeLease) {
-					try {
-						await wakeLease.release();
-					} catch (error) {
-						releaseFailed = true;
-						failure = withIrcWakeReleaseFailure(failure, error);
-					}
-				}
-				if (releaseFailed && !canPublishFailure) throw failure;
 				await publish(failure);
 				if (wakeAdmitted && typeof completionId === "string") {
 					this.sessionManager.appendCustomEntry("irc:completion-consumed", completionId);
@@ -1257,7 +1243,6 @@ export class AgentSession {
 				published = wakeAdmitted;
 			})
 			.catch(error => {
-				if (releaseFailed) throw error === failure ? error : withIrcWakeReleaseFailure(error, failure);
 				logger.warn("Publishing an IRC continuation failed; retained phase will recover on activation", {
 					error: errorMessage(error),
 				});
@@ -1273,7 +1258,6 @@ export class AgentSession {
 						);
 						parkedFollowUpsRestored = true;
 					}
-					if (wakeLease && !wakeAdmitted) await wakeLease.release();
 					// Claim the next retained phase before dropping this turn's idle accounting.
 					if (published) {
 						await this.replayIrcContinuations(true).catch(error =>
@@ -1685,6 +1669,16 @@ export class AgentSession {
 			cwd: this.sessionManager.getCwd(),
 			upstream: config.transformProviderContext,
 			secrets: this.#secrets,
+			screenshotCompaction: new ScreenshotCompactor({
+				settings: this.settings,
+				sessionStore: this.sessionManager,
+				modelRegistry: config.modelRegistry,
+				completeImpl: this.#transport.sideComplete,
+				prepareOptions: (options, provider) => this.#transport.prepare(options, provider),
+				telemetryConfig: () => this.agent.telemetry,
+				sessionId: () => this.sessionId,
+				isDisposed: () => this.#isDisposed,
+			}),
 		});
 		// Agent was constructed before AgentSession; install the wire so the main loop, side
 		// requests and advisors share one session-local tool-call id map.
@@ -1711,6 +1705,16 @@ export class AgentSession {
 			}
 			await this.#handoff.advancePrewalk(messages, context);
 			await this.#advisorRoster.onPrimaryTurnEnd(messages, context?.willContinue, signal);
+			if (signal?.aborted) return;
+			const automaticHandoffModel = this.#automaticHandoffSummaryModel(context);
+			if (automaticHandoffModel) {
+				if (!(await this.#persistence.persistTurnForMidRunCompaction(context))) return;
+				signal?.throwIfAborted();
+				const switched = await this.#maybeHandoffExpensiveAgent(messages, automaticHandoffModel, signal);
+				// This hook runs between provider calls. Unwind the turn on abort rather than sampling again.
+				signal?.throwIfAborted();
+				if (switched) return;
+			}
 			await this.#contextCheck.betweenProviderCalls(messages, signal, context);
 		});
 		this.yieldQueue = new YieldQueue({
@@ -2215,7 +2219,11 @@ export class AgentSession {
 			effectiveServiceTier: model => this.#tiers.effective(model),
 			clearNextTurnMessages: () => this.#nextTurn.clear(),
 			cancelOwnAsyncJobs: () => this.#ownedJobs.cancelOwn(),
-			endConversation: () => this.#conversation.release(),
+			endConversation: async preserveAgentLineage => {
+				const id = this.#config.agentId;
+				if (preserveAgentLineage && id) AgentRegistry.global().publishSessionFile(id, this, this.sessionFile);
+				await this.#conversation.release({ preserveAgentLineage });
+			},
 			resetMemoryContextForNewTranscript: () => this.#resetMemoryContextForNewTranscript(),
 			resetAllAdvisorRuntimes: () => this.#resetAllAdvisorRuntimes(),
 		});
@@ -2389,6 +2397,19 @@ export class AgentSession {
 
 	setStandingResolveHandler(handler: ((input: unknown) => Promise<unknown> | unknown) | null): void {
 		this.#standingResolveHandler = handler ?? undefined;
+	}
+
+	#retryDraftRetraction: ((persistenceKey: string) => boolean) | undefined;
+
+	/**
+	 * Bind a display's synchronous check-and-retract operation. Without
+	 * this proof, leave the draft alone: append-only displays cannot erase it.
+	 */
+	setRetryDraftRetraction(retract: (persistenceKey: string) => boolean): () => void {
+		this.#retryDraftRetraction = retract;
+		return () => {
+			if (this.#retryDraftRetraction === retract) this.#retryDraftRetraction = undefined;
+		};
 	}
 
 	#sessionSwitchReconciler: (() => Promise<void>) | undefined;
@@ -3163,7 +3184,7 @@ export class AgentSession {
 		this.#clearLifecycleMarkers();
 		this.#cancelExitCleanup?.();
 		this.#cancelExitCleanup = undefined;
-		this.#exitRecord.close(options.reason ?? "dispose");
+		const exitRecordFlushed = this.#exitRecord.close(options.reason ?? "dispose");
 		try {
 			if (this.#config.extensionRunner?.hasHandlers("session_shutdown")) {
 				await this.#config.extensionRunner.emit({ type: "session_shutdown" });
@@ -3206,6 +3227,7 @@ export class AgentSession {
 		let persistenceFailed = false;
 		let persistenceError: unknown;
 		try {
+			await exitRecordFlushed;
 			await this.sessionManager.close();
 		} catch (error) {
 			persistenceFailed = true;
@@ -3256,6 +3278,15 @@ export class AgentSession {
 	/** Current model (may be undefined if not yet selected) */
 	get model(): Model | undefined {
 		return this.agent.state.model;
+	}
+
+	/** Stable identity used by the owning runtime's agent registry. */
+	get registryAgentId(): string | undefined {
+		return this.#config.agentId;
+	}
+
+	liveAdvisorStates() {
+		return this.#advisorRoster.liveStates();
 	}
 
 	/** Live per-family service tiers (OpenAI / Anthropic / Google). */
@@ -4497,6 +4528,7 @@ export class AgentSession {
 			}
 			this.agent.steer(message);
 		}
+		this.#queue.scheduleDrain();
 	}
 
 	queueDeferredMessage(message: CustomMessage): void {
@@ -4600,7 +4632,10 @@ export class AgentSession {
 		steering: RestoredQueuedMessage[];
 		followUp: RestoredQueuedMessage[];
 	} {
-		return this.#queue.clear(options);
+		const restored = this.#queue.clear(options);
+		withdrawTerminalSteering(this.sessionManager, restored.steering);
+		withdrawTerminalSteering(this.sessionManager, restored.followUp);
+		return restored;
 	}
 
 	/** Number of pending displayable messages; see {@link QueuedMessages.count}. Feeds
@@ -4618,7 +4653,9 @@ export class AgentSession {
 	 * dequeue keybinding to restore messages to the editor one at a time.
 	 */
 	popLastQueuedMessage(): RestoredQueuedMessage | undefined {
-		return this.#queue.popLast();
+		const message = this.#queue.popLast();
+		if (message) withdrawTerminalSteering(this.sessionManager, [message]);
+		return message;
 	}
 
 	get skillsSettings(): SkillsSettings | undefined {
@@ -4983,7 +5020,13 @@ export class AgentSession {
 	 * Elide earlier tool results byte-identical to a newer one. Lossless and model-free, so any
 	 * compaction strategy may run it. Zero counts when nothing is redundant.
 	 */
-	dedupeRedundantToolResults(): Promise<{ toolResultsDropped: number; tokensFreed: number; artifactId?: string }> {
+	async dedupeRedundantToolResults(): Promise<{
+		toolResultsDropped: number;
+		tokensFreed: number;
+		artifactId?: string;
+	}> {
+		// A following tool can start before the previous tool result reaches the branch.
+		await this.#persistence.drain();
 		return this.#rewrites.dedupeRedundantToolResults();
 	}
 
@@ -5044,6 +5087,84 @@ export class AgentSession {
 	 */
 	handoff(customInstructions?: string, options?: SessionHandoffOptions): Promise<HandoffResult | undefined> {
 		return this.#sessionHandoff.run(customInstructions, options);
+	}
+	/**
+	 * The summary model for an automatic expensive-agent handoff at this turn end, or undefined when the turn
+	 * is not eligible. Cheap guards run first; the context count and candidate search run only after them.
+	 */
+	#automaticHandoffSummaryModel(
+		context: { willContinue?: boolean; message: AgentMessage } | undefined,
+	): Model | undefined {
+		const message = context?.message;
+		if (
+			this.#isDisposed ||
+			this.isCompacting ||
+			this.isGeneratingHandoff ||
+			!context?.willContinue ||
+			message?.role !== "assistant" ||
+			message.stopReason === "aborted" ||
+			message.stopReason === "error"
+		) {
+			return undefined;
+		}
+		const agentId = this.#config.agentId;
+		const threshold = this.settings.get("compaction.laneHandoffThresholdTokens");
+		const model = this.model;
+		if (
+			!this.#isSpawned ||
+			!agentId ||
+			AgentRegistry.global().get(agentId)?.kind !== "sub" ||
+			this.#lastLaneHandoffSessionId === this.sessionManager.getSessionId() ||
+			threshold <= 0 ||
+			!model ||
+			!/(?:^|[-/:])(?:sol|opus|sonnet|astra)(?:$|[-/:])/i.test(model.id)
+		) {
+			return undefined;
+		}
+		const contextTokens = this.getContextBreakdown()?.usedTokens ?? 0;
+		if (contextTokens < threshold) return undefined;
+		return compactionModelCandidates(this.settings, model, this.modelRegistry.getAvailable()).find(
+			candidate =>
+				candidate.contextWindow !== null &&
+				candidate.maxTokens !== null &&
+				candidate.contextWindow >= contextTokens + 8_000 + candidate.maxTokens &&
+				this.modelRegistry.hasConfiguredAuth(candidate),
+		);
+	}
+	/** Hand a spawned expensive agent's transcript to a fresh successor. False keeps the current transcript. */
+	async #maybeHandoffExpensiveAgent(
+		messages: AgentMessage[],
+		summaryModel: Model,
+		signal?: AbortSignal,
+	): Promise<boolean> {
+		const agentId = this.#config.agentId;
+		const sourceSessionId = this.sessionManager.getSessionId();
+		this.#lastLaneHandoffSessionId = sourceSessionId;
+		try {
+			const result = await this.handoff(undefined, {
+				autoTriggered: true,
+				compactSummary: true,
+				preserveAgentLineage: true,
+				summaryModel,
+				signal,
+			});
+			return result !== undefined;
+		} catch (error) {
+			// Once the session manager has switched, stop the turn on failure.
+			// Continuing would send source messages against the successor's transcript.
+			if (this.sessionManager.getSessionId() !== sourceSessionId) throw error;
+			if (signal?.aborted) return false;
+			logger.warn("Automatic expensive-agent handoff failed; retaining the current transcript", {
+				agentId,
+				error: errorMessage(error),
+			});
+			return false;
+		} finally {
+			if (this.sessionManager.getSessionId() !== sourceSessionId) {
+				if (agentId) AgentRegistry.global().publishSessionFile(agentId, this, this.sessionFile);
+				messages.splice(0, messages.length, ...this.agent.state.messages);
+			}
+		}
 	}
 	/**
 	 * Drop an assistant turn from BOTH the live agent context and the persisted

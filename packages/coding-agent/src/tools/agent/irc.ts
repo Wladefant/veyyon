@@ -4,16 +4,17 @@
  * `send` is fire-and-forget: the bus routes the message to the recipient
  * (waking idle agents with a real turn, reviving parked ones via the
  * lifecycle manager, injecting a non-interrupting aside into busy ones) and
- * returns delivery receipts immediately. Replies are real turns by the
- * recipient, observed with `wait` (or the `await: true` send sugar). `inbox`
- * drains pending messages; `list` shows every addressable peer.
+ * returns a receipt or reports that delivery is still unconfirmed. Replies are
+ * real recipient turns, observed with `wait` or `await: true`.
+ * `inbox` drains pending messages; `list` shows every addressable peer.
  */
 
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@veyyon/agent-core";
 import type { ToolExample } from "@veyyon/ai";
 import { type } from "@veyyon/ai/utils/schema/arktype";
-import { errorMessage, formatDuration, lazy, prompt, toError } from "@veyyon/utils";
-import { parametersWireSchema } from "@veyyon/ai/utils/schema/wire";
+import { toolSchema } from "@veyyon/ai/utils/schema/tool-schema";
+import { errorMessage, formatDuration, prompt, toError } from "@veyyon/utils";
+import type { AsyncJob, AsyncJobManager } from "../../async/job-manager";
 import {
 	type BuildIdentity,
 	formatBuildIdentity,
@@ -26,16 +27,21 @@ import {
 	listLiveSessionOwners,
 	SESSION_NOTICE_CAPABILITY,
 	SessionNoticeCapabilityError,
-	sendSessionNotice,
 	type SessionNoticeOwner,
+	sendSessionNotice,
 } from "../../launch/session-notices";
 import { toolsPrompts } from "../../prompts/tools/rows";
 import type { AgentRegistry } from "../../registry/agent-registry";
 import { IrcBus, type IrcDeliveryReceipt, type IrcMessage } from "../../task/irc-bus";
+import type { TaskStartupPhase } from "../../task/types";
 import type { ToolSession } from "..";
 import { isIrcEnabled } from "./irc-enabled";
 
 const DEFAULT_IRC_TIMEOUT_MS = 120_000;
+
+// A fire-and-forget send must give the caller its turn back even if the peer
+// cannot finish reviving or persisting the message.
+const IRC_SEND_RECEIPT_TIMEOUT_MS = 3_000;
 
 type IrcNoticeRuntime = {
 	sendSessionNotice: typeof sendSessionNotice;
@@ -50,7 +56,7 @@ const DEFAULT_IRC_NOTICE_RUNTIME: IrcNoticeRuntime = {
 	listLiveSessionOwners,
 };
 
-const ircSchema = lazy(() =>
+const ircSchema = toolSchema("irc", () =>
 	type({
 		op: type("'send' | 'wait' | 'inbox' | 'list'").describe("irc operation"),
 		"to?": type("string").describe(
@@ -82,11 +88,43 @@ interface IrcPeerInfo {
 	activity?: string;
 }
 
+const TASK_STARTUP_REFUSALS = {
+	queued_not_yet_on_irc: "The child is waiting for a concurrency slot.",
+	starting_not_yet_on_irc: "The child has started but has not registered with IRC.",
+	registered_no_live_session: "The child has registered with IRC but has no live session.",
+	recipient_cancelled: "The child's job was cancelled and it has no live IRC session.",
+	recipient_job_failed: "The child's job failed and it has no live IRC session.",
+} as const;
+
+export interface IrcStartingChildInfo {
+	state: "queued" | "starting" | "failed" | "cancelled";
+	phase?: TaskStartupPhase;
+	jobId: string;
+	agentId: string;
+	registered: boolean;
+	attached: boolean;
+	routable: boolean;
+	terminalReason?: string;
+}
+
+interface IrcTaskStartupRefusal extends IrcDeliveryReceipt {
+	outcome: "failed";
+	code: keyof typeof TASK_STARTUP_REFUSALS;
+	jobId: string;
+	accepted: false;
+	retained: false;
+	delivered: false;
+	phase?: TaskStartupPhase;
+	terminalReason?: string;
+}
+
+type IrcSendReceipt = IrcDeliveryReceipt | IrcTaskStartupRefusal;
+
 export interface IrcDetails {
 	op: "send" | "wait" | "inbox" | "list";
 	from?: string;
 	to?: string;
-	receipts?: IrcDeliveryReceipt[];
+	receipts?: IrcSendReceipt[];
 	/** Message consumed by `wait` / `send await:true`; null when the wait timed out. */
 	waited?: IrcMessage | null;
 	inbox?: IrcMessage[];
@@ -94,12 +132,29 @@ export interface IrcDetails {
 	identity?: { selfId: string; parentId?: string; ancestorIds: string[]; scope?: string; model?: string | null };
 	/** Other live sessions on the same machine, distinct from same-conversation agent peers. */
 	sessionPeers?: SessionNoticeOwner[];
+	/** Sender's own same-scope detached children that are queued, starting, or terminal pre-ready. */
+	startingChildren?: IrcStartingChildInfo[];
 }
 
 function formatIncoming(msg: IrcMessage): string {
 	const replyTag = msg.replyTo ? ` (reply to ${msg.replyTo})` : "";
 	const source = msg.actor ? `agent/${msg.actor.relation}` : "unknown legacy source";
 	return `[${msg.id}] ${msg.from} [${source}]${replyTag}: ${msg.body}`;
+}
+
+/**
+ * Bounds the caller's wait without cancelling any delivery the bus started.
+ */
+function awaitSendReceipts(sends: Promise<unknown>, signal?: AbortSignal): Promise<unknown> {
+	const { promise: bound, resolve } = Promise.withResolvers<void>();
+	const stop = () => resolve();
+	const timer = setTimeout(stop, IRC_SEND_RECEIPT_TIMEOUT_MS);
+	if (signal?.aborted) stop();
+	else signal?.addEventListener("abort", stop, { once: true });
+	return Promise.race([sends, bound]).finally(() => {
+		clearTimeout(timer);
+		signal?.removeEventListener("abort", stop);
+	});
 }
 
 export class IrcTool implements AgentTool<typeof ircSchema.value, IrcDetails> {
@@ -112,15 +167,12 @@ export class IrcTool implements AgentTool<typeof ircSchema.value, IrcDetails> {
 		return ircSchema.value;
 	}
 	get wireParameters(): Record<string, unknown> {
-		return parametersWireSchema(ircSchema.value);
+		return ircSchema.wire;
 	}
 	readonly strict = true;
-	// Only the ops that block observe an interrupt. `list`, `inbox`, a
-	// fire-and-forget `send` and a `send` the tool rejects all return at once,
-	// and handing those the IRC abort signal meant a peer message arriving in the
-	// same batch replaced their result with a "skipped" placeholder: a malformed
-	// send then read as an interrupted wait and the caller never saw what was
-	// wrong with it.
+	// Keep fire-and-forget delivery results out of the IRC wait interrupt path.
+	// The sender must learn whether delivery was attempted instead of seeing
+	// a "skipped" placeholder which could prompt it to send again.
 	readonly interruptible = (args: Partial<IrcParams>): boolean =>
 		args.op === "wait" || (args.op === "send" && args.await === true);
 
@@ -181,6 +233,7 @@ export class IrcTool implements AgentTool<typeof ircSchema.value, IrcDetails> {
 					this.noticeRuntime.listLiveSessionOwners?.() ?? [],
 					this.session.getSessionId?.() ?? undefined,
 					this.session.getActiveModelString?.()?.trim() || null,
+					this.session.asyncJobManager,
 				);
 			case "send":
 				return this.#executeSend(registry, senderId, params, signal);
@@ -244,6 +297,56 @@ export class IrcTool implements AgentTool<typeof ircSchema.value, IrcDetails> {
 		}
 	}
 
+	#taskStartupRefusal(registry: AgentRegistry, senderId: string, to: string): IrcTaskStartupRefusal | undefined {
+		const scope = registry.scopeOf(senderId);
+		if (!scope) return undefined;
+		const target = registry.get(to);
+		if (
+			target &&
+			(target.kind !== "sub" ||
+				target.parentId !== senderId ||
+				target.scope !== scope ||
+				target.status !== "running" ||
+				target.session)
+		) {
+			return undefined;
+		}
+		const job = this.session.asyncJobManager?.findOwnedTask(to, senderId, scope);
+		if (!job || job.status === "completed") return undefined;
+
+		let code: IrcTaskStartupRefusal["code"];
+		if (job.status === "cancelled") code = "recipient_cancelled";
+		else if (job.status === "failed") code = "recipient_job_failed";
+		else if (target) code = "registered_no_live_session";
+		else if (job.queued) code = "queued_not_yet_on_irc";
+		else code = "starting_not_yet_on_irc";
+
+		const phase = job.startupPhase;
+		const terminalReason =
+			job.status === "failed" || job.status === "cancelled"
+				? (sanitizeTerminalReason(job.errorText) ?? job.status)
+				: undefined;
+		const detailParts = [
+			`${code}: ${TASK_STARTUP_REFUSALS[code]}`,
+			phase ? `Phase: ${phase}.` : undefined,
+			terminalReason ? `Reason: ${terminalReason}.` : undefined,
+			`Message not accepted, buffered, or delivered. Check job "${job.id}".`,
+		].filter(Boolean);
+
+		return {
+			to,
+			outcome: "failed",
+			code,
+			jobId: job.id,
+			accepted: false,
+			retained: false,
+			delivered: false,
+			...(phase ? { phase } : {}),
+			...(terminalReason ? { terminalReason } : {}),
+			error: detailParts.join(" "),
+		};
+	}
+
 	async #executeSend(
 		registry: AgentRegistry,
 		senderId: string,
@@ -291,6 +394,17 @@ export class IrcTool implements AgentTool<typeof ircSchema.value, IrcDetails> {
 				op: "send",
 				from: senderId,
 				to,
+			});
+		}
+
+		// Refuse before arming a reply waiter or handing the message to the bus.
+		const refusal = isBroadcast ? undefined : this.#taskStartupRefusal(registry, senderId, to);
+		if (refusal) {
+			return errorResult(`No recipients received the message.\n- ${to}: failed — ${refusal.error}`, {
+				op: "send",
+				from: senderId,
+				to,
+				receipts: [refusal],
 			});
 		}
 
@@ -354,17 +468,48 @@ export class IrcTool implements AgentTool<typeof ircSchema.value, IrcDetails> {
 			// main UI would then show the same body once per other recipient.
 			// Matched by role, because a driving agent's id names its conversation.
 			const suppressRelay = targetRefs.some(ref => ref.kind === "main");
-			const receipts = await Promise.all(
-				targets.map(target =>
-					bus.send(
-						{ from: senderId, to: target, body: message, replyTo: params.replyTo },
-						// Awaited sends mark the sender as blocked on an answer so a
-						// busy recipient that cannot reach a step boundary (async
-						// disabled) auto-replies instead of stranding the sender.
-						{ expectsReply: params.await || undefined, suppressRelay: suppressRelay || undefined },
-					),
+			const legs: (IrcDeliveryReceipt | undefined)[] = targets.map(() => undefined);
+			const sends = Promise.all(
+				targets.map((target, index) =>
+					bus
+						.send(
+							{ from: senderId, to: target, body: message, replyTo: params.replyTo },
+							// Awaited sends mark the sender as blocked on an answer so a
+							// busy recipient that cannot reach a step boundary (async
+							// disabled) auto-replies instead of stranding the sender.
+							{ expectsReply: params.await || undefined, suppressRelay: suppressRelay || undefined },
+						)
+						.then(receipt => {
+							legs[index] = receipt;
+						}),
 				),
 			);
+			// The bus owns any legs still running when a fire-and-forget send returns.
+			await (params.await ? sends : awaitSendReceipts(sends, signal));
+			const receipts = legs.filter((receipt): receipt is IrcDeliveryReceipt => receipt !== undefined);
+			const receiptLines = receipts.map(receipt =>
+				receipt.outcome === "failed"
+					? `- ${receipt.to}: failed — ${receipt.error ?? "unknown error"}`
+					: `- ${receipt.to}: ${receipt.outcome}`,
+			);
+			const unconfirmed = targets.filter((_, index) => legs[index] === undefined);
+			if (unconfirmed.length > 0) {
+				const cause = signal?.aborted
+					? "The call was interrupted"
+					: `No receipt within ${formatDuration(IRC_SEND_RECEIPT_TIMEOUT_MS)}`;
+				return {
+					content: [
+						{
+							type: "text",
+							text: [
+								`${cause} for ${unconfirmed.join(", ")}. A delivery that already started can still finish, so do not resend.`,
+								...receiptLines,
+							].join("\n"),
+						},
+					],
+					details: { op: "send", from: senderId, to, receipts },
+				};
+			}
 
 			const lines: string[] = [];
 			const delivered = receipts.filter(receipt => receipt.outcome !== "failed");
@@ -375,13 +520,7 @@ export class IrcTool implements AgentTool<typeof ircSchema.value, IrcDetails> {
 			} else {
 				lines.push(`Delivered to ${delivered.length} peer(s):`);
 			}
-			for (const receipt of receipts) {
-				lines.push(
-					receipt.outcome === "failed"
-						? `- ${receipt.to}: failed — ${receipt.error ?? "unknown error"}`
-						: `- ${receipt.to}: ${receipt.outcome}`,
-				);
-			}
+			lines.push(...receiptLines);
 
 			if (params.await && waiting && timeoutMs !== undefined) {
 				lines.push("");
@@ -510,12 +649,80 @@ function formatSessionNoticeCapabilityError(
 	].join("\n");
 }
 
+function sanitizeTerminalReason(reason: string | undefined): string | undefined {
+	if (!reason) return undefined;
+	const singleLine = reason.replace(/\s+/g, " ").trim();
+	if (!singleLine) return undefined;
+	return singleLine.length > 240 ? `${singleLine.slice(0, 237)}...` : singleLine;
+}
+
+function collectStartingChildren(
+	registry: AgentRegistry,
+	senderId: string,
+	asyncJobManager?: AsyncJobManager,
+): IrcStartingChildInfo[] {
+	if (!asyncJobManager) return [];
+	const scope = registry.scopeOf(senderId);
+	if (!scope) return [];
+
+	const latestByAgent = new Map<string, AsyncJob>();
+	for (const job of asyncJobManager.getAllJobs({ ownerId: senderId })) {
+		if (job.type !== "task" || job.ownerId !== senderId || job.ownerScope !== scope) continue;
+		const agentId = job.agentId ?? job.id;
+		latestByAgent.set(agentId, job);
+	}
+
+	const children: IrcStartingChildInfo[] = [];
+	for (const [agentId, job] of latestByAgent) {
+		if (job.status === "completed") continue;
+		const ref = registry.get(agentId);
+		const target = ref?.kind === "sub" && ref.parentId === senderId && ref.scope === scope ? ref : undefined;
+		let state: IrcStartingChildInfo["state"];
+		if (job.status === "running") {
+			if (job.queued) {
+				state = "queued";
+			} else if (job.startupPhase !== undefined && job.startupPhase !== "ready") {
+				state = "starting";
+			} else {
+				continue;
+			}
+		} else {
+			if (job.startupPhase === "ready" || (job.startupPhase === undefined && !job.queued)) continue;
+			state = job.status;
+		}
+
+		const registered = target !== undefined;
+		const attached = Boolean(target?.session);
+		const routable = Boolean(
+			target &&
+				target.status !== "aborted" &&
+				registry.canAddress(senderId, agentId) &&
+				(target.session !== null || target.status === "idle" || target.status === "parked"),
+		);
+		const terminalReason =
+			state === "failed" || state === "cancelled" ? (sanitizeTerminalReason(job.errorText) ?? state) : undefined;
+
+		children.push({
+			state,
+			...(job.startupPhase ? { phase: job.startupPhase } : {}),
+			jobId: job.id,
+			agentId,
+			registered,
+			attached,
+			routable,
+			...(terminalReason ? { terminalReason } : {}),
+		});
+	}
+	return children;
+}
+
 function executeList(
 	registry: AgentRegistry,
 	senderId: string,
 	liveSessions: SessionNoticeOwner[] = [],
 	currentSessionId?: string,
 	activeModel: string | null = null,
+	asyncJobManager?: AsyncJobManager,
 ): AgentToolResult<IrcDetails> {
 	const bus = IrcBus.global();
 	// ONE call, and the registry owns what it means. This is the roster the
@@ -582,6 +789,20 @@ function executeList(
 			lines.push("Parked agents are revived automatically when you message them.");
 		}
 	}
+	const startingChildren = collectStartingChildren(registry, senderId, asyncJobManager);
+	if (startingChildren.length > 0) {
+		lines.push("", "Starting / pre-ready children (separate from addressable live peers):");
+		for (const child of startingChildren) {
+			const statusBits = [child.state, child.phase ? `phase ${child.phase}` : undefined].filter(Boolean).join(", ");
+			const registryBits = !child.registered
+				? "not in registry"
+				: child.routable
+					? `registered, ${child.attached ? "attached" : "revivable"}, routable on IRC; setup not ready`
+					: `registered, ${child.attached ? "attached" : "not attached"}, not routable on IRC`;
+			const reasonSuffix = child.terminalReason ? ` — ${child.terminalReason}` : "";
+			lines.push(`- ${child.agentId} (${statusBits}; job ${child.jobId}; ${registryBits})${reasonSuffix}`);
+		}
+	}
 	const sessionPeers = liveSessions
 		.filter(owner => owner.sessionId !== currentSessionId)
 		.sort((a, b) => a.sessionId.localeCompare(b.sessionId));
@@ -589,9 +810,12 @@ function executeList(
 		lines.push("", "Other live sessions (notice capability shown; not in-process lanes):");
 		for (const owner of sessionPeers) {
 			// The roster must not advertise a legacy live owner as a supported notice destination.
-			const noticeSupport = owner.capabilities === undefined
-				? "unverified"
-				: owner.capabilities.includes(SESSION_NOTICE_CAPABILITY) ? "supported" : "unsupported";
+			const noticeSupport =
+				owner.capabilities === undefined
+					? "unverified"
+					: owner.capabilities.includes(SESSION_NOTICE_CAPABILITY)
+						? "supported"
+						: "unsupported";
 			lines.push(
 				`- session:${owner.sessionId} [live; project ${formatSessionNoticeOwnerDisplay(owner.project ?? "unknown")}; cwd ${formatSessionNoticeOwnerDisplay(owner.cwd ?? "unknown")}; notices ${noticeSupport}]`,
 			);
@@ -599,7 +823,14 @@ function executeList(
 	}
 	return {
 		content: [{ type: "text", text: lines.join("\n") }],
-		details: { op: "list", from: senderId, peers, identity, sessionPeers },
+		details: {
+			op: "list",
+			from: senderId,
+			peers,
+			identity,
+			sessionPeers,
+			...(startingChildren.length > 0 ? { startingChildren } : {}),
+		},
 	};
 }
 
