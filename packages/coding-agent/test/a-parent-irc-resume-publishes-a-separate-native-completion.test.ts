@@ -48,16 +48,16 @@ function yielded(value: string): MockResponse {
 }
 function yieldedResult(data: Record<string, unknown>): MockResponse {
 	return {
-		content: [{ type: "toolCall", id: "final-yield", name: "yield", arguments: { type: "result", result: { data } } }],
+		content: [
+			{ type: "toolCall", id: "final-yield", name: "yield", arguments: { type: "result", result: { data } } },
+		],
 		stopReason: "toolUse",
 	};
 }
 function parentContinuations(store: SessionManager) {
 	return store
 		.getEntries()
-		.flatMap(entry =>
-			entry.type === "custom_message" && entry.customType === "task:continuation" ? [entry] : [],
-		);
+		.flatMap(entry => (entry.type === "custom_message" && entry.customType === "task:continuation" ? [entry] : []));
 }
 function expectPersistedUnfinishedYield(
 	store: SessionManager,
@@ -96,9 +96,7 @@ function createGatedStepTool() {
 	};
 	return { stepTool, toolEntered, toolRelease };
 }
-async function seedRetainedUnrelatedTurn(options?: {
-	incrementalSection?: { label: string; data: unknown };
-}) {
+async function seedRetainedUnrelatedTurn(options?: { incrementalSection?: { label: string; data: unknown } }) {
 	AgentRegistry.resetGlobalForTests();
 	IrcBus.resetGlobalForTests();
 	const parent = await session("owner", [{ content: ["Fresh result"], stopReason: "stop" }]);
@@ -1377,13 +1375,7 @@ describe("native retained child resume", () => {
 				incrementalSection: { label: "section", data: "A-section" },
 			});
 			const firstReopened = await SessionManager.open(journal);
-			const firstRecovered = await session(
-				"worker",
-				[yieldedResult({ summary: "B" })],
-				firstReopened,
-				[],
-				"sub",
-			);
+			const firstRecovered = await session("worker", [yieldedResult({ summary: "B" })], firstReopened, [], "sub");
 			registry.attachSession("worker", firstRecovered.instance, journal);
 
 			if (branch === "live") {
