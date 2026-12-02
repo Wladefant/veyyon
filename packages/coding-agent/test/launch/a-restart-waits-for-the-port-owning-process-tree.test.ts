@@ -676,12 +676,15 @@ describe("broker recovery does not clear the guard over a surviving port holder"
 
 			const started = await client.request({
 				op: "start",
-				spec: wrapperSpec(
-					"stubborn-recover",
-					projectDir,
-					[stubbornScript, "root", String(port), pidFile, readyFile],
-					"no",
-				),
+				spec: {
+					...wrapperSpec(
+						"stubborn-recover",
+						projectDir,
+						[stubbornScript, "root", String(port), pidFile, readyFile],
+						"no",
+					),
+					ready: { port, timeoutMs: WAIT_MS },
+				},
 			});
 			if (started.op !== "start") throw new Error(`expected start result, got ${started.op}`);
 			expect(await waitUntil(() => acceptsConnection(port), WAIT_MS)).toBeTrue();
