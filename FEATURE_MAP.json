@@ -133,7 +133,10 @@
       ],
       "owning_issue": "2397",
       "risk": "high",
-      "components": ["coding-agent", "SageOx"]
+      "components": [
+        "coding-agent",
+        "SageOx"
+      ]
     },
     "launch-incarnation-guard": {
       "name": "Launch incarnation guard",
@@ -150,10 +153,26 @@
       ],
       "owning_issue": "1071",
       "risk": "medium",
-      "components": ["coding-agent", "launch"],
+      "components": [
+        "coding-agent",
+        "launch"
+      ],
       "docs": [
         "docs/tools/launch.md"
       ]
+    },
+    "agent-continuation": {
+      "name": "Retained IRC continuation",
+      "description": "Resume retained parent input and publish only the result that belongs to that phase.",
+      "entry_files": [
+        "packages/coding-agent/src/session/agent-session.ts",
+        "packages/coding-agent/src/session/runtime/irc-inbox.ts"
+      ],
+      "tests": [
+        "packages/coding-agent/test/a-parent-irc-resume-publishes-a-separate-native-completion.test.ts"
+      ],
+      "owning_issue": "1159",
+      "risk": "medium"
     },
     "herdr-session-restore": {
       "name": "Herdr session restore",
