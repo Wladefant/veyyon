@@ -8,15 +8,15 @@
  * Not covered: the dashboard server path, and the exact glyph `truncateToWidth` ends a clipped line
  * with.
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { execFile } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { promisify } from "node:util";
-import { getDashboardStats, syncAllSessions } from "@veyyon/stats/aggregator";
+import { getDashboardStats, syncAllSessions, syncStatsSummary } from "@veyyon/stats/aggregator";
 import { closeDb } from "@veyyon/stats/db";
 import { createSyncProgressReporter, formatStatsSummary, type StatsTextStyle } from "@veyyon/stats/summary";
-import { getSessionsDir } from "@veyyon/utils";
+import { DAY_MS, getSessionsDir, MINUTE_MS } from "@veyyon/utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
 installStatsTestIsolation("@pi-stats-summary-");
@@ -101,6 +101,42 @@ describe("the stats summary", () => {
 		expect(summary).toContain("  Requests: 78 (0 errors)");
 		expect(summary).toContain("  Avg Duration: 1.0s");
 		expect(summary).toContain("  Avg Tokens/s: 50.0");
+	});
+
+	it("excludes requests that age past 24 hours during sync", async () => {
+		const dir = path.join(getSessionsDir(), "--work--boundary");
+		await fs.mkdir(dir, { recursive: true });
+		const entries = [
+			{
+				type: "session",
+				version: 1,
+				id: "boundary",
+				timestamp: new Date(NOW - DAY_MS).toISOString(),
+				cwd: "/work/boundary",
+			},
+			assistant("old", "expiring", NOW - DAY_MS + MINUTE_MS),
+			assistant("new", "recent", NOW - MINUTE_MS),
+		];
+		await fs.writeFile(path.join(dir, "01.jsonl"), `${entries.map(e => JSON.stringify(e)).join("\n")}\n`);
+
+		let now = NOW;
+		const clock = spyOn(Date, "now").mockImplementation(() => now);
+		try {
+			const { processed, stats } = await syncStatsSummary({
+				workers: 1,
+				onProgress: () => {
+					now = NOW + 2 * MINUTE_MS;
+				},
+			});
+			const summary = formatStatsSummary(stats);
+			expect(processed).toBe(2);
+			expect(summary).toContain("  Requests: 1 (0 errors)");
+			expect(summary).not.toContain("expiring:");
+			expect(summary).toContain("  recent: 1 reqs");
+			expect(summary).toContain("  /work/boundary: 1 reqs");
+		} finally {
+			clock.mockRestore();
+		}
 	});
 
 	it("leaves out empty tables and marks timings it has no requests for", async () => {
