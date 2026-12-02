@@ -1233,9 +1233,11 @@ describe("native retained child resume", () => {
 			session: worker.instance,
 		});
 
-		const completeSpy = spyOn(IrcContinuationOutbox.prototype, "complete").mockRejectedValue(
-			new Error("simulated crash before publishing the result"),
-		);
+		const completeSpy = spyOn(IrcContinuationOutbox.prototype, "complete").mockImplementation(async () => {
+			// Stop the old session before it can reclaim the unpublished phase.
+			worker.instance.beginDispose();
+			throw new Error("simulated crash before publishing the result");
+		});
 
 		try {
 			await worker.instance.deliverIrcMessage({
