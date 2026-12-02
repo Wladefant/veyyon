@@ -268,7 +268,8 @@ export class CompactionRuntime {
 				compactionAbortController,
 				deadline,
 				"hook preparation",
-				() => this.#summarizer.prepareCompactionFromHooks(prepared, hookCompaction, compactionAbortController.signal),
+				() =>
+					this.#summarizer.prepareCompactionFromHooks(prepared, hookCompaction, compactionAbortController.signal),
 			);
 
 			let compactionResult: CompactionResult;
