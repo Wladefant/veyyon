@@ -545,14 +545,15 @@ describe("AgentLifecycleManager", () => {
 		await flushAsync();
 
 		expect(stub.disposeCalls()).toBe(1);
-		expect(lifecycle.isParking("7-Sub")).toBe(true);
+		expect(lifecycle.isParking(stub.session)).toBe(true);
+		expect(lifecycle.isParking(makeSessionStub().session)).toBe(false);
 		expect(registry.get("7-Sub")).toBeDefined();
 		expect(registry.get("7-Sub")?.status).toBe("idle"); // not yet flipped
 
 		gate.resolve();
 		await parking;
 
-		expect(lifecycle.isParking("7-Sub")).toBe(false);
+		expect(lifecycle.isParking(stub.session)).toBe(false);
 		expect(registry.get("7-Sub")?.status).toBe("parked");
 		expect(registry.get("7-Sub")?.session).toBeNull();
 	});
