@@ -1,6 +1,11 @@
 # Changelog
 
 ## [Unreleased]
+- GitHub Copilot GPT-6.2 Sol Responses requests default to detailed reasoning summaries when no summary level is configured.
+
+### Fixed
+
+- Reject a Gemini `-latest` alias whose reported model belongs to a different family, so tools no longer run on that turn.
 
 ### Added
 
@@ -11,6 +16,7 @@
 
 - Require a per-attempt token for loopback OAuth launch shortcuts to protect the pending authorization URL ([#1149](https://github.com/Wladefant/veyyon/issues/1149)).
 - Recheck old Antigravity quota predictions against the same window in a fresh summary. Keep confirmed rate-limit holds in force ([Superboard #2679](https://github.com/Wladefant/superboard/issues/2679)).
+- Keep partial text without running tools when Responses marks a turn incomplete or Gemini ends without a finish reason, and reject reported model mismatches.
 - Keep Gemini 4 tool history valid on Cloud Code Assist after a model switch or compaction ([#1284](https://github.com/Wladefant/veyyon/issues/1284)).
 - Cap new HTTP 400 and 413 request dumps at 256 files or 64 MiB per profile. Keep recent dumps for seven days and leave legacy files untouched ([Superboard #3367](https://github.com/Wladefant/superboard/issues/3367)).
 - Time out stalled Codex request setup without cutting off active thinking or tool responses ([Refs #1273](https://github.com/Wladefant/veyyon/issues/1273)).

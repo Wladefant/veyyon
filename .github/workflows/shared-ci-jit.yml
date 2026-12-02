@@ -1,0 +1,93 @@
+name: shared-ci-jit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shared-ci-jit-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: shared-ci-jit-${{ github.run_id }}-${{ github.run_attempt }}-ci-light-test
+    timeout-minutes: 15
+    steps:
+      - name: Checkout exact main SHA
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify SHA and JIT runner contract
+        shell: bash
+        env:
+          RUNNER_NAME: ${{ runner.name }}
+          RUNNER_OS: ${{ runner.os }}
+          RUNNER_ARCH: ${{ runner.arch }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          checked_out_sha="$(git rev-parse HEAD)"
+          test "$checked_out_sha" = "$GITHUB_SHA"
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          runner_name = os.environ["RUNNER_NAME"]
+          runner_os = os.environ["RUNNER_OS"]
+          runner_arch = os.environ["RUNNER_ARCH"]
+          runner_env = os.environ.get("RUNNER_ENVIRONMENT", "")
+
+          name_ok = re.fullmatch(r"shared-ci-[0-9a-f]{32}", runner_name) is not None
+          os_ok = runner_os == "Linux"
+          arch_ok = runner_arch == "X64"
+
+          identity = {
+              "repository": os.environ["GITHUB_REPOSITORY"],
+              "workflow": os.environ["GITHUB_WORKFLOW"],
+              "event_name": os.environ["GITHUB_EVENT_NAME"],
+              "ref": os.environ["GITHUB_REF"],
+              "sha": os.environ["GITHUB_SHA"],
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "job": os.environ["GITHUB_JOB"],
+              "runner_name": runner_name,
+              "runner_os": runner_os,
+              "runner_arch": runner_arch,
+              "runner_environment": runner_env,
+              "runner_contract_ok": name_ok and os_ok and arch_ok,
+              "controller_ledger_verified": False,
+              "ledger_cleanup_proven": False,
+              "note": "Job-side runner fields are unverified metadata only; neither runner attribution nor host/controller ledger cleanup is proven without controller ledger correlation and host stop proof.",
+          }
+          print(json.dumps(identity, indent=2, sort_keys=True))
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              lines = [
+                  "## Shared CI JIT Canary Runner Metadata",
+                  "",
+                  f"- Repository: `{identity['repository']}`",
+                  f"- Event / Ref: `{identity['event_name']}` on `{identity['ref']}`",
+                  f"- Checked-out SHA: `{identity['sha']}`",
+                  f"- Run / Attempt / Job: `{identity['run_id']}` / `{identity['run_attempt']}` / `{identity['job']}`",
+                  f"- Runner: `{identity['runner_name']}` (`{identity['runner_os']}/{identity['runner_arch']}`, env=`{identity['runner_environment']}`)",
+                  f"- Runner contract (`shared-ci-<32 lowercase hex>`, `Linux`, `X64`): `{'PASS' if identity['runner_contract_ok'] else 'FAIL'}`",
+                  "- Controller ledger / attribution / cleanup proof: `false` (job-side runner fields alone do not prove attribution or host/controller ledger cleanup)",
+                  "",
+              ]
+              with Path(summary_path).open("a", encoding="utf-8") as fh:
+                  fh.write("\n".join(lines))
+
+          if not name_ok:
+              raise SystemExit(f"Unexpected JIT runner name: {runner_name!r} (expected shared-ci-<32 lowercase hex>)")
+          if not os_ok:
+              raise SystemExit(f"Unexpected runner OS: {runner_os!r} (expected 'Linux')")
+          if not arch_ok:
+              raise SystemExit(f"Unexpected runner arch: {runner_arch!r} (expected 'X64')")
+          PY

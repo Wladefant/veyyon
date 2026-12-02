@@ -76,16 +76,7 @@ import type { ShakeMode, ShakeResult } from "@veyyon/kernel/session/shake-types"
 import type { SideCompleteImpl } from "@veyyon/kernel/session/side-complete";
 import { ToolChoiceQueue } from "@veyyon/kernel/session/tool-choice-queue";
 import { YieldQueue } from "@veyyon/kernel/session/yield-queue";
-import {
-	attachTelegramTrace,
-	errorMessage,
-	logger,
-	postmortem,
-	prompt,
-	Snowflake,
-	type TelegramDeliveryTraceData,
-	withTimeout,
-} from "@veyyon/utils";
+import { attachTelegramTrace, errorMessage, logger, postmortem, prompt, Snowflake, withTimeout } from "@veyyon/utils";
 import { contentText } from "@veyyon/utils/content-text";
 import { clearToolCallInFlight, markToolCallInFlight, reportAbandonedToolCalls } from "@veyyon/utils/inflight-marker";
 import { type HeartbeatHandle, joinHeartbeat, reportSilentDeaths } from "@veyyon/utils/session-heartbeat";
@@ -287,6 +278,7 @@ import { UserExecutions } from "./runtime/user-executions";
 import { isTerminalYieldToolResult, YieldTracker } from "./runtime/yield-tracker";
 import { ScreenshotCompactor } from "./screenshot-compaction";
 import { SessionSpendLedger } from "./session-spend";
+import { withdrawTerminalSteering } from "./terminal-input";
 import { classifyUnexpectedStop } from "./unexpected-stop-classifier";
 import type { VibeModeState } from "./vibe-runtime";
 
@@ -320,10 +312,13 @@ export type { ShakeMode, ShakeResult };
 async function collectMemoryBackendContext(
 	session: AgentSession,
 	preparation: { messagesToSummarize: AgentMessage[]; turnPrefixMessages: AgentMessage[] },
+	signal: AbortSignal,
 ): Promise<string | undefined> {
 	const backend = await resolveMemoryBackend(session.settings);
+	signal.throwIfAborted();
 	if (!backend.preCompactionContext) return undefined;
 	await readCompactionSpanBack(preparation);
+	signal.throwIfAborted();
 	const messages = preparation.messagesToSummarize.concat(preparation.turnPrefixMessages);
 	try {
 		return await backend.preCompactionContext(messages, session.settings, session);
@@ -618,7 +613,7 @@ export class AgentSession {
 		nonMessageTokens: () => computeNonMessageTokens(this),
 		nonMessageBreakdown: () => computeNonMessageBreakdown(this),
 		estimateStoredContextTokens: () => this.#context.estimateStoredTokens(),
-		memoryBackendContext: preparation => collectMemoryBackendContext(this, preparation),
+		memoryBackendContext: (preparation, signal) => collectMemoryBackendContext(this, preparation, signal),
 		withPlanProtection: config => this.#planMode.withProtection(config),
 		offloadAndApplyShakeRegions: regions => this.#rewrites.offloadAndApply(regions),
 		rebasePendingContextSnapshotAfterHistoryRewrite: () => this.#context.rebaseAfterHistoryRewrite(),
@@ -1022,28 +1017,43 @@ export class AgentSession {
 		const yields: YieldItem[] = [];
 		let terminal = false;
 		let published = false;
-		let recoveredAssistantText: string | undefined;
-		let recoveredTurnEnded = false;
-		const unsubscribe = this.subscribe(event => {
-			if (event.type !== "tool_execution_end" || event.toolName !== "yield" || event.isError) return;
-			const details = event.result?.details as YieldDetails | undefined;
-			if (!details || (details.status !== "success" && details.status !== "aborted")) return;
-			yields.push(details);
-			terminal ||= isTerminalYieldToolResult(event);
-		});
+		let lastAssistantText: string | undefined;
+		const phase: { tail?: AgentMessage } = {};
+		// In-memory and journal messages stop at the same independent input. A
+		// retry starts a new tail, but keeps the sections accepted by this phase.
+		const readAttempt = (messages: readonly AgentMessage[], start = 0): boolean => {
+			phase.tail = undefined;
+			for (let index = start; index < messages.length; index++) {
+				const message = messages[index]!;
+				if (
+					(message.role === "user" && message.steering !== true) ||
+					(message.role === "custom" &&
+						parentRecord &&
+						!sameIrcRecord(message, parentRecord) &&
+						((message.customType === "task:continuation" &&
+							Reflect.get(message.details ?? {}, "streamingCompletion") !== true) ||
+							(message.customType === "irc:incoming" &&
+								Reflect.get(message.details ?? {}, "relation") === "parent" &&
+								Reflect.get(message.details ?? {}, "streamingSteer") !== true)))
+				)
+					return true;
+				phase.tail = message;
+				if (message.role === "assistant") {
+					const text = contentText(message.content, { separator: "" });
+					if (text.trim()) lastAssistantText = text;
+				}
+				if (message.role !== "toolResult" || message.toolName !== "yield" || message.isError) continue;
+				const details = message.details as YieldDetails | undefined;
+				if (!details || (details.status !== "success" && details.status !== "aborted")) continue;
+				yields.push(details);
+				terminal = isTerminalYieldToolResult({ toolName: "yield", result: { details } });
+				if (terminal) break;
+			}
+			return false;
+		};
 		const publish = async (failure?: unknown): Promise<void> => {
 			if (!selfId || typeof parentId !== "string" || typeof phaseId !== "string") return;
 			const last = yields.at(-1);
-			let lastAssistantText = recoveredAssistantText;
-			for (let index = this.agent.state.messages.length - 1; index >= phaseStart; index--) {
-				const message = this.agent.state.messages[index];
-				if (message?.role !== "assistant") continue;
-				const text = contentText(message.content, { separator: "" });
-				if (text.trim()) {
-					lastAssistantText = text;
-					break;
-				}
-			}
 			const init = this.sessionManager.getEntries().findLast(entry => entry.type === "session_init");
 			const assembled =
 				terminal && last?.status !== "aborted"
@@ -1057,10 +1067,15 @@ export class AgentSession {
 				failure !== undefined || !terminal || (!assembled && last?.status !== "aborted") || assembled?.missingData
 					? "harness"
 					: "agent";
+			const finalText =
+				failure === undefined && !terminal && phase.tail?.role === "assistant" && phase.tail.stopReason === "stop"
+					? contentText(phase.tail.content, { separator: "" })
+					: "";
 			let output =
 				failure !== undefined || !terminal
 					? JSON.stringify({
 							error: failure === undefined ? "Phase ended without a terminal yield" : errorMessage(failure),
+							...(finalText.trim() ? { status: "no_yield", output: finalText } : undefined),
 							source: "harness",
 						})
 					: last?.status === "aborted"
@@ -1120,49 +1135,14 @@ export class AgentSession {
 					message => message.role === "custom" && sameIrcRecord(message, parentRecord),
 				)
 			: -1;
-		const phaseStart = this.agent.state.messages.length;
-		const recovered =
-			retainedIndex >= 0 && parentRecord && typeof phaseId === "string"
-				? (outbox.recoveryMessages(phaseId, parentRecord) ?? [])
-				: [];
-		for (const message of recovered) {
-			if (
-				message.role === "custom" &&
-				parentRecord &&
-				!sameIrcRecord(message, parentRecord) &&
-				((message.customType === "task:continuation" &&
-					Reflect.get(message.details ?? {}, "streamingCompletion") !== true) ||
-					(message.customType === "irc:incoming" &&
-						Reflect.get(message.details ?? {}, "relation") === "parent" &&
-						Reflect.get(message.details ?? {}, "streamingSteer") !== true))
-			)
-				break;
-			if (message.role === "assistant") {
-				const text = contentText(message.content, { separator: "" });
-				if (text.trim()) recoveredAssistantText = text;
-				recoveredTurnEnded = message.stopReason !== "toolUse";
-			} else recoveredTurnEnded = false;
-			if (message.role !== "toolResult" || message.toolName !== "yield" || message.isError) continue;
-			const details = message.details as YieldDetails | undefined;
-			if (!details || (details.status !== "success" && details.status !== "aborted")) continue;
-			yields.push(details);
-			terminal ||= isTerminalYieldToolResult({ toolName: "yield", result: { details } });
-			if (terminal) break;
+		let crossedPhaseBoundary = false;
+		if (retainedIndex >= 0 && parentRecord && typeof phaseId === "string") {
+			for (const attempt of outbox.recoveryAttempts(phaseId, parentRecord)) {
+				crossedPhaseBoundary = readAttempt(attempt);
+				if (terminal) break;
+			}
 		}
-		if (
-			!terminal &&
-			!recoveredTurnEnded &&
-			retainedIndex >= 0 &&
-			recovered.length === 0 &&
-			retainedIndex !== this.agent.state.messages.length - 1
-		) {
-			// Older journals stored delivery receipts during another turn. Re-present the same identity
-			// at a valid user boundary without writing a second receipt or borrowing that turn's result.
-			const messages = this.agent.state.messages.slice();
-			const [record] = messages.splice(retainedIndex, 1);
-			messages.push(record!);
-			this.agent.replaceMessages(messages);
-		}
+		const recoveredTurnEnded = phase.tail?.role === "assistant" && phase.tail.stopReason !== "toolUse";
 		const inputs = records.filter(
 			record =>
 				!this.agent.state.messages.some(message => message.role === "custom" && sameIrcRecord(message, record)),
@@ -1183,7 +1163,7 @@ export class AgentSession {
 				if (!needsPrompt && failure === undefined) wakeAdmitted = true;
 				if (needsPrompt && failure === undefined) {
 					const subagent = this.#config.agentKind === "sub";
-					if (subagent && (this.#isDisposed || wakeSignal.aborted)) return;
+					if (this.#isDisposed || wakeSignal.aborted) return;
 					let releaseLane: (() => void) | undefined;
 					try {
 						if (subagent) {
@@ -1193,8 +1173,40 @@ export class AgentSession {
 							);
 						}
 						wakeAdmitted = true;
+						if (
+							inputs.length === 0 &&
+							parentRecord &&
+							(!phase.tail || crossedPhaseBoundary || this.agent.state.messages.at(-1)?.role === "assistant")
+						) {
+							if (crossedPhaseBoundary && typeof phaseId === "string") {
+								// Record ownership before a replay can append assistant or tool output.
+								outbox.beginAttempt(phaseId);
+								try {
+									await this.sessionManager.sync();
+								} catch (error) {
+									if (this.#isDisposed || wakeSignal.aborted) return;
+									throw error;
+								}
+								if (this.#isDisposed || wakeSignal.aborted) return;
+							}
+							const messages = this.agent.state.messages;
+							const index = messages.findIndex(
+								message => message.role === "custom" && sameIrcRecord(message, parentRecord),
+							);
+							if (index >= 0 && index !== messages.length - 1) {
+								// Re-present the retained input at a valid boundary without writing another receipt.
+								const reordered = messages.slice();
+								const [record] = reordered.splice(index, 1);
+								reordered.push(record!);
+								this.agent.replaceMessages(reordered);
+							}
+						}
+						const phaseStart = this.agent.state.messages.length;
 						await (inputs.length > 0 ? this.agent.prompt(inputs) : this.agent.continue());
+						if (parentRecord) readAttempt(this.agent.state.messages, phaseStart);
 					} catch (error) {
+						// A refused reservation leaves the retained phase available for another activation.
+						if (!wakeAdmitted) return;
 						failure = error;
 					} finally {
 						releaseLane?.();
@@ -1225,7 +1237,6 @@ export class AgentSession {
 			})
 			.finally(async () => {
 				try {
-					unsubscribe();
 					if (this.#ircActivePhase === phaseId) this.#ircActivePhase = undefined;
 					if (parkedFollowUps.length > 0 && !parkedFollowUpsRestored) {
 						this.agent.replaceQueues(
@@ -4155,7 +4166,13 @@ export class AgentSession {
 		const promptAttribution = options?.attribution ?? (options?.synthetic ? "agent" : "user");
 		const message = options?.synthetic
 			? { role: "developer" as const, content: userContent, attribution: promptAttribution, timestamp: Date.now() }
-			: { role: "user" as const, content: userContent, attribution: promptAttribution, timestamp: Date.now() };
+			: {
+					role: "user" as const,
+					content: userContent,
+					attribution: promptAttribution,
+					timestamp: Date.now(),
+					...(options?.provenance && { provenance: options.provenance }),
+				};
 		if (options?.telegramTrace) {
 			attachTelegramTrace(message, options.telegramTrace, this.sessionManager.getSessionId());
 		}
@@ -4464,7 +4481,7 @@ export class AgentSession {
 		images: ImageContent[] | undefined,
 		videos: VideoContent[] | undefined,
 		mode: "steer" | "followUp",
-		options?: { telegramTrace?: TelegramDeliveryTraceData },
+		options?: SteerOptions,
 	): Promise<void> {
 		if (videos?.length && !this.model?.input.includes("video")) {
 			throw new UnsupportedModelInputError(this.model?.id ?? "unknown", "video");
@@ -4485,6 +4502,7 @@ export class AgentSession {
 				content,
 				attribution: "user",
 				timestamp: Date.now(),
+				...(options?.provenance && { provenance: options.provenance }),
 			};
 			if (options?.telegramTrace) {
 				attachTelegramTrace(message, options.telegramTrace, this.sessionManager.getSessionId());
@@ -4498,6 +4516,7 @@ export class AgentSession {
 				steering: true,
 				attribution: "user",
 				timestamp: Date.now(),
+				...(options?.provenance && { provenance: options.provenance }),
 			};
 			if (options?.telegramTrace) {
 				attachTelegramTrace(message, options.telegramTrace, this.sessionManager.getSessionId());
@@ -4608,7 +4627,10 @@ export class AgentSession {
 		steering: RestoredQueuedMessage[];
 		followUp: RestoredQueuedMessage[];
 	} {
-		return this.#queue.clear(options);
+		const restored = this.#queue.clear(options);
+		withdrawTerminalSteering(this.sessionManager, restored.steering);
+		withdrawTerminalSteering(this.sessionManager, restored.followUp);
+		return restored;
 	}
 
 	/** Number of pending displayable messages; see {@link QueuedMessages.count}. Feeds
@@ -4626,7 +4648,9 @@ export class AgentSession {
 	 * dequeue keybinding to restore messages to the editor one at a time.
 	 */
 	popLastQueuedMessage(): RestoredQueuedMessage | undefined {
-		return this.#queue.popLast();
+		const message = this.#queue.popLast();
+		if (message) withdrawTerminalSteering(this.sessionManager, [message]);
+		return message;
 	}
 
 	get skillsSettings(): SkillsSettings | undefined {

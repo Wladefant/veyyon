@@ -22,6 +22,7 @@ import {
 describe("buildManagedKernelEnvPatch", () => {
 	it("nulls every managed key when no options are set", () => {
 		expect(buildManagedKernelEnvPatch({})).toEqual({
+			VEYYON_AGENT_ID: null,
 			VEYYON_SESSION_FILE: null,
 			VEYYON_ARTIFACTS_DIR: null,
 			VEYYON_TOOL_BRIDGE_URL: null,
@@ -43,6 +44,7 @@ describe("buildManagedKernelEnvPatch", () => {
 				evalSessionId: "eval-1",
 			}),
 		).toEqual({
+			VEYYON_AGENT_ID: null,
 			VEYYON_SESSION_FILE: "/s",
 			VEYYON_ARTIFACTS_DIR: "/a",
 			VEYYON_TOOL_BRIDGE_URL: "http://x",
