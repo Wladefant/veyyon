@@ -193,7 +193,9 @@ describe("the standalone stats entry point", () => {
 	it("prints the shared summary with --sync", async () => {
 		await seed(2);
 		closeDb();
-		const { stdout } = await run(process.execPath, [ENTRY, "--sync"], { env: process.env });
+		const { stdout, stderr } = await run(process.execPath, [ENTRY, "--sync"], { env: process.env });
 		expect(stdout).toBe(`${formatStatsSummary(await getDashboardStats())}\n`);
+		expect(stderr).toContain("Synced 0 new entries from 0 files");
+		expect(stderr).not.toContain(" total)");
 	});
 });
