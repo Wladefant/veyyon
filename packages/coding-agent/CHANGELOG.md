@@ -5,8 +5,9 @@
 ### Fixed
 
 - Resume retained IRC input after an unrelated assistant turn. Report final text with a no-yield status when a phase stops without a terminal yield ([Refs #1159](https://github.com/Wladefant/veyyon/issues/1159)).
-- Stop retained-phase recovery before an independent user turn can supply its text or terminal result ([Refs #1159](https://github.com/Wladefant/veyyon/issues/1159)).
-- Recover a resumed IRC phase's saved result after another restart without replaying its tool calls ([Refs #1159](https://github.com/Wladefant/veyyon/issues/1159)).
+- Keep independent user turns out of live and recovered IRC phase results ([Refs #1159](https://github.com/Wladefant/veyyon/issues/1159)).
+- Stop an interrupted IRC phase retry before it calls the provider ([Refs #1159](https://github.com/Wladefant/veyyon/issues/1159)).
+- Keep incremental sections when a resumed IRC phase's saved result is recovered after another restart ([Refs #1159](https://github.com/Wladefant/veyyon/issues/1159)).
 - Retry transient outages on the primary model for up to one minute before switching. After a fallback, retry the primary at a turn boundary once five minutes, a longer provider retry hint, or the quota reset allows it ([Refs #1284](https://github.com/Wladefant/veyyon/issues/1284)).
 - Emit one `[image omitted: provider image limit]` marker per affected message when the provider image cap drops images from a mixed message, while preserving existing `no-vision` and `images.blockImages` behavior ([Refs #1323](https://github.com/Wladefant/veyyon/issues/1323)).
 

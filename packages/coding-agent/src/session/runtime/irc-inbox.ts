@@ -206,8 +206,8 @@ export class IrcContinuationOutbox {
 		return [...records.values()].filter(record => !consumed.has(Reflect.get(record.details ?? {}, "completionId")));
 	}
 
-	/** Only messages after both the durable phase claim and its actual input can belong to its result. */
-	recoveryMessages(phaseId: string, record: CustomMessage): AgentMessage[] | undefined {
+	/** Split the persisted phase at its retries so each attempt has its own ownership boundary. */
+	*recoveryAttempts(phaseId: string, record: CustomMessage): IterableIterator<AgentMessage[]> {
 		const entries = this.#store.getBranch();
 		const claim = entries.findIndex(
 			entry =>
@@ -226,10 +226,9 @@ export class IrcContinuationOutbox {
 				break;
 			}
 		}
-		if (claim < 0 || input < 0) return undefined;
-		let attempt = -1;
-		for (let i = entries.length - 1; i >= 0; i--) {
-			const entry = entries[i]!;
+		if (claim < 0 || input < 0) return;
+		let messages: AgentMessage[] = [];
+		for (let i = Math.max(claim, input) + 1; i < entries.length; i++) {
 			if (
 				entry.type === "custom" &&
 				entry.customType === "irc:continuation-attempt" &&
@@ -238,13 +237,13 @@ export class IrcContinuationOutbox {
 				Reflect.get(entry.data, "version") === 1 &&
 				Reflect.get(entry.data, "phaseId") === phaseId
 			) {
-				attempt = i;
-				break;
+				yield messages;
+				messages = [];
+			} else {
+				messages.push(...this.#store.buildEntryContext(entry).messages);
 			}
 		}
-		return entries
-			.slice(Math.max(claim, input, attempt) + 1)
-			.flatMap(entry => this.#store.buildEntryContext(entry).messages);
+		yield messages;
 	}
 
 	hasPhase(phaseId: string): boolean {

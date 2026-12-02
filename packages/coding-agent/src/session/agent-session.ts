@@ -1021,28 +1021,43 @@ export class AgentSession {
 		const yields: YieldItem[] = [];
 		let terminal = false;
 		let published = false;
-		let recoveredAssistantText: string | undefined;
-		let phaseTail: AgentMessage | undefined;
-		const unsubscribe = this.subscribe(event => {
-			if (event.type !== "tool_execution_end" || event.toolName !== "yield" || event.isError) return;
-			const details = event.result?.details as YieldDetails | undefined;
-			if (!details || (details.status !== "success" && details.status !== "aborted")) return;
-			yields.push(details);
-			terminal ||= isTerminalYieldToolResult(event);
-		});
+		let lastAssistantText: string | undefined;
+		const phase: { tail?: AgentMessage } = {};
+		// In-memory and journal messages stop at the same independent input. A
+		// retry starts a new tail, but keeps the sections accepted by this phase.
+		const readAttempt = (messages: readonly AgentMessage[], start = 0): boolean => {
+			phase.tail = undefined;
+			for (let index = start; index < messages.length; index++) {
+				const message = messages[index]!;
+				if (
+					(message.role === "user" && message.steering !== true) ||
+					(message.role === "custom" &&
+						parentRecord &&
+						!sameIrcRecord(message, parentRecord) &&
+						((message.customType === "task:continuation" &&
+							Reflect.get(message.details ?? {}, "streamingCompletion") !== true) ||
+							(message.customType === "irc:incoming" &&
+								Reflect.get(message.details ?? {}, "relation") === "parent" &&
+								Reflect.get(message.details ?? {}, "streamingSteer") !== true)))
+				)
+					return true;
+				phase.tail = message;
+				if (message.role === "assistant") {
+					const text = contentText(message.content, { separator: "" });
+					if (text.trim()) lastAssistantText = text;
+				}
+				if (message.role !== "toolResult" || message.toolName !== "yield" || message.isError) continue;
+				const details = message.details as YieldDetails | undefined;
+				if (!details || (details.status !== "success" && details.status !== "aborted")) continue;
+				yields.push(details);
+				terminal = isTerminalYieldToolResult({ toolName: "yield", result: { details } });
+				if (terminal) break;
+			}
+			return false;
+		};
 		const publish = async (failure?: unknown): Promise<void> => {
 			if (!selfId || typeof parentId !== "string" || typeof phaseId !== "string") return;
 			const last = yields.at(-1);
-			let lastAssistantText = recoveredAssistantText;
-			for (let index = this.agent.state.messages.length - 1; index >= phaseStart; index--) {
-				const message = this.agent.state.messages[index];
-				if (message?.role !== "assistant") continue;
-				const text = contentText(message.content, { separator: "" });
-				if (text.trim()) {
-					lastAssistantText = text;
-					break;
-				}
-			}
 			const init = this.sessionManager.getEntries().findLast(entry => entry.type === "session_init");
 			const assembled =
 				terminal && last?.status !== "aborted"
@@ -1057,8 +1072,8 @@ export class AgentSession {
 					? "harness"
 					: "agent";
 			const finalText =
-				failure === undefined && !terminal && phaseTail?.role === "assistant" && phaseTail.stopReason === "stop"
-					? contentText(phaseTail.content, { separator: "" })
+				failure === undefined && !terminal && phase.tail?.role === "assistant" && phase.tail.stopReason === "stop"
+					? contentText(phase.tail.content, { separator: "" })
 					: "";
 			let output =
 				failure !== undefined || !terminal
@@ -1124,40 +1139,14 @@ export class AgentSession {
 					message => message.role === "custom" && sameIrcRecord(message, parentRecord),
 				)
 			: -1;
-		const phaseStart = this.agent.state.messages.length;
-		const recovered =
-			retainedIndex >= 0 && parentRecord && typeof phaseId === "string"
-				? (outbox.recoveryMessages(phaseId, parentRecord) ?? [])
-				: [];
 		let crossedPhaseBoundary = false;
-		for (const message of recovered) {
-			if (
-				(message.role === "user" && message.steering !== true) ||
-				(message.role === "custom" &&
-					parentRecord &&
-					!sameIrcRecord(message, parentRecord) &&
-					((message.customType === "task:continuation" &&
-						Reflect.get(message.details ?? {}, "streamingCompletion") !== true) ||
-						(message.customType === "irc:incoming" &&
-							Reflect.get(message.details ?? {}, "relation") === "parent" &&
-							Reflect.get(message.details ?? {}, "streamingSteer") !== true)))
-			) {
-				crossedPhaseBoundary = true;
-				break;
+		if (retainedIndex >= 0 && parentRecord && typeof phaseId === "string") {
+			for (const attempt of outbox.recoveryAttempts(phaseId, parentRecord)) {
+				crossedPhaseBoundary = readAttempt(attempt);
+				if (terminal) break;
 			}
-			phaseTail = message;
-			if (message.role === "assistant") {
-				const text = contentText(message.content, { separator: "" });
-				if (text.trim()) recoveredAssistantText = text;
-			}
-			if (message.role !== "toolResult" || message.toolName !== "yield" || message.isError) continue;
-			const details = message.details as YieldDetails | undefined;
-			if (!details || (details.status !== "success" && details.status !== "aborted")) continue;
-			yields.push(details);
-			terminal ||= isTerminalYieldToolResult({ toolName: "yield", result: { details } });
-			if (terminal) break;
 		}
-		const recoveredTurnEnded = phaseTail?.role === "assistant" && phaseTail.stopReason !== "toolUse";
+		const recoveredTurnEnded = phase.tail?.role === "assistant" && phase.tail.stopReason !== "toolUse";
 		const inputs = records.filter(
 			record =>
 				!this.agent.state.messages.some(message => message.role === "custom" && sameIrcRecord(message, record)),
@@ -1188,34 +1177,37 @@ export class AgentSession {
 							);
 						}
 						wakeAdmitted = true;
-						if (inputs.length > 0) {
-							await this.agent.prompt(inputs);
-						} else {
-							const messages = this.agent.state.messages;
-							if (
-								parentRecord &&
-								(recovered.length === 0 || crossedPhaseBoundary || messages.at(-1)?.role === "assistant")
-							) {
-								if (crossedPhaseBoundary && typeof phaseId === "string") {
-									// Record ownership before a replay can append assistant or tool output.
-									outbox.beginAttempt(phaseId);
+						if (
+							inputs.length === 0 &&
+							parentRecord &&
+							(!phase.tail || crossedPhaseBoundary || this.agent.state.messages.at(-1)?.role === "assistant")
+						) {
+							if (crossedPhaseBoundary && typeof phaseId === "string") {
+								// Record ownership before a replay can append assistant or tool output.
+								outbox.beginAttempt(phaseId);
+								try {
 									await this.sessionManager.sync();
+								} catch (error) {
+									if (this.#isDisposed || wakeSignal.aborted) return;
+									throw error;
 								}
-								const index = messages.findIndex(
-									message => message.role === "custom" && sameIrcRecord(message, parentRecord),
-								);
-								if (index >= 0 && index !== messages.length - 1) {
-									// Re-present the retained input at a valid boundary without writing another receipt.
-									const reordered = messages.slice();
-									const [record] = reordered.splice(index, 1);
-									reordered.push(record!);
-									this.agent.replaceMessages(reordered);
-								}
+								if (this.#isDisposed || wakeSignal.aborted) return;
 							}
-							await this.agent.continue();
+							const messages = this.agent.state.messages;
+							const index = messages.findIndex(
+								message => message.role === "custom" && sameIrcRecord(message, parentRecord),
+							);
+							if (index >= 0 && index !== messages.length - 1) {
+								// Re-present the retained input at a valid boundary without writing another receipt.
+								const reordered = messages.slice();
+								const [record] = reordered.splice(index, 1);
+								reordered.push(record!);
+								this.agent.replaceMessages(reordered);
+							}
 						}
-						phaseTail =
-							this.agent.state.messages.length > phaseStart ? this.agent.state.messages.at(-1) : undefined;
+						const phaseStart = this.agent.state.messages.length;
+						await (inputs.length > 0 ? this.agent.prompt(inputs) : this.agent.continue());
+						if (parentRecord) readAttempt(this.agent.state.messages, phaseStart);
 					} catch (error) {
 						// A refused reservation leaves the retained phase available for another activation.
 						if (!wakeAdmitted) return;
@@ -1249,7 +1241,6 @@ export class AgentSession {
 			})
 			.finally(async () => {
 				try {
-					unsubscribe();
 					if (this.#ircActivePhase === phaseId) this.#ircActivePhase = undefined;
 					if (parkedFollowUps.length > 0 && !parkedFollowUpsRestored) {
 						this.agent.replaceQueues(
