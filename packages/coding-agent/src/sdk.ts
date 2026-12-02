@@ -67,11 +67,15 @@ import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memor
 import { AgentLifecycleManager } from "./registry/agent-lifecycle";
 import { AgentRegistry } from "./registry/agent-registry";
 import { resolveHarnessProfileForModel, resolvePromptSectionOrderForModel } from "./registry/model-profile";
+import { prepareSecretIntakeHost } from "./secrets/intake-host";
+import {
+	installSessionSecretIntakeAlias,
+	installSessionSecretIntakeFactory,
+	registerSessionSecretIntakeActor,
+} from "./secrets/intake-session";
 import { attachSecretsNoticeSink } from "./secrets/notices";
 import { currentProducerSecretOwner } from "./secrets/producer-owner";
 import { SessionSecretRuntime } from "./secrets/session-runtime";
-import { prepareSecretIntakeHost } from "./secrets/intake-host";
-import { installSessionSecretIntakeAlias, installSessionSecretIntakeFactory, registerSessionSecretIntakeActor } from "./secrets/intake-session";
 import { AgentSession } from "./session/agent-session";
 import { discoverAuthStorage } from "./session/auth-broker-config";
 import { type SessionCpuExecHooks, sessionCpuExecHooks } from "./session/cpu-limit";
@@ -199,7 +203,7 @@ import {
 	projectAdvisorScope,
 	workspaceTreeWithinDeadline,
 } from "./session/factory-extensions";
-import { openSessionMCP, type SessionMCP, wireReactiveMCPManager } from "./session/factory-mcp";
+import { openSessionMCP, type SessionMCP } from "./session/factory-mcp";
 import {
 	buildAsyncResultBatchMessage,
 	buildLateDiagnosticsBatchMessage,
@@ -229,6 +233,7 @@ import {
 	ProjectPromptInputs,
 	promptDiscoverableTools,
 } from "./session/prompt-inputs";
+import { wireReactiveMCPManager } from "./session/reactive-mcp";
 import { deferMemoryStartup, prewarmCodexTransport, startLspServers } from "./session/startup-background";
 import { CredentialDisabledRelay } from "./session/startup-credential-relay";
 import {
@@ -519,6 +524,9 @@ class SessionStartup {
 			options.replenishmentExecutor ??
 			(taskTool
 				? async (ticket: ClaimedTicket) => {
+						if (this.#session?.isDisposed) {
+							throw new Error(`Session disposed before dispatching ${ticket.id}`);
+						}
 						const toolCallId = `replenish-${ticket.id}-${Date.now().toString(36)}`;
 						const result = await taskTool.execute(
 							toolCallId,
@@ -532,14 +540,22 @@ class SessionStartup {
 							undefined,
 							this.#toolContextStore.getContext(),
 						);
-						const spawned =
-							(result.details?.progress?.length ?? 0) > 0 || (result.details?.results?.length ?? 0) > 0;
-						if (result.isError || !spawned) {
+						const resultsCount = result.details?.results?.length ?? 0;
+						const hasAsync = result.details?.async !== undefined;
+						if (result.isError && resultsCount === 0) {
 							const message = result.content
 								.filter(part => part.type === "text")
 								.map(part => part.text)
 								.join("\n");
 							throw new Error(message || `Native replenishment did not spawn a worker for ${ticket.id}`);
+						}
+						if (
+							!result.isError &&
+							!hasAsync &&
+							resultsCount === 0 &&
+							(result.details?.progress?.length ?? 0) === 0
+						) {
+							throw new Error(`Native replenishment did not spawn a worker for ${ticket.id}`);
 						}
 						return result;
 					}
@@ -550,6 +566,9 @@ class SessionStartup {
 			new TopicReplenishmentEngine({
 				executor: productionExecutor,
 			});
+		if (options.replenishmentEngine && !engine.executor && productionExecutor) {
+			engine.setNativeExecutor(productionExecutor);
+		}
 		this.#replenishmentEngine = engine;
 
 		const activeRoster = this.#agentRegistry.list().map(ref => ({
@@ -610,7 +629,6 @@ class SessionStartup {
 			}
 		}
 	}
-
 
 	#detachNoticeSinks(): void {
 		for (const detach of this.#noticeSinks.splice(0)) detach();
@@ -851,18 +869,20 @@ class SessionStartup {
 			return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 		};
 		const isCurrent = (): boolean =>
-			sessionManager.getSessionId() === ownerSessionId && normalizeCwd(sessionManager.getCwd()) === normalizeCwd(nativeCwd);
-		const prepared = !this.#isSpawned && this.#identity.kind === "main"
-			? await prepareSecretIntakeHost({
-					agentDir: this.#agentDir,
-					cwd: nativeCwd,
-					ownerSessionId,
-					runtime: this.#secretRuntime,
-					configuration: options.secretIntake,
-					getCwd: () => sessionManager.getCwd(),
-					getOwnerSessionId: () => sessionManager.getSessionId(),
-				})
-			: undefined;
+			sessionManager.getSessionId() === ownerSessionId &&
+			normalizeCwd(sessionManager.getCwd()) === normalizeCwd(nativeCwd);
+		const prepared =
+			!this.#isSpawned && this.#identity.kind === "main"
+				? await prepareSecretIntakeHost({
+						agentDir: this.#agentDir,
+						cwd: nativeCwd,
+						ownerSessionId,
+						runtime: this.#secretRuntime,
+						configuration: options.secretIntake,
+						getCwd: () => sessionManager.getCwd(),
+						getOwnerSessionId: () => sessionManager.getSessionId(),
+					})
+				: undefined;
 		if (prepared) {
 			this.#secretIntakeCleanup.push(prepared.close);
 		}
@@ -875,6 +895,7 @@ class SessionStartup {
 					],
 				}
 			: options;
+		const pendingDetachedReplenish = new Set<string>();
 		this.#tools = await createSessionToolSession({
 			options: toolSessionOptions,
 			sessionManager,
@@ -882,7 +903,8 @@ class SessionStartup {
 			agent: () => this.#agent,
 			startupModel: () => this.#modelSelection.model,
 			hasExplicitModel: this.#modelSelection.hasExplicitModel,
-			obfuscateProviderText: text => currentProducerSecretOwner()?.redact(text) ?? this.#secretRuntime.obfuscateText(text),
+			obfuscateProviderText: text =>
+				currentProducerSecretOwner()?.redact(text) ?? this.#secretRuntime.obfuscateText(text),
 			captureProducerSecretOwner: () => {
 				const lease = this.#secretRuntime.lease;
 				return {
@@ -908,10 +930,16 @@ class SessionStartup {
 				onSubagentStart: record => {
 					this.#replenishmentEngine?.onWorkerStart(record);
 				},
-				onSubagentStartFailed: record => {
+				onSubagentStartFailed: async record => {
 					const engine = this.#replenishmentEngine;
 					if (!engine) return;
-					engine.onWorkerStartFailed(record);
+					await engine.onWorkerStartFailed(record);
+					if (record.ticketId) return;
+					if (record.detached) {
+						pendingDetachedReplenish.add(record.agentId);
+						return;
+					}
+					if (this.#session?.isDisposed) return;
 					const activeRoster = this.#agentRegistry.list().map(ref => ({
 						id: ref.id,
 						status: ref.status,
@@ -925,7 +953,7 @@ class SessionStartup {
 						});
 					});
 				},
-				onSubagentComplete: async record => {
+				onSubagentComplete: async (record, options) => {
 					const engine = this.#replenishmentEngine;
 					if (!engine) return;
 					const activeRoster = this.#agentRegistry.list().map(ref => ({
@@ -949,7 +977,31 @@ class SessionStartup {
 							structuredResult: record.structuredResult,
 						},
 						activeRoster,
+						options?.detached ? { deferReplenish: true } : undefined,
 					);
+					if (options?.detached) {
+						pendingDetachedReplenish.add(record.agentId);
+					}
+				},
+				onSubagentSettled: async record => {
+					if (!pendingDetachedReplenish.delete(record.agentId)) return;
+					const engine = this.#replenishmentEngine;
+					if (!engine || this.#session?.isDisposed) return;
+					const activeRoster = this.#agentRegistry
+						.list()
+						.filter(ref => ref.id !== record.agentId)
+						.map(ref => ({
+							id: ref.id,
+							status: ref.status,
+							role: ref.kind,
+							agentName: ref.displayName,
+							task: ref.activity,
+						}));
+					await engine.replenish(activeRoster).catch(err => {
+						logger.warn("TopicReplenishmentEngine: post-settlement replenishment failed", {
+							error: errorMessage(err),
+						});
+					});
 				},
 			},
 		});
@@ -961,16 +1013,25 @@ class SessionStartup {
 					if (!["saved", "declined", "cancelled", "failed"].includes(request.status) || !isCurrent()) return;
 					const session = this.#session;
 					if (!session) return;
-					const metadata = { requestId: request.requestId, status: request.status, ...(secretRef ? { secretRef } : {}) };
-					void session.promptCustomMessage({
-						customType: "secret-intake-status",
-						content: JSON.stringify(metadata),
-						display: false,
-						details: metadata,
-						attribution: "agent",
-					}, { streamingBehavior: "followUp" }).catch(() => {
-						logger.warn("Secret intake status notification failed");
-					});
+					const metadata = {
+						requestId: request.requestId,
+						status: request.status,
+						...(secretRef ? { secretRef } : {}),
+					};
+					void session
+						.promptCustomMessage(
+							{
+								customType: "secret-intake-status",
+								content: JSON.stringify(metadata),
+								display: false,
+								details: metadata,
+								attribution: "agent",
+							},
+							{ streamingBehavior: "followUp" },
+						)
+						.catch(() => {
+							logger.warn("Secret intake status notification failed");
+						});
 				});
 				this.#secretIntakeCleanup.push(unsubscribe);
 				return binding;
@@ -1181,7 +1242,8 @@ class SessionStartup {
 				abortDetached(session, "sdk.agentControl.abort", USER_INTERRUPT_LABEL);
 			},
 			settings: this.#settings,
-			obfuscateProviderText: text => currentProducerSecretOwner()?.redact(text) ?? this.#secretRuntime.obfuscateText(text),
+			obfuscateProviderText: text =>
+				currentProducerSecretOwner()?.redact(text) ?? this.#secretRuntime.obfuscateText(text),
 			localProtocolOptions: this.#localProtocolOptions,
 			autoApprove: this.#options.autoApprove ?? false,
 			bypassAllApprovals: session.isApprovalBypassed(),
@@ -1198,8 +1260,9 @@ class SessionStartup {
 		const extensionRunner = this.#extensionRunner;
 		const toolSession = this.#tools.toolSession;
 		this.#registeredTools = extensionRunner.getAllRegisteredTools();
-		this.#sdkTools = registerSdkCustomTools(this.#options.customTools, text =>
-			currentProducerSecretOwner()?.redact(text) ?? this.#secretRuntime.obfuscateText(text),
+		this.#sdkTools = registerSdkCustomTools(
+			this.#options.customTools,
+			text => currentProducerSecretOwner()?.redact(text) ?? this.#secretRuntime.obfuscateText(text),
 		);
 		const extensionTools: Tool[] = wrapRegisteredTools(
 			this.#registeredTools.concat(this.#sdkTools),

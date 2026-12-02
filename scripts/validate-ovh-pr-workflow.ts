@@ -20,6 +20,7 @@ interface Job {
 	name?: string;
 	needs?: string | string[];
 	if?: string;
+	"timeout-minutes"?: number | string;
 	"runs-on": string[];
 	outputs?: Record<string, string>;
 	steps: Step[];
@@ -84,6 +85,7 @@ function context({
 	prepared = "success",
 	focusedTests = "",
 	workflowChanged = "true",
+	workflowOnly = "false",
 	installed = "success",
 	native = false,
 	headRef = "feature/example",
@@ -100,6 +102,7 @@ function context({
 	prepared?: string;
 	focusedTests?: string;
 	workflowChanged?: string;
+	workflowOnly?: string;
 	installed?: string;
 	native?: boolean;
 	headRef?: string;
@@ -136,11 +139,11 @@ function context({
 		needs: {
 			prepare: {
 				result: prepared,
-				outputs: { native_ready: nativeReady },
+				outputs: { native_ready: nativeReady, workflow_only: workflowOnly },
 			},
 		},
 		steps: {
-			changed: { outputs: { workflow_changed: workflowChanged } },
+			changed: { outputs: { workflow_changed: workflowChanged, workflow_only: workflowOnly } },
 			install: { outcome: installed },
 			native: { outputs: { native_ready: nativeReady } },
 		},
@@ -195,6 +198,60 @@ function validate(workflow: Workflow): void {
 
 	check("admitted ready same-repository PR runs related-test path", () => {
 		equal(eligibleJobs(context()), ["prepare", "test"]);
+	});
+
+	check("workflow-only PRs run the workflow validator without native or product test jobs", () => {
+		const fixture = context({ workflowOnly: "true" });
+		equal(eligibleJobs(fixture), ["prepare"]);
+		for (const id of ["selection", "native", "planner"]) {
+			const step = workflow.jobs.prepare!.steps.find(candidate => candidate.id === id);
+			equal(evaluate(step?.if, fixture), false);
+		}
+	});
+
+	check("automatic PR prepare has ten minutes and manual prepare has fifteen", () => {
+		const limit = String(workflow.jobs.prepare!["timeout-minutes"]);
+		equal(evaluate(limit, context()), 10);
+		equal(evaluate(limit, context({ event: "workflow_dispatch" })), 15);
+	});
+
+	check("automatic PR shards keep five minutes and manual shards keep fifteen", () => {
+		const limit = String(workflow.jobs.test!["timeout-minutes"]);
+		equal(evaluate(limit, context()), 5);
+		equal(evaluate(limit, context({ event: "workflow_dispatch" })), 15);
+	});
+
+	check("PR shard plans reserve two minutes for setup while manual plans keep their budget", () => {
+		const planner = workflow.jobs.prepare!.steps.find(step => step.id === "planner");
+		const dir = mkdtempSync(join(tmpdir(), "ovh-shard-budget-"));
+		try {
+			const input = join(dir, "selected.txt");
+			const output = join(dir, "out");
+			writeFileSync(input, "scripts/example.test.ts\n");
+			for (const [event, expected] of [
+				["pull_request", 180_000],
+				["workflow_dispatch", 480_000],
+			] as const) {
+				const limit = evaluate(planner?.env?.OVH_TARGET_SHARD_MS, context({ event }));
+				const run = spawnSync("node", ["scripts/ovh-test-shards.mjs", "--input", input, "--output", output], {
+					env: { ...process.env, GITHUB_OUTPUT: "", OVH_TARGET_SHARD_MS: String(limit) },
+					encoding: "utf8",
+					timeout: 10_000,
+				});
+				if (run.status !== 0) throw new Error(run.stderr || "Shard planner failed");
+				equal(JSON.parse(readFileSync(join(output, "plan.json"), "utf8")).targetDurationMs, expected);
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	check("full CI has no PR trigger and retains main, tags and manual dispatch", () => {
+		const source = new URL("../.github/workflows/ci.yml", import.meta.url);
+		const full = Bun.YAML.parse(readFileSync(source, "utf8")) as Workflow;
+		equal(full.on.pull_request, undefined);
+		equal(full.on.push, { branches: ["main"], tags: ["v*"] });
+		equal(Object.hasOwn(full.on, "workflow_dispatch"), true);
 	});
 
 	check("fork PR allocates no job", () => {
@@ -406,6 +463,89 @@ function validate(workflow: Workflow): void {
 		equal(downloadStep?.with?.path, "natives/bridge/bindings/native");
 		equal(evaluate(downloadStep?.if, context({ nativeReady: "true" })), true);
 		equal(evaluate(downloadStep?.if, context({ nativeReady: "false" })), false);
+	});
+
+	check("a per-file timeout stays red but records the later files", () => {
+		const step = workflow.jobs.test.steps.find(candidate => candidate.name === "Run selected tests serially");
+		if (!step?.run) throw new Error("Missing shard test command");
+		const sandbox = mkdtempSync(join(tmpdir(), "veyyon-ovh-shard-"));
+		try {
+			const bin = join(sandbox, "bin");
+			const driver = join(sandbox, "scripts/test-sandbox");
+			mkdirSync(bin);
+			mkdirSync(driver, { recursive: true });
+			const timeout = join(bin, "timeout");
+			writeFileSync(
+				timeout,
+				[
+					"#!/usr/bin/env bash",
+					'if [[ "$1" == "--verbose" && "${!#}" == "hang.test.ts" ]]; then',
+					'  echo "timeout: sending signal KILL to command bash" >&2',
+					"  exit 137",
+					"fi",
+					'while [ "$1" != "bash" ]; do [ "$#" -gt 0 ] || exit 90; shift; done',
+					'exec "$@"',
+				].join("\n"),
+			);
+			chmodSync(timeout, 0o755);
+			writeFileSync(
+				join(driver, "run.sh"),
+				[
+					'case "${!#}" in',
+					'  /bin/pwd) printf "%s\\n" "$PWD";;',
+					'  skip.test.ts) printf " 0 pass\\n 1 skip\\n 0 fail\\nRan 1 test across 1 file.\\n";;',
+					"  zero.test.ts) exit 0;;",
+					"  *) exit 91;;",
+					"esac",
+				].join("\n"),
+			);
+			const bun = join(bin, "bun");
+			writeFileSync(bun, "#!/bin/sh\nexit 0\n");
+			chmodSync(bun, 0o755);
+			const git = join(bin, "git");
+			writeFileSync(git, `#!/bin/sh\necho ${head}\n`);
+			chmodSync(git, 0o755);
+			const shard = join(sandbox, "shard.txt");
+			const receipt = join(sandbox, "receipt.txt");
+			writeFileSync(shard, "hang.test.ts\nskip.test.ts\nzero.test.ts\n");
+			const command = step.run
+				.replaceAll("${{ matrix.index }}", "0")
+				.replaceAll("${{ matrix.count }}", "1")
+				.replaceAll("${{ matrix.files }}", "3")
+				.replaceAll("${{ matrix.projected_ms }}", "4500");
+			const run = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", command], {
+				cwd: sandbox,
+				env: {
+					...process.env,
+					PATH: `${bin}:${process.env.PATH}`,
+					RUNNER_TEMP: sandbox,
+					SHARD_FILE: shard,
+					RECEIPT: receipt,
+					FLEET_ADAPTER: "false",
+					GITHUB_STEP_SUMMARY: "",
+					GITHUB_RUN_ID: "12345",
+					GITHUB_RUN_ATTEMPT: "1",
+				},
+				encoding: "utf8",
+				timeout: 10_000,
+			});
+			if (!run.stdout?.includes("OVH_FILE_TOTAL")) {
+				throw new Error(`Missing shard totals (exit ${run.status}): ${run.stderr || run.stdout}`);
+			}
+			equal(run.status, 1);
+			equal(run.stdout?.includes("Per-file timeout (120s): hang.test.ts"), true);
+			equal(
+				run.stdout?.includes("OVH_FILE_TOTAL selected=3 started=3 finished=3 zero_case=1 timed_out=1 skip=1"),
+				true,
+			);
+			equal(readFileSync(receipt, "utf8").match(/^started-test=.*$/gm), [
+				"started-test=hang.test.ts",
+				"started-test=skip.test.ts",
+				"started-test=zero.test.ts",
+			]);
+		} finally {
+			rmSync(sandbox, { recursive: true, force: true });
+		}
 	});
 
 	check("shard preflight order", () => {
