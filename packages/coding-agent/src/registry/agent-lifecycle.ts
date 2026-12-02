@@ -582,10 +582,11 @@ export class AgentLifecycleManager {
 
 	/** Resolve the current child phase. Null means quiet history; undefined means retry. */
 	async #reconcilePruneOutcome(ref: AgentRef, reason: string): Promise<AgentTerminalOutcome | null | undefined> {
-		const parentSession = ref.parentId ? this.#registry.get(ref.parentId)?.session : undefined;
+		const cold = ref.coldRestoredFromDisk === true;
+		// Keep the cold notice and its exit in the same journal, even if a parent is live.
+		const parentSession = !cold && ref.parentId ? this.#registry.get(ref.parentId)?.session : undefined;
 		let manager = parentSession?.sessionManager;
 		let child: SessionManager | undefined;
-		const cold = ref.coldRestoredFromDisk === true;
 		try {
 			if (this.#disposed) return undefined;
 			const file = ref.sessionFile;
@@ -596,7 +597,7 @@ export class AgentLifecycleManager {
 				child = await SessionManager.open(file, undefined, undefined, { suppressBreadcrumb: true });
 				manager ??= child;
 			}
-			let interrupted: boolean | undefined;
+			let pendingExitId: string | false | undefined;
 			if (hasTranscript && child) {
 				const branch = child.getBranch();
 				for (let i = branch.length - 1; i >= 0; i--) {
@@ -608,13 +609,13 @@ export class AgentLifecycleManager {
 					) {
 						break;
 					}
-					if (cold && interrupted === undefined) {
+					if (cold && pendingExitId === undefined) {
 						const exit = readSessionExit(entry);
-						if (exit) interrupted = !!exit.pendingToolCalls?.length;
+						if (exit) pendingExitId = exit.pendingToolCalls?.length ? entry.id : false;
 					}
 					if (entry.type !== "message") continue;
 					// A message newer than the exit supersedes its pending-call snapshot.
-					interrupted ??= false;
+					pendingExitId ??= false;
 					if (entry.message.role === "user") break;
 					if (entry.message.role !== "toolResult" || entry.message.toolName !== TOOL.yield) continue;
 					const materialized = readColdEntry(entry) ?? entry;
@@ -625,8 +626,20 @@ export class AgentLifecycleManager {
 						return isRecord(details) && details.status === "aborted" ? "cancelled" : "completed";
 					}
 				}
+				if (
+					pendingExitId &&
+					branch.findLast(
+						entry =>
+							entry.type === "custom_message" &&
+							entry.customType === "agent-terminal-outcome" &&
+							isRecord(entry.details) &&
+							entry.details.exitEntryId === pendingExitId,
+					)
+				) {
+					return null;
+				}
 			}
-			if (cold && !interrupted) return null;
+			if (cold && !pendingExitId) return null;
 			if (
 				!manager ||
 				this.#disposed ||
@@ -643,7 +656,7 @@ export class AgentLifecycleManager {
 				"agent-terminal-outcome",
 				content,
 				true,
-				{ agentId: ref.id, outcome: "stalled", reason },
+				{ agentId: ref.id, outcome: "stalled", reason, ...(pendingExitId && { exitEntryId: pendingExitId }) },
 				"agent",
 			);
 			await manager.flush();
