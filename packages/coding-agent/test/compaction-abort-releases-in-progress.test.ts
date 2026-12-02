@@ -103,7 +103,7 @@ describe("manual compact cancellation releases in-progress state", () => {
 		pendingReleases.push(release);
 
 		let attempt = 0;
-		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
 			attempt += 1;
 			if (attempt === 1) {
 				entered.resolve();
@@ -150,7 +150,7 @@ describe("manual compact cancellation releases in-progress state", () => {
 		const retryResult = await within(session.compact(), "healthy manual compact retry");
 		expect(retryResult.summary).toBe("HEALTHY_RETRY_SUMMARY");
 		expect(session.isCompacting).toBe(false);
-		expect(compactSpy).toHaveBeenCalledTimes(2);
+		expect(attempt).toBe(2);
 		const compactions = sessionManager.getBranch().filter(entry => entry.type === "compaction");
 		expect(compactions).toHaveLength(1);
 		expect(compactions[0]?.summary).toBe("HEALTHY_RETRY_SUMMARY");
