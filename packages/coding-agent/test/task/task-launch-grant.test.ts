@@ -294,7 +294,7 @@ describe("task launch grants", () => {
 	});
 
 	for (const runtime of evalRuntimes) {
-		const interpreter = $which(runtime.command);
+		const interpreter = $which(runtime.command) ?? undefined;
 		const mode = interpreter ? "live kernel" : "IPC fixture";
 		it(`${runtime.name} ${mode} applies and clears the bound task caller on a reused kernel`, async () => {
 			const registry = AgentRegistry.global();
