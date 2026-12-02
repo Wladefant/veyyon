@@ -690,10 +690,11 @@ describe("broker recovery does not clear the guard over a surviving port holder"
 
 			await killBroker(runtimeDir, client);
 			const recovered = await connect(projectDir, runtimeDir);
-			expect(await waitUntil(() => !isAlive(holderPid), WAIT_MS)).toBeTrue();
-			expect(await waitUntil(() => canBind(port), WAIT_MS)).toBeTrue();
+			// The first request starts the replacement broker and waits for recovery.
 			const described = await recovered.request({ op: "describe", name: "stubborn-recover" });
 			if (described.op !== "describe") throw new Error(`expected describe result, got ${described.op}`);
+			expect(await waitUntil(() => !isAlive(holderPid), WAIT_MS)).toBeTrue();
+			expect(await waitUntil(() => canBind(port), WAIT_MS)).toBeTrue();
 			expect(described.daemon.state).toBe("exited");
 			expect(described.daemon.terminatedBy).toBe("broker-recovery");
 			expect(described.daemon.ownershipUncertain).toBeUndefined();
@@ -721,7 +722,7 @@ describe("broker recovery does not clear the guard over a surviving port holder"
 				restart: "no",
 				persist: true,
 				detached: true,
-				ready: { port },
+				ready: { port, timeoutMs: WAIT_MS },
 			};
 
 			const started = await client.request({ op: "start", spec });
@@ -744,6 +745,11 @@ describe("broker recovery does not clear the guard over a surviving port holder"
 
 			expect(await acceptsConnection(port)).toBeTrue();
 			await expect(recovered.request({ op: "start", spec })).rejects.toThrow("is in use");
+			// A new spec cannot bypass the guard by naming a different ready port.
+			const otherPort = await freePort();
+			await expect(
+				recovered.request({ op: "start", spec: { ...spec, ready: { port: otherPort, timeoutMs: 1_000 } } }),
+			).rejects.toThrow("is in use");
 			expect(isAlive(holderPid)).toBeTrue();
 		},
 		TEST_TIMEOUT_MS,

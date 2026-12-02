@@ -771,6 +771,7 @@ export class DaemonBroker {
 		}
 		const stat = await fs.stat(spec.cwd);
 		if (!stat.isDirectory()) throw new Error(`Daemon cwd is not a directory: ${spec.cwd}`);
+		if (existing?.snapshot.ownershipUncertain) await this.#assertOwnershipFree(existing.spec);
 		const dir = managedDaemonDir(this.#runtimeDir, spec.name);
 		const now = Date.now();
 		const record: ManagedDaemon = {
@@ -786,7 +787,6 @@ export class DaemonBroker {
 				owner,
 				persist: spec.persist,
 				detached: spec.detached,
-				ownershipUncertain: existing?.snapshot.ownershipUncertain,
 			},
 			dir,
 			log: await DaemonLog.open(dir),
@@ -800,14 +800,6 @@ export class DaemonBroker {
 			consecutiveFailures: 0,
 			persistQueue: Promise.resolve(),
 		};
-		if (record.snapshot.ownershipUncertain) {
-			try {
-				await this.#assertOwnershipFree(spec);
-			} catch (error) {
-				await record.log?.close();
-				throw error;
-			}
-		}
 		syncReadyPending(record);
 		if (this.#shuttingDown) {
 			await record.log?.close();
@@ -1771,7 +1763,12 @@ export class DaemonBroker {
 						let reaped = false;
 						if (verifiedIdentity && processRef !== null && processRef.status() === "running") {
 							try {
-								reaped = (await new ProcessTree(snapshot.pid, processRef).terminate(500, 2_000)) === "dead";
+								const tree = new ProcessTree(snapshot.pid, processRef);
+								const port = spec.ready?.port;
+								// Reaping the observed handles does not account for descendants that escaped before sampling.
+								reaped =
+									(await tree.terminate(500, 2_000)) === "dead" &&
+									(port === undefined || !(await connectPort(spec.ready?.host ?? "127.0.0.1", port)));
 							} catch (error) {
 								logger.debug("Failed to terminate unmanaged daemon process during recovery", {
 									name: snapshot.name,
