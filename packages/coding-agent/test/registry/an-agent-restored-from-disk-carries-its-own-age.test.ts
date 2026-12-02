@@ -218,6 +218,13 @@ describe("the prune budget reaches an agent restored from disk", () => {
 
 		expect(registry.get(id)).toBeUndefined();
 		expect(revive).not.toHaveBeenCalled();
+
+		await registerPersistedAgents(registry, path.join(root, "main.jsonl"), "session-a");
+		expect(registry.get(id)?.status).toBe("parked");
+		await lifecycle.prune(id);
+		expect(registry.get(id)).toBeUndefined();
+		expect(revive).not.toHaveBeenCalled();
+
 		const reopened = await SessionManager.open(file, undefined, undefined, { suppressBreadcrumb: true });
 		try {
 			const notices = reopened
