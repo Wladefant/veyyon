@@ -24,6 +24,8 @@ export interface FileLockOptions {
 	contentionTimeoutMs?: number;
 	/** Non-secret labels for the asynchronous transaction, used only on a stall. */
 	queueContext?: { owner?: string; site: string };
+	/** For async locks, run validated publication under a caller's guard. Await and return the callback once. */
+	publishUnder?: <T>(publish: () => Promise<T>) => Promise<T>;
 }
 
 /** An exclusive advisory lock handle. Releasing an already-released handle is idempotent and safe. */
@@ -81,7 +83,7 @@ type RemovalAuthorization =
 	| { kind: "owner"; lease: LockLease }
 	| { kind: "stale"; staleMs: number; isOwnerAlive?: ProcessInstanceVerifier };
 
-type RetireResult = "removed" | "changed" | "busy" | "not-authorized" | { accessError: unknown };
+type RetireResult = "removed" | "changed" | "busy" | "not-authorized" | "abandoned" | { accessError: unknown };
 
 function identityOf(stat: fsSync.Stats): FileIdentity {
 	return { dev: stat.dev, ino: stat.ino, birthtimeMs: stat.birthtimeMs };
@@ -129,6 +131,28 @@ function getLockPath(filePath: string): string {
 
 function getTransitionPath(lockPath: string): string {
 	return `${lockPath}.transition`;
+}
+
+function getRetirementSlot(lockPath: string, token: string): string {
+	return `${lockPath}.retired-${token}`;
+}
+
+function retirementSlotExistsSync(lockPath: string, token: string): boolean {
+	try {
+		return isPlainDirectory(fsSync.lstatSync(getRetirementSlot(lockPath, token)));
+	} catch (error) {
+		if (isEnoent(error)) return false;
+		throw error;
+	}
+}
+
+async function retirementSlotExists(lockPath: string, token: string): Promise<boolean> {
+	try {
+		return isPlainDirectory(await fs.lstat(getRetirementSlot(lockPath, token)));
+	} catch (error) {
+		if (isEnoent(error)) return false;
+		throw error;
+	}
 }
 
 function buildLockInfo(token: string): LockInfo {
@@ -378,6 +402,141 @@ function closeObservedInfoSync(fd: number | undefined): void {
  * lease and recover that lock without waiting for the process to exit.
  */
 const abandonedOwnTokens = new Set<string>();
+const abandonedOwnTransitionKeys = new Set<string>();
+
+function transitionIdentityKey(identity: FileIdentity): string {
+	return `${identity.dev}:${identity.ino}:${identity.birthtimeMs}`;
+}
+
+function sleepMs(ms: number): Promise<void> {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	setTimeout(resolve, ms);
+	return promise;
+}
+
+const RELEASE_STEPS = [
+	"inspect-lock",
+	"claim-transition",
+	"verify-transition",
+	"detach-transition",
+	"restore-transition",
+	"remove-transition",
+	"settle-transition",
+	"retry-delay",
+] as const;
+
+type ReleaseStep = (typeof RELEASE_STEPS)[number];
+
+type ReleaseStepTotals = Record<ReleaseStep, number>;
+
+interface ReleaseDiagnostics {
+	releaseAgeMs: number;
+	releaseAttempts: number;
+	releaseStep: ReleaseStep | "completed";
+	releaseStepElapsedMs: number;
+	stepMs: ReleaseStepTotals;
+}
+
+type RetirementState = "probing" | "mutating" | "detached" | "abandoned";
+
+interface ReleaseRetirement {
+	readonly slot: string;
+	readonly directory: string;
+	readonly beginSharedMutation: () => boolean;
+	readonly endSharedMutation: () => void;
+	readonly markDetached: () => void;
+	readonly isAbandoned: () => boolean;
+	state: RetirementState;
+	pendingDetach?: FileIdentity;
+	detached: boolean;
+}
+
+interface ReleaseTrace {
+	readonly startedAt: number;
+	readonly deadline: number;
+	attempts: number;
+	step: ReleaseStep | null;
+	stepStartedAt: number;
+	readonly stepMs: ReleaseStepTotals;
+	budgetExpired: boolean;
+	claimedTransition?: FileIdentity;
+	lastAccessError?: unknown;
+	retirement?: ReleaseRetirement;
+}
+
+function emptyReleaseStepTotals(): ReleaseStepTotals {
+	return {
+		"inspect-lock": 0,
+		"claim-transition": 0,
+		"verify-transition": 0,
+		"detach-transition": 0,
+		"restore-transition": 0,
+		"remove-transition": 0,
+		"settle-transition": 0,
+		"retry-delay": 0,
+	};
+}
+
+function createReleaseTrace(deadline: number): ReleaseTrace {
+	const startedAt = performance.now();
+	return {
+		startedAt,
+		deadline,
+		attempts: 0,
+		step: null,
+		stepStartedAt: startedAt,
+		stepMs: emptyReleaseStepTotals(),
+		budgetExpired: false,
+	};
+}
+
+async function runReleaseStep<T>(trace: ReleaseTrace | undefined, step: ReleaseStep, op: () => Promise<T>): Promise<T> {
+	if (!trace) return op();
+	const previousStep = trace.step;
+	const previousStartedAt = trace.stepStartedAt;
+	const startedAt = performance.now();
+	trace.step = step;
+	trace.stepStartedAt = startedAt;
+	try {
+		return await op();
+	} finally {
+		trace.stepMs[step] += performance.now() - startedAt;
+		trace.step = previousStep;
+		trace.stepStartedAt = previousStartedAt;
+	}
+}
+
+function runReleaseStepSync<T>(trace: ReleaseTrace | undefined, step: ReleaseStep, op: () => T): T {
+	if (!trace) return op();
+	const previousStep = trace.step;
+	const previousStartedAt = trace.stepStartedAt;
+	const startedAt = performance.now();
+	trace.step = step;
+	trace.stepStartedAt = startedAt;
+	try {
+		return op();
+	} finally {
+		trace.stepMs[step] += performance.now() - startedAt;
+		trace.step = previousStep;
+		trace.stepStartedAt = previousStartedAt;
+	}
+}
+
+function snapshotReleaseDiagnostics(trace: ReleaseTrace, now = performance.now()): ReleaseDiagnostics {
+	const activeElapsed = trace.step !== null ? Math.max(0, now - trace.stepStartedAt) : 0;
+	const stepMs = emptyReleaseStepTotals();
+	for (const step of RELEASE_STEPS) {
+		const inFlight = trace.step === step ? activeElapsed : 0;
+		stepMs[step] = Math.round(trace.stepMs[step] + inFlight);
+	}
+	return {
+		releaseAgeMs: Math.round(Math.max(0, now - trace.startedAt)),
+		releaseAttempts: trace.attempts,
+		releaseStep: trace.step ?? "completed",
+		releaseStepElapsedMs: Math.round(activeElapsed),
+		stepMs,
+	};
+}
 
 function observationIsStale(
 	observation: LockObservation,
@@ -444,7 +603,11 @@ function directoryHasOnlyInfoSync(directoryPath: string, hasInfo: boolean): bool
 	}
 }
 
-async function removeObservedDirectory(directoryPath: string, expected: LockObservation): Promise<void> {
+async function removeObservedDirectory(
+	directoryPath: string,
+	expected: LockObservation,
+	retirement?: ReleaseRetirement,
+): Promise<void> {
 	const parentIdentity = await inspectParent(directoryPath);
 	const current = await inspectLockDirectory(directoryPath);
 	if (current === null || !sameObservationIdentity(current, expected) || current.kind === "unsafe") {
@@ -460,11 +623,31 @@ async function removeObservedDirectory(directoryPath: string, expected: LockObse
 			throw new Error("file-lock: refusing to unlink owner info whose identity changed");
 		}
 		await assertParentIdentity(directoryPath, parentIdentity);
-		await fs.unlink(path.join(directoryPath, "info"));
-		if (expected.info?.pid === process.pid) abandonedOwnTokens.delete(expected.info.token);
+		if (retirement && !retirement.beginSharedMutation()) return;
+		try {
+			await fs.unlink(path.join(directoryPath, "info"));
+			if (expected.info?.pid === process.pid) abandonedOwnTokens.delete(expected.info.token);
+		} finally {
+			retirement?.endSharedMutation();
+		}
 	}
+	if (retirement?.isAbandoned()) return;
 	await assertParentIdentity(directoryPath, parentIdentity);
-	await fs.rmdir(directoryPath);
+	if (retirement && hasInfo) {
+		// Once info is gone, an abandoned cleanup leaves an ownerless transition
+		// for normal recovery. Never rmdir a different directory at that path.
+		const directory = await fs.lstat(directoryPath);
+		if (!isPlainDirectory(directory) || !sameIdentity(identityOf(directory), expected.directoryIdentity)) {
+			throw new Error("file-lock: refusing to remove a directory whose identity changed");
+		}
+	}
+	if (retirement && !retirement.beginSharedMutation()) return;
+	try {
+		await fs.rmdir(directoryPath);
+		abandonedOwnTransitionKeys.delete(transitionIdentityKey(expected.directoryIdentity));
+	} finally {
+		retirement?.endSharedMutation();
+	}
 	await assertParentIdentity(directoryPath, parentIdentity);
 }
 
@@ -489,40 +672,58 @@ function removeObservedDirectorySync(directoryPath: string, expected: LockObserv
 	}
 	assertParentIdentitySync(directoryPath, parentIdentity);
 	fsSync.rmdirSync(directoryPath);
+	abandonedOwnTransitionKeys.delete(transitionIdentityKey(expected.directoryIdentity));
 	assertParentIdentitySync(directoryPath, parentIdentity);
 }
 
-async function restoreTransition(lockPath: string, expected: LockObservation): Promise<boolean> {
+async function restoreTransition(
+	lockPath: string,
+	expected: LockObservation,
+	deadline?: number,
+	retirement?: ReleaseRetirement,
+): Promise<boolean> {
 	const transitionPath = getTransitionPath(lockPath);
 	const parentIdentity = await inspectParent(lockPath);
 	for (let attempt = 0; attempt < RESTORE_ATTEMPTS; attempt++) {
+		if (attempt > 0 && deadline !== undefined && Date.now() >= deadline) return false;
 		const transition = await inspectLockDirectory(transitionPath);
 		if (transition === null) return false;
 		if (!sameObservationIdentity(transition, expected)) return false;
 		try {
 			await assertParentIdentity(lockPath, parentIdentity);
-			await fs.rename(transitionPath, lockPath);
+			if (retirement && !retirement.beginSharedMutation()) return false;
+			try {
+				await fs.rename(transitionPath, lockPath);
+			} finally {
+				retirement?.endSharedMutation();
+			}
+			if (retirement?.isAbandoned()) return false;
 			await assertParentIdentity(lockPath, parentIdentity);
 			const restored = await inspectLockDirectory(lockPath);
 			return restored !== null && sameObservationIdentity(restored, expected);
 		} catch (error) {
+			if (retirement?.isAbandoned()) return false;
 			const code = (error as NodeJS.ErrnoException).code;
 			if (code === "ENOENT") return false;
 			if (isWindowsRetirementAccessConflict(error)) {
-				if (attempt + 1 === RESTORE_ATTEMPTS) throw error;
+				if (attempt + 1 === RESTORE_ATTEMPTS || (deadline !== undefined && Date.now() >= deadline)) {
+					throw error;
+				}
 			} else if (code !== "EEXIST" && code !== "ENOTEMPTY") {
 				throw error;
 			}
-			await Bun.sleep(1);
+			if (deadline !== undefined && Date.now() >= deadline) return false;
+			await sleepMs(1);
 		}
 	}
 	return false;
 }
 
-function restoreTransitionSync(lockPath: string, expected: LockObservation): boolean {
+function restoreTransitionSync(lockPath: string, expected: LockObservation, deadline?: number): boolean {
 	const transitionPath = getTransitionPath(lockPath);
 	const parentIdentity = inspectParentSync(lockPath);
 	for (let attempt = 0; attempt < RESTORE_ATTEMPTS; attempt++) {
+		if (attempt > 0 && deadline !== undefined && Date.now() >= deadline) return false;
 		const transition = inspectLockDirectorySync(transitionPath);
 		if (transition === null) return false;
 		if (!sameObservationIdentity(transition, expected)) return false;
@@ -536,10 +737,13 @@ function restoreTransitionSync(lockPath: string, expected: LockObservation): boo
 			const code = (error as NodeJS.ErrnoException).code;
 			if (code === "ENOENT") return false;
 			if (isWindowsRetirementAccessConflict(error)) {
-				if (attempt + 1 === RESTORE_ATTEMPTS) throw error;
+				if (attempt + 1 === RESTORE_ATTEMPTS || (deadline !== undefined && Date.now() >= deadline)) {
+					throw error;
+				}
 			} else if (code !== "EEXIST" && code !== "ENOTEMPTY") {
 				throw error;
 			}
+			if (deadline !== undefined && Date.now() >= deadline) return false;
 			sleepSync(1);
 		}
 	}
@@ -560,18 +764,100 @@ function removalIsAuthorized(observation: LockObservation, authorization: Remova
 	);
 }
 
+async function detachClaimedTransition(
+	lockPath: string,
+	transitionPath: string,
+	parentIdentity: FileIdentity,
+	claimed: LockObservation,
+	retirement: ReleaseRetirement,
+	deadline: number | undefined,
+	trace: ReleaseTrace,
+): Promise<"detached" | "removed" | "changed" | "abandoned" | { accessError: unknown }> {
+	let lastStepBudgetMs = RELEASE_BUSY_DELAY_MS;
+	for (;;) {
+		const stepStartedAt = Date.now();
+		try {
+			const detached = await runReleaseStep(trace, "detach-transition", async () => {
+				await assertParentIdentity(lockPath, parentIdentity);
+				if (!retirement.beginSharedMutation()) return false;
+				retirement.pendingDetach = claimed.directoryIdentity;
+				try {
+					await fs.rename(transitionPath, retirement.directory);
+					retirement.markDetached();
+				} finally {
+					retirement.pendingDetach = undefined;
+					retirement.endSharedMutation();
+				}
+				return true;
+			});
+			return detached ? "detached" : "abandoned";
+		} catch (error) {
+			if (retirement.isAbandoned()) return "abandoned";
+			if (retirement.detached) return "detached";
+			if (isEnoent(error)) {
+				const detached = await inspectLockDirectory(retirement.directory).catch(() => null);
+				if (detached !== null && sameObservationIdentity(detached, claimed)) {
+					retirement.markDetached();
+					return "detached";
+				}
+				return "changed";
+			}
+			if (!isWindowsRetirementAccessConflict(error)) throw error;
+			lastStepBudgetMs = Math.max(lastStepBudgetMs, Date.now() - stepStartedAt + RELEASE_BUSY_DELAY_MS);
+			if (deadline === undefined || deadline - Date.now() <= lastStepBudgetMs) {
+				abandonedOwnTransitionKeys.add(transitionIdentityKey(claimed.directoryIdentity));
+				return { accessError: error };
+			}
+			trace.attempts += 1;
+			const remainingMs = deadline - Date.now();
+			await runReleaseStep(trace, "retry-delay", () => sleepMs(Math.min(RELEASE_BUSY_DELAY_MS, remainingMs)));
+			const verifyStartedAt = Date.now();
+			const refreshed = await runReleaseStep(trace, "verify-transition", () => inspectLockDirectory(transitionPath));
+			if (retirement.isAbandoned()) return "abandoned";
+			if (refreshed === null) {
+				const detached = await inspectLockDirectory(retirement.directory).catch(() => null);
+				if (detached !== null && sameObservationIdentity(detached, claimed)) {
+					retirement.markDetached();
+					return "detached";
+				}
+				trace.claimedTransition = undefined;
+				return "removed";
+			}
+			if (!sameObservationIdentity(refreshed, claimed)) return "changed";
+			lastStepBudgetMs = Math.max(lastStepBudgetMs, Date.now() - verifyStartedAt + RELEASE_BUSY_DELAY_MS);
+			if (deadline - Date.now() <= lastStepBudgetMs) {
+				abandonedOwnTransitionKeys.add(transitionIdentityKey(claimed.directoryIdentity));
+				return { accessError: error };
+			}
+		}
+	}
+}
+
 async function retireObservedLock(
 	lockPath: string,
 	expected: LockObservation,
 	authorization: RemovalAuthorization,
+	deadline?: number,
+	trace?: ReleaseTrace,
 ): Promise<RetireResult> {
 	if (expected.kind === "unsafe") return "not-authorized";
-	const current = await inspectLockDirectory(lockPath);
+	const retirement = trace?.retirement;
+	const current = await runReleaseStep(trace, "inspect-lock", () => inspectLockDirectory(lockPath));
+	if (retirement?.isAbandoned()) return "abandoned";
 	if (current === null || !sameObservationIdentity(current, expected)) return "changed";
-	const parentIdentity = await inspectParent(lockPath);
 	const transitionPath = getTransitionPath(lockPath);
+	let parentIdentity: FileIdentity | null;
 	try {
-		await fs.rename(lockPath, transitionPath);
+		parentIdentity = await runReleaseStep(trace, "claim-transition", async () => {
+			const observedParent = await inspectParent(lockPath);
+			if (retirement && !retirement.beginSharedMutation()) return null;
+			try {
+				await fs.rename(lockPath, transitionPath);
+			} finally {
+				retirement?.endSharedMutation();
+			}
+			return observedParent;
+		});
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
 		if (code === "ENOENT") return "changed";
@@ -579,30 +865,102 @@ async function retireObservedLock(
 		if (isWindowsRetirementAccessConflict(error)) return { accessError: error };
 		throw error;
 	}
-	await assertParentIdentity(lockPath, parentIdentity);
-	const claimed = await inspectLockDirectory(transitionPath);
+	if (parentIdentity === null || retirement?.isAbandoned()) return "abandoned";
+	const claimed = await runReleaseStep(trace, "verify-transition", async () => {
+		await assertParentIdentity(lockPath, parentIdentity);
+		if (retirement?.isAbandoned()) return null;
+		return inspectLockDirectory(transitionPath);
+	});
+	if (retirement?.isAbandoned()) return "abandoned";
 	if (claimed === null) return "changed";
 	if (!sameObservationIdentity(claimed, expected) || !removalIsAuthorized(claimed, authorization)) {
-		await restoreTransition(lockPath, claimed);
+		await runReleaseStep(trace, "restore-transition", () =>
+			restoreTransition(lockPath, claimed, deadline, retirement),
+		);
+		if (retirement?.isAbandoned()) return "abandoned";
 		return sameObservationIdentity(claimed, expected) ? "not-authorized" : "changed";
 	}
-	await removeObservedDirectory(transitionPath, claimed);
-	await assertParentIdentity(lockPath, parentIdentity);
-	return "removed";
+	if (trace && authorization.kind === "owner") {
+		trace.claimedTransition = claimed.directoryIdentity;
+		// Fence the shared rename. Once it commits, cleanup only touches the private slot.
+		if (retirement) {
+			const detachResult = await detachClaimedTransition(
+				lockPath,
+				transitionPath,
+				parentIdentity,
+				claimed,
+				retirement,
+				deadline,
+				trace,
+			);
+			if (detachResult !== "detached") return detachResult;
+		}
+	}
+	const removalPath = retirement?.detached ? retirement.directory : transitionPath;
+	let targetObservation: LockObservation = claimed;
+	let lastStepBudgetMs = RELEASE_BUSY_DELAY_MS;
+	for (;;) {
+		const stepStartedAt = Date.now();
+		try {
+			await runReleaseStep(trace, "remove-transition", async () => {
+				await removeObservedDirectory(removalPath, targetObservation);
+				if (!retirement?.detached) await assertParentIdentity(lockPath, parentIdentity);
+			});
+			if (trace) trace.claimedTransition = undefined;
+			return "removed";
+		} catch (error) {
+			if (!isWindowsRetirementAccessConflict(error)) throw error;
+			lastStepBudgetMs = Math.max(lastStepBudgetMs, Date.now() - stepStartedAt + RELEASE_BUSY_DELAY_MS);
+			if (deadline === undefined || deadline - Date.now() <= lastStepBudgetMs) {
+				if (!retirement?.detached && authorization.kind === "owner") {
+					abandonedOwnTransitionKeys.add(transitionIdentityKey(claimed.directoryIdentity));
+				}
+				return { accessError: error };
+			}
+			if (trace) trace.attempts += 1;
+			const remainingMs = deadline - Date.now();
+			await runReleaseStep(trace, "retry-delay", () => sleepMs(Math.min(RELEASE_BUSY_DELAY_MS, remainingMs)));
+			const verifyStartedAt = Date.now();
+			const refreshed = await runReleaseStep(trace, "verify-transition", () => inspectLockDirectory(removalPath));
+			if (refreshed === null) {
+				if (trace) trace.claimedTransition = undefined;
+				return "removed";
+			}
+			const stillClaimed =
+				sameIdentity(refreshed.directoryIdentity, claimed.directoryIdentity) &&
+				(sameObservationIdentity(refreshed, claimed) ||
+					(refreshed.kind === "ownerless" && refreshed.infoIdentity === undefined));
+			if (!stillClaimed) return "changed";
+			lastStepBudgetMs = Math.max(lastStepBudgetMs, Date.now() - verifyStartedAt + RELEASE_BUSY_DELAY_MS);
+			if (deadline - Date.now() <= lastStepBudgetMs) {
+				if (!retirement?.detached && authorization.kind === "owner") {
+					abandonedOwnTransitionKeys.add(transitionIdentityKey(claimed.directoryIdentity));
+				}
+				return { accessError: error };
+			}
+			targetObservation = refreshed;
+		}
+	}
 }
 
 function retireObservedLockSync(
 	lockPath: string,
 	expected: LockObservation,
 	authorization: RemovalAuthorization,
+	deadline?: number,
+	trace?: ReleaseTrace,
 ): RetireResult {
 	if (expected.kind === "unsafe") return "not-authorized";
-	const current = inspectLockDirectorySync(lockPath);
+	const current = runReleaseStepSync(trace, "inspect-lock", () => inspectLockDirectorySync(lockPath));
 	if (current === null || !sameObservationIdentity(current, expected)) return "changed";
-	const parentIdentity = inspectParentSync(lockPath);
 	const transitionPath = getTransitionPath(lockPath);
+	let parentIdentity: FileIdentity;
 	try {
-		fsSync.renameSync(lockPath, transitionPath);
+		parentIdentity = runReleaseStepSync(trace, "claim-transition", () => {
+			const observedParent = inspectParentSync(lockPath);
+			fsSync.renameSync(lockPath, transitionPath);
+			return observedParent;
+		});
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
 		if (code === "ENOENT") return "changed";
@@ -610,47 +968,95 @@ function retireObservedLockSync(
 		if (isWindowsRetirementAccessConflict(error)) return { accessError: error };
 		throw error;
 	}
-	assertParentIdentitySync(lockPath, parentIdentity);
-	const claimed = inspectLockDirectorySync(transitionPath);
+	const claimed = runReleaseStepSync(trace, "verify-transition", () => {
+		assertParentIdentitySync(lockPath, parentIdentity);
+		return inspectLockDirectorySync(transitionPath);
+	});
 	if (claimed === null) return "changed";
 	if (!sameObservationIdentity(claimed, expected) || !removalIsAuthorized(claimed, authorization)) {
-		restoreTransitionSync(lockPath, claimed);
+		runReleaseStepSync(trace, "restore-transition", () => restoreTransitionSync(lockPath, claimed, deadline));
 		return sameObservationIdentity(claimed, expected) ? "not-authorized" : "changed";
 	}
-	removeObservedDirectorySync(transitionPath, claimed);
-	assertParentIdentitySync(lockPath, parentIdentity);
-	return "removed";
+	if (trace && authorization.kind === "owner") {
+		trace.claimedTransition = claimed.directoryIdentity;
+	}
+	let targetObservation: LockObservation = claimed;
+	for (;;) {
+		try {
+			runReleaseStepSync(trace, "remove-transition", () => {
+				removeObservedDirectorySync(transitionPath, targetObservation);
+				assertParentIdentitySync(lockPath, parentIdentity);
+			});
+			if (trace) trace.claimedTransition = undefined;
+			return "removed";
+		} catch (error) {
+			if (!isWindowsRetirementAccessConflict(error)) throw error;
+			if (deadline === undefined || deadline - Date.now() <= RELEASE_BUSY_DELAY_MS) {
+				if (authorization.kind === "owner") {
+					abandonedOwnTransitionKeys.add(transitionIdentityKey(claimed.directoryIdentity));
+				}
+				return { accessError: error };
+			}
+			if (trace) trace.attempts += 1;
+			sleepSync(RELEASE_BUSY_DELAY_MS);
+			const refreshed = runReleaseStepSync(trace, "verify-transition", () =>
+				inspectLockDirectorySync(transitionPath),
+			);
+			if (refreshed === null) {
+				if (trace) trace.claimedTransition = undefined;
+				return "removed";
+			}
+			const stillClaimed =
+				sameIdentity(refreshed.directoryIdentity, claimed.directoryIdentity) &&
+				(sameObservationIdentity(refreshed, claimed) ||
+					(refreshed.kind === "ownerless" && refreshed.infoIdentity === undefined));
+			if (!stillClaimed) return "changed";
+			targetObservation = refreshed;
+		}
+	}
 }
 
-async function settleTransition(lockPath: string, staleMs: number): Promise<void> {
+async function settleTransition(
+	lockPath: string,
+	staleMs: number,
+	deadline?: number,
+	retirement?: ReleaseRetirement,
+): Promise<void> {
 	const transitionPath = getTransitionPath(lockPath);
 	const transition = await inspectLockDirectory(transitionPath);
-	if (transition === null || transition.kind === "unsafe") return;
+	if (transition === null || transition.kind === "unsafe" || retirement?.isAbandoned()) return;
 	// A transition is the brief atomic claim used by a release or stale reaper.
 	// Rename updates ctime, so contenders leave an active operation alone. If
 	// its process crashes, the same bounded grace turns it into recoverable
 	// state without ever chasing the live pathname.
-	if (Date.now() - transition.directoryCtimeMs <= OWNER_INFO_GRACE_MS) return;
-	const livePath = await inspectLockDirectory(lockPath);
-	if (livePath !== null) return;
-	if (observationIsStale(transition, staleMs, Date.now())) {
-		await removeObservedDirectory(transitionPath, transition).catch(() => {
+	const abandonedByOwner =
+		(transition.info?.pid === process.pid && abandonedOwnTokens.has(transition.info.token)) ||
+		abandonedOwnTransitionKeys.has(transitionIdentityKey(transition.directoryIdentity));
+	if (!abandonedByOwner && Date.now() - transition.directoryCtimeMs <= OWNER_INFO_GRACE_MS) return;
+	if (abandonedByOwner || observationIsStale(transition, staleMs, Date.now())) {
+		await removeObservedDirectory(transitionPath, transition, retirement).catch(() => {
 			// Another lifecycle participant won, or the inode changed. Either
 			// way, refusing the stale observation is the safe result.
 		});
 		return;
 	}
-	await restoreTransition(lockPath, transition);
+	// An async owner reserves this slot before claiming the shared transition.
+	// Do not restore that live owner's transition while its detach rename is pending.
+	if (transition.info && (await retirementSlotExists(lockPath, transition.info.token))) return;
+	const livePath = await inspectLockDirectory(lockPath);
+	if (livePath !== null || retirement?.isAbandoned()) return;
+	await restoreTransition(lockPath, transition, deadline, retirement);
 }
 
-function settleTransitionSync(lockPath: string, staleMs: number): void {
+function settleTransitionSync(lockPath: string, staleMs: number, deadline?: number): void {
 	const transitionPath = getTransitionPath(lockPath);
 	const transition = inspectLockDirectorySync(transitionPath);
 	if (transition === null || transition.kind === "unsafe") return;
-	if (Date.now() - transition.directoryCtimeMs <= OWNER_INFO_GRACE_MS) return;
-	const livePath = inspectLockDirectorySync(lockPath);
-	if (livePath !== null) return;
-	if (observationIsStale(transition, staleMs, Date.now())) {
+	const abandonedByOwner =
+		(transition.info?.pid === process.pid && abandonedOwnTokens.has(transition.info.token)) ||
+		abandonedOwnTransitionKeys.has(transitionIdentityKey(transition.directoryIdentity));
+	if (!abandonedByOwner && Date.now() - transition.directoryCtimeMs <= OWNER_INFO_GRACE_MS) return;
+	if (abandonedByOwner || observationIsStale(transition, staleMs, Date.now())) {
 		try {
 			removeObservedDirectorySync(transitionPath, transition);
 		} catch {
@@ -658,7 +1064,10 @@ function settleTransitionSync(lockPath: string, staleMs: number): void {
 		}
 		return;
 	}
-	restoreTransitionSync(lockPath, transition);
+	if (transition.info && retirementSlotExistsSync(lockPath, transition.info.token)) return;
+	const livePath = inspectLockDirectorySync(lockPath);
+	if (livePath !== null) return;
+	restoreTransitionSync(lockPath, transition, deadline);
 }
 
 /**
@@ -815,12 +1224,15 @@ function isWindowsRetirementAccessConflict(error: unknown): boolean {
 	return process.platform === "win32" && isPublicationAccessConflict(error);
 }
 
-async function tryAcquireLock(lockPath: string): Promise<LockLease | null> {
+async function tryAcquireLock(
+	lockPath: string,
+	publishUnder?: FileLockOptions["publishUnder"],
+): Promise<LockLease | null> {
 	const candidate = await prepareCandidate(lockPath);
 	if (candidate === null) return null;
 	let published = false;
 	let handedOff = false;
-	try {
+	const publish = async () => {
 		await assertParentIdentity(lockPath, candidate.parentIdentity);
 		if ((await inspectLockDirectory(getTransitionPath(lockPath))) !== null) return null;
 		if ((await inspectLockDirectory(lockPath)) !== null) return null;
@@ -845,8 +1257,13 @@ async function tryAcquireLock(lockPath: string): Promise<LockLease | null> {
 			published = !(await withdrawCandidate(lockPath, candidate.path, candidate.observation));
 			return null;
 		}
-		handedOff = true;
+		// Transfer ownership only after the caller's publication guard has completed.
 		return candidate.lease;
+	};
+	try {
+		const lease = publishUnder ? await publishUnder(publish) : await publish();
+		handedOff = lease !== null;
+		return lease;
 	} finally {
 		if (!published) {
 			await discardCandidate(candidate.path, candidate.observation);
@@ -911,12 +1328,22 @@ function reportLostLockOwnership(lockPath: string, expectedToken: string, actual
 	);
 }
 
-function reportFailedRelease(lockPath: string, token: string | undefined, error: unknown): void {
+function reportFailedRelease(lockPath: string, token: string | undefined, error: unknown, trace?: ReleaseTrace): void {
 	if (isEnoent(error)) return;
 	if (token !== undefined) abandonedOwnTokens.add(token);
+	const diag = trace ? snapshotReleaseDiagnostics(trace) : undefined;
 	logger.warn("file-lock: could not remove the lock; this process can retry cleanup only after the error clears", {
 		lockPath: escapeTerminalText(lockPath),
 		error: escapeTerminalText(String(error)),
+		...(diag
+			? {
+					releaseAgeMs: diag.releaseAgeMs,
+					releaseAttempts: diag.releaseAttempts,
+					releaseStep: diag.releaseStep,
+					releaseStepElapsedMs: diag.releaseStepElapsedMs,
+					releaseStepsMs: diag.stepMs,
+				}
+			: {}),
 	});
 }
 
@@ -924,68 +1351,135 @@ function reportFailedRelease(lockPath: string, token: string | undefined, error:
 const RELEASE_BUSY_BUDGET_MS = 2_000;
 const RELEASE_BUSY_DELAY_MS = 5;
 
-function releaseBusyError(accessError: unknown): Error {
-	const message = "file-lock lifecycle remained busy during release";
+function releaseBusyError(accessError: unknown, trace?: ReleaseTrace): Error {
+	const diag = trace ? snapshotReleaseDiagnostics(trace) : undefined;
+	const timing = diag
+		? ` (attempts=${diag.releaseAttempts}, elapsedMs=${diag.releaseAgeMs}, lastStep=${diag.releaseStep})`
+		: "";
+	const message = `file-lock lifecycle remained busy during release${timing}`;
 	return new Error(accessError === undefined ? message : `${message}: ${String(accessError)}`);
 }
 
-async function releaseLock(lockPath: string, expected: LockLease | string): Promise<void> {
+async function releaseLock(
+	lockPath: string,
+	expected: LockLease | string,
+	trace: ReleaseTrace = createReleaseTrace(Date.now() + RELEASE_BUSY_BUDGET_MS),
+): Promise<void> {
 	const expectedToken = typeof expected === "string" ? expected : expected.token;
+	const retirement = trace.retirement;
+	let reservedSlot = false;
 	try {
-		const observation = await inspectLockDirectory(lockPath);
+		const observation = await runReleaseStep(trace, "inspect-lock", () => inspectLockDirectory(lockPath));
+		if (retirement?.isAbandoned()) return;
 		const observed = leaseFor(observation, expectedToken);
 		if (observation === null || observed === undefined) {
 			reportLostLockOwnership(lockPath, expectedToken, observation?.info?.token);
 			return;
 		}
 		const lease = typeof expected === "string" ? observed : expected;
-		const deadline = Date.now() + RELEASE_BUSY_BUDGET_MS;
+		if (retirement && removalIsAuthorized(observation, { kind: "owner", lease })) {
+			await runReleaseStep(trace, "claim-transition", () => fs.mkdir(retirement.slot, { mode: 0o700 }));
+			reservedSlot = true;
+			if (retirement.isAbandoned()) return;
+		}
 		let accessError: unknown;
-		do {
-			const result = await retireObservedLock(lockPath, observation, { kind: "owner", lease });
-			if (result === "removed") return;
+		let lastAttemptBudgetMs = RELEASE_BUSY_DELAY_MS;
+		for (;;) {
+			const attemptStartedAt = Date.now();
+			trace.attempts += 1;
+			const result = await retireObservedLock(
+				lockPath,
+				observation,
+				{ kind: "owner", lease },
+				trace.deadline,
+				trace,
+			);
+			if (result === "removed" || result === "abandoned") return;
+			if (retirement?.detached || trace.claimedTransition !== undefined) {
+				if (typeof result === "object") throw releaseBusyError(result.accessError, trace);
+				throw new Error(
+					retirement?.detached
+						? "file-lock: detached retirement identity changed"
+						: "file-lock: claimed transition identity changed",
+				);
+			}
 			if (result === "changed" || result === "not-authorized") {
-				const actual = await readLockInfo(lockPath);
+				const actual = await runReleaseStep(trace, "inspect-lock", () => readLockInfo(lockPath));
 				reportLostLockOwnership(lockPath, expectedToken, actual?.token);
 				return;
 			}
-			if (typeof result === "object") accessError = result.accessError;
-			await settleTransition(lockPath, Number.POSITIVE_INFINITY);
-			await Bun.sleep(RELEASE_BUSY_DELAY_MS);
-		} while (Date.now() < deadline);
-		throw releaseBusyError(accessError);
+			if (typeof result === "object") {
+				accessError = result.accessError;
+				trace.lastAccessError = accessError;
+			}
+			lastAttemptBudgetMs = Math.max(lastAttemptBudgetMs, Date.now() - attemptStartedAt + RELEASE_BUSY_DELAY_MS);
+			if (trace.deadline - Date.now() <= lastAttemptBudgetMs) break;
+			if (retirement?.isAbandoned()) return;
+			await runReleaseStep(trace, "settle-transition", () =>
+				settleTransition(lockPath, Number.POSITIVE_INFINITY, trace.deadline, retirement),
+			);
+			if (retirement?.isAbandoned()) return;
+			const remainingMs = trace.deadline - Date.now();
+			if (remainingMs <= lastAttemptBudgetMs) break;
+			await runReleaseStep(trace, "retry-delay", () => sleepMs(Math.min(RELEASE_BUSY_DELAY_MS, remainingMs)));
+			if (retirement?.isAbandoned()) return;
+			if (trace.deadline - Date.now() <= lastAttemptBudgetMs) break;
+		}
+		throw releaseBusyError(accessError, trace);
 	} catch (error) {
-		reportFailedRelease(lockPath, expectedToken, error);
+		if (retirement?.isAbandoned()) return;
+		if (!retirement?.detached && trace.claimedTransition !== undefined) {
+			abandonedOwnTransitionKeys.add(transitionIdentityKey(trace.claimedTransition));
+		}
+		reportFailedRelease(
+			retirement?.detached ? retirement.directory : lockPath,
+			retirement?.detached ? undefined : expectedToken,
+			error,
+			trace,
+		);
+	} finally {
+		if (reservedSlot && retirement) {
+			await fs.rmdir(retirement.slot).catch(() => {});
+		}
 	}
 }
 
 function releaseLockSync(lockPath: string, expected: LockLease | string): void {
+	const trace = createReleaseTrace(Date.now() + RELEASE_BUSY_BUDGET_MS);
 	const expectedToken = typeof expected === "string" ? expected : expected.token;
 	try {
-		const observation = inspectLockDirectorySync(lockPath);
+		const observation = runReleaseStepSync(trace, "inspect-lock", () => inspectLockDirectorySync(lockPath));
 		const observed = leaseFor(observation, expectedToken);
 		if (observation === null || observed === undefined) {
 			reportLostLockOwnership(lockPath, expectedToken, observation?.info?.token);
 			return;
 		}
 		const lease = typeof expected === "string" ? observed : expected;
-		const deadline = Date.now() + RELEASE_BUSY_BUDGET_MS;
 		let accessError: unknown;
-		do {
-			const result = retireObservedLockSync(lockPath, observation, { kind: "owner", lease });
+		for (;;) {
+			trace.attempts += 1;
+			const result = retireObservedLockSync(lockPath, observation, { kind: "owner", lease }, trace.deadline, trace);
 			if (result === "removed") return;
 			if (result === "changed" || result === "not-authorized") {
-				const actual = readLockInfoSync(lockPath);
+				const actual = runReleaseStepSync(trace, "inspect-lock", () => readLockInfoSync(lockPath));
 				reportLostLockOwnership(lockPath, expectedToken, actual?.token);
 				return;
 			}
 			if (typeof result === "object") accessError = result.accessError;
-			settleTransitionSync(lockPath, Number.POSITIVE_INFINITY);
-			sleepSync(RELEASE_BUSY_DELAY_MS);
-		} while (Date.now() < deadline);
-		throw releaseBusyError(accessError);
+			if (trace.deadline - Date.now() <= RELEASE_BUSY_DELAY_MS) break;
+			runReleaseStepSync(trace, "settle-transition", () =>
+				settleTransitionSync(lockPath, Number.POSITIVE_INFINITY, trace.deadline),
+			);
+			if (trace.deadline - Date.now() <= RELEASE_BUSY_DELAY_MS) break;
+			runReleaseStepSync(trace, "retry-delay", () => sleepSync(RELEASE_BUSY_DELAY_MS));
+			if (Date.now() >= trace.deadline) break;
+		}
+		throw releaseBusyError(accessError, trace);
 	} catch (error) {
-		reportFailedRelease(lockPath, expectedToken, error);
+		if (trace.claimedTransition !== undefined) {
+			abandonedOwnTransitionKeys.add(transitionIdentityKey(trace.claimedTransition));
+		}
+		reportFailedRelease(lockPath, expectedToken, error, trace);
 	}
 }
 
@@ -1008,12 +1502,16 @@ function releaseLockSync(lockPath: string, expected: LockLease | string): void {
  * to be fixed in the acquire loop. The grace that IS consulted is 1s against a
  * default retry window of 50 x 100ms, so it stays reachable inside one acquire.
  */
-async function reapStaleAndAcquire(lockPath: string, opts: FilesystemLockOptions): Promise<LockLease | null> {
+async function reapStaleAndAcquire(
+	lockPath: string,
+	opts: FilesystemLockOptions,
+	publishUnder?: FileLockOptions["publishUnder"],
+): Promise<LockLease | null> {
 	const observation = await inspectLockDirectory(lockPath);
 	if (!observation || !observationIsStale(observation, opts.staleMs, Date.now())) return null;
 	const retired = await retireObservedLock(lockPath, observation, { kind: "stale", staleMs: opts.staleMs });
 	if (retired !== "removed") return null;
-	return await tryAcquireLock(lockPath);
+	return tryAcquireLock(lockPath, publishUnder);
 }
 
 /** Synchronous twin of {@link reapStaleAndAcquire}. */
@@ -1030,6 +1528,7 @@ interface ActiveTurn {
 	startedAt: number;
 	phase: "acquiring" | "holding" | "releasing";
 	reportedStall: boolean;
+	release?: ReleaseTrace;
 }
 
 /**
@@ -1045,13 +1544,97 @@ interface TurnQueue {
 
 const inProcessTurns = new Map<string, TurnQueue>();
 
+function startFencedRelease(
+	lockPath: string,
+	lease: LockLease,
+	onSettled: () => void,
+): { trace: ReleaseTrace; callerDone: Promise<void> } {
+	const trace = createReleaseTrace(Date.now() + RELEASE_BUSY_BUDGET_MS);
+	const callerBudget = Promise.withResolvers<void>();
+	let handedOff = false;
+	const handOff = () => {
+		if (handedOff) return;
+		handedOff = true;
+		onSettled();
+	};
+	const slot = getRetirementSlot(lockPath, lease.token);
+	const abandonIfExpired = () => {
+		if (!trace.budgetExpired || retirement.state !== "probing") return false;
+		// Only the original token is known here. A successor must verify the on-disk
+		// owner before reaping; the abandoned continuation must not mutate either path.
+		retirement.state = "abandoned";
+		reportFailedRelease(lockPath, lease.token, releaseBusyError(trace.lastAccessError, trace), trace);
+		handOff();
+		return true;
+	};
+	const retirement: ReleaseRetirement = {
+		slot,
+		directory: path.join(slot, "lease"),
+		state: "probing",
+		detached: false,
+		beginSharedMutation() {
+			if (retirement.isAbandoned()) return false;
+			retirement.state = "mutating";
+			return true;
+		},
+		endSharedMutation() {
+			if (retirement.state !== "mutating") return;
+			retirement.state = "probing";
+			// The budget may have expired while the filesystem call was pending.
+			abandonIfExpired();
+		},
+		markDetached() {
+			retirement.detached = true;
+			retirement.state = "detached";
+			if (trace.budgetExpired) handOff();
+		},
+		isAbandoned() {
+			return retirement.state === "abandoned";
+		},
+	};
+	trace.retirement = retirement;
+	const budgetTimer = setTimeout(() => {
+		trace.budgetExpired = true;
+		callerBudget.resolve();
+		if (retirement.detached) {
+			handOff();
+		} else if (!abandonIfExpired() && retirement.pendingDetach) {
+			// The rename can be visible before its promise settles. Only the claimed
+			// inode at this private destination proves the shared mutation committed.
+			const expected = retirement.pendingDetach;
+			void fs.lstat(retirement.directory).then(
+				stat => {
+					if (retirement.pendingDetach === expected && sameIdentity(identityOf(stat), expected)) {
+						retirement.markDetached();
+					}
+				},
+				() => {},
+			);
+		}
+	}, RELEASE_BUSY_BUDGET_MS);
+	const done = releaseLock(lockPath, lease, trace).finally(() => {
+		clearTimeout(budgetTimer);
+		handOff();
+	});
+	return {
+		trace,
+		callerDone: Promise.race([done, callerBudget.promise]),
+	};
+}
+
 function stalledQueueError(filePath: string, turn: ActiveTurn | undefined, budgetMs: number): Error {
 	const lock = escapeTerminalText(filePath);
 	const owner = escapeTerminalText(turn?.context?.owner ?? "(unknown)");
 	const site = escapeTerminalText(turn?.context?.site ?? "(unspecified)");
-	const ageMs = turn ? Math.round(performance.now() - turn.startedAt) : null;
+	const now = performance.now();
+	const ageMs = turn ? Math.round(now - turn.startedAt) : null;
 	const phase = turn?.phase ?? "handoff";
-	const message = `Failed to acquire lock for ${lock}: in-process queue made no progress for ${budgetMs}ms (owner=${owner}, site=${site}, ageMs=${ageMs}, phase=${phase}; reap not attempted)`;
+	const releaseDiag =
+		turn?.phase === "releasing" && turn.release ? snapshotReleaseDiagnostics(turn.release, now) : undefined;
+	const releaseClause = releaseDiag
+		? `, releaseAgeMs=${releaseDiag.releaseAgeMs}, releaseAttempts=${releaseDiag.releaseAttempts}, releaseStep=${releaseDiag.releaseStep}, releaseStepMs=${releaseDiag.releaseStepElapsedMs}`
+		: "";
+	const message = `Failed to acquire lock for ${lock}: in-process queue made no progress for ${budgetMs}ms (owner=${owner}, site=${site}, ageMs=${ageMs}, phase=${phase}${releaseClause}; reap not attempted)`;
 	if (!turn?.reportedStall) {
 		if (turn) turn.reportedStall = true;
 		logger.warn("file-lock: in-process queue stalled", {
@@ -1062,6 +1645,15 @@ function stalledQueueError(filePath: string, turn: ActiveTurn | undefined, budge
 			phase,
 			budgetMs,
 			reapDecision: "not_attempted_live_turn",
+			...(releaseDiag
+				? {
+						releaseAgeMs: releaseDiag.releaseAgeMs,
+						releaseAttempts: releaseDiag.releaseAttempts,
+						releaseStep: releaseDiag.releaseStep,
+						releaseStepElapsedMs: releaseDiag.releaseStepElapsedMs,
+						releaseStepsMs: releaseDiag.stepMs,
+					}
+				: {}),
 		});
 	}
 	return new Error(message);
@@ -1129,16 +1721,16 @@ async function acquireLock(filePath: string, options: FileLockOptions = {}): Pro
 		for (let attempt = 0; ; attempt++) {
 			if (attempt > 0 && deadline !== undefined && performance.now() >= deadline) break;
 			await settleTransition(lockPath, opts.staleMs);
-			const lease = (await tryAcquireLock(lockPath)) ?? (await reapStaleAndAcquire(lockPath, opts));
+			const lease =
+				(await tryAcquireLock(lockPath, options.publishUnder)) ??
+				(await reapStaleAndAcquire(lockPath, opts, options.publishUnder));
 			if (lease !== null) {
 				turn.phase = "holding";
 				return async () => {
 					turn.phase = "releasing";
-					try {
-						await releaseLock(lockPath, lease);
-					} finally {
-						complete();
-					}
+					const fenced = startFencedRelease(lockPath, lease, complete);
+					turn.release = fenced.trace;
+					await fenced.callerDone;
 				};
 			}
 			if (deadline === undefined) {
@@ -1233,14 +1825,52 @@ export async function tryWithFileLock<T>(
 ): Promise<TryFileLockResult<T>> {
 	const opts = validateOptions(options);
 	const lockPath = getLockPath(filePath);
+	const existingTurn = inProcessTurns.get(lockPath)?.active;
+	if (existingTurn?.phase === "holding" || existingTurn?.phase === "releasing") {
+		return { acquired: false };
+	}
 	for (let attempt = 0; attempt < 2; attempt++) {
 		await settleTransition(lockPath, opts.staleMs);
-		const lease = await tryAcquireLock(lockPath);
+		const lease = await tryAcquireLock(lockPath, options.publishUnder);
 		if (lease !== null) {
+			let queue = inProcessTurns.get(lockPath);
+			if (queue === undefined) {
+				queue = { tail: Promise.resolve(), progress: Promise.withResolvers<void>() };
+				inProcessTurns.set(lockPath, queue);
+			}
+			const turnQueue = queue;
+			const previous = turnQueue.tail;
+			const { promise: turnDone, resolve: finishTurn } = Promise.withResolvers<void>();
+			const tail = previous.then(() => turnDone);
+			const turn: ActiveTurn = {
+				context: options.queueContext,
+				startedAt: performance.now(),
+				phase: "holding",
+				reportedStall: false,
+			};
+			const handedTurn = turnQueue.active === undefined;
+			if (handedTurn) turnQueue.active = turn;
+			turnQueue.tail = tail;
+			void tail.then(() => {
+				if (turnQueue.tail === tail && inProcessTurns.get(lockPath) === turnQueue) {
+					inProcessTurns.delete(lockPath);
+				}
+			});
+			const complete = () => {
+				finishTurn();
+				if (!handedTurn || turnQueue.active !== turn) return;
+				turnQueue.active = undefined;
+				const progressed = turnQueue.progress;
+				turnQueue.progress = Promise.withResolvers<void>();
+				progressed.resolve();
+			};
 			try {
 				return { acquired: true, value: await fn() };
 			} finally {
-				await releaseLock(lockPath, lease);
+				turn.phase = "releasing";
+				const fenced = startFencedRelease(lockPath, lease, complete);
+				turn.release = fenced.trace;
+				await fenced.callerDone;
 			}
 		}
 		const observation = await inspectLockDirectory(lockPath);
@@ -1266,6 +1896,7 @@ export function withFileLockSync<T>(filePath: string, fn: () => T, options: File
 
 /** Test-only handles for lifecycle and bounded-read contract tests. */
 export const __internalsForTesting = {
+	RELEASE_STEPS,
 	tryAcquireLock,
 	releaseLock,
 	readLockInfo,

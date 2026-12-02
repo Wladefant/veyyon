@@ -469,7 +469,7 @@ Gate scripts (defined in the root `package.json`; run the narrowest one that cov
 
 |Command|What it does|
 |---|---|
-|`bun run check`|Type check TS **and** Rust in parallel (`check:ts` + `check:rs`). The release preflight runs this.|
+|`bun run check`|Type check TS **and** Rust in parallel (`check:ts` + `check:rs`). Release preflight runs this except on Windows outside CI, where it runs `check:ts` and leaves Rust checks to release CI.|
 |`bun run check:rs` / `lint:rs`|`cargo fmt --check` and `cargo clippy --workspace --all-targets -D warnings`. `--all-targets` makes these compile tests and benches too; without it a test file that does not build passes both gates and fails later in `test:rs`.|
 |`bun run check:ts`|Workspace `tsc --noEmit` across every package. Runs no Biome despite the name.|
 |`bun run check:tools`|`biome check`: formatting, import order, and error-level lint rules. CI gate.|
@@ -770,5 +770,6 @@ Shared policy: section 14 of [the default policy](https://github.com/Wladefant/s
 
 Newest first. One `When X, do Y` line per operator correction, at most 20. The same mistake twice means rewrite the line, not add one. Over 20: merge duplicates, drop outdated lines, show the operator.
 
+- When a session sits in compaction more than 10 min while its lanes are healthy, do try lane-preserving cancellation and retry immediately, and investigate https://github.com/Wladefant/veyyon/issues/1225 in parallel. Check the effect on active lanes before any restart.
 - When accounts.loadBalancing is true, pin explicit account choice to the current session only instead of persisting machine-wide, and state this session only in UI and command text.
 - When a release needs CI, do enable the workflows only for that run and disable them right after

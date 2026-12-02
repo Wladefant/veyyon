@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Time-filtered stats seek to the selected date range before grouping requests by model or folder, instead of scanning all history.
+
 ## [1.8.0] - 2026-11-05
 
 ### Changed

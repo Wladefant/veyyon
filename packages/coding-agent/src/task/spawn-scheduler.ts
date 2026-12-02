@@ -159,6 +159,7 @@ function mergeInlinePayloads(
 	const usageTotals = emptyUsage();
 	let hasUsage = false;
 	let cancelledBeforeStart = 0;
+	let hasError = false;
 	let projectAgentsDir: string | null = null;
 	for (let position = 0; position < spawns.length; position++) {
 		const payload = payloads[position];
@@ -169,10 +170,15 @@ function mergeInlinePayloads(
 			continue;
 		}
 		projectAgentsDir ??= payload.details?.projectAgentsDir ?? null;
+		const spawnResults = payload.details?.results;
+		// The batch summary classifies child outcomes, including cancellation. A refusal
+		// has no child results to classify, so preserve its error flag separately.
+		if (payload.isError === true && !spawnResults?.length) hasError = true;
 		const text = payload.content.find(part => part.type === "text")?.text;
 		if (text) contentParts.push(text);
-		hasUsage =
-			appendSpawnResults(results, usageTotals, outputPaths, payload.details?.results ?? [], index) || hasUsage;
+		if (spawnResults) {
+			hasUsage = appendSpawnResults(results, usageTotals, outputPaths, spawnResults, index) || hasUsage;
+		}
 	}
 	return {
 		contentParts,
@@ -180,7 +186,7 @@ function mergeInlinePayloads(
 		usage: hasUsage ? usageTotals : undefined,
 		outputPaths: outputPaths.length > 0 ? outputPaths : undefined,
 		projectAgentsDir,
-		hasError: payloads.some(payload => payload?.isError === true),
+		hasError,
 		cancelledBeforeStart,
 	};
 }
@@ -398,6 +404,17 @@ function reportStartedJobs(
 	};
 }
 
+/** Record every finished permit wait, even if the spawn never reaches the executor. */
+function logPermitWait(
+	toolCallId: string,
+	index: number,
+	detached: boolean,
+	outcome: "admitted" | "cancelled",
+	waitMs: number,
+): void {
+	logger.info("agent permit wait", { toolCallId, index, detached, outcome, waitMs: Math.round(waitMs) });
+}
+
 /**
  * Runs the spawns of a `task` call, each once the spawn semaphore admits it.
  *
@@ -523,10 +540,16 @@ export class SpawnScheduler {
 
 	/** Run one spawn inline once the semaphore admits it, stamping the wait for the launch-timing log. */
 	async #runAdmitted(request: Omit<SpawnRequest, "launchTiming">): Promise<AgentToolResult<TaskToolDetails>> {
-		const invokedAt = Date.now();
-		await this.#semaphore().acquire(request.signal, request.params.priority);
-		const acquiredAt = Date.now();
+		const invokedAt = performance.now();
 		try {
+			await this.#semaphore().acquire(request.signal, request.params.priority);
+		} catch (error) {
+			logPermitWait(request.toolCallId, request.index, false, "cancelled", performance.now() - invokedAt);
+			throw error;
+		}
+		const acquiredAt = performance.now();
+		try {
+			logPermitWait(request.toolCallId, request.index, false, "admitted", acquiredAt - invokedAt);
 			return await runSpawn(this.#session, this.#parentApprovalBypassed, {
 				...request,
 				launchTiming: { invokedAt, acquiredAt },
@@ -651,17 +674,22 @@ export class SpawnScheduler {
 	 */
 	async #admitJob(
 		signal: AbortSignal,
+		toolCallId: string,
 		progress: AgentProgress,
 		batch: BackgroundBatch,
 		priority?: SpawnPriority,
-	): Promise<void> {
+	): Promise<NonNullable<SpawnRequest["launchTiming"]>> {
+		const invokedAt = performance.now();
 		const admitted = await this.#semaphore()
 			.acquire(signal, priority)
 			.then(
 				() => true,
 				() => false,
 			);
-		if (admitted && !signal.aborted) return;
+		const acquiredAt = performance.now();
+		const willRun = admitted && !signal.aborted;
+		logPermitWait(toolCallId, progress.index, true, willRun ? "admitted" : "cancelled", acquiredAt - invokedAt);
+		if (willRun) return { invokedAt, acquiredAt };
 		if (admitted) this.#release();
 		progress.status = "aborted";
 		batch.settle(true);
@@ -680,20 +708,22 @@ export class SpawnScheduler {
 		params: TaskParams,
 	): string {
 		const { agentId, progress } = spawn;
+		const ownerId = this.#session.getAgentId?.() ?? undefined;
+		const ownerScope = (this.#session.agentRegistry ?? AgentRegistry.global()).scopeOf(ownerId);
 		return options.manager.register(
 			"task", // not-a-tool-name: async job kind
 			agentId,
-			async ({ signal, reportProgress, markRunning }) => {
+			async ({ signal, reportProgress, markRunning, setStartupPhase }) => {
 				const startedAt = Date.now();
 				let admitted = false;
 				let settled = false;
 				try {
-					await this.#admitJob(signal, progress, batch, params.priority);
+					const launchTiming = await this.#admitJob(signal, call.toolCallId, progress, batch, params.priority);
 					admitted = true;
-					const acquiredAt = Date.now();
 					markRunning();
-					progress.status = "running";
-					await reportProgress(`Running background task ${agentId}...`);
+					setStartupPhase("prepare-spawn");
+					progress.startupPhase = "prepare-spawn";
+					void reportProgress(`Starting background task ${agentId}...`);
 					const result = await runSpawn(this.#session, this.#parentApprovalBypassed, {
 						toolCallId: call.toolCallId,
 						grantRootSessionId: call.grantRootSessionId,
@@ -702,7 +732,18 @@ export class SpawnScheduler {
 						preAllocatedId: agentId,
 						index: spawn.index,
 						detached: true,
-						launchTiming: { invokedAt: startedAt, acquiredAt },
+						launchTiming,
+						onStartupPhase: phase => {
+							if (signal.aborted) return;
+							setStartupPhase(phase);
+							progress.startupPhase = phase;
+							if (phase === "ready") progress.status = "running";
+							void reportProgress(
+								phase === "ready"
+									? `Running background task ${agentId}...`
+									: `Starting background task ${agentId}: ${phase}.`,
+							);
+						},
 					});
 					const single = result.details?.results[0];
 					const failed = settleJobProgress(progress, single, startedAt);
@@ -742,7 +783,8 @@ export class SpawnScheduler {
 				id: agentId,
 				agentId,
 				queued: true,
-				ownerId: this.#session.getAgentId?.() ?? undefined,
+				ownerId,
+				ownerScope,
 				toolCallId: call.toolCallId,
 				onProgress: text => {
 					call.onUpdate?.({ content: [{ type: "text", text }], details: batch.details() });

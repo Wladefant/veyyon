@@ -214,61 +214,61 @@ interface GrantRequest {
 	reject(error: unknown): void;
 }
 
-interface NativeOwnerRequest {
-	name: string;
-	resolve(handle: FileLockHandle): void;
-	reject(error: unknown): void;
+interface NativeOwnerBatch {
+	gate: Promise<FileLockHandle>;
+	directory?: Promise<fs.BigIntStats | undefined>;
+	released: PromiseWithResolvers<void>;
+	pending: number;
 }
 
-// Only opens awaiting the same gate acquisition share a batch. Arrivals during
-// publication take a new turn, so a queued move does not wait for a growing batch.
-const pendingNativeOwnerBatches = new Map<string, NativeOwnerRequest[]>();
+// Only ready publications awaiting the same gate acquisition share a batch.
+// Arrivals during publication take a new turn and do not delay a queued move.
+const pendingNativeOwnerBatches = new Map<string, NativeOwnerBatch>();
 
-function reserveNativeOwner(transcript: string): Promise<FileLockHandle> {
-	const directory = path.dirname(transcript);
-	const { promise, resolve, reject } = Promise.withResolvers<FileLockHandle>();
-	const request = { name: path.basename(transcript), resolve, reject };
-	const pending = pendingNativeOwnerBatches.get(directory);
-	if (pending) {
-		pending.push(request);
-	} else {
-		const batch = [request];
+async function publishNativeOwner<T>(
+	directory: string,
+	expected: fs.BigIntStats,
+	publish: () => Promise<T>,
+): Promise<T> {
+	let batch = pendingNativeOwnerBatches.get(directory);
+	if (!batch) {
+		const gate = acquireFileLock(nativeRelocationGate(directory), NATIVE_OPEN_GATE_OPTIONS).finally(() => {
+			pendingNativeOwnerBatches.delete(directory);
+		});
+		batch = { gate, released: Promise.withResolvers<void>(), pending: 0 };
 		pendingNativeOwnerBatches.set(directory, batch);
-		void publishNativeOwners(directory, batch);
 	}
-	return promise;
-}
-
-async function publishNativeOwners(directory: string, batch: NativeOwnerRequest[]): Promise<void> {
-	let outcomes: PromiseSettledResult<FileLockHandle>[] | undefined;
+	batch.pending++;
+	let gate: FileLockHandle | undefined;
 	try {
-		const gate = await acquireFileLock(nativeRelocationGate(directory), NATIVE_OPEN_GATE_OPTIONS);
-		pendingNativeOwnerBatches.delete(directory);
-		try {
-			// Publish under the same gate that protects a move's owner scan and rename.
-			const owners = nativeOwnerDirectory(directory);
-			await fs.promises.mkdir(owners, { recursive: true });
-			outcomes = await Promise.allSettled(
-				batch.map(({ name }) => acquireFileLock(path.join(owners, name), NATIVE_OWNER_LOCK_OPTIONS)),
-			);
-		} finally {
-			await gate.release();
+		gate = await batch.gate;
+		// A move can replace the artifact directory while the sibling owner directory stays in place.
+		// Check the live directory once under the gate, against each opener's pre-sync snapshot.
+		batch.directory ??= fs.promises.lstat(directory, { bigint: true }).catch(error => {
+			if (!isEnoent(error)) throw error;
+			return undefined;
+		});
+		const current = await batch.directory;
+		if (
+			!current?.isDirectory() ||
+			current.dev !== expected.dev ||
+			current.ino !== expected.ino ||
+			current.birthtimeNs !== expected.birthtimeNs
+		) {
+			throw new Error("Cannot open native transcript: artifact directory changed before owner publication");
 		}
-	} catch (error) {
-		if (pendingNativeOwnerBatches.get(directory) === batch) pendingNativeOwnerBatches.delete(directory);
-		if (outcomes) {
-			// If returning the gate failed, no caller received these leases.
-			await Promise.allSettled(
-				outcomes.flatMap(result => (result.status === "fulfilled" ? [result.value.release()] : [])),
-			);
+		return await publish();
+	} finally {
+		if (--batch.pending === 0) {
+			try {
+				await gate?.release();
+				batch.released.resolve();
+			} catch (error) {
+				batch.released.reject(error);
+			}
 		}
-		for (const request of batch) request.reject(error);
-		return;
-	}
-	for (const [index, result] of outcomes.entries()) {
-		const request = batch[index]!;
-		if (result.status === "fulfilled") request.resolve(result.value);
-		else request.reject(result.reason);
+		// The opener cannot load or write its transcript before the batch returns the gate.
+		await batch.released.promise;
 	}
 }
 
@@ -2549,6 +2549,16 @@ export class SessionManager {
 			operatorNotices: this.#operatorNotices,
 			coolCompactedHistory: true,
 		});
+		// A draft can have a planned path before it is written. Reloading that path must not
+		// materialize a different transcript that cannot be rolled back to the draft's identity.
+		if (
+			resolvedSessionFile === this.#sessionFile &&
+			loaded.entries.length === 0 &&
+			!this.#shouldHaveSessionFile() &&
+			this.#storage.existsStateSync(resolvedSessionFile) === "absent"
+		) {
+			return;
+		}
 		await this.#switchToLoadedFile(resolvedSessionFile, loaded);
 	}
 
@@ -4414,29 +4424,75 @@ export class SessionManager {
 			}
 		}
 		if (accepted.length === 0) return;
-		this.#receiptLines = nextLines;
-		this.#grants = nextGrants;
+		const appendedLines = nextLines.slice(previousLines.length).map(line => `${line}\n`);
 		this.#forceFileCreation = true;
+		// Appending avoids relocating every entry when the receipt list, stored at the file head, grows.
+		// Fence synchronous appends until the receipt and every entry accumulated behind it are durable.
+		let appendAttempted = false;
+		this.#atomicRewriteFenceEpoch = epoch;
 		try {
-			// The file backend waits for the replacement to be durable before we acknowledge the receipt.
-			await this.#rewriteAtomically(this.#entries.length);
+			await this.#scheduleDiskWork(async () => {
+				await this.#closeWriterHandle();
+				const append = async () => {
+					const published = this.#publishedFileState;
+					if (
+						!published ||
+						!this.#fileIsCurrent ||
+						this.#rewriteRequired ||
+						!this.#fileIsExactlyAsPublished()
+					) {
+						throw new Error("Cannot append a launch grant to a changed session journal");
+					}
+					if (this.#diskEpoch !== epoch || this.#sessionFile !== sessionFile || this.#sessionId !== rootId) {
+						throw new Error("Root session changed before recording launch grants");
+					}
+					this.#receiptLines = nextLines;
+					this.#grants = nextGrants;
+					this.#forceFileCreation = true;
+					let entryCount = published.lines?.entryOffsets.length ?? published.ownedIds?.size ?? 0;
+					const writer = this.#appendWriter();
+					appendAttempted = true;
+					for (const line of appendedLines) {
+						await writer.append(line);
+						published.size += Buffer.byteLength(line, "utf8");
+					}
+					for (; entryCount < this.#entries.length; entryCount++) {
+						const entry = this.#entries[entryCount]!;
+						const line = this.#lineFor(entry);
+						await writer.append(line);
+						this.#notePublishedAppend(entry, line);
+					}
+					await writer.sync();
+				};
+				if (this.#storage.withJournalLock) await this.#storage.withJournalLock(sessionFile, append);
+				else await append();
+				if (this.#diskEpoch !== epoch || this.#sessionFile !== sessionFile || this.#sessionId !== rootId) {
+					throw new Error("Root session changed before launch grant publication completed");
+				}
+				this.#atomicRewriteDirty = false;
+				this.#rewriteRequired = this.#firstUpdatedEntry !== Number.POSITIVE_INFINITY;
+				this.#fileIsCurrent = !this.#rewriteRequired;
+			});
 			if (
 				this.#diskEpoch !== epoch ||
 				this.#sessionFile !== sessionFile ||
 				this.#sessionId !== rootId ||
-				this.#grantsAmbiguous !== undefined ||
-				!this.#fileIsCurrent ||
-				this.#rewriteRequired
+				this.#grantsAmbiguous !== undefined
 			) {
 				throw new Error("Subagent launch grant was not published to the session journal");
 			}
 			for (const request of accepted) request.resolve();
 		} catch (error) {
-			if (this.#sessionFile === sessionFile && this.#sessionId === rootId) {
+			if (appendAttempted) this.#grantsAmbiguous = "a launch grant append may not have reached durable storage";
+			if (!appendAttempted && this.#sessionFile === sessionFile && this.#sessionId === rootId) {
 				this.#receiptLines = previousLines;
 				this.#grants = previousGrants;
 			}
+			this.#rewriteRequired = true;
+			this.#fileIsCurrent = false;
 			throw error;
+		} finally {
+			if (this.#atomicRewriteFenceEpoch === epoch) this.#atomicRewriteFenceEpoch = null;
 		}
 	}
 
@@ -5051,7 +5107,16 @@ export class SessionManager {
 			if (isEnoent(error)) return path.join(await fs.promises.realpath(parent), path.basename(resolved));
 			throw error;
 		});
-		const handle = await reserveNativeOwner(transcript);
+		const directory = path.dirname(transcript);
+		const expectedDirectory = await fs.promises.lstat(directory, { bigint: true });
+		const owners = nativeOwnerDirectory(directory);
+		await fs.promises.mkdir(owners, { recursive: true });
+		// Stage and sync each candidate independently. A move scans only published
+		// leases and their transitions, and publication still takes the move gate.
+		const handle = await acquireFileLock(path.join(owners, path.basename(transcript)), {
+			...NATIVE_OWNER_LOCK_OPTIONS,
+			publishUnder: publish => publishNativeOwner(directory, expectedDirectory, publish),
+		});
 		try {
 			if (options.requireNew && storage.existsStateSync(transcript) !== "absent") {
 				throw new Error("A new launch grant requires a fresh child transcript");

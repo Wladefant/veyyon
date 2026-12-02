@@ -21,11 +21,8 @@
  * them. The `never` row asserts the primary is NOT suppressed while the session
  * stays away from it, so the row can only pass because of the policy.
  *
- * Both models are real bedrock catalog entries: the chain is resolved through
- * the registry, so a scenario cannot invent a candidate the product would skip.
- * A 1ms cooldown comes from a `retry-after-ms` hint the production parser reads
- * out of the provider's own error text, so the expiry is causal and nothing here
- * sleeps or reads a clock.
+ * Both models are real catalog entries. The fake clock crosses the five-minute
+ * cooldown without sleeping.
  *
  * NOT asserted: cross-provider chains and `provider/*` wildcard entries. The
  * simulation holds one credential and one API by construction, so a second
@@ -43,7 +40,7 @@
  * burning-sequence row stops terminating at all (it dies on the per-test budget
  * rather than on an assertion). That is the ping-pong the guard exists to stop.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { createSimulation, type Simulation } from "./harness";
 
 /** Two real bedrock catalog ids, so the chain resolves through the registry. */
@@ -53,20 +50,15 @@ const PRIMARY_SELECTOR = `amazon-bedrock/${PRIMARY}`;
 const FALLBACK_SELECTOR = `amazon-bedrock/${FALLBACK}`;
 const CHAIN = { [PRIMARY_SELECTOR]: [FALLBACK_SELECTOR] };
 
-/**
- * A retryable provider failure. The `retry-after-ms` hint is what the production
- * parser reads to size the primary's cooldown, so the 1ms spelling is an expired
- * suppression by the time the next turn starts, and the bare spelling leaves the
- * cooldown live for the server-error backoff.
- */
-const EXPIRED_COOLDOWN_ERROR = "500 Internal Server Error from bedrock (retry-after-ms: 1)";
-const LIVE_COOLDOWN_ERROR = "500 Internal Server Error from bedrock";
+// A throttle, not an exhausted quota or a network outage with primary retries.
+const THROTTLE_ERROR = "429 Too Many Requests";
 
 let sim: Simulation | undefined;
 
 afterEach(async () => {
 	await sim?.dispose();
 	sim = undefined;
+	vi.restoreAllMocks();
 });
 
 interface FallbackRun {
@@ -76,7 +68,7 @@ interface FallbackRun {
 	readonly applied: string[];
 	/** `selector@role` for every model change the transcript recorded. */
 	readonly changes: string[];
-	readonly primarySuppressed: boolean;
+	readonly primaryGloballySuppressed: boolean;
 	readonly modelNow: string | undefined;
 }
 
@@ -87,11 +79,13 @@ interface FallbackRun {
  */
 async function runFallback(options: {
 	revertPolicy: "cooldown-expiry" | "never";
-	failWith: string;
+	cooldownExpired?: boolean;
 	prompts: readonly string[];
 	failEveryRequest?: boolean;
 }): Promise<FallbackRun> {
 	const served: string[] = [];
+	let now = Date.now();
+	vi.spyOn(Date, "now").mockImplementation(() => now);
 	sim = await createSimulation({
 		modelId: PRIMARY,
 		settings: {
@@ -101,14 +95,16 @@ async function runFallback(options: {
 		script: turn => {
 			served.push(`${turn.call}:${turn.model.id}`);
 			if (options.failEveryRequest || turn.call === 1) {
-				turn.fail(options.failWith);
+				if (turn.call === 2) now += 300_000;
+				turn.fail(THROTTLE_ERROR);
 				return;
 			}
 			turn.text(`answer ${turn.call}`);
 			turn.finish();
 		},
 	});
-	for (const prompt of options.prompts) {
+	for (const [index, prompt] of options.prompts.entries()) {
+		if (index === 1 && options.cooldownExpired) now += 300_000;
 		await sim.session.prompt(prompt);
 	}
 	return {
@@ -121,7 +117,7 @@ async function runFallback(options: {
 				const change = entry as { model?: string; role?: string };
 				return `${change.model ?? "none"}@${change.role ?? "none"}`;
 			}),
-		primarySuppressed: sim.modelRegistry.isSelectorSuppressed(PRIMARY_SELECTOR),
+		primaryGloballySuppressed: sim.modelRegistry.isSelectorSuppressed(PRIMARY_SELECTOR),
 		modelNow: sim.session.model?.id,
 	};
 }
@@ -130,7 +126,7 @@ describe("a retry fallback chain moves the turn and the cooldown decides the way
 	it("finishes the failing turn on the next model in the chain", async () => {
 		const run = await runFallback({
 			revertPolicy: "cooldown-expiry",
-			failWith: EXPIRED_COOLDOWN_ERROR,
+			cooldownExpired: true,
 			prompts: ["one"],
 		});
 
@@ -149,30 +145,28 @@ describe("a retry fallback chain moves the turn and the cooldown decides the way
 	it("returns to the primary on the next turn once the cooldown has expired", async () => {
 		const run = await runFallback({
 			revertPolicy: "cooldown-expiry",
-			failWith: EXPIRED_COOLDOWN_ERROR,
+			cooldownExpired: true,
 			prompts: ["one", "two"],
 		});
 
 		expect(run.served).toEqual([`1:${PRIMARY}`, `2:${FALLBACK}`, `3:${PRIMARY}`]);
 		expect(run.applied.length).toBe(1);
 		expect(run.changes).toEqual([`${FALLBACK_SELECTOR}@fallback`, `${PRIMARY_SELECTOR}@fallback`]);
-		expect(run.primarySuppressed).toBe(false);
+		expect(run.primaryGloballySuppressed).toBe(false);
 		expect(run.modelNow).toBe(PRIMARY);
 	});
 
 	it("stays on the fallback under the same policy while the primary's cooldown is live", async () => {
 		const run = await runFallback({
 			revertPolicy: "cooldown-expiry",
-			failWith: LIVE_COOLDOWN_ERROR,
 			prompts: ["one", "two"],
 		});
 
-		// Same policy as the row above, and the opposite outcome: the turn boundary
-		// is not what brings the primary back, the expiry is. The provider named no
-		// retry-after here, so the primary carries the server-error backoff and the
-		// next turn is still the fallback's.
+		// The turn boundary alone does not restore the primary.
 		expect(run.served).toEqual([`1:${PRIMARY}`, `2:${FALLBACK}`, `3:${FALLBACK}`]);
-		expect(run.primarySuppressed).toBe(true);
+		// A non-UsageLimit cooldown is session-local (325d903f), so the global registry must not hold the primary.
+		// The routing above is the proof that the cooldown held.
+		expect(run.primaryGloballySuppressed).toBe(false);
 		expect(run.changes).toEqual([`${FALLBACK_SELECTOR}@fallback`]);
 		expect(run.modelNow).toBe(FALLBACK);
 	});
@@ -180,7 +174,7 @@ describe("a retry fallback chain moves the turn and the cooldown decides the way
 	it("keeps the fallback for the rest of the session when the operator says never", async () => {
 		const run = await runFallback({
 			revertPolicy: "never",
-			failWith: EXPIRED_COOLDOWN_ERROR,
+			cooldownExpired: true,
 			prompts: ["one", "two", "three"],
 		});
 
@@ -188,7 +182,7 @@ describe("a retry fallback chain moves the turn and the cooldown decides the way
 		// Nothing is holding the primary back except the policy: its cooldown has
 		// expired, so a build that ignored the setting would have returned to it on
 		// the second turn.
-		expect(run.primarySuppressed).toBe(false);
+		expect(run.primaryGloballySuppressed).toBe(false);
 		expect(run.applied.length).toBe(1);
 		expect(run.changes).toEqual([`${FALLBACK_SELECTOR}@fallback`]);
 		expect(run.modelNow).toBe(FALLBACK);
@@ -197,7 +191,6 @@ describe("a retry fallback chain moves the turn and the cooldown decides the way
 	it("never hands the turn back while one retry sequence is still burning", async () => {
 		const run = await runFallback({
 			revertPolicy: "cooldown-expiry",
-			failWith: EXPIRED_COOLDOWN_ERROR,
 			prompts: ["one"],
 			failEveryRequest: true,
 		});
