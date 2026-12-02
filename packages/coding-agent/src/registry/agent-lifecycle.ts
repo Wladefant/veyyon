@@ -199,8 +199,9 @@ export class AgentLifecycleManager {
 
 	readonly #registry: AgentRegistry;
 	readonly #adopted = new Map<string, AdoptedAgent>();
-	/** Ids whose session is being disposed by {@link park} right now. */
-	readonly #parking = new Set<string>();
+	/** Latest park per ID. A replacement queues behind an older close, but owns its own park. */
+	readonly #parking = new Map<string, { ref: AgentRef; session: AgentSession; done: Promise<void> }>();
+	readonly #disposingForPark = new Set<AgentSession>();
 	/** Ids whose stalled outcome is currently being persisted by {@link prune} or {@link cleanupParkedOrphans}. */
 	readonly #stalling = new Set<string>();
 	/** In-flight revives, so concurrent {@link ensureLive} calls coalesce. */
@@ -294,9 +295,9 @@ export class AgentLifecycleManager {
 		return this.#adopted.has(id);
 	}
 
-	/** True while {@link park} is disposing this agent's session (lets dispose hooks distinguish park from teardown). */
-	isParking(id: string): boolean {
-		return this.#parking.has(id);
+	/** Lets a session's disposal hook distinguish parking from teardown. */
+	isParking(session: AgentSession): boolean {
+		return this.#disposingForPark.has(session);
 	}
 
 	/**
@@ -340,7 +341,6 @@ export class AgentLifecycleManager {
 	 */
 	async park(id: string): Promise<void> {
 		const adopted = this.#adopted.get(id);
-		if (!adopted || this.#parking.has(id)) return;
 		const ref = this.#registry.get(id);
 		const session = ref?.status === "idle" ? ref.session : null;
 		// Parkability is decided BEFORE the deadline is touched. Disarming first meant
@@ -349,16 +349,30 @@ export class AgentLifecycleManager {
 		// `parked` is a stable state, so no later `status_changed` would ever re-derive
 		// one: the agent stayed listed forever. The disarm belongs to the park that
 		// actually happens.
-		if (!ref || !session) return;
+		if (!adopted || !ref || !session) return;
+		const previous = this.#parking.get(id);
+		if (previous?.ref === ref && previous.session === session) return previous.done;
 		disarm(adopted);
 		this.#scheduleNext();
 		// A pinned agent is on screen. The deadline stays disarmed; the unpin re-arms
 		// it, so the park is deferred rather than lost.
 		if (this.#pinned.has(id)) return;
 
-		this.#parking.add(id);
+		const { promise: done, resolve } = Promise.withResolvers<void>();
+		const pending = { ref, session, done };
+		this.#parking.set(id, pending);
 		let parked = false;
 		try {
+			if (previous) {
+				await previous.done;
+				if (
+					this.#registry.get(id) !== ref ||
+					ref.session !== session ||
+					ref.status !== "idle" ||
+					this.#pinned.has(id)
+				)
+					return;
+			}
 			try {
 				await session.sessionManager.flush();
 			} catch (error) {
@@ -371,24 +385,34 @@ export class AgentLifecycleManager {
 			// A follow-up may have started, or a screen attached, while the durable
 			// flush was in flight. Re-check identity, status and pin before closing any
 			// live resources.
-			const current = this.#registry.get(id);
-			if (current?.status !== "idle" || current.session !== session || this.#pinned.has(id)) return;
+			if (
+				this.#registry.get(id) !== ref ||
+				ref.session !== session ||
+				ref.status !== "idle" ||
+				this.#pinned.has(id)
+			)
+				return;
+			this.#disposingForPark.add(session);
 			try {
 				await session.dispose();
 			} catch (error) {
 				logger.warn("AgentLifecycleManager.park: session dispose failed", { id, error: errorMessage(error) });
+			} finally {
+				this.#disposingForPark.delete(session);
 			}
+			if (this.#registry.get(id) !== ref || ref.session !== session) return;
 			this.#registry.detachSession(id);
 			this.#registry.setStatus(id, "parked");
 			parked = true;
 		} finally {
-			this.#parking.delete(id);
+			if (this.#parking.get(id) === pending) this.#parking.delete(id);
 			if (!parked) {
 				const current = this.#registry.get(id);
 				const currentAdoption = this.#adopted.get(id);
 				if (
-					current?.status === "idle" &&
-					current.session &&
+					current === ref &&
+					ref.status === "idle" &&
+					ref.session === session &&
 					currentAdoption &&
 					currentAdoption.idleTtlMs > 0 &&
 					!this.#pinned.has(id)
@@ -399,6 +423,7 @@ export class AgentLifecycleManager {
 					arm(currentAdoption, Date.now() + currentAdoption.idleTtlMs, "park");
 				}
 			}
+			resolve();
 			this.#scheduleNext();
 		}
 	}
@@ -543,7 +568,7 @@ export class AgentLifecycleManager {
 				ref.status !== "parked" ||
 				!ref.parentId ||
 				this.#registry.get(ref.parentId) ||
-				this.#parking.has(ref.id) ||
+				this.#parking.get(ref.id)?.ref === ref ||
 				this.#revivals.has(ref.id) ||
 				this.#stalling.has(ref.id)
 			) {
@@ -568,7 +593,7 @@ export class AgentLifecycleManager {
 			if (
 				current !== ref ||
 				current.status !== "parked" ||
-				this.#parking.has(ref.id) ||
+				this.#parking.get(ref.id)?.ref === ref ||
 				this.#revivals.has(ref.id) ||
 				this.#registry.get(ref.parentId)
 			) {
@@ -618,7 +643,7 @@ export class AgentLifecycleManager {
 				this.#disposed ||
 				this.#registry.get(ref.id) !== ref ||
 				ref.status !== "parked" ||
-				this.#parking.has(ref.id) ||
+				this.#parking.get(ref.id)?.ref === ref ||
 				this.#revivals.has(ref.id)
 			) {
 				return undefined;
@@ -751,7 +776,7 @@ export class AgentLifecycleManager {
 		const ref = this.#registry.get(id);
 		const reviving = this.#revivals.has(id);
 		const stalling = this.#stalling.has(id);
-		if (ref?.status !== "parked" || reviving || stalling || this.#parking.has(id)) {
+		if (ref?.status !== "parked" || reviving || stalling || this.#parking.get(id)?.ref === ref) {
 			const adopted = this.#adopted.get(id);
 			if (adopted) {
 				if (reviving || stalling) arm(adopted, Date.now() + REVIVE_RECHECK_MS, "prune");
@@ -781,11 +806,23 @@ export class AgentLifecycleManager {
 				return;
 			}
 			const current = this.#registry.get(id);
-			if (current !== ref || current.status !== "parked" || this.#revivals.has(id) || this.#parking.has(id)) return;
+			if (
+				current !== ref ||
+				current.status !== "parked" ||
+				this.#revivals.has(id) ||
+				this.#parking.get(id)?.ref === ref
+			)
+				return;
 			this.#registry.recordTerminalOutcome(id, outcome, outcome === "stalled" ? reason : undefined);
 		}
 		const current = this.#registry.get(id);
-		if (current !== ref || current.status !== "parked" || this.#revivals.has(id) || this.#parking.has(id)) return;
+		if (
+			current !== ref ||
+			current.status !== "parked" ||
+			this.#revivals.has(id) ||
+			this.#parking.get(id)?.ref === ref
+		)
+			return;
 		await this.release(id);
 	}
 

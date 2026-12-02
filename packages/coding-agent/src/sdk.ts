@@ -642,7 +642,7 @@ class SessionStartup {
 	#unregisterUnlessParked(): void {
 		const id = this.#identity.id;
 		if (this.#agentRegistry.get(id)?.status === "parked") return;
-		if (AgentLifecycleManager.global().isParking(id)) return;
+		if (this.#session && AgentLifecycleManager.global().isParking(this.#session)) return;
 		this.#agentRegistry.unregister(id);
 		if (this.#isSpawned) this.#scopedAsyncJobManager?.markOwnerDisposed(id);
 	}
