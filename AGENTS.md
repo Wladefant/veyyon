@@ -469,7 +469,7 @@ Gate scripts (defined in the root `package.json`; run the narrowest one that cov
 
 |Command|What it does|
 |---|---|
-|`bun run check`|Type check TS **and** Rust in parallel (`check:ts` + `check:rs`). The release preflight runs this.|
+|`bun run check`|Type check TS **and** Rust in parallel (`check:ts` + `check:rs`). Release preflight runs this except on Windows outside CI, where it runs `check:ts` and leaves Rust checks to release CI.|
 |`bun run check:rs` / `lint:rs`|`cargo fmt --check` and `cargo clippy --workspace --all-targets -D warnings`. `--all-targets` makes these compile tests and benches too; without it a test file that does not build passes both gates and fails later in `test:rs`.|
 |`bun run check:ts`|Workspace `tsc --noEmit` across every package. Runs no Biome despite the name.|
 |`bun run check:tools`|`biome check`: formatting, import order, and error-level lint rules. CI gate.|
@@ -490,6 +490,20 @@ Commit conventions:
 - No AI or assistant attribution trailers. Commit as the configured git user.
 - The release commit's subject is exactly `chore: bump version to vX.Y.Z`. `checks.yml` keys its
   changelog exemption off that prefix. `scripts/release-cut.ts` writes it; never hand-craft it.
+
+## Benchmarks
+
+Follow the global `Benchmarks` rules on every task. Keep existing CI and QA gates untouched (`checks.yml`, `ci.yml`, `proof/record.sh`).
+
+1. Select one repo-specific observable metric before changing files (for example, failing-to-passing test count, `bun run check` pass/fail, ANSI/render byte delta, or token/latency delta).
+2. Pin the authorized base (`origin/main` SHA) or an immutable read-only reference (`origin/main` file, `tests/fixtures/` corpus, or `proof/captures/x11/before/` arm) and set the pass threshold up front.
+3. Run only a focused before/after check for deterministic work (affected `bun test <file>` or `proof/record.sh --pair proof/scenes/<name>.sh`) and a check against the pinned reference for read-only work. Do not run a synthetic or blanket suite.
+4. For speed, cost, or quality comparisons, complete and freeze a `benchmark-checklist` Loop Card before editing and include `Benchmark receipt: <HTTPS evidence URL>` in the PR done report.
+5. Record the exact command, base and head SHAs (or served identity), observed result, verdict, and raw evidence link in the existing handoff.
+
+Examples:
+- **Correctness (deterministic):** Pin `origin/main` SHA, run the focused failing test first (`bun test packages/coding-agent/test/<case>.test.ts`), apply the fix, re-run the same test, and record the base/head SHAs, counts, verdict, and CI run URL.
+- **Measured improvement (speed, cost, or quality):** Freeze a `benchmark-checklist` Loop Card against `origin/main` before editing, run `tests/evals/suites/typescript-edit/argot-bench.ts` with encoding off vs on under a fixed model and corpus, keep the change only if net tokens beat the predeclared threshold without correctness regression, and post `Benchmark receipt: <HTTPS evidence URL>` in the PR done report.
 
 ## Harness tuning
 
@@ -770,5 +784,6 @@ Shared policy: section 14 of [the default policy](https://github.com/Wladefant/s
 
 Newest first. One `When X, do Y` line per operator correction, at most 20. The same mistake twice means rewrite the line, not add one. Over 20: merge duplicates, drop outdated lines, show the operator.
 
+- When a session sits in compaction more than 10 min while its lanes are healthy, do try lane-preserving cancellation and retry immediately, and investigate https://github.com/Wladefant/veyyon/issues/1225 in parallel. Check the effect on active lanes before any restart.
 - When accounts.loadBalancing is true, pin explicit account choice to the current session only instead of persisting machine-wide, and state this session only in UI and command text.
 - When a release needs CI, do enable the workflows only for that run and disable them right after

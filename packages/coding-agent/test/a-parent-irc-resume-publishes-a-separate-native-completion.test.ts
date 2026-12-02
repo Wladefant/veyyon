@@ -13,6 +13,7 @@ import { createMockModel, type MockResponse } from "@veyyon/ai/providers/mock";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { withJournalLock } from "@veyyon/kernel/session/session-storage";
 import { TempDir } from "@veyyon/utils";
+import { enterIsolatedConfigRoot } from "../../utils/test/helpers/isolated-config-root";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import { AgentProtocolHandler } from "../src/internal-urls/agent-protocol";
@@ -22,7 +23,7 @@ import { AgentSession } from "../src/session/agent-session";
 import { convertToLlm } from "../src/session/messages";
 import { IrcContinuationOutbox } from "../src/session/runtime/irc-inbox";
 import { IrcBus } from "../src/task/irc-bus";
-import * as laneAdmission from "../src/task/lane-admission";
+import { reserveNativeLane } from "../src/task/native-lane-capacity";
 import { renderAgentUserPrompt } from "../src/task/spawn-run";
 import type { ToolSession } from "../src/tools";
 import { YieldTool } from "../src/tools/agent/yield";
@@ -44,6 +45,132 @@ function yielded(value: string): MockResponse {
 		content: [{ type: "toolCall", id: `yield-${value}`, name: "yield", arguments: { result: { data: { value } } } }],
 		stopReason: "toolUse",
 	};
+}
+function yieldedResult(data: Record<string, unknown>): MockResponse {
+	return {
+		content: [
+			{ type: "toolCall", id: "final-yield", name: "yield", arguments: { type: "result", result: { data } } },
+		],
+		stopReason: "toolUse",
+	};
+}
+function parentContinuations(store: SessionManager) {
+	return store
+		.getEntries()
+		.flatMap(entry => (entry.type === "custom_message" && entry.customType === "task:continuation" ? [entry] : []));
+}
+function expectPersistedUnfinishedYield(
+	store: SessionManager,
+	parentStore: SessionManager,
+	phaseId: string,
+	toolCallId: string,
+): void {
+	expect(
+		store
+			.getEntries()
+			.some(
+				entry =>
+					entry.type === "message" &&
+					entry.message.role === "toolResult" &&
+					entry.message.toolName === "yield" &&
+					entry.message.toolCallId === toolCallId &&
+					!entry.message.isError,
+			),
+	).toBe(true);
+	expect(new IrcContinuationOutbox(store).unfinishedPhases().map(entry => entry.phaseId)).toContain(phaseId);
+	expect(parentContinuations(parentStore)).toHaveLength(0);
+}
+function createGatedStepTool() {
+	const toolEntered = Promise.withResolvers<void>();
+	const toolRelease = Promise.withResolvers<void>();
+	const stepTool: AgentTool = {
+		name: "step_tool",
+		label: "Step Tool",
+		description: "Nonterminal step tool",
+		parameters: z.object({}),
+		execute: async () => {
+			toolEntered.resolve();
+			await toolRelease.promise;
+			return { content: [{ type: "text", text: "stepped" }], details: {} };
+		},
+	};
+	return { stepTool, toolEntered, toolRelease };
+}
+async function seedRetainedUnrelatedTurn(options?: { incrementalSection?: { label: string; data: unknown } }) {
+	AgentRegistry.resetGlobalForTests();
+	IrcBus.resetGlobalForTests();
+	const parent = await session("owner", [{ content: ["Fresh result"], stopReason: "stop" }]);
+	const worker = await session("worker", [{ content: ["Unrelated final text"], stopReason: "stop" }]);
+	const registry = AgentRegistry.global();
+	registry.register({ id: "owner", displayName: "Owner", kind: "main", scope: "test", session: parent.instance });
+	registry.register({
+		id: "worker",
+		displayName: "Worker",
+		kind: "sub",
+		parentId: "owner",
+		scope: "test",
+		session: worker.instance,
+	});
+	const oldPhase = {
+		role: "custom" as const,
+		customType: "irc:incoming",
+		content: "Older phase A",
+		display: true,
+		timestamp: 1000,
+		attribution: "agent" as const,
+		details: { id: "resume-A", from: "owner", source: "agent", relation: "parent" },
+	};
+	new IrcContinuationOutbox(worker.store).begin("resume-A", oldPhase);
+	worker.store.appendCustomMessageEntry(
+		oldPhase.customType,
+		oldPhase.content,
+		oldPhase.display,
+		oldPhase.details,
+		oldPhase.attribution,
+	);
+	if (options?.incrementalSection) {
+		const { label, data } = options.incrementalSection;
+		const toolCallId = "yield-section-A";
+		worker.store.appendMessage({
+			role: "assistant",
+			content: [
+				{
+					type: "toolCall",
+					id: toolCallId,
+					name: "yield",
+					arguments: { type: [label], result: { data } },
+				},
+			],
+			api: worker.mock.api,
+			provider: worker.mock.provider,
+			model: worker.mock.id,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 1001,
+		});
+		worker.store.appendMessage({
+			role: "toolResult",
+			toolCallId,
+			toolName: "yield",
+			content: [{ type: "text", text: "Recorded section" }],
+			details: { status: "success", type: [label], data },
+			isError: false,
+			timestamp: 1002,
+		});
+	}
+	await worker.store.ensureOnDisk();
+	await worker.store.sync();
+	await worker.instance.prompt("Independent user request");
+	await worker.instance.waitForIdle();
+	await worker.instance.dispose();
+	return { parent, registry, oldPhase, journal: worker.store.getSessionFile()! };
 }
 async function session(
 	id: string,
@@ -90,101 +217,63 @@ async function session(
 
 describe("native retained child resume", () => {
 	for (const turnFails of [false, true]) {
-		it(`publishes a release reconciliation error once ${turnFails ? "after a failed prompt" : "after terminal yield"}`, async () => {
-			const parent = await session("owner", [{ content: ["Release failure received"], stopReason: "stop" }]);
-			const child = await session("worker", [yielded("B")], undefined, [], "sub");
-			if (turnFails) {
-				vi.spyOn(child.instance.agent, "prompt").mockRejectedValue(new Error("worker prompt also failed"));
-			}
-			const release = vi.fn(async () => {
-				throw new Error("lane release reconciliation required");
-			});
-			vi.spyOn(laneAdmission, "acquireSubagentHostLane").mockResolvedValue({
-				slotId: "worker-slot",
-				leaseToken: "worker-lease",
-				release,
-			});
-			const registry = AgentRegistry.global();
-			registry.register({
-				id: "owner",
-				displayName: "Owner",
-				kind: "main",
-				scope: "test",
-				session: parent.instance,
-			});
-			registry.register({
-				id: "worker",
-				displayName: "Worker",
-				kind: "sub",
-				parentId: "owner",
-				scope: "test",
-				session: child.instance,
-			});
-			await child.instance.deliverIrcMessage({
-				id: "release-reconciliation",
-				from: "owner",
-				to: "worker",
-				body: "Return a result.",
-				ts: Date.now(),
-			});
-			await child.instance.waitForIdle();
-			await parent.instance.waitForIdle();
-			await child.instance.replayIrcContinuations();
+		it(`settles a retained child ${turnFails ? "after a failed prompt" : "after terminal yield"} without the legacy ledger`, async () => {
+			const isolated = enterIsolatedConfigRoot("native-irc-wake", { defaultProfile: true });
+			try {
+				const runDir = path.join(isolated.root, "run");
+				await fs.mkdir(runDir, { recursive: true });
+				await fs.writeFile(path.join(runDir, "lane-admission.json"), "invalid legacy ledger");
+				const parent = await session("owner", [{ content: ["Child result received"], stopReason: "stop" }]);
+				const child = await session("worker", [yielded("B")], undefined, [], "sub");
+				if (turnFails) {
+					spyOn(child.instance.agent, "prompt").mockRejectedValue(new Error("worker prompt failed"));
+				}
+				const registry = AgentRegistry.global();
+				registry.register({
+					id: "owner",
+					displayName: "Owner",
+					kind: "main",
+					scope: "test",
+					session: parent.instance,
+				});
+				registry.register({
+					id: "worker",
+					displayName: "Worker",
+					kind: "sub",
+					parentId: "owner",
+					scope: "test",
+					session: child.instance,
+				});
+				await child.instance.deliverIrcMessage({
+					id: "ledger-independent-wake",
+					from: "owner",
+					to: "worker",
+					body: "Return a result.",
+					ts: Date.now(),
+				});
+				await child.instance.waitForIdle();
+				await parent.instance.waitForIdle();
+				await child.instance.replayIrcContinuations();
 
-			const completions = parent.store
-				.getEntries()
-				.filter(entry => entry.type === "custom_message" && entry.customType === "task:continuation");
-			expect(completions).toHaveLength(1);
-			const [completion] = completions;
-			const content = completion?.type === "custom_message" ? completion.content : undefined;
-			expect(content).toContain("lane release reconciliation required");
-			expect(content).toContain('"source":"harness"');
-			if (turnFails) expect(content).toContain("worker prompt also failed");
-			expect(release).toHaveBeenCalledTimes(1);
+				const completions = parent.store
+					.getEntries()
+					.filter(entry => entry.type === "custom_message" && entry.customType === "task:continuation");
+				expect(completions).toHaveLength(1);
+				const [completion] = completions;
+				const content = completion?.type === "custom_message" ? completion.content : undefined;
+				if (turnFails) {
+					expect(content).toContain("worker prompt failed");
+					expect(content).toContain('"source":"harness"');
+				} else {
+					expect(content).toContain('"value":"B"');
+				}
+				expect(await fs.readdir(runDir)).toEqual(["lane-admission.json"]);
+				expect(await fs.readFile(path.join(runDir, "lane-admission.json"), "utf8")).toBe("invalid legacy ledger");
+			} finally {
+				isolated.restore();
+			}
 		});
 	}
-
-	it("surfaces release reconciliation failure when a native wake is cancelled during admission", async () => {
-		const child = await session("worker", [], undefined, [], "sub");
-		const parent = await session("owner", []);
-		const registry = AgentRegistry.global();
-		registry.register({ id: "owner", displayName: "Owner", kind: "main", scope: "test", session: parent.instance });
-		registry.register({
-			id: "worker",
-			displayName: "Worker",
-			kind: "sub",
-			parentId: "owner",
-			scope: "test",
-			session: child.instance,
-		});
-		const entered = Promise.withResolvers<AbortSignal>();
-		const admitted = Promise.withResolvers<laneAdmission.NativeHostLaneLease>();
-		vi.spyOn(laneAdmission, "acquireSubagentHostLane").mockImplementation(({ signal }) => {
-			entered.resolve(signal!);
-			return admitted.promise;
-		});
-		const releaseFailure = new Error("lane release reconciliation required after cancellation");
-		const release = vi.fn(async () => {
-			throw releaseFailure;
-		});
-		await child.instance.deliverIrcMessage({
-			id: "cancelled-wake",
-			from: "owner",
-			to: "worker",
-			body: "Wake before cancellation.",
-			ts: Date.now(),
-		});
-		const signal = await entered.promise;
-		const idle = child.instance.waitForIdle();
-		void idle.catch(() => {});
-		await setImmediate();
-		child.instance.beginDispose();
-		admitted.resolve({ slotId: "worker-slot", leaseToken: "worker-lease", release });
-		expect(signal.aborted).toBe(true);
-		await expect(idle).rejects.toBe(releaseFailure);
-		expect(child.mock.calls).toHaveLength(0);
-		expect(release).toHaveBeenCalledTimes(1);
-	});
 
 	it("recovers an acknowledged receipt before provider input and consumes its root phase once", async () => {
 		const root = await session("root", []);
@@ -352,7 +441,12 @@ describe("native retained child resume", () => {
 		const completion = completions[0]!;
 		if (completion.type !== "custom_message") throw new Error("Expected native completion");
 		expect(completion.attribution).toBe("agent");
-		expect(completion.details).toMatchObject({ from: "worker", source: "agent", phaseId: "resume-phase-two" });
+		expect(completion.details).toMatchObject({
+			from: "worker",
+			source: "agent",
+			phaseId: "resume-phase-two",
+			resultSource: "agent",
+		});
 		expect(completion.content).toContain('"value":"B"');
 		const handle = Reflect.get(completion.details!, "handle") as string;
 		expect(handle).toStartWith("agent://worker.phase-");
@@ -959,6 +1053,18 @@ describe("native retained child resume", () => {
 			name: "a phase without a native yield",
 			response: { content: ["Stopped without yielding"], stopReason: "stop" } as MockResponse,
 			source: "harness",
+			expected: {
+				error: "Phase ended without a terminal yield",
+				status: "no_yield",
+				output: "Stopped without yielding",
+				source: "harness",
+			},
+		},
+		{
+			name: "an interrupted phase with partial text",
+			response: { content: ["Partial work"], stopReason: "aborted" } as MockResponse,
+			source: "harness",
+			expected: { error: "Phase ended without a terminal yield", source: "harness" },
 		},
 		{
 			name: "an agent's explicit refusal",
@@ -974,8 +1080,9 @@ describe("native retained child resume", () => {
 				stopReason: "toolUse",
 			} as MockResponse,
 			source: "agent",
+			expected: { error: "Declined within the safety boundary", source: "agent" },
 		},
-	])("keeps the real source for $name, without inventing a human stop", async ({ response, source }) => {
+	])("keeps the real source for $name, without inventing a human stop", async ({ response, source, expected }) => {
 		AgentRegistry.resetGlobalForTests();
 		IrcBus.resetGlobalForTests();
 		const parent = await session("owner", [{ content: ["Result received"], stopReason: "stop" }]);
@@ -1005,8 +1112,375 @@ describe("native retained child resume", () => {
 			.find(entry => entry.type === "custom_message" && entry.customType === "task:continuation");
 		if (completion?.type !== "custom_message") throw new Error("Expected native phase completion");
 		expect(completion.details).toMatchObject({ resultSource: source });
-		expect(completion.content).toContain(`"source":"${source}"`);
+		expect(completion.content).toContain(JSON.stringify(expected));
 		expect(child.instance.agent.state.systemPrompt).toEqual(["Operator: production writes are forbidden."]);
+	});
+
+	it.each([
+		["admitted", "parent"],
+		["refused", "parent"],
+		["aborted", "parent"],
+		["admitted", "user-text"],
+		["admitted", "user-yield"],
+	] as const)("retained input waits for admission: %s after %s", async (admission, interruption) => {
+		AgentRegistry.resetGlobalForTests();
+		IrcBus.resetGlobalForTests();
+		const parent = await session("owner", [{ content: ["Fresh result"], stopReason: "stop" }]);
+		const worker = await session("worker", [
+			interruption === "user-yield"
+				? yielded("Unrelated private result")
+				: { content: ["Unrelated final text"], stopReason: "stop" },
+		]);
+		const registry = AgentRegistry.global();
+		registry.register({ id: "owner", displayName: "Owner", kind: "main", scope: "test", session: parent.instance });
+		registry.register({
+			id: "worker",
+			displayName: "Worker",
+			kind: "sub",
+			parentId: "owner",
+			scope: "test",
+			session: worker.instance,
+		});
+
+		const oldPhase = {
+			role: "custom" as const,
+			customType: "irc:incoming",
+			content: "Older phase A",
+			display: true,
+			timestamp: 1000,
+			attribution: "agent" as const,
+			details: { id: "resume-A", from: "owner", source: "agent", relation: "parent" },
+		};
+		new IrcContinuationOutbox(worker.store).begin("resume-A", oldPhase);
+		worker.store.appendCustomMessageEntry(
+			oldPhase.customType,
+			oldPhase.content,
+			oldPhase.display,
+			oldPhase.details,
+			oldPhase.attribution,
+		);
+		await worker.store.ensureOnDisk();
+		await worker.store.sync();
+
+		if (interruption !== "parent") {
+			await worker.instance.prompt("Independent user request");
+		} else {
+			await worker.instance.sendCustomMessage(
+				{
+					...oldPhase,
+					content: "Unrelated phase",
+					details: { ...oldPhase.details, id: "unrelated" },
+				},
+				{ triggerTurn: true },
+			);
+		}
+		await worker.instance.waitForIdle();
+
+		await worker.instance.dispose();
+		const journal = worker.store.getSessionFile()!;
+		if (admission !== "admitted") {
+			const abandonedStore = await SessionManager.open(journal);
+			const abandoned = await session("worker", [], abandonedStore, [], "sub");
+			registry.attachSession("worker", abandoned.instance, journal);
+			const messages = abandoned.instance.agent.state.messages.slice();
+			const journalBefore = await fs.readFile(journal, "utf8");
+			const slots: Array<() => void> = [];
+			try {
+				if (admission === "refused") {
+					for (let index = 0; index < 100; index++) {
+						slots.push(reserveNativeLane(`holder-${index}`, journal));
+					}
+				} else {
+					abandoned.instance.beginDispose();
+				}
+				await abandoned.instance.replayIrcContinuations();
+				await abandoned.instance.waitForIdle();
+			} finally {
+				for (const release of slots) release();
+			}
+			expect(abandoned.mock.calls).toHaveLength(0);
+			expect(await fs.readFile(journal, "utf8")).toBe(journalBefore);
+			expect(abandoned.instance.agent.state.messages).toEqual(messages);
+			await abandoned.instance.dispose();
+		}
+
+		const reopened = await SessionManager.open(journal);
+		const recovered = await session("worker", [yielded("B")], reopened);
+		registry.attachSession("worker", recovered.instance, reopened.getSessionFile()!);
+
+		await recovered.instance.replayIrcContinuations();
+		await recovered.instance.waitForIdle();
+		await parent.instance.waitForIdle();
+
+		const completions = parent.store
+			.getEntries()
+			.flatMap(entry =>
+				entry.type === "custom_message" && entry.customType === "task:continuation" ? [entry] : [],
+			);
+		expect(completions).toHaveLength(1);
+		expect(completions[0]?.content).toContain('"value":"B"');
+		expect(recovered.mock.calls).toHaveLength(1);
+		expect(recovered.mock.calls[0]?.context.messages.at(-1)).toMatchObject({
+			role: "developer",
+			attribution: "agent",
+			content: [{ type: "text", text: oldPhase.content }],
+		});
+		expect(
+			reopened
+				.getEntries()
+				.filter(
+					entry =>
+						entry.type === "custom_message" &&
+						entry.customType === "irc:incoming" &&
+						Reflect.get(entry.details ?? {}, "id") === oldPhase.details.id,
+				),
+		).toHaveLength(1);
+	});
+
+	it("stops live wake result ownership before an ordinary queued user follow-up", async () => {
+		AgentRegistry.resetGlobalForTests();
+		IrcBus.resetGlobalForTests();
+		const parent = await session("owner", [{ content: ["Phase A completion received"], stopReason: "stop" }]);
+		const { stepTool, toolEntered, toolRelease } = createGatedStepTool();
+		const worker = await session(
+			"worker",
+			[
+				{
+					content: [{ type: "toolCall", id: "call-step", name: "step_tool", arguments: {} }],
+					stopReason: "toolUse",
+				},
+				{ content: ["Phase A clean stop"], stopReason: "stop" },
+				{ content: ["Follow-up clean stop"], stopReason: "stop" },
+			],
+			undefined,
+			[stepTool],
+			"sub",
+		);
+		const registry = AgentRegistry.global();
+		registry.register({ id: "owner", displayName: "Owner", kind: "main", scope: "test", session: parent.instance });
+		registry.register({
+			id: "worker",
+			displayName: "Worker",
+			kind: "sub",
+			parentId: "owner",
+			scope: "test",
+			session: worker.instance,
+		});
+
+		try {
+			await worker.instance.deliverIrcMessage({
+				id: "phase-A",
+				from: "owner",
+				to: "worker",
+				body: "Run phase A.",
+				ts: Date.now(),
+			});
+			await toolEntered.promise;
+			await worker.instance.followUp("Ordinary queued follow-up");
+			toolRelease.resolve();
+			await worker.instance.waitForIdle();
+			await parent.instance.waitForIdle();
+		} finally {
+			toolRelease.resolve();
+		}
+
+		expect(
+			worker.mock.calls.some(call =>
+				call.context.messages.some(message =>
+					JSON.stringify(message.content).includes("Ordinary queued follow-up"),
+				),
+			),
+		).toBe(true);
+		expect(
+			worker.store
+				.getEntries()
+				.some(
+					entry =>
+						entry.type === "message" &&
+						entry.message.role === "assistant" &&
+						JSON.stringify(entry.message.content).includes("Follow-up clean stop"),
+				),
+		).toBe(true);
+
+		const completions = parentContinuations(parent.store);
+		expect(completions).toHaveLength(1);
+		expect(completions[0]?.details).toMatchObject({ resultSource: "harness", phaseId: "phase-A" });
+		expect(completions[0]?.content).toContain('"status":"no_yield"');
+		expect(completions[0]?.content).toContain("Phase A clean stop");
+		expect(completions[0]?.content).not.toContain("Follow-up clean stop");
+	});
+
+	it("aborts during durable attempt sync without provider call, completion, or context reorder and recovers on retry", async () => {
+		const { parent, registry, journal } = await seedRetainedUnrelatedTurn();
+		const firstReopened = await SessionManager.open(journal);
+		const firstRecovered = await session("worker", [yielded("B")], firstReopened, [], "sub");
+		registry.attachSession("worker", firstRecovered.instance, journal);
+
+		const before = firstRecovered.instance.agent.state.messages.slice();
+		const attemptSyncStarted = Promise.withResolvers<void>();
+		const attemptSyncGate = Promise.withResolvers<void>();
+		const originalSync = firstReopened.sync.bind(firstReopened);
+		let interceptedAttemptSync = false;
+		const syncSpy = spyOn(firstReopened, "sync").mockImplementation(async () => {
+			const hasAttemptMarker = firstReopened
+				.getEntries()
+				.some(
+					entry =>
+						entry.type === "custom" &&
+						entry.customType === "irc:continuation-attempt" &&
+						Reflect.get(entry.data ?? {}, "phaseId") === "resume-A",
+				);
+			if (!interceptedAttemptSync && hasAttemptMarker) {
+				interceptedAttemptSync = true;
+				attemptSyncStarted.resolve();
+				await attemptSyncGate.promise;
+			}
+			return originalSync();
+		});
+
+		try {
+			const replayPromise = firstRecovered.instance.replayIrcContinuations();
+			await attemptSyncStarted.promise;
+			await firstRecovered.instance.abort();
+			attemptSyncGate.resolve();
+			await replayPromise;
+			await firstRecovered.instance.waitForIdle();
+		} finally {
+			attemptSyncGate.resolve();
+			syncSpy.mockRestore();
+		}
+
+		expect(firstRecovered.mock.calls).toHaveLength(0);
+		expect(parentContinuations(parent.store)).toHaveLength(0);
+		expect(firstRecovered.instance.agent.state.messages).toEqual(before);
+		expect(await fs.readFile(journal, "utf8")).toContain('"customType":"irc:continuation-attempt"');
+		expect(new IrcContinuationOutbox(firstReopened).unfinishedPhases().map(entry => entry.phaseId)).toEqual([
+			"resume-A",
+		]);
+
+		await firstRecovered.instance.replayIrcContinuations();
+		await firstRecovered.instance.waitForIdle();
+		await parent.instance.waitForIdle();
+
+		expect(firstRecovered.mock.calls).toHaveLength(1);
+		const completions = parentContinuations(parent.store);
+		expect(completions).toHaveLength(1);
+		expect(completions[0]?.content).toContain('"value":"B"');
+	});
+
+	it.each(["live", "crash"] as const)(
+		"preserves previously persisted incremental sections across %s retry and second reopen",
+		async branch => {
+			const { parent, registry, journal } = await seedRetainedUnrelatedTurn({
+				incrementalSection: { label: "section", data: "A-section" },
+			});
+			const firstReopened = await SessionManager.open(journal);
+			const firstRecovered = await session("worker", [yieldedResult({ summary: "B" })], firstReopened, [], "sub");
+			registry.attachSession("worker", firstRecovered.instance, journal);
+
+			if (branch === "live") {
+				await firstRecovered.instance.replayIrcContinuations();
+				await firstRecovered.instance.waitForIdle();
+				await parent.instance.waitForIdle();
+			} else {
+				// Interrupt at the result write, after the provider's terminal yield has entered the transcript.
+				const completeSpy = spyOn(IrcContinuationOutbox.prototype, "complete").mockRejectedValue(
+					new Error("simulated crash before publishing the result"),
+				);
+				try {
+					await firstRecovered.instance.replayIrcContinuations();
+					await firstRecovered.instance.waitForIdle();
+					await firstReopened.sync();
+					expectPersistedUnfinishedYield(firstReopened, parent.store, "resume-A", "final-yield");
+				} finally {
+					// Do not leave two managers writing the same transcript.
+					completeSpy.mockRestore();
+					await firstRecovered.instance.dispose();
+				}
+
+				const secondReopened = await SessionManager.open(journal);
+				const secondRecovered = await session("worker", [], secondReopened);
+				registry.attachSession("worker", secondRecovered.instance, journal);
+				await secondRecovered.instance.replayIrcContinuations();
+				await secondRecovered.instance.waitForIdle();
+				await parent.instance.waitForIdle();
+				expect(secondRecovered.mock.calls).toHaveLength(0);
+			}
+
+			const completions = parentContinuations(parent.store);
+			expect(completions).toHaveLength(1);
+			expect(completions[0]?.content).toContain('"section":"A-section"');
+			expect(completions[0]?.content).toContain('"summary":"B"');
+		},
+	);
+
+	it("a mid-turn steer within a phase does not cross the phase boundary on reopen", async () => {
+		AgentRegistry.resetGlobalForTests();
+		IrcBus.resetGlobalForTests();
+		const parent = await session("owner", [{ content: ["Steered result received"], stopReason: "stop" }]);
+		const { stepTool, toolEntered, toolRelease } = createGatedStepTool();
+		const worker = await session(
+			"worker",
+			[
+				{
+					content: [{ type: "toolCall", id: "call-step", name: "step_tool", arguments: {} }],
+					stopReason: "toolUse",
+				},
+				yielded("B-brief"),
+			],
+			undefined,
+			[stepTool],
+			"sub",
+		);
+		const registry = AgentRegistry.global();
+		registry.register({ id: "owner", displayName: "Owner", kind: "main", scope: "test", session: parent.instance });
+		registry.register({
+			id: "worker",
+			displayName: "Worker",
+			kind: "sub",
+			parentId: "owner",
+			scope: "test",
+			session: worker.instance,
+		});
+
+		const completeSpy = spyOn(IrcContinuationOutbox.prototype, "complete").mockImplementation(async () => {
+			// Stop the old session before it can reclaim the unpublished phase.
+			worker.instance.beginDispose();
+			throw new Error("simulated crash before publishing the result");
+		});
+
+		try {
+			await worker.instance.deliverIrcMessage({
+				id: "steer-A",
+				from: "owner",
+				to: "worker",
+				body: "Run phase A.",
+				ts: Date.now(),
+			});
+			await toolEntered.promise;
+			await worker.instance.steer("Keep this result brief");
+			toolRelease.resolve();
+			await worker.instance.waitForIdle();
+			await worker.store.sync();
+			expectPersistedUnfinishedYield(worker.store, parent.store, "steer-A", "yield-B-brief");
+		} finally {
+			toolRelease.resolve();
+			await worker.instance.waitForIdle();
+			completeSpy.mockRestore();
+			await worker.instance.dispose();
+		}
+		const journal = worker.store.getSessionFile()!;
+		const reopened = await SessionManager.open(journal);
+		const recovered = await session("worker", [], reopened);
+		registry.attachSession("worker", recovered.instance, journal);
+		await recovered.instance.replayIrcContinuations();
+		await recovered.instance.waitForIdle();
+		await parent.instance.waitForIdle();
+
+		expect(recovered.mock.calls).toHaveLength(0);
+		const completions = parentContinuations(parent.store);
+		expect(completions).toHaveLength(1);
+		expect(completions[0]?.content).toContain('"value":"B-brief"');
 	});
 
 	it("does not create a turn or completion when replaying an already delivered parent message missing a continuation phase", async () => {

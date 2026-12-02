@@ -17,36 +17,27 @@
  */
 
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
-import { disposeOwnedResources } from "@veyyon/kernel/session/owned-resources";
-import { ToolAbortError } from "@veyyon/coding-agent/tools/core/tool-errors";
-import { Settings } from "@veyyon/coding-agent/config/settings";
 import type { ToolSession } from "@veyyon/coding-agent/sdk";
+import { ToolAbortError } from "@veyyon/coding-agent/tools/core/tool-errors";
+import { BrowserTool } from "@veyyon/coding-agent/tools/web/browser";
 import type { CmuxKind } from "@veyyon/coding-agent/tools/web/browser/cmux/rpc";
 import { CmuxSocketClient } from "@veyyon/coding-agent/tools/web/browser/cmux/socket-client";
-import { BrowserTool } from "@veyyon/coding-agent/tools/web/browser";
-import {
-	acquireBrowser,
-	getBrowsersMapForTest,
-	type PuppeteerBrowserHandle,
-	releaseBrowser,
-} from "@veyyon/coding-agent/tools/web/browser/registry";
+import { acquireBrowser, getBrowsersMapForTest, releaseBrowser } from "@veyyon/coding-agent/tools/web/browser/registry";
 import {
 	acquireTab,
 	getTabsMapForTest,
 	releaseTab,
 	releaseTabsForOwner,
-	type TabSession,
 } from "@veyyon/coding-agent/tools/web/browser/tab-supervisor";
+import { disposeOwnedResources } from "@veyyon/kernel/session/owned-resources";
+import { makeToolSessionAt } from "../helpers/tool-session";
 
 function makeToolSession(sessionId?: string): ToolSession {
-	return {
-		cwd: "/tmp/test",
+	return makeToolSessionAt("/tmp/test", {
 		hasUI: true,
-		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
-		getSessionId: () => sessionId,
-		settings: Settings.isolated(),
-	} as unknown as ToolSession;
+		getSessionId: () => sessionId ?? null,
+	});
 }
 
 function makeKind(socketSuffix: string): CmuxKind {
@@ -254,9 +245,9 @@ describe("browser lifecycle — session-scoped teardown reaps owned tabs", () =>
 		const owned = await acquireTab("deny-tab", browser, { timeoutMs: 1_000, ownerSessionId: "session-A" });
 		const callsBefore = request.mock.calls.length;
 
-		await expect(
-			acquireTab("deny-tab", browser, { timeoutMs: 1_000, ownerSessionId: "session-B" }),
-		).rejects.toThrow(/another session/);
+		await expect(acquireTab("deny-tab", browser, { timeoutMs: 1_000, ownerSessionId: "session-B" })).rejects.toThrow(
+			/another session/,
+		);
 		// A changed dialog policy takes the replacement path, which releases the tab; it must be refused first.
 		await expect(
 			acquireTab("deny-tab", browser, { timeoutMs: 1_000, dialogs: "accept", ownerSessionId: "session-B" }),

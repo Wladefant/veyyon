@@ -23,6 +23,7 @@ import {
 	resolveOutputSinkArtifactMaxBytes,
 	resolveOutputSinkWindow,
 } from "../tools/core/output-meta";
+import { resolveAttestedBashCaller } from "../tools/shell/bash-caller-attestation";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP, isEvalTimeoutControlEvent } from "./bridge-timeout";
 import type { JsStatusEvent } from "./js/shared/types";
 import {
@@ -398,14 +399,7 @@ export function formatTimeoutAnnotation(timeoutMs?: number): string {
  * Richer annotation for a kernel-level timeout that distinguishes a killed
  * kernel (state gone, will be recreated) from an interrupted-but-alive kernel.
  */
-export function formatKernelTimeoutAnnotation(
-	timeoutMs: number | undefined,
-	kernelKilled: boolean,
-	cancellationPending = false,
-): string {
-	if (cancellationPending) {
-		return "eval cell cancellation is pending; the request may still be running and may still change kernel state. The kernel remains running.";
-	}
+export function formatKernelTimeoutAnnotation(timeoutMs: number | undefined, kernelKilled: boolean): string {
 	if (kernelKilled) {
 		return "eval cell timed out and the kernel was unresponsive to interrupt; the kernel has been killed and will be recreated on the next call.";
 	}
@@ -418,6 +412,7 @@ export function formatKernelTimeoutAnnotation(
 // ---------------------------------------------------------------------------
 
 export const MANAGED_KERNEL_ENV_KEYS = [
+	"VEYYON_AGENT_ID",
 	"VEYYON_SESSION_FILE",
 	"VEYYON_ARTIFACTS_DIR",
 	"VEYYON_TOOL_BRIDGE_URL",
@@ -428,6 +423,7 @@ export const MANAGED_KERNEL_ENV_KEYS = [
 ] as const;
 
 interface ManagedKernelEnvOptions {
+	toolSession?: ToolSession;
 	sessionFile?: string;
 	artifactsDir?: string;
 	/** The eval session's stable id; the `kv` store keys its file by it, bridge or no bridge. */
@@ -438,9 +434,15 @@ interface ManagedKernelEnvOptions {
 	localRoots?: Record<string, string>;
 }
 
-export function buildManagedKernelEnvPatch(options: ManagedKernelEnvOptions): Record<string, string | null> {
+export function buildManagedKernelEnvPatch(
+	options: ManagedKernelEnvOptions,
+): Record<(typeof MANAGED_KERNEL_ENV_KEYS)[number], string | null> {
 	const localRoots = options.localRoots;
+	const caller =
+		options.sessionFile && options.toolSession ? resolveAttestedBashCaller(options.toolSession) : undefined;
+	const agentId = caller && caller.sessionFile === options.sessionFile ? caller.callerId : null;
 	return {
+		VEYYON_AGENT_ID: agentId,
 		VEYYON_SESSION_FILE: options.sessionFile ?? null,
 		VEYYON_ARTIFACTS_DIR: options.artifactsDir ?? null,
 		VEYYON_TOOL_BRIDGE_URL: options.bridge?.url ?? null,
@@ -505,11 +507,7 @@ export interface ExecuteWithKernelBaseParams<
 	isJulia?: boolean;
 	cancelledErrorClass: CancelledErrorClass;
 	buildKernelEnvPatch: (options: TOptions) => TEnv;
-	formatKernelTimeoutAnnotation: (
-		executionTimeoutMs: number | undefined,
-		kernelKilled: boolean,
-		cancellationPending?: boolean,
-	) => string;
+	formatKernelTimeoutAnnotation: (executionTimeoutMs: number | undefined, kernelKilled: boolean) => string;
 	formatTimeoutAnnotation: (executionTimeoutMs: number | undefined) => string | undefined;
 	/**
 	 * Override how the wall-clock deadline is derived from options. Defaults to
@@ -627,12 +625,12 @@ export async function executeWithKernelBase<
 
 		if (result.cancelled || abortShield.abortRequested) {
 			const timedOut = result.timedOut || abortShield.timedOut;
-			const annotation =
-				timedOut || result.cancellationPending
+			const annotation = result.cancellationPending
+				? `${timedOut ? "eval cell timed out; cancellation" : "eval cell cancellation"} is pending; the request may still be running and may still change kernel state. The kernel remains running.`
+				: timedOut
 					? formatKernelTimeoutAnnotation(
-							timedOut ? (executionTimeoutMs ?? options?.idleTimeoutMs) : undefined,
+							executionTimeoutMs ?? options?.idleTimeoutMs,
 							result.kernelKilled ?? false,
-							result.cancellationPending ?? false,
 						)
 					: undefined;
 			const dumped = await sink.dumpWithArtifactStatus(annotation);
@@ -1172,11 +1170,7 @@ export interface KernelExecutionDriverOptions<
 	/** See `buildEvalSessionKey`: what in a cwd selects the default runtime, when anything does. */
 	resolveDefaultRuntimeScope?: (cwd: string) => string;
 	buildKernelEnvPatch?: (options: TOptions) => Record<string, string | null | undefined>;
-	formatKernelTimeoutAnnotation?: (
-		executionTimeoutMs: number | undefined,
-		kernelKilled: boolean,
-		cancellationPending?: boolean,
-	) => string;
+	formatKernelTimeoutAnnotation?: (executionTimeoutMs: number | undefined, kernelKilled: boolean) => string;
 	formatTimeoutAnnotation?: (executionTimeoutMs: number | undefined) => string | undefined;
 	createCancelledResult?: (timedOut: boolean, timeoutMs?: number) => KernelExecutionResult;
 	resolveDeadlineMs?: (options?: TOptions) => number | undefined;
@@ -1213,7 +1207,7 @@ export function createKernelExecutionDriver<
 			}
 			return await kernelClass.start({
 				cwd,
-				env: buildManagedKernelEnv(options),
+				env: { VEYYON_AGENT_ID: "", ...buildManagedKernelEnv(options) },
 				signal: options.signal,
 				deadlineMs: options.deadlineMs,
 				interpreter: options.interpreter,
@@ -1225,10 +1219,13 @@ export function createKernelExecutionDriver<
 		checkKernelAvailability,
 		resolveInterpreterPath,
 		resolveDefaultRuntimeScope,
-		buildKernelEnvPatch = opts => ({
-			...buildManagedKernelEnvPatch({ ...opts, evalSessionId: opts.sessionId }),
-			...(opts.env ?? {}),
-		}),
+		buildKernelEnvPatch = opts => {
+			const managed = buildManagedKernelEnvPatch({ ...opts, evalSessionId: opts.sessionId });
+			const env = { ...managed, ...opts.env };
+			// Only the runtime can supply an ID, and only for its matching transcript.
+			env.VEYYON_AGENT_ID = env.VEYYON_SESSION_FILE === managed.VEYYON_SESSION_FILE ? managed.VEYYON_AGENT_ID : null;
+			return env;
+		},
 		formatKernelTimeoutAnnotation: formatKernelTimeout = formatKernelTimeoutAnnotation,
 		formatTimeoutAnnotation: formatTimeout = formatTimeoutAnnotation,
 		createCancelledResult = (timedOut, timeoutMs) =>

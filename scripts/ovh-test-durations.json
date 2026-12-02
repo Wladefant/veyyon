@@ -585,7 +585,7 @@
     "packages/coding-agent/test/canonical-tool-views-parity-and-coverage.test.ts": 181.0,
     "packages/coding-agent/test/canonicalize-tool-call-ids.test.ts": 102.0,
     "packages/coding-agent/test/chat-transcript-builder-unifies-persisted-and-live-rendering.test.ts": 249.0,
-    "packages/coding-agent/test/checkpoint-cli.test.ts": 282.0,
+    "packages/coding-agent/test/checkpoint-cli-lease-and-handoff.test.ts": 282.0,
     "packages/coding-agent/test/claude-plugins-flat-mcp-json.test.ts": 133.0,
     "packages/coding-agent/test/cli-advisor-flag.test.ts": 111.0,
     "packages/coding-agent/test/cli-argv-routing.test.ts": 99.0,
@@ -675,7 +675,7 @@
     "packages/coding-agent/test/cli/worktree-unreadable-is-not-orphaned.test.ts": 749.0,
     "packages/coding-agent/test/client-prompts.test.ts": 128.0,
     "packages/coding-agent/test/client-resources.test.ts": 124.0,
-    "packages/coding-agent/test/cloud-checkpoints.test.ts": 285.0,
+    "packages/coding-agent/test/cloud-checkpoint-client-behavior.test.ts": 285.0,
     "packages/coding-agent/test/codex-auto-reset.test.ts": 123.0,
     "packages/coding-agent/test/collab/a-guest-ask-answer-is-what-the-guest-picked-and-typed.test.ts": 209.0,
     "packages/coding-agent/test/collab/a-guest-runs-only-commands-that-exist.test.ts": 153.0,
@@ -1972,7 +1972,7 @@
     "packages/coding-agent/test/multi-file-legacy-pi-extensions.test.ts": 704.0,
     "packages/coding-agent/test/native-control/a-telegram-control-message-reaches-only-an-authenticated-target.test.ts": 115.0,
     "packages/coding-agent/test/native-control/extension-worker-access.test.ts": 135.0,
-    "packages/coding-agent/test/native-recovery.test.ts": 265.0,
+    "packages/coding-agent/test/native-recovery-blob-capture.test.ts": 265.0,
     "packages/coding-agent/test/native-responses-tool-replay.test.ts": 131.0,
     "packages/coding-agent/test/no-message-role-reaches-the-provider-uncounted.test.ts": 149.0,
     "packages/coding-agent/test/no-prompt-grants-the-agent-permission-the-user-did-not-give.test.ts": 132.0,
@@ -2042,7 +2042,7 @@
     "packages/coding-agent/test/prompt-templates.test.ts": 181.0,
     "packages/coding-agent/test/prompts/a-prompt-id-list-is-the-build-it-was-generated-from.test.ts": 125.0,
     "packages/coding-agent/test/provider-context-canonicalizer.test.ts": 120.0,
-    "packages/coding-agent/test/provider-error-reporter.test.ts": 115.0,
+    "packages/coding-agent/test/terminal-provider-error-reporting.test.ts": 115.0,
     "packages/coding-agent/test/provider-qualified-model-resolution.test.ts": 149.0,
     "packages/coding-agent/test/provider-semaphore-deadlock.test.ts": 134.0,
     "packages/coding-agent/test/provider-tool-exclusion-follows-the-current-model.test.ts": 204.0,
@@ -4877,7 +4877,7 @@
       "start_time": "2026-10-27T11:26:40.6267749Z"
     },
     {
-      "file": "packages/coding-agent/test/checkpoint-cli.test.ts",
+      "file": "packages/coding-agent/test/checkpoint-cli-lease-and-handoff.test.ts",
       "duration_ms": 282.0,
       "start_time": "2026-10-27T11:26:40.9528519Z"
     },
@@ -5327,7 +5327,7 @@
       "start_time": "2026-10-27T11:27:14.5208234Z"
     },
     {
-      "file": "packages/coding-agent/test/cloud-checkpoints.test.ts",
+      "file": "packages/coding-agent/test/cloud-checkpoint-client-behavior.test.ts",
       "duration_ms": 285.0,
       "start_time": "2026-10-27T11:27:14.7008536Z"
     },
@@ -11812,7 +11812,7 @@
       "start_time": "2026-10-27T11:37:18.9088532Z"
     },
     {
-      "file": "packages/coding-agent/test/native-recovery.test.ts",
+      "file": "packages/coding-agent/test/native-recovery-blob-capture.test.ts",
       "duration_ms": 265.0,
       "start_time": "2026-10-27T11:37:19.1180637Z"
     },
@@ -12162,7 +12162,7 @@
       "start_time": "2026-10-27T11:37:37.6598338Z"
     },
     {
-      "file": "packages/coding-agent/test/provider-error-reporter.test.ts",
+      "file": "packages/coding-agent/test/terminal-provider-error-reporting.test.ts",
       "duration_ms": 115.0,
       "start_time": "2026-10-27T11:37:37.8588024Z"
     },
