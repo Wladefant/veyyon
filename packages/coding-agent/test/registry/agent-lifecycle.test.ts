@@ -746,6 +746,49 @@ describe("AgentLifecycleManager", () => {
 		expect(replacement.status).toBe("parked");
 	});
 
+	it("keeps a replacement live until its renewed idle deadline after the previous close", async () => {
+		vi.useFakeTimers();
+		const oldDisposing = deferred();
+		const oldGate = deferred();
+		const oldStub = makeSessionStub(() => {
+			oldDisposing.resolve();
+			return oldGate.promise;
+		});
+		registerIdleSub("Race", oldStub.session);
+		lifecycle.adopt("Race", { idleTtlMs: 0 });
+		const oldPark = lifecycle.park("Race");
+		await oldDisposing.promise;
+
+		registry.unregister("Race");
+		const newStub = makeSessionStub();
+		const replacement = registerIdleSub("Race", newStub.session);
+		lifecycle.adopt("Race", { idleTtlMs: TTL });
+
+		try {
+			vi.advanceTimersByTime(TTL);
+			await flushAsync();
+			expect(newStub.disposeCalls()).toBe(0);
+			const unpin = lifecycle.pin("Race");
+			unpin();
+			vi.advanceTimersByTime(TTL / 2);
+		} finally {
+			oldGate.resolve();
+			await oldPark;
+			await flushAsync();
+		}
+
+		vi.advanceTimersByTime(TTL / 2 - 1);
+		await flushAsync();
+		expect(newStub.disposeCalls()).toBe(0);
+		expect(replacement.session).toBe(newStub.session);
+		expect(replacement.status).toBe("idle");
+
+		vi.advanceTimersByTime(1);
+		await flushAsync();
+		expect(newStub.disposeCalls()).toBe(1);
+		expect(replacement.status).toBe("parked");
+	});
+
 	/**
 	 * BUG: `park()` disarmed the deadline and rescheduled BEFORE checking whether the
 	 * agent was parkable at all. Called on an already-parked agent it wiped the armed
