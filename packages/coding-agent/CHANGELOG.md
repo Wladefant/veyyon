@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Read cold session payloads for ACP replay without warming the retained transcript ([Refs #1019](https://github.com/Wladefant/veyyon/issues/1019)).
+- Replay compacted assistant messages and tool results in ACP without warming their stored payloads ([Refs #1019](https://github.com/Wladefant/veyyon/issues/1019)).
 - Resume retained IRC input after an unrelated assistant turn. Report final text with a no-yield status when a phase stops without a terminal yield ([Refs #1159](https://github.com/Wladefant/veyyon/issues/1159)).
 - Keep independent user turns out of live and recovered IRC phase results ([Refs #1159](https://github.com/Wladefant/veyyon/issues/1159)).
 - Stop an interrupted IRC phase retry before it calls the provider ([Refs #1159](https://github.com/Wladefant/veyyon/issues/1159)).

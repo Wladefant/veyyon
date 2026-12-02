@@ -37,6 +37,7 @@ import { coerceServiceTierByFamily, type ServiceTierByFamily } from "@veyyon/ai/
 // the graph of the URL router and the read tool.
 import * as logger from "@veyyon/utils/logger";
 import { isCustomMessageContent, normalizeCustomMessagePayload } from "./custom-message-payload";
+import { readColdMessage } from "./session-cold-payloads";
 import { type CompactionEntry, EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "./session-entries";
 
 export interface SessionContext {
@@ -649,6 +650,22 @@ function withoutDanglingToolCalls(
 	// so the TUI renders a placeholder row instead of silently erasing the turn's activity.
 	if (transcript) (rewritten as AgentMessage & StrippedToolCallsMarker).strippedToolCalls = strippedToolCalls;
 	return rewritten;
+}
+
+/**
+ * Read a transcript built with `keepDanglingToolCalls` one message at a time.
+ * The first pass collects result IDs without reading cold payloads. Filter
+ * assistant content after the one-shot read so the retained entries stay cold.
+ */
+export function* readTranscriptMessagesForReplay(messages: readonly AgentMessage[]): Iterable<AgentMessage> {
+	const resultIds = new Set<string>();
+	for (const message of messages) {
+		if (message.role === "toolResult") resultIds.add(message.toolCallId);
+	}
+	for (const message of messages) {
+		// In transcript mode the turn stays even if all its calls are stripped.
+		yield withoutDanglingToolCalls(readColdMessage(message), resultIds, true)!;
+	}
 }
 
 /**
