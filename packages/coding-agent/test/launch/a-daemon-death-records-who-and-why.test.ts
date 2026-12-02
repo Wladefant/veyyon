@@ -29,6 +29,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Process, ProcessStatus } from "@veyyon/natives";
+import { getProcessStartIdentity } from "@veyyon/utils/process-liveness";
 import { enterIsolatedConfigRoot, type IsolatedConfigRoot } from "../../../utils/test/helpers/isolated-config-root";
 import { createDaemonBrokerClient, type DaemonBrokerClient } from "../../src/launch/client";
 import {
@@ -40,7 +41,13 @@ import {
 	type RetainedDaemonCompletion,
 	readDaemonCompletions,
 } from "../../src/launch/completions";
-import { daemonBrokerEndpoint, daemonBrokerLeasePath, daemonCompletionsPath } from "../../src/launch/paths";
+import {
+	daemonBrokerEndpoint,
+	daemonBrokerLeasePath,
+	daemonCompletionsPath,
+	managedDaemonDir,
+	managedDaemonMetaPath,
+} from "../../src/launch/paths";
 import { registerDaemonProjectPresence } from "../../src/launch/presence";
 import {
 	DAEMON_TERMINATION_OWNERS,
@@ -463,6 +470,85 @@ describe("every termination path records who and why", () => {
 		} finally {
 			if (processExists(daemonPid)) process.kill(daemonPid, "SIGKILL");
 			await shutdownBroker(recovered);
+		}
+	}, 30_000);
+
+	it("does not kill or adopt a live unrelated process when a persisted processIdentity does not match", async () => {
+		const projectDir = await tempDir("veyyon-term-reuse-project-");
+		const runtimeDir = await tempDir("veyyon-term-reuse-runtime-");
+		const decoy = Bun.spawn([process.execPath, "-e", "process.stdin.resume();"], {
+			stdin: "pipe",
+			stdout: "ignore",
+			stderr: "ignore",
+		});
+		try {
+			const decoyIdentity = getProcessStartIdentity(decoy.pid);
+			expect(decoyIdentity).not.toBeNull();
+			const now = Date.now();
+			const nonDetachedDir = managedDaemonDir(runtimeDir, "reused-non-detached");
+			const detachedDir = managedDaemonDir(runtimeDir, "reused-detached");
+			await fs.mkdir(nonDetachedDir, { recursive: true });
+			await fs.mkdir(detachedDir, { recursive: true });
+			await fs.writeFile(
+				managedDaemonMetaPath(nonDetachedDir),
+				JSON.stringify({
+					daemon: {
+						name: "reused-non-detached",
+						id: crypto.randomUUID(),
+						state: "running",
+						pid: decoy.pid,
+						createdAt: now - 2_000,
+						startedAt: now - 1_000,
+						restartCount: 0,
+						outputBytes: 0,
+						persist: false,
+						detached: false,
+					},
+					spec: idleSpec("reused-non-detached", { cwd: projectDir }),
+					processIdentity: `${decoyIdentity}:stale`,
+				}),
+			);
+			await fs.writeFile(
+				managedDaemonMetaPath(detachedDir),
+				JSON.stringify({
+					daemon: {
+						name: "reused-detached",
+						id: crypto.randomUUID(),
+						state: "running",
+						pid: decoy.pid,
+						createdAt: now - 2_000,
+						startedAt: now - 1_000,
+						restartCount: 0,
+						outputBytes: 0,
+						persist: true,
+						detached: true,
+					},
+					spec: idleSpec("reused-detached", { cwd: projectDir, detached: true, persist: true }),
+					processIdentity: `${decoyIdentity}:stale`,
+				}),
+			);
+
+			const recovered = await connect(projectDir, runtimeDir);
+			try {
+				expect(Process.fromPid(decoy.pid)?.status()).toBe(ProcessStatus.Running);
+				const nonDetached = await recovered.request({ op: "describe", name: "reused-non-detached" });
+				if (nonDetached.op !== "describe") throw new Error("unexpected describe result");
+				expect(nonDetached.daemon.state).toBe("failed");
+				expect(nonDetached.daemon.ownershipUncertain).toBeTrue();
+				expect(nonDetached.daemon.terminatedBy).toBe("broker-recovery");
+
+				const detached = await recovered.request({ op: "describe", name: "reused-detached" });
+				if (detached.op !== "describe") throw new Error("unexpected describe result");
+				expect(detached.daemon.state).toBe("exited");
+				expect(detached.daemon.terminatedBy).toBe("process-exit");
+				expect(detached.daemon.exitReason).toBe("exited while no broker was supervising it");
+				expect(Process.fromPid(decoy.pid)?.status()).toBe(ProcessStatus.Running);
+			} finally {
+				await shutdownBroker(recovered);
+			}
+		} finally {
+			decoy.kill("SIGKILL");
+			await decoy.exited;
 		}
 	}, 30_000);
 

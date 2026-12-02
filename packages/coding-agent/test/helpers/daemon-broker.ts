@@ -1,5 +1,7 @@
+import * as net from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import type { DaemonBrokerClient } from "../../src/launch/client";
+import { daemonBrokerEndpoint } from "../../src/launch/paths";
 
 /** Request a broker shutdown through `client`, then close the client. */
 export async function shutdownBroker(client: DaemonBrokerClient): Promise<void> {
@@ -9,6 +11,24 @@ export async function shutdownBroker(client: DaemonBrokerClient): Promise<void> 
 		// A last-client shutdown may already have closed the broker.
 	}
 	client.close();
+}
+
+/** Wait for an in-process broker before the client can start a competing worker. */
+export async function waitForBrokerEndpoint(runtimeDir: string): Promise<void> {
+	const endpoint = daemonBrokerEndpoint(runtimeDir);
+	const ready = await waitUntil(async () => {
+		const socket = net.createConnection(endpoint);
+		try {
+			return await new Promise<boolean>(resolve => {
+				socket.once("connect", () => resolve(true));
+				socket.once("error", () => resolve(false));
+				socket.setTimeout(250, () => resolve(false));
+			});
+		} finally {
+			socket.destroy();
+		}
+	}, 5_000);
+	if (!ready) throw new Error("in-process broker endpoint did not become ready");
 }
 
 /**
