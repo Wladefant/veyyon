@@ -5,15 +5,30 @@ import { createMockModel } from "@veyyon/ai/providers/mock";
 import { getBundledModel } from "@veyyon/catalog/models";
 import { AsyncJobManager } from "@veyyon/coding-agent/async/job-manager";
 import { Settings } from "@veyyon/coding-agent/config/settings";
+import type { KernelExecutorBaseOptions } from "@veyyon/coding-agent/eval/executor-base";
+import {
+	disposeJuliaKernelSessionsByOwner,
+	executeJulia,
+	executeJuliaWithKernel,
+} from "@veyyon/coding-agent/eval/jl/executor";
+import { buildExecutePayload as buildJuliaExecutePayload } from "@veyyon/coding-agent/eval/jl/kernel";
+import { BaseKernel } from "@veyyon/coding-agent/eval/kernel-base";
 import { executePython } from "@veyyon/coding-agent/eval/py/executor";
+import {
+	disposeRubyKernelSessionsByOwner,
+	executeRuby,
+	executeRubyWithKernel,
+} from "@veyyon/coding-agent/eval/rb/executor";
 import { AgentLifecycleManager } from "@veyyon/coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, mainAgentIdFor } from "@veyyon/coding-agent/registry/agent-registry";
 import * as sdk from "@veyyon/coding-agent/sdk";
+import type { AgentSession } from "@veyyon/coding-agent/session/agent-session";
 import { TaskTool } from "@veyyon/coding-agent/task";
 import * as discovery from "@veyyon/coding-agent/task/discovery";
 import { JobTool } from "@veyyon/coding-agent/tools/shell/job";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { withJournalLock } from "@veyyon/kernel/session/session-storage";
+import { $which } from "@veyyon/utils";
 import { createMockSession, createSessionResult, yieldSuccessEvent } from "../helpers/agent-session";
 import { useIsolatedAgentDir } from "../helpers/isolated-agent-dir";
 import { isolatedAuthStorage } from "../helpers/isolated-auth-storage";
@@ -24,6 +39,57 @@ useIsolatedAgentDir();
 
 const grants = { mergeRepos: ["Example/project"], dismissRepos: ["Example/reviews"] };
 const lane = { name: "LaunchLane", agent: "task", task: "Return a result." };
+
+// Use the wire protocol when the optional interpreter is absent. This process
+// observes the real executor's patch; it does not exercise the language runner.
+const envEchoRunner = String.raw`
+import { createInterface } from "node:readline";
+const decode = value => Buffer.from(value, "base64").toString("utf8");
+let caller = "missing";
+for await (const line of createInterface({ input: process.stdin })) {
+	const julia = !line.startsWith("{");
+	if (julia ? line === "exit" : JSON.parse(line).type === "exit") break;
+	let id, patch;
+	if (julia) {
+		const fields = line.split("\t");
+		id = fields[1];
+		const key = Buffer.from("VEYYON_AGENT_ID").toString("base64");
+		for (const pair of fields[5].split(" ")) {
+			const [name, value] = pair.split(":");
+			if (name === key) patch = decode(value);
+			if (name === "!" + key) patch = null;
+		}
+	} else {
+		const request = JSON.parse(line);
+		id = request.id;
+		patch = request.env?.VEYYON_AGENT_ID;
+	}
+	if (patch !== undefined) caller = patch ?? "missing";
+	console.log(JSON.stringify({ type: "stdout", id, data: process.pid + " " + caller + "\n" }));
+	console.log(JSON.stringify({ type: "done", id, status: "ok" }));
+}
+`;
+
+class EnvEchoKernel extends BaseKernel {}
+
+const evalRuntimes = [
+	{
+		name: "Ruby",
+		command: "ruby",
+		execute: executeRuby,
+		executeWithKernel: executeRubyWithKernel,
+		dispose: disposeRubyKernelSessionsByOwner,
+		probe: `puts [Process.pid, IO.popen([RbConfig.ruby, "-e", 'puts ENV.fetch("VEYYON_AGENT_ID", "missing")'], &:read).strip].join(" ")`,
+	},
+	{
+		name: "Julia",
+		command: "julia",
+		execute: executeJulia,
+		executeWithKernel: executeJuliaWithKernel,
+		dispose: disposeJuliaKernelSessionsByOwner,
+		probe: 'probe = """print(get(ENV, "VEYYON_AGENT_ID", "missing"))"""\nprintln(getpid(), " ", read(`$(Base.julia_cmd()) --startup-file=no -e $probe`, String))',
+	},
+] as const;
 
 async function receipts(file: string) {
 	return (await readFile(file, "utf8"))
@@ -226,6 +292,78 @@ describe("task launch grants", () => {
 		expect(result.exitCode).toBe(0);
 		expect(result.output.trim()).toBe("missing");
 	});
+
+	for (const runtime of evalRuntimes) {
+		const interpreter = $which(runtime.command);
+		const mode = interpreter ? "live kernel" : "IPC fixture";
+		it(`${runtime.name} ${mode} applies and clears the bound task caller on a reused kernel`, async () => {
+			const registry = AgentRegistry.global();
+			const scope = root.getSessionId();
+			const parentId = mainAgentIdFor(scope);
+			const child = SessionManager.create(process.cwd());
+			managers.push(child);
+			await child.ensureOnDisk();
+			const childFile = child.getSessionFile()!;
+			const childId = child.getSessionId();
+			const parentSession = { sessionManager: root, isDisposed: false } as unknown as AgentSession;
+			const childSession = { sessionManager: child, isDisposed: false } as unknown as AgentSession;
+			registry.register({ id: parentId, displayName: "Main", kind: "main", scope, session: parentSession });
+			registry.register({
+				id: lane.name,
+				displayName: lane.name,
+				kind: "sub",
+				parentId,
+				scope,
+				session: childSession,
+			});
+			const bound = makeToolSession({
+				agentRegistry: registry,
+				getAgentId: () => lane.name,
+				getSessionId: () => childId,
+				getSessionFile: () => childFile,
+				getOwningAgentSession: () => childSession,
+			});
+			const options: KernelExecutorBaseOptions = {
+				cwd: process.cwd(),
+				sessionId: childId,
+				sessionFile: childFile,
+				kernelOwnerId: childId,
+				timeoutMs: 15_000,
+			};
+			const julia = runtime.command === "julia";
+			const kernel = interpreter
+				? undefined
+				: new EnvEchoKernel(childId, {
+						languageName: runtime.name,
+						buildPayload: julia ? buildJuliaExecutePayload : undefined,
+						exitPayload: julia ? "exit" : undefined,
+					});
+			kernel?.setProcess(
+				Bun.spawn([process.execPath, "-e", envEchoRunner], {
+					stdin: "pipe",
+					stdout: "pipe",
+					stderr: "pipe",
+				}),
+			);
+			try {
+				const execute = (toolSession?: typeof bound) =>
+					kernel
+						? runtime.executeWithKernel(kernel, runtime.probe, { ...options, toolSession })
+						: runtime.execute(runtime.probe, { ...options, interpreter, toolSession });
+				const results = [await execute(), await execute(bound), await execute()];
+				const lines = results.map(result => {
+					expect(result.exitCode).toBe(0);
+					return result.output.trim();
+				});
+				const pid = lines[0]?.split(" ")[0];
+				expect(pid).toMatch(/^\d+$/);
+				expect(lines).toEqual([`${pid} missing`, `${pid} ${lane.name}`, `${pid} missing`]);
+			} finally {
+				if (kernel) await kernel.shutdown();
+				else await runtime.dispose(childId);
+			}
+		}, 55_000);
+	}
 
 	it("appends durable grant receipts without rewriting the existing root journal while its lock is held", async () => {
 		root.appendCustomEntry("large-parent", { payload: "x".repeat(1024 * 1024) });
