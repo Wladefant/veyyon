@@ -5,6 +5,7 @@
 ### Fixed
 
 - Time-filtered stats seek to the selected date range before grouping requests by model or folder, instead of scanning all history.
+- Text summaries still sync session files, but no longer scan older messages to repair costs or print an all-time count.
 
 ## [1.8.0] - 2026-11-05
 
