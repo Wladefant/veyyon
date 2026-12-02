@@ -14,8 +14,8 @@ import { DEFAULT_PLAN_FILE_URL } from "../plan-mode/plan-file-url";
 import { transformProviderPayload } from "../provider-boundary";
 import { SECRET_SPEND_NOTICE_SOURCE } from "../secrets/notices";
 import type { AgentSession } from "../session/agent-session";
-import { type AgentSessionEvent, SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "../session/agent-session-types";
 import { findLastAssistantMessage } from "../session/agent-session-message-shapes";
+import { type AgentSessionEvent, SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "../session/agent-session-types";
 import { isSilentAbort } from "../session/messages";
 import { executeAcpBuiltinSlashCommand } from "../slash-commands/acp-builtins";
 import type { SlashCommandRuntime } from "../slash-commands/types";
@@ -279,7 +279,6 @@ async function runPrintModeCore(session: PrintModeSession, options: PrintModeOpt
 		if (typeof session.sessionManager.appendModeChange === "function") {
 			session.sessionManager.appendModeChange("plan", { planFilePath });
 		}
-
 	}
 
 	session.subscribe(event => {
@@ -375,7 +374,9 @@ async function runPrintModeCore(session: PrintModeSession, options: PrintModeOpt
 				usage.credentialId === undefined ? undefined : oauthAccountOrdinal(session, provider, usage.credentialId);
 			const account = ordinal === undefined ? "" : `account #${ordinal}, `;
 			const source = errorStatus === undefined ? "" : `${provider}/${model} (${account}HTTP ${errorStatus}): `;
-			const errorLine = sanitizeText(source + (finalAssistant.errorMessage || `Request ${finalAssistant.stopReason}`));
+			const errorLine = sanitizeText(
+				source + (finalAssistant.errorMessage || `Request ${finalAssistant.stopReason}`),
+			);
 			// Flush before this hard exit — it bypasses the awaited postmortem.quit()
 			// in main(), and the postmortem `exit` handler can't await, so the error
 			// spans would otherwise stay buffered in the batch processor and drop.

@@ -180,7 +180,9 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
 	"--account": (result, value) => {
 		const position = Number(value);
 		if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(position)) {
-			throw new CliUsageError("--account expects a positive OAuth account number from `veyyon token PROVIDER --list`.");
+			throw new CliUsageError(
+				"--account expects a positive OAuth account number from `veyyon token PROVIDER --list`.",
+			);
 		}
 		result.account = position;
 	},
