@@ -494,10 +494,10 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 			queuedSince !== undefined
 				? queuedSince + SPAWN_QUEUE_DEADLINE_MS
 				: lastProgressEventAt +
-						resolveWatchdogPhaseLimitMs(watchdogPhase, {
-							model: activeSession?.model,
-							settings: args.settings,
-						});
+					resolveWatchdogPhaseLimitMs(watchdogPhase, {
+						model: activeSession?.model,
+						settings: args.settings,
+					});
 		watchdogTimer = setTimeout(
 			() => {
 				if (resolved || abortSignal.aborted) return;
