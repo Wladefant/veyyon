@@ -1764,12 +1764,14 @@ export class DaemonBroker {
 						snapshot.state = "exited";
 						snapshot.terminatedBy = "process-exit";
 						snapshot.exitReason = "exited while no broker was supervising it";
-						snapshot.ownershipUncertain = undefined;
+						// The root's death proves nothing about its descendants, which may still hold the port. A named port
+						// is the proof a replacement needs, so the guard stays until a probe finds it free.
+						snapshot.ownershipUncertain = spec.ready?.port === undefined ? undefined : true;
 					} else {
 						let reaped = false;
 						if (verifiedIdentity && processRef !== null && processRef.status() === "running") {
 							try {
-								reaped = await processRef.terminate({ group: true, gracefulMs: 500, timeoutMs: 2_000 });
+								reaped = (await new ProcessTree(snapshot.pid, processRef).terminate(500, 2_000)) === "dead";
 							} catch (error) {
 								logger.debug("Failed to terminate unmanaged daemon process during recovery", {
 									name: snapshot.name,
