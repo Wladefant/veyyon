@@ -10,12 +10,13 @@ import type { AssistantMessage, ImageContent } from "@veyyon/ai";
 import { logger, postmortem, sanitizeText } from "@veyyon/utils";
 import { EXIT_FAILURE, EXIT_INTERRUPTED } from "../cli/exit-codes";
 import { awaitStdoutDrain } from "../cli/stdout-drain";
+import type { ModelRegistry } from "../config/model-registry";
 import { DEFAULT_PLAN_FILE_URL } from "../plan-mode/plan-file-url";
 import { transformProviderPayload } from "../provider-boundary";
 import { SECRET_SPEND_NOTICE_SOURCE } from "../secrets/notices";
 import type { AgentSession } from "../session/agent-session";
-import { type AgentSessionEvent, SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "../session/agent-session-types";
 import { findLastAssistantMessage } from "../session/agent-session-message-shapes";
+import { type AgentSessionEvent, SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "../session/agent-session-types";
 import { isSilentAbort } from "../session/messages";
 import { executeAcpBuiltinSlashCommand } from "../slash-commands/acp-builtins";
 import type { SlashCommandRuntime } from "../slash-commands/types";
@@ -55,6 +56,22 @@ function stripProviderPayload<T extends AgentMessage>(message: T): T {
 	if (!("providerPayload" in message) || message.providerPayload === undefined) return message;
 	const { providerPayload: _providerPayload, ...rest } = message;
 	return rest as T;
+}
+
+/**
+ * `--account N` selects the Nth stored OAuth account (1-based) through
+ * `listOAuthAccounts`. Report that ordinal, never the storage row id.
+ */
+function oauthAccountOrdinal(
+	modelRegistry: Pick<ModelRegistry, "authStorage"> | undefined,
+	provider: string,
+	credentialId: string | undefined,
+): number | undefined {
+	if (modelRegistry === undefined || credentialId === undefined) return undefined;
+	const account = modelRegistry.authStorage
+		.listOAuthAccounts(provider)
+		.find(candidate => String(candidate.credentialId) === credentialId);
+	return account === undefined ? undefined : account.position + 1;
 }
 
 /** Named so a failed redaction says which sink refused to emit. */
@@ -148,6 +165,7 @@ export type PrintModeSession =
 			hasBuiltInTool?(name: string): boolean;
 			setActiveToolsByName?(names: string[]): Promise<void>;
 			setPlanModeState?(state: unknown): void;
+			modelRegistry?: Pick<ModelRegistry, "authStorage">;
 	  });
 
 /**
@@ -268,11 +286,13 @@ async function runPrintModeCore(session: PrintModeSession, options: PrintModeOpt
 		if (typeof session.sessionManager.appendModeChange === "function") {
 			session.sessionManager.appendModeChange("plan", { planFilePath });
 		}
-
 	}
 
 	session.subscribe(event => {
 		if (event.type === "agent_end") runEndAssistant = findLastAssistantMessage(event.messages);
+		if (event.type === "retry_fallback_applied") {
+			process.stderr.write(`${sanitizeText(`Warning: Model fallback ${event.from} -> ${event.to}`)}\n`);
+		}
 		// In JSON mode, output all events
 		if (mode === "json") {
 			writeJsonLine(printableEvent(event));
@@ -356,7 +376,13 @@ async function runPrintModeCore(session: PrintModeSession, options: PrintModeOpt
 			(finalAssistant.stopReason === "error" || finalAssistant.stopReason === "aborted") &&
 			!isSilentAbort(finalAssistant)
 		) {
-			const errorLine = sanitizeText(finalAssistant.errorMessage || `Request ${finalAssistant.stopReason}`);
+			const { provider, model, errorStatus, usage } = finalAssistant;
+			const ordinal = oauthAccountOrdinal(session.modelRegistry, provider, usage.credentialId);
+			const account = ordinal === undefined ? "" : `account #${ordinal}, `;
+			const source = errorStatus === undefined ? "" : `${provider}/${model} (${account}HTTP ${errorStatus}): `;
+			const errorLine = sanitizeText(
+				source + (finalAssistant.errorMessage || `Request ${finalAssistant.stopReason}`),
+			);
 			// Flush before this hard exit — it bypasses the awaited postmortem.quit()
 			// in main(), and the postmortem `exit` handler can't await, so the error
 			// spans would otherwise stay buffered in the batch processor and drop.
