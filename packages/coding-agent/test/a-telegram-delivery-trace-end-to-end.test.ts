@@ -321,6 +321,35 @@ describe("telegram delivery tracing end-to-end", () => {
 
 		// No new trace entries for dedup delivery!
 		expect(loggedTraces.length).toBe(countBefore);
+
+		const scheduler = { op: "deliver", text: "Scheduled prompt", mode: "auto", origin: "scheduler" };
+		const durableId = `telegram-${"a".repeat(64)}`;
+		client.send({ ...scheduler, id: "req-scheduler-trace", messageId: "scheduled-trace", telegramTrace: traceData });
+		expect(await client.next(f => f.id === "req-scheduler-trace")).toMatchObject({
+			ok: false,
+			error: "Invalid delivery",
+		});
+		client.send({ ...scheduler, id: "req-scheduler-durable", messageId: durableId });
+		expect(await client.next(f => f.id === "req-scheduler-durable")).toMatchObject({
+			ok: false,
+			error: "Invalid delivery",
+		});
+		expect(live).toHaveLength(1);
+
+		const messageId = "scheduled-1";
+		client.send({ ...scheduler, id: "req-scheduler", messageId });
+		expect(await client.next(f => f.id === "req-scheduler")).toMatchObject({ ok: true, result: "started" });
+		await submissionSettled;
+		await session.waitForIdle();
+		const schedulerProvenance = { version: 1, origin: "scheduler", messageId, targetSessionId: owner.sessionId };
+		expect(live).toEqual([
+			expect.objectContaining({ provenance }),
+			expect.objectContaining({ provenance: schedulerProvenance }),
+		]);
+		expect(await journalUserMessages(store)).toEqual([
+			expect.objectContaining({ provenance }),
+			expect.objectContaining({ provenance: schedulerProvenance }),
+		]);
 	});
 
 	it("traces streaming steer and followUp with exact-turn attribution and strict order", async () => {
