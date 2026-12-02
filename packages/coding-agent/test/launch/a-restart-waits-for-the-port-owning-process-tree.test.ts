@@ -690,7 +690,8 @@ describe("broker recovery does not clear the guard over a surviving port holder"
 
 			await killBroker(runtimeDir, client);
 			const recovered = await connect(projectDir, runtimeDir);
-			expect(await waitUntil(() => !isAlive(holderPid), WAIT_MS)).toBeTrue();
+			await waitUntil(() => !isAlive(holderPid), WAIT_MS);
+			expect({ holder: await procStat(holderPid) }).toEqual({ holder: "missing" });
 			expect(await waitUntil(() => canBind(port), WAIT_MS)).toBeTrue();
 			const described = await recovered.request({ op: "describe", name: "stubborn-recover" });
 			if (described.op !== "describe") throw new Error(`expected describe result, got ${described.op}`);
@@ -733,7 +734,8 @@ describe("broker recovery does not clear the guard over a surviving port holder"
 
 			await killBroker(runtimeDir, client);
 			process.kill(rootPid, "SIGKILL");
-			expect(await waitUntil(() => !isAlive(rootPid), WAIT_MS)).toBeTrue();
+			await waitUntil(() => !isAlive(rootPid), WAIT_MS);
+			expect({ root: await procStat(rootPid), holder: await procStat(holderPid) }).toEqual({ root: "missing", holder: "missing" });
 
 			const recovered = await connect(projectDir, runtimeDir);
 			const described = await recovered.request({ op: "describe", name: "detached-orphan" });
@@ -769,4 +771,10 @@ function processAlive(pid: number): boolean {
 	} catch {
 		return false;
 	}
+}
+
+async function procStat(pid: number): Promise<string> {
+	const text = await fs.readFile(`/proc/${pid}/stat`, "utf8").catch(() => "");
+	if (!text) return "missing";
+	return text.slice(text.lastIndexOf(")") + 2).split(" ").slice(0, 2).join(" ") + ` pid=${pid}`;
 }
