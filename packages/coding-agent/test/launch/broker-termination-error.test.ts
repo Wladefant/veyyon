@@ -2,8 +2,8 @@
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, type Mock, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as net from "node:net";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { Process } from "@veyyon/natives";
 import * as nativeProcess from "@veyyon/utils/native-process";
@@ -67,7 +67,7 @@ async function startInProcessBroker(
 	projectDir: string,
 	runtimeDir: string,
 ): Promise<{ broker: DaemonBroker; client: DaemonBrokerClient }> {
-	const token = "testtoken" + crypto.randomUUID().replaceAll("-", "") + crypto.randomUUID().replaceAll("-", "");
+	const token = `testtoken${crypto.randomUUID().replaceAll("-", "")}${crypto.randomUUID().replaceAll("-", "")}`;
 	await fs.mkdir(runtimeDir, { recursive: true, mode: 0o700 });
 	await fs.writeFile(daemonBrokerTokenPath(runtimeDir), token, { encoding: "utf8", mode: 0o600 });
 	const broker = new DaemonBroker(projectDir, runtimeDir, token, 10_000);

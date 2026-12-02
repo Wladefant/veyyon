@@ -603,7 +603,9 @@ describe("a root with no native handle is never proven dead", () => {
 				expect(holderPid).toBeDefined();
 
 				// Without a handle the root's exit proves nothing about its tree, so the record holds in stopping.
-				expect(await waitUntil(async () => (await listedDaemon(client, name))?.state === "stopping", WAIT_MS)).toBeTrue();
+				expect(
+					await waitUntil(async () => (await listedDaemon(client, name))?.state === "stopping", WAIT_MS),
+				).toBeTrue();
 				const held = await listedDaemon(client, name);
 				expect(held?.exitedAt).toBeUndefined();
 				expect(held?.exitReason).toContain("no native handle");
