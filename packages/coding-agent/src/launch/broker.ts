@@ -18,6 +18,7 @@ import {
 	sanitizeText,
 } from "@veyyon/utils";
 import { processHandle } from "@veyyon/utils/native-process";
+import { getProcessStartIdentity, isProcessInstanceAlive } from "@veyyon/utils/process-liveness";
 import { truncateHead, truncateHeadBytes, truncateTail, truncateTailBytes } from "../session/streaming-output";
 import { workerEnvFromParent } from "../subprocess/worker-client";
 import { acquireBrokerLease, releaseBrokerLease } from "./broker-lease";
@@ -151,6 +152,8 @@ interface ManagedDaemon {
 	settling?: { generation: number; promise: Promise<void> };
 	/** Generation whose completion record is already queued. A second settle of it queues none. */
 	completedGeneration?: number;
+	/** Boot + start identity of `snapshot.pid`, persisted so recovery never mistakes a recycled PID for the original process. */
+	processIdentity?: string | null;
 }
 
 interface DaemonLogRead {
@@ -835,6 +838,7 @@ export class DaemonBroker {
 		record.snapshot.exitReason = undefined;
 		record.snapshot.terminatedBy = undefined;
 		record.snapshot.pid = undefined;
+		record.processIdentity = undefined;
 		record.snapshot.readyMatch = undefined;
 		record.logReady = !record.spec.ready?.log;
 		record.portReady = record.spec.ready?.port === undefined;
@@ -942,6 +946,7 @@ export class DaemonBroker {
 		const root = "process" in session ? session.process : undefined;
 		if (!(root instanceof Process)) return false;
 		record.snapshot.pid = root.pid;
+		record.processIdentity = getProcessStartIdentity(root.pid);
 		record.tree = new ProcessTree(root.pid, root);
 		return true;
 	}
@@ -958,6 +963,7 @@ export class DaemonBroker {
 		record.process = process;
 		record.input = process.stdin;
 		record.snapshot.pid = process.pid;
+		record.processIdentity = getProcessStartIdentity(process.pid);
 		record.tree = new ProcessTree(process.pid, processHandle(process.pid));
 		this.#startSampler(record, generation);
 		persist(record);
@@ -991,6 +997,7 @@ export class DaemonBroker {
 			});
 			record.process = process;
 			record.snapshot.pid = process.pid;
+			record.processIdentity = getProcessStartIdentity(process.pid);
 			record.tree = new ProcessTree(process.pid, processHandle(process.pid));
 			this.#startSampler(record, generation);
 			persist(record);
@@ -1178,6 +1185,7 @@ export class DaemonBroker {
 		record.input = undefined;
 		record.pty = undefined;
 		record.snapshot.pid = undefined;
+		record.processIdentity = undefined;
 		record.snapshot.exitedAt = Date.now();
 		record.snapshot.exitCode = signal ? undefined : exitCode;
 		record.snapshot.signal = signal ?? undefined;
@@ -1717,25 +1725,77 @@ export class DaemonBroker {
 				}
 				const snapshot = parseDaemonSnapshot(decoded.daemon);
 				const spec = parseDaemonSpec(decoded.spec);
-				const processRef = snapshot.pid === undefined ? null : processHandle(snapshot.pid);
+				const persistedIdentity =
+					"processIdentity" in decoded && typeof decoded.processIdentity === "string"
+						? decoded.processIdentity
+						: null;
 				const wasTerminal = terminalState(snapshot.state);
+				let processRef: Process | null = null;
+				let verifiedIdentity = false;
+				if (!wasTerminal && snapshot.pid !== undefined) {
+					if (persistedIdentity !== null) {
+						if (getProcessStartIdentity(snapshot.pid) === persistedIdentity) {
+							processRef = processHandle(snapshot.pid);
+							verifiedIdentity = getProcessStartIdentity(snapshot.pid) === persistedIdentity;
+							if (!verifiedIdentity) processRef = null;
+						}
+					} else if (spec.detached && snapshot.state !== "stopping") {
+						processRef = processHandle(snapshot.pid);
+					}
+				}
+				const detachedIdentityAlive =
+					snapshot.pid !== undefined &&
+					(persistedIdentity === null
+						? isProcessAlive(snapshot.pid)
+						: isProcessInstanceAlive(snapshot.pid, persistedIdentity));
 				const detached =
 					spec.detached &&
 					!wasTerminal &&
 					snapshot.state !== "stopping" &&
-					(processRef
-						? processRef.status() === "running"
-						: snapshot.pid !== undefined && isProcessAlive(snapshot.pid));
-				const ownershipUncertain = true;
+					snapshot.pid !== undefined &&
+					detachedIdentityAlive &&
+					(processRef ? processRef.status() === "running" : true);
 				if (!detached && !wasTerminal) {
-					// A persisted PID is not a process identity. Recovery cannot establish that a
-					// process group or any escaped descendants still belong to it.
-					snapshot.exitedAt = Date.now();
-					snapshot.state = "failed";
-					snapshot.terminatedBy = "broker-recovery";
-					snapshot.exitReason =
-						"the previous broker exited and the recovered process tree may still have descendants; no persisted process identity exists to prove ownership or that holders are gone, so it is not restarted and a replacement needs its ready port free";
-					snapshot.ownershipUncertain = ownershipUncertain;
+					if (spec.detached && snapshot.state !== "stopping" && snapshot.pid !== undefined) {
+						// A detached daemon outlives its broker by design, so one that has
+						// already exited was not terminated by this replacement.
+						snapshot.pid = undefined;
+						snapshot.exitedAt = Date.now();
+						snapshot.state = "exited";
+						snapshot.terminatedBy = "process-exit";
+						snapshot.exitReason = "exited while no broker was supervising it";
+						snapshot.ownershipUncertain = undefined;
+					} else {
+						let reaped = false;
+						if (verifiedIdentity && processRef !== null && processRef.status() === "running") {
+							try {
+								reaped = await processRef.terminate({ group: true, gracefulMs: 500, timeoutMs: 2_000 });
+							} catch (error) {
+								logger.debug("Failed to terminate unmanaged daemon process during recovery", {
+									name: snapshot.name,
+									pid: snapshot.pid,
+									error: errorMessage(error),
+								});
+							}
+						}
+						snapshot.exitedAt = Date.now();
+						if (reaped) {
+							snapshot.pid = undefined;
+							snapshot.state = "exited";
+							snapshot.terminatedBy = "broker-recovery";
+							snapshot.exitReason = spec.detached
+								? "the previous broker exited while stopping this detached daemon; its replacement terminated it"
+								: "the previous broker exited; its replacement terminated this non-detached daemon";
+							snapshot.ownershipUncertain = undefined;
+						} else {
+							snapshot.state = "failed";
+							snapshot.terminatedBy = "broker-recovery";
+							snapshot.exitReason = verifiedIdentity
+								? "the previous broker exited and the recovered process tree could not be proven gone, so it is not restarted and a replacement needs its ready port free"
+								: "the previous broker exited and the recovered process tree may still have descendants; no persisted process identity exists to prove ownership or that holders are gone, so it is not restarted and a replacement needs its ready port free";
+							snapshot.ownershipUncertain = true;
+						}
+					}
 				} else if (wasTerminal) {
 					snapshot.pid = undefined;
 				}
@@ -1751,6 +1811,7 @@ export class DaemonBroker {
 				const record: ManagedDaemon = {
 					spec,
 					snapshot,
+					processIdentity: detached ? persistedIdentity : undefined,
 					tree: detached ? new ProcessTree(snapshot.pid, processRef) : undefined,
 					dir,
 					generation: snapshot.generation ?? 0,
@@ -1769,9 +1830,9 @@ export class DaemonBroker {
 				if (detached && spec.ready?.port !== undefined && snapshot.state !== "ready") {
 					void this.#pollPort(record, record.generation, spec.ready);
 				}
-				// Recovery marks an unfinished non-detached record failed without claiming
-				// ownership of the old process tree. Retain that terminal state.
-				if (!detached && !wasTerminal) this.#queueCompletion(record, "failed");
+				if (!detached && !wasTerminal) {
+					this.#queueCompletion(record, snapshot.state === "failed" ? "failed" : "exited");
+				}
 				if (terminalState(snapshot.state) && !snapshot.ownershipUncertain) {
 					this.#scheduleCleanup(record);
 				}
@@ -1861,10 +1922,18 @@ function persist(record: ManagedDaemon): void {
 	const metaPath = managedDaemonMetaPath(record.dir);
 	record.persistQueue = record.persistQueue
 		.then(() =>
-			atomicWriteFile(metaPath, JSON.stringify({ daemon: record.snapshot, spec: record.spec }), {
-				requireAtomicReplace: true,
-				retryRename: true,
-			}),
+			atomicWriteFile(
+				metaPath,
+				JSON.stringify({
+					daemon: record.snapshot,
+					spec: record.spec,
+					...(record.processIdentity ? { processIdentity: record.processIdentity } : {}),
+				}),
+				{
+					requireAtomicReplace: true,
+					retryRename: true,
+				},
+			),
 		)
 		.catch(error => {
 			logger.warn("Failed to persist daemon metadata", {

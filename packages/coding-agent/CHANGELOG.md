@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Persist daemon root process start identities so replacement brokers terminate verified leftover non-detached daemons and record unsupervised detached exits as `process-exit` without signalling reused PIDs ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Retry transient outages on the primary model for up to one minute before switching. After a fallback, retry the primary at a turn boundary once five minutes, a longer provider retry hint, or the quota reset allows it ([Refs #1284](https://github.com/Wladefant/veyyon/issues/1284)).
 - Emit one `[image omitted: provider image limit]` marker per affected message when the provider image cap drops images from a mixed message, while preserving existing `no-vision` and `images.blockImages` behavior ([Refs #1323](https://github.com/Wladefant/veyyon/issues/1323)).
 ### Added
