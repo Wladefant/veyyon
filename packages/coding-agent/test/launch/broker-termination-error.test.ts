@@ -77,6 +77,17 @@ async function startInProcessBroker(
 	return { broker, client };
 }
 
+function withSignalBehavior(handle: Process, killTree: Process["killTree"]): Process {
+	return {
+		pid: handle.pid,
+		status: () => handle.status(),
+		children: () => handle.children(),
+		// Isolate the native handle path from the broker's separate group signal.
+		groupId: () => null,
+		killTree,
+	} as Process;
+}
+
 describe("daemon termination error resilience", () => {
 	it("leaves a live tree unsettled when native signals are refused, then allows a later stop", async () => {
 		const projectDir = await tempDir("project-stop-refuse-");
@@ -86,13 +97,7 @@ describe("daemon termination error resilience", () => {
 		processHandleSpy = spyOn(nativeProcess, "processHandle").mockImplementation(pid => {
 			const handle = realProcessHandle(pid);
 			if (handle === null) throw new Error("expected a native handle for the daemon child");
-			return {
-				pid,
-				status: () => handle.status(),
-				children: () => handle.children(),
-				groupId: () => undefined,
-				killTree: (signal: number) => (refuseSignals ? 0 : handle.killTree(signal)),
-			} as Process;
+			return withSignalBehavior(handle, signal => (refuseSignals ? 0 : handle.killTree(signal)));
 		});
 
 		const startRes = await client.request({
@@ -142,15 +147,9 @@ describe("daemon termination error resilience", () => {
 				const handle = realProcessHandle(pid);
 				if (pid !== child.pid) return handle;
 				if (handle === null) throw new Error("expected a native handle for the fixture child");
-				return {
-					pid,
-					status: () => handle.status(),
-					children: () => handle.children(),
-					groupId: () => undefined,
-					killTree: () => {
-						throw new Error("fixture signal failure");
-					},
-				} as Process;
+				return withSignalBehavior(handle, () => {
+					throw new Error("fixture signal failure");
+				});
 			});
 			for (const [name, pid] of [
 				["a-refused-tree", child.pid],
@@ -226,7 +225,7 @@ describe("daemon termination error resilience", () => {
 				const spec: DaemonSpec = {
 					name,
 					application: process.execPath,
-					args: ["-e", `require("node:net").createServer().listen(${address.port}, "127.0.0.1");`],
+					args: ["-e", "process.stdin.resume();"],
 					env: {},
 					cwd: projectDir,
 					pty: false,
@@ -234,6 +233,12 @@ describe("daemon termination error resilience", () => {
 					persist: true,
 					detached: false,
 					ready: { port: address.port, timeoutMs: 3_000 },
+				};
+				const replacementSpec: DaemonSpec = {
+					...spec,
+					args: ["-e", 'console.log("replacement running"); process.stdin.resume();'],
+					restart: "no",
+					ready: { log: "replacement running", timeoutMs: 3_000 },
 				};
 				const snapshot: DaemonSnapshot = {
 					name,
@@ -262,7 +267,7 @@ describe("daemon termination error resilience", () => {
 				expect(described.daemon.ownershipUncertain).toBeTrue();
 				expect(described.daemon.restartCount).toBe(0);
 				if (child) expect(realProcessHandle(child.pid)?.status()).not.toBe("running");
-				await expect(client.request({ op: "start", spec })).rejects.toThrow("is in use");
+				await expect(client.request({ op: "start", spec: replacementSpec })).rejects.toThrow("is in use");
 				await expect(client.request({ op: "restart", name })).rejects.toThrow("is in use");
 				const stillUncertain = await client.request({ op: "describe", name });
 				if (stillUncertain.op !== "describe") throw new Error("expected describe result");
@@ -270,7 +275,7 @@ describe("daemon termination error resilience", () => {
 				expect(stillUncertain.daemon.ownershipUncertain).toBeTrue();
 				expect(stillUncertain.daemon.restartCount).toBe(0);
 				await new Promise<void>((resolve, reject) => occupied.close(error => (error ? reject(error) : resolve())));
-				const replacement = await client.request({ op: "start", spec });
+				const replacement = await client.request({ op: "start", spec: replacementSpec });
 				if (replacement.op !== "start") throw new Error("expected start result");
 				expect(replacement.daemon.state).toBe("ready");
 				expect(replacement.daemon.ownershipUncertain).toBeUndefined();
