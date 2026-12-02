@@ -60,6 +60,7 @@ import {
 	findBuildSlotDenial,
 	findCriticalBashRisk,
 	findFlaggedBashPattern,
+	findRecursiveShellDeleteDenial,
 	hostReachableCommand,
 	isHomedirUnsafePackageCommand,
 } from "./bash-guard";
@@ -209,13 +210,14 @@ export function bashApprovalDecision(
 	}
 	const processStopDenial = findBroadProcessStopDenial(command, judgementEnv);
 	if (processStopDenial) return { tier: "exec", deny: true, reason: processStopDenial };
+	const deleteDenial = findRecursiveShellDeleteDenial(command, judgementEnv);
+	if (deleteDenial) return { tier: "exec", deny: true, reason: deleteDenial };
 	const risk =
 		command === "" ? undefined : findCriticalBashRisk(command, undefined, extraProtectedPaths, judgementEnv, cwd);
 	// Same split as the flagged patterns below: `critical` is the floor yolo
-	// keeps, `override` is a prompt every rung below yolo raises. A delete whose
-	// verdict rests on ASSUMING an unknown variable holds `/` is `dangerous`, so
-	// `rm -rf "$BUILD_DIR"` no longer stops a yolo session while `rm -rf /`,
-	// `rm -rf ~` and `rm -rf "$OUT"/*` still do. See judgeUnsettledDeleteTarget.
+	// keeps; `override` is a prompt every rung below yolo raises. For requests
+	// not already denied above, the risk classifier distinguishes a known
+	// destructive target from one that depends on an unproven expansion.
 	if (risk) {
 		return risk.severity === "destroys"
 			? { tier: "exec", critical: true, reason: risk.reason }
@@ -614,7 +616,10 @@ export class BashTool
 	readonly #stallMs: number;
 	readonly #buildSlotPath: string | undefined;
 
-	constructor(private readonly session: ToolSession, options: BashToolOptions = {}) {
+	constructor(
+		private readonly session: ToolSession,
+		options: BashToolOptions = {},
+	) {
 		this.#buildSlotPath =
 			options.buildSlotPath ??
 			(process.platform === "win32" ? join(getGlobalConfigRootDir(), "workflows", "build_slot.py") : undefined);
@@ -1131,6 +1136,8 @@ export class BashTool
 			);
 			if (slotDenial) throw new ToolError(slotDenial);
 		}
+		const deleteDenial = findRecursiveShellDeleteDenial(expanded.command, { ...process.env, ...expanded.env });
+		if (deleteDenial) throw new ToolError(deleteDenial);
 
 		// Best-effort cache invalidation: drop github-cache rows for any issue/PR
 		// number touched by a mutating `gh` subcommand inside this bash call so
@@ -1460,7 +1467,7 @@ export class BashTool
 			// PTY output carries no cancel/timeout notice of its own; annotate so
 			// the model can tell an abort from a plain failure. Cap first so a
 			// killed command's output cannot exceed the inline budget.
-			const out = await this.#boundBashOutput(normalizeResultOutput(result), result.artifactId);
+			const out = await this.#boundBashOutput(normalizeResultOutput(result), result);
 			const message =
 				isInteractiveResult(result) && out ? appendNotice(out, "[Command aborted]") : out || "Command aborted";
 			if (signal?.aborted) {
@@ -1469,7 +1476,7 @@ export class BashTool
 			throw new ToolError(`${message}${captureNotice}`);
 		}
 		if (isInteractiveResult(result) && result.timedOut) {
-			const out = await this.#boundBashOutput(normalizeResultOutput(result), result.artifactId);
+			const out = await this.#boundBashOutput(normalizeResultOutput(result), result);
 			const message =
 				timeoutSec === undefined ? "Command timed out" : `Command timed out after ${timeoutSec} seconds`;
 			throw new ToolError(`${out ? `${out}\n\n[${message}]` : message}${captureNotice}`);

@@ -80,7 +80,8 @@ permissions:
 jobs:
   link-check:
     name: Internal link check
-    runs-on: ubuntu-latest
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, Linux, X64, ovh, veyyon]
     timeout-minutes: 20
     steps:
       # Full history: the freshness gate resolves each doc's verification-stamp
@@ -146,7 +147,8 @@ jobs:
     # changes but path-ignores docs/**, so without this job a doc-only change that adds a
     # phantom command or setting would ship uncaught.
     name: Docs vs code truth
-    runs-on: ubuntu-latest
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, Linux, X64, ovh, veyyon]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -166,7 +168,8 @@ jobs:
     # This job builds the handbook with pinned mdbook v0.5.2, verifies search
     # assets and links, and checks source contracts against the generated HTML.
     name: Handbook build and asset integrity
-    runs-on: ubuntu-latest
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, Linux, X64, ovh, veyyon]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3

@@ -4,6 +4,55 @@
   "repository": "Wladefant/veyyon",
   "description": "Feature map for Veyyon coding-agent capabilities.",
   "features": {
+    "stats-range-aggregates": {
+      "name": "Stats range aggregates",
+      "description": "Count and rank usage within the selected time range without scanning older messages for the model and folder totals.",
+      "entry_files": ["apps/stats/src/db.ts"],
+      "tests": ["apps/stats/test/model-and-folder-stats-list-the-busiest-first-within-the-range.test.ts"],
+      "owning_issue": "https://github.com/Wladefant/veyyon/issues/1338",
+      "risk": "low",
+      "components": ["stats"]
+    },
+    "direct-recursive-shell-delete-refusal": {
+      "name": "Direct recursive shell delete refusal",
+      "description": "Refuse recognized direct recursive deletes in Bash and launch without granting an approval exception.",
+      "entry_files": [
+        "packages/coding-agent/src/tools/shell/bash-guard.ts",
+        "packages/coding-agent/src/tools/shell/bash.ts",
+        "packages/coding-agent/src/tools/shell/launch.ts"
+      ],
+      "tests": ["packages/coding-agent/test/recursive-shell-delete.test.ts"],
+      "owning_issue": "https://github.com/Wladefant/veyyon/issues/1189",
+      "risk": "high",
+      "components": ["coding-agent", "bash", "launch"],
+      "docs": ["docs/handbook/src/features/sandbox.md"]
+    },
+    "acp-session-history-replay": {
+      "name": "ACP session history replay",
+      "description": "Replay the visible conversation in order when an ACP client loads a live or stored session.",
+      "entry_files": ["packages/coding-agent/src/modes/acp/acp-agent.ts"],
+      "tests": ["packages/coding-agent/test/acp-agent.test.ts"],
+      "owning_issue": "https://github.com/Wladefant/veyyon/issues/990",
+      "risk": "high",
+      "components": ["coding-agent", "ACP"],
+      "docs": ["docs/handbook/src/reference/acp.md"]
+    },
+    "irc-artifact-links": {
+      "name": "IRC artifact links",
+      "description": "Bind local IRC links to the artifact store that issued them.",
+      "entry_files": [
+        "packages/coding-agent/src/task/irc-bus.ts",
+        "packages/coding-agent/src/internal-urls/artifact-protocol.ts"
+      ],
+      "tests": [
+        "packages/coding-agent/test/tools/irc-artifact-link.test.ts",
+        "packages/coding-agent/src/internal-urls/__tests__/artifact-recovery-stays-with-its-session.test.ts"
+      ],
+      "owning_issue": "https://github.com/Wladefant/veyyon/issues/1080",
+      "risk": "low",
+      "components": ["coding-agent", "IRC"],
+      "docs": ["docs/tools/irc.md"]
+    },
     "irc-send-receipts": {
       "name": "IRC send receipts",
       "description": "Report confirmed, refused, or unconfirmed peer delivery, including detached children that cannot receive IRC yet.",
@@ -23,18 +72,25 @@
     },
     "large-session-compaction-publish": {
       "name": "Large session compaction publication",
-      "description": "Persist compaction rewrites without a writer/lock wait cycle or whole-file rereads at rename.",
+      "description": "Cancel stalled compaction preparation and persist compaction rewrites without a writer/lock wait cycle or whole-file rereads at rename.",
       "entry_files": [
         "kernel/src/session/session-loader.ts",
         "kernel/src/session/session-manager.ts",
         "kernel/src/session/session-storage.ts",
-        "packages/coding-agent/src/session/runtime/compaction-runtime.ts"
+        "packages/agent/src/compaction/compaction.ts",
+        "packages/coding-agent/src/extensibility/extensions/runner.ts",
+        "packages/coding-agent/src/session/agent-session.ts",
+        "packages/coding-agent/src/session/runtime/compaction-runtime.ts",
+        "packages/coding-agent/src/session/runtime/compaction-summarizer.ts"
       ],
       "tests": [
         "packages/coding-agent/test/session/a-rewrite-drains-its-writer-before-locking.test.ts",
         "packages/coding-agent/test/session/a-staged-journal-rewrite-reads-only-new-bytes.test.ts",
         "packages/coding-agent/test/tailrev-compaction-elision-persist.test.ts",
-        "packages/coding-agent/test/steer-preview-drains-after-compaction.test.ts"
+        "packages/coding-agent/test/steer-preview-drains-after-compaction.test.ts",
+        "packages/coding-agent/test/compaction-abort-releases-in-progress.test.ts",
+        "packages/coding-agent/test/agent-session-auto-compaction-queue.test.ts",
+        "packages/agent/test/a-failed-staged-summary-resumes-where-it-stopped.test.ts"
       ],
       "owning_issue": "https://github.com/Wladefant/veyyon/issues/1225",
       "risk": "high",
@@ -215,6 +271,59 @@
       "owning_issue": "https://github.com/Wladefant/superboard/issues/3367",
       "risk": "high",
       "components": ["coding-agent", "supervisor"]
+    },
+    "session-retry-fallback": {
+      "name": "Session retry fallback",
+      "description": "Keep the primary through a short provider outage and restore it from fallback only at a turn boundary.",
+      "entry_files": [
+        "packages/coding-agent/src/session/runtime/retry-runtime.ts",
+        "packages/coding-agent/src/session/runtime/retry-fallback.ts"
+      ],
+      "tests": [
+        "packages/coding-agent/test/a-retry-walks-the-fallback-chain-before-it-gives-up.test.ts",
+        "packages/coding-agent/test/a-non-usage-limit-fallback-does-not-suppress-selector.test.ts",
+        "packages/coding-agent/test/agent-session-retry-cap.test.ts",
+        "packages/coding-agent/test/agent-session-retry-recovery.test.ts",
+        "packages/coding-agent/test/turn-recovery-replay-unsafe.test.ts",
+        "tests/simulations/src/turn-sim/retry-model-fallback.test.ts"
+      ],
+      "owning_issue": "https://github.com/Wladefant/veyyon/issues/1284",
+      "risk": "high",
+      "components": ["coding-agent", "session"],
+      "docs": ["docs/handbook/src/reference/settings.md"]
+    },
+      "read-url-lists": {
+        "name": "Read lists with web URLs",
+        "description": "Read semicolon-delimited targets separately without splitting semicolons inside a URL.",
+        "entry_files": [
+          "packages/coding-agent/src/tools/fs/read.ts",
+          "packages/coding-agent/src/tools/fs/read-paths.ts"
+        ],
+        "tests": [
+          "packages/coding-agent/test/tools/a-url-read-degrades-on-a-payload-or-link-it-cannot-use.test.ts",
+          "packages/coding-agent/test/tools/a-read-of-a-semicolon-list-reaches-every-target.test.ts"
+        ],
+        "owning_issue": "https://github.com/Wladefant/veyyon/issues/1104",
+        "risk": "low",
+        "docs": [
+          "docs/handbook/src/context/reads-search.md"
+        ]
+      },
+    "eval-status-sanitization": {
+      "name": "Eval tool status sanitization",
+      "description": "Filter credential data from tool status before publishing live events or retaining results.",
+      "entry_files": [
+        "packages/coding-agent/src/eval/agent-bridge.ts",
+        "packages/coding-agent/src/eval/js/context-manager.ts",
+        "packages/coding-agent/src/eval/js/executor.ts",
+        "packages/coding-agent/src/eval/js/tool-bridge.ts",
+        "packages/coding-agent/src/secrets/producer-output.ts"
+      ],
+      "tests": ["packages/coding-agent/test/eval/an-eval-status-withholds-credential-data.test.ts"],
+      "owning_issue": "https://github.com/Wladefant/veyyon/issues/939",
+      "risk": "medium",
+      "components": ["coding-agent", "eval"],
+      "docs": ["docs/tools/eval.md"]
     }
   }
 }

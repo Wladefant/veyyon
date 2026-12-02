@@ -65,9 +65,12 @@ Controlled dispatch preserves the existing inputs:
   `cargo_packages` empty to skip Cargo; `[]` is not the empty input.
 - `typecheck=true` runs only the explicit full workspace typecheck job.
 
-Runner labels, job deadlines, one-at-a-time shards, process-group cleanup, and
-`cancel-in-progress: false` stay unchanged. Moving a PR back to draft suppresses
-future draft updates; it does not cancel an already admitted running job.
+Automatic `prepare` jobs have ten minutes for setup, native compilation, and
+artifact upload. Automatic test shards keep their five-minute limit. Manual
+`prepare` and shard jobs keep their fifteen-minute limit.
+
+Moving a PR back to draft suppresses future draft updates. It does not cancel
+an already admitted running job.
 
 ## Focused validation
 
