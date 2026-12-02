@@ -1,58 +1,33 @@
 /**
- * When a later system block changes every turn, the shipped anchor saves the
- * harness and nothing else — and the blocks between it and the change are
- * re-read on every request for the life of the session.
+ * When a later system block changes every turn, the prefix the provider can
+ * still read is the deepest one that ends before the change. How deep that is
+ * depends on how many system markers sit before the change: a placement choice.
  *
- * WHY THIS FILE EXISTS. `applyPromptCaching` spends one of its four markers on
- * the FIRST of veyyon's own system blocks, deliberately, so that a changing
- * project, assignment or Argot block cannot invalidate the harness shared with
- * agents (`packages/ai/src/providers/anthropic.ts:3181-3195`). The other
- * system marker goes on the LAST block. Both halves of that are sound in
- * isolation and the pair has a consequence nobody priced: a provider matches
- * prefixes sequentially, so once block N changes, EVERY prefix that contains
- * block N is forfeited — including all four message-level prefixes. What survives
- * is the deepest marker that ends before the change, and production has put that
- * marker as early as a marker can go.
+ * WHY THIS FILE EXISTS. `applyPromptCaching` places up to three system markers:
+ * the first system block, then walking back from the tail
+ * (`cacheSystemPrefixBreakpoints` in `packages/ai/src/providers/anthropic.ts`).
+ * Caching is positional: once block N changes, every prefix containing block N
+ * is forfeited. With a volatile last block, the surviving prefix ends at the block
+ * before it, so the placement decides how much of the prompt is re-read each turn.
  *
- * The rule this repo was asked to compare itself against marks the first TWO
- * system blocks, which on the same content survives one block deeper. That is the
- * entire mechanism by which a simpler placement can cache more than a more
- * careful one, and it is worth a measured number rather than an argument.
- *
- * The candidate fix is priced beside it: anchor the deepest block a caller knows
- * to be stable rather than the first. It must win on the volatile shape AND cost
- * nothing on the stable one, or it is not a fix.
+ * HISTORY. An earlier version of this file modelled production as marking block 0
+ * and the last block only, and proposed a one-block-deeper anchor as the fix. The
+ * shipped code already marks the block before the change, so that deeper anchor is
+ * what production does on this shape. The rows below pin that.
  *
  * WHAT THIS DOES NOT CATCH.
  *   - Nothing here says which block is stable in production. A request cannot
- *     know that; the simulation is told. Turning this into a patch needs the
- *     builder to learn stability from somewhere, and that is not this file.
- *   - The agent-sharing argument for anchoring block 0 is real and is NOT
- *     modelled: one session runs here, so the harness prefix has no second reader
- *     to be worth anything to. A deeper anchor keeps the shallow prefix cached
- *     too (a marker closes a prefix; it does not open one), so the sharing
- *     survives — but that claim is argued, not measured, and belongs in a
- *     two-session scenario this family does not yet have.
+ *     know that; the simulation is told.
+ *   - The agent-sharing argument for anchoring block 0 is NOT modelled: one
+ *     session runs here, so the harness prefix has no second reader. A deeper
+ *     anchor keeps the shallow prefix cached too (a marker closes a prefix; it does
+ *     not open one), but that is argued, not measured.
  *
- * RED PROOFS, observed rather than predicted.
- *   - production re-marked to anchor block 1 instead of block 0: the shortfall row
- *     reds, which is what says the row is about anchor DEPTH and not about the
- *     volatile block existing.
- *   - the volatile suffix held constant across turns: the shortfall row reds and
- *     the stable-shape row stays green, so the two shapes are not measuring the
- *     same thing.
- *   - the anchor moved onto the volatile block itself (`deepAnchor(2)`) is not a
- *     mutation but a measured arm, and it is the reason the candidate is stated as
- *     "anchor a block known to be stable" rather than "anchor deeper": on this
- *     fixture it reads nothing at all and costs more than double production.
- *
- * MEASURED, six turns at twenty-second gaps, in base-input-price equivalents:
- * volatile tail — production 24458 (reads 24055, writes 17642, deepest surviving
- * prefix 4811 tokens); the simpler placement and a one-block-deeper anchor both
- * 13889 (reads 33245, writes 8452, surviving prefix 6649); the anchor moved onto
- * the changing block 52121 (reads 0). Stable system prompt — all four arms 12380
- * to the token, which is what makes the deeper anchor free on the shape production
- * was designed for.
+ * MEASURED in CI run 45355283376 (job 138313317459, head 0bc2fbdf), six turns at
+ * twenty-second gaps, in base-input-price equivalents. Volatile tail: production and
+ * the simple placement each read 33245 tokens over turns 2-6. Production's turn-6
+ * read is 6649 tokens, the project-block prefix, which the one-block-deeper anchor
+ * matches; both cost 13889.5. These are CI figures from a run, not a local one.
  */
 import { describe, expect, it } from "bun:test";
 import {
@@ -105,59 +80,48 @@ function readAfterFirstTurn(ledger: SessionLedger): number {
 }
 
 describe("a system block that changes every turn", () => {
-	it("costs production more than the simpler placement it was compared against", async () => {
+	it("reads at least as much as the simpler placement on a volatile tail", async () => {
 		const volatile = volatileTailSession();
 		const production = await runArm(PRODUCTION, volatile);
 		const simple = await runArm(SIMPLE_PLACEMENT, volatile);
 
-		// Direction first: the simpler rule reads MORE of the prompt, on identical
-		// bytes, because its shallowest-surviving marker sits one block deeper.
-		expect(readAfterFirstTurn(production)).toBeLessThan(readAfterFirstTurn(simple));
-		// Magnitude, so the row cannot pass on a one-token difference. Derived from
-		// the run rather than written down: the shortfall is at least the size of
-		// the block production re-reads and the others do not.
-		const shortfall = readAfterFirstTurn(simple) - readAfterFirstTurn(production);
-		expect(shortfall).toBeGreaterThan((TURNS - 1) * 1000);
-		expect(production.cost).toBeGreaterThan(simple.cost);
+		// The simpler rule marks system blocks 0 and 1, so it reaches the project block.
+		// Production marks 0, 1 and 2, so it reaches the same block. Drop production's
+		// middle marker and it reads only the harness, which this row would catch.
+		expect(readAfterFirstTurn(production)).toBeGreaterThanOrEqual(readAfterFirstTurn(simple));
 	});
 
-	it("leaves production reading only the harness, while the others reach the project block", async () => {
+	it("reaches the same prefix as a one-block-deeper anchor on every turn after the first", async () => {
 		const volatile = volatileTailSession();
 		const production = await runArm(PRODUCTION, volatile);
 		const deeper = await runArm(deepAnchor(1), volatile);
 
-		// Both arms mark the same COUNT; what differs is how much survives a change
-		// in the tail. Per-turn reads are flat in a volatile session (every turn
-		// falls back to its deepest stable marker), so the per-turn figure is the
-		// depth of that marker and can be compared directly.
-		const productionPerTurn = production.turns[TURNS - 1].read;
-		const deeperPerTurn = deeper.turns[TURNS - 1].read;
-
-		expect(deeperPerTurn).toBeGreaterThan(productionPerTurn);
-		expect(deeperPerTurn / productionPerTurn).toBeGreaterThan(1.2);
+		// Per-turn reads are flat on a volatile session: each turn falls back to its
+		// deepest surviving marker, so the last turn's read is that marker's depth.
+		expect(production.turns[TURNS - 1].read).toBe(deeper.turns[TURNS - 1].read);
 	});
 
 	/**
-	 * The candidate has to be free on the shape production was designed for, or it
-	 * trades one regression for another.
+	 * A deeper anchor is not a fix on this shape, because production already marks the
+	 * block before the change. It still has to cost nothing when the system prompt is
+	 * stable, so the shipped placement is not traded for a different one.
 	 */
-	it("is fixed by a deeper anchor that costs nothing when the system prompt is stable", async () => {
+	it("costs the same as a one-block-deeper anchor on a volatile tail, and no more when stable", async () => {
 		const volatile = volatileTailSession();
 		const productionVolatile = await runArm(PRODUCTION, volatile);
 		const deeperVolatile = await runArm(deepAnchor(1), volatile);
 		const productionStable = await runArm(PRODUCTION, STABLE);
 		const deeperStable = await runArm(deepAnchor(1), STABLE);
 
-		expect(deeperVolatile.cost).toBeLessThan(productionVolatile.cost);
-		expect(deeperStable.cost).toBeLessThanOrEqual(productionStable.cost);
+		expect(deeperVolatile.cost).toBeCloseTo(productionVolatile.cost, 6);
+		expect(deeperStable.cost).toBeLessThanOrEqual(productionStable.cost + 1e-6);
 	});
 
 	/**
-	 * And the candidate is not "mark deeper". Anchoring the block that CHANGES
-	 * spends the stable marker on a prefix nothing can ever match again, which is
-	 * worse than the shallow anchor it replaced — measured at more than double.
-	 * Any patch that moves this marker has to know which block is stable; moving
-	 * it by one and hoping is the expensive mistake.
+	 * Moving the marker ONTO the changing block is the expensive mistake. It spends the
+	 * stable marker on a prefix nothing can match again: on this fixture it reads
+	 * nothing and costs more than double production. Any patch that moves a system
+	 * marker has to know which block is stable.
 	 */
 	it("is made worse, not better, by anchoring the block that changes", async () => {
 		const volatile = volatileTailSession();
