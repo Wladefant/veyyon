@@ -491,6 +491,20 @@ Commit conventions:
 - The release commit's subject is exactly `chore: bump version to vX.Y.Z`. `checks.yml` keys its
   changelog exemption off that prefix. `scripts/release-cut.ts` writes it; never hand-craft it.
 
+## Benchmarks
+
+Follow the global `Benchmarks` rules on every task. Keep existing CI and QA gates untouched (`checks.yml`, `ci.yml`, `proof/record.sh`).
+
+1. Select one repo-specific observable metric before changing files (for example, failing-to-passing test count, `bun run check` pass/fail, ANSI/render byte delta, or token/latency delta).
+2. Pin the authorized base (`origin/main` SHA) or an immutable read-only reference (`origin/main` file, `tests/fixtures/` corpus, or `proof/captures/x11/before/` arm) and set the pass threshold up front.
+3. Run only a focused before/after check for deterministic work (affected `bun test <file>`, `bun run check:ts`, `bun run check:tools`, or `proof/record.sh --pair proof/scenes/<name>.sh`) and a check against the pinned reference for read-only work. Do not run a synthetic or blanket suite.
+4. For speed, cost, or quality comparisons, complete a `benchmark-checklist` Loop Card before editing and include `Benchmark receipt: <HTTPS evidence URL>` in the PR done report.
+5. Record the exact command, base and head SHAs (or served identity), observed result, verdict, and raw evidence link in the existing handoff.
+
+Examples:
+- **Correctness (deterministic):** Pin `origin/main` SHA, run the focused failing test first (`bun test packages/coding-agent/test/<case>.test.ts`), apply the fix, re-run the same test plus `bun run check:ts` and `bun run check:tools`, and record the base/head SHAs, counts, verdict, and CI run URL.
+- **Measured improvement (speed, cost, or quality):** Open a `benchmark-checklist` Loop Card against `origin/main`, run `tests/evals/suites/typescript-edit/argot-bench.ts` with encoding off vs on under a fixed model and corpus, keep the change only if net tokens beat the predeclared threshold without correctness regression, and post `Benchmark receipt: <HTTPS evidence URL>` in the PR done report.
+
 ## Harness tuning
 
 When a task changes an agent harness, keep the solver model fixed and change only the harness under evaluation. Use `tests/evals/engine/task-splits.ts` to create the strict 20-feedback, 20-score, 60-final split from exactly 100 unique task IDs when a verified corpus exists. The seed and task manifest must be recorded. Never use final-set outcomes to draft, rank, or revise candidates. Run the final set once, after candidate selection.
