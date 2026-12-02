@@ -237,7 +237,7 @@ class PC2InstallContract(unittest.TestCase):
                 if path_obj.name == temp_path.name:
                     return SimpleNamespace(st_file_attributes=0x400, st_mode=0o120777)
                 return orig_lstat(path_obj)
-            with patch.object(Path, "lstat", side_effect=mock_lstat):
+            with patch.object(Path, "lstat", mock_lstat):
                 with self.assertRaisesRegex(ValueError, "Paths must not contain symlinks"):
                     installer.install_plan("v1.2.3", binary_dir, config_dir, "install.ps1")
             self.assertTrue(temp_path.exists())
