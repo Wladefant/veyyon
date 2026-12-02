@@ -154,9 +154,9 @@ describe("a tool result keeps its producing secret owner", () => {
 			execute: async () => {
 				throw error;
 			},
-		} as unknown as AgentTool, {
+		} as unknown as AgentTool, makeToolSession({
 			captureProducerSecretOwner: () => ({ redact: (text: string) => obfuscator.obfuscate(text) }),
-		} as unknown as ToolSession);
+		}));
 
 		let caught: unknown;
 		try {

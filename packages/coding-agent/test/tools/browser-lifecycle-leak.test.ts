@@ -19,7 +19,6 @@
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import { disposeOwnedResources } from "@veyyon/kernel/session/owned-resources";
 import { ToolAbortError } from "@veyyon/coding-agent/tools/core/tool-errors";
-import { Settings } from "@veyyon/coding-agent/config/settings";
 import type { ToolSession } from "@veyyon/coding-agent/sdk";
 import type { CmuxKind } from "@veyyon/coding-agent/tools/web/browser/cmux/rpc";
 import { CmuxSocketClient } from "@veyyon/coding-agent/tools/web/browser/cmux/socket-client";
@@ -37,16 +36,14 @@ import {
 	releaseTabsForOwner,
 	type TabSession,
 } from "@veyyon/coding-agent/tools/web/browser/tab-supervisor";
+import { makeToolSessionAt } from "../helpers/tool-session";
 
 function makeToolSession(sessionId?: string): ToolSession {
-	return {
-		cwd: "/tmp/test",
+	return makeToolSessionAt("/tmp/test", {
 		hasUI: true,
-		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		getSessionId: () => sessionId,
-		settings: Settings.isolated(),
-	} as unknown as ToolSession;
+	});
 }
 
 function makeKind(socketSuffix: string): CmuxKind {
