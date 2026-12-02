@@ -58,7 +58,9 @@ import {
 	TTS_LOCAL_VOICE_OPTIONS,
 } from "@veyyon/coding-agent/speech/tts/models";
 import { CONFIGURED_THINKING_LEVELS, configuredThinkingLevelsForModel } from "@veyyon/coding-agent/thinking";
+import { coldFieldsOf } from "@veyyon/kernel/session/session-cold-payloads";
 import type { SessionEntry } from "@veyyon/kernel/session/session-entries";
+import { STREAM_LOAD_THRESHOLD_BYTES } from "@veyyon/kernel/session/session-loader";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { setAgentDir } from "@veyyon/utils";
 import type { z } from "zod/v4";
@@ -1754,6 +1756,136 @@ describe("ACP agent", () => {
 			]);
 		} finally {
 			await harness.agent.closeSession({ sessionId });
+			harness.abortController.abort();
+		}
+	});
+
+	it("replays compacted assistant and tool content without warming it and appends the next prompt", async () => {
+		const harness = await createHarness();
+		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		try {
+			const original = harness.findSession(created.sessionId);
+			if (!original) throw new Error("ACP session was not registered");
+			const earlyToolCallId = "toolu_compacted_replay";
+			const earlyPayload = Array.from({ length: 33 }, (_, index) => ({
+				type: "text" as const,
+				text: `EARLY-TOOL-PAYLOAD-${index}:${"x".repeat(256 * 1024)}`,
+			}));
+			const earlyDetails = { marker: "EARLY-TOOL-DETAILS", retained: true };
+			original.sessionManager.appendMessage({ role: "user", content: "run the early tool", timestamp: Date.now() });
+			const assistantId = original.sessionManager.appendMessage({
+				role: "assistant",
+				content: [
+					{ type: "text", text: "EARLY-ASSISTANT-COLD" },
+					{ type: "toolCall", id: earlyToolCallId, name: "inspect", arguments: { target: "early-file" } },
+					{ type: "toolCall", id: "toolu_dangling", name: "inspect", arguments: {} },
+				],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: TEST_MODELS[0].id,
+				usage: { ...emptyUsage(), input: 1, output: 1, totalTokens: 2 },
+				stopReason: "toolUse",
+				timestamp: Date.now(),
+			});
+			const toolResultId = original.sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: earlyToolCallId,
+				toolName: "inspect",
+				content: earlyPayload,
+				details: earlyDetails,
+				isError: false,
+				timestamp: Date.now(),
+			});
+			const tailUserId = original.sessionManager.appendMessage({
+				role: "user",
+				content: "TAIL-USER-KEPT",
+				timestamp: Date.now(),
+			});
+			original.sessionManager.appendMessage(makeAssistantMessage("TAIL-ASSISTANT-KEPT"));
+			original.sessionManager.appendCompaction("compact the early turn", undefined, tailUserId, 1000);
+			await original.sessionManager.ensureOnDisk();
+			await original.sessionManager.flush();
+			const file = original.sessionManager.getSessionFile();
+			if (!file) throw new Error("ACP session has no transcript file");
+			expect(fs.statSync(file).size).toBeGreaterThanOrEqual(STREAM_LOAD_THRESHOLD_BYTES);
+			const jsonlFilesBefore = fs
+				.readdirSync(path.dirname(file))
+				.filter(name => name.endsWith(".jsonl"))
+				.sort();
+
+			await harness.agent.closeSession({ sessionId: created.sessionId });
+			harness.updates.length = 0;
+			await harness.agent.loadSession({ sessionId: created.sessionId, cwd: harness.cwdA, mcpServers: [] });
+			const reopened = harness.sessions.at(-1);
+			if (!reopened) throw new Error("cold-loaded ACP session was not registered");
+			expect(reopened).not.toBe(original);
+			expect(reopened.sessionManager.getSessionFile()).toBe(file);
+			// Windows does not pin session file readers, so its replay starts warm.
+			if (process.platform !== "win32") {
+				const branch = reopened.sessionManager.getBranch();
+				const assistant = branch.find(entry => entry.id === assistantId);
+				const toolResult = branch.find(entry => entry.id === toolResultId);
+				if (assistant?.type !== "message" || toolResult?.type !== "message") {
+					throw new Error("Cold entries are missing from the reopened transcript");
+				}
+				expect(coldFieldsOf(toolResult.message)?.includes("content")).toBe(true);
+				expect(coldFieldsOf(assistant.message)?.includes("content")).toBe(true);
+			}
+
+			const toolUpdates = harness.updates
+				.filter(notification => notification.sessionId === created.sessionId)
+				.map(notification => notification.update)
+				.filter(update => "toolCallId" in update && update.toolCallId === earlyToolCallId);
+			const start = toolUpdates.find(update => update.sessionUpdate === "tool_call");
+			const completion = toolUpdates.find(
+				update => update.sessionUpdate === "tool_call_update" && update.status === "completed",
+			);
+			expect(start).toEqual(
+				expect.objectContaining({
+					sessionUpdate: "tool_call",
+					toolCallId: earlyToolCallId,
+					rawInput: { target: "early-file" },
+				}),
+			);
+			expect(completion).toEqual(
+				expect.objectContaining({
+					sessionUpdate: "tool_call_update",
+					toolCallId: earlyToolCallId,
+					rawOutput: expect.objectContaining({ content: earlyPayload, details: earlyDetails }),
+				}),
+			);
+			const replayText = harness.updates
+				.filter(notification => notification.sessionId === created.sessionId)
+				.flatMap(({ update }) =>
+					(update.sessionUpdate === "user_message_chunk" || update.sessionUpdate === "agent_message_chunk") &&
+					update.content.type === "text"
+						? [update.content.text]
+						: [],
+				)
+				.join("\n");
+			expect(replayText).toContain("EARLY-ASSISTANT-COLD");
+			expect(
+				harness.updates.some(({ update }) => "toolCallId" in update && update.toolCallId === "toolu_dangling"),
+			).toBe(false);
+			expect(replayText).toContain("TAIL-USER-KEPT");
+			expect(replayText).toContain("TAIL-ASSISTANT-KEPT");
+			expect(toolUpdates.indexOf(start)).toBeLessThan(toolUpdates.indexOf(completion));
+
+			const entriesBeforePrompt = fs.statSync(file).size;
+
+			await harness.agent.prompt({
+				sessionId: created.sessionId,
+				prompt: [{ type: "text", text: "continue after replay" }],
+			});
+			const jsonlFilesAfter = fs
+				.readdirSync(path.dirname(file))
+				.filter(name => name.endsWith(".jsonl"))
+				.sort();
+			expect(jsonlFilesAfter).toEqual(jsonlFilesBefore);
+			expect(fs.statSync(file).size).toBeGreaterThan(entriesBeforePrompt);
+			expect(reopened.sessionManager.getSessionFile()).toBe(file);
+		} finally {
+			await harness.agent.closeSession({ sessionId: created.sessionId });
 			harness.abortController.abort();
 		}
 	});
