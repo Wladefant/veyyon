@@ -229,6 +229,7 @@ export class IrcContinuationOutbox {
 		if (claim < 0 || input < 0) return;
 		let messages: AgentMessage[] = [];
 		for (let i = Math.max(claim, input) + 1; i < entries.length; i++) {
+			const entry = entries[i]!;
 			if (
 				entry.type === "custom" &&
 				entry.customType === "irc:continuation-attempt" &&
