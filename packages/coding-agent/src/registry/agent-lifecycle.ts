@@ -75,6 +75,8 @@ interface AdoptedAgent {
 	pruneAfterMs: number;
 	pruneWaitingAfterMs: number;
 	revive?: AgentReviver;
+	/** Changes when this adoption gets a new deadline, even if it is later consumed. */
+	deadlineGeneration: number;
 	deadline?: number;
 	/** Which stage `deadline` belongs to, so the timer knows what to do when it fires. */
 	stage?: "park" | "prune";
@@ -88,6 +90,7 @@ interface AdoptedAgent {
  * function is what keeps that pair from drifting.
  */
 function arm(adopted: AdoptedAgent, at: number, stage: "park" | "prune"): void {
+	adopted.deadlineGeneration++;
 	adopted.deadline = at;
 	adopted.stage = stage;
 }
@@ -121,6 +124,7 @@ function adoption(
 		pruneAfterMs: parked,
 		pruneWaitingAfterMs: parked === 0 ? 0 : Math.max(parked, waitingAfterMs ?? parked),
 		revive,
+		deadlineGeneration: 0,
 	};
 }
 
@@ -200,7 +204,10 @@ export class AgentLifecycleManager {
 	readonly #registry: AgentRegistry;
 	readonly #adopted = new Map<string, AdoptedAgent>();
 	/** Latest park per ID. A replacement queues behind an older close, but owns its own park. */
-	readonly #parking = new Map<string, { ref: AgentRef; session: AgentSession; done: Promise<void> }>();
+	readonly #parking = new Map<
+		string,
+		{ ref: AgentRef; session: AgentSession; adopted: AdoptedAgent; generation: number; done: Promise<void> }
+	>();
 	readonly #disposingForPark = new Set<AgentSession>();
 	/** Ids whose stalled outcome is currently being persisted by {@link prune} or {@link cleanupParkedOrphans}. */
 	readonly #stalling = new Set<string>();
@@ -351,7 +358,14 @@ export class AgentLifecycleManager {
 		// actually happens.
 		if (!adopted || !ref || !session) return;
 		const previous = this.#parking.get(id);
-		if (previous?.ref === ref && previous.session === session) return previous.done;
+		const generation = adopted.deadlineGeneration;
+		if (
+			previous?.ref === ref &&
+			previous.session === session &&
+			previous.adopted === adopted &&
+			previous.generation === generation
+		)
+			return previous.done;
 		disarm(adopted);
 		this.#scheduleNext();
 		// A pinned agent is on screen. The deadline stays disarmed; the unpin re-arms
@@ -359,7 +373,7 @@ export class AgentLifecycleManager {
 		if (this.#pinned.has(id)) return;
 
 		const { promise: done, resolve } = Promise.withResolvers<void>();
-		const pending = { ref, session, done };
+		const pending = { ref, session, adopted, generation, done };
 		this.#parking.set(id, pending);
 		let parked = false;
 		try {
@@ -367,6 +381,8 @@ export class AgentLifecycleManager {
 				await previous.done;
 				if (
 					this.#registry.get(id) !== ref ||
+					this.#adopted.get(id) !== adopted ||
+					adopted.deadlineGeneration !== generation ||
 					ref.session !== session ||
 					ref.status !== "idle" ||
 					this.#pinned.has(id)
@@ -382,11 +398,12 @@ export class AgentLifecycleManager {
 				});
 				return;
 			}
-			// A follow-up may have started, or a screen attached, while the durable
-			// flush was in flight. Re-check identity, status and pin before closing any
-			// live resources.
+			// A follow-up or a screen attachment can renew the deadline during the flush.
+			// Re-check before closing any live resources.
 			if (
 				this.#registry.get(id) !== ref ||
+				this.#adopted.get(id) !== adopted ||
+				adopted.deadlineGeneration !== generation ||
 				ref.session !== session ||
 				ref.status !== "idle" ||
 				this.#pinned.has(id)
@@ -413,7 +430,8 @@ export class AgentLifecycleManager {
 					current === ref &&
 					ref.status === "idle" &&
 					ref.session === session &&
-					currentAdoption &&
+					currentAdoption === adopted &&
+					adopted.deadlineGeneration === generation &&
 					currentAdoption.idleTtlMs > 0 &&
 					!this.#pinned.has(id)
 				) {
