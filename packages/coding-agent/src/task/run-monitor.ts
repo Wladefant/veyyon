@@ -490,21 +490,25 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 		watchdogTimer = undefined;
 		if (resolved || abortSignal.aborted) return;
 		const queuedSince = allToolsQueuedSince;
-		const deadline = queuedSince !== undefined
-			? queuedSince + SPAWN_QUEUE_DEADLINE_MS
-			: lastProgressEventAt +
-				resolveWatchdogPhaseLimitMs(watchdogPhase, {
-					model: activeSession?.model,
-					settings: args.settings,
-				});
-		watchdogTimer = setTimeout(() => {
-			if (resolved || abortSignal.aborted) return;
-			if (Date.now() < deadline) {
-				armPhaseWatchdog();
-				return;
-			}
-			requestAbort(queuedSince !== undefined ? "spawn-queue-timeout" : "stalled");
-		}, Math.max(0, deadline - Date.now()));
+		const deadline =
+			queuedSince !== undefined
+				? queuedSince + SPAWN_QUEUE_DEADLINE_MS
+				: lastProgressEventAt +
+						resolveWatchdogPhaseLimitMs(watchdogPhase, {
+							model: activeSession?.model,
+							settings: args.settings,
+						});
+		watchdogTimer = setTimeout(
+			() => {
+				if (resolved || abortSignal.aborted) return;
+				if (Date.now() < deadline) {
+					armPhaseWatchdog();
+					return;
+				}
+				requestAbort(queuedSince !== undefined ? "spawn-queue-timeout" : "stalled");
+			},
+			Math.max(0, deadline - Date.now()),
+		);
 	};
 	armPhaseWatchdog();
 	const beginSessionInitialization = (): void => {

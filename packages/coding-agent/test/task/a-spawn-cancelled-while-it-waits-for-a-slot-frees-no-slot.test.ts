@@ -167,10 +167,9 @@ describe("inline spawn queue observations", () => {
 		const ran = recordRuns();
 		const updates: TaskToolDetails[] = [];
 		const cancel = new AbortController();
-		const run = createScheduler().runInline(
-			{ ...callFor(updates), signal: cancel.signal },
-			[{ agent: "task", name: "InlineChild", task: "Work." }],
-		);
+		const run = createScheduler().runInline({ ...callFor(updates), signal: cancel.signal }, [
+			{ agent: "task", name: "InlineChild", task: "Work." },
+		]);
 		const queueStates = () => updates.flatMap(update => update.waitingForSpawnSlot ?? []);
 		try {
 			expect(queueStates()).toEqual([true]);
