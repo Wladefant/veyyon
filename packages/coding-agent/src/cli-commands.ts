@@ -21,7 +21,7 @@ export const commands: CommandEntry[] = [
 	{
 		name: "terminal-control",
 		load: () => import("./commands/terminal-control").then(m => m.default),
-		summary: { description: "Rotate a live terminal's control credential" },
+		summary: { description: "Manage and rotate terminal control session credentials" },
 	},
 	{
 		name: "launch",
@@ -128,11 +128,6 @@ export const commands: CommandEntry[] = [
 		},
 	},
 	{
-		name: "lane-admission",
-		load: () => import("./commands/lane-admission").then(m => m.default),
-		summary: { description: "Manage host-wide shared lane admission slots" },
-	},
-	{
 		name: "licenses",
 		load: () => import("./commands/licenses").then(m => m.default),
 		summary: { description: "Print Veyyon and third-party license notices" },
@@ -167,7 +162,7 @@ export const commands: CommandEntry[] = [
 		name: "session",
 		load: () => import("./commands/session").then(m => m.default),
 		aliases: ["sessions"],
-		summary: { description: "Study a stored session (timing, tool cost, turn cadence)" },
+		summary: { description: "Study and recover a stored session" },
 	},
 	{
 		name: "setup",
@@ -212,7 +207,9 @@ export const commands: CommandEntry[] = [
 	{
 		name: "browser-extension",
 		load: () => import("./commands/browser-extension").then(m => m.default),
-		summary: { description: "Set up and control the Chrome extension bridge for the browser tool" },
+		summary: {
+			description: "Set up and control the Chrome extension bridge used by the browser tool (app.extension)",
+		},
 	},
 	{
 		name: "tiny-models",

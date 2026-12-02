@@ -58,6 +58,25 @@ Automatic handoff runs only after a safely completed turn, before the next reque
 
 The summary model must fit the current context, an 8,000-token reserve for added instructions, and its full output limit, including reasoning. Automatic handoff skips models without a known output limit. The request explicitly uses that same model output limit. The successor keeps the persisted child initialization contract for later revival. It keeps existing jobs and descendants, refreshes provider routing, and rebases the current context estimate without stopping the active tool loop.
 
+## Terminal steering custody
+
+The authenticated terminal owner records ordinary Telegram deliveries with a
+stable delivery tag in its session journal before acknowledging them. Acceptance
+does not mean a turn took the input. A matching user entry confirms admission;
+the Telegram trace separately records the provider call.
+
+On reopen, the terminal queues the unresolved records in journal order under
+the original owner. It skips inputs with a matching user entry or a recorded
+withdrawal. Taking a delivery back into the editor withdraws the original
+delivery. Recovery does not repeat an admitted user entry or resume ambiguous
+provider or tool effects. Untagged input and operator answers keep their
+existing paths. A live terminal warns about the oldest queued delivery after
+one minute and reports its current wait reason.
+
+Before a parked child is reported stalled, the registry checks its saved
+branch for a terminal yield in the current assignment or continuation. Pruning
+removes the live registration, not the transcript.
+
 ## Implementation Files
 
 - [`kernel/src/session/session-manager.ts`](../../kernel/src/session/session-manager.ts): orchestration: tree/leaf, appends, persistence, blobs, lifecycle factories
@@ -927,6 +946,9 @@ Rationale in code: avoid persisting sessions that never produced an assistant re
 
 - `flush()` drains the async disk chain, the open writer's queued appends, and storage-level backing writes (no `fsync`). `flushSync()` checks latched errors and performs a synchronous full rewrite only when in-memory state is divergent or the file is not current; otherwise it returns without rewriting.
 - Atomic rewrites (`#rewriteAtomically`) delegate to `storage.writeTextAtomic`: temp-write, an async `datasync` of the staged file, then rename over the target (with an EPERM-safe move-aside fallback). The flush runs before the rename because ext4 writes back a file renamed over another inside `rename(2)` (`auto_da_alloc`), which held the event loop for tens of milliseconds on a 420 MB session; it also makes the replacement survive a power cut.
+- The async rewrite fences new appends and drains its writer before it takes the journal lock. This keeps a queued append from waiting behind a rewrite that is waiting to close the writer.
+- An ordinary async rewrite of a file journal takes one identity and byte-length snapshot under the journal lock. If the file changed, refresh scans only that prefix in chunks. A short read stops the rewrite.
+- Publication does not reread the whole original journal or the staged file. It verifies the original file identity and length, then replays bytes appended after the refresh snapshot. It leaves the original in place if it cannot replay those bytes safely within the 1 MiB synchronous read limit.
 - `rewriteEntries(updated)` takes the entries a caller changed in place (prune, supersede, shake, image drop, recovered retry marker, compaction tail elision, dead-end warning stamp). `#tailRewritePlan` keeps the file's entry lines before the earliest of them and publishes through `storage.rewriteTailAtomic(path, headBytes, keepBytes, head, tail)`, which writes the title slot and the header as `head` in place of the old file's first `headBytes` bytes, copies the kept entry lines after it, writes the serialized lines from the earliest updated entry on after those, flushes the staged file the same way, then renames. A head as long as the bytes it replaces is written over a reflink or in-kernel copy of the file; a head of another length moves the kept lines through a 1 MiB buffer, and the kept entries' offsets move by the difference. Cold entries are rebased onto the republished file object by changing one base offset (`ColdEntryPayloads.rebase`), not entry by entry, and the replaced file's reader closes asynchronously. The byte offsets come from the last publish plus every append since, hot appends and `title_change` appends alike, each recorded in file order when it is handed to the writer (`#publishedFileState.lines`); an entry replaced, dropped or reordered since that publish ends the kept prefix. A rename changes only the slot and appends an entry, so the next rewrite keeps the lines before its update. `setCwd` and `moveTo` change only the header, so their rewrite keeps every entry line. The whole body is written instead when the file is not exactly as published (size or identity changed), it holds a foreign line, the backend has no `rewriteTailAtomic`, or an updated entry is not in the session. `rewriteEntries()` with no list writes the whole body; fork does the same.
 - `setSessionName` instead appends a `title_change` entry and overwrites the fixed-width title slot in place, falling back to a fenced atomic rewrite on failure or when the file has no slot yet. Load-time migrations and other in-memory divergence (`#rewriteRequired`) instead trigger a synchronous full rewrite (`#rewriteSynchronously`) on the next persist.
 
