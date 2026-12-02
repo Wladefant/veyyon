@@ -11,6 +11,7 @@
  */
 
 import { statSync } from "node:fs";
+import { readSessionExit } from "@veyyon/kernel/session/exit-diagnostics";
 import { readColdEntry } from "@veyyon/kernel/session/session-cold-payloads";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { clamp, errorMessage, isRecord, logger } from "@veyyon/utils";
@@ -585,6 +586,7 @@ export class AgentLifecycleManager {
 				ref.kind !== "sub" ||
 				ref.status !== "parked" ||
 				!ref.parentId ||
+				ref.coldRestoredFromDisk ||
 				this.#registry.get(ref.parentId) ||
 				this.#parking.get(ref.id)?.ref === ref ||
 				this.#revivals.has(ref.id) ||
@@ -595,7 +597,7 @@ export class AgentLifecycleManager {
 			const reason = "Parent session no longer exists.";
 			if (!ref.terminalOutcome) {
 				this.#stalling.add(ref.id);
-				let outcome: AgentTerminalOutcome | undefined;
+				let outcome: AgentTerminalOutcome | null | undefined;
 				try {
 					outcome = await this.#reconcilePruneOutcome(ref, reason);
 				} finally {
@@ -621,19 +623,24 @@ export class AgentLifecycleManager {
 		}
 	}
 
-	/** Resolve the current child phase before writing a stalled notice. */
-	async #reconcilePruneOutcome(ref: AgentRef, reason: string): Promise<AgentTerminalOutcome | undefined> {
-		const parentSession = ref.parentId ? this.#registry.get(ref.parentId)?.session : undefined;
+	/** Resolve the current child phase. Null means quiet history; undefined means retry. */
+	async #reconcilePruneOutcome(ref: AgentRef, reason: string): Promise<AgentTerminalOutcome | null | undefined> {
+		const cold = ref.coldRestoredFromDisk === true;
+		// Keep the cold notice and its exit in the same journal, even if a parent is live.
+		const parentSession = !cold && ref.parentId ? this.#registry.get(ref.parentId)?.session : undefined;
 		let manager = parentSession?.sessionManager;
 		let child: SessionManager | undefined;
 		try {
 			if (this.#disposed) return undefined;
 			const file = ref.sessionFile;
-			const hasTranscript = file && statSync(file, { throwIfNoEntry: false })?.isFile();
+			const stat = file ? statSync(file, { throwIfNoEntry: false }) : undefined;
+			const hasTranscript = stat?.isFile();
+			if (cold && (!hasTranscript || stat?.size === 0)) return null;
 			if (file && (hasTranscript || !manager)) {
 				child = await SessionManager.open(file, undefined, undefined, { suppressBreadcrumb: true });
 				manager ??= child;
 			}
+			let pendingExitId: string | false | undefined;
 			if (hasTranscript && child) {
 				const branch = child.getBranch();
 				for (let i = branch.length - 1; i >= 0; i--) {
@@ -645,17 +652,37 @@ export class AgentLifecycleManager {
 					) {
 						break;
 					}
+					if (cold && pendingExitId === undefined) {
+						const exit = readSessionExit(entry);
+						if (exit) pendingExitId = exit.pendingToolCalls?.length ? entry.id : false;
+					}
 					if (entry.type !== "message") continue;
+					// A message newer than the exit supersedes its pending-call snapshot.
+					pendingExitId ??= false;
 					if (entry.message.role === "user") break;
 					if (entry.message.role !== "toolResult" || entry.message.toolName !== TOOL.yield) continue;
 					const materialized = readColdEntry(entry) ?? entry;
 					if (materialized.type !== "message" || materialized.message.role !== "toolResult") continue;
 					const { toolName, isError, details } = materialized.message;
 					if (isTerminalYieldToolResult({ toolName, isError, result: { details } })) {
+						if (cold) return null;
 						return isRecord(details) && details.status === "aborted" ? "cancelled" : "completed";
 					}
 				}
+				if (
+					pendingExitId &&
+					branch.findLast(
+						entry =>
+							entry.type === "custom_message" &&
+							entry.customType === "agent-terminal-outcome" &&
+							isRecord(entry.details) &&
+							entry.details.exitEntryId === pendingExitId,
+					)
+				) {
+					return null;
+				}
 			}
+			if (cold && !pendingExitId) return null;
 			if (
 				!manager ||
 				this.#disposed ||
@@ -672,7 +699,7 @@ export class AgentLifecycleManager {
 				"agent-terminal-outcome",
 				content,
 				true,
-				{ agentId: ref.id, outcome: "stalled", reason },
+				{ agentId: ref.id, outcome: "stalled", reason, ...(pendingExitId && { exitEntryId: pendingExitId }) },
 				"agent",
 			);
 			await manager.flush();
@@ -808,16 +835,18 @@ export class AgentLifecycleManager {
 			waitingOnPeer: ref.waitingOnPeer === true,
 			parkedForMs: Date.now() - ref.lastActivity,
 		});
-		if (!ref.terminalOutcome) {
-			const reason = "Assignment was pruned before reporting a terminal outcome.";
+		if (!ref.terminalOutcome && ref.kind === "sub") {
+			const reason = ref.coldRestoredFromDisk
+				? "Previous process exited with pending tool calls."
+				: "Assignment was pruned before reporting a terminal outcome.";
 			this.#stalling.add(id);
-			let outcome: AgentTerminalOutcome | undefined;
+			let outcome: AgentTerminalOutcome | null | undefined;
 			try {
 				outcome = await this.#reconcilePruneOutcome(ref, reason);
 			} finally {
 				this.#stalling.delete(id);
 			}
-			if (!outcome) {
+			if (outcome === undefined) {
 				const adopted = this.#adopted.get(id);
 				if (adopted) arm(adopted, Date.now() + PARKED_ORPHAN_RECHECK_MS, "prune");
 				this.#scheduleNext();
@@ -831,7 +860,7 @@ export class AgentLifecycleManager {
 				this.#parking.get(id)?.ref === ref
 			)
 				return;
-			this.#registry.recordTerminalOutcome(id, outcome, outcome === "stalled" ? reason : undefined);
+			if (outcome) this.#registry.recordTerminalOutcome(id, outcome, outcome === "stalled" ? reason : undefined);
 		}
 		const current = this.#registry.get(id);
 		if (
