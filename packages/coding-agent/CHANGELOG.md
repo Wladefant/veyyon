@@ -40,6 +40,7 @@
 - Report whether a launch broker candidate exited or startup timed out. Keep a missing endpoint separate from the unknown cause ([Refs Wladefant/superboard#2626](https://github.com/Wladefant/superboard/issues/2626)).
 - Bound stderr history across supervised child runs. Keep active files and seven days of sealed evidence when the profile reaches the cap ([Refs Wladefant/superboard#3367](https://github.com/Wladefant/superboard/issues/3367)).
 - Keep scanned long Bash output lines in a readable artifact without losing the command's exit status ([Refs Wladefant/superboard#2616](https://github.com/Wladefant/superboard/issues/2616)).
+- Refuse direct test runners in the Windows Bash tool. Send tests to CI, or use the installed slot helper when local checks are permitted ([Refs Wladefant/superboard#2596](https://github.com/Wladefant/superboard/issues/2596)).
 - Report terminal queue capacity while delivery is blocked. Keep durable Telegram input IDs separate from confirmed journal entries ([Refs Wladefant/superboard#3473](https://github.com/Wladefant/superboard/issues/3473)).
 - Preserve terminal control delivery IDs in live user messages and saved sessions, and reject scheduler-attested requests without a valid ID ([Refs Wladefant/superboard#2823](https://github.com/Wladefant/superboard/issues/2823)).
 - Pass the verified native caller ID to eval subprocesses so task-spawned builders can use recorded GitHub grants ([Refs Wladefant/superboard#3307](https://github.com/Wladefant/superboard/issues/3307)).
