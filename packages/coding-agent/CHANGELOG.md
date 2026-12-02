@@ -2,8 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Use `--account N` with an explicit print model to select a stored OAuth account for that run only ([Refs #1205](https://github.com/Wladefant/veyyon/issues/1205)).
+
 ### Fixed
 
+- Let native lane admission wait through short host stalls without taking the lock from a live transaction ([Refs #1183](https://github.com/Wladefant/veyyon/issues/1183)).
+- Stop an explicit print model on HTTP 404 and report configured model switches on stderr ([Refs #1205](https://github.com/Wladefant/veyyon/issues/1205)).
 - Resume retained IRC input after an unrelated assistant turn. Report final text with a no-yield status when a phase stops without a terminal yield ([Refs #1159](https://github.com/Wladefant/veyyon/issues/1159)).
 - Keep independent user turns out of live and recovered IRC phase results ([Refs #1159](https://github.com/Wladefant/veyyon/issues/1159)).
 - Stop an interrupted IRC phase retry before it calls the provider ([Refs #1159](https://github.com/Wladefant/veyyon/issues/1159)).

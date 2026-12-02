@@ -7,6 +7,9 @@
 
 - Reject a Gemini `-latest` alias whose reported model belongs to a different family, so tools no longer run on that turn.
 
+### Added
+
+- Pin an OAuth account for one run without changing the saved account selection or replacing it with another credential ([Refs #1205](https://github.com/Wladefant/veyyon/issues/1205)).
 ## [1.12.4] - 2026-11-28
 
 ### Fixed
