@@ -1305,10 +1305,11 @@ exec ${JSON.stringify(realGit)} "$@"
 		expect(result.details?.repo).toBe(targetRepo);
 	});
 
-	it("accepts case-only differences between explicit `repo` and a run URL repo (PR #1951)", async () => {
+	it("keeps the run URL host on every request when a bare repo matches case-insensitively", async () => {
 		const targetRepo = "cagedbird043/cxf";
 		const runUrlRepo = "CagedBird043/CXF";
 		const runId = 123;
+		const jobId = 7;
 		const jsonSpy = vi
 			.spyOn(git.github, "json")
 			.mockResolvedValueOnce({
@@ -1316,33 +1317,44 @@ exec ${JSON.stringify(realGit)} "$@"
 				name: "CI",
 				display_title: "case-only run URL repo match",
 				status: "completed",
-				conclusion: "success",
+				conclusion: "failure",
 				head_branch: "main",
 				created_at: "2026-06-05T10:00:00Z",
 				updated_at: "2026-06-05T10:05:00Z",
 				html_url: `https://github.com/${runUrlRepo}/actions/runs/${runId}`,
 			})
-			.mockResolvedValueOnce({ total_count: 0, jobs: [] });
+			.mockResolvedValueOnce({
+				total_count: 1,
+				jobs: [{ id: jobId, name: "test", status: "completed", conclusion: "failure" }],
+			});
+		const runSpy = vi.spyOn(git.github, "run").mockResolvedValue({ exitCode: 0, stdout: "log line\n", stderr: "" });
 		const textSpy = vi
 			.spyOn(git.github, "text")
 			.mockRejectedValue(new Error("gh repo view must not be consulted when `repo` is explicit"));
 
 		const tool = new GithubTool(createSession("/tmp/run-watch-run-url-casing"));
-		const result = await tool.execute("run-watch", {
-			op: "run_watch",
-			repo: targetRepo,
-			run: `https://github.com/${runUrlRepo}/actions/runs/${runId}`,
-		});
-		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+		const originalHost = process.env.GH_HOST;
+		delete process.env.GH_HOST;
+		try {
+			const result = await tool.execute("run-watch", {
+				op: "run_watch",
+				repo: targetRepo,
+				run: `https://github.com/${runUrlRepo}/actions/runs/${runId}`,
+			});
 
-		expect(textSpy).not.toHaveBeenCalled();
-		for (const call of jsonSpy.mock.calls) {
-			const argv = call[1];
-			const apiPath = argv.find(arg => arg.startsWith("/repos/"));
-			expect(apiPath).toContain(`/repos/${targetRepo}/`);
+			expect(textSpy).not.toHaveBeenCalled();
+			expect(jsonSpy.mock.calls.map(([, args]) => args.slice(0, 6))).toEqual([
+				["api", "--hostname", "github.com", "--method", "GET", `/repos/${runUrlRepo}/actions/runs/${runId}`],
+				["api", "--hostname", "github.com", "--method", "GET", `/repos/${runUrlRepo}/actions/runs/${runId}/jobs`],
+			]);
+			expect(runSpy.mock.calls.map(([, args]) => args)).toEqual([
+				["api", "--hostname", "github.com", `/repos/${runUrlRepo}/actions/jobs/${jobId}/logs`],
+			]);
+			expect(result.details?.repo).toBe(`github.com/${runUrlRepo}`);
+		} finally {
+			if (originalHost === undefined) delete process.env.GH_HOST;
+			else process.env.GH_HOST = originalHost;
 		}
-		expect(text).toContain(`Repository: ${targetRepo}`);
-		expect(result.details?.repo).toBe(targetRepo);
 	});
 
 	it("a branch watch reports each poll, then the failure grace note, on the same watching update", async () => {
