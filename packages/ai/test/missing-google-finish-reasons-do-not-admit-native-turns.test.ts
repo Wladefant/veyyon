@@ -61,16 +61,23 @@ const always = (response: () => Response): FetchImpl => {
 };
 
 describe("Google streams without a finish reason", () => {
-	it("preserves marker-less text completion for Vertex-compatible endpoints", async () => {
-		const stream = streamGoogleVertex(vertexModel, context, {
+	it("accepts marker-less Vertex text but keeps the same Cloud Code Assist text incomplete", async () => {
+		const text = { text: "Hello!" };
+		const vertex = await streamGoogleVertex(vertexModel, context, {
 			apiKey: "k",
-			fetch: always(() => sseResponse([genaiParts({ text: "Hello!" })])),
-		});
-		const result = await stream.result();
+			fetch: always(() => sseResponse([genaiParts(text)])),
+		}).result();
+		const cca = await streamGoogleGeminiCli(cliModel, context, {
+			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
+			fetch: always(() => sseResponse([ccaParts(text)])),
+		}).result();
 
-		expect(result.stopReason).toBe("stop");
-		expect(textOf(result)).toBe("Hello!");
-		expect(result.errorMessage).toBeUndefined();
+		expect(textOf(vertex)).toBe("Hello!");
+		expect(vertex.stopReason).toBe("stop");
+		expect(vertex.errorMessage).toBeUndefined();
+		expect(textOf(cca)).toBe("Hello!");
+		expect(cca.stopReason).toBe("error");
+		expect(cca.errorMessage).toContain("without a finish reason");
 	});
 
 	it("rejects a complete-looking Gemini function call with no finishReason", async () => {
@@ -99,18 +106,6 @@ describe("Google streams without a finish reason", () => {
 
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain("without a finish reason");
-	});
-
-	it("retains partial Cloud Code Assist text without marking the turn complete", async () => {
-		const stream = streamGoogleGeminiCli(cliModel, context, {
-			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
-			fetch: always(() => sseResponse([ccaParts({ text: "From CCA" })])),
-		});
-		const result = await stream.result();
-
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toContain("without a finish reason");
-		expect(textOf(result)).toBe("From CCA");
 	});
 
 	it("still refuses a Cloud Code Assist body whose only function call has no name", async () => {
