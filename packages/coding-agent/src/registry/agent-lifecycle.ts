@@ -956,12 +956,16 @@ export class AgentLifecycleManager {
 				for (const { id, stage } of due) {
 					const adopted = this.#adopted.get(id);
 					if (!adopted || adopted.deadline !== undefined) continue;
-					if (stage === "park") {
-						// park() orders closes for this ID. Do not make other deadlines wait for it.
+					if (stage === "prune") {
+						await this.prune(id);
+					} else if (this.#parking.has(id)) {
+						// Only the pending close for this ID should delay its replacement.
 						void this.park(id).catch(error =>
 							logger.warn("AgentLifecycleManager.park failed", { id, error: errorMessage(error) }),
 						);
-					} else await this.prune(id);
+					} else {
+						await this.park(id);
+					}
 				}
 				this.#scheduleNext();
 			})();
