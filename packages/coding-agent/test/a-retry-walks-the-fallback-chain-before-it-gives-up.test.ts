@@ -2568,6 +2568,7 @@ describe("AgentSession retry fallback", () => {
 			options?: {
 				chainPrimarySelector?: string;
 				fallbackRevertPolicy?: "cooldown-expiry" | "never";
+				extraFallbackChains?: Record<string, string[]>;
 			},
 		) {
 			let elapsed = 0;
@@ -2627,6 +2628,7 @@ describe("AgentSession retry fallback", () => {
 						[`${primary.provider}/*`]: options?.chainPrimarySelector
 							? [`${fallback.provider}/${fallback.id}`, options.chainPrimarySelector]
 							: [`${fallback.provider}/${fallback.id}`],
+						...options?.extraFallbackChains,
 					},
 					...(options?.fallbackRevertPolicy
 						? { "retry.fallbackRevertPolicy": options.fallbackRevertPolicy }
@@ -2637,8 +2639,10 @@ describe("AgentSession retry fallback", () => {
 			session = run;
 			const { retryStartEvents } = trackRetryEvents(run);
 			return {
+				run,
 				primary: primary.id,
 				fallback: fallback.id,
+				fallbackModel: fallback,
 				requests,
 				retryStartEvents,
 				advance,
@@ -2816,6 +2820,77 @@ describe("AgentSession retry fallback", () => {
 			await prompt("Fall back immediately on malformed function call");
 			expect(requests).toEqual([primary, fallback]);
 			expect(retryStartEvents.map(event => event.delayMs)).toEqual([0]);
+		});
+
+		it("restores primary after five minutes for an idle agent-initiated custom message turn", async () => {
+			const { prompt, primary, fallback, requests, advance, run } = setup((isPrimary, call) =>
+				isPrimary && call <= 2 ? "503 Service Unavailable" : undefined,
+			);
+			await prompt("Trigger a fallback");
+			expect(requests).toEqual([primary, primary, fallback]);
+
+			advance(300_000);
+			const started = await run.sendCustomMessage(
+				{
+					customType: "agent-followup",
+					content: "Continue on restored primary",
+					display: false,
+					attribution: "agent",
+				},
+				{ triggerTurn: true },
+			);
+			await run.waitForIdle();
+
+			expect(started).toBe(true);
+			expect(getLastAssistantMessage(run).stopReason).toBe("stop");
+			expect(requests).toEqual([primary, primary, fallback, primary]);
+		});
+
+		it("probes primary once on cooldown expiry and falls back on 503 without replaying maxRetries", async () => {
+			const { prompt, primary, fallback, requests, advance } = setup(
+				(isPrimary, call) => (isPrimary && call <= 5 ? "503 Service Unavailable" : undefined),
+				2,
+			);
+			await prompt("Exhaust primary retries on first 503 outage");
+			expect(requests).toEqual([primary, primary, primary, fallback]);
+
+			advance(300_000);
+			await prompt("Probe primary once after cooldown expiry and fall back on 503");
+			expect(requests).toEqual([primary, primary, primary, fallback, primary, fallback]);
+
+			advance(299_999);
+			await prompt("Stay on fallback during the next near-term turn");
+			expect(requests).toEqual([primary, primary, primary, fallback, primary, fallback, fallback]);
+
+			advance(1);
+			await prompt("Restore primary at the next five-minute boundary");
+			expect(requests).toEqual([primary, primary, primary, fallback, primary, fallback, fallback, primary]);
+		});
+
+		it("does not restore old primary after cooldown expiry when current fallback is explicitly selected", async () => {
+			const { prompt, primary, fallback, fallbackModel, requests, advance, run } = setup((isPrimary, call) =>
+				isPrimary && call <= 2 ? "503 Service Unavailable" : undefined,
+			);
+			await prompt("Trigger a fallback");
+			expect(requests).toEqual([primary, primary, fallback]);
+
+			advance(60_000);
+			expect(await run.setModel(fallbackModel)).toEqual({ switched: true });
+
+			advance(300_000);
+			await prompt("Keep explicitly selected fallback after old primary cooldown expires");
+			expect(requests).toEqual([primary, primary, fallback, fallback]);
+		});
+
+		it("stays on primary for a recoverable 429 when an exact empty chain shadows a provider wildcard", async () => {
+			const { prompt, primary, requests } = setup(
+				(isPrimary, call) => (isPrimary && call === 1 ? "429 Too Many Requests" : undefined),
+				1,
+				undefined,
+				{ extraFallbackChains: { "anthropic/claude-sonnet-4-5": [] } },
+			);
+			await prompt("Retry recoverable 429 on primary when exact empty chain shadows wildcard");
+			expect(requests).toEqual([primary, primary]);
 		});
 	});
 });
