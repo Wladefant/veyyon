@@ -23,6 +23,7 @@ function createMonitor(options?: { model?: Record<string, unknown>; settings?: S
 		agent,
 		task: "test phase watchdog",
 		settings: options?.settings,
+		parentIrcTimeoutMs: options?.settings?.get("irc.timeoutMs"),
 		softRequestBudget: 0,
 		softRequestBudgetNotice: false,
 		maxRuntimeMs: options?.maxRuntimeMs ?? 0,

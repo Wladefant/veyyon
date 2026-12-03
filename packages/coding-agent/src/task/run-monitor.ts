@@ -239,6 +239,8 @@ export interface RunMonitorArgs {
 	softRequestBudgetNotice: boolean;
 	/** Wall-clock cap in ms; 0 disables the timer. */
 	maxRuntimeMs: number;
+	/** Parent IRC timeout caps child watchdog extensions; 0 permits an unbounded wait. */
+	parentIrcTimeoutMs?: number;
 }
 
 /**
@@ -416,6 +418,7 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 	let lastProgressEventAt = Date.now();
 	let watchdogTimer: NodeJS.Timeout | undefined;
 	let stallRecoveries = 0;
+	const parentIrcTimeoutMs = args.parentIrcTimeoutMs;
 	// IRC waits carry their own deadline; other tools retain their phase budget.
 	const activeWatchdogTools = new Map<string, "task" | "other" | number>();
 	const queuedTaskCalls = new Set<string>();
@@ -1124,12 +1127,18 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 			queuedTaskCalls.delete(event.toolCallId);
 			if (event.type === "tool_execution_start") {
 				let watch: "task" | "other" | number = event.toolName === "task" ? "task" : "other";
-				if (event.toolName === "irc") {
+				if (
+					event.toolName === "irc" &&
+					parentIrcTimeoutMs !== undefined &&
+					Number.isFinite(parentIrcTimeoutMs) &&
+					parentIrcTimeoutMs >= 0
+				) {
 					const startArgs = toolStartArgs(event);
 					if (isDelegatableWait("irc", startArgs)) {
-						const timeoutMs = startArgs?.timeoutMs ?? args.settings?.get("irc.timeoutMs");
-						if (typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs >= 0) {
-							watch = timeoutMs === 0 ? Infinity : Date.now() + timeoutMs + WATCHDOG_TRANSPORT_SLACK_MS;
+						const requestedMs = startArgs?.timeoutMs ?? args.settings?.get("irc.timeoutMs");
+						if (typeof requestedMs === "number" && Number.isFinite(requestedMs) && requestedMs >= 0) {
+							const waitMs = Math.min(requestedMs || Infinity, parentIrcTimeoutMs || Infinity);
+							watch = Date.now() + waitMs + WATCHDOG_TRANSPORT_SLACK_MS;
 						}
 					}
 				}
