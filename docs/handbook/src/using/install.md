@@ -204,6 +204,12 @@ The one thing that still queries the API is the version list behind `veyyon
 rollback`, because a list of every published version has no redirect to read it
 from. That runs when you open the picker, not on startup.
 
+Veyyon only offers an update when the published version is higher than the installed
+version. If your local build is ahead of the published release, `veyyon update --check`
+shows the published version without offering it as an update. `--force` can reinstall
+the current release, but it does not downgrade. Use `veyyon rollback` to choose an
+older binary release.
+
 Two settings control this, both on by default:
 
 | Setting | Effect when off |

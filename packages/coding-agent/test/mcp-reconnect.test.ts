@@ -412,9 +412,11 @@ describe("DeferredMCPTool.execute retry", () => {
 		expect(result.content[0]).toEqual({ type: "text", text: modelFacingFailure("MCP server not connected") });
 	});
 
-	it("reports the second send's failure, attributed to the connection it failed on", async () => {
+	it("reports an unknown outcome under the recovered connection's source when its first send fails", async () => {
+		let sends = 0;
 		const fresh = makeConnection(
 			mockTransport(async () => {
+				sends++;
 				throw new Error("HTTP 503: Service Unavailable");
 			}),
 		);
@@ -423,22 +425,32 @@ describe("DeferredMCPTool.execute retry", () => {
 
 		const result = await tool.execute("call-1", {}, undefined, noCtx);
 
+		expect(sends).toBe(1);
 		expect(result.isError).toBe(true);
 		expect(result.content[0]).toEqual({
 			type: "text",
-			text: modelFacingFailure("HTTP 503: Service Unavailable"),
+			text: expect.stringMatching(/outcome unknown:.*Do not automatically repeat this call\./),
 		});
 		expect(result.details?.provider).toBe("fresh");
+		expect(result.details?.providerName).toBe("Fresh");
 	});
 
-	it("resends a call that failed on a dead socket over a reconnected connection", async () => {
+	it("reconnects after a lost response without replaying the call", async () => {
+		let attemptedCalls = 0;
+		let replayedCalls = 0;
 		let reconnects = 0;
 		const dead = makeConnection(
 			mockTransport(async () => {
+				attemptedCalls++;
 				throw new Error("ECONNRESET");
 			}),
 		);
-		const fresh = makeConnection(mockTransport(async () => toolCallResult("ok")));
+		const fresh = makeConnection(
+			mockTransport(async () => {
+				replayedCalls++;
+				return toolCallResult("ok");
+			}),
+		);
 		const tool = new DeferredMCPTool(
 			"test-server",
 			TOOL_DEF,
@@ -453,7 +465,10 @@ describe("DeferredMCPTool.execute retry", () => {
 		const result = await tool.execute("call-1", {}, undefined, noCtx);
 
 		expect(reconnects).toBe(1);
-		expect(result.content[0]).toEqual({ type: "text", text: "ok" });
+		expect(attemptedCalls).toBe(1);
+		expect(replayedCalls).toBe(0);
+		expect(result.isError).toBe(true);
+		expect(result.content[0]).toEqual({ type: "text", text: expect.stringContaining("outcome unknown") });
 		expect(result.details?.provider).toBe("cached");
 	});
 

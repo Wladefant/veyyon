@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Retry transient Windows sharing denials before moving a session journal aside during an asynchronous rewrite ([#774](https://github.com/Wladefant/veyyon/issues/774)).
+- Keep compacted assistant and tool result payloads cold during ACP transcript replay ([Refs #1019](https://github.com/Wladefant/veyyon/issues/1019)).
+
 ## [1.12.4] - 2026-11-28
 
 ### Added

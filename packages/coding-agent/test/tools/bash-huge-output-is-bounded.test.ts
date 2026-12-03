@@ -173,6 +173,13 @@ describe("a multi-megabyte stream is capped, not inlined", () => {
 		const sizes = await Promise.all(artifactPaths.map(async file => (await fs.stat(file)).size));
 		expect(sizes).toContain(60_000);
 	});
+
+	it("links the complete artifact for one 200 kB stdout line", async () => {
+		const { text, bytes } = await run("wide-spill", "head -c 200000 /dev/zero | tr '\\0' 'x'");
+		expect(text).toContain("artifact://bash-1");
+		expect(bytes).toBeLessThan(INLINE_CEILING);
+		expect(await fs.readFile(artifactPaths[0], "utf8")).toBe("x".repeat(200_000));
+	});
 });
 
 describe("both ends survive, because each answers a different question", () => {

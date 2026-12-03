@@ -4,6 +4,67 @@
   "repository": "Wladefant/veyyon",
   "description": "Feature map for Veyyon coding-agent capabilities.",
   "features": {
+    "extension-relay-cdp-deadlines": {
+      "name": "Extension relay CDP deadlines",
+      "description": "Bound forwarded Chrome extension commands by the caller deadline and command timeout.",
+      "entry_files": [
+        "packages/coding-agent/src/tools/web/browser/connection-relay.ts",
+        "packages/coding-agent/src/tools/web/browser/extension-relay.ts",
+        "packages/coding-agent/src/tools/web/browser/tab-protocol.ts",
+        "packages/coding-agent/src/tools/web/browser/tab-supervisor.ts",
+        "packages/coding-agent/src/tools/web/browser/tab-worker.ts",
+        "patches/puppeteer-core@25.3.0.patch"
+      ],
+      "tests": [
+        "packages/coding-agent/test/tools/browser-extension-relay.test.ts",
+        "packages/coding-agent/test/tools/puppeteer-stealth-patch.test.ts",
+        "packages/coding-agent/test/tools/browser-tab-worker-startup.test.ts"
+      ],
+      "owning_issue": "https://github.com/Wladefant/veyyon/issues/680",
+      "risk": "medium",
+      "components": ["browser", "extension-relay"],
+      "docs": ["docs/tools/browser.md"]
+    },
+    "app-release-updater": {
+      "name": "App release updater",
+      "description": "Check the fork release and offer only a version newer than the running build.",
+      "entry_files": [
+        "packages/coding-agent/src/cli/update-cli.ts",
+        "packages/coding-agent/src/main.ts"
+      ],
+      "tests": [
+        "packages/coding-agent/test/a-later-published-release-is-the-newer-one.test.ts",
+        "packages/coding-agent/test/update-cli.test.ts"
+      ],
+      "owning_issue": "https://github.com/Wladefant/veyyon/issues/736",
+      "risk": "medium",
+      "components": ["coding-agent", "updater"],
+      "cli_command": "veyyon update --check",
+      "docs": ["docs/handbook/src/using/install.md"]
+    },
+    "stats-range-aggregates": {
+      "name": "Stats range aggregates",
+      "description": "Count and rank usage within the selected time range without scanning older messages for the model and folder totals.",
+      "entry_files": ["apps/stats/src/db.ts"],
+      "tests": ["apps/stats/test/model-and-folder-stats-list-the-busiest-first-within-the-range.test.ts"],
+      "owning_issue": "https://github.com/Wladefant/veyyon/issues/1338",
+      "risk": "low",
+      "components": ["stats"]
+    },
+    "direct-recursive-shell-delete-refusal": {
+      "name": "Direct recursive shell delete refusal",
+      "description": "Refuse recognized direct recursive deletes in Bash and launch without granting an approval exception.",
+      "entry_files": [
+        "packages/coding-agent/src/tools/shell/bash-guard.ts",
+        "packages/coding-agent/src/tools/shell/bash.ts",
+        "packages/coding-agent/src/tools/shell/launch.ts"
+      ],
+      "tests": ["packages/coding-agent/test/recursive-shell-delete.test.ts"],
+      "owning_issue": "https://github.com/Wladefant/veyyon/issues/1189",
+      "risk": "high",
+      "components": ["coding-agent", "bash", "launch"],
+      "docs": ["docs/handbook/src/features/sandbox.md"]
+    },
     "acp-session-history-replay": {
       "name": "ACP session history replay",
       "description": "Replay the visible conversation in order when an ACP client loads a live or stored session.",
@@ -49,18 +110,25 @@
     },
     "large-session-compaction-publish": {
       "name": "Large session compaction publication",
-      "description": "Persist compaction rewrites without a writer/lock wait cycle or whole-file rereads at rename.",
+      "description": "Cancel stalled compaction preparation and persist compaction rewrites without a writer/lock wait cycle or whole-file rereads at rename.",
       "entry_files": [
         "kernel/src/session/session-loader.ts",
         "kernel/src/session/session-manager.ts",
         "kernel/src/session/session-storage.ts",
-        "packages/coding-agent/src/session/runtime/compaction-runtime.ts"
+        "packages/agent/src/compaction/compaction.ts",
+        "packages/coding-agent/src/extensibility/extensions/runner.ts",
+        "packages/coding-agent/src/session/agent-session.ts",
+        "packages/coding-agent/src/session/runtime/compaction-runtime.ts",
+        "packages/coding-agent/src/session/runtime/compaction-summarizer.ts"
       ],
       "tests": [
         "packages/coding-agent/test/session/a-rewrite-drains-its-writer-before-locking.test.ts",
         "packages/coding-agent/test/session/a-staged-journal-rewrite-reads-only-new-bytes.test.ts",
         "packages/coding-agent/test/tailrev-compaction-elision-persist.test.ts",
-        "packages/coding-agent/test/steer-preview-drains-after-compaction.test.ts"
+        "packages/coding-agent/test/steer-preview-drains-after-compaction.test.ts",
+        "packages/coding-agent/test/compaction-abort-releases-in-progress.test.ts",
+        "packages/coding-agent/test/agent-session-auto-compaction-queue.test.ts",
+        "packages/agent/test/a-failed-staged-summary-resumes-where-it-stopped.test.ts"
       ],
       "owning_issue": "https://github.com/Wladefant/veyyon/issues/1225",
       "risk": "high",
@@ -103,7 +171,23 @@
       ],
       "owning_issue": "2397",
       "risk": "high",
-      "components": ["coding-agent", "SageOx"]
+      "components": [
+        "coding-agent",
+        "SageOx"
+      ]
+    },
+    "bash-build-slot-guard": {
+      "name": "Bash build slot guard",
+      "description": "Refuse known direct test runners on Windows before Bash starts a process.",
+      "entry_files": [
+        "packages/coding-agent/src/tools/shell/bash.ts",
+        "packages/coding-agent/src/tools/shell/bash-guard.ts"
+      ],
+      "tests": ["packages/coding-agent/test/tools/bash-build-slot.test.ts"],
+      "owning_issue": "https://github.com/Wladefant/superboard/issues/2596",
+      "risk": "medium",
+      "components": ["coding-agent", "bash"],
+      "docs": ["docs/tools/bash.md"]
     },
     "launch-incarnation-guard": {
       "name": "Launch incarnation guard",
@@ -120,10 +204,26 @@
       ],
       "owning_issue": "1071",
       "risk": "medium",
-      "components": ["coding-agent", "launch"],
+      "components": [
+        "coding-agent",
+        "launch"
+      ],
       "docs": [
         "docs/tools/launch.md"
       ]
+    },
+    "agent-continuation": {
+      "name": "Retained IRC continuation",
+      "description": "Resume retained parent input and publish only the result that belongs to that phase.",
+      "entry_files": [
+        "packages/coding-agent/src/session/agent-session.ts",
+        "packages/coding-agent/src/session/runtime/irc-inbox.ts"
+      ],
+      "tests": [
+        "packages/coding-agent/test/a-parent-irc-resume-publishes-a-separate-native-completion.test.ts"
+      ],
+      "owning_issue": "1159",
+      "risk": "medium"
     },
     "herdr-session-restore": {
       "name": "Herdr session restore",
@@ -188,6 +288,22 @@
       "risk": "medium",
       "components": ["ai", "Cloud Code Assist"]
     },
+    "offline-provider-stream-guard": {
+      "name": "Offline provider stream guard",
+      "description": "Reject marked-incomplete Responses turns, terminal-less Gemini turns, and mismatched reported model identities before tool dispatch.",
+      "entry_files": [
+        "packages/ai/src/providers/openai-responses-stream.ts",
+        "packages/ai/src/providers/google-shared.ts",
+        "packages/ai/src/providers/google-gemini-cli.ts"
+      ],
+      "tests": [
+        "packages/agent/test/an-unverified-provider-turn-never-runs-tools.test.ts",
+        "packages/ai/test/missing-google-finish-reasons-do-not-admit-native-turns.test.ts"
+      ],
+      "owning_issue": "https://github.com/Wladefant/superboard/issues/2891",
+      "risk": "high",
+      "components": ["ai", "agent"]
+    },
     "terminal-registry-snapshot": {
       "name": "Terminal registry snapshot",
       "description": "Read a bounded live agent roster from the authenticated terminal owner of one session.",
@@ -196,7 +312,7 @@
         "packages/coding-agent/src/launch/terminal-control-session.ts",
         "packages/coding-agent/src/launch/terminal-registry-snapshot.ts"
       ],
-      "tests": ["packages/coding-agent/test/terminal-registry-snapshot.test.ts"],
+      "tests": ["packages/coding-agent/test/terminal-control-registry-snapshot.test.ts"],
       "owning_issue": "https://github.com/Wladefant/superboard/issues/3039",
       "risk": "high",
       "components": ["coding-agent", "terminal-control", "agent-registry"]
@@ -207,12 +323,53 @@
       "entry_files": ["packages/coding-agent/src/launch/terminal-control.ts"],
       "tests": [
         "packages/coding-agent/test/a-terminal-control-acks-a-delivery-before-the-terminal-does-the-work.test.ts",
-        "packages/coding-agent/test/cli/terminal-control.test.ts",
+        "packages/coding-agent/test/cli/terminal-control-cli-and-owner-discovery.test.ts",
         "packages/coding-agent/test/a-telegram-delivery-trace-end-to-end.test.ts"
       ],
       "owning_issue": "https://github.com/Wladefant/superboard/issues/3473",
       "risk": "high",
       "components": ["coding-agent", "terminal-control"]
+    },
+    "terminal-input-provenance": {
+      "name": "Terminal input provenance",
+      "description": "Keep the admitted delivery ID on live user messages and journal rows without inferring origin from pasted text.",
+      "entry_files": [
+        "contracts/model/src/message.ts",
+        "packages/coding-agent/src/launch/terminal-control.ts",
+        "packages/coding-agent/src/launch/terminal-control-session.ts",
+        "packages/coding-agent/src/main.ts",
+        "packages/coding-agent/src/modes/terminal/interactive-mode.ts",
+        "packages/coding-agent/src/session/agent-session.ts",
+        "packages/coding-agent/src/session/turn-persistence.ts"
+      ],
+      "tests": [
+        "packages/coding-agent/test/a-terminal-control-acks-a-delivery-before-the-terminal-does-the-work.test.ts",
+        "packages/coding-agent/test/a-telegram-delivery-trace-end-to-end.test.ts",
+        "packages/coding-agent/test/turn-persistence.test.ts"
+      ],
+      "owning_issue": "https://github.com/Wladefant/superboard/issues/2823",
+      "risk": "medium",
+      "components": ["coding-agent", "terminal-control", "session"]
+    },
+    "terminal-steering-recovery": {
+      "name": "Terminal steering recovery",
+      "description": "Restore accepted tagged Telegram input under the same terminal owner and reconcile parked child results before pruning.",
+      "entry_files": [
+        "packages/coding-agent/src/launch/terminal-control.ts",
+        "packages/coding-agent/src/launch/terminal-control-session.ts",
+        "packages/coding-agent/src/session/terminal-input.ts",
+        "packages/coding-agent/src/registry/agent-lifecycle.ts"
+      ],
+      "tests": [
+        "packages/coding-agent/test/a-terminal-control-acks-a-delivery-before-the-terminal-does-the-work.test.ts",
+        "packages/coding-agent/test/a-telegram-delivery-trace-end-to-end.test.ts",
+        "packages/coding-agent/test/agent-session-steer-idle-drain.test.ts",
+        "packages/coding-agent/test/registry/agent-lifecycle.test.ts"
+      ],
+      "owning_issue": "https://github.com/Wladefant/superboard/issues/3061",
+      "risk": "high",
+      "components": ["coding-agent", "terminal-control", "agent-registry"],
+      "docs": ["docs/internal/session.md"]
     },
     "session-stderr-retention": {
       "name": "Supervised child stderr retention",

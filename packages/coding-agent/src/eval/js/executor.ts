@@ -108,7 +108,7 @@ function cellErrorText(error: unknown): string {
 
 export async function executeJs(code: string, options: JsExecutorOptions): Promise<JsResult> {
 	const displayOutputs: JsDisplayOutput[] = [];
-	const outputGuard = new ProducerOutputGuard(options.session.obfuscateProviderText);
+	const outputGuard = ProducerOutputGuard.forShellCapture(options.session.obfuscateProviderText);
 	const outputSink = new OutputSink({
 		outputGuard,
 		artifactPath: options.artifactPath,

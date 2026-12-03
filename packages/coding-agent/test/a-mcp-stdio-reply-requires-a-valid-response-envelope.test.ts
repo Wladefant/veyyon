@@ -42,6 +42,8 @@ function createChild(mode: string): StdioTransport {
 		"      else if (mode === 'no-error-message') reply = { jsonrpc: '2.0', id, error: {code:-32603} };",
 		"      else if (mode === 'null-result') reply = { jsonrpc:'2.0', id, result:null };",
 		"      else if (mode === 'valid-error') reply = { jsonrpc:'2.0', id, error:{code:-32601,message:'Synthetic method unavailable'} };",
+		"      else if (mode === 'mixed-method-result') reply = { jsonrpc:'2.0', id, method:'roots/list', result:{ tools: [] } };",
+		"      else if (mode === 'mixed-method-error') reply = { jsonrpc:'2.0', id, method:'roots/list', error:{ code:-32603, message:'SECRET_CHILD_PAYLOAD' } };",
 		"    }",
 		"    process.stdout.write(JSON.stringify(reply) + '\\n');",
 		"  }",
@@ -58,10 +60,17 @@ it("rejects matching-id malformed stdio envelopes, then accepts the next valid t
 		"null-error",
 		"bad-error-code",
 		"no-error-message",
+		"mixed-method-result",
+		"mixed-method-error",
 	];
 	for (const mode of modes) {
 		const transport = createChild(mode);
 		try {
+			const serverRequests: string[] = [];
+			transport.onRequest = async method => {
+				serverRequests.push(method);
+				return {};
+			};
 			await phase(transport.connect(), mode + " child startup");
 			await expect(
 				phase(transport.request("tools/list", {}, { timeoutMs: 3_000 }), mode + " refusal"),
@@ -69,6 +78,7 @@ it("rejects matching-id malformed stdio envelopes, then accepts the next valid t
 			await expect(
 				phase(transport.request("tools/list", {}, { timeoutMs: 3_000 }), mode + " next valid reply"),
 			).resolves.toEqual({ tools: [] });
+			expect(serverRequests).toEqual([]);
 		} finally {
 			await phase(transport.close(), mode + " child cleanup");
 		}
@@ -93,17 +103,63 @@ it("preserves a real stdio null result and a valid server error", async () => {
 }, 15_000);
 
 it("refuses a malformed stdio event-stream acknowledgement without completing its subscription", async () => {
-	const transport = createChild("missing-branches");
+	for (const mode of ["missing-branches", "mixed-method-result", "mixed-method-error"]) {
+		const transport = createChild(mode);
+		try {
+			const serverRequests: string[] = [];
+			transport.onRequest = async method => {
+				serverRequests.push(method);
+				return {};
+			};
+			await phase(transport.connect(), mode + " stream child startup");
+			const stream = transport.streamRequest("events/subscribe", { name: "synthetic" }, () => {});
+			await expect(phase(stream.done, mode + " malformed stream acknowledgement")).rejects.toThrow(
+				"invalid JSON-RPC response envelope",
+			);
+			await expect(
+				phase(transport.request("tools/list", {}, { timeoutMs: 3_000 }), mode + " following valid stdio reply"),
+			).resolves.toEqual({ tools: [] });
+			expect(serverRequests).toEqual([]);
+		} finally {
+			await phase(transport.close(), mode + " stream child cleanup");
+		}
+	}
+}, 25_000);
+
+it("preserves a legitimate server-to-client request that shares a pending client request id", async () => {
+	const program = [
+		"let buffer = '';",
+		"let pendingToolsId = null;",
+		"process.stdin.setEncoding('utf8');",
+		"process.stdin.on('data', chunk => {",
+		"  buffer += chunk;",
+		"  while (buffer.includes('\\n')) {",
+		"    const index = buffer.indexOf('\\n');",
+		"    const line = buffer.slice(0, index);",
+		"    buffer = buffer.slice(index + 1);",
+		"    const msg = JSON.parse(line);",
+		"    if (msg.method === 'tools/list' && Object.hasOwn(msg, 'id')) {",
+		"      pendingToolsId = msg.id;",
+		"      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: pendingToolsId, method: 'roots/list', params: { source: 'colliding-id' } }) + '\\n');",
+		"    } else if (!Object.hasOwn(msg, 'method') && msg.id === pendingToolsId && Object.hasOwn(msg, 'result')) {",
+		"      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: pendingToolsId, result: { tools: [], echoedRoots: msg.result.roots } }) + '\\n');",
+		"    }",
+		"  }",
+		"});",
+	].join("\n");
+	const transport = new StdioTransport({ type: "stdio", command: process.execPath, args: ["--eval", program] });
+	const serverRequests: Array<{ method: string; params: unknown }> = [];
+	transport.onRequest = async (method, params) => {
+		serverRequests.push({ method, params });
+		return { roots: ["colliding-ok"] };
+	};
 	try {
-		await phase(transport.connect(), "stream child startup");
-		const stream = transport.streamRequest("events/subscribe", { name: "synthetic" }, () => {});
-		await expect(phase(stream.done, "malformed stream acknowledgement")).rejects.toThrow(
-			"invalid JSON-RPC response envelope",
-		);
+		await phase(transport.connect(), "colliding-id child startup");
 		await expect(
-			phase(transport.request("tools/list", {}, { timeoutMs: 3_000 }), "following valid stdio reply"),
-		).resolves.toEqual({ tools: [] });
+			phase(transport.request("tools/list", {}, { timeoutMs: 3_000 }), "colliding-id tools/list reply"),
+		).resolves.toEqual({ tools: [], echoedRoots: ["colliding-ok"] });
+		expect(serverRequests).toEqual([{ method: "roots/list", params: { source: "colliding-id" } }]);
 	} finally {
-		await phase(transport.close(), "stream child cleanup");
+		await phase(transport.close(), "colliding-id child cleanup");
 	}
 }, 12_000);

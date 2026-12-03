@@ -8,9 +8,17 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { ColdEntryPayloads, coldFieldsOf } from "@veyyon/kernel/session/session-cold-payloads";
 import type { SessionEntry, SessionMessageEntry } from "@veyyon/kernel/session/session-entries";
+import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import * as utils from "@veyyon/utils";
-import { serveTerminalControl, TerminalNotReadyError, type TerminalOwner } from "../src/launch/terminal-control";
+import {
+	serveTerminalControl,
+	type TerminalControlTarget,
+	type TerminalDeliveryOptions,
+	TerminalNotReadyError,
+	type TerminalOwner,
+} from "../src/launch/terminal-control";
 import { startTerminalControl } from "../src/launch/terminal-control-session";
+import { withdrawTerminalSteering } from "../src/session/terminal-input";
 
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -106,7 +114,7 @@ function connect(owner: TerminalOwner) {
 }
 
 async function serve(
-	deliver: (text: string) => Promise<string>,
+	deliver: TerminalControlTarget["deliver"],
 	sessionId: () => string = () => "busy",
 	options: { idle?: () => boolean; reserveExit?: () => void; shutdown?: () => void } = {},
 ) {
@@ -128,6 +136,50 @@ async function serve(
 	cleanup.push(close);
 	return readOwner(root);
 }
+
+test("scheduler delivery requires an ID before either kind of acceptance", async () => {
+	const delivered: Array<{ text: string; provenance: unknown }> = [];
+	const owner = await serve(async (text, _mode, options) => {
+		delivered.push({ text, provenance: options?.provenance });
+		return "started";
+	});
+	for (const ack of [false, true]) {
+		for (const messageId of [undefined, null, 5, "", " padded", "control\n", "x".repeat(129)]) {
+			const { response } = await rpc(owner, "deliver", {
+				text: "scheduler notice",
+				mode: "auto",
+				origin: "scheduler",
+				messageId,
+				ack,
+			});
+			expect(response).toMatchObject({ ok: false });
+		}
+	}
+	const messageId = "phone-throughput-0e34ee84534449da9e7812d206895331";
+	const answer = await rpc(owner, "deliver", {
+		text: "[operator-answer question=q1 event=e1] scheduled text",
+		mode: "auto",
+		origin: "scheduler",
+		messageId,
+		ack: true,
+	});
+	expect(answer.response).toMatchObject({ ok: false });
+	expect(delivered).toEqual([]);
+	const { response } = await rpc(owner, "deliver", { text: "scheduler notice", mode: "auto" });
+	expect(response).toMatchObject({ ok: true, result: "started" });
+	expect(delivered).toEqual([{ text: "scheduler notice", provenance: undefined }]);
+	const accepted = await rpc(owner, "deliver", {
+		text: "scheduler notice",
+		mode: "auto",
+		origin: "scheduler",
+		messageId,
+	});
+	expect(accepted.response).toMatchObject({ ok: true, result: "started" });
+	expect(delivered.at(-1)).toEqual({
+		text: "scheduler notice",
+		provenance: { version: 1, origin: "scheduler", messageId, targetSessionId: owner.sessionId },
+	});
+});
 
 test("idleExit refuses queued work and reserves delivery before flushing the accepted exit", async () => {
 	const gate = Promise.withResolvers<void>();
@@ -294,6 +346,66 @@ test("a request without ack keeps the original reply, and a bad message id is re
 	});
 	expect((await rpc(owner, "deliver", { text: "x", mode: "auto", ack: true })).response.ok).toBe(false);
 	expect((await rpc(owner, "deliver", { text: "x", mode: "auto", ack: true, messageId: "" })).response.ok).toBe(false);
+});
+
+test("replays accepted unconsumed Telegram steering in order after reopening its journal", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "terminal-steer-recovery-"));
+	cleanup.push(() => fs.rm(root, { recursive: true, force: true }));
+	spyOn(utils, "getConfigRootDir").mockReturnValue(root);
+	let manager = SessionManager.create(root, root);
+	cleanup.push(() => manager.close());
+	const steered: Array<{ text: string; provenance: TerminalDeliveryOptions["provenance"] }> = [];
+	let refuseSteer = true;
+	const mode = {
+		get sessionManager() {
+			return manager;
+		},
+		session: {
+			isStreaming: true,
+			steer: async (text: string, _images: unknown, _attachments: unknown, options?: TerminalDeliveryOptions) => {
+				if (refuseSteer && text.startsWith("steer 2\n")) throw new Error("Queue unavailable");
+				steered.push({ text, provenance: options?.provenance });
+			},
+		},
+		isShuttingDown: false,
+		isInitialized: true,
+	};
+	const start = async () => {
+		const close = await startTerminalControl(mode as never);
+		cleanup.push(close);
+		return { close, owner: await readOwner(root) };
+	};
+	const deliveries = ["a", "b", "c", "d"].map((letter, i) => {
+		const messageId = `telegram-${letter.repeat(64)}`;
+		return { messageId, text: `steer ${i + 1}\n[telegram-delivery id=${messageId}]` };
+	});
+	const first = await start();
+	for (const delivery of deliveries) {
+		const result = (await rpc(first.owner, "deliver", { ...delivery, mode: "steer" })).response;
+		expect(result).toMatchObject({ ok: true, result: delivery === deliveries[1] ? "queued" : "steered" });
+	}
+	expect(steered.map(entry => entry.text)).toEqual([deliveries[0].text, deliveries[2].text, deliveries[3].text]);
+	manager.appendMessage({ role: "user", content: deliveries[0].text, timestamp: Date.now() });
+	withdrawTerminalSteering(manager, [deliveries[3]]);
+	await manager.ensureOnDisk();
+	const file = manager.getSessionFile()!;
+	await manager.close();
+	first.close();
+	steered.length = 0;
+	refuseSteer = false;
+	manager = await SessionManager.open(file, undefined, undefined, { suppressBreadcrumb: true });
+	const reopened = await start();
+	expect(steered).toEqual(
+		deliveries.slice(1, 3).map(({ text, messageId }) => ({
+			text,
+			provenance: { version: 1, origin: "terminal", messageId, targetSessionId: first.owner.sessionId },
+		})),
+	);
+	const retry = await rpc(reopened.owner, "deliver", { ...deliveries[1], mode: "steer" });
+	expect(retry.response).toMatchObject({ ok: true, result: "duplicate" });
+	const withdrawnRetry = await rpc(reopened.owner, "deliver", { ...deliveries[3], mode: "steer" });
+	expect(withdrawnRetry.response).toMatchObject({ ok: true, result: "duplicate" });
+	expect(steered).toHaveLength(2);
 });
 
 test("history converts only new entries on a leaf change, and the frame stays bounded", async () => {
@@ -669,7 +781,10 @@ test("a saturated route recovers in order on reconnect and reads back each durab
 		if (text.startsWith("input ")) queued.push(text);
 		return "queued";
 	});
-	const other = await serve(async () => "started", () => "other");
+	const other = await serve(
+		async () => "started",
+		() => "other",
+	);
 	const inputs = Array.from({ length: 68 }, (_, index) => {
 		const messageId = `telegram-${index.toString(16).padStart(64, "0")}`;
 		return { messageId, text: `input ${index} reçu\n[telegram-delivery id=${messageId}]`, mode: "auto", ack: true };
