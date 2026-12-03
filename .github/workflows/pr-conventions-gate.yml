@@ -23,7 +23,8 @@ concurrency:
 jobs:
   conventions-gate:
     name: Verify PR Conventions
-    runs-on: ubuntu-latest
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux, X64, ovh, veyyon]
     timeout-minutes: 5
     steps:
       - name: Checkout repository

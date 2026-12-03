@@ -41,7 +41,7 @@ describe("handbook mdbook version pin and build contract", () => {
 		const docsPinned = docsWorkflow.match(/mdbook[- ]v(\d+\.\d+\.\d+)/)?.[1];
 		const sitePinned = siteWorkflow.match(/mdbook[- ]v(\d+\.\d+\.\d+)/)?.[1];
 		const ciPinned = ciWorkflow.match(/mdbook[- ]v(\d+\.\d+\.\d+)/)?.[1];
-		expect(docsPinned).toBeDefined();
+		if (docsPinned === undefined) throw new Error("docs.yml does not declare an mdBook version");
 		expect(sitePinned).toBe(docsPinned);
 		expect(ciPinned).toBe(docsPinned);
 		const ovhPins = [...ovhWorkflow.matchAll(/mdbook[- ]v(\d+\.\d+\.\d+)/g)].map(m => m[1]);

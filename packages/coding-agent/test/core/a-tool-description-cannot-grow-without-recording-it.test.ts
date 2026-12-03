@@ -66,12 +66,12 @@ const RECORDED_TOKENS: Record<string, number> = {
 	"tools/image-gen": 110,
 	"tools/inspect-image": 260,
 	"tools/inspect-image-system": 192,
-	"tools/irc": 611,
+	"tools/irc": 736,
 	"tools/isolation-error": 293,
 	"tools/isolation-recovery-hint": 83,
 	"tools/isolation-summary": 589,
-	"tools/job": 413,
-	"tools/launch": 722,
+	"tools/job": 462,
+	"tools/launch": 717,
 	"tools/learn": 198,
 	"tools/lsp": 610,
 	"tools/lsp-late-diagnostic": 83,
@@ -105,7 +105,7 @@ const RECORDED_TOKENS: Record<string, number> = {
 };
 
 /** The sum the recorded table claims, so the total is in the diff of any trim. */
-const RECORDED_TOTAL = 22369;
+const RECORDED_TOTAL = 22538;
 
 const measured = new Map<string, number>([
 	...Object.entries(toolsPrompts).map(([id, entry]) => [id, estimateTokensFromText(entry.text)] as const),

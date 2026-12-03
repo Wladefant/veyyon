@@ -579,6 +579,8 @@ function queryAggregateRows<Group>(
 	groupBy: string,
 ): (AggregateRow & Group)[] {
 	const hasCutoff = cutoff !== undefined && cutoff > 0;
+	// With a cutoff, prefer a range seek over scanning a grouping index for all history.
+	const rangeIndex = hasCutoff && groupBy ? " INDEXED BY idx_messages_timestamp" : "";
 	const stmt = database.prepare(`
 		SELECT
 			${groupBy ? `${groupBy},` : ""}
@@ -595,7 +597,7 @@ function queryAggregateRows<Group>(
 			AVG(CASE WHEN duration > 0 THEN output_tokens * 1000.0 / duration ELSE NULL END) as avg_tokens_per_second,
 			MIN(timestamp) as first_timestamp,
 			MAX(timestamp) as last_timestamp
-		FROM messages
+		FROM messages${rangeIndex}
 		${hasCutoff ? "WHERE timestamp >= ?" : ""}
 		${groupBy ? `GROUP BY ${groupBy} ORDER BY total_requests DESC` : ""}
 	`);

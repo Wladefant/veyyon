@@ -361,16 +361,10 @@ export class PrefixCache {
 }
 
 /**
- * Mark the deepest system block that does NOT change between turns, instead of
- * the first one.
- *
- * This is the counterfactual for a production change, not a description of one.
- * The shipped placement anchors `system[0]` (or `[2]` under the Claude Code
- * layout) so that a changing project, assignment or Argot block cannot
- * invalidate the harness shared with agents. That is sound as far as it goes,
- * and it is also as shallow as an anchor can be: when a later system block does
- * change, the deepest prefix that survives covers the harness alone, and every
- * block between it and the change is re-read on every turn.
+ * A counterfactual placement: anchor the system block a caller asserts is stable,
+ * instead of the depth the shipped placement reaches. The shipped
+ * `cacheSystemPrefixBreakpoints` already marks the block before a volatile tail, so
+ * on the shape this family measures this arm is a priced alternative, not a patch.
  *
  * `index` is the block a caller asserts is stable. A simulation can know that; a
  * request cannot, which is exactly what makes this a question to price rather
@@ -383,8 +377,9 @@ export function deepAnchor(index: number): Arm {
 			const stripped = stripMarkers(payload);
 			const system = stripped.system ?? [];
 			const marker: CacheControl = { type: "ephemeral" };
-			// Same budget as production: the trailing system block, one stable
-			// anchor, and the last two messages. Only the anchor's depth moves.
+			// Same four-marker total as production, split differently: production spends
+			// three on system blocks and one on the last message. Here the split is the
+			// trailing system block, one stable anchor, and the last two messages.
 			if (system.length > 0) system[system.length - 1].cache_control = marker;
 			if (index >= 0 && index < system.length - 1) system[index].cache_control = marker;
 			for (const message of (stripped.messages ?? []).slice(-2)) {

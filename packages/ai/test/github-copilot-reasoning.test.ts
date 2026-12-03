@@ -9,11 +9,15 @@ const testContext: Context = {
 	messages: [{ role: "user", content: "hello", timestamp: Date.now() }],
 };
 
-function captureResponsesPayload(model: Model<"openai-responses">): Promise<unknown> {
+function captureResponsesPayload(
+	model: Model<"openai-responses">,
+	options: { reasoningSummary?: "auto" | "detailed" | "concise" | null } = {},
+): Promise<unknown> {
 	const { promise, resolve, reject } = Promise.withResolvers<unknown>();
 	const stream = streamOpenAIResponses(model, testContext, {
 		apiKey: "ghu_test_copilot_token",
 		reasoning: Effort.High,
+		...options,
 		signal: AbortSignal.abort(),
 		onPayload: payload => resolve(payload),
 	});
@@ -57,6 +61,29 @@ describe("GitHub Copilot reasoning request construction", () => {
 
 		expect(payload.include).toContain("reasoning.encrypted_content");
 		expect(payload.reasoning).toEqual({ effort: "high", summary: "auto" });
+	});
+
+	it("defaults Copilot GPT-6.2 Sol to detailed summaries and preserves explicit choices", async () => {
+		const bundled = getBundledModel("github-copilot", "gpt-5.4");
+		const model = {
+			...bundled,
+			id: "gpt-6.2-sol",
+			requestModelId: "gpt-6.2-sol",
+		} as Model<"openai-responses">;
+		const defaultPayload = (await captureResponsesPayload(model)) as {
+			reasoning?: { effort?: string; summary?: string };
+		};
+		expect(defaultPayload.reasoning).toEqual({ effort: "high", summary: "detailed" });
+
+		const explicitPayload = (await captureResponsesPayload(model, { reasoningSummary: "concise" })) as {
+			reasoning?: { effort?: string; summary?: string };
+		};
+		expect(explicitPayload.reasoning).toEqual({ effort: "high", summary: "concise" });
+
+		const omittedPayload = (await captureResponsesPayload(model, { reasoningSummary: null })) as {
+			reasoning?: { effort?: string; summary?: string };
+		};
+		expect(omittedPayload.reasoning).toEqual({ effort: "high" });
 	});
 
 	it("keeps thinking controls for Claude Opus 4.6 anthropic requests", async () => {

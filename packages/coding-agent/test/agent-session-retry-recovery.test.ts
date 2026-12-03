@@ -237,11 +237,15 @@ describe("AgentSession retry recovery", () => {
 				{ content: ["Recovered after Codex timed out"] },
 			],
 		});
-		const execute = vi.fn(async () => ({
-			content: [{ type: "text" as const, text: "Recorded" }],
-			details: {},
-		}));
-		const fetchAttempt = vi.fn(async () => new Response(null, { status: 418 }));
+		let toolExecutions = 0;
+		const execute = async () => {
+			toolExecutions += 1;
+			return {
+				content: [{ type: "text" as const, text: "Recorded" }],
+				details: {},
+			};
+		};
+		const transportRequests: string[] = [];
 		const agent = new Agent({
 			getApiKey: model => (model.provider === "openai-codex" ? token : "test-key"),
 			initialState: {
@@ -268,9 +272,11 @@ describe("AgentSession retry recovery", () => {
 								const url = new URL(
 									typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
 								);
-								return url.pathname.endsWith("/codex/models")
-									? Promise.resolve(Response.json({ models: [] }))
-									: fetchAttempt();
+								if (url.pathname.endsWith("/codex/models")) {
+									return Promise.resolve(Response.json({ models: [] }));
+								}
+								transportRequests.push(url.pathname);
+								return Promise.resolve(new Response(null, { status: 418 }));
 							},
 							onPayload: () => {
 								markStarted();
@@ -322,8 +328,19 @@ describe("AgentSession retry recovery", () => {
 			]);
 			expect(outcome).toBe("settled");
 			expect(retryEnds).toEqual([true]);
-			expect(execute).toHaveBeenCalledTimes(1);
-			expect(fetchAttempt).not.toHaveBeenCalled();
+			expect(toolExecutions).toBe(1);
+			expect(transportRequests).toEqual([]);
+			const toolResults = sessionManager
+				.getEntries()
+				.flatMap(entry => (entry.type === "message" && entry.message.role === "toolResult" ? [entry.message] : []));
+			expect(toolResults).toEqual([
+				expect.objectContaining({
+					toolCallId: "call_record",
+					toolName: "record",
+					isError: false,
+					content: [{ type: "text", text: "Recorded" }],
+				}),
+			]);
 			expect(successfulAssistantEntry(sessionManager, "Recovered after Codex timed out").message.stopReason).toBe(
 				"stop",
 			);
@@ -346,7 +363,7 @@ describe("AgentSession retry recovery", () => {
 		const credentialHold = Promise.withResolvers<string>();
 		const credentialStarted = Promise.withResolvers<void>();
 		let codexCredentialRequests = 0;
-		const codexStreams = vi.fn();
+		let codexStreamAttempts = 0;
 		const mock = createMockModel({
 			responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["Recovered on the next fallback"] }],
 		});
@@ -360,7 +377,7 @@ describe("AgentSession retry recovery", () => {
 			initialState: { model: primary, systemPrompt: ["Test"], tools: [] },
 			streamFn: (model, context, options) => {
 				if (model.provider === "openai-codex") {
-					codexStreams();
+					codexStreamAttempts += 1;
 					throw new Error("the stalled Codex target must not be invoked");
 				}
 				return mock.stream(model, context, options);
@@ -400,7 +417,7 @@ describe("AgentSession retry recovery", () => {
 						throw new Error("Codex credential lookup did not start");
 					}),
 				]);
-				expect(codexStreams).not.toHaveBeenCalled();
+				expect(codexStreamAttempts).toBe(0);
 				deadline.expire();
 				const outcome = await Promise.race([
 					pending.then(() => "settled"),
@@ -409,7 +426,7 @@ describe("AgentSession retry recovery", () => {
 				expect(outcome).toBe("settled");
 			});
 			expect(codexCredentialRequests).toBe(1);
-			expect(codexStreams).not.toHaveBeenCalled();
+			expect(codexStreamAttempts).toBe(0);
 			expect(mock.calls).toHaveLength(2);
 			expect(retryEnds).toEqual([expect.objectContaining({ success: true })]);
 			expect(appliedFallbacks).toEqual([`${codex.provider}/${codex.id}`, `${next.provider}/${next.id}`]);
@@ -421,7 +438,7 @@ describe("AgentSession retry recovery", () => {
 			// A late answer from the abandoned credential must not start a Codex turn or a second recovery.
 			credentialHold.resolve(token);
 			await new Promise<void>(resolve => setImmediate(resolve));
-			expect(codexStreams).not.toHaveBeenCalled();
+			expect(codexStreamAttempts).toBe(0);
 			expect(mock.calls).toHaveLength(2);
 			expect(retryEnds).toHaveLength(1);
 			expect(assistantEntries(sessionManager)).toHaveLength(settledEntries);
@@ -432,10 +449,12 @@ describe("AgentSession retry recovery", () => {
 	});
 
 	it("releases the retry gate when the scheduler skips its continuation", async () => {
-		const continueAgent = vi.fn(async () => {});
+		let agentContinuations = 0;
 		const continuations = new TurnContinuations(new PostPromptTasks({ promptGeneration: () => 0 }), {
 			agent: {
-				continue: continueAgent,
+				continue: async () => {
+					agentContinuations += 1;
+				},
 				waitForIdle: async () => {},
 				state: { isStreaming: false },
 			},
@@ -459,7 +478,7 @@ describe("AgentSession retry recovery", () => {
 		expect(await Promise.race([gate.then(() => "released"), scheduler.wait(500).then(() => "held")])).toBe(
 			"released",
 		);
-		expect(continueAgent).not.toHaveBeenCalled();
+		expect(agentContinuations).toBe(0);
 		expect(fixture.events).toEqual([
 			expect.objectContaining({ type: "auto_retry_start" }),
 			expect.objectContaining({

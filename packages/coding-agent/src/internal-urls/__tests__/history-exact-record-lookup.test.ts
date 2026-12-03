@@ -23,7 +23,7 @@ describe("history exact record lookup", () => {
 				{ type: "message", id: "b", parentId: "a", message: "sibling branch" },
 				{ type: "message", id: "c", parentId: "a", message: "exact 🔑  line\\nsecond line" },
 			];
-			await fs.writeFile(file, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+			await fs.writeFile(file, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
 			const query = parseExactHistoryRequest(new URL("history://Scout?entry=c&limit=17"));
 			expect(query).toBeDefined();
 			const first = await readStoredHistoryEntry(file, query!);
@@ -74,7 +74,7 @@ describe("history exact record lookup", () => {
 			const raw = JSON.stringify(record);
 			const index = Array.from(raw).indexOf("🔑");
 			const file = path.join(dir.path(), "session.jsonl");
-			await fs.writeFile(file, JSON.stringify({ type: "session", id: "s" }) + "\n" + raw + "\n");
+			await fs.writeFile(file, `${JSON.stringify({ type: "session", id: "s" })}\n${raw}\n`);
 			const first = await readStoredHistoryEntry(file, { entryId: "emoji", offset: 0, limit: 1 });
 			const read = await readStoredHistoryEntry(file, {
 				entryId: "emoji",
@@ -97,7 +97,7 @@ describe("history exact record lookup", () => {
 			const header = JSON.stringify({ type: "session", id: "s1" });
 			const firstRecord = { type: "message", id: "same", parentId: null, message: "alpha".repeat(12) };
 			const rewritten = { ...firstRecord, message: "omega".repeat(12) };
-			await fs.writeFile(file, header + "\n" + JSON.stringify(firstRecord) + "\n");
+			await fs.writeFile(file, `${header}\n${JSON.stringify(firstRecord)}\n`);
 			const first = await readStoredHistoryEntry(file, { entryId: "same", offset: 0, limit: 24 });
 			expect(first.status).toBe("ok");
 			expect(first.revision).toMatch(/^[0-9a-f]{64}$/);
@@ -110,7 +110,7 @@ describe("history exact record lookup", () => {
 			});
 			expect(same.status).toBe("ok");
 			expect(same.revision).toBe(first.revision);
-			await fs.writeFile(file, header + "\n" + JSON.stringify(rewritten) + "\n");
+			await fs.writeFile(file, `${header}\n${JSON.stringify(rewritten)}\n`);
 			const stale = await readStoredHistoryEntry(file, {
 				entryId: "same",
 				leafId: first.leafId,
@@ -140,7 +140,7 @@ describe("history exact record lookup", () => {
 		const dir = TempDir.createSync("@veyyon-history-missing-");
 		try {
 			const file = path.join(dir.path(), "session.jsonl");
-			await fs.writeFile(file, JSON.stringify({ type: "session", id: "s" }) + "\n");
+			await fs.writeFile(file, `${JSON.stringify({ type: "session", id: "s" })}\n`);
 			const found = await readStoredHistoryEntry(file, { entryId: "gone", offset: 0, limit: 8 });
 			expect(found.status).toBe("missing");
 			expect(found.fragment).toBeUndefined();
@@ -190,7 +190,7 @@ describe("history exact record lookup", () => {
 				{ type: "message", id: "b", parentId: "a", message: "project atlas sibling" },
 				{ type: "message", id: "c", parentId: "a", message: "later correction: project atlas" },
 			];
-			await fs.writeFile(file, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+			await fs.writeFile(file, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
 			const request = parseHistorySearchRequest(new URL("history://Scout?q=project%20atlas&limit=5"))!;
 			const result = await searchStoredHistoryEntries(file, request);
 			expect(result.status).toBe("ok");
@@ -214,11 +214,11 @@ describe("history exact record lookup", () => {
 					type: "message",
 					id: "unicode",
 					parentId: null,
-					message: "İ".repeat(100) + " NeedLe archived",
+					message: `${"İ".repeat(100)} NeedLe archived`,
 				},
 				{ type: "message", id: "plain", parentId: "unicode", message: "Plain ASCII NeedLe" },
 			];
-			await fs.writeFile(file, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+			await fs.writeFile(file, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
 			const request = parseHistorySearchRequest(new URL("history://Scout?q=needle&leaf=plain&limit=2"))!;
 			const found = await searchStoredHistoryEntries(file, request);
 			expect(found.status).toBe("ok");
@@ -248,7 +248,7 @@ describe("history exact record lookup", () => {
 				type: "message",
 				id: "unicode",
 				parentId: null,
-				message: { role: "user", content: "İ".repeat(100) + " NeedLe live" },
+				message: { role: "user", content: `${"İ".repeat(100)} NeedLe live` },
 			},
 			{
 				type: "message",
@@ -268,8 +268,8 @@ describe("history exact record lookup", () => {
 
 	it("does not split surrogate pairs at search-preview boundaries", async () => {
 		const cases = [
-			{ before: "🔑" + "x".repeat(69), after: "x".repeat(40) },
-			{ before: "x".repeat(70), after: "x".repeat(49) + "🔑" + "x".repeat(40) },
+			{ before: `🔑${"x".repeat(69)}`, after: "x".repeat(40) },
+			{ before: "x".repeat(70), after: `${"x".repeat(49)}🔑${"x".repeat(40)}` },
 		];
 		for (const { before, after } of cases) {
 			const branch = [
@@ -300,7 +300,7 @@ describe("history exact record lookup", () => {
 				type: "message",
 				id: "long-query",
 				parentId: null,
-				message: { role: "user", content: "prefix ".repeat(18) + match + " suffix" },
+				message: { role: "user", content: `${"prefix ".repeat(18) + match} suffix` },
 			},
 		] as unknown as SessionEntry[];
 		const found = await searchLiveHistoryEntries(branch, { query: match.toLowerCase(), limit: 1 });
@@ -326,7 +326,7 @@ describe("history exact record lookup", () => {
 				});
 			}
 			records.push({ type: "message", id: "active", parentId: "root", message: "needle active" });
-			await fs.writeFile(file, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+			await fs.writeFile(file, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
 			const current = await searchStoredHistoryEntries(file, { query: "needle", limit: 5 });
 			expect(current.status).toBe("ok");
 			expect(current.leafId).toBe("active");
@@ -358,7 +358,7 @@ describe("history exact record lookup", () => {
 					message: `needle record ${i}`,
 				});
 			}
-			await fs.writeFile(file, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+			await fs.writeFile(file, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
 			const result = await searchStoredHistoryEntries(file, { query: "needle", limit: 5 });
 			expect(result.status).toBe("partial");
 			expect(result.leafId).toBe("e501");
@@ -380,7 +380,7 @@ describe("history exact record lookup", () => {
 				{ type: "message", id: "b", parentId: "a", message: "branchb-only abandoned sibling" },
 				{ type: "message", id: "c", parentId: "a", message: "x".repeat(8 * 1024 * 1024) },
 			];
-			await fs.writeFile(file, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+			await fs.writeFile(file, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
 			const defaultRead = await readStoredHistoryEntry(file, { entryId: "b", offset: 0, limit: 100 });
 			expect(defaultRead.status).toBe("unavailable");
 			expect(defaultRead.fragment).toBeUndefined();
@@ -414,7 +414,7 @@ describe("history exact record lookup", () => {
 			];
 			await fs.writeFile(
 				file,
-				valid.map(record => JSON.stringify(record)).join("\n") + '\n{"type":"message","id":bad}\n',
+				`${valid.map(record => JSON.stringify(record)).join("\n")}\n{"type":"message","id":bad}\n`,
 			);
 			expect((await readStoredHistoryEntry(file, { entryId: "b", offset: 0, limit: 200 })).status).toBe(
 				"unavailable",
@@ -441,7 +441,7 @@ describe("history exact record lookup", () => {
 			];
 			await fs.writeFile(
 				file,
-				["Optional title", "", ...records.map(record => JSON.stringify(record)), ""].join("\n") + "\n",
+				`${["Optional title", "", ...records.map(record => JSON.stringify(record)), ""].join("\n")}\n`,
 			);
 			// Initial title and blank lines must not spoil valid implicit selection.
 			expect((await readStoredHistoryEntry(file, { entryId: "b", offset: 0, limit: 100 })).status).toBe("ok");
@@ -487,7 +487,7 @@ describe("history exact record lookup", () => {
 				{ type: "message", id: "a", parentId: null, message: "root" },
 				{ type: "message", id: "b", parentId: "a", message: "abandoned-only evidence" },
 			];
-			const prefix = records.map(record => JSON.stringify(record)).join("\n") + "\n";
+			const prefix = `${records.map(record => JSON.stringify(record)).join("\n")}\n`;
 			await fs.writeFile(file, prefix);
 			const healthyRead = await readStoredHistoryEntry(file, { entryId: "b", offset: 0, limit: 200 });
 			expect(healthyRead.status).toBe("ok");
@@ -504,7 +504,7 @@ describe("history exact record lookup", () => {
 				'{"type":"message","id":"invalid-parent-object","parentId":{}}',
 				"{}",
 			]) {
-				await fs.writeFile(file, prefix + invalid + "\n");
+				await fs.writeFile(file, `${prefix + invalid}\n`);
 				const implicitRead = await readStoredHistoryEntry(file, { entryId: "b", offset: 0, limit: 200 });
 				expect(implicitRead.status).toBe("unavailable");
 				expect(implicitRead.fragment).toBeUndefined();
@@ -539,12 +539,12 @@ describe("history exact record lookup", () => {
 			const header = { type: "session", id: "s-evidence" };
 			const root = { type: "message", id: "root", parentId: null, message: "trusted atlas evidence" };
 			const leaf = { type: "message", id: "leaf", parentId: "root", message: "ordinary continuation" };
-			const prefix = [header, root, leaf].map(record => JSON.stringify(record)).join("\n") + "\n";
+			const prefix = `${[header, root, leaf].map(record => JSON.stringify(record)).join("\n")}\n`;
 			for (const invalid of [
 				{ type: "message", id: "root", parentId: 42, message: "forged needle from corrupt parent" },
 				{ type: "message", id: "root", parentId: [], message: "forged needle from corrupt parent" },
 			]) {
-				await fs.writeFile(file, prefix + JSON.stringify(invalid) + "\n");
+				await fs.writeFile(file, `${prefix + JSON.stringify(invalid)}\n`);
 				const exact = await readStoredHistoryEntry(file, {
 					entryId: "root",
 					leafId: "leaf",
@@ -572,7 +572,7 @@ describe("history exact record lookup", () => {
 
 			// The first-pass title-slot exception must also apply to matching.
 			const title = { type: "title", id: "root", title: "forged needle in metadata" };
-			await fs.writeFile(file, [title, header, root, leaf].map(record => JSON.stringify(record)).join("\n") + "\n");
+			await fs.writeFile(file, `${[title, header, root, leaf].map(record => JSON.stringify(record)).join("\n")}\n`);
 			const forgedTitle = await searchStoredHistoryEntries(file, {
 				query: "forged needle",
 				leafId: "leaf",
@@ -603,7 +603,7 @@ describe("history exact record lookup", () => {
 			const titleChange = { type: "title_change", id: "renamed", parentId: "root", title: "updated title" };
 			await fs.writeFile(
 				file,
-				[title, header, nested, titleChange].map(record => JSON.stringify(record)).join("\n") + "\n",
+				`${[title, header, nested, titleChange].map(record => JSON.stringify(record)).join("\n")}\n`,
 			);
 			const nestedRead = await readStoredHistoryEntry(file, { entryId: "root", offset: 0, limit: 256 });
 			expect(nestedRead.status).toBe("ok");
@@ -629,7 +629,7 @@ describe("history exact record lookup", () => {
 				{ type: "message", id: "b", parentId: "a", message: "needle archived sibling" },
 				{ type: "message", id: "c", parentId: "a", message: "needle active leaf" },
 			];
-			const prefix = records.map(record => JSON.stringify(record)).join("\n") + "\n";
+			const prefix = `${records.map(record => JSON.stringify(record)).join("\n")}\n`;
 			await fs.writeFile(file, prefix);
 			const validRead = await readStoredHistoryEntry(file, { entryId: "a", leafId: "c", offset: 0, limit: 256 });
 			expect(validRead.status).toBe("ok");
@@ -645,7 +645,7 @@ describe("history exact record lookup", () => {
 				{ type: "message", id: "b", parentId: "c", message: "needle forged sibling" },
 				{ type: "message", id: "c", parentId: "b", message: "needle forged leaf" },
 			]) {
-				await fs.writeFile(file, prefix + JSON.stringify(duplicate) + "\n");
+				await fs.writeFile(file, `${prefix + JSON.stringify(duplicate)}\n`);
 				for (const leafId of [undefined, "c"]) {
 					const read = await readStoredHistoryEntry(file, { entryId: "a", leafId, offset: 0, limit: 256 });
 					expect(read.status).toBe("unavailable");
@@ -661,7 +661,7 @@ describe("history exact record lookup", () => {
 				parentId: "c",
 				message: "needle distinct continuation",
 			};
-			await fs.writeFile(file, prefix + JSON.stringify(validContinuation) + "\n");
+			await fs.writeFile(file, `${prefix + JSON.stringify(validContinuation)}\n`);
 			const continued = await searchStoredHistoryEntries(file, { query: "needle", limit: 5 });
 			expect(continued.status).toBe("ok");
 			expect(continued.leafId).toBe("d");
@@ -683,7 +683,7 @@ describe("history exact record lookup", () => {
 			const write = async (tail: Array<{ type: string; id: string; parentId: string; message: string }>) => {
 				await fs.writeFile(
 					file,
-					[header, ...healthy, ...tail].map(record => JSON.stringify(record)).join("\n") + "\n",
+					`${[header, ...healthy, ...tail].map(record => JSON.stringify(record)).join("\n")}\n`,
 				);
 			};
 			await write([]);
@@ -751,7 +751,7 @@ describe("history exact record lookup", () => {
 					{ type: "message", id: "archived", parentId: "root", message: "needle archived" },
 					{ type: "message", id: "orphan", parentId, message: "needle ungrounded" },
 				];
-				await fs.writeFile(file, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+				await fs.writeFile(file, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
 				for (const leafId of [undefined, "orphan"]) {
 					const exact = await readStoredHistoryEntry(file, {
 						entryId: "orphan",
@@ -804,7 +804,7 @@ describe("history exact record lookup", () => {
 			for (let i = 1; i < 100_000; i++) {
 				lines.push(JSON.stringify({ type: "message", id: `entry-${i}`, parentId: "root", message: "other" }));
 			}
-			await fs.writeFile(file, lines.join("\n") + "\n");
+			await fs.writeFile(file, `${lines.join("\n")}\n`);
 			const valid = await readStoredHistoryEntry(file, {
 				entryId: "root",
 				leafId: "root",
@@ -818,12 +818,12 @@ describe("history exact record lookup", () => {
 			// Accepting an explicit leaf would permit an unseen duplicate later.
 			await fs.appendFile(
 				file,
-				JSON.stringify({
+				`${JSON.stringify({
 					type: "message",
 					id: "out-of-index",
 					parentId: "root",
 					message: "needle extra",
-				}) + "\n",
+				})}\n`,
 			);
 			for (const leafId of [undefined, "root"]) {
 				const exact = await readStoredHistoryEntry(file, {
@@ -840,12 +840,12 @@ describe("history exact record lookup", () => {
 			}
 			await fs.appendFile(
 				file,
-				JSON.stringify({
+				`${JSON.stringify({
 					type: "message",
 					id: "root",
 					parentId: null,
 					message: "needle forged duplicate",
-				}) + "\n",
+				})}\n`,
 			);
 			const hiddenDuplicate = await readStoredHistoryEntry(file, {
 				entryId: "root",
@@ -866,10 +866,10 @@ describe("history exact record lookup", () => {
 			const file = path.join(dir.path(), "session.jsonl");
 			await fs.writeFile(
 				file,
-				[
+				`${[
 					JSON.stringify({ type: "session", id: "s-byte-cap" }),
 					JSON.stringify({ type: "message", id: "root", parentId: null, message: "needle saved" }),
-				].join("\n") + "\n",
+				].join("\n")}\n`,
 			);
 			const valid = await readStoredHistoryEntry(file, {
 				entryId: "root",
@@ -935,7 +935,7 @@ describe("history exact record lookup", () => {
 		const dir = TempDir.createSync("@veyyon-history-header-shape-");
 		try {
 			const file = path.join(dir.path(), "session.jsonl");
-			await fs.writeFile(file, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+			await fs.writeFile(file, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
 			const read = await readStoredHistoryEntry(file, { entryId: "root", offset: 0, limit: 256 });
 			expect(read.status).toBe("unavailable");
 			expect(read.fragment).toBeUndefined();
@@ -971,7 +971,7 @@ describe("history exact record lookup", () => {
 			const file = path.join(dir.path(), "session.jsonl");
 			await fs.writeFile(
 				file,
-				records.map(record => (typeof record === "string" ? record : JSON.stringify(record))).join("\n") + "\n",
+				`${records.map(record => (typeof record === "string" ? record : JSON.stringify(record))).join("\n")}\n`,
 			);
 			const implicit = await readStoredHistoryEntry(file, { entryId: "root", offset: 0, limit: 256 });
 			expect(implicit.status).toBe("unavailable");
@@ -1039,12 +1039,11 @@ describe("history exact record lookup", () => {
 		const dir = TempDir.createSync("@veyyon-history-duplicate-members-");
 		try {
 			const file = path.join(dir.path(), "session.jsonl");
-			const prefix =
-				[
-					JSON.stringify({ type: "session", id: "s" }),
-					JSON.stringify({ type: "message", id: "root", parentId: null, message: "trusted atlas" }),
-				].join("\n") + "\n";
-			await fs.writeFile(file, prefix + invalid + "\n");
+			const prefix = `${[
+				JSON.stringify({ type: "session", id: "s" }),
+				JSON.stringify({ type: "message", id: "root", parentId: null, message: "trusted atlas" }),
+			].join("\n")}\n`;
+			await fs.writeFile(file, `${prefix + invalid}\n`);
 			const implicit = await readStoredHistoryEntry(file, { entryId: "forged", offset: 0, limit: 256 });
 			expect(implicit.status).toBe("unavailable");
 			expect(implicit.fragment).toBeUndefined();
@@ -1077,11 +1076,11 @@ describe("history exact record lookup", () => {
 			const file = path.join(dir.path(), "session.jsonl");
 			await fs.writeFile(
 				file,
-				[
+				`${[
 					JSON.stringify({ type: "session", id: blankId }),
 					JSON.stringify({ type: "message", id: blankId, parentId: null, message: "forged needle" }),
 					JSON.stringify({ type: "message", id: "child", parentId: blankId, message: "trusted atlas" }),
-				].join("\n") + "\n",
+				].join("\n")}\n`,
 			);
 			const implicit = await readStoredHistoryEntry(file, { entryId: "child", offset: 0, limit: 256 });
 			expect(implicit.status).toBe("unavailable");
@@ -1110,11 +1109,11 @@ describe("history exact record lookup", () => {
 			const file = path.join(dir.path(), "session.jsonl");
 			await fs.writeFile(
 				file,
-				[
+				`${[
 					JSON.stringify({ type: "session", id: "s" }),
 					JSON.stringify({ type: "message", id: "healthy", parentId: null, message: "trusted atlas" }),
 					'{"type":"message","id":bad}',
-				].join("\n") + "\n",
+				].join("\n")}\n`,
 			);
 			const missingRead = await readStoredHistoryEntry(file, {
 				entryId: "absent",
@@ -1196,11 +1195,11 @@ describe("history exact record lookup", () => {
 			const file = path.join(dir.path(), "session.jsonl");
 			await fs.writeFile(
 				file,
-				[
+				`${[
 					'[{"type":"session","id":"foreign"}]',
 					JSON.stringify({ type: "session", id: "trusted" }),
 					JSON.stringify({ type: "message", id: "entry-one", parentId: null, message: "needle" }),
-				].join("\n") + "\n",
+				].join("\n")}\n`,
 			);
 
 			// Default leaf exact read
@@ -1252,12 +1251,12 @@ describe("history exact record lookup", () => {
 			]) {
 				await fs.writeFile(
 					file,
-					[
+					`${[
 						title,
 						"",
 						JSON.stringify({ type: "session", id: "trusted" }),
 						JSON.stringify({ type: "message", id: "entry-one", parentId: null, message: "needle in haystack" }),
-					].join("\n") + "\n",
+					].join("\n")}\n`,
 				);
 
 				const exact = await readStoredHistoryEntry(file, { entryId: "entry-one", offset: 0, limit: 256 });
@@ -1300,11 +1299,11 @@ describe("history exact record lookup", () => {
 			const file = path.join(dir.path(), "session.jsonl");
 			await fs.writeFile(
 				file,
-				[
+				`${[
 					JSON.stringify({ type: "session", id: "trusted" }),
 					'{"type":"session","id":"foreign","id":"trusted"}',
 					JSON.stringify({ type: "message", id: "entry-one", parentId: null, message: "needle" }),
-				].join("\n") + "\n",
+				].join("\n")}\n`,
 			);
 
 			// Explicit leaf exact read
@@ -1360,19 +1359,36 @@ describe("history exact record lookup", () => {
 				[header, entry, '{"type":"session","id":'],
 				[header, entry, '{"type":"message","id":"evil","id":"evil","parentId":"root","message":"needle forged"}'],
 				// A preceding benign duplicate must not hide a later duplicated identity key.
-				[header, entry, '{"type":"message","id":"evil","note":1,"note":2,"id":"evil","parentId":"root","message":"needle forged"}'],
-				[header, entry, '{"type":"message","id":"evil","note":1,"note":2,"parentId":"root","parentId":null,"message":"needle forged"}'],
-				[header, entry, '{"type":"message","id":"evil","note":1,"note":2,"type":"message","parentId":"root","message":"needle forged"}'],
+				[
+					header,
+					entry,
+					'{"type":"message","id":"evil","note":1,"note":2,"id":"evil","parentId":"root","message":"needle forged"}',
+				],
+				[
+					header,
+					entry,
+					'{"type":"message","id":"evil","note":1,"note":2,"parentId":"root","parentId":null,"message":"needle forged"}',
+				],
+				[
+					header,
+					entry,
+					'{"type":"message","id":"evil","note":1,"note":2,"type":"message","parentId":"root","message":"needle forged"}',
+				],
 			] as const;
 			for (const lines of cases) {
 				await fs.writeFile(file, `${lines.join("\n")}\n`);
 				const read = await readStoredHistoryEntry(file, {
-					entryId: "root", leafId: "root", offset: 0, limit: 256,
+					entryId: "root",
+					leafId: "root",
+					offset: 0,
+					limit: 256,
 				});
 				expect(read.status).toBe("unavailable");
 				expect(read.fragment).toBeUndefined();
 				const search = await searchStoredHistoryEntries(file, {
-					query: "needle", leafId: "root", limit: 3,
+					query: "needle",
+					leafId: "root",
+					limit: 3,
 				});
 				expect(search.status).toBe("unavailable");
 				expect(search.matches).toEqual([]);
@@ -1410,12 +1426,17 @@ describe("history exact record lookup", () => {
 			]) {
 				await fs.writeFile(file, `${[header, root, corruptedHeader].join("\n")}\n`);
 				const exact = await readStoredHistoryEntry(file, {
-					entryId: "root", leafId: "root", offset: 0, limit: 256,
+					entryId: "root",
+					leafId: "root",
+					offset: 0,
+					limit: 256,
 				});
 				expect(exact.status).toBe("unavailable");
 				expect(exact.fragment).toBeUndefined();
 				const search = await searchStoredHistoryEntries(file, {
-					query: "needle", leafId: "root", limit: 3,
+					query: "needle",
+					leafId: "root",
+					limit: 3,
 				});
 				expect(search.status).toBe("unavailable");
 				expect(search.matches).toEqual([]);
@@ -1429,12 +1450,17 @@ describe("history exact record lookup", () => {
 			]) {
 				await fs.writeFile(file, `${lines.join("\n")}\n`);
 				const exact = await readStoredHistoryEntry(file, {
-					entryId: "root", leafId: "root", offset: 0, limit: 256,
+					entryId: "root",
+					leafId: "root",
+					offset: 0,
+					limit: 256,
 				});
 				expect(exact.status).toBe("unavailable");
 				expect(exact.fragment).toBeUndefined();
 				const search = await searchStoredHistoryEntries(file, {
-					query: "needle", leafId: "root", limit: 3,
+					query: "needle",
+					leafId: "root",
+					limit: 3,
 				});
 				expect(search.status).toBe("unavailable");
 				expect(search.matches).toEqual([]);
@@ -1458,12 +1484,17 @@ describe("history exact record lookup", () => {
 			]) {
 				await fs.writeFile(file, `${[header, root, malformedSibling].join("\n")}\n`);
 				const archived = await readStoredHistoryEntry(file, {
-					entryId: "root", leafId: "root", offset: 0, limit: 256,
+					entryId: "root",
+					leafId: "root",
+					offset: 0,
+					limit: 256,
 				});
 				expect(archived.status).toBe("ok");
 				expect(archived.fragment).toContain("needle healthy");
 				const search = await searchStoredHistoryEntries(file, {
-					query: "needle", leafId: "root", limit: 3,
+					query: "needle",
+					leafId: "root",
+					limit: 3,
 				});
 				expect(search.status).toBe("partial");
 				expect(search.matches.map(match => match.entryId)).toEqual(["root"]);
@@ -1478,17 +1509,21 @@ describe("history exact record lookup", () => {
 		try {
 			const file = path.join(dir.path(), "session.jsonl");
 			const header = Buffer.from(`${JSON.stringify({ type: "session", id: "s-healthy" })}\n`);
-			const root = Buffer.from(`${JSON.stringify({
-				type: "message", id: "root", parentId: null, message: "needle healthy",
-			})}\n`);
+			const root = Buffer.from(
+				`${JSON.stringify({
+					type: "message",
+					id: "root",
+					parentId: null,
+					message: "needle healthy",
+				})}\n`,
+			);
 			// An unreadable first row or a non-blank non-object row may hide
 			// a damaged original session header; neither may be silently skipped.
 			const unsafeFirstRows = [
+				Buffer.concat([Buffer.from('{"type":"session","id":"'), Buffer.from([0xff]), Buffer.from('"}\n')]),
 				Buffer.concat([
-					Buffer.from('{"type":"session","id":"'), Buffer.from([0xff]), Buffer.from('"}\n'),
-				]),
-				Buffer.concat([
-					Buffer.from('{"type":"session","id":"'), Buffer.alloc(8 * 1024 * 1024 + 1, 0x78),
+					Buffer.from('{"type":"session","id":"'),
+					Buffer.alloc(8 * 1024 * 1024 + 1, 0x78),
 					Buffer.from('"}\n'),
 				]),
 				Buffer.from('"type":"session","id":"earlier"}\n'),
@@ -1498,12 +1533,17 @@ describe("history exact record lookup", () => {
 				// Identity cannot be certified by discarding a possible first header.
 				await fs.writeFile(file, Buffer.concat([unreadable, header, root]));
 				const exact = await readStoredHistoryEntry(file, {
-					entryId: "root", leafId: "root", offset: 0, limit: 256,
+					entryId: "root",
+					leafId: "root",
+					offset: 0,
+					limit: 256,
 				});
 				expect(exact.status).toBe("unavailable");
 				expect(exact.fragment).toBeUndefined();
 				const search = await searchStoredHistoryEntries(file, {
-					query: "needle", leafId: "root", limit: 3,
+					query: "needle",
+					leafId: "root",
+					limit: 3,
 				});
 				expect(search.status).toBe("unavailable");
 				expect(search.matches).toEqual([]);
@@ -1512,12 +1552,17 @@ describe("history exact record lookup", () => {
 				// completely readable archived branch; implicit tips stay uncertain.
 				await fs.writeFile(file, Buffer.concat([header, root, unreadable]));
 				const archived = await readStoredHistoryEntry(file, {
-					entryId: "root", leafId: "root", offset: 0, limit: 256,
+					entryId: "root",
+					leafId: "root",
+					offset: 0,
+					limit: 256,
 				});
 				expect(archived.status).toBe("ok");
 				expect(archived.fragment).toContain("needle healthy");
 				const archivedSearch = await searchStoredHistoryEntries(file, {
-					query: "needle", leafId: "root", limit: 3,
+					query: "needle",
+					leafId: "root",
+					limit: 3,
 				});
 				expect(archivedSearch.status).toBe("partial");
 				expect(archivedSearch.matches.map(match => match.entryId)).toEqual(["root"]);
@@ -1538,12 +1583,17 @@ describe("history exact record lookup", () => {
 			]) {
 				await fs.writeFile(file, Buffer.concat([Buffer.from(`${damagedFirst}\n\n`), header, root]));
 				const implicitExact = await readStoredHistoryEntry(file, {
-					entryId: "root", offset: 0, limit: 256,
+					entryId: "root",
+					offset: 0,
+					limit: 256,
 				});
 				expect(implicitExact.status).toBe("unavailable");
 				expect(implicitExact.fragment).toBeUndefined();
 				const exact = await readStoredHistoryEntry(file, {
-					entryId: "root", leafId: "root", offset: 0, limit: 256,
+					entryId: "root",
+					leafId: "root",
+					offset: 0,
+					limit: 256,
 				});
 				expect(exact.status).toBe("unavailable");
 				expect(exact.fragment).toBeUndefined();
@@ -1563,18 +1613,25 @@ describe("history exact record lookup", () => {
 				"Release {{draft}} [archive] — retained title",
 				"{Q4} planning",
 			]) {
-				await fs.writeFile(file, Buffer.concat([Buffer.from(legacyTitle + "\n\n"), header, root]));
+				await fs.writeFile(file, Buffer.concat([Buffer.from(`${legacyTitle}\n\n`), header, root]));
 				const titledExact = await readStoredHistoryEntry(file, {
-					entryId: "root", leafId: "root", offset: 0, limit: 256,
+					entryId: "root",
+					leafId: "root",
+					offset: 0,
+					limit: 256,
 				});
 				expect(titledExact.status).toBe("ok");
 				const titledSearch = await searchStoredHistoryEntries(file, {
-					query: "needle", leafId: "root", limit: 3,
+					query: "needle",
+					leafId: "root",
+					limit: 3,
 				});
 				expect(titledSearch.status).toBe("ok");
 				expect(titledSearch.matches.map(match => match.entryId)).toEqual(["root"]);
 				const implicitTitledExact = await readStoredHistoryEntry(file, {
-					entryId: "root", offset: 0, limit: 256,
+					entryId: "root",
+					offset: 0,
+					limit: 256,
 				});
 				expect(implicitTitledExact.status).toBe("ok");
 				const implicitTitledSearch = await searchStoredHistoryEntries(file, { query: "needle", limit: 3 });
@@ -1585,11 +1642,16 @@ describe("history exact record lookup", () => {
 			// Blank delimiters preceding a valid header remain accepted.
 			await fs.writeFile(file, Buffer.concat([Buffer.from("\n \t\n"), header, root]));
 			const blankExact = await readStoredHistoryEntry(file, {
-				entryId: "root", leafId: "root", offset: 0, limit: 256,
+				entryId: "root",
+				leafId: "root",
+				offset: 0,
+				limit: 256,
 			});
 			expect(blankExact.status).toBe("ok");
 			const blankSearch = await searchStoredHistoryEntries(file, {
-				query: "needle", leafId: "root", limit: 3,
+				query: "needle",
+				leafId: "root",
+				limit: 3,
 			});
 			expect(blankSearch.status).toBe("ok");
 			expect(blankSearch.matches.map(match => match.entryId)).toEqual(["root"]);
@@ -1603,18 +1665,26 @@ describe("history exact record lookup", () => {
 		try {
 			const file = path.join(dir.path(), "session.jsonl");
 			for (const badType of ["", " \t ", "X".repeat(1024 * 1024)]) {
-				await fs.writeFile(file, `${[
-					JSON.stringify({ type: "session", id: "s-legacy" }),
-					JSON.stringify({ type: badType, id: "leaf", parentId: null, message: "needle evidence" }),
-				].join("\n")}\n`);
+				await fs.writeFile(
+					file,
+					`${[
+						JSON.stringify({ type: "session", id: "s-legacy" }),
+						JSON.stringify({ type: badType, id: "leaf", parentId: null, message: "needle evidence" }),
+					].join("\n")}\n`,
+				);
 				const exact = await readStoredHistoryEntry(file, {
-					entryId: "leaf", leafId: "leaf", offset: 0, limit: 256,
+					entryId: "leaf",
+					leafId: "leaf",
+					offset: 0,
+					limit: 256,
 				});
 				expect(exact.status).toBe("unavailable");
 				expect(exact.fragment).toBeUndefined();
 				expect(exact.recordType).toBeUndefined();
 				const search = await searchStoredHistoryEntries(file, {
-					query: "needle", leafId: "leaf", limit: 3,
+					query: "needle",
+					leafId: "leaf",
+					limit: 3,
 				});
 				expect(search.status).toBe("unavailable");
 				expect(search.matches).toEqual([]);
@@ -1629,25 +1699,35 @@ describe("history exact record lookup", () => {
 		try {
 			const file = path.join(dir.path(), "session.jsonl");
 			for (const badId of ["x".repeat(129), "bad/id", "bad🔑id"]) {
-				await fs.writeFile(file, `${[
-					JSON.stringify({ type: "session", id: "s-legacy" }),
-					JSON.stringify({ type: "message", id: "healthy", parentId: null, message: "needle healthy" }),
-					JSON.stringify({ type: "message", id: badId, parentId: "healthy", message: "needle forged" }),
-				].join("\n")}\n`);
+				await fs.writeFile(
+					file,
+					`${[
+						JSON.stringify({ type: "session", id: "s-legacy" }),
+						JSON.stringify({ type: "message", id: "healthy", parentId: null, message: "needle healthy" }),
+						JSON.stringify({ type: "message", id: badId, parentId: "healthy", message: "needle forged" }),
+					].join("\n")}\n`,
+				);
 				const implicit = await readStoredHistoryEntry(file, {
-					entryId: "healthy", offset: 0, limit: 256,
+					entryId: "healthy",
+					offset: 0,
+					limit: 256,
 				});
 				expect(implicit.status).toBe("unavailable");
 				const implicitSearch = await searchStoredHistoryEntries(file, { query: "needle", limit: 5 });
 				expect(implicitSearch.status).toBe("unavailable");
 				expect(implicitSearch.matches).toEqual([]);
 				const explicit = await readStoredHistoryEntry(file, {
-					entryId: "healthy", leafId: "healthy", offset: 0, limit: 256,
+					entryId: "healthy",
+					leafId: "healthy",
+					offset: 0,
+					limit: 256,
 				});
 				expect(explicit.status).toBe("ok");
 				expect(explicit.fragment).toContain("needle healthy");
 				const search = await searchStoredHistoryEntries(file, {
-					query: "needle", leafId: "healthy", limit: 5,
+					query: "needle",
+					leafId: "healthy",
+					limit: 5,
 				});
 				expect(search.status).toBe("partial");
 				expect(search.matches.map(match => match.entryId)).toEqual(["healthy"]);
@@ -1664,37 +1744,58 @@ describe("history exact record lookup", () => {
 			const header = JSON.stringify({ type: "session", id: "s-legacy" });
 			const root = JSON.stringify({ type: "message", id: "root", parentId: null, message: "needle healthy" });
 			for (const badParentId of ["p".repeat(129), "bad/parent", "bad🔑parent"]) {
-				await fs.writeFile(file, `${[
-					header, root,
-					JSON.stringify({ type: "message", id: "child", parentId: badParentId, message: "needle damaged" }),
-				].join("\n")}\n`);
+				await fs.writeFile(
+					file,
+					`${[
+						header,
+						root,
+						JSON.stringify({ type: "message", id: "child", parentId: badParentId, message: "needle damaged" }),
+					].join("\n")}\n`,
+				);
 				const negative = await readStoredHistoryEntry(file, {
-					entryId: "not-found", leafId: "root", offset: 0, limit: 256,
+					entryId: "not-found",
+					leafId: "root",
+					offset: 0,
+					limit: 256,
 				});
 				expect(negative.status).toBe("unavailable");
 				expect(negative.fragment).toBeUndefined();
 				const archived = await readStoredHistoryEntry(file, {
-					entryId: "root", leafId: "root", offset: 0, limit: 256,
+					entryId: "root",
+					leafId: "root",
+					offset: 0,
+					limit: 256,
 				});
 				expect(archived.status).toBe("ok");
 				expect(archived.fragment).toContain("needle healthy");
 				const search = await searchStoredHistoryEntries(file, {
-					query: "needle", leafId: "root", limit: 3,
+					query: "needle",
+					leafId: "root",
+					limit: 3,
 				});
 				expect(search.status).toBe("partial");
 				expect(search.matches.map(match => match.entryId)).toEqual(["root"]);
 			}
 			// Historical, public-addressable parent IDs remain valid and traversable.
-			await fs.writeFile(file, `${[
-				header, root,
-				JSON.stringify({ type: "message", id: "child", parentId: "root", message: "needle child" }),
-			].join("\n")}\n`);
+			await fs.writeFile(
+				file,
+				`${[
+					header,
+					root,
+					JSON.stringify({ type: "message", id: "child", parentId: "root", message: "needle child" }),
+				].join("\n")}\n`,
+			);
 			const positive = await readStoredHistoryEntry(file, {
-				entryId: "root", leafId: "child", offset: 0, limit: 256,
+				entryId: "root",
+				leafId: "child",
+				offset: 0,
+				limit: 256,
 			});
 			expect(positive.status).toBe("ok");
 			const search = await searchStoredHistoryEntries(file, {
-				query: "needle", leafId: "child", limit: 3,
+				query: "needle",
+				leafId: "child",
+				limit: 3,
 			});
 			expect(search.status).toBe("ok");
 			expect(search.matches.map(match => match.entryId)).toEqual(["child", "root"]);
@@ -1709,13 +1810,16 @@ describe("history exact record lookup", () => {
 			const file = path.join(dir.path(), "session.jsonl");
 			const id = "legacy_.:-2026";
 			const message = "needle evidence ".repeat(18);
-			await fs.writeFile(file, `${[
-				JSON.stringify({ type: "session", id: "0190f800-1234-7abc-8def-123456789abc" }),
-				JSON.stringify({ type: "message", id, parentId: null, message }),
-			].join("\n")}\n`);
-			const request = parseExactHistoryRequest(new URL(
-				`history://Scout?entry=${encodeURIComponent(id)}&leaf=${encodeURIComponent(id)}&limit=24`,
-			));
+			await fs.writeFile(
+				file,
+				`${[
+					JSON.stringify({ type: "session", id: "0190f800-1234-7abc-8def-123456789abc" }),
+					JSON.stringify({ type: "message", id, parentId: null, message }),
+				].join("\n")}\n`,
+			);
+			const request = parseExactHistoryRequest(
+				new URL(`history://Scout?entry=${encodeURIComponent(id)}&leaf=${encodeURIComponent(id)}&limit=24`),
+			);
 			expect(request).toBeDefined();
 			const first = await readStoredHistoryEntry(file, request!);
 			expect(first.status).toBe("ok");
@@ -1726,7 +1830,9 @@ describe("history exact record lookup", () => {
 			}
 			expect(nextOffset).toBeGreaterThan(0);
 			const next = await readStoredHistoryEntry(file, {
-				...request!, offset: nextOffset, revision: first.revision,
+				...request!,
+				offset: nextOffset,
+				revision: first.revision,
 			});
 			expect(next.status).toBe("ok");
 			expect(next.offset).toBe(nextOffset);
@@ -1743,12 +1849,18 @@ describe("history exact record lookup", () => {
 		try {
 			const file = path.join(dir.path(), "session.jsonl");
 			for (const badSessionId of ["s".repeat(129), "s".repeat(1024 * 1024)]) {
-				await fs.writeFile(file, `${[
-					JSON.stringify({ type: "session", id: badSessionId }),
-					JSON.stringify({ type: "message", id: "root", parentId: null, message: "needle healthy" }),
-				].join("\n")}\n`);
+				await fs.writeFile(
+					file,
+					`${[
+						JSON.stringify({ type: "session", id: badSessionId }),
+						JSON.stringify({ type: "message", id: "root", parentId: null, message: "needle healthy" }),
+					].join("\n")}\n`,
+				);
 				const exact = await readStoredHistoryEntry(file, {
-					entryId: "root", leafId: "root", offset: 0, limit: 100,
+					entryId: "root",
+					leafId: "root",
+					offset: 0,
+					limit: 100,
 				});
 				expect(exact.status).toBe("unavailable");
 				expect(exact.fragment).toBeUndefined();
@@ -1767,13 +1879,19 @@ describe("history exact record lookup", () => {
 		const dir = TempDir.createSync("@veyyon-history-record-type-legacy-");
 		try {
 			const file = path.join(dir.path(), "session.jsonl");
-			await fs.writeFile(file, `${[
-				JSON.stringify({ type: "session", id: "s-legacy" }),
-				JSON.stringify({ type: "custom:legacy.v1", id: "root", parentId: null, message: "needle healthy" }),
-				JSON.stringify({ type: "X".repeat(129), id: "sibling", parentId: null, message: "needle sibling" }),
-			].join("\n")}\n`);
+			await fs.writeFile(
+				file,
+				`${[
+					JSON.stringify({ type: "session", id: "s-legacy" }),
+					JSON.stringify({ type: "custom:legacy.v1", id: "root", parentId: null, message: "needle healthy" }),
+					JSON.stringify({ type: "X".repeat(129), id: "sibling", parentId: null, message: "needle sibling" }),
+				].join("\n")}\n`,
+			);
 			const explicit = await readStoredHistoryEntry(file, {
-				entryId: "root", leafId: "root", offset: 0, limit: 256,
+				entryId: "root",
+				leafId: "root",
+				offset: 0,
+				limit: 256,
 			});
 			expect(explicit.status).toBe("ok");
 			expect(explicit.recordType).toBe("custom:legacy.v1");
@@ -1804,33 +1922,55 @@ describe("history exact record lookup", () => {
 				'{"invalid\\q":1,"type":"message","\\u0069d":"root","parentId":null}',
 			]) {
 				const malformed = typeof malformedRecord === "string" ? malformedRecord : JSON.stringify(malformedRecord);
-				for (const rows of [[root, malformed], [malformed, root]]) {
+				for (const rows of [
+					[root, malformed],
+					[malformed, root],
+				]) {
 					await fs.writeFile(file, `${[header, ...rows].join("\n")}\n`);
 					const exact = await readStoredHistoryEntry(file, {
-						entryId: "root", leafId: "root", offset: 0, limit: 256,
+						entryId: "root",
+						leafId: "root",
+						offset: 0,
+						limit: 256,
 					});
 					// A valid row must not hide a second, malformed claim to the same stored ID.
 					expect(exact.status).toBe("unavailable");
-						expect(exact.fragment).toBeUndefined();
+					expect(exact.fragment).toBeUndefined();
 					const search = await searchStoredHistoryEntries(file, {
-						query: "needle", leafId: "root", limit: 3,
+						query: "needle",
+						leafId: "root",
+						limit: 3,
 					});
 					expect(search.status).toBe("unavailable");
 					expect(search.matches).toEqual([]);
 				}
 			}
 			// A distinct invalid sibling is recoverable when selecting an intentional archived leaf.
-			await fs.writeFile(file, `${[
-				header, root,
-				JSON.stringify({ type: "message", id: "unrelated", parentId: "invalid/parent", message: "needle unrelated" }),
-			].join("\n")}\n`);
+			await fs.writeFile(
+				file,
+				`${[
+					header,
+					root,
+					JSON.stringify({
+						type: "message",
+						id: "unrelated",
+						parentId: "invalid/parent",
+						message: "needle unrelated",
+					}),
+				].join("\n")}\n`,
+			);
 			const archived = await readStoredHistoryEntry(file, {
-				entryId: "root", leafId: "root", offset: 0, limit: 256,
+				entryId: "root",
+				leafId: "root",
+				offset: 0,
+				limit: 256,
 			});
 			expect(archived.status).toBe("ok");
 			expect(archived.fragment).toContain("needle healthy");
 			const search = await searchStoredHistoryEntries(file, {
-				query: "needle", leafId: "root", limit: 3,
+				query: "needle",
+				leafId: "root",
+				limit: 3,
 			});
 			expect(search.status).toBe("partial");
 			expect(search.matches.map(match => match.entryId)).toEqual(["root"]);
@@ -1872,18 +2012,26 @@ describe("history exact record lookup", () => {
 		const dir = TempDir.createSync("@veyyon-history-nonidentity-");
 		try {
 			const file = path.join(dir.path(), "session.jsonl");
-			await fs.writeFile(file, `${[
-				JSON.stringify({ type: "session", id: "s-legacy" }),
-				JSON.stringify({ type: "message", id: "root", parentId: null, message: "needle healthy" }),
-				'{"type":"message","id":"other","parentId":null,"note":1,"note":2}',
-			].join("\n")}\n`);
+			await fs.writeFile(
+				file,
+				`${[
+					JSON.stringify({ type: "session", id: "s-legacy" }),
+					JSON.stringify({ type: "message", id: "root", parentId: null, message: "needle healthy" }),
+					'{"type":"message","id":"other","parentId":null,"note":1,"note":2}',
+				].join("\n")}\n`,
+			);
 			const read = await readStoredHistoryEntry(file, {
-				entryId: "root", leafId: "root", offset: 0, limit: 256,
+				entryId: "root",
+				leafId: "root",
+				offset: 0,
+				limit: 256,
 			});
 			expect(read.status).toBe("ok");
 			expect(read.fragment).toContain("needle healthy");
 			const search = await searchStoredHistoryEntries(file, {
-				query: "needle", leafId: "root", limit: 2,
+				query: "needle",
+				leafId: "root",
+				limit: 2,
 			});
 			expect(search.status).toBe("partial");
 			expect(search.matches.map(match => match.entryId)).toEqual(["root"]);
@@ -1912,13 +2060,18 @@ describe("history exact record lookup", () => {
 			]) {
 				await fs.writeFile(file, `${[header, root, malformed].join("\n")}\n`);
 				const exact = await readStoredHistoryEntry(file, {
-					entryId: "root", leafId: "root", offset: 0, limit: 256,
+					entryId: "root",
+					leafId: "root",
+					offset: 0,
+					limit: 256,
 				});
 				expect(exact.status).toBe("unavailable");
 				expect(exact.fragment).toBeUndefined();
 				expect(exact.sessionId).toBeUndefined();
 				const search = await searchStoredHistoryEntries(file, {
-					query: "needle", leafId: "root", limit: 3,
+					query: "needle",
+					leafId: "root",
+					limit: 3,
 				});
 				expect(search.status).toBe("unavailable");
 				expect(search.matches).toEqual([]);
@@ -1934,12 +2087,17 @@ describe("history exact record lookup", () => {
 			});
 			await fs.writeFile(file, `${[header, root, validNested].join("\n")}\n`);
 			const validRead = await readStoredHistoryEntry(file, {
-				entryId: "m2", leafId: "m2", offset: 0, limit: 256,
+				entryId: "m2",
+				leafId: "m2",
+				offset: 0,
+				limit: 256,
 			});
 			expect(validRead.status).toBe("ok");
 			expect(validRead.fragment).toContain("needle nested");
 			const validSearch = await searchStoredHistoryEntries(file, {
-				query: "needle", leafId: "m2", limit: 5,
+				query: "needle",
+				leafId: "m2",
+				limit: 5,
 			});
 			expect(validSearch.status).toBe("ok");
 			expect(validSearch.matches.map(match => match.entryId)).toEqual(["m2", "root"]);
