@@ -60,6 +60,43 @@ describe("eval js helpers internal-url resolution", () => {
 });
 
 describe("eval js helpers env get/set", () => {
+	it("reports only a count for bulk env without changing the map returned to the cell", async () => {
+		const helperUrl = new URL("../js/shared/helpers.ts", import.meta.url).href;
+		const script = `
+			import { createHelpers } from ${JSON.stringify(helperUrl)};
+			const events = [];
+			const helpers = createHelpers({
+				cwd: () => process.cwd(),
+				env: new Map([["SYNTHETIC_CELL_ENV", "cell-value"]]),
+				localRoots: () => ({}),
+				session: () => ({ artifactsDir: null, sessionId: "test" }),
+				emitStatus: event => events.push(event),
+			});
+			const values = helpers.env();
+			console.log(JSON.stringify({
+				events,
+				processValueMatches: values.SYNTHETIC_PROCESS_ENV === "process-value",
+				cellValueMatches: values.SYNTHETIC_CELL_ENV === "cell-value",
+				count: Object.keys(values).length,
+			}));
+		`;
+		const child = Bun.spawn([process.execPath, "--no-env-file", "-e", script], {
+			env: { SYNTHETIC_PROCESS_ENV: "process-value" },
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [exitCode, stdout, stderr] = await Promise.all([
+			child.exited,
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+		]);
+		expect(exitCode, stderr).toBe(0);
+		const report = JSON.parse(stdout);
+		expect(report.processValueMatches).toBe(true);
+		expect(report.cellValueMatches).toBe(true);
+		expect(report.events).toEqual([{ op: "env", count: report.count }]);
+	});
+
 	it("emits status events excluding seeded opaque secret while returning actual value unchanged", () => {
 		using tmp = TempDir.createSync("@eval-helpers-env-");
 		const events: Array<Record<string, unknown>> = [];

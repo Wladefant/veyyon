@@ -166,24 +166,48 @@ function validate(workflow: Workflow): void {
 		equal(typeof workflow.on.workflow_dispatch?.inputs, "object");
 	});
 
-	check("only superseded tmp runs cancel on the same source ref", () => {
+	check("PR updates cancel only earlier runs in their own merge-ref group", () => {
+		const normalPr = context({ ref: "refs/pull/125/merge" });
 		const tmpPr = context({ headRef: "tmp/branch", ref: "refs/pull/123/merge" });
-		const nextTmpPr = context({ headRef: "tmp/branch", ref: "refs/pull/123/merge" });
-		const anotherTmpPr = context({ headRef: "tmp/other", ref: "refs/pull/124/merge" });
-		const normalPr = context({ headRef: "feature/example", ref: "refs/pull/125/merge" });
-		const tmpDispatch = context({ event: "workflow_dispatch", ref: "refs/heads/tmp/branch", target: head });
-		const normalDispatch = context({ event: "workflow_dispatch", target: head });
-		equal(evaluate(workflow.concurrency?.group, tmpPr), evaluate(workflow.concurrency?.group, nextTmpPr));
-		equal(evaluate(workflow.concurrency?.group, tmpPr), evaluate(workflow.concurrency?.group, tmpDispatch));
-		equal(
-			evaluate(workflow.concurrency?.group, tmpPr) === evaluate(workflow.concurrency?.group, anotherTmpPr),
-			false,
-		);
-		equal(evaluate(workflow.concurrency?.group, normalDispatch), `OVH CI-${head}`);
+		const anotherTmpPr = context({ headRef: "tmp/branch", ref: "refs/pull/124/merge" });
+		equal(evaluate(workflow.concurrency?.group, normalPr), "OVH CI-refs/pull/125/merge");
+		equal(evaluate(workflow.concurrency?.group, tmpPr), "OVH CI-refs/pull/123/merge");
+		equal(evaluate(workflow.concurrency?.group, anotherTmpPr), "OVH CI-refs/pull/124/merge");
+		equal(evaluate(workflow.concurrency?.["cancel-in-progress"], normalPr), true);
 		equal(evaluate(workflow.concurrency?.["cancel-in-progress"], tmpPr), true);
+	});
+
+	check("same-ref tmp manual dispatches keep cancelling superseded runs", () => {
+		const tmpDispatch = context({ event: "workflow_dispatch", ref: "refs/heads/tmp/branch", target: head });
+		equal(evaluate(workflow.concurrency?.group, tmpDispatch), "OVH CI-tmp/branch");
 		equal(evaluate(workflow.concurrency?.["cancel-in-progress"], tmpDispatch), true);
-		equal(evaluate(workflow.concurrency?.["cancel-in-progress"], normalPr), false);
-		equal(evaluate(workflow.concurrency?.["cancel-in-progress"], normalDispatch), false);
+	});
+
+	check("regular manual dispatches keep their groups without cancelling runs", () => {
+		const pinnedDispatch = context({ event: "workflow_dispatch", target: head });
+		const mainDispatch = context({ event: "workflow_dispatch" });
+		equal(evaluate(workflow.concurrency?.group, pinnedDispatch), `OVH CI-${head}`);
+		equal(evaluate(workflow.concurrency?.group, mainDispatch), "OVH CI-refs/heads/main");
+		for (const fixture of [pinnedDispatch, mainDispatch]) {
+			equal(evaluate(workflow.concurrency?.["cancel-in-progress"], fixture), false);
+		}
+	});
+
+	check("PR runs never share a concurrency group with any manual dispatch", () => {
+		const prs = [
+			context({ ref: "refs/pull/125/merge" }),
+			context({ headRef: "tmp/branch", ref: "refs/pull/123/merge" }),
+		];
+		const dispatches = [
+			context({ event: "workflow_dispatch", ref: "refs/heads/tmp/branch", target: head }),
+			context({ event: "workflow_dispatch", target: head }),
+			context({ event: "workflow_dispatch" }),
+		];
+		for (const pr of prs) {
+			for (const dispatch of dispatches) {
+				equal(evaluate(workflow.concurrency?.group, pr) === evaluate(workflow.concurrency?.group, dispatch), false);
+			}
+		}
 	});
 
 	check("draft allocates no job even after admission is activated", () => {

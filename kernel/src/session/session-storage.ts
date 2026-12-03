@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { fsyncDirEntrySync } from "@veyyon/utils/atomic-write";
+import { fsyncDirEntrySync, retryWindowsRename } from "@veyyon/utils/atomic-write";
 import { reportFault } from "@veyyon/utils/fault-sink";
 import { acquireFileLockSync, withFileLock, withFileLockSync } from "@veyyon/utils/file-lock";
 import { hasFsCode, isEnoent } from "@veyyon/utils/fs-error";
@@ -1176,7 +1176,7 @@ export class FileSessionStorage implements SessionStorage {
 				discardTemp(tempPath, fpath);
 				throw toError(err);
 			}
-			this.#publishStaged(tempPath, fpath, options, publishScope);
+			await this.#publishStaged(tempPath, fpath, options, publishScope);
 		});
 	}
 	/**
@@ -1226,7 +1226,7 @@ export class FileSessionStorage implements SessionStorage {
 				discardTemp(tempPath, fpath);
 				throw toError(err);
 			}
-			this.#publishStaged(tempPath, fpath, options, publishScope);
+			await this.#publishStaged(tempPath, fpath, options, publishScope);
 		});
 	}
 
@@ -1265,38 +1265,38 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	/** Make a fully written temp file the file at `fpath`, or discard it. */
-	#publishStaged(
+	async #publishStaged(
 		tempPath: string,
 		fpath: string,
 		options?: WriteTextAtomicOptions,
 		publishScope?: StagedPublishScope,
-	): void {
-		// Guard-check + rename MUST NOT be separated by an await. A concurrent
-		// synchronous rewrite (flushSync -> #rewriteSynchronously) can otherwise
-		// publish a fresh body between the check and the rename, and this stale
-		// staged body would overwrite it. Sync rename closes that window.
-		if (options?.commitGuard && !options.commitGuard()) {
+	): Promise<void> {
+		const guard = options?.commitGuard;
+		let published: boolean;
+		try {
+			try {
+				published = await retryWindowsRename(() => {
+					// Never yield between checking the guard and renaming.
+					if (guard && !guard()) return false;
+					this.#withStagedPublishScope(publishScope, () => this.renameSync(tempPath, fpath));
+					return true;
+				});
+			} catch (error) {
+				if (!hasFsCode(error, "EPERM")) throw toError(error);
+				published =
+					(!guard || guard()) &&
+					this.#withStagedPublishScope(publishScope, () =>
+						this.#replaceSessionFileAfterEpermSync(tempPath, fpath, error, guard),
+					);
+			}
+		} catch (error) {
+			discardTemp(tempPath, fpath);
+			throw error;
+		}
+		if (!published) {
 			discardTemp(tempPath, fpath);
 			return;
 		}
-		const published = this.#withStagedPublishScope(publishScope, () => {
-			try {
-				this.renameSync(tempPath, fpath);
-				return true;
-			} catch (err) {
-				if (!hasFsCode(err, "EPERM")) {
-					discardTemp(tempPath, fpath);
-					throw toError(err);
-				}
-				try {
-					return this.#replaceSessionFileAfterEpermSync(tempPath, fpath, err, options?.commitGuard);
-				} catch (fallbackErr) {
-					discardTemp(tempPath, fpath);
-					throw fallbackErr;
-				}
-			}
-		});
-		if (!published) return;
 		// The replacement is already visible. A sync failure must not enter the rename fallback.
 		if (os.platform() === "win32") {
 			// Sync the published file too: renameSync can replay appends after the staged flush.

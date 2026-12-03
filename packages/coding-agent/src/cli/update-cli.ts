@@ -17,6 +17,7 @@ import {
 	BUILD_TAG,
 	bareVersion,
 	changelogUrlForVersion,
+	compareSemver,
 	errorMessage,
 	getAutoUpdateStatePath,
 	getUpdateHistoryPath,
@@ -2132,19 +2133,14 @@ export async function runAutoUpdate(
 	isCustomBuildOverride?: () => boolean | Promise<boolean>,
 ): Promise<AutoUpdateOutcome> {
 	let release: ReleaseInfo;
-	if (knownRelease) {
-		// The startup check already asked the registry. Reusing its answer keeps a
-		// launch to one round trip instead of two.
-		release = knownRelease;
-	} else {
-		try {
-			release = await getLatestRelease();
-		} catch (err) {
-			return { status: "failed", error: errorMessage(err) };
+	try {
+		// Startup already checked GitHub. Reuse its answer when available.
+		release = knownRelease ?? (await getLatestRelease());
+		if (compareSemver(release.version, currentVersion) <= 0) {
+			return { status: "up-to-date" };
 		}
-	}
-	if (release.version === currentVersion) {
-		return { status: "up-to-date" };
+	} catch (err) {
+		return { status: "failed", error: errorMessage(err) };
 	}
 	if (isAutoUpdateDisabled(settingsOverride)) {
 		logger.info("Skipping automatic update: automatic updates are disabled", {
@@ -2253,8 +2249,10 @@ export async function runUpdateCommand(
 
 	// Check for updates
 	let release: ReleaseInfo;
+	let order: number;
 	try {
 		release = await getLatestRelease();
+		order = compareSemver(release.version, VERSION);
 	} catch (err) {
 		// err.message, not `${err}`: the latter stringifies as "Error: …" and
 		// produces a doubled "Failed to check for updates: Error: Failed to …".
@@ -2262,14 +2260,17 @@ export async function runUpdateCommand(
 		process.exit(1);
 	}
 
-	const isDifferent = release.version !== VERSION;
+	if (order < 0) {
+		console.log(chalk.dim(`Latest published release: ${release.version} (older than the installed version)`));
+		return;
+	}
 
-	if (!isDifferent && !opts.force) {
+	if (order === 0 && !opts.force) {
 		console.log(chalk.green(`${typeof theme === "undefined" ? "✓" : theme.status.success} Already up to date`));
 		return;
 	}
 
-	if (isDifferent) {
+	if (order > 0) {
 		console.log(chalk.cyan(`New version available: ${release.version}`));
 	} else if (opts.check) {
 		// Up to date, but --force was passed alongside --check. Check mode installs
