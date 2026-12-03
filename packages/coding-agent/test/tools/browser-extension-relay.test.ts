@@ -137,11 +137,11 @@ class CdpTestClient {
 		return new CdpTestClient(ws);
 	}
 
-	send(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<CdpMessage> {
+	send(method: string, params: Record<string, unknown> = {}, sessionId?: string, timeoutMs?: number): Promise<CdpMessage> {
 		const id = this.#nextId++;
 		const { promise, resolve } = Promise.withResolvers<CdpMessage>();
 		this.#pending.set(id, resolve);
-		this.#ws.send(JSON.stringify({ id, method, params, ...(sessionId === undefined ? {} : { sessionId }) }));
+		this.#ws.send(JSON.stringify({ id, method, params, sessionId, timeoutMs }));
 		return promise;
 	}
 
@@ -384,6 +384,37 @@ describe("CDP over the extension RPC", () => {
 			expect(
 				ext.callsOf("chrome.debugger.sendCommand").filter(call => call.params[1] === "Runtime.evaluate"),
 			).toHaveLength(1);
+		} finally {
+			release();
+			vi.useRealTimers();
+		}
+	});
+
+	test.each([
+		{ timeoutMs: 60_000, advanceMs: 45_000, expires: false },
+		{ timeoutMs: 5_000, advanceMs: 5_000, expires: true },
+		{ timeoutMs: 180_000, advanceMs: 120_000, expires: true },
+	])("uses a bounded caller deadline of $timeoutMs ms for a forwarded CDP call", async ({
+		timeoutMs,
+		advanceMs,
+		expires,
+	}) => {
+		const { ext, cdp } = await connected();
+		await cdp.send("Target.createTarget", { url: "about:blank" });
+		const sessionId = String(cdp.events.find(event => event.method === "Target.attachedToTarget")?.params?.sessionId);
+		const { received, release } = ext.delayNext("Runtime.evaluate");
+
+		vi.useFakeTimers();
+		try {
+			const reply = cdp.send("Runtime.evaluate", { expression: "1+1" }, sessionId, timeoutMs);
+			await received;
+			vi.advanceTimersByTime(advanceMs);
+			release();
+			if (expires) {
+				expect((await reply).error?.message).toContain(`within ${advanceMs / 1000} s`);
+			} else {
+				expect(await reply).toMatchObject({ sessionId, result: {} });
+			}
 		} finally {
 			release();
 			vi.useRealTimers();
