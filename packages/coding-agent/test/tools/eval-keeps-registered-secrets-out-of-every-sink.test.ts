@@ -51,6 +51,21 @@ function makeSession(artifactPath: string): ToolSession {
 }
 
 describe("real EvalTool output stays redacted under its registered producer owner", () => {
+	it("links the complete artifact for one 200 kB stdout line", async () => {
+		directory = fs.mkdtempSync(path.join(os.tmpdir(), "eval-wide-output-"));
+		const artifactPath = path.join(directory, "eval-output.txt");
+		const session = makeSession(artifactPath);
+		const tool = wrapToolWithMetaNotice(new EvalTool(session), session);
+		const result = await tool.execute("eval-wide-line", {
+			language: "js",
+			code: 'print("x".repeat(200_000))',
+			reset: true,
+		});
+		const output = result.content.map(part => (part.type === "text" ? part.text : "")).join("\n");
+		expect(output).toContain("artifact://synthetic-eval");
+		expect(fs.readFileSync(artifactPath, "utf8")).toBe(`${"x".repeat(200_000)}\n`);
+	});
+
 	it("keeps escaped JSON secrets out of live output, details, artifacts, and persisted sessions", async () => {
 		directory = fs.mkdtempSync(path.join(os.tmpdir(), "eval-producer-owner-"));
 		const artifactPath = path.join(directory, "eval-output.txt");

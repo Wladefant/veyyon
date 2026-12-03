@@ -537,7 +537,7 @@ export async function executeWithKernelBase<
 
 	const settings = await Settings.init();
 	const sink = new OutputSink({
-		outputGuard: new ProducerOutputGuard(options?.toolSession?.obfuscateProviderText),
+		outputGuard: ProducerOutputGuard.forShellCapture(options?.toolSession?.obfuscateProviderText),
 		onChunk: options?.onChunk,
 		artifactPath: options?.artifactPath,
 		artifactId: options?.artifactId,
