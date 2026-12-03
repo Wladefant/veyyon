@@ -182,6 +182,8 @@ export function resolveSSEConnectTimeoutMs(configTimeout?: number): number {
 function isStreamMessage(value: unknown): value is JsonRpcMessage {
 	if (!isRecord(value) || value.jsonrpc !== "2.0") return false;
 	if ("method" in value) {
+		// JSON-RPC 2.0 requests/notifications and result/error responses are mutually exclusive.
+		if ("result" in value || "error" in value) return false;
 		if (typeof value.method !== "string" || (value.params !== undefined && !isRecord(value.params))) return false;
 		return !("id" in value) || typeof value.id === "string" || typeof value.id === "number";
 	}
