@@ -559,14 +559,14 @@ describe("executeJs", () => {
 		expect(result.output).toContain("status: ready");
 		expect(result.output).not.toContain(credential);
 	});
-	it("preserves the size diagnosis for aggregate JSON with individually short leaves", async () => {
+	it("summarizes aggregate harmless JSON that exceeds the record cap in executeJs", async () => {
 		const result = await executeJs(
 			`return Array.from({ length: 1000 }, () => "x".repeat(70));`,
 			{ sessionId, session, sessionFile },
 		);
 
 		expect(result.exitCode).toBe(0);
-		expect(getJsonData(result)).toBe("[line over 65,536 chars, not scanned]");
+		expect(getJsonData(result)).toEqual(expect.stringContaining("chars total, rest not shown"));
 	});
 
 	it('rewrites static `import { x } from "pkg"` to dynamic import', async () => {
