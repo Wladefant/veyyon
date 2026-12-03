@@ -408,11 +408,11 @@ export class RetryRuntime {
 	}
 
 	/** Restore the primary model a fallback replaced, once its cooldown has expired between retry sequences. */
-	async maybeRestoreFallbackPrimary(): Promise<void> {
+	async maybeRestoreFallbackPrimary(signal?: AbortSignal): Promise<void> {
 		// An expired cooldown can start a new turn on the primary, but must not
 		// restart the same failing turn on a fresh retry budget.
 		if (this.#attempt > 0 || this.#batchContinues > 0) return;
-		await this.#fallback.maybeRestorePrimary();
+		await this.#fallback.maybeRestorePrimary(signal);
 	}
 
 	/**
@@ -456,6 +456,7 @@ export class RetryRuntime {
 				(pinned && (status === 401 || status === 403 || status === 404 || status === 429)))
 		) {
 			if (this.#gate) await this.#endWithFailure(msg, this.#attempt, msg.errorMessage);
+			else this.resolve();
 			return true;
 		}
 		// Fireworks Fast variants degrade to their base model on a failed turn — including hard
@@ -856,7 +857,6 @@ export class RetryRuntime {
 	async #closeUnrecoverable(attempt: RetryAttempt, maxDelayMs: number): Promise<boolean> {
 		const { message, switchedModel } = attempt;
 		if (attempt.primaryProbeFailed && !switchedModel) {
-			this.#fallback.closePrimaryProbe();
 			return this.#endWithFailure(message, this.#attempt - 1, message.errorMessage);
 		}
 		if (attempt.budgetExhausted) {
@@ -1078,6 +1078,7 @@ export class RetryRuntime {
 	/** Resolve the pending retry gate. */
 	resolve(): void {
 		this.#primaryOutageDeadline = undefined;
+		this.#fallback.closePrimaryProbe();
 		if (this.#release) {
 			this.#release();
 			this.#release = undefined;

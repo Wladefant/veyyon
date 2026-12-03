@@ -1173,7 +1173,7 @@ export class AgentSession {
 							);
 						}
 						wakeAdmitted = true;
-						await this.#retry.maybeRestoreFallbackPrimary();
+						await this.#retry.maybeRestoreFallbackPrimary(wakeSignal);
 						if (this.#isDisposed || wakeSignal.aborted) return;
 						if (
 							inputs.length === 0 &&
@@ -1254,7 +1254,7 @@ export class AgentSession {
 						);
 					}
 				} finally {
-					this.#endInFlight();
+					if (wakeSignal === this.#wakeAbortController.signal) this.#endInFlight();
 				}
 			});
 		this.#ircWakeSettled = settled;
@@ -1711,14 +1711,15 @@ export class AgentSession {
 			injectIdle: async messages => {
 				const first = messages[0];
 				if (!first) return;
+				const signal = this.#wakeAbortController.signal;
 				this.#inFlight.begin();
 				try {
-					const signal = this.#wakeAbortController.signal;
-					await this.#retry.maybeRestoreFallbackPrimary();
+					await this.#retry.maybeRestoreFallbackPrimary(signal);
 					signal.throwIfAborted();
 					await this.agent.prompt(messages.length === 1 ? first : messages);
 				} finally {
-					this.#endInFlight();
+					// Abort already cleared the old turn count before replacing its signal.
+					if (signal === this.#wakeAbortController.signal) this.#endInFlight();
 				}
 				if (messages.some(message => message.role === "custom" && message.customType === "mcp-event")) {
 					let persisted = false;
@@ -4544,10 +4545,10 @@ export class AgentSession {
 		message: CustomMessage,
 		options?: { acceptTerminalEmptyStop?: boolean },
 	): Promise<void> {
+		const signal = this.#wakeAbortController.signal;
 		this.#inFlight.begin();
 		try {
-			const signal = this.#wakeAbortController.signal;
-			await this.#retry.maybeRestoreFallbackPrimary();
+			await this.#retry.maybeRestoreFallbackPrimary(signal);
 			signal.throwIfAborted();
 			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
 			if (acceptTerminalEmptyStop) {
@@ -4558,7 +4559,7 @@ export class AgentSession {
 			await this.#continuations.waitForRecovery();
 		} finally {
 			this.#stopRetries.acceptTerminalEmptyStop = false;
-			this.#endInFlight();
+			if (signal === this.#wakeAbortController.signal) this.#endInFlight();
 		}
 	}
 
