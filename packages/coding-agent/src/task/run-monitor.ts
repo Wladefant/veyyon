@@ -416,7 +416,8 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 	let lastProgressEventAt = Date.now();
 	let watchdogTimer: NodeJS.Timeout | undefined;
 	let stallRecoveries = 0;
-	const activeWatchdogTools = new Map<string, string>();
+	// IRC waits carry their own deadline; other tools retain their phase budget.
+	const activeWatchdogTools = new Map<string, "task" | "other" | number>();
 	const queuedTaskCalls = new Set<string>();
 	let allToolsQueuedSince: number | undefined;
 	let yieldCallPending = false;
@@ -490,7 +491,7 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 		watchdogTimer = undefined;
 		if (resolved || abortSignal.aborted) return;
 		const queuedSince = allToolsQueuedSince;
-		const deadline =
+		let deadline =
 			queuedSince !== undefined
 				? queuedSince + SPAWN_QUEUE_DEADLINE_MS
 				: lastProgressEventAt +
@@ -498,6 +499,19 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 						model: activeSession?.model,
 						settings: args.settings,
 					});
+		if (watchdogPhase === "tool-running") {
+			let earliestIrcDeadline = Infinity;
+			for (const tool of activeWatchdogTools.values()) {
+				if (typeof tool !== "number") {
+					// A parallel non-IRC tool must still be watched.
+					earliestIrcDeadline = 0;
+					break;
+				}
+				earliestIrcDeadline = Math.min(earliestIrcDeadline, tool);
+			}
+			if (earliestIrcDeadline === Infinity) return;
+			deadline = Math.max(deadline, earliestIrcDeadline);
+		}
 		watchdogTimer = setTimeout(
 			() => {
 				if (resolved || abortSignal.aborted) return;
@@ -507,7 +521,7 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 				}
 				requestAbort(queuedSince !== undefined ? "spawn-queue-timeout" : "stalled");
 			},
-			Math.max(0, deadline - Date.now()),
+			Math.min(2 ** 31 - 1, Math.max(0, deadline - Date.now())),
 		);
 	};
 	armPhaseWatchdog();
@@ -1108,8 +1122,21 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 		let queueUpdate: boolean | undefined;
 		if (event.type === "tool_execution_start" || event.type === "tool_execution_end") {
 			queuedTaskCalls.delete(event.toolCallId);
-			if (event.type === "tool_execution_start") activeWatchdogTools.set(event.toolCallId, event.toolName);
-			else activeWatchdogTools.delete(event.toolCallId);
+			if (event.type === "tool_execution_start") {
+				let watch: "task" | "other" | number = event.toolName === "task" ? "task" : "other";
+				if (event.toolName === "irc") {
+					const startArgs = toolStartArgs(event);
+					if (isDelegatableWait("irc", startArgs)) {
+						const timeoutMs = startArgs?.timeoutMs ?? args.settings?.get("irc.timeoutMs");
+						if (typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs >= 0) {
+							watch = timeoutMs === 0 ? Infinity : Date.now() + timeoutMs + WATCHDOG_TRANSPORT_SLACK_MS;
+						}
+					}
+				}
+				activeWatchdogTools.set(event.toolCallId, watch);
+			} else {
+				activeWatchdogTools.delete(event.toolCallId);
+			}
 		} else if (event.type === "tool_execution_update" && event.toolName === "task") {
 			queueUpdate = inflightTaskDetails(event.partialResult)?.waitingForSpawnSlot;
 			if (queueUpdate === true && activeWatchdogTools.get(event.toolCallId) === "task") {

@@ -260,6 +260,18 @@ describe("run monitor phase supervision", () => {
 		expect(monitor.abortKind()).toBe("stalled");
 	});
 
+	it("stops a stuck IRC wait after its configured timeout and transport slack", () => {
+		vi.useFakeTimers();
+		const timeoutMs = 20 * 60_000;
+		const settings = Settings.isolated({ "irc.timeoutMs": timeoutMs });
+		const { monitor, emit } = createMonitor({ settings });
+		emit(event("tool_execution_start", { toolName: "irc", toolCallId: "irc-1", args: { op: "wait" } }));
+		vi.advanceTimersByTime(timeoutMs + WATCHDOG_TRANSPORT_SLACK_MS - 1);
+		expect(monitor.abortKind()).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(monitor.abortKind()).toBe("stalled");
+	});
+
 	it("keeps the run limit armed during an unbounded IRC wait", () => {
 		vi.useFakeTimers();
 		const maxRuntimeMs = 20 * 60_000;
