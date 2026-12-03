@@ -1,0 +1,40 @@
+name: Cancel probe
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      runner_label:
+        description: Runner label for this probe
+        type: string
+        default: veyyon
+      target_sha:
+        description: Unused; present so the candidate group expression matches
+        type: string
+      hold_seconds:
+        description: Bounded hold on the shared runner, in seconds
+        type: string
+        default: "420"
+
+concurrency:
+  group: ${{ format('{0}-{1}', github.workflow, (github.event_name == 'pull_request' && github.ref) || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/tmp/') && github.ref_name) || inputs.target_sha || github.ref) }}
+  cancel-in-progress: ${{ (github.event_name == 'pull_request') || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/tmp/')) }}
+
+permissions:
+  contents: read
+
+jobs:
+  hold:
+    runs-on: [self-hosted, Linux, X64, "${{ inputs.runner_label || 'veyyon' }}"]
+    timeout-minutes: 10
+    steps:
+      - name: Hold runner for a bounded interval
+        env:
+          HOLD_SECONDS: ${{ inputs.hold_seconds || '420' }}
+        run: |
+          echo "event=${GITHUB_EVENT_NAME} run=${GITHUB_RUN_ID} sha=${GITHUB_SHA} ref=${GITHUB_REF}"
+          case "$HOLD_SECONDS" in ''|*[!0-9]*) echo "bad HOLD_SECONDS"; exit 2 ;; esac
+          [ "$HOLD_SECONDS" -le 600 ] || { echo "hold above 600s refused"; exit 2; }
+          sleep "$HOLD_SECONDS"
+          echo "hold complete"
