@@ -394,7 +394,7 @@ describe("run monitor phase supervision", () => {
 		expect(monitor.abortKind()).toBe(reason);
 	});
 
-	it("gives a nested task child the thirty-minute wait window", () => {
+	it("gives a task call the thirty-minute wait window", () => {
 		vi.useFakeTimers();
 		const { monitor, emit } = createMonitor();
 		emit(event("tool_execution_start", { toolName: "task", toolCallId: "child-1", args: { task: "delegate" } }));
