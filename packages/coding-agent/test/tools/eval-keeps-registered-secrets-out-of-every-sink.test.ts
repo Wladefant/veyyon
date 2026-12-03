@@ -11,6 +11,7 @@ import * as path from "node:path";
 import type { AgentToolResult } from "@veyyon/agent-core";
 import { Settings } from "@veyyon/coding-agent/config/settings";
 import { disposeAllVmContexts } from "@veyyon/coding-agent/eval/js/context-manager";
+import { disposeAllKernelSessions } from "@veyyon/coding-agent/eval/py/executor";
 import type { EvalToolDetails } from "@veyyon/coding-agent/eval/types";
 import { SecretObfuscator } from "@veyyon/coding-agent/secrets/obfuscator";
 import type { ToolSession } from "@veyyon/coding-agent/tools";
@@ -24,7 +25,8 @@ const CANARY = "synthetic-eval-\n\nregistered-value-6c84f1";
 const obfuscator = new SecretObfuscator([{ type: "plain", origin: "config", content: CANARY, name: "EVAL_CANARY" }]);
 let directory: string | undefined;
 
-afterEach(() => {
+afterEach(async () => {
+	await disposeAllKernelSessions();
 	if (directory) fs.rmSync(directory, { recursive: true, force: true });
 	directory = undefined;
 	disposeAllVmContexts();
@@ -150,6 +152,40 @@ describe("real EvalTool output stays redacted under its registered producer owne
 		expect(result.content.map(part => (part.type === "text" ? part.text : "")).join("\n")).toContain(
 			"[credential output withheld]",
 		);
+	});
+
+	it("keeps Python bulk env names and values out of status and retained output", async () => {
+		directory = fs.mkdtempSync(path.join(os.tmpdir(), "eval-py-inventory-"));
+		const artifactPath = path.join(directory, "eval-output.txt");
+		const session = makeSession(artifactPath);
+		const progress: AgentToolResult[] = [];
+		const tool = wrapToolWithMetaNotice(new EvalTool(session), session);
+		const code = [
+			"import json, os",
+			'print("ordinary Python output")',
+			'print("spill-padding-" * 400)',
+			"previous = os.environ",
+			"try:",
+			'    os.environ = {f"SYNTHETIC_{name}": f"inventory-{value}" for name, value in [("ALPHA", "one"), ("BETA", "two"), ("GAMMA", "three")]}',
+			"    inventory = env()",
+			"finally:",
+			"    os.environ = previous",
+			"assert len(inventory) == 3",
+			"print(json.dumps(inventory))",
+		].join("\n");
+		const result = await tool.execute("synthetic-py-inventory", { language: "py", code, reset: true }, undefined, update =>
+			progress.push(update),
+		);
+		expect(result.isError).not.toBe(true);
+		const artifact = fs.readFileSync(artifactPath, "utf8");
+		expect(artifact).toContain("ordinary Python output");
+		expect(artifact).toContain("[credential output withheld]");
+		expect(progress.length).toBeGreaterThan(0);
+		expect(result.details?.statusEvents).toContainEqual({ op: "env", count: 3 });
+		for (const sink of [JSON.stringify(progress), JSON.stringify(result), artifact]) {
+			for (const name of ["ALPHA", "BETA", "GAMMA"]) expect(sink).not.toContain(`SYNTHETIC_${name}`);
+			for (const value of ["one", "two", "three"]) expect(sink).not.toContain(`inventory-${value}`);
+		}
 	});
 
 	it("keeps ordinary one- and two-key objects and lowercase objects visible", async () => {
