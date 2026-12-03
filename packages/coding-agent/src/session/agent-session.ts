@@ -4226,6 +4226,10 @@ export class AgentSession {
 		return this.#custom.prompt(message, options);
 	}
 
+	#promptSetupInterrupted(generation: number, disposedAtStart: boolean): boolean {
+		return this.#promptGeneration !== generation || (!disposedAtStart && this.#isDisposed);
+	}
+
 	async #promptWithMessage(
 		message: AgentMessage,
 		expandedText: string,
@@ -4237,10 +4241,12 @@ export class AgentSession {
 			acceptTerminalEmptyStop?: boolean;
 		},
 	): Promise<void> {
+		if (this.#abortInProgress) return;
 		const signal = this.#wakeAbortController.signal;
 		this.#inFlight.begin();
 		startupMarker("prompt:start");
 		const generation = this.#promptGeneration;
+		const disposedAtStart = this.#isDisposed;
 		// Queued context leaves its queue only when the agent takes this prompt's input; a prompt that
 		// ends before that (an interrupt, a throw) puts it back for the next one.
 		let queued: NextTurnLease | undefined;
@@ -4261,7 +4267,7 @@ export class AgentSession {
 			this.#stopRetries.acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
 
 			await this.#retry.maybeRestoreFallbackPrimary(signal);
-			if (this.#promptGeneration !== generation) return;
+			if (this.#promptSetupInterrupted(generation, disposedAtStart)) return;
 
 			// Validate model
 			if (!this.model) throw new Error(noModelSelectedMessage(this.#config.modelRegistry.getError()?.message));
@@ -4270,6 +4276,7 @@ export class AgentSession {
 			// `getApiKey` refreshed it and produced nothing; the message tells those apart.
 			const registry = this.#config.modelRegistry;
 			const apiKey = await registry.getApiKey(this.model, this.sessionId);
+			if (this.#promptSetupInterrupted(generation, disposedAtStart)) return;
 			if (!apiKey) {
 				const provider = this.model.provider;
 				const signedIn = registry.authStorage.hasAuth(provider);
@@ -4285,9 +4292,7 @@ export class AgentSession {
 			// rebuilt context re-expands every message the window stood in for, and
 			// any check below would measure (and compact) that expanded span.
 			await this.#compaction.portUnreadableRemoteCompaction();
-			if (this.#promptGeneration !== generation) {
-				return;
-			}
+			if (this.#promptSetupInterrupted(generation, disposedAtStart)) return;
 			// Check whether an aborted response left enough context pressure to require
 			// in-place compaction before this prompt starts its agent loop.
 			const lastAssistant = findLastAssistantMessage(this.agent.state.messages);
@@ -4312,11 +4317,8 @@ export class AgentSession {
 
 			messages.push(message);
 
-			// Early bail-out: if a newer abort/prompt cycle started during setup,
-			// return before mutating shared state (nextTurn messages, system prompt).
-			if (this.#promptGeneration !== generation) {
-				return;
-			}
+			// Don't take queued context if setup was interrupted.
+			if (this.#promptSetupInterrupted(generation, disposedAtStart)) return;
 
 			// Inject any pending "nextTurn" messages as context alongside the user message
 			queued = this.#nextTurn.lease();
@@ -4339,10 +4341,7 @@ export class AgentSession {
 			messages.push(...(await this.#turnInput.beforeAgentStart(expandedText, options?.images, message)));
 			startupMarker("prompt:before-agent-start:done");
 
-			// Bail out if a newer abort/prompt cycle has started since we began setup
-			if (this.#promptGeneration !== generation) {
-				return;
-			}
+			if (this.#promptSetupInterrupted(generation, disposedAtStart)) return;
 
 			// Auto thinking: classify this real user turn and set the effective level
 			// before the model request. Synthetic/tool-continuation turns (developer/
@@ -4350,17 +4349,13 @@ export class AgentSession {
 			// failures fall back to a concrete level inside the helper.
 			if (this.#thinking.isAuto && message.role === "user") {
 				await this.#thinking.applyAuto(expandedText, generation);
-				if (this.#promptGeneration !== generation) {
-					return;
-				}
+				if (this.#promptSetupInterrupted(generation, disposedAtStart)) return;
 			}
 
 			startupMarker("prompt:pre-prompt-compaction:start");
 			await this.#contextCheck.beforePrompt(messages);
 			startupMarker("prompt:pre-prompt-compaction:done");
-			if (this.#promptGeneration !== generation) {
-				return;
-			}
+			if (this.#promptSetupInterrupted(generation, disposedAtStart)) return;
 
 			// Built after the pre-prompt compaction, which restates a block it summarized
 			// away, so the two never both send one. Ahead of the memories for the same reason
@@ -4372,7 +4367,7 @@ export class AgentSession {
 			const agentPromptOptions = options?.toolChoice ? { toolChoice: options.toolChoice } : undefined;
 			this.#context.beginPrompt(messages);
 			try {
-				await this.#promptAgentWithIdleRetry(messages, agentPromptOptions, generation, () => {
+				await this.#promptAgentWithIdleRetry(messages, agentPromptOptions, generation, disposedAtStart, () => {
 					queued?.settle();
 					options?.prepended?.settle();
 				});
@@ -5318,6 +5313,7 @@ export class AgentSession {
 	 * returns without prompting; the prompt's own messages are dropped like every
 	 * other setup-time bail-out in `#promptWithMessage`, and the queued context
 	 * it leased goes back to its queue.
+	 * Disposal that begins during the wait also drops the prompt.
 	 *
 	 * `accepted` runs the moment the agent takes `messages`. `Agent.prompt`
 	 * refuses a busy agent before it takes anything, so the busy agent is waited
@@ -5327,6 +5323,7 @@ export class AgentSession {
 		messages: AgentMessage[],
 		options: { toolChoice?: ToolChoice } | undefined,
 		generation: number,
+		disposedAtStart: boolean,
 		accepted: () => void,
 	): Promise<void> {
 		const deadline = Date.now() + 30_000;
@@ -5335,9 +5332,7 @@ export class AgentSession {
 				throw new Error("Timed out waiting for prior agent run to finish before prompting.");
 			}
 			await this.#queue.whileWaitingOnIdle(() => this.agent.waitForIdle());
-			if (this.#promptGeneration !== generation) {
-				return;
-			}
+			if (this.#promptSetupInterrupted(generation, disposedAtStart)) return;
 		}
 		accepted();
 		await this.agent.prompt(messages, options);
