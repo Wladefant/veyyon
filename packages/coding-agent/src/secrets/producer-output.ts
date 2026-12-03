@@ -677,6 +677,12 @@ function appendBoundedTail(existing: string, addition: string, maxChars: number)
 	return existing.slice(total - maxChars) + addition;
 }
 
+/** A bounded prefix of already-screened JSON that states how much was left out. */
+function summarizeOversizedJson(serialized: string, maxChars: number): string {
+	const marker = `…[${serialized.length} chars total, rest not shown]`;
+	return serialized.slice(0, maxChars - marker.length) + marker;
+}
+
 /** Keep JSON structure and primitive metadata out of the text-record grammar. */
 export function sanitizeProducerJson(
 	value: unknown,
@@ -704,8 +710,17 @@ export function sanitizeProducerJson(
 		},
 	});
 	const serialized = JSON.stringify(safe);
-	if (typeof serialized === "string" && serialized.length > maxChars) return OVERSIZED_OUTPUT_RECORD;
-	return typeof serialized !== "string" || isInventory(sanitizeText(serialized)) ? BLOCKED_OUTPUT_RECORD : safe;
+	if (typeof serialized !== "string" || isInventory(sanitizeText(serialized))) return BLOCKED_OUTPUT_RECORD;
+	if (serialized.length <= maxChars) return safe;
+	// Screening that changed nothing lets a bounded prefix through; a record it changed stays withheld.
+	let unchanged = false;
+	try {
+		unchanged = JSON.stringify(value) === serialized;
+	} catch {
+		// A value JSON cannot encode was changed by screening.
+	}
+	if (!unchanged) return OVERSIZED_OUTPUT_RECORD;
+	return summarizeOversizedJson(serialized, maxChars);
 }
 
 /** Filters text before a producer can stream, retain, minimize, or persist it. */
@@ -777,16 +792,11 @@ export class ProducerOutputGuard {
 			}
 			const original = sanitizeText(text);
 			if (isInventory(original)) return BLOCKED_OUTPUT_RECORD;
-			if (hasOversizedLine(original, this.maxRecordChars)) return this.#sanitizeOversizedRecords(text);
-			if (/^\s*[{[]/.test(text)) {
-				try {
-					const value = JSON.parse(text);
-					const serialized = JSON.stringify(sanitizeProducerJson(value, this, this.maxRecordChars));
-					return serialized === JSON.stringify(value) ? original : serialized;
-				} catch {
-					// util.inspect records are not JSON; the bounded record guard owns them.
-				}
+			if (/^\s*[{[]/.test(text) && text.length <= MAX_DIRECT_SANITIZE_CHARS) {
+				const structured = this.#sanitizeJsonRecord(text, original);
+				if (structured !== undefined) return structured;
 			}
+			if (hasOversizedLine(original, this.maxRecordChars)) return this.#sanitizeOversizedRecords(text);
 			if (text.length > MAX_DIRECT_SANITIZE_CHARS) return this.#sanitizeOversizedRecords(text);
 			// Classify labels before an owner can rename them. Normalization must not
 			// reveal a label that was missed while retaining raw literal secret bytes.
@@ -806,6 +816,27 @@ export class ProducerOutputGuard {
 		} catch {
 			return BLOCKED_OUTPUT_RECORD;
 		}
+	}
+
+	/** Screen a complete JSON record in one pass; undefined when the text is not JSON. */
+	#sanitizeJsonRecord(text: string, original: string): string | undefined {
+		let value: unknown;
+		try {
+			value = JSON.parse(text);
+		} catch {
+			// util.inspect records are not JSON; the bounded record guard owns them.
+			return undefined;
+		}
+		// The whole record is already in hand, so each string is scanned without the line cap.
+		const scanner = new ProducerOutputGuard(
+			this.#redact ? value => this.#redact!(value) : undefined,
+			this.#pendingPrefixLength ? value => this.#pendingPrefixLength!(value) : undefined,
+			Infinity,
+		);
+		const safe = sanitizeProducerJson(value, scanner, this.maxRecordChars);
+		if (typeof safe === "string") return safe;
+		const serialized = JSON.stringify(safe);
+		return serialized === JSON.stringify(value) ? original : serialized;
 	}
 
 	// Scan records separately so a dropped long line cannot hide later diagnostics.
