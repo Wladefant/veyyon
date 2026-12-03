@@ -1702,7 +1702,11 @@ export class AcpAgent implements Agent {
 		}, ACP_BOOTSTRAP_RACE_GUARD_MS);
 	}
 
-	async #emitBootstrapUpdates(sessionId: string, record: ManagedSessionRecord, restoreTodoPlan: boolean): Promise<void> {
+	async #emitBootstrapUpdates(
+		sessionId: string,
+		record: ManagedSessionRecord,
+		restoreTodoPlan: boolean,
+	): Promise<void> {
 		if (this.#sessions.get(sessionId) !== record) {
 			return;
 		}
