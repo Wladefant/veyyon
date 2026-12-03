@@ -107,14 +107,15 @@ async function sendJsonRpc(
 /**
  * POST one JSON-RPC message to `url` for either HTTP transport. A 401 or 403 runs the target's
  * credential refresh once and sends the message again with the refreshed headers, rebuilding
- * provider-bound tool arguments for the new attempt. A response that is still not OK is thrown as
- * {@link mcpHttpFailure}, so a caller only ever receives a 2xx response.
+ * provider-bound tool arguments for the new attempt. Only a 2xx response is returned.
+ * The Streamable HTTP reply path discards error bodies and reports only the status.
  */
 export async function postJsonRpc(
 	target: JsonRpcPostTarget,
 	url: string,
 	body: JsonRpcMessage,
 	signal: AbortSignal | undefined,
+	failureDetail: "full" | "status" = "full",
 ): Promise<Response> {
 	let response = await sendJsonRpc(target, url, body, signal);
 	const refresh = response.status === 401 || response.status === 403 ? target.authRefresh() : undefined;
@@ -130,7 +131,11 @@ export async function postJsonRpc(
 			response = await sendJsonRpc(target, url, retryBody, signal);
 		}
 	}
-	if (!response.ok) throw await mcpHttpFailure(target.serverUrl(), response);
+	if (!response.ok) {
+		if (failureDetail === "full") throw await mcpHttpFailure(target.serverUrl(), response);
+		void response.body?.cancel().catch(() => {});
+		throw new Error(`HTTP ${response.status}`);
+	}
 	return response;
 }
 
@@ -146,10 +151,11 @@ export async function deliverServerResponse(
 	url: string,
 	body: ServerRequestResponse,
 	timeoutMs: number,
+	failureDetail?: "status",
 ): Promise<void> {
 	const operation = createMCPTimeout(timeoutMs);
 	try {
-		const response = await postJsonRpc(target, url, body, operation.signal);
+		const response = await postJsonRpc(target, url, body, operation.signal, failureDetail);
 		await response.body?.cancel();
 	} catch (cause) {
 		reportUndeliveredServerResponse({
@@ -731,7 +737,13 @@ export class HttpTransport implements MCPTransport {
 	 */
 	async #sendServerResponse(body: ServerRequestResponse): Promise<void> {
 		if (!this.#connected) return;
-		await deliverServerResponse(this.#postTarget, this.config.url, body, resolveMCPTimeoutMs(this.config.timeout));
+		await deliverServerResponse(
+			this.#postTarget,
+			this.config.url,
+			body,
+			resolveMCPTimeoutMs(this.config.timeout),
+			"status",
+		);
 	}
 	async notify(method: string, params?: Record<string, unknown>): Promise<void> {
 		if (!this.#connected) {
