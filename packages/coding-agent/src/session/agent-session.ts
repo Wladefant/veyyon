@@ -2142,7 +2142,6 @@ export class AgentSession {
 			sessionId: () => this.sessionId,
 			isDisposed: () => this.#isDisposed,
 			abortInProgress: () => this.#abortInProgress,
-			isStreaming: () => this.isStreaming,
 			planModeEnabled: () => this.#planMode.enabled,
 			hasTerminalTextAnswerWithoutQueuedWork: () => this.hasTerminalTextAnswerWithoutQueuedWork(),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
