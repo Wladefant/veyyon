@@ -220,6 +220,81 @@ describe("parent IRC delivery to an active child", () => {
 		}
 	});
 
+	async function sendSiblingWhileChildStreams(lockHeld: boolean) {
+		AgentRegistry.resetGlobalForTests();
+		IrcBus.resetGlobalForTests();
+		const blocker = createBlockingTool();
+		const parent = await makeSession("parent", { content: ["parent response"], stopReason: "stop" });
+		const child = await makeSession(
+			"child",
+			[
+				{
+					content: [{ type: "toolCall", id: "block-1", name: blocker.tool.name, arguments: {} }],
+					stopReason: "toolUse",
+				},
+				{ content: ["child done"], stopReason: "stop" },
+			],
+			[blocker.tool],
+		);
+		const registry = AgentRegistry.global();
+		registry.register({ id: "parent", displayName: "Parent", kind: "main", scope: "test", session: parent.session });
+		registry.register({
+			id: "child",
+			displayName: "Child",
+			kind: "sub",
+			parentId: "parent",
+			scope: "test",
+			session: child.session,
+		});
+		registry.register({
+			id: "sibling",
+			displayName: "Sibling",
+			kind: "sub",
+			parentId: "parent",
+			scope: "test",
+			session: parent.session,
+		});
+		const body = "Sibling status: report the journal contention result.";
+		const turn = child.session.prompt("Run the blocking tool.", { attribution: "agent" });
+		try {
+			await blocker.started;
+			const entered = Promise.withResolvers<void>();
+			const releaseJournal = Promise.withResolvers<void>();
+			const lock = lockHeld
+				? withJournalLock(child.sessionManager.getSessionFile()!, async () => {
+						entered.resolve();
+						await releaseJournal.promise;
+					})
+				: undefined;
+			if (lock) await entered.promise;
+			const pending = IrcBus.global().send({ from: "sibling", to: "child", body });
+			await setImmediate();
+			releaseJournal.resolve();
+			await lock;
+			const receipt = await pending;
+			blocker.release();
+			await child.session.waitForIdle();
+			await turn;
+			return { receipt, child, body };
+		} finally {
+			blocker.release();
+			await child.session.waitForIdle();
+		}
+	}
+
+	it.each([true, false])(
+		"delivers a sibling's IRC send to a streaming child exactly once (journal lock held: %s)",
+		async lockHeld => {
+			const { receipt, child, body } = await sendSiblingWhileChildStreams(lockHeld);
+			expect(receipt).toMatchObject({ to: "child", outcome: "injected" });
+			expect(receipt.error).toBeUndefined();
+			expect(child.mock.calls).toHaveLength(2);
+			const nextTexts = child.mock.calls[1]!.context.messages.map(messageText);
+			expect(nextTexts.filter(text => text.includes(body))).toHaveLength(1);
+			expect(durableIncomingBodies(child.sessionManager)).toEqual([body]);
+		},
+	);
+
 	it("steers a parent message into the next model request during an active IRC wake phase", async () => {
 		AgentRegistry.resetGlobalForTests();
 		IrcBus.resetGlobalForTests();
