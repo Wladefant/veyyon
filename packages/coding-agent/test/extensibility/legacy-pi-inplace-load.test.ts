@@ -1,8 +1,10 @@
 import { afterAll, describe, expect, it } from "bun:test";
+import { execFile } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
+import { promisify } from "node:util";
 import {
 	__rewriteLegacyExtensionSourceForTests,
 	loadLegacyPiModule,
@@ -114,6 +116,36 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 		expect(second.entryPath.includes("?")).toBe(false);
 		expect(second.asset).toBe("asset-ok");
 	});
+
+	it("reloads an atomically replaced entry with Windows import selection", async () => {
+		const entrySource = (version: string) =>
+			`import { fileURLToPath } from "node:url";
+export const version = ${JSON.stringify(version)};
+export const entryPath = fileURLToPath(import.meta.url);`;
+		const name = "extension #1.ts";
+		const dir = await writePackage({ [name]: entrySource("old") });
+		const entry = path.join(dir, name);
+		const replacement = path.join(dir, "replacement.ts");
+		await fs.writeFile(replacement, entrySource("new"), "utf8");
+		const compatPath = url.fileURLToPath(
+			new URL("../../src/extensibility/plugins/legacy-pi-compat.ts", import.meta.url),
+		);
+		const script = `
+import { rename } from "node:fs/promises";
+import { loadLegacyPiModule } from ${JSON.stringify(compatPath)};
+// Exercise the Windows loader branch on Linux without changing the test runner.
+if (process.platform !== "win32") Object.defineProperty(process, "platform", { value: "win32" });
+const first = await loadLegacyPiModule(${JSON.stringify(entry)});
+await rename(${JSON.stringify(replacement)}, ${JSON.stringify(entry)});
+const second = await loadLegacyPiModule(${JSON.stringify(entry)});
+console.log(JSON.stringify({ old: first.version, current: second.version, entryPath: second.entryPath }));
+`;
+		const { stdout } = await promisify(execFile)(process.execPath, ["-e", script], {
+			timeout: 15_000,
+			windowsHide: true,
+		});
+		expect(JSON.parse(stdout)).toEqual({ old: "old", current: "new", entryPath: await fs.realpath(entry) });
+	}, 20_000);
 
 	it("reloads an edited relative helper module on same-process re-import", async () => {
 		const entrySource = (version: string): string =>
