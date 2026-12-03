@@ -13,11 +13,14 @@ import { useTempDirs } from "../helpers/temp-dirs";
 
 const temp = useTempDirs();
 
-it("acquires one journal lock for a synchronous burst and still syncs the journal on request", async () => {
+it("reuses a burst lock without flushing its owner record and still syncs the journal on request", async () => {
 	const journal = path.join(temp("journal-batch-"), "session.jsonl");
 	const storage = new FileSessionStorage();
 	const writer = storage.openWriter(journal);
 	const sync = spyOn(fs, "fsyncSync");
+	const mkdir = spyOn(fs, "mkdirSync");
+	const candidateCount = () =>
+		mkdir.mock.calls.filter(([dir]) => String(dir).startsWith(`${journal}.lock.candidate-`)).length;
 	try {
 		const lines = [
 			JSON.stringify({ type: "session", id: "test-session" }),
@@ -26,15 +29,18 @@ it("acquires one journal lock for a synchronous burst and still syncs the journa
 		const pending = lines.map(line => writer.append(`${line}\n`));
 		expect(fs.readFileSync(journal, "utf8")).toBe(`${lines.join("\n")}\n`);
 		await Promise.all(pending);
-		expect(sync.mock.calls).toHaveLength(1);
+		expect(candidateCount()).toBe(1);
+		expect(sync.mock.calls).toHaveLength(0);
 		await writer.sync();
-		expect(sync.mock.calls).toHaveLength(2);
+		expect(sync.mock.calls).toHaveLength(1);
 		expect(fs.existsSync(`${journal}.lock`)).toBe(false);
 		await writer.append('{"type":"custom","id":"next-burst"}\n');
-		expect(sync.mock.calls).toHaveLength(3);
+		expect(candidateCount()).toBe(2);
+		expect(sync.mock.calls).toHaveLength(1);
 		expect(fs.existsSync(`${journal}.lock`)).toBe(false);
 	} finally {
 		sync.mockRestore();
+		mkdir.mockRestore();
 		await writer.close();
 	}
 });

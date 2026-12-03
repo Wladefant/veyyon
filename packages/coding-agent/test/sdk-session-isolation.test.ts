@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -8,9 +8,13 @@ import { emptyUsage } from "@veyyon/catalog/models";
 import { ModelRegistry } from "@veyyon/coding-agent/config/model-registry";
 import { Settings } from "@veyyon/coding-agent/config/settings";
 import type { Rule } from "@veyyon/coding-agent/discovery/capability/rule";
+import { AgentLifecycleManager } from "@veyyon/coding-agent/registry/agent-lifecycle";
+import { AgentRegistry } from "@veyyon/coding-agent/registry/agent-registry";
 import { createAgentSession } from "@veyyon/coding-agent/sdk";
 import { SecretObfuscator } from "@veyyon/coding-agent/secrets";
+import { SessionSecretRuntime } from "@veyyon/coding-agent/secrets/session-runtime";
 import { loadOrCreateVaultKey } from "@veyyon/coding-agent/secrets/vault-crypto";
+import type { AgentSession } from "@veyyon/coding-agent/session/agent-session";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { getSessionsDir, removeSyncWithRetries, Snowflake } from "@veyyon/utils";
 import { requireBundledModel } from "../../agent/test/helpers";
@@ -81,6 +85,97 @@ describe("createAgentSession session storage isolation", () => {
 	afterEach(async () => {
 		for (const tempDir of tempDirs.splice(0)) {
 			removeSyncWithRetries(tempDir);
+		}
+	});
+
+	function spawnedOptions(agentId: string) {
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), `pi-sdk-registration-${Snowflake.next()}-`));
+		tempDirs.push(cwd);
+		return {
+			agentId,
+			taskDepth: 1,
+			cwd,
+			agentDir: path.join(cwd, "agent"),
+			globalConfigRoot: path.join(cwd, "config"),
+			sessionManager: SessionManager.inMemory(cwd),
+			modelRegistry: sharedModelRegistry,
+			settings: Settings.isolated(),
+			disableExtensionDiscovery: true,
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+		};
+	}
+
+	it("keeps a parking replacement registered when an ordinary close finalizes", async () => {
+		const id = "sdk-parking-replacement";
+		const registry = AgentRegistry.global();
+		const lifecycle = AgentLifecycleManager.global();
+		const { session: old } = await createAgentSession(spawnedOptions(id));
+		const oldFinalizing = Promise.withResolvers<void>();
+		const oldGate = Promise.withResolvers<void>();
+		const newFinalizing = Promise.withResolvers<void>();
+		const newGate = Promise.withResolvers<void>();
+		const audit = vi
+			.spyOn(SessionSecretRuntime.prototype, "flushAuditLog")
+			.mockImplementationOnce(() => {
+				oldFinalizing.resolve();
+				return oldGate.promise;
+			})
+			.mockImplementationOnce(() => {
+				newFinalizing.resolve();
+				return newGate.promise;
+			});
+		const closing = old.dispose();
+		let replacement: AgentSession | undefined;
+		let parking: Promise<void> | undefined;
+		try {
+			await oldFinalizing.promise;
+			({ session: replacement } = await createAgentSession(spawnedOptions(id)));
+			registry.setStatus(id, "idle");
+			lifecycle.adopt(id, { idleTtlMs: 0 });
+			parking = lifecycle.park(id);
+			await newFinalizing.promise;
+
+			oldGate.resolve();
+			await closing;
+			newGate.resolve();
+			await parking;
+
+			expect(registry.get(id)?.status).toBe("parked");
+			expect(registry.get(id)?.session).toBeNull();
+		} finally {
+			oldGate.resolve();
+			newGate.resolve();
+			try {
+				await Promise.allSettled([closing, parking, replacement?.dispose()]);
+			} finally {
+				audit.mockRestore();
+				registry.unregister(id);
+			}
+		}
+	});
+
+	it("keeps a replacement registered when displaced startup fails before attachment", async () => {
+		const id = "sdk-startup-replacement";
+		const registry = AgentRegistry.global();
+		try {
+			await expect(
+				createAgentSession({
+					...spawnedOptions(id),
+					systemPrompt: () => {
+						expect(registry.get(id)?.session).toBeNull();
+						registry.register({ id, displayName: "replacement", kind: "sub", session: null });
+						throw new Error("prompt failed");
+					},
+				}),
+			).rejects.toThrow("prompt failed");
+			expect(registry.get(id)?.displayName).toBe("replacement");
+		} finally {
+			registry.unregister(id);
 		}
 	});
 
