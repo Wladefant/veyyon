@@ -11,6 +11,7 @@
  */
 
 import { statSync } from "node:fs";
+import { readSessionExit } from "@veyyon/kernel/session/exit-diagnostics";
 import { readColdEntry } from "@veyyon/kernel/session/session-cold-payloads";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { clamp, errorMessage, isRecord, logger } from "@veyyon/utils";
@@ -75,6 +76,8 @@ interface AdoptedAgent {
 	pruneAfterMs: number;
 	pruneWaitingAfterMs: number;
 	revive?: AgentReviver;
+	/** Changes when this adoption gets a new deadline, even if it is later consumed. */
+	deadlineGeneration: number;
 	deadline?: number;
 	/** Which stage `deadline` belongs to, so the timer knows what to do when it fires. */
 	stage?: "park" | "prune";
@@ -88,6 +91,7 @@ interface AdoptedAgent {
  * function is what keeps that pair from drifting.
  */
 function arm(adopted: AdoptedAgent, at: number, stage: "park" | "prune"): void {
+	adopted.deadlineGeneration++;
 	adopted.deadline = at;
 	adopted.stage = stage;
 }
@@ -121,6 +125,7 @@ function adoption(
 		pruneAfterMs: parked,
 		pruneWaitingAfterMs: parked === 0 ? 0 : Math.max(parked, waitingAfterMs ?? parked),
 		revive,
+		deadlineGeneration: 0,
 	};
 }
 
@@ -199,8 +204,12 @@ export class AgentLifecycleManager {
 
 	readonly #registry: AgentRegistry;
 	readonly #adopted = new Map<string, AdoptedAgent>();
-	/** Ids whose session is being disposed by {@link park} right now. */
-	readonly #parking = new Set<string>();
+	/** Latest park per ID. A replacement queues behind an older close, but owns its own park. */
+	readonly #parking = new Map<
+		string,
+		{ ref: AgentRef; session: AgentSession; adopted: AdoptedAgent; generation: number; done: Promise<void> }
+	>();
+	readonly #disposingForPark = new Set<AgentSession>();
 	/** Ids whose stalled outcome is currently being persisted by {@link prune} or {@link cleanupParkedOrphans}. */
 	readonly #stalling = new Set<string>();
 	/** In-flight revives, so concurrent {@link ensureLive} calls coalesce. */
@@ -294,9 +303,9 @@ export class AgentLifecycleManager {
 		return this.#adopted.has(id);
 	}
 
-	/** True while {@link park} is disposing this agent's session (lets dispose hooks distinguish park from teardown). */
-	isParking(id: string): boolean {
-		return this.#parking.has(id);
+	/** Lets a session's disposal hook distinguish parking from teardown. */
+	isParking(session: AgentSession): boolean {
+		return this.#disposingForPark.has(session);
 	}
 
 	/**
@@ -340,7 +349,6 @@ export class AgentLifecycleManager {
 	 */
 	async park(id: string): Promise<void> {
 		const adopted = this.#adopted.get(id);
-		if (!adopted || this.#parking.has(id)) return;
 		const ref = this.#registry.get(id);
 		const session = ref?.status === "idle" ? ref.session : null;
 		// Parkability is decided BEFORE the deadline is touched. Disarming first meant
@@ -349,16 +357,39 @@ export class AgentLifecycleManager {
 		// `parked` is a stable state, so no later `status_changed` would ever re-derive
 		// one: the agent stayed listed forever. The disarm belongs to the park that
 		// actually happens.
-		if (!ref || !session) return;
+		if (!adopted || !ref || !session) return;
+		const previous = this.#parking.get(id);
+		const generation = adopted.deadlineGeneration;
+		if (
+			previous?.ref === ref &&
+			previous.session === session &&
+			previous.adopted === adopted &&
+			previous.generation === generation
+		)
+			return previous.done;
 		disarm(adopted);
 		this.#scheduleNext();
 		// A pinned agent is on screen. The deadline stays disarmed; the unpin re-arms
 		// it, so the park is deferred rather than lost.
 		if (this.#pinned.has(id)) return;
 
-		this.#parking.add(id);
+		const { promise: done, resolve } = Promise.withResolvers<void>();
+		const pending = { ref, session, adopted, generation, done };
+		this.#parking.set(id, pending);
 		let parked = false;
 		try {
+			if (previous) {
+				await previous.done;
+				if (
+					this.#registry.get(id) !== ref ||
+					this.#adopted.get(id) !== adopted ||
+					adopted.deadlineGeneration !== generation ||
+					ref.session !== session ||
+					ref.status !== "idle" ||
+					this.#pinned.has(id)
+				)
+					return;
+			}
 			try {
 				await session.sessionManager.flush();
 			} catch (error) {
@@ -368,28 +399,40 @@ export class AgentLifecycleManager {
 				});
 				return;
 			}
-			// A follow-up may have started, or a screen attached, while the durable
-			// flush was in flight. Re-check identity, status and pin before closing any
-			// live resources.
-			const current = this.#registry.get(id);
-			if (current?.status !== "idle" || current.session !== session || this.#pinned.has(id)) return;
+			// A follow-up or a screen attachment can renew the deadline during the flush.
+			// Re-check before closing any live resources.
+			if (
+				this.#registry.get(id) !== ref ||
+				this.#adopted.get(id) !== adopted ||
+				adopted.deadlineGeneration !== generation ||
+				ref.session !== session ||
+				ref.status !== "idle" ||
+				this.#pinned.has(id)
+			)
+				return;
+			this.#disposingForPark.add(session);
 			try {
 				await session.dispose();
 			} catch (error) {
 				logger.warn("AgentLifecycleManager.park: session dispose failed", { id, error: errorMessage(error) });
+			} finally {
+				this.#disposingForPark.delete(session);
 			}
+			if (this.#registry.get(id) !== ref || ref.session !== session) return;
 			this.#registry.detachSession(id);
 			this.#registry.setStatus(id, "parked");
 			parked = true;
 		} finally {
-			this.#parking.delete(id);
+			if (this.#parking.get(id) === pending) this.#parking.delete(id);
 			if (!parked) {
 				const current = this.#registry.get(id);
 				const currentAdoption = this.#adopted.get(id);
 				if (
-					current?.status === "idle" &&
-					current.session &&
-					currentAdoption &&
+					current === ref &&
+					ref.status === "idle" &&
+					ref.session === session &&
+					currentAdoption === adopted &&
+					adopted.deadlineGeneration === generation &&
 					currentAdoption.idleTtlMs > 0 &&
 					!this.#pinned.has(id)
 				) {
@@ -399,6 +442,7 @@ export class AgentLifecycleManager {
 					arm(currentAdoption, Date.now() + currentAdoption.idleTtlMs, "park");
 				}
 			}
+			resolve();
 			this.#scheduleNext();
 		}
 	}
@@ -542,8 +586,9 @@ export class AgentLifecycleManager {
 				ref.kind !== "sub" ||
 				ref.status !== "parked" ||
 				!ref.parentId ||
+				ref.coldRestoredFromDisk ||
 				this.#registry.get(ref.parentId) ||
-				this.#parking.has(ref.id) ||
+				this.#parking.get(ref.id)?.ref === ref ||
 				this.#revivals.has(ref.id) ||
 				this.#stalling.has(ref.id)
 			) {
@@ -552,7 +597,7 @@ export class AgentLifecycleManager {
 			const reason = "Parent session no longer exists.";
 			if (!ref.terminalOutcome) {
 				this.#stalling.add(ref.id);
-				let outcome: AgentTerminalOutcome | undefined;
+				let outcome: AgentTerminalOutcome | null | undefined;
 				try {
 					outcome = await this.#reconcilePruneOutcome(ref, reason);
 				} finally {
@@ -568,7 +613,7 @@ export class AgentLifecycleManager {
 			if (
 				current !== ref ||
 				current.status !== "parked" ||
-				this.#parking.has(ref.id) ||
+				this.#parking.get(ref.id)?.ref === ref ||
 				this.#revivals.has(ref.id) ||
 				this.#registry.get(ref.parentId)
 			) {
@@ -578,19 +623,24 @@ export class AgentLifecycleManager {
 		}
 	}
 
-	/** Resolve the current child phase before writing a stalled notice. */
-	async #reconcilePruneOutcome(ref: AgentRef, reason: string): Promise<AgentTerminalOutcome | undefined> {
-		const parentSession = ref.parentId ? this.#registry.get(ref.parentId)?.session : undefined;
+	/** Resolve the current child phase. Null means quiet history; undefined means retry. */
+	async #reconcilePruneOutcome(ref: AgentRef, reason: string): Promise<AgentTerminalOutcome | null | undefined> {
+		const cold = ref.coldRestoredFromDisk === true;
+		// Keep the cold notice and its exit in the same journal, even if a parent is live.
+		const parentSession = !cold && ref.parentId ? this.#registry.get(ref.parentId)?.session : undefined;
 		let manager = parentSession?.sessionManager;
 		let child: SessionManager | undefined;
 		try {
 			if (this.#disposed) return undefined;
 			const file = ref.sessionFile;
-			const hasTranscript = file && statSync(file, { throwIfNoEntry: false })?.isFile();
+			const stat = file ? statSync(file, { throwIfNoEntry: false }) : undefined;
+			const hasTranscript = stat?.isFile();
+			if (cold && (!hasTranscript || stat?.size === 0)) return null;
 			if (file && (hasTranscript || !manager)) {
 				child = await SessionManager.open(file, undefined, undefined, { suppressBreadcrumb: true });
 				manager ??= child;
 			}
+			let pendingExitId: string | false | undefined;
 			if (hasTranscript && child) {
 				const branch = child.getBranch();
 				for (let i = branch.length - 1; i >= 0; i--) {
@@ -602,23 +652,43 @@ export class AgentLifecycleManager {
 					) {
 						break;
 					}
+					if (cold && pendingExitId === undefined) {
+						const exit = readSessionExit(entry);
+						if (exit) pendingExitId = exit.pendingToolCalls?.length ? entry.id : false;
+					}
 					if (entry.type !== "message") continue;
+					// A message newer than the exit supersedes its pending-call snapshot.
+					pendingExitId ??= false;
 					if (entry.message.role === "user") break;
 					if (entry.message.role !== "toolResult" || entry.message.toolName !== TOOL.yield) continue;
 					const materialized = readColdEntry(entry) ?? entry;
 					if (materialized.type !== "message" || materialized.message.role !== "toolResult") continue;
 					const { toolName, isError, details } = materialized.message;
 					if (isTerminalYieldToolResult({ toolName, isError, result: { details } })) {
+						if (cold) return null;
 						return isRecord(details) && details.status === "aborted" ? "cancelled" : "completed";
 					}
 				}
+				if (
+					pendingExitId &&
+					branch.findLast(
+						entry =>
+							entry.type === "custom_message" &&
+							entry.customType === "agent-terminal-outcome" &&
+							isRecord(entry.details) &&
+							entry.details.exitEntryId === pendingExitId,
+					)
+				) {
+					return null;
+				}
 			}
+			if (cold && !pendingExitId) return null;
 			if (
 				!manager ||
 				this.#disposed ||
 				this.#registry.get(ref.id) !== ref ||
 				ref.status !== "parked" ||
-				this.#parking.has(ref.id) ||
+				this.#parking.get(ref.id)?.ref === ref ||
 				this.#revivals.has(ref.id)
 			) {
 				return undefined;
@@ -629,7 +699,7 @@ export class AgentLifecycleManager {
 				"agent-terminal-outcome",
 				content,
 				true,
-				{ agentId: ref.id, outcome: "stalled", reason },
+				{ agentId: ref.id, outcome: "stalled", reason, ...(pendingExitId && { exitEntryId: pendingExitId }) },
 				"agent",
 			);
 			await manager.flush();
@@ -751,7 +821,7 @@ export class AgentLifecycleManager {
 		const ref = this.#registry.get(id);
 		const reviving = this.#revivals.has(id);
 		const stalling = this.#stalling.has(id);
-		if (ref?.status !== "parked" || reviving || stalling || this.#parking.has(id)) {
+		if (ref?.status !== "parked" || reviving || stalling || this.#parking.get(id)?.ref === ref) {
 			const adopted = this.#adopted.get(id);
 			if (adopted) {
 				if (reviving || stalling) arm(adopted, Date.now() + REVIVE_RECHECK_MS, "prune");
@@ -765,27 +835,41 @@ export class AgentLifecycleManager {
 			waitingOnPeer: ref.waitingOnPeer === true,
 			parkedForMs: Date.now() - ref.lastActivity,
 		});
-		if (!ref.terminalOutcome) {
-			const reason = "Assignment was pruned before reporting a terminal outcome.";
+		if (!ref.terminalOutcome && ref.kind === "sub") {
+			const reason = ref.coldRestoredFromDisk
+				? "Previous process exited with pending tool calls."
+				: "Assignment was pruned before reporting a terminal outcome.";
 			this.#stalling.add(id);
-			let outcome: AgentTerminalOutcome | undefined;
+			let outcome: AgentTerminalOutcome | null | undefined;
 			try {
 				outcome = await this.#reconcilePruneOutcome(ref, reason);
 			} finally {
 				this.#stalling.delete(id);
 			}
-			if (!outcome) {
+			if (outcome === undefined) {
 				const adopted = this.#adopted.get(id);
 				if (adopted) arm(adopted, Date.now() + PARKED_ORPHAN_RECHECK_MS, "prune");
 				this.#scheduleNext();
 				return;
 			}
 			const current = this.#registry.get(id);
-			if (current !== ref || current.status !== "parked" || this.#revivals.has(id) || this.#parking.has(id)) return;
-			this.#registry.recordTerminalOutcome(id, outcome, outcome === "stalled" ? reason : undefined);
+			if (
+				current !== ref ||
+				current.status !== "parked" ||
+				this.#revivals.has(id) ||
+				this.#parking.get(id)?.ref === ref
+			)
+				return;
+			if (outcome) this.#registry.recordTerminalOutcome(id, outcome, outcome === "stalled" ? reason : undefined);
 		}
 		const current = this.#registry.get(id);
-		if (current !== ref || current.status !== "parked" || this.#revivals.has(id) || this.#parking.has(id)) return;
+		if (
+			current !== ref ||
+			current.status !== "parked" ||
+			this.#revivals.has(id) ||
+			this.#parking.get(id)?.ref === ref
+		)
+			return;
 		await this.release(id);
 	}
 
@@ -919,8 +1003,16 @@ export class AgentLifecycleManager {
 				for (const { id, stage } of due) {
 					const adopted = this.#adopted.get(id);
 					if (!adopted || adopted.deadline !== undefined) continue;
-					if (stage === "park") await this.park(id);
-					else await this.prune(id);
+					if (stage === "prune") {
+						await this.prune(id);
+					} else if (this.#parking.has(id)) {
+						// Only the pending close for this ID should delay its replacement.
+						void this.park(id).catch(error =>
+							logger.warn("AgentLifecycleManager.park failed", { id, error: errorMessage(error) }),
+						);
+					} else {
+						await this.park(id);
+					}
 				}
 				this.#scheduleNext();
 			})();

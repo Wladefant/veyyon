@@ -177,7 +177,15 @@ function createSteeringInbox(mode: InteractiveMode) {
 			if (!refresh()) return;
 			for (const record of pending.values()) {
 				if (mode.sessionManager !== owner || mode.isShuttingDown) return;
-				const options = { telegramTrace: parseTelegramTrace(record.telegramTrace) };
+				const options: TerminalDeliveryOptions = {
+					telegramTrace: parseTelegramTrace(record.telegramTrace),
+					provenance: {
+						version: 1,
+						origin: "terminal",
+						messageId: record.messageId,
+						targetSessionId: record.sessionId,
+					},
+				};
 				try {
 					if (record.mode === "followUp") await mode.session.followUp(record.text, undefined, undefined, options);
 					else await mode.session.steer(record.text, undefined, undefined, options);
@@ -372,17 +380,17 @@ export async function startTerminalControl(mode: InteractiveMode): Promise<Termi
 			if (answer !== undefined) return answer;
 			if (mode.session.isStreaming) {
 				if (behavior === "followUp") {
-					await mode.session.followUp(text, undefined, undefined, { telegramTrace: options?.telegramTrace });
+					await mode.session.followUp(text, undefined, options);
 					return "queued";
 				}
-				await mode.session.steer(text, undefined, undefined, { telegramTrace: options?.telegramTrace });
+				await mode.session.steer(text, options);
 				return "steered";
 			}
 			const submit = mode.onInputCallback;
 			if (!submit) throw new TerminalNotReadyError("Terminal is not ready for input; delivery not accepted");
 			// A promise resolver accepts only one input. Reserve it synchronously before acknowledging.
 			mode.onInputCallback = undefined;
-			submit(mode.startPendingSubmission({ text, telegramTrace: options?.telegramTrace }));
+			submit(mode.startPendingSubmission({ text, ...options }));
 			return "started";
 		},
 		async abort() {

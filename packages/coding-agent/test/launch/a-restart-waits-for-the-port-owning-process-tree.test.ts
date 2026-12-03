@@ -57,8 +57,9 @@ import * as nativeProcess from "@veyyon/utils/native-process";
 import { enterIsolatedConfigRoot, type IsolatedConfigRoot } from "../../../utils/test/helpers/isolated-config-root";
 import { DaemonBroker } from "../../src/launch/broker";
 import { createDaemonBrokerClient, type DaemonBrokerClient } from "../../src/launch/client";
-import { daemonBrokerTokenPath } from "../../src/launch/paths";
+import { daemonBrokerLeasePath, daemonBrokerTokenPath } from "../../src/launch/paths";
 import type { DaemonSpec } from "../../src/launch/protocol";
+import { waitForBrokerEndpoint } from "../helpers/daemon-broker";
 
 const TEST_PARENT = path.join(os.tmpdir(), "veyyon-launch-port-tree-tests");
 const WAIT_MS = 20_000;
@@ -373,6 +374,7 @@ async function startInProcessBroker(projectDir: string, runtimeDir: string): Pro
 	const run = broker.run();
 	void run.catch(() => {});
 	cleanupBrokers.push({ broker, run });
+	await Promise.race([waitForBrokerEndpoint(runtimeDir), run]);
 	return connect(projectDir, runtimeDir);
 }
 
@@ -594,12 +596,16 @@ describe("a root with no native handle is never proven dead", () => {
 					[rootScript, holderScript, String(port), pidFile, "exit-inherit", readyFile],
 					"always",
 				);
-				expect(await waitUntil(() => acceptsConnection(port), WAIT_MS)).toBeTrue();
+				if (!(await waitUntil(() => acceptsConnection(port), WAIT_MS))) {
+					throw new Error(`holder did not listen: ${await logText(client, name)}`);
+				}
 				const [holderPid] = await readNumbers(pidFile);
 				expect(holderPid).toBeDefined();
 
 				// Without a handle the root's exit proves nothing about its tree, so the record holds in stopping.
-				expect(await waitUntil(async () => (await listedDaemon(client, name))?.state === "stopping", WAIT_MS)).toBeTrue();
+				expect(
+					await waitUntil(async () => (await listedDaemon(client, name))?.state === "stopping", WAIT_MS),
+				).toBeTrue();
 				const held = await listedDaemon(client, name);
 				expect(held?.exitedAt).toBeUndefined();
 				expect(held?.exitReason).toContain("no native handle");
@@ -622,3 +628,160 @@ describe("a root with no native handle is never proven dead", () => {
 		TEST_TIMEOUT_MS,
 	);
 });
+
+/**
+ * Recovery must not prove a process tree gone that it cannot see. The holder ignores SIGTERM and sits in its own
+ * process group, so the wrapper's group signal never reaches it, and once the wrapper dies it has no parent left to
+ * name it. The wrapper exits on SIGTERM, which is the race that orphans the holder during a graceful stop.
+ */
+describe("broker recovery does not clear the guard over a surviving port holder", () => {
+	// role "root" records the holder pid into pidFile, then waits. role "holder" ignores SIGTERM and listens.
+	const STUBBORN_FIXTURE = [
+		'import { spawn } from "node:child_process";',
+		'import * as fs from "node:fs";',
+		'import * as net from "node:net";',
+		"",
+		"const [role, port, ...rest] = process.argv.slice(2);",
+		'if (role === "holder") {',
+		"\tconst [readyFile] = rest;",
+		'\tprocess.on("SIGTERM", () => {});',
+		'\tnet.createServer(() => {}).listen(Number(port), "127.0.0.1", () => fs.writeFileSync(readyFile, "listening"));',
+		"} else {",
+		"\tconst [pidFile, readyFile] = rest;",
+		"\tfs.rmSync(readyFile, { force: true });",
+		'\tconst child = spawn(process.execPath, [process.argv[1], "holder", port, readyFile], {',
+		'\t\tstdio: "ignore",',
+		"\t\tdetached: true,",
+		"\t\twindowsHide: true,",
+		"\t});",
+		"\tchild.unref();",
+		'\tfs.appendFileSync(pidFile, String(child.pid) + "\\n");',
+		'\tprocess.on("SIGTERM", () => process.exit(0));',
+		"\tsetInterval(() => {}, 1_000);",
+		"}",
+		"",
+	].join("\n");
+
+	let stubbornScript = "";
+
+	beforeAll(async () => {
+		stubbornScript = path.join(testRoot, "stubborn.mjs");
+		await fs.writeFile(stubbornScript, STUBBORN_FIXTURE, "utf8");
+	});
+
+	it(
+		"recovery kills a holder that survives the wrapper's SIGTERM and ignores SIGTERM itself",
+		async () => {
+			const projectDir = await tempDir("project-recover-holder-");
+			const runtimeDir = await tempDir("runtime-recover-holder-");
+			const pidFile = path.join(projectDir, "holder-pids.txt");
+			const readyFile = path.join(projectDir, "holder-ready.txt");
+			const port = await freePort();
+			const client = await connect(projectDir, runtimeDir);
+			cleanupPidFiles.add(pidFile);
+
+			const started = await client.request({
+				op: "start",
+				spec: {
+					...wrapperSpec(
+						"stubborn-recover",
+						projectDir,
+						[stubbornScript, "root", String(port), pidFile, readyFile],
+						"no",
+					),
+					ready: { port, timeoutMs: WAIT_MS },
+				},
+			});
+			if (started.op !== "start") throw new Error(`expected start result, got ${started.op}`);
+			expect(await waitUntil(() => acceptsConnection(port), WAIT_MS)).toBeTrue();
+			const [holderPid] = await readNumbers(pidFile);
+			if (holderPid === undefined) throw new Error("holder pid was not recorded");
+
+			await killBroker(runtimeDir, client);
+			const recovered = await connect(projectDir, runtimeDir);
+			// The first request starts the replacement broker and waits for recovery.
+			const described = await recovered.request({ op: "describe", name: "stubborn-recover" });
+			if (described.op !== "describe") throw new Error(`expected describe result, got ${described.op}`);
+			expect(await waitUntil(() => !isAlive(holderPid), WAIT_MS)).toBeTrue();
+			expect(await waitUntil(() => canBind(port), WAIT_MS)).toBeTrue();
+			expect(described.daemon.state).toBe("exited");
+			expect(described.daemon.terminatedBy).toBe("broker-recovery");
+			expect(described.daemon.ownershipUncertain).toBeUndefined();
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"a dead detached root with a surviving port holder keeps the replacement refused while the port is held",
+		async () => {
+			const projectDir = await tempDir("project-detached-orphan-");
+			const runtimeDir = await tempDir("runtime-detached-orphan-");
+			const pidFile = path.join(projectDir, "holder-pids.txt");
+			const readyFile = path.join(projectDir, "holder-ready.txt");
+			const port = await freePort();
+			const client = await connect(projectDir, runtimeDir);
+			cleanupPidFiles.add(pidFile);
+			const spec: DaemonSpec = {
+				name: "detached-orphan",
+				application: process.execPath,
+				args: [stubbornScript, "root", String(port), pidFile, readyFile],
+				env: {},
+				cwd: projectDir,
+				pty: false,
+				restart: "no",
+				persist: true,
+				detached: true,
+				ready: { port, timeoutMs: WAIT_MS },
+			};
+
+			const started = await client.request({ op: "start", spec });
+			if (started.op !== "start" || started.daemon.pid === undefined) throw new Error("detached root did not start");
+			const rootPid = started.daemon.pid;
+			expect(await waitUntil(() => acceptsConnection(port), WAIT_MS)).toBeTrue();
+			const [holderPid] = await readNumbers(pidFile);
+			if (holderPid === undefined) throw new Error("holder pid was not recorded");
+
+			await killBroker(runtimeDir, client);
+			process.kill(rootPid, "SIGKILL");
+			expect(await waitUntil(() => !isAlive(rootPid), WAIT_MS)).toBeTrue();
+
+			const recovered = await connect(projectDir, runtimeDir);
+			const described = await recovered.request({ op: "describe", name: "detached-orphan" });
+			if (described.op !== "describe") throw new Error(`expected describe result, got ${described.op}`);
+			expect(described.daemon.state).toBe("exited");
+			expect(described.daemon.terminatedBy).toBe("process-exit");
+			expect(described.daemon.ownershipUncertain).toBeTrue();
+
+			expect(await acceptsConnection(port)).toBeTrue();
+			await expect(recovered.request({ op: "start", spec })).rejects.toThrow("is in use");
+			// A new spec cannot bypass the guard by naming a different ready port.
+			const otherPort = await freePort();
+			await expect(
+				recovered.request({ op: "start", spec: { ...spec, ready: { port: otherPort, timeoutMs: 1_000 } } }),
+			).rejects.toThrow("is in use");
+			expect(isAlive(holderPid)).toBeTrue();
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	/** Kill the broker with SIGKILL so its daemons outlive it, and wait until it is gone. */
+	async function killBroker(runtimeDir: string, client: DaemonBrokerClient): Promise<void> {
+		const lease: unknown = JSON.parse(await fs.readFile(daemonBrokerLeasePath(runtimeDir), "utf8"));
+		if (typeof lease !== "object" || lease === null || !("pid" in lease) || typeof lease.pid !== "number") {
+			throw new Error("broker lease did not name a pid");
+		}
+		const brokerPid = lease.pid;
+		process.kill(brokerPid, "SIGKILL");
+		client.close();
+		expect(await waitUntil(() => !processAlive(brokerPid), WAIT_MS)).toBeTrue();
+	}
+});
+
+function processAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}

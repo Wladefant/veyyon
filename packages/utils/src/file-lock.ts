@@ -1138,8 +1138,8 @@ function prepareCandidateSync(lockPath: string): {
 		const token = crypto.randomUUID();
 		const fd = fsSync.openSync(path.join(candidatePath, "info"), "wx", 0o600);
 		try {
+			// This record identifies a live process, so it need not survive a system crash.
 			fsSync.writeFileSync(fd, JSON.stringify(buildLockInfo(token)), "utf8");
-			fsSync.fsyncSync(fd);
 		} finally {
 			fsSync.closeSync(fd);
 		}

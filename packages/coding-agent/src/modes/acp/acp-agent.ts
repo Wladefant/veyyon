@@ -41,8 +41,10 @@ import {
 	type SetSessionModeResponse,
 	type Usage,
 } from "@agentclientprotocol/sdk";
-import type { AgentToolResult } from "@veyyon/agent-core";
+import type { AgentMessage, AgentToolResult } from "@veyyon/agent-core";
 import { BlobStore, resolveImageDataSync } from "@veyyon/kernel/session/blob-store";
+import { readColdMessage } from "@veyyon/kernel/session/session-cold-payloads";
+import { readTranscriptMessagesForReplay } from "@veyyon/kernel/session/session-context";
 import type { UsageStatistics } from "@veyyon/kernel/session/session-entries";
 import type { SessionInfo as StoredSessionInfo } from "@veyyon/kernel/session/session-listing";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
@@ -1792,26 +1794,36 @@ export class AcpAgent implements Agent {
 	}
 
 	async #replaySessionHistory(record: ManagedSessionRecord): Promise<void> {
-		const cwd = record.session.sessionManager.getCwd();
+		const manager = record.session.sessionManager;
+		const cwd = manager.getCwd();
 		const replayedToolCallIds = new Set<string>();
 		const replayedToolCallArgs = new Map<string, unknown>();
-		const messages = record.session.sessionManager.buildSessionContext({ transcript: true })
-			.messages as ReplayableMessage[];
-		const representedPendingIds = record.session.sessionManager
-			.getBranch()
-			.filter(entry => {
-				if (!record.pendingExternalEntryIds.has(entry.id)) return false;
-				const projected = record.session.sessionManager.buildEntryContext(entry).messages;
-				return (
-					projected.length > 0 &&
-					projected.every(message => messages.some(full => isDeepStrictEqual(full, message)))
-				);
-			})
-			.map(entry => entry.id);
-		for (const message of messages) {
+		// Defer dangling-call filtering until replay reads the individual turn.
+		const { messages } = manager.buildSessionContext({ transcript: true, keepDanglingToolCalls: true });
+		const pending = new Map<string, AgentMessage>();
+		if (record.pendingExternalEntryIds.size > 0) {
+			for (const entry of manager.getBranch()) {
+				if (!record.pendingExternalEntryIds.has(entry.id)) continue;
+				const [message] = manager.buildEntryContext(entry).messages;
+				if (message) pending.set(entry.id, message);
+			}
+		}
+		const representedPendingIds: string[] = [];
+		for (const message of readTranscriptMessagesForReplay(messages)) {
+			for (const [id, projected] of pending) {
+				if (
+					message === projected ||
+					(message.role === projected.role &&
+						message.timestamp === projected.timestamp &&
+						isDeepStrictEqual(message, readColdMessage(projected)))
+				) {
+					representedPendingIds.push(id);
+					pending.delete(id);
+				}
+			}
 			for (const notification of this.#messageToReplayNotifications(
 				record.session.sessionId,
-				message,
+				message as ReplayableMessage,
 				cwd,
 				replayedToolCallIds,
 				replayedToolCallArgs,
