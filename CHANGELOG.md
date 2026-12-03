@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+## [1.12.6] - 2026-12-03
+
+### Fixed
+
+- Keep just one launch grant receipt per child when Veyyon rewrites the parent session journal ([#1380](https://github.com/Wladefant/veyyon/pull/1380)).
+- Honor IRC wait deadlines up to the parent lane's configured limit. Keep the overall run limit active ([Refs #1330](https://github.com/Wladefant/veyyon/issues/1330)).
+- Keep each subagent launch grant receipt in the root journal only once when a staged rewrite retains entries written before the grant ([Refs #1232](https://github.com/Wladefant/veyyon/issues/1232)).
+
 ## [1.12.5] - 2026-12-03
 
 ### Added
