@@ -1,6 +1,6 @@
+import { expect, it, vi } from "bun:test";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { expect, it, vi } from "bun:test";
 import { HttpTransport } from "@veyyon/coding-agent/mcp/transports/http";
 import { logger } from "@veyyon/utils";
 
