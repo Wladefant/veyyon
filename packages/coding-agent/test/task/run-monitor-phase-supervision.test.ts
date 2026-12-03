@@ -418,6 +418,20 @@ describe("run monitor phase supervision", () => {
 		monitor.finish();
 	});
 
+	it("keeps an IRC wait's deadline reported when a parallel tool ends first", () => {
+		vi.useFakeTimers();
+		const timeoutMs = 40 * 60_000;
+		const settings = Settings.isolated({ "irc.timeoutMs": timeoutMs });
+		const { monitor, emit } = createMonitor({ settings });
+		emit(event("tool_execution_start", { toolName: "irc", toolCallId: "irc-1", args: { op: "wait" } }));
+		emit(event("tool_execution_start", { toolName: "read", toolCallId: "read-1", args: { path: "file.ts" } }));
+		emit(event("tool_execution_end", { toolName: "read", toolCallId: "read-1" }));
+		expect(monitor.progress.currentToolDeadlineMs).toBe(Date.now() + timeoutMs + WATCHDOG_TRANSPORT_SLACK_MS);
+		emit(event("tool_execution_end", { toolName: "irc", toolCallId: "irc-1" }));
+		expect(monitor.progress.currentToolDeadlineMs).toBeUndefined();
+		monitor.finish();
+	});
+
 	it("holds a parent task past its thirty-minute window while the child waits on a bounded IRC wait", () => {
 		vi.useFakeTimers();
 		const waitMs = 40 * 60_000;
@@ -472,6 +486,20 @@ describe("run monitor phase supervision", () => {
 		monitor.finish();
 	});
 
+	it("stops holding a parent task for a child that drops out of later progress", () => {
+		vi.useFakeTimers();
+		const { monitor, emit } = createMonitor();
+		emit(event("tool_execution_start", { toolName: "task", toolCallId: "child-1", args: { task: "review" } }));
+		emit(taskChildUpdate("child-1", [{ id: "lane-1", status: "running", currentToolDeadlineMs: Date.now() + 40 * 60_000 }]));
+		vi.advanceTimersByTime(60_000);
+		emit(taskChildUpdate("child-1", []));
+		vi.advanceTimersByTime(PHASE_WATCHDOG_LIMITS_MS["waiting-child"] - 1);
+		expect(monitor.abortKind()).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(monitor.abortKind()).toBe("stalled");
+		monitor.finish();
+	});
+
 	it("cancels a job poll that never returns at the tool deadline", () => {
 		vi.useFakeTimers();
 		const { monitor, emit } = createMonitor();
@@ -480,6 +508,16 @@ describe("run monitor phase supervision", () => {
 		expect(monitor.abortSignal.aborted).toBe(false);
 		vi.advanceTimersByTime(1);
 		expect(monitor.abortKind()).toBe("stalled");
+		monitor.finish();
+	});
+
+	it("names the stuck tool in the stall reason", () => {
+		vi.useFakeTimers();
+		const { monitor, emit } = createMonitor();
+		emit(event("tool_execution_start", { toolName: "read", toolCallId: "read-1", args: { path: "file.ts" } }));
+		vi.advanceTimersByTime(PHASE_WATCHDOG_LIMITS_MS["tool-running"]);
+		expect(monitor.abortKind()).toBe("stalled");
+		expect(monitor.resolveAbortReasonText()).toBe("Agent stalled after 1 no-progress interval(s) while running read");
 		monitor.finish();
 	});
 
