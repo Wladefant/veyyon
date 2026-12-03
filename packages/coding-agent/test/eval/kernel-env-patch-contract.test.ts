@@ -29,6 +29,7 @@
  * so a behavioural test here would just be skipped on the machines that most need it.
  */
 import { describe, expect, it } from "bun:test";
+import { readFile } from "node:fs/promises";
 import {
 	buildExecutePayload as buildJuliaExecutePayload,
 	buildInitScript as buildJuliaInitScript,
@@ -42,6 +43,16 @@ function decodeJuliaLiterals(script: string): string {
 		JSON.stringify(Buffer.from(encoded, "base64").toString("utf8")),
 	);
 }
+
+describe("the Ruby runner's managed environment keys", () => {
+	it("allows request patches to set and clear the caller ID", async () => {
+		// The runner ignores keys outside this list. Check the shipped declaration
+		// even on runners without Ruby; this is not a live interpreter test.
+		const runner = await readFile(new URL("../../src/eval/rb/runner.rb", import.meta.url), "utf8");
+		const declaration = /^VEYYON_MANAGED_ENV_KEYS\s*=\s*%w\[([^\]]*)\]/m.exec(runner);
+		expect(declaration?.[1]?.trim().split(/\s+/) ?? []).toContain("VEYYON_AGENT_ID");
+	});
+});
 
 describe("the Ruby kernel start-up preamble", () => {
 	/** A plain string sets the variable, which is the case that always worked. */

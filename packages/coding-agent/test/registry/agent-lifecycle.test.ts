@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { readFile } from "node:fs/promises";
 import { AgentLifecycleManager } from "@veyyon/coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@veyyon/coding-agent/registry/agent-registry";
 import type { AgentSession } from "@veyyon/coding-agent/session/agent-session";
@@ -545,14 +546,15 @@ describe("AgentLifecycleManager", () => {
 		await flushAsync();
 
 		expect(stub.disposeCalls()).toBe(1);
-		expect(lifecycle.isParking("7-Sub")).toBe(true);
+		expect(lifecycle.isParking(stub.session)).toBe(true);
+		expect(lifecycle.isParking(makeSessionStub().session)).toBe(false);
 		expect(registry.get("7-Sub")).toBeDefined();
 		expect(registry.get("7-Sub")?.status).toBe("idle"); // not yet flipped
 
 		gate.resolve();
 		await parking;
 
-		expect(lifecycle.isParking("7-Sub")).toBe(false);
+		expect(lifecycle.isParking(stub.session)).toBe(false);
 		expect(registry.get("7-Sub")?.status).toBe("parked");
 		expect(registry.get("7-Sub")?.session).toBeNull();
 	});
@@ -665,6 +667,127 @@ describe("AgentLifecycleManager", () => {
 		expect(revived.disposeCalls()).toBe(1);
 		expect(registry.get("Killed")?.status).toBe("aborted");
 		expect(registry.get("Killed")?.session).toBeNull();
+	});
+
+	it("parks a replacement without letting the old close detach it", async () => {
+		const oldDisposing = deferred();
+		const oldGate = deferred();
+		const newDisposing = deferred();
+		const newGate = deferred();
+		const oldStub = makeSessionStub(() => {
+			oldDisposing.resolve();
+			return oldGate.promise;
+		});
+		const newStub = makeSessionStub(() => {
+			newDisposing.resolve();
+			return newGate.promise;
+		});
+		registerIdleSub("Race", oldStub.session);
+		lifecycle.adopt("Race", { idleTtlMs: 0 });
+		const oldPark = lifecycle.park("Race");
+		await oldDisposing.promise;
+
+		registry.unregister("Race");
+		const replacement = registerIdleSub("Race", newStub.session);
+		lifecycle.adopt("Race", { idleTtlMs: 0 });
+		const newPark = lifecycle.park("Race");
+		const duplicatePark = lifecycle.park("Race");
+
+		try {
+			expect(newStub.disposeCalls()).toBe(0);
+			oldGate.resolve();
+			await oldPark;
+			expect(replacement.session).toBe(newStub.session);
+			expect(replacement.status).toBe("idle");
+			await newDisposing.promise;
+		} finally {
+			oldGate.resolve();
+			newGate.resolve();
+			await Promise.all([oldPark, newPark, duplicatePark]);
+		}
+
+		expect(newStub.disposeCalls()).toBe(1);
+		expect(replacement.session).toBeNull();
+		expect(replacement.status).toBe("parked");
+	});
+
+	it("parks another due agent while a replacement waits for its previous close", async () => {
+		vi.useFakeTimers();
+		const oldDisposing = deferred();
+		const oldGate = deferred();
+		const oldStub = makeSessionStub(() => {
+			oldDisposing.resolve();
+			return oldGate.promise;
+		});
+		registerIdleSub("Race", oldStub.session);
+		lifecycle.adopt("Race", { idleTtlMs: 0 });
+		const oldPark = lifecycle.park("Race");
+		await oldDisposing.promise;
+
+		registry.unregister("Race");
+		const newStub = makeSessionStub();
+		const replacement = registerIdleSub("Race", newStub.session);
+		lifecycle.adopt("Race", { idleTtlMs: TTL });
+		const other = registerIdleSub("Other", makeSessionStub().session);
+		lifecycle.adopt("Other", { idleTtlMs: TTL });
+
+		try {
+			vi.advanceTimersByTime(TTL);
+			await flushAsync();
+			expect(newStub.disposeCalls()).toBe(0);
+			expect(other.status).toBe("parked");
+			expect(other.session).toBeNull();
+		} finally {
+			oldGate.resolve();
+			await oldPark;
+			await flushAsync();
+		}
+
+		expect(newStub.disposeCalls()).toBe(1);
+		expect(replacement.status).toBe("parked");
+	});
+
+	it("keeps a replacement live until its renewed idle deadline after the previous close", async () => {
+		vi.useFakeTimers();
+		const oldDisposing = deferred();
+		const oldGate = deferred();
+		const oldStub = makeSessionStub(() => {
+			oldDisposing.resolve();
+			return oldGate.promise;
+		});
+		registerIdleSub("Race", oldStub.session);
+		lifecycle.adopt("Race", { idleTtlMs: 0 });
+		const oldPark = lifecycle.park("Race");
+		await oldDisposing.promise;
+
+		registry.unregister("Race");
+		const newStub = makeSessionStub();
+		const replacement = registerIdleSub("Race", newStub.session);
+		lifecycle.adopt("Race", { idleTtlMs: TTL });
+
+		try {
+			vi.advanceTimersByTime(TTL);
+			await flushAsync();
+			expect(newStub.disposeCalls()).toBe(0);
+			const unpin = lifecycle.pin("Race");
+			unpin();
+			vi.advanceTimersByTime(TTL / 2);
+		} finally {
+			oldGate.resolve();
+			await oldPark;
+			await flushAsync();
+		}
+
+		vi.advanceTimersByTime(TTL / 2 - 1);
+		await flushAsync();
+		expect(newStub.disposeCalls()).toBe(0);
+		expect(replacement.session).toBe(newStub.session);
+		expect(replacement.status).toBe("idle");
+
+		vi.advanceTimersByTime(1);
+		await flushAsync();
+		expect(newStub.disposeCalls()).toBe(1);
+		expect(replacement.status).toBe("parked");
 	});
 
 	/**
@@ -816,6 +939,64 @@ describe("AgentLifecycleManager", () => {
 			await transcript.close();
 			temp.removeSync();
 		}
+	});
+	it("prunes cold-restored scoped history without a stalled notice", async () => {
+		const temp = TempDir.createSync("cold-restored-history-");
+		registry.register({ id: "Parent", displayName: "parent", kind: "main", session: null });
+		const transcript = SessionManager.create(temp.path(), temp.path());
+		try {
+			transcript.appendMessage({ role: "user", content: "cold history", timestamp: 1 });
+			await transcript.flush();
+			await transcript.ensureOnDisk();
+			const sessionFile = transcript.getSessionFile();
+			if (!sessionFile) throw new Error("Missing cold history transcript");
+			await transcript.close();
+			const originalTranscript = await readFile(sessionFile);
+			const ref = registry.register({
+				id: "ColdHistory",
+				displayName: "child",
+				kind: "sub",
+				parentId: "Parent",
+				session: null,
+				sessionFile,
+				status: "parked",
+				coldRestoredFromDisk: true,
+				scope: "session-a",
+			});
+			await lifecycle.prune(ref.id);
+
+			expect(ref.terminalOutcome).toBeUndefined();
+			expect(registry.get(ref.id)).toBeUndefined();
+			const reopened = await SessionManager.open(sessionFile);
+			try {
+				expect(reopened.getEntries()).not.toContainEqual(
+					expect.objectContaining({ customType: "agent-terminal-outcome" }),
+				);
+				expect(await readFile(sessionFile)).toEqual(originalTranscript);
+			} finally {
+				await reopened.close();
+			}
+		} finally {
+			await transcript.close();
+			temp.removeSync();
+		}
+	});
+
+	it("does not drop a cold-restored parked ref during the orphan sweep when its parent is absent", async () => {
+		const ref = registry.register({
+			id: "ColdOrphan",
+			displayName: "child",
+			kind: "sub",
+			parentId: "AbsentParent",
+			session: null,
+			sessionFile: "/tmp/ColdOrphan.jsonl",
+			status: "parked",
+			coldRestoredFromDisk: true,
+			scope: "session-a",
+		});
+		await lifecycle.cleanupParkedOrphans();
+		expect(registry.get(ref.id)).toBe(ref);
+		expect(ref.terminalOutcome).toBeUndefined();
 	});
 
 	it("does not classify root sessions without a parent as missing-parent orphans", async () => {

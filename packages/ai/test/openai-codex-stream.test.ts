@@ -2078,14 +2078,19 @@ describe("openai-codex streaming", () => {
 				markStarted();
 				return blocked;
 			};
-			const cancel = vi.fn();
-			const stalledResponse = new ReadableStream<Uint8Array>({ cancel });
-			const fetchMock = vi.fn(
-				async () =>
-					new Response(stalledResponse, {
-						headers: { "content-type": "text/event-stream" },
-					}),
-			);
+			let cancelCount = 0;
+			const stalledResponse = new ReadableStream<Uint8Array>({
+				cancel() {
+					cancelCount += 1;
+				},
+			});
+			let requestCount = 0;
+			const fetchMock: FetchImpl = async () => {
+				requestCount += 1;
+				return new Response(stalledResponse, {
+					headers: { "content-type": "text/event-stream" },
+				});
+			};
 			const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
 			const result = streamOpenAICodexResponses(model, createCodexTestContext(), {
 				apiKey: createCodexTestToken(),
@@ -2104,8 +2109,8 @@ describe("openai-codex streaming", () => {
 				if (settled === "pending") return;
 				expect(settled.stopReason).toBe("error");
 				expect(settled.errorMessage).toContain(stage);
-				expect(fetchMock).toHaveBeenCalledTimes(stage === "SSE payload preparation" ? 0 : 1);
-				expect(cancel).toHaveBeenCalledTimes(stage === "SSE response hook" ? 1 : 0);
+				expect(requestCount).toBe(stage === "SSE payload preparation" ? 0 : 1);
+				expect(cancelCount).toBe(stage === "SSE response hook" ? 1 : 0);
 			} finally {
 				release();
 			}

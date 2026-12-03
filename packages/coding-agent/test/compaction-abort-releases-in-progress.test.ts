@@ -103,7 +103,7 @@ describe("manual compact cancellation releases in-progress state", () => {
 		pendingReleases.push(release);
 
 		let attempt = 0;
-		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
 			attempt += 1;
 			if (attempt === 1) {
 				entered.resolve();
@@ -150,7 +150,7 @@ describe("manual compact cancellation releases in-progress state", () => {
 		const retryResult = await within(session.compact(), "healthy manual compact retry");
 		expect(retryResult.summary).toBe("HEALTHY_RETRY_SUMMARY");
 		expect(session.isCompacting).toBe(false);
-		expect(compactSpy).toHaveBeenCalledTimes(2);
+		expect(attempt).toBe(2);
 		const compactions = sessionManager.getBranch().filter(entry => entry.type === "compaction");
 		expect(compactions).toHaveLength(1);
 		expect(compactions[0]?.summary).toBe("HEALTHY_RETRY_SUMMARY");
@@ -164,10 +164,7 @@ describe("manual compact cancellation releases in-progress state", () => {
 		let attempt = 0;
 		const extensionRunner = {
 			hasHandlers: (eventType: string) => eventType === "session_before_compact",
-			emit: async (event: {
-				type: string;
-				preparation?: { firstKeptEntryId: string; tokensBefore: number };
-			}) => {
+			emit: async (event: { type: string; preparation?: { firstKeptEntryId: string; tokensBefore: number } }) => {
 				if (event.type !== "session_before_compact" || !event.preparation) return undefined;
 				attempt += 1;
 				if (attempt === 1) {
@@ -228,48 +225,51 @@ describe("manual compact cancellation releases in-progress state", () => {
 		expect(compactions[0]?.summary).toBe("HEALTHY_HOOK_RETRY");
 	});
 
-	it.each(["manual", "idle"] as const)("times out a stalled %s compaction and leaves the journal unchanged", async mode => {
-		const entered = Promise.withResolvers<AbortSignal>();
-		const release = Promise.withResolvers<void>();
-		pendingReleases.push(release);
-		const extensionRunner = {
-			hasHandlers: (eventType: string) => eventType === "session_before_compact",
-			emit: async (event: { type: string; signal: AbortSignal }) => {
-				if (event.type !== "session_before_compact") return;
-				entered.resolve(event.signal);
-				await release.promise;
-			},
-		} as unknown as ExtensionRunner;
-		const { session, sessionManager } = await createCompactionFixture(extensionRunner);
-		const autoEnded = Promise.withResolvers<{ aborted: boolean; errorMessage?: string }>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") autoEnded.resolve(event);
-		});
-		vi.useFakeTimers();
-		try {
-			const compacting =
-				mode === "manual" ? session.compact().catch((error: unknown) => error) : session.runIdleCompaction();
-			const signal = await entered.promise;
-			expect(signal.aborted).toBe(false);
-			vi.advanceTimersByTime(8 * 60_000);
-			const result = await compacting;
-			if (mode === "manual") {
-				expect(result).toMatchObject({
-					name: "TimeoutError",
-					message: "Compaction timed out during before hook",
-				});
-			} else {
-				expect(await autoEnded.promise).toMatchObject({
-					aborted: false,
-					errorMessage: "Auto-compaction failed: Compaction timed out during before hook",
-				});
+	it.each(["manual", "idle"] as const)(
+		"times out a stalled %s compaction and leaves the journal unchanged",
+		async mode => {
+			const entered = Promise.withResolvers<AbortSignal>();
+			const release = Promise.withResolvers<void>();
+			pendingReleases.push(release);
+			const extensionRunner = {
+				hasHandlers: (eventType: string) => eventType === "session_before_compact",
+				emit: async (event: { type: string; signal: AbortSignal }) => {
+					if (event.type !== "session_before_compact") return;
+					entered.resolve(event.signal);
+					await release.promise;
+				},
+			} as unknown as ExtensionRunner;
+			const { session, sessionManager } = await createCompactionFixture(extensionRunner);
+			const autoEnded = Promise.withResolvers<{ aborted: boolean; errorMessage?: string }>();
+			session.subscribe(event => {
+				if (event.type === "auto_compaction_end") autoEnded.resolve(event);
+			});
+			vi.useFakeTimers();
+			try {
+				const compacting =
+					mode === "manual" ? session.compact().catch((error: unknown) => error) : session.runIdleCompaction();
+				const signal = await entered.promise;
+				expect(signal.aborted).toBe(false);
+				vi.advanceTimersByTime(8 * 60_000);
+				const result = await compacting;
+				if (mode === "manual") {
+					expect(result).toMatchObject({
+						name: "TimeoutError",
+						message: "Compaction timed out during before hook",
+					});
+				} else {
+					expect(await autoEnded.promise).toMatchObject({
+						aborted: false,
+						errorMessage: "Auto-compaction failed: Compaction timed out during before hook",
+					});
+				}
+				expect(signal.aborted).toBe(true);
+				expect(session.isCompacting).toBe(false);
+				expect(sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
+			} finally {
+				vi.useRealTimers();
+				release.resolve();
 			}
-			expect(signal.aborted).toBe(true);
-			expect(session.isCompacting).toBe(false);
-			expect(sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
-		} finally {
-			vi.useRealTimers();
-			release.resolve();
-		}
-	});
+		},
+	);
 });

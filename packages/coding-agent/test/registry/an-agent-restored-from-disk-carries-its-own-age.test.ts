@@ -37,6 +37,8 @@ import * as path from "node:path";
 import { AgentLifecycleManager } from "@veyyon/coding-agent/registry/agent-lifecycle";
 import { type AgentKind, type AgentRef, AgentRegistry } from "@veyyon/coding-agent/registry/agent-registry";
 import { registerPersistedAgents } from "@veyyon/coding-agent/registry/persisted-agents";
+import { SESSION_EXIT_CUSTOM_TYPE, type SessionExitData } from "@veyyon/kernel/session/exit-diagnostics";
+import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { Snowflake } from "@veyyon/utils";
 import { drainMicrotasks } from "../../../utils/test/helpers/drain-microtasks";
 
@@ -151,6 +153,95 @@ describe("the prune budget reaches an agent restored from disk", () => {
 		expect(registry.get("Otter")).toBeDefined();
 	});
 
+	it("keeps a fresh restored agent past the orphan sweep until its prune budget expires", async () => {
+		await seedTranscript(path.join(root, "main", "Otter.jsonl"), 10 * 60_000);
+		installBudget(CLOSE_AFTER);
+		vi.useFakeTimers();
+
+		await registerPersistedAgents(registry, path.join(root, "main.jsonl"), "session-a");
+		vi.advanceTimersByTime(30_000);
+		await flushAsync();
+		expect(registry.get("Otter")).toBeDefined();
+		for (let elapsed = 0; elapsed < 50 * 60_000; elapsed += 30_000) {
+			vi.advanceTimersByTime(30_000);
+			await flushAsync();
+		}
+		expect(registry.get("Otter")).toBeUndefined();
+	});
+
+	it.each([
+		{ phase: "interrupted", stalled: true },
+		{ phase: "accepted yield", stalled: false },
+		{ phase: "newer peer wake", stalled: false },
+		{ phase: "no pending call", stalled: false },
+	])("reports only a current interrupted phase before pruning ($phase)", async ({ phase, stalled }) => {
+		const dir = path.join(root, "main");
+		await fs.mkdir(dir);
+		const transcript = SessionManager.create(root, dir);
+		const file = transcript.getSessionFile();
+		if (!file) throw new Error("Missing child transcript");
+		try {
+			transcript.appendMessage({ role: "user", content: "do the work", timestamp: 1 });
+			if (phase === "accepted yield") {
+				transcript.appendMessage({
+					role: "toolResult",
+					toolCallId: "yield-1",
+					toolName: "yield",
+					content: [{ type: "text", text: "Result submitted." }],
+					details: { status: "success", data: { ok: true } },
+					isError: false,
+					timestamp: 2,
+				});
+			}
+			transcript.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, {
+				reason: "sighup",
+				kind: "signal",
+				recordedAt: new Date().toISOString(),
+				...(phase !== "no pending call" && { pendingToolCalls: [{ toolCallId: "tool-1", toolName: "read" }] }),
+			} satisfies SessionExitData);
+			if (phase === "newer peer wake") {
+				transcript.appendCustomMessageEntry("irc:incoming", "New peer work", false, { relation: "peer" }, "agent");
+			}
+			await transcript.ensureOnDisk();
+			await transcript.flush();
+		} finally {
+			await transcript.close();
+		}
+		const id = path.basename(file, ".jsonl");
+		const revive = vi.fn(async () => undefined);
+		lifecycle.setPersistedAgentReviverFactory(revive, 0);
+		await registerPersistedAgents(registry, path.join(root, "main.jsonl"), "session-a");
+		const child = registry.get(id);
+		expect(child?.status).toBe("parked");
+
+		await lifecycle.prune(id);
+
+		expect(registry.get(id)).toBeUndefined();
+		expect(revive).not.toHaveBeenCalled();
+
+		await registerPersistedAgents(registry, path.join(root, "main.jsonl"), "session-a");
+		expect(registry.get(id)?.status).toBe("parked");
+		await lifecycle.prune(id);
+		expect(registry.get(id)).toBeUndefined();
+		expect(revive).not.toHaveBeenCalled();
+
+		const reopened = await SessionManager.open(file, undefined, undefined, { suppressBreadcrumb: true });
+		try {
+			const notices = reopened
+				.getBranch()
+				.filter(entry => entry.type === "custom_message" && entry.customType === "agent-terminal-outcome");
+			expect(notices).toHaveLength(stalled ? 1 : 0);
+			if (stalled) {
+				expect(child?.terminalOutcome).toBe("stalled");
+				expect(notices[0]).toMatchObject({
+					content: expect.stringContaining(`Agent "${id}" stalled:`),
+				});
+			}
+		} finally {
+			await reopened.close();
+		}
+	});
+
 	/**
 	 * Pruning frees the view. It does not delete the operator's record: the
 	 * transcript is what `history://` reads, and a roster that tidies itself by
@@ -248,6 +339,7 @@ describe("the prune budget reaches an agent restored from disk", () => {
 				session: null,
 				sessionFile: file,
 				status: "parked",
+				coldRestoredFromDisk: true,
 				lastActivity: Date.now() - 3 * HOUR,
 			});
 			expect(ref.kind).toBe(kind);

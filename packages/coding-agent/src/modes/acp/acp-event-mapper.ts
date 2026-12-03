@@ -21,6 +21,8 @@ interface AcpEventMapperOptions {
 	getMessageProgress?: (message: unknown) => MessageProgress | undefined;
 	getToolArgs?: (toolCallId: string) => unknown;
 	resolveImageData?: (data: string, mimeType: string | undefined) => string;
+	/** Transcript replay sends the current board separately from historical tool output. */
+	omitTodoPlan?: boolean;
 	/**
 	 * Session cwd. Tool call locations sent to ACP clients must be absolute
 	 * (the editor host needs them to open or focus files). When provided,
@@ -218,22 +220,14 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 				update.locations = locations;
 			}
 			const notifications = [toSessionNotification(sessionId, update)];
-			const planUpdate = mapTodoResultToPlanUpdate(event);
+			const planUpdate = options.omitTodoPlan ? undefined : mapTodoResultToPlanUpdate(event);
 			if (planUpdate) {
 				notifications.push(toSessionNotification(sessionId, planUpdate));
 			}
 			return notifications;
 		}
-		case "todo_reminder": {
-			const entries = event.todos.map(todo => ({
-				content: todo.content,
-				priority: "medium" as const,
-				status: mapTodoStatus(todo.status),
-			}));
-			return [toSessionNotification(sessionId, { sessionUpdate: "plan", entries })];
-		}
 		case "todo_auto_clear":
-			return [toSessionNotification(sessionId, { sessionUpdate: "plan", entries: [] })];
+			return [toSessionNotification(sessionId, buildTodoPlanUpdate([]))];
 		default:
 			return [];
 	}
@@ -347,6 +341,17 @@ function mapTodoStatus(status: TodoStatus): "pending" | "in_progress" | "complet
 	return todoStatusMap[status];
 }
 
+export function buildTodoPlanUpdate(phases: readonly unknown[]): SessionUpdate {
+	return {
+		sessionUpdate: "plan",
+		entries: extractTodoEntries(phases).map(todo => ({
+			content: todo.content,
+			priority: "medium" as const,
+			status: mapTodoStatus(todo.status),
+		})),
+	};
+}
+
 function mapTodoResultToPlanUpdate(
 	event: Extract<AgentSessionEvent, { type: "tool_execution_end" }>,
 ): SessionUpdate | undefined {
@@ -357,14 +362,7 @@ function mapTodoResultToPlanUpdate(
 	if (!Array.isArray(phases)) {
 		return undefined;
 	}
-	return {
-		sessionUpdate: "plan",
-		entries: extractTodoEntries(phases).map(todo => ({
-			content: todo.content,
-			priority: "medium" as const,
-			status: mapTodoStatus(todo.status),
-		})),
-	};
+	return buildTodoPlanUpdate(phases);
 }
 
 function extractTodoPhases(result: unknown): unknown {
@@ -378,7 +376,7 @@ function extractTodoPhases(result: unknown): unknown {
 	return (details as { phases?: unknown }).phases;
 }
 
-function extractTodoEntries(phases: unknown[]): Array<{ content: string; status: TodoStatus }> {
+function extractTodoEntries(phases: readonly unknown[]): Array<{ content: string; status: TodoStatus }> {
 	const entries: Array<{ content: string; status: TodoStatus }> = [];
 	for (const phase of phases) {
 		if (typeof phase !== "object" || phase === null || !("tasks" in phase)) {

@@ -7,7 +7,16 @@ import { clamp } from "@veyyon/utils/math";
 import * as git from "../../utils/git";
 import { ToolError } from "../core/tool-errors";
 import type { GhToolDetails } from "./gh";
-import { formatShortSha, normalizeBlock, normalizeOptionalString, pushLine, requireNonEmpty } from "./gh-format";
+import {
+	formatRepoRef,
+	formatShortSha,
+	ghApiHostArgs,
+	normalizeBlock,
+	normalizeOptionalString,
+	parseRepoRef,
+	pushLine,
+	requireNonEmpty,
+} from "./gh-format";
 
 export const RUN_WATCH_INTERVAL_DEFAULT = 3;
 export const RUN_WATCH_INTERVAL_SLOW = 15;
@@ -18,7 +27,7 @@ export const RUN_WATCH_GRACE_DEFAULT = 5;
 const RUN_WATCH_TAIL_DEFAULT = 15;
 const RUN_WATCH_TAIL_MAX = 200;
 const RUN_JOBS_PAGE_SIZE = 100;
-const RUN_URL_PATTERN = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/actions\/runs\/(\d+)(?:\/.*)?$/;
+const RUN_URL_PATTERN = /^https:\/\/([^/]+)\/([^/]+\/[^/]+)\/actions\/runs\/(\d+)(?:\/.*)?$/;
 const RUN_SUCCESS_CONCLUSIONS = new Set(["success", "neutral", "skipped"]);
 const RUN_FAILURE_CONCLUSIONS = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure"]);
 const JOB_FAILURE_CONCLUSIONS = new Set(["failure", "timed_out", "cancelled", "action_required"]);
@@ -172,9 +181,11 @@ export function parseRunReference(value: string | undefined): GhRunReference {
 		throw new ToolError("run must be a numeric workflow run ID or a full GitHub Actions run URL");
 	}
 
+	// The URL names its own host. parseRepoRef refuses a host outside the allowlist before gh runs.
+	const ref = parseRepoRef(`${match[1]}/${match[2]}`);
 	return {
-		repo: match[1],
-		runId: Number(match[2]),
+		repo: formatRepoRef(ref.host, ref.slug),
+		runId: Number(match[3]),
 	};
 }
 
@@ -686,13 +697,15 @@ export async function fetchRunsForCommit(
 	// whose `head_branch` is not the local checkout — e.g. tag-push triggered
 	// release workflows (`head_branch=v1.2.3`) or PR-triggered runs
 	// (`head_branch=<pr head>`). See coding-agent issue tracker for details.
+	const ref = parseRepoRef(repo);
 	const response = await git.github.json<GhActionsRunListResponse>(
 		cwd,
 		[
 			"api",
+			...ghApiHostArgs(ref),
 			"--method",
 			"GET",
-			`/repos/${repo}/actions/runs`,
+			`/repos/${ref.slug}/actions/runs`,
 			"-F",
 			`head_sha=${headSha}`,
 			"-F",
@@ -731,6 +744,7 @@ async function fetchRunJobs(
 	signal?: AbortSignal,
 ): Promise<GhRunJobSnapshot[]> {
 	const jobs: GhRunJobSnapshot[] = [];
+	const ref = parseRepoRef(repo);
 	let page = 1;
 
 	while (true) {
@@ -738,9 +752,10 @@ async function fetchRunJobs(
 			cwd,
 			[
 				"api",
+				...ghApiHostArgs(ref),
 				"--method",
 				"GET",
-				`/repos/${repo}/actions/runs/${runId}/jobs`,
+				`/repos/${ref.slug}/actions/runs/${runId}/jobs`,
 				"-F",
 				`per_page=${RUN_JOBS_PAGE_SIZE}`,
 				"-F",
@@ -775,10 +790,11 @@ export async function fetchRunSnapshot(
 	runId: number,
 	signal?: AbortSignal,
 ): Promise<GhRunSnapshot> {
+	const ref = parseRepoRef(repo);
 	const [run, jobs] = await Promise.all([
 		git.github.json<GhActionsRunApi>(
 			cwd,
-			["api", "--method", "GET", `/repos/${repo}/actions/runs/${runId}`],
+			["api", ...ghApiHostArgs(ref), "--method", "GET", `/repos/${ref.slug}/actions/runs/${runId}`],
 			signal,
 			{
 				repoProvided: true,
@@ -807,9 +823,14 @@ export async function fetchFailedJobLogs(
 	tail: number,
 	signal?: AbortSignal,
 ): Promise<GhFailedJobLog[]> {
+	const ref = parseRepoRef(repo);
 	return Promise.all(
 		failedJobs.map(async entry => {
-			const result = await git.github.run(cwd, ["api", `/repos/${repo}/actions/jobs/${entry.job.id}/logs`], signal);
+			const result = await git.github.run(
+				cwd,
+				["api", ...ghApiHostArgs(ref), `/repos/${ref.slug}/actions/jobs/${entry.job.id}/logs`],
+				signal,
+			);
 			const fullLog = result.exitCode === 0 ? normalizeBlock(result.stdout) : undefined;
 			const logTail = fullLog ? tailLogLines(fullLog, tail) : undefined;
 			return {
