@@ -295,6 +295,39 @@ describe("parent IRC delivery to an active child", () => {
 		},
 	);
 
+	it.each([true, false])("wakes an idle child with a sibling's IRC send exactly once (journal lock held: %s)", async lockHeld => {
+		AgentRegistry.resetGlobalForTests();
+		IrcBus.resetGlobalForTests();
+		const parent = await makeSession("parent", { content: ["parent response"], stopReason: "stop" });
+		const child = await makeSession("child", [{ content: ["child woke"], stopReason: "stop" }]);
+		const registry = AgentRegistry.global();
+		registry.register({ id: "parent", displayName: "Parent", kind: "main", scope: "test", session: parent.session });
+		registry.register({ id: "child", displayName: "Child", kind: "sub", parentId: "parent", scope: "test", session: child.session });
+		registry.register({ id: "sibling", displayName: "Sibling", kind: "sub", parentId: "parent", scope: "test", session: parent.session });
+		const body = "Sibling wake: report the journal contention result.";
+		const entered = Promise.withResolvers<void>();
+		const releaseJournal = Promise.withResolvers<void>();
+		const lock = lockHeld
+			? withJournalLock(child.sessionManager.getSessionFile()!, async () => {
+					entered.resolve();
+					await releaseJournal.promise;
+				})
+			: undefined;
+		if (lock) await entered.promise;
+		const pending = IrcBus.global().send({ from: "sibling", to: "child", body });
+		await setImmediate();
+		releaseJournal.resolve();
+		await lock;
+		const receipt = await pending;
+		await child.session.waitForIdle();
+		expect(receipt).toMatchObject({ to: "child" });
+		expect(receipt.error).toBeUndefined();
+		expect(child.mock.calls).toHaveLength(1);
+		const texts = child.mock.calls[0]!.context.messages.map(messageText);
+		expect(texts.filter(text => text.includes(body))).toHaveLength(1);
+		expect(durableIncomingBodies(child.sessionManager)).toEqual([body]);
+	});
+
 	it("steers a parent message into the next model request during an active IRC wake phase", async () => {
 		AgentRegistry.resetGlobalForTests();
 		IrcBus.resetGlobalForTests();
