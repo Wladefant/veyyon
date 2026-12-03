@@ -36,7 +36,7 @@ on:
 
 concurrency:
   group: ${{ format('{0}-{1}', github.workflow, (github.event_name == 'pull_request' && github.ref) || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/tmp/') && github.ref_name) || inputs.target_sha || github.ref) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ (github.event_name == 'pull_request') || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/tmp/')) }}
 
 defaults:
   run:
