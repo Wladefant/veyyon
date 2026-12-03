@@ -73,16 +73,19 @@ No session-local counter is used.
 
 ### Artifact IDs: session-local monotonic integer
 
-`ArtifactManager` scans existing `*.log` artifact files on first directory-backed allocation to find max existing numeric ID and sets `nextId = max + 1`.
+`ArtifactManager` scans published numeric logs and legacy reservation directories on first allocation. It starts above both and any next ID recorded in `.artifact-sequence`. A missing, invalid, or older sequence does not lower this starting point.
 
 Allocation behavior:
 
 - file format: `{id}.{toolType}.log`
 - IDs are sequential strings (`"0"`, `"1"`, ...)
-- resume does not overwrite existing artifacts because scan happens before allocation
+- a supported directory flush must succeed before the allocator returns an ID
+- a missing payload does not release its ID
 - the directory is created lazily on first save/allocation
 
-If the artifact directory is missing, scanning yields an empty list and allocation starts from `0`.
+New writers still reserve each ID with `mkdir(".artifact-id-<id>")` before replacing `.artifact-sequence`. The marker prevents a legacy writer that ignores the sequence from claiming the same ID. A new writer skips a number if a legacy writer has already reserved it.
+
+Do not prune these markers while a legacy writer can open the store. A live legacy cursor can lag the highest published log. Direct legacy allocation can also start at zero. [The cutover issue](https://github.com/Wladefant/veyyon/issues/1384) tracks the write gate and marker retirement.
 
 Non-persistent sessions without an adopted manager can store `saveArtifact(...)` content in memory under numeric IDs, but `artifact://` resolution is file-backed through registered artifact directories.
 
