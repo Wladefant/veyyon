@@ -7,7 +7,7 @@ type SSEFrame = unknown;
 
 async function bounded<T>(promise: Promise<T>, phase: string): Promise<T> {
 	const deadline = Promise.withResolvers<never>();
-	const timer = setTimeout(() => deadline.reject(new Error("Timed out waiting for " + phase)), 4_000);
+	const timer = setTimeout(() => deadline.reject(new Error(`Timed out waiting for ${phase}`)), 4_000);
 	try {
 		return await Promise.race([promise, deadline.promise]);
 	} finally {
@@ -23,7 +23,7 @@ async function withLiveSSE<T>(
 	let liveSSE: ServerResponse | null = null;
 	const sendFrame = (frame: SSEFrame): void => {
 		if (!liveSSE || liveSSE.destroyed) throw new Error("Disposable GET SSE connection is not open");
-		liveSSE.write("data: " + JSON.stringify(frame) + "\n\n");
+		liveSSE.write(`data: ${JSON.stringify(frame)}\n\n`);
 	};
 	const server: Server = createServer((request, response) => {
 		if (request.method !== "GET" || request.url !== "/mcp") {
@@ -56,7 +56,7 @@ async function withLiveSSE<T>(
 	}
 	const transport = new HttpTransport({
 		type: "http",
-		url: "http://127.0.0.1:" + address.port + "/mcp",
+		url: `http://127.0.0.1:${address.port}/mcp`,
 		timeout: 1_500,
 	});
 	try {
@@ -339,25 +339,29 @@ describe("MCP persistent HTTP SSE frame validation", () => {
 	// Oversized valid requests cannot disappear while the connection remains
 	// healthy. Closing with a static error accounts for the rejected batch
 	// without starting one callback or response POST for every request.
-	it.each([257, 300])("fails the transport for an oversized batch of %i valid requests", async count => {
-		await withLiveSSE([], async (transport, sendFrame) => {
-			const closed = Promise.withResolvers<void>();
-			const errors: string[] = [];
-			let requests = 0;
-			transport.onClose = closed.resolve;
-			transport.onError = error => errors.push(error.message);
-			transport.onRequest = async () => {
-				requests++;
-				return { roots: [] };
-			};
-			await bounded(transport.startSSEListener(), "oversized request fixture GET");
-			sendFrame(Array.from({ length: count }, (_, id) => ({ jsonrpc: "2.0", id, method: "roots/list" })));
-			await bounded(closed.promise, "explicit oversized batch transport failure");
-			expect(errors).toEqual(["MCP HTTP SSE batch exceeds the 256-member limit"]);
-			expect(transport.connected).toBe(false);
-			expect(requests).toBe(0);
-		});
-	}, 15_000);
+	it.each([257, 300])(
+		"fails the transport for an oversized batch of %i valid requests",
+		async count => {
+			await withLiveSSE([], async (transport, sendFrame) => {
+				const closed = Promise.withResolvers<void>();
+				const errors: string[] = [];
+				let requests = 0;
+				transport.onClose = closed.resolve;
+				transport.onError = error => errors.push(error.message);
+				transport.onRequest = async () => {
+					requests++;
+					return { roots: [] };
+				};
+				await bounded(transport.startSSEListener(), "oversized request fixture GET");
+				sendFrame(Array.from({ length: count }, (_, id) => ({ jsonrpc: "2.0", id, method: "roots/list" })));
+				await bounded(closed.promise, "explicit oversized batch transport failure");
+				expect(errors).toEqual(["MCP HTTP SSE batch exceeds the 256-member limit"]);
+				expect(transport.connected).toBe(false);
+				expect(requests).toBe(0);
+			});
+		},
+		15_000,
+	);
 
 	// A legal-size frame retains its valid sibling and the next event.
 
@@ -371,10 +375,7 @@ describe("MCP persistent HTTP SSE frame validation", () => {
 		const warnSpy = spyOn(logger, "warn").mockImplementation(message => warnings.push(String(message)));
 		try {
 			await withLiveSSE(
-				[
-					[...Array.from({ length: 255 }, () => null), notification("at-limit")],
-					notification("later"),
-				],
+				[[...Array.from({ length: 255 }, () => null), notification("at-limit")], notification("later")],
 				async transport => {
 					const received: string[] = [];
 					const next = Promise.withResolvers<void>();
@@ -506,7 +507,9 @@ describe("MCP persistent HTTP SSE frame validation", () => {
 						body += chunk;
 					});
 					request.on("end", () => {
-						postedReplies.push(JSON.parse(body) as { jsonrpc?: unknown; id?: unknown; result?: unknown; error?: unknown });
+						postedReplies.push(
+							JSON.parse(body) as { jsonrpc?: unknown; id?: unknown; result?: unknown; error?: unknown },
+						);
 						response.writeHead(202).end();
 						if (postedReplies.length >= 2) expectedPostsDone.resolve();
 					});
@@ -567,7 +570,7 @@ describe("MCP persistent HTTP SSE frame validation", () => {
 								"\n\n",
 						);
 						response.write(
-							"data: " + JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: { tools: [] } }) + "\n\n",
+							`data: ${JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: { tools: [] } })}\n\n`,
 						);
 						response.end();
 					});
