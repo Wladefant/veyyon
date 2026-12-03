@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Stop update checks and installs from offering an older release as an upgrade ([Refs #736](https://github.com/Wladefant/veyyon/issues/736)).
 - Keep ACP checklists in sync with `/todo` edits and restored sessions. Reminders no longer hide completed items.
 - Restore the expected confirmation text for `/todo pending` and `/todo reset`.
 - Replay compacted assistant messages and tool results in ACP without warming their stored payloads ([Refs #1019](https://github.com/Wladefant/veyyon/issues/1019)).
