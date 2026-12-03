@@ -93,8 +93,6 @@ export interface JsonRpcPostTarget {
 	authRefresh(): (() => Promise<Record<string, string> | null>) | undefined;
 	/** Keeps refreshed headers for the retry and every later request. */
 	adoptHeaders(headers: Record<string, string>): void;
-	/** Reads each response before its status is judged. */
-	onResponse?(response: Response): void;
 }
 
 async function sendJsonRpc(
@@ -103,9 +101,7 @@ async function sendJsonRpc(
 	body: JsonRpcMessage,
 	signal: AbortSignal | undefined,
 ): Promise<Response> {
-	const response = await fetch(url, { method: "POST", headers: target.headers(), body: JSON.stringify(body), signal });
-	target.onResponse?.(response);
-	return response;
+	return fetch(url, { method: "POST", headers: target.headers(), body: JSON.stringify(body), signal });
 }
 
 /**
