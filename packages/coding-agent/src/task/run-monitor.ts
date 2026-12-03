@@ -160,6 +160,8 @@ const isDelegatableWait = (toolName: string, args: Record<string, unknown> | und
 };
 
 const WAIT_HINT_AFTER_MS = 300_001;
+/** Stored for an unbounded wait: finite, so it survives serialization in progress snapshots. */
+const UNBOUNDED_WAIT_DEADLINE_MS = Number.MAX_SAFE_INTEGER;
 
 /**
  * Tokens for progress display: input + output + cacheWrite per turn.
@@ -421,6 +423,8 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 	const parentIrcTimeoutMs = args.parentIrcTimeoutMs;
 	// IRC waits carry their own deadline; other tools retain their phase budget.
 	const activeWatchdogTools = new Map<string, "task" | "other" | number>();
+	// Per `task` call, each running child's own bounded-wait deadline (undefined when it is not in one).
+	const childWaits = new Map<string, Map<string, number | undefined>>();
 	const queuedTaskCalls = new Set<string>();
 	let allToolsQueuedSince: number | undefined;
 	let yieldCallPending = false;
@@ -489,6 +493,37 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 		abortController.abort();
 		void abortActiveSession();
 	};
+	/** Remembers each running child's reported wait under its `task` call; a finished child drops out. */
+	const recordChildWaits = (toolCallId: string, children: AgentProgress[] | undefined): void => {
+		if (children === undefined) return;
+		let waits = childWaits.get(toolCallId);
+		for (const child of children) {
+			if (child.status === "pending" || child.status === "running") {
+				waits ??= new Map();
+				waits.set(child.id, child.currentToolDeadlineMs);
+				childWaits.set(toolCallId, waits);
+			} else {
+				waits?.delete(child.id);
+			}
+		}
+	};
+	/**
+	 * The earliest deadline the children's reported waits allow. Only when every active tool is a `task`
+	 * and every running child reports a wait; any other tool, or a child without one, keeps the window.
+	 */
+	const downstreamWaitDeadline = (): number | undefined => {
+		let earliest: number | undefined;
+		for (const [toolCallId, tool] of activeWatchdogTools) {
+			if (tool !== "task") return undefined;
+			const waits = childWaits.get(toolCallId);
+			if (!waits || waits.size === 0) return undefined;
+			for (const deadline of waits.values()) {
+				if (deadline === undefined) return undefined;
+				earliest = earliest === undefined ? deadline : Math.min(earliest, deadline);
+			}
+		}
+		return earliest;
+	};
 	const armPhaseWatchdog = (): void => {
 		clearTimeout(watchdogTimer);
 		watchdogTimer = undefined;
@@ -502,6 +537,14 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 						model: activeSession?.model,
 						settings: args.settings,
 					});
+		if (watchdogPhase === "waiting-child") {
+			const downstream = downstreamWaitDeadline();
+			if (downstream !== undefined) {
+				if (downstream >= UNBOUNDED_WAIT_DEADLINE_MS) return;
+				// The child's own watchdog fires at its deadline. The parent waits one slack beyond it so the child ends first.
+				deadline = Math.max(deadline, downstream + WATCHDOG_TRANSPORT_SLACK_MS);
+			}
+		}
 		if (watchdogPhase === "tool-running") {
 			let earliestIrcDeadline = Infinity;
 			for (const tool of activeWatchdogTools.values()) {
@@ -888,6 +931,7 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 		progress.currentTool = undefined;
 		progress.currentToolArgs = undefined;
 		progress.currentToolStartMs = undefined;
+		progress.currentToolDeadlineMs = undefined;
 	};
 
 	const onToolExecutionEnd = (event: Extract<AgentEvent, { type: "tool_execution_end" }>): void => {
@@ -1142,12 +1186,16 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 						}
 					}
 				}
+				if (typeof watch === "number") progress.currentToolDeadlineMs = Math.min(watch, UNBOUNDED_WAIT_DEADLINE_MS);
 				activeWatchdogTools.set(event.toolCallId, watch);
 			} else {
 				activeWatchdogTools.delete(event.toolCallId);
+				childWaits.delete(event.toolCallId);
 			}
 		} else if (event.type === "tool_execution_update" && event.toolName === "task") {
-			queueUpdate = inflightTaskDetails(event.partialResult)?.waitingForSpawnSlot;
+			const taskDetails = inflightTaskDetails(event.partialResult);
+			queueUpdate = taskDetails?.waitingForSpawnSlot;
+			recordChildWaits(event.toolCallId, taskDetails?.progress);
 			if (queueUpdate === true && activeWatchdogTools.get(event.toolCallId) === "task") {
 				queuedTaskCalls.add(event.toolCallId);
 			} else if (queueUpdate === false) {
