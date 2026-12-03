@@ -45,7 +45,7 @@ import type { AgentMessage, AgentToolResult } from "@veyyon/agent-core";
 import { BlobStore, resolveImageDataSync } from "@veyyon/kernel/session/blob-store";
 import { readColdMessage } from "@veyyon/kernel/session/session-cold-payloads";
 import { readTranscriptMessagesForReplay } from "@veyyon/kernel/session/session-context";
-import type { UsageStatistics } from "@veyyon/kernel/session/session-entries";
+import type { SessionEntry, UsageStatistics } from "@veyyon/kernel/session/session-entries";
 import type { SessionInfo as StoredSessionInfo } from "@veyyon/kernel/session/session-listing";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { clampLow, getBlobsDir, isEnoent, logger, VERSION } from "@veyyon/utils";
@@ -98,10 +98,12 @@ import {
 	parseConfiguredThinkingLevel,
 } from "../../thinking";
 import { type ResolveParams, runResolveInvocation } from "../../tools/agent/resolve";
+import { getLatestTodoPhasesSnapshotFromEntries, type TodoPhase } from "../../tools/agent/todo";
 import { ToolError } from "../../tools/core/tool-errors";
 import { canonicalizeMessage } from "../../utils/thinking-display";
 import { createAcpClientBridge } from "./acp-client-bridge";
 import {
+	buildTodoPlanUpdate,
 	buildToolCallStartUpdate,
 	extractAssistantMessageText,
 	mapAgentSessionEventToAcpSessionUpdates,
@@ -632,7 +634,7 @@ export class AcpAgent implements Agent {
 			configOptions: this.#buildConfigOptions(record.session),
 			modes: this.#buildModeState(record.session),
 		};
-		this.#scheduleBootstrapUpdates(record.session.sessionId);
+		this.#scheduleBootstrapUpdates(record.session.sessionId, true);
 		return response;
 	}
 
@@ -644,7 +646,7 @@ export class AcpAgent implements Agent {
 			configOptions: this.#buildConfigOptions(record.session),
 			modes: this.#buildModeState(record.session),
 		};
-		this.#scheduleBootstrapUpdates(record.session.sessionId);
+		this.#scheduleBootstrapUpdates(record.session.sessionId, true);
 		return response;
 	}
 
@@ -843,6 +845,7 @@ export class AcpAgent implements Agent {
 			notifyConfigChanged: async () => {
 				await this.#pushConfigOptionUpdate(record);
 			},
+			notifyTodoChanged: phases => this.#emitTodoPlan(record.session.sessionId, phases),
 		});
 		if (builtinResult !== false) {
 			if ("prompt" in builtinResult) {
@@ -1662,7 +1665,7 @@ export class AcpAgent implements Agent {
 		};
 	}
 
-	#scheduleBootstrapUpdates(sessionId: string): void {
+	#scheduleBootstrapUpdates(sessionId: string, restoreTodoPlan = false): void {
 		// Defer first notifications until the response has reached the client.
 		// Zed's agent-client-protocol reader dispatches responses and
 		// notifications to different async tasks; sending the first
@@ -1695,11 +1698,15 @@ export class AcpAgent implements Agent {
 					void this.#handleLifetimeEvent(record, event);
 				});
 			}
-			void this.#emitBootstrapUpdates(sessionId, record);
+			void this.#emitBootstrapUpdates(sessionId, record, restoreTodoPlan);
 		}, ACP_BOOTSTRAP_RACE_GUARD_MS);
 	}
 
-	async #emitBootstrapUpdates(sessionId: string, record: ManagedSessionRecord): Promise<void> {
+	async #emitBootstrapUpdates(
+		sessionId: string,
+		record: ManagedSessionRecord,
+		restoreTodoPlan: boolean,
+	): Promise<void> {
 		if (this.#sessions.get(sessionId) !== record) {
 			return;
 		}
@@ -1718,6 +1725,16 @@ export class AcpAgent implements Agent {
 				updatedAt: record.session.sessionManager.getHeader()?.timestamp,
 			},
 		});
+		if (restoreTodoPlan) await this.#emitRecordedTodoPlan(record);
+	}
+
+	#emitTodoPlan(sessionId: string, phases: TodoPhase[]): Promise<void> {
+		return this.#connection.sessionUpdate({ sessionId, update: buildTodoPlanUpdate(phases) });
+	}
+
+	async #emitRecordedTodoPlan(record: ManagedSessionRecord): Promise<void> {
+		const snapshot = getLatestTodoPhasesSnapshotFromEntries(record.session.sessionManager.getBranch());
+		if (snapshot.found) await this.#emitTodoPlan(record.session.sessionId, snapshot.phases);
 	}
 
 	async #emitAvailableCommandsUpdate(record: ManagedSessionRecord): Promise<void> {
@@ -1831,6 +1848,8 @@ export class AcpAgent implements Agent {
 				await this.#connection.sessionUpdate(notification);
 			}
 		}
+		// Tool cards are historical, but ACP's plan replaces the client's current checklist.
+		await this.#emitRecordedTodoPlan(record);
 		// Only acknowledge the snapshot represented by this successful full replay.
 		for (const id of representedPendingIds) record.pendingExternalEntryIds.delete(id);
 	}
@@ -1848,6 +1867,7 @@ export class AcpAgent implements Agent {
 		const branch = new Map(record.session.sessionManager.getBranch().map(entry => [entry.id, entry]));
 		const replayedToolCallIds = new Set<string>();
 		const replayedToolCallArgs = new Map<string, unknown>();
+		const replayedEntries: SessionEntry[] = [];
 		for (const id of [...pending]) {
 			const entry = branch.get(id);
 			if (!entry) continue;
@@ -1862,8 +1882,12 @@ export class AcpAgent implements Agent {
 					await this.#connection.sessionUpdate(notification);
 				}
 			}
-			pending.delete(id);
+			replayedEntries.push(entry);
 		}
+		if (getLatestTodoPhasesSnapshotFromEntries(replayedEntries).found) {
+			await this.#emitRecordedTodoPlan(record);
+		}
+		for (const entry of replayedEntries) pending.delete(entry.id);
 	}
 
 	#messageToReplayNotifications(
@@ -2023,6 +2047,7 @@ export class AcpAgent implements Agent {
 		};
 		const notifications = mapAgentSessionEventToAcpSessionUpdates(endEvent, sessionId, {
 			cwd,
+			omitTodoPlan: true,
 			getToolArgs: toolCallId => (toolCallId === message.toolCallId ? options.toolArgs : undefined),
 			resolveImageData: (data, _mimeType) => resolveImageDataSync(this.#blobs, data),
 		});

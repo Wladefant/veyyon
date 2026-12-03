@@ -8,6 +8,8 @@
 
 ### Fixed
 
+- Keep ACP checklists in sync with `/todo` edits and restored sessions. Reminders no longer hide completed items.
+- Restore the expected confirmation text for `/todo pending` and `/todo reset`.
 - Replay compacted assistant messages and tool results in ACP without warming their stored payloads ([Refs #1019](https://github.com/Wladefant/veyyon/issues/1019)).
 - Let native lane admission wait through short host stalls without taking the lock from a live transaction ([Refs #1183](https://github.com/Wladefant/veyyon/issues/1183)).
 - Stop an explicit print model on HTTP 404 and report configured model switches on stderr ([Refs #1205](https://github.com/Wladefant/veyyon/issues/1205)).

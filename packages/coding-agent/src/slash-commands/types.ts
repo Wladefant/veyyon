@@ -4,6 +4,7 @@ import type { CollabHostContext } from "../collab/host";
 import type { Settings } from "../config/settings";
 import type { InteractiveModeContext } from "../modes/terminal/types";
 import type { AgentSession } from "../session/agent-session";
+import type { TodoPhase } from "../tools/agent/todo";
 
 /** Declarative subcommand definition for commands like /mcp. */
 export interface SubcommandDef {
@@ -86,6 +87,7 @@ export interface SlashCommandRuntime {
 	reloadPlugins: () => Promise<void>;
 	notifyTitleChanged?: () => Promise<void> | void;
 	notifyConfigChanged?: () => Promise<void> | void;
+	notifyTodoChanged?: (phases: TodoPhase[]) => Promise<void> | void;
 }
 
 /**
