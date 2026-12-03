@@ -4127,8 +4127,9 @@ export class AgentSession {
 		});
 		// A command handled the text without the model.
 		if (expandedText === undefined) return false;
-		const aborting = this.#abortInProgress;
-		if (aborting && !this.isStreaming) throw new AgentBusyError();
+		if (this.#abortInProgress && (!this.isStreaming || !options?.streamingBehavior)) {
+			throw new AgentBusyError();
+		}
 
 		// Magic keywords ("ultrathink", "orchestratez"): append hidden system notices after the
 		// user's message that steer this turn. User-authored prompts only — synthetic /
@@ -4140,7 +4141,7 @@ export class AgentSession {
 		// Agent-initiated synthetic prompts (auto-continue, plan, reminders) do not.
 		if (options?.userInitiated ?? !options?.synthetic) {
 			this.#finalize.evidence.startUserTurn();
-			if (!aborting) this.#advisorRoster.allowAutoResume();
+			this.#advisorRoster.allowAutoResume();
 			this.#planMode.noteUserTurn();
 		}
 
