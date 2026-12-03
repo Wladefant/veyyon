@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
-import { Agent } from "@veyyon/agent-core";
+import { Agent, AgentBusyError } from "@veyyon/agent-core";
 import type { ApiKeyResolveContext, AssistantMessage, Context, ToolCall } from "@veyyon/ai";
 import { unregisterCustomApis } from "@veyyon/ai/api-registry";
 import { AuthStorage } from "@veyyon/ai/auth-storage";
@@ -1309,7 +1309,7 @@ describe("AgentSession retry delay cap", () => {
 				const abort = session.abort();
 				try {
 					await blocked.promise;
-					await session.prompt("Do not start this turn");
+					await expect(session.prompt("Do not start this turn")).rejects.toBeInstanceOf(AgentBusyError);
 				} finally {
 					release.resolve();
 					await abort;

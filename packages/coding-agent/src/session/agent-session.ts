@@ -4127,6 +4127,7 @@ export class AgentSession {
 		});
 		// A command handled the text without the model.
 		if (expandedText === undefined) return false;
+		if (this.#abortInProgress) throw new AgentBusyError();
 
 		// Magic keywords ("ultrathink", "orchestratez"): append hidden system notices after the
 		// user's message that steer this turn. User-authored prompts only — synthetic /
@@ -4241,7 +4242,7 @@ export class AgentSession {
 			acceptTerminalEmptyStop?: boolean;
 		},
 	): Promise<void> {
-		if (this.#abortInProgress) return;
+		if (this.#abortInProgress) throw new AgentBusyError();
 		const signal = this.#wakeAbortController.signal;
 		this.#inFlight.begin();
 		startupMarker("prompt:start");
@@ -4367,7 +4368,7 @@ export class AgentSession {
 			const agentPromptOptions = options?.toolChoice ? { toolChoice: options.toolChoice } : undefined;
 			this.#context.beginPrompt(messages);
 			try {
-				await this.#promptAgentWithIdleRetry(messages, agentPromptOptions, generation, disposedAtStart, () => {
+				await this.#promptAgentWithIdleRetry(messages, agentPromptOptions, generation, () => {
 					queued?.settle();
 					options?.prepended?.settle();
 				});
@@ -5313,7 +5314,7 @@ export class AgentSession {
 	 * returns without prompting; the prompt's own messages are dropped like every
 	 * other setup-time bail-out in `#promptWithMessage`, and the queued context
 	 * it leased goes back to its queue.
-	 * Disposal that begins during the wait also drops the prompt.
+	 * Do not start a waiting turn if the session is disposing.
 	 *
 	 * `accepted` runs the moment the agent takes `messages`. `Agent.prompt`
 	 * refuses a busy agent before it takes anything, so the busy agent is waited
@@ -5323,7 +5324,6 @@ export class AgentSession {
 		messages: AgentMessage[],
 		options: { toolChoice?: ToolChoice } | undefined,
 		generation: number,
-		disposedAtStart: boolean,
 		accepted: () => void,
 	): Promise<void> {
 		const deadline = Date.now() + 30_000;
@@ -5332,7 +5332,7 @@ export class AgentSession {
 				throw new Error("Timed out waiting for prior agent run to finish before prompting.");
 			}
 			await this.#queue.whileWaitingOnIdle(() => this.agent.waitForIdle());
-			if (this.#promptSetupInterrupted(generation, disposedAtStart)) return;
+			if (this.#promptGeneration !== generation || this.#isDisposed) return;
 		}
 		accepted();
 		await this.agent.prompt(messages, options);
