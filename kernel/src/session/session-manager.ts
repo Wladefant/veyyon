@@ -621,8 +621,14 @@ export class SessionManager {
 	 * without reading the file: a different inode means someone republished the
 	 * path, whether or not the body they wrote is the same length as ours.
 	 */
-	#publishedFileState: { size: number; identity?: string; lines?: PublishedLines; ownedIds?: Set<string> } | null =
-		null;
+	#publishedFileState: {
+		size: number;
+		identity?: string;
+		lines?: PublishedLines;
+		ownedIds?: Set<string>;
+		/** Start of the first receipt appended after an entry. Loaded layouts exclude such receipts. */
+		firstNonHeadReceiptOffset?: number;
+	} | null = null;
 	/** Raw receipt lines this journal holds, in file order: ours and any preserved as read. Published in the head. */
 	#receiptLines: string[] = [];
 	/** The receipts in {@link #receiptLines} that validate for this root. */
@@ -1022,6 +1028,9 @@ export class SessionManager {
 		}
 		if (keep === 0) return undefined;
 		const keepBytes = keep < entryOffsets.length ? entryOffsets[keep]! : state.size;
+		// The new head already includes every receipt. Do not copy one again with the entries.
+		const receiptOffset = state.firstNonHeadReceiptOffset;
+		if (receiptOffset !== undefined && receiptOffset < keepBytes) return undefined;
 		return { lines, keep, keepBytes };
 	}
 
@@ -4454,6 +4463,7 @@ export class SessionManager {
 					appendAttempted = true;
 					for (const line of appendedLines) {
 						await writer.append(line);
+						if (entryCount > 0) published.firstNonHeadReceiptOffset ??= published.size;
 						published.size += Buffer.byteLength(line, "utf8");
 					}
 					for (; entryCount < this.#entries.length; entryCount++) {
