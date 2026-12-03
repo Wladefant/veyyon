@@ -433,6 +433,53 @@ describe("staged journal rewrite reads only new bytes", () => {
 		}
 	});
 
+	it("keeps one launch grant when a staged rewrite retains the appended receipt range", async () => {
+		const dir = temp("rewrite-grant-receipt-range-");
+		const root = SessionManager.create(dir, path.join(dir, "sessions", "project"), new FileSessionStorage());
+		let reopened: SessionManager | undefined;
+		try {
+			root.appendMessage({ role: "user", content: "receipt range history", timestamp: 1 });
+			await root.ensureOnDisk();
+			const journal = root.getSessionFile()!;
+			const artifactDir = path.join(await fsp.realpath(path.dirname(journal)), path.basename(journal, ".jsonl"));
+			const first = {
+				type: "subagent_launch_grant" as const,
+				version: 1 as const,
+				rootSessionId: root.getSessionId(),
+				agentId: "First",
+				childSessionId: crypto.randomUUID(),
+				sessionFile: path.join(artifactDir, "First.jsonl"),
+				grants: { mergeRepos: ["Example/project"], dismissRepos: [] },
+			};
+			await root.appendSubagentLaunchGrant(first);
+
+			root.appendMessage({ role: "user", content: "force staged rewrite", timestamp: 2 });
+			await root.ensureOnDisk();
+			await root.setCwd(path.join(dir, "moved"), { validate: false });
+
+			const rows = (await fsp.readFile(journal, "utf8"))
+				.trimEnd()
+				.split("\n")
+				.map(line => JSON.parse(line));
+			expect(rows.filter(row => row.type === "subagent_launch_grant")).toEqual([first]);
+
+			reopened = await SessionManager.open(journal);
+			expect(reopened.getSubagentLaunchGrants()).toEqual([first]);
+
+			const later = {
+				...first,
+				agentId: "Later",
+				childSessionId: crypto.randomUUID(),
+				sessionFile: path.join(artifactDir, "Later.jsonl"),
+			};
+			await reopened.appendSubagentLaunchGrant(later);
+			expect(reopened.getSubagentLaunchGrants()).toEqual([first, later]);
+		} finally {
+			await reopened?.close();
+			await root.close();
+		}
+	});
+
 	it("appends waiting sibling grants without replacing history or accepting a duplicate", async () => {
 		const dir = temp("rewrite-grant-burst-");
 		const storage = new FileSessionStorage();

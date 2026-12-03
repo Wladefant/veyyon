@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep each subagent launch grant receipt in the root journal only once when a staged rewrite retains entries written before the grant ([Refs #1232](https://github.com/Wladefant/veyyon/issues/1232)).
+
 ## [1.12.5] - 2026-12-03
 
 ### Fixed
