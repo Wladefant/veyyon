@@ -9,6 +9,7 @@
 ### Fixed
 
 - Keep each subagent launch grant receipt in the root journal only once when a staged rewrite retains entries written before the grant ([Refs #1232](https://github.com/Wladefant/veyyon/issues/1232)).
+- Track the highest reserved artifact ID in a sequence file while keeping per-ID markers for compatibility with older writers ([Refs #1057](https://github.com/Wladefant/veyyon/issues/1057)).
 
 ## [1.12.5] - 2026-12-03
 
