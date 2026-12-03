@@ -2910,7 +2910,7 @@ describe("AgentSession retry fallback", () => {
 			await prompt("Trigger a fallback");
 			expect(requests).toEqual([primary, primary, fallback]);
 
-			run.settings.set("retry.fallbackChains", { "anthropic/*": [] });
+			run.settings.override("retry.fallbackChains", { "anthropic/*": [] });
 			advance(300_000);
 			await run.prompt("Probe primary with no fallback available");
 			await run.waitForIdle();
