@@ -11,6 +11,7 @@
 - Keep ACP checklists in sync with `/todo` edits and restored sessions. Reminders no longer hide completed items.
 - Restore the expected confirmation text for `/todo pending` and `/todo reset`.
 - Replay compacted assistant messages and tool results in ACP without warming their stored payloads ([Refs #1019](https://github.com/Wladefant/veyyon/issues/1019)).
+- Record child native transcript open and launch-grant persistence timings separately while keeping `sessionOpenMs` inclusive, and report the concrete setup phase when the startup watchdog expires before the first turn. A pending skill read no longer delays that report or starts a turn after the watchdog fires ([Refs #1232](https://github.com/Wladefant/veyyon/issues/1232)).
 - Let native lane admission wait through short host stalls without taking the lock from a live transaction ([Refs #1183](https://github.com/Wladefant/veyyon/issues/1183)).
 - Stop an explicit print model on HTTP 404 and report configured model switches on stderr ([Refs #1205](https://github.com/Wladefant/veyyon/issues/1205)).
 - Resume retained IRC input after an unrelated assistant turn. Report final text with a no-yield status when a phase stops without a terminal yield ([Refs #1159](https://github.com/Wladefant/veyyon/issues/1159)).
@@ -43,7 +44,6 @@
 - Sanitize eval tool status, including shell commands and nested summaries, before sending live updates or retaining results ([Refs #939](https://github.com/Wladefant/veyyon/issues/939)).
 - Give forwarded browser extension CDP commands 30 seconds to receive a reply from Chrome ([Refs #709](https://github.com/Wladefant/veyyon/issues/709)).
 - Include source file, line, and column in legacy Pi export prepass errors when Bun provides them ([Refs #985](https://github.com/Wladefant/veyyon/issues/985)).
-- Record child native transcript open and launch-grant persistence timings separately while keeping `sessionOpenMs` inclusive, and report the concrete setup phase when the startup watchdog expires before the first turn. A pending skill read no longer delays that report or starts a turn after the watchdog fires ([Refs #1232](https://github.com/Wladefant/veyyon/issues/1232)).
 - Exclude inline spawn queue waits from the parent run's no-progress clock ([Refs Wladefant/superboard#2561](https://github.com/Wladefant/superboard/issues/2561)).
 - Restore unconsumed Telegram steering when its terminal session reopens, and check the child's saved result before reporting a parked assignment stalled ([Refs Wladefant/superboard#3061](https://github.com/Wladefant/superboard/issues/3061)).
 - Let Escape cancel stalled compaction preparation and bound hook and summary waits without racing journal writes ([Refs #1225](https://github.com/Wladefant/veyyon/issues/1225)).
