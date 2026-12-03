@@ -206,6 +206,29 @@ describe("AgentSession queued steer delivery", () => {
 		expect(session.getQueuedMessages().steering).toEqual([]);
 	});
 
+	it.each(["steer", "followUp"] as const)("keeps %s input queued during streaming abort cleanup", async behavior => {
+		const { session } = await createSession([{ content: ["first response"] }, { content: ["queued response"] }]);
+		const reachedYield = Promise.withResolvers<void>();
+		const releaseYield = Promise.withResolvers<void>();
+		session.agent.setOnBeforeYield(() => {
+			reachedYield.resolve();
+			return releaseYield.promise;
+		});
+		const first = session.prompt("first turn");
+		await reachedYield.promise;
+		const abort = session.abort({ reason: USER_INTERRUPT_LABEL });
+		try {
+			expect(session.isStreaming).toBe(true);
+			expect(await session.prompt("queued during abort", { streamingBehavior: behavior })).toBe(true);
+			const queue = session.getQueuedMessages();
+			expect(behavior === "steer" ? queue.steering : queue.followUp).toContain("queued during abort");
+		} finally {
+			releaseYield.resolve();
+			await Promise.all([first, abort]);
+		}
+		await session.waitForIdle();
+	});
+
 	it("dequeuing an ultrathink prompt mid-stream restores the text and drops its companion notice", async () => {
 		const { session } = await createSession([{ content: ["host answer"] }]);
 		let queuedShape: string[] | undefined;
