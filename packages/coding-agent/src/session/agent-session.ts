@@ -1173,6 +1173,8 @@ export class AgentSession {
 							);
 						}
 						wakeAdmitted = true;
+						await this.#retry.maybeRestoreFallbackPrimary();
+						if (this.#isDisposed || wakeSignal.aborted) return;
 						if (
 							inputs.length === 0 &&
 							parentRecord &&
@@ -1709,6 +1711,9 @@ export class AgentSession {
 			injectIdle: async messages => {
 				const first = messages[0];
 				if (!first) return;
+				const signal = this.#wakeAbortController.signal;
+				await this.#retry.maybeRestoreFallbackPrimary();
+				signal.throwIfAborted();
 				await this.agent.prompt(messages.length === 1 ? first : messages);
 				if (messages.some(message => message.role === "custom" && message.customType === "mcp-event")) {
 					let persisted = false;
@@ -4536,6 +4541,9 @@ export class AgentSession {
 	): Promise<void> {
 		this.#inFlight.begin();
 		try {
+			const signal = this.#wakeAbortController.signal;
+			await this.#retry.maybeRestoreFallbackPrimary();
+			signal.throwIfAborted();
 			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
 			if (acceptTerminalEmptyStop) {
 				this.#resetPromptMaintenanceState();

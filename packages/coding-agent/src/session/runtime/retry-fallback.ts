@@ -73,6 +73,7 @@ export class RetryFallback {
 	readonly #session: RetryFallbackSession;
 	readonly #host: RetryFallbackHost;
 	#activeFallback: ActiveRetryFallbackState | undefined = undefined;
+	#primaryProbeModel: Model | undefined;
 	#sessionCooldowns = new Map<string, number>();
 
 	constructor(session: RetryFallbackSession, host: RetryFallbackHost) {
@@ -83,6 +84,14 @@ export class RetryFallback {
 	/** The chain key of the active fallback, or undefined when the primary model is active. */
 	get activeRole(): string | undefined {
 		return this.#activeFallback?.role;
+	}
+
+	get probingPrimary(): boolean {
+		return this.#primaryProbeModel !== undefined && this.#session.model === this.#primaryProbeModel;
+	}
+
+	closePrimaryProbe(): void {
+		this.#primaryProbeModel = undefined;
 	}
 
 	get chainEnabled(): boolean {
@@ -96,6 +105,7 @@ export class RetryFallback {
 	/** Forget the active fallback: an explicit model change supersedes it. */
 	clear(): void {
 		this.#activeFallback = undefined;
+		this.closePrimaryProbe();
 	}
 
 	/** What chain resolution reads, as of this call: the sanitized chains, the default model and the active model. */
@@ -194,6 +204,7 @@ export class RetryFallback {
 	#switchModel(model: Model): string {
 		const selector = formatModelStringWithRouting(model);
 		this.#host.setModelWithProviderSessionReset(model);
+		this.closePrimaryProbe();
 		this.#session.sessionManager.appendModelChange(selector, EPHEMERAL_MODEL_CHANGE_ROLE);
 		AgentStorage.forAgentDir(this.#session.settings.getAgentDir())?.recordModelUsage(selector);
 		return selector;
@@ -356,6 +367,7 @@ export class RetryFallback {
 			currentThinkingLevel === lastAppliedFallbackThinkingLevel ? originalThinkingLevel : currentThinkingLevel;
 		this.#switchModel(primaryModel);
 		this.#session.setThinkingLevel(thinkingToApply, false, "resolved");
-		this.clear();
+		this.#activeFallback = undefined;
+		this.#primaryProbeModel = primaryModel;
 	}
 }

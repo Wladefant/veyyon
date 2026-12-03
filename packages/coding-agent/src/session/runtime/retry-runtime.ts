@@ -95,6 +95,7 @@ interface RetryAttempt {
 	delayMs: number;
 	switchedCredential: boolean;
 	switchedModel: boolean;
+	primaryProbeFailed?: boolean;
 	retryingDnsSelector?: boolean;
 	/** Set when a usage limit pinned the wait to credential availability; the retry-after bump then stays off. */
 	usageLimitWaitMs: number | undefined;
@@ -770,8 +771,9 @@ export class RetryRuntime {
 			status !== 429 &&
 			parseRateLimitReason(attempt.errorMessage) !== "RATE_LIMIT_EXCEEDED" &&
 			(attempt.options?.knownEndpointDns || AIError.is(attempt.id, AIError.Flag.Transient));
+		attempt.primaryProbeFailed = primaryOutage && this.#fallback.probingPrimary;
 		const delayWithHint = Math.max(attempt.delayMs, attempt.parsedRetryAfterMs ?? 0);
-		if (primaryOutage) {
+		if (primaryOutage && !attempt.primaryProbeFailed) {
 			const now = performance.now();
 			this.#primaryOutageDeadline ??= now + PRIMARY_OUTAGE_WINDOW_MS;
 			const delayMs = Math.max(1, delayWithHint);
@@ -788,6 +790,7 @@ export class RetryRuntime {
 			this.#primaryOutageDeadline = undefined;
 			if (
 				attempt.options?.knownEndpointDns &&
+				!attempt.primaryProbeFailed &&
 				!attempt.budgetExhausted &&
 				!this.#retriedDnsSelectors.has(currentSelector)
 			) {
@@ -852,6 +855,9 @@ export class RetryRuntime {
 	 */
 	async #closeUnrecoverable(attempt: RetryAttempt, maxDelayMs: number): Promise<boolean> {
 		const { message, switchedModel } = attempt;
+		if (attempt.primaryProbeFailed && !switchedModel) {
+			return this.#endWithFailure(message, this.#attempt - 1, message.errorMessage);
+		}
 		if (attempt.budgetExhausted) {
 			// Max retries exceeded and no fallback model to switch to.
 			if (!switchedModel) return this.#endWithFailure(message, this.#attempt - 1, message.errorMessage);
@@ -1088,6 +1094,7 @@ export class RetryRuntime {
 		const batchContinues = this.#batchContinues;
 		const landed = message.stopReason !== "error" && !isEmptyAssistantStop(message);
 		if (landed) {
+			if (message.stopReason !== "aborted") this.#fallback.closePrimaryProbe();
 			// A turn that reached the provider and came back with something is the evidence the
 			// transport recovered; the next transport death gets the full budget. An EMPTY turn is
 			// not that evidence: clearing the counter on one would leave the end event below nothing
