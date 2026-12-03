@@ -2559,10 +2559,11 @@ describe("AgentSession retry fallback", () => {
 
 	describe("primary outage window and turn-boundary restore", () => {
 		function setup(
-			fail: (primary: boolean, call: number, advance: (ms: number) => void) =>
-				| string
-				| { status: number; text?: string }
-				| undefined,
+			fail: (
+				primary: boolean,
+				call: number,
+				advance: (ms: number) => void,
+			) => string | { status: number; text?: string } | undefined,
 			maxRetries = 1,
 			primary: Model = requireBundledModel("anthropic", "claude-sonnet-4-5"),
 			options?: {
@@ -2630,9 +2631,7 @@ describe("AgentSession retry fallback", () => {
 							: [`${fallback.provider}/${fallback.id}`],
 						...options?.extraFallbackChains,
 					},
-					...(options?.fallbackRevertPolicy
-						? { "retry.fallbackRevertPolicy": options.fallbackRevertPolicy }
-						: {}),
+					...(options?.fallbackRevertPolicy ? { "retry.fallbackRevertPolicy": options.fallbackRevertPolicy } : {}),
 				}),
 				modelRegistry,
 			});
@@ -2684,15 +2683,12 @@ describe("AgentSession retry fallback", () => {
 		});
 
 		it("switches to fallback at 60 seconds with primary retries still available", async () => {
-			const { prompt, primary, fallback, requests } = setup(
-				(isPrimary, call, advance) => {
-					if (!isPrimary) return undefined;
-					if (call === 2) advance(59_000);
-					if (call === 3) advance(970);
-					return call <= 3 ? "502 Bad Gateway" : undefined;
-				},
-				10,
-			);
+			const { prompt, primary, fallback, requests } = setup((isPrimary, call, advance) => {
+				if (!isPrimary) return undefined;
+				if (call === 2) advance(59_000);
+				if (call === 3) advance(970);
+				return call <= 3 ? "502 Bad Gateway" : undefined;
+			}, 10);
 			await prompt("Expire the outage window before exhausting the retry count");
 			expect(requests).toEqual([primary, primary, primary, fallback]);
 		});

@@ -338,8 +338,11 @@ export class RetryFallback {
 		if (!fallback || signal.aborted || fallback.pinned || this.#session.agent.state.isStreaming) return;
 		if (this.#revertPolicy() !== "cooldown-expiry") return;
 
-		const { originalSelector: originalSelectorRaw, originalThinkingLevel, lastAppliedFallbackThinkingLevel } =
-			fallback;
+		const {
+			originalSelector: originalSelectorRaw,
+			originalThinkingLevel,
+			lastAppliedFallbackThinkingLevel,
+		} = fallback;
 		const originalSelector = parseRetryFallbackSelector(originalSelectorRaw, this.#session.modelRegistry);
 		if (!originalSelector) {
 			this.clear();
