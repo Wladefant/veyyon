@@ -95,6 +95,7 @@ class FakeExtension {
 		if (target === "Target.getTargetInfo")
 			result = { targetInfo: { targetId: MAIN_FRAME_ID, title: "Example title", url: "https://example.com/" } };
 		if (target === "Page.createIsolatedWorld") result = { executionContextId: 77 };
+		if (target === "Runtime.evaluate") result = { result: { type: "number", value: 2 } };
 		this.#ws.send(JSON.stringify({ id: message.id, result }));
 	}
 
@@ -461,7 +462,7 @@ describe("CDP over the extension RPC", () => {
 					await received;
 					vi.advanceTimersByTime(timeout ?? 45_000);
 					release();
-					if (timeout === undefined) expect(await reply).toEqual({});
+					if (timeout === undefined) expect(await reply).toEqual({ result: { type: "number", value: 2 } });
 					else await expect(reply).rejects.toThrow("timed out");
 				} finally {
 					release();
