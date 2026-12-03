@@ -637,6 +637,11 @@ describe("config hot reload", () => {
 		{ path: "compaction.midTurnEnabled", before: true, after: false },
 		{ path: "compaction.strategy", before: "summary", after: "summary" },
 		{ path: "compaction.threshold", before: "200000", after: "400000" },
+		{
+			path: "compaction.thresholdByModel",
+			before: { "openai/old": "80%" },
+			after: { "openai/new": 180000 },
+		},
 		{ path: "compaction.thresholdTokens", before: 100000, after: 200000, retired: true },
 		{ path: "compaction.thresholdPercent", before: 80, after: 90, retired: true },
 		{ path: "compaction.model", before: "openai/old", after: "openai/new" },
