@@ -4,7 +4,6 @@
  * Implements JSON-RPC 2.0 over HTTP POST with optional SSE streaming.
  * Based on MCP spec 2025-03-26.
  */
-import * as AIError from "@veyyon/ai/error";
 import { isAbortError, logger, readSseEvents, readSseJson, Snowflake, untilAborted } from "@veyyon/utils";
 import { isRecord } from "@veyyon/utils/type-guards";
 import { describeJsonRpcError } from "../incoming-message";
@@ -568,29 +567,6 @@ export class HttpTransport implements MCPTransport {
 		const operation = createMCPTimeout(timeout, signal);
 		try {
 			return await this.#executeRequest<T>(method, params, options, operation, timeout);
-		} catch (error) {
-			// Retry once on auth failure if onAuthError is wired and operation has not aborted
-			const status = error instanceof Error ? AIError.status(error) : undefined;
-			if (this.onAuthError && (status === 401 || status === 403) && !operation.signal?.aborted) {
-				try {
-					const newHeaders = await untilAborted(operation.signal, this.onAuthError());
-					if (newHeaders && !operation.signal?.aborted) {
-						// Persist refreshed headers so subsequent requests use them directly
-						this.config = { ...this.config, headers: newHeaders };
-						const retryParams = await untilAborted(operation.signal, rebuildMCPToolCallParamsForAttempt(params));
-						return await this.#executeRequest<T>(method, retryParams, options, operation, timeout);
-					}
-				} catch (authError) {
-					if (operation.isTimeoutAbort(authError)) {
-						throw new Error(mcpTimeoutMessage({ url: this.config.url }, `request "${method}"`, timeout));
-					}
-					throw authError;
-				}
-			}
-			if (operation.isTimeoutAbort(error)) {
-				throw new Error(mcpTimeoutMessage({ url: this.config.url }, `request "${method}"`, timeout));
-			}
-			throw error;
 		} finally {
 			operation.clear();
 		}
