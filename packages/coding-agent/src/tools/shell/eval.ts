@@ -13,6 +13,7 @@ import type { EvalCellResult, EvalLanguage, EvalStatusEvent, EvalToolDetails } f
 import { appendNotice, formatExitCodeNotice } from "../../exec/exit-notice";
 import { toolsPrompts } from "../../prompts/tools/rows";
 import {
+	artifactFooter,
 	DEFAULT_MAX_BYTES,
 	LIVE_OUTPUT_INTERVAL_MS,
 	OutputSink,
@@ -645,6 +646,7 @@ export class EvalTool implements AgentTool<typeof evalSchema.value, EvalToolDeta
 					artifactPath,
 					artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(session.settings),
 					artifactId,
+					spillWideRecords: true,
 					// eval is the single largest producer of tool-result bytes, and its
 					// largest tenth of results carried two thirds of them. Price the
 					// inline window through the one owner rather than the flat default.
@@ -814,6 +816,17 @@ export class EvalTool implements AgentTool<typeof evalSchema.value, EvalToolDeta
 					isError: boolean,
 				): Promise<AgentToolResult<EvalToolDetails>> => {
 					const summaryForMeta = await summarizeFinal(foldedOutput, finalizeOutput);
+					const artifactId = summaryForMeta.artifactId;
+					if (
+						summaryForMeta.wideRecord &&
+						artifactId &&
+						!summaryForMeta.artifactError &&
+						!summaryForMeta.artifactElidedBytes &&
+						!summaryForMeta.truncated &&
+						!summaryForMeta.columnTruncatedLines
+					) {
+						outputText = appendNotice(outputText, artifactFooter(artifactId));
+					}
 					const details: EvalToolDetails = {
 						language: languages[0],
 						languages,
@@ -941,14 +954,11 @@ async function summarizeFinal(
 	const missingLines = Math.max(0, rawSummary.totalLines - rawSummary.outputLines);
 	const missingBytes = Math.max(0, rawSummary.totalBytes - rawSummary.outputBytes);
 	return {
+		...rawSummary,
 		output: cellOutput,
-		truncated: rawSummary.truncated,
 		totalLines: outputLines + missingLines,
 		totalBytes: outputBytes + missingBytes,
 		outputLines,
 		outputBytes,
-		artifactId: rawSummary.artifactId,
-		artifactElidedBytes: rawSummary.artifactElidedBytes,
-		artifactError: rawSummary.artifactError,
 	};
 }
