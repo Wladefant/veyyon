@@ -408,7 +408,7 @@ export class RetryRuntime {
 	}
 
 	/** Restore the primary model a fallback replaced, once its cooldown has expired between retry sequences. */
-	async maybeRestoreFallbackPrimary(signal?: AbortSignal): Promise<void> {
+	async maybeRestoreFallbackPrimary(signal: AbortSignal): Promise<void> {
 		// An expired cooldown can start a new turn on the primary, but must not
 		// restart the same failing turn on a fresh retry budget.
 		if (this.#attempt > 0 || this.#batchContinues > 0) return;
@@ -456,7 +456,7 @@ export class RetryRuntime {
 				(pinned && (status === 401 || status === 403 || status === 404 || status === 429)))
 		) {
 			if (this.#gate) await this.#endWithFailure(msg, this.#attempt, msg.errorMessage);
-			else this.resolve();
+			else this.resolve(msg.stopReason);
 			return true;
 		}
 		// Fireworks Fast variants degrade to their base model on a failed turn — including hard
@@ -623,7 +623,7 @@ export class RetryRuntime {
 				await this.#endWithFailure(message, retriesSpent, message.errorMessage);
 			} else {
 				this.#attempt = 0;
-				this.resolve();
+				this.resolve(message.stopReason);
 			}
 			return false;
 		}
@@ -876,7 +876,7 @@ export class RetryRuntime {
 		}
 		if (attempt.classifierRefusal && !switchedModel) {
 			this.#attempt = 0;
-			this.resolve();
+			this.resolve(message.stopReason);
 			return true;
 		}
 		// No account of this provider can serve the model on its plan and no fallback model took over.
@@ -892,7 +892,7 @@ export class RetryRuntime {
 		const switchOnly = attempt.options?.fireworksFastFallback || attempt.options?.hardErrorFallback;
 		if (switchOnly && !switchedModel && !this.#isRetryableError(message)) {
 			this.#attempt = 0;
-			this.resolve();
+			this.resolve(message.stopReason);
 			return true;
 		}
 		// Fail-fast cap: if the provider asks us to wait longer than
@@ -920,7 +920,7 @@ export class RetryRuntime {
 		this.#attempt = 0;
 		await this.#host.emitSessionEvent({ type: "auto_retry_end", success: false, attempt, finalError });
 		this.#pendingRecoveredErrors = [];
-		this.resolve(); // Resolve so waitForRetry() completes
+		this.resolve(message.stopReason); // Resolve so waitForRetry() completes
 		return true;
 	}
 
@@ -1020,7 +1020,7 @@ export class RetryRuntime {
 				finalError: `Retry continuation failed locally: ${localError}. Original error: ${message.errorMessage ?? "Unknown error"}`,
 			});
 		} finally {
-			if (this.#gate === gate) this.resolve();
+			if (this.#gate === gate) this.resolve(message.stopReason);
 		}
 	}
 
@@ -1075,10 +1075,10 @@ export class RetryRuntime {
 		this.#release = resolve;
 	}
 
-	/** Resolve the pending retry gate. */
-	resolve(): void {
+	/** Resolve the retry gate; a terminal provider error also ends a recovery probe. */
+	resolve(stopReason?: AssistantMessage["stopReason"]): void {
 		this.#primaryOutageDeadline = undefined;
-		this.#fallback.closePrimaryProbe();
+		if (stopReason === "error") this.#fallback.closePrimaryProbe();
 		if (this.#release) {
 			this.#release();
 			this.#release = undefined;

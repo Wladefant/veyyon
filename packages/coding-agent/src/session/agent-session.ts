@@ -1321,7 +1321,7 @@ export class AgentSession {
 			disposed: () => this.#isDisposed,
 			beginTurn: () => this.#inFlight.begin(),
 			endTurn: () => this.#endInFlight(),
-			restoreFallbackPrimary: () => this.#retry.maybeRestoreFallbackPrimary(),
+			restoreFallbackPrimary: signal => this.#retry.maybeRestoreFallbackPrimary(signal),
 			retryGate: () => this.#retry.gate,
 			ttsrResume: () => this.#ttsr.resumePromise,
 			releaseTtsrResume: () => this.#ttsr.resolveResume(),
@@ -4237,6 +4237,7 @@ export class AgentSession {
 			acceptTerminalEmptyStop?: boolean;
 		},
 	): Promise<void> {
+		const signal = this.#wakeAbortController.signal;
 		this.#inFlight.begin();
 		startupMarker("prompt:start");
 		const generation = this.#promptGeneration;
@@ -4259,7 +4260,8 @@ export class AgentSession {
 			this.#resetPromptMaintenanceState();
 			this.#stopRetries.acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
 
-			await this.#retry.maybeRestoreFallbackPrimary();
+			await this.#retry.maybeRestoreFallbackPrimary(signal);
+			if (signal.aborted) return;
 
 			// Validate model
 			if (!this.model) throw new Error(noModelSelectedMessage(this.#config.modelRegistry.getError()?.message));
@@ -4382,7 +4384,7 @@ export class AgentSession {
 			}
 		} finally {
 			queued?.release();
-			this.#endInFlight();
+			if (signal === this.#wakeAbortController.signal) this.#endInFlight();
 		}
 	}
 
@@ -4775,10 +4777,6 @@ export class AgentSession {
 			await postPromptDrain;
 			await this.agent.waitForIdle();
 			await this.#goalRuntime.onTaskAborted({ reason: options?.goalReason ?? "interrupted" });
-			// Clear prompt-in-flight state: waitForIdle resolves when the agent loop's finally
-			// block runs, but nested prompt setup/finalizers may still be unwinding. Without this,
-			// a subsequent prompt() can incorrectly observe the session as busy after an abort.
-			this.#endInFlight(true);
 			this.#stopHook.reset();
 			this.#nextTurn.remove(message => message.customType === "session-stop-continuation");
 			// Safety net: if the agent loop aborted without producing an assistant
@@ -4799,6 +4797,9 @@ export class AgentSession {
 				this.#advisorRoster.preserveCard(card);
 			}
 		} finally {
+			// Prompt setup can outlive an abort. Clear its count before advancing
+			// the signal, even when abort cleanup failed.
+			this.#endInFlight(true);
 			if (!this.#isDisposed) this.#wakeAbortController = new AbortController();
 			this.#abortInProgress = false;
 			this.#drainStrandedQueuedMessages();

@@ -333,9 +333,9 @@ export class RetryFallback {
 	}
 
 	/** Restore the primary at a turn boundary, once its cooldown has expired. */
-	async maybeRestorePrimary(signal?: AbortSignal): Promise<void> {
+	async maybeRestorePrimary(signal: AbortSignal): Promise<void> {
 		const fallback = this.#activeFallback;
-		if (!fallback || fallback.pinned || this.#session.agent.state.isStreaming) return;
+		if (!fallback || signal.aborted || fallback.pinned || this.#session.agent.state.isStreaming) return;
 		if (this.#revertPolicy() !== "cooldown-expiry") return;
 
 		const { originalSelector: originalSelectorRaw, originalThinkingLevel, lastAppliedFallbackThinkingLevel } =
@@ -359,7 +359,7 @@ export class RetryFallback {
 
 		const primaryModel = await this.#usableModel(originalSelector);
 		// Credential resolution can yield to an abort, a new turn, or an explicit model switch.
-		if (signal?.aborted || this.#activeFallback !== fallback || this.#session.agent.state.isStreaming) return;
+		if (signal.aborted || this.#activeFallback !== fallback || this.#session.agent.state.isStreaming) return;
 		if (!primaryModel) return;
 
 		const currentThinkingLevel = this.#session.configuredThinkingLevel();
