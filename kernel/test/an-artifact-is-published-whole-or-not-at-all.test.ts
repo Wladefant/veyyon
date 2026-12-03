@@ -118,6 +118,26 @@ describe("artifact publication is whole-or-nothing", () => {
 		expect((await listPublished(dir, [id])).sort()).toEqual(["7.task.log", "8.task.log"]);
 	});
 
+	it("reserves distinct IDs after restart without adding per-ID marker directories", async () => {
+		const dir = await freshDir();
+		await fs.writeFile(path.join(dir, "5.task.log"), "legacy artifact");
+		await fs.mkdir(path.join(dir, ".artifact-id-6"));
+		const first = new ArtifactManager(dir);
+		const second = new ArtifactManager(dir);
+
+		const pending = await first.allocatePath("task");
+		const sync = second.saveSync("sync output", "bash");
+		const afterRestart = new ArtifactManager(dir);
+		const async = await afterRestart.save("async output", "task");
+
+		expect([pending.id, sync, async]).toEqual(["7", "8", "9"]);
+		expect(await afterRestart.getPath(pending.id)).toBeNull();
+		expect(await fs.readFile(path.join(dir, "8.bash.log"), "utf8")).toBe("sync output");
+		expect(await fs.readFile(path.join(dir, "9.task.log"), "utf8")).toBe("async output");
+		expect((await afterRestart.listFiles()).sort()).toEqual(["5.task.log", "8.bash.log", "9.task.log"]);
+		expect((await fs.readdir(dir)).filter(name => name.startsWith(".artifact-id-"))).toEqual([".artifact-id-6"]);
+	});
+
 	it.skipIf(process.platform === "win32")(
 		"refuses async artifact publication when the session directory entry cannot be flushed",
 		async () => {
