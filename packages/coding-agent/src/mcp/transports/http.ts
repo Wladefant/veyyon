@@ -223,10 +223,6 @@ export class HttpTransport implements MCPTransport {
 			// Replaced rather than merged into, so the caller's config object is never written.
 			this.config = { ...this.config, headers };
 		},
-		onResponse: response => {
-			const sessionId = response.headers.get("Mcp-Session-Id");
-			if (sessionId) this.#sessionId = sessionId;
-		},
 	};
 
 	constructor(private config: MCPHttpServerConfig | MCPSseServerConfig) {}
