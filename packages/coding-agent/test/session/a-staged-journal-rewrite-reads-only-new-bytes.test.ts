@@ -433,7 +433,7 @@ describe("staged journal rewrite reads only new bytes", () => {
 		}
 	});
 
-	it("publishes waiting sibling grants once without accepting a duplicate or losing a sibling", async () => {
+	it("appends waiting sibling grants without replacing history or accepting a duplicate", async () => {
 		const dir = temp("rewrite-grant-burst-");
 		const storage = new FileSessionStorage();
 		const root = SessionManager.create(dir, path.join(dir, "sessions", "project"), storage);
@@ -451,24 +451,27 @@ describe("staged journal rewrite reads only new bytes", () => {
 				sessionFile: path.join(artifactDir, `${agentId}.jsonl`),
 				grants: { mergeRepos: ["Example/project"], dismissRepos: [] },
 			}));
-			const publish = spyOn(storage, "renameSync");
+			const before = await fsp.readFile(journal);
+			const { ino } = await fsp.stat(journal, { bigint: true });
 			const results = await Promise.allSettled(
 				[grants[0]!, grants[1]!, grants[0]!, grants[2]!].map(grant => root.appendSubagentLaunchGrant(grant)),
 			);
 			expect(results.map(result => result.status)).toEqual(["fulfilled", "fulfilled", "rejected", "fulfilled"]);
-			const rows = (await fsp.readFile(journal, "utf8"))
+			const after = await fsp.readFile(journal);
+			const rows = after
+				.toString("utf8")
 				.trimEnd()
 				.split("\n")
 				.map(line => JSON.parse(line));
 			expect(rows.filter(row => row.type === "subagent_launch_grant")).toEqual(grants);
-			expect(rows.some(row => row.message?.content === "retained history")).toBe(true);
-			expect(publish.mock.calls.filter(([, target]) => target === journal)).toHaveLength(1);
+			expect(after.subarray(0, before.length).equals(before)).toBe(true);
+			expect((await fsp.stat(journal, { bigint: true })).ino).toBe(ino);
 		} finally {
 			await root.close();
 		}
 	});
 
-	it("rejects every waiting grant on publish failure and lets the next batch retry", async () => {
+	it("rejects every waiting grant when the append cannot start and retries after a rewrite", async () => {
 		const dir = temp("rewrite-grant-retry-");
 		const storage = new FileSessionStorage();
 		const root = SessionManager.create(dir, path.join(dir, "sessions", "project"), storage);
@@ -485,14 +488,15 @@ describe("staged journal rewrite reads only new bytes", () => {
 				sessionFile: path.join(artifactDir, `${agentId}.jsonl`),
 				grants: { mergeRepos: ["Example/project"], dismissRepos: [] },
 			}));
-			const failure = spyOn(storage, "renameSync").mockImplementation(() => {
-				throw new Error("injected journal failure");
+			const failure = spyOn(storage, "openWriter").mockImplementation(() => {
+				throw new Error("injected journal writer open failure");
 			});
 			const failed = await Promise.allSettled(grants.map(grant => root.appendSubagentLaunchGrant(grant)));
 			expect(failed.map(result => result.status)).toEqual(["rejected", "rejected"]);
 			expect(root.getSubagentLaunchGrants()).toEqual([]);
 			expect(await fsp.readFile(journal, "utf8")).not.toContain('"subagent_launch_grant"');
 			failure.mockRestore();
+			await root.rewriteEntries();
 			await Promise.all(grants.map(grant => root.appendSubagentLaunchGrant(grant)));
 			expect(root.getSubagentLaunchGrants()).toEqual(grants);
 		} finally {
