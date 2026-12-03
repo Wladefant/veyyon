@@ -28,6 +28,7 @@
 - Return the shared per-server teardown promise directly from `MCPManager.disconnectServer` so concurrent callers join the active disconnect ([Refs #893](https://github.com/Wladefant/veyyon/issues/893)).
 - Reject mixed JSON-RPC method-and-response envelopes on MCP Streamable HTTP SSE streams without invoking request or notification handlers ([Refs #927](https://github.com/Wladefant/veyyon/issues/927)).
 - Refresh MCP Streamable HTTP request credentials at most once and keep the server's challenge if the request still fails.
+- Report only the final HTTP status when an MCP Streamable HTTP reply is rejected ([Refs #931](https://github.com/Wladefant/veyyon/issues/931)).
 
 - Send workflow run, job, and log requests to the run URL's host even when a matching bare repository is supplied ([#1345](https://github.com/Wladefant/veyyon/pull/1345)).
 ### Added

@@ -216,8 +216,8 @@ describe("both transports report an answer the server did not accept", () => {
 
 	/** Every transport that answers server requests over HTTP. A new one belongs here. */
 	const TRANSPORTS = [
-		{ name: "streamable HTTP", ask: askOverStreamableHttp },
-		{ name: "legacy HTTP+SSE", ask: askOverLegacySse },
+		{ name: "streamable HTTP", ask: askOverStreamableHttp, statusOnly: true },
+		{ name: "legacy HTTP+SSE", ask: askOverLegacySse, statusOnly: false },
 	];
 
 	/** Wait for the report, bounded so a missing one fails rather than hangs. */
@@ -240,7 +240,9 @@ describe("both transports report an answer the server did not accept", () => {
 					"Could not deliver a response to an MCP server request; the server is still waiting for it",
 				);
 				expect(warnings[0]?.fields).toMatchObject({ server: asked.url, requestId: QUESTION_ID });
-				expect(String(warnings[0]?.fields.error)).toContain(`HTTP ${status}: answer refused`);
+				const diagnostic = String(warnings[0]?.fields.error);
+				if (transport.statusOnly) expect(diagnostic).toBe(`HTTP ${status}`);
+				else expect(diagnostic).toContain(`HTTP ${status}: answer refused`);
 			});
 		}
 
