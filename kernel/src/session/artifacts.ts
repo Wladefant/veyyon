@@ -9,9 +9,37 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { atomicWriteFileSync, atomicWriteFileWith, fsyncDirEntry, fsyncDirEntrySync } from "@veyyon/utils/atomic-write";
+import { withFileLockSync } from "@veyyon/utils/file-lock";
 import { isEnoent } from "@veyyon/utils/fs-error";
 import * as logger from "@veyyon/utils/logger";
 import { errorMessage } from "@veyyon/utils/type-guards";
+
+const SEQUENCE_FILE = ".artifact-sequence";
+const RESERVATION_PREFIX = ".artifact-id-";
+const RESERVED_ID = /^\.artifact-id-(\d+)$/;
+const PUBLISHED_ID = /^(\d+)\..*\.log$/;
+
+function firstUnreservedId(files: string[]): number {
+	let maxId = -1;
+	for (const file of files) {
+		const match = PUBLISHED_ID.exec(file) ?? RESERVED_ID.exec(file);
+		if (match) maxId = Math.max(maxId, Number(match[1]));
+	}
+	return maxId + 1;
+}
+
+function readSequence(sequencePath: string): number {
+	let text: string;
+	try {
+		text = fsSync.readFileSync(sequencePath, "utf8");
+	} catch (error) {
+		if (isEnoent(error)) return 0;
+		throw error;
+	}
+	if (!/^\d+$/.test(text)) return 0;
+	const id = Number(text);
+	return Number.isSafeInteger(id) ? id : 0;
+}
 
 /**
  * Sanitize a tool name for safe use as the middle segment of the artifact
@@ -113,10 +141,17 @@ export class ArtifactManager {
 			await fsyncDirEntry(path.dirname(this.#dir));
 			this.#dirCreated = true;
 		}
-		// Memoize the first-use scan so it runs exactly once. Concurrent callers
-		// share the in-flight promise instead of each re-seeding #nextId across
-		// the readdir yield in #scanExistingIds (which would hand duplicate ids).
-		this.#initPromise ??= this.#scanExistingIds();
+		// Share the first scan across async callers. A synchronous allocation can
+		// advance the cursor while readdir is in flight, so never lower it.
+		this.#initPromise ??= fs.readdir(this.#dir).then(
+			files => {
+				this.#nextId = Math.max(this.#nextId, firstUnreservedId(files));
+			},
+			error => {
+				this.#initPromise = null;
+				throw error;
+			},
+		);
 		await this.#initPromise;
 		this.#idsInitialized = true;
 	}
@@ -129,72 +164,34 @@ export class ArtifactManager {
 			this.#dirCreated = true;
 		}
 		if (!this.#idsInitialized) {
-			this.#scanExistingIdsSync();
+			this.#nextId = Math.max(this.#nextId, firstUnreservedId(fsSync.readdirSync(this.#dir)));
 			this.#idsInitialized = true;
 			this.#initPromise ??= Promise.resolve();
 		}
 	}
 
-	#scanExistingIdsSync(): void {
-		let maxId = -1;
-		try {
-			const files = fsSync.readdirSync(this.#dir);
-			for (const file of files) {
-				const match = file.match(/^(\d+)\..*\.log$/);
-				if (match) {
-					const id = parseInt(match[1], 10);
-					if (id > maxId) maxId = id;
-				}
-			}
-		} catch (err) {
-			if (!isEnoent(err)) {
-				logger.warn("Artifact directory could not be read; truncated tool outputs are unreachable", {
-					dir: this.#dir,
-					error: errorMessage(err),
-				});
-			}
-		}
-		this.#nextId = Math.max(this.#nextId, maxId + 1);
-	}
-
 	/**
-	 * Scan existing artifact files to find the next available ID.
-	 * This ensures we don't overwrite artifacts when resuming a session.
-	 */
-	async #scanExistingIds(): Promise<void> {
-		const files = await this.listFiles();
-		let maxId = -1;
-		for (const file of files) {
-			// Files are named: {id}.{toolType}.log
-			const match = file.match(/^(\d+)\..*\.log$/);
-			if (match) {
-				const id = parseInt(match[1], 10);
-				if (id > maxId) maxId = id;
-			}
-		}
-		this.#nextId = Math.max(this.#nextId, maxId + 1);
-	}
-
-	/**
-	 * Claim a sequential ID across managers and processes. Keep the hidden
-	 * reservation after publication: a failed save must not recycle its ID.
+	 * Reserve an ID before returning it to a writer. Keep the mkdir fence until
+	 * older writers that ignore the sequence can no longer open this store.
 	 */
 	allocateId(): number {
-		if (!this.#dirCreated) {
-			fsSync.mkdirSync(this.#dir, { recursive: true });
-			fsyncDirEntrySync(path.dirname(this.#dir));
-			this.#dirCreated = true;
-		}
-		for (;;) {
-			const id = this.#nextId++;
-			try {
-				fsSync.mkdirSync(path.join(this.#dir, `.artifact-id-${id}`));
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
-				throw error;
+		this.#ensureDirSync();
+		const sequencePath = path.join(this.#dir, SEQUENCE_FILE);
+		return withFileLockSync(sequencePath, () => {
+			let id = Math.max(this.#nextId, readSequence(sequencePath));
+			for (; Number.isSafeInteger(id + 1); id++) {
+				try {
+					fsSync.mkdirSync(path.join(this.#dir, `${RESERVATION_PREFIX}${id}`));
+				} catch (error) {
+					if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+					throw error;
+				}
+				atomicWriteFileSync(sequencePath, String(id + 1), { requireAtomicReplace: true });
+				this.#nextId = id + 1;
+				return id;
 			}
-			return id;
-		}
+			throw new Error("Artifact sequence exhausted");
+		});
 	}
 
 	/**
@@ -226,7 +223,6 @@ export class ArtifactManager {
 	 * Synchronously allocate a new artifact path and ID without writing content.
 	 */
 	allocatePathSync(toolType: string): { id: string; path: string } {
-		this.#ensureDirSync();
 		const id = String(this.allocateId());
 		const filename = `${id}.${sanitizeToolType(toolType)}.log`;
 		return { id, path: path.join(this.#dir, filename) };
@@ -260,7 +256,13 @@ export class ArtifactManager {
 	 */
 	async listFiles(): Promise<string[]> {
 		try {
-			return (await fs.readdir(this.#dir)).filter(file => !file.startsWith(".artifact-id-"));
+			return (await fs.readdir(this.#dir)).filter(
+				file =>
+					!file.startsWith(RESERVATION_PREFIX) &&
+					file !== SEQUENCE_FILE &&
+					!file.startsWith(`${SEQUENCE_FILE}.`) &&
+					!file.startsWith(`.${SEQUENCE_FILE}.`),
+			);
 		} catch (err) {
 			if (!isEnoent(err)) {
 				logger.warn("Artifact directory could not be read; truncated tool outputs are unreachable", {
