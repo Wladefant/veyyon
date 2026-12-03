@@ -54,6 +54,14 @@ function event(type: string, fields: Record<string, unknown> = {}): AgentSession
 	return { type, ...fields } as AgentSessionEvent;
 }
 
+function taskChildUpdate(toolCallId: string, children: Array<{ id: string; status: string; currentToolDeadlineMs?: number }>) {
+	return event("tool_execution_update", {
+		toolName: "task",
+		toolCallId,
+		partialResult: { details: { results: [], totalDurationMs: 0, progress: children } },
+	});
+}
+
 const activeMonitors: Array<{ finish: () => void }> = [];
 
 afterEach(() => {
@@ -386,7 +394,7 @@ describe("run monitor phase supervision", () => {
 		expect(monitor.abortKind()).toBe(reason);
 	});
 
-	it("gives a nested task child the thirty-minute wait window", () => {
+	it("gives a task call the thirty-minute wait window", () => {
 		vi.useFakeTimers();
 		const { monitor, emit } = createMonitor();
 		emit(event("tool_execution_start", { toolName: "task", toolCallId: "child-1", args: { task: "delegate" } }));
@@ -395,6 +403,121 @@ describe("run monitor phase supervision", () => {
 		vi.advanceTimersByTime(1);
 		expect(monitor.abortSignal.aborted).toBe(true);
 		expect(monitor.abortKind()).toBe("stalled");
+		monitor.finish();
+	});
+
+	it("reports a bounded IRC wait deadline in its own progress for the parent watchdog", () => {
+		vi.useFakeTimers();
+		const timeoutMs = 20 * 60_000;
+		const settings = Settings.isolated({ "irc.timeoutMs": timeoutMs });
+		const { monitor, emit } = createMonitor({ settings });
+		emit(event("tool_execution_start", { toolName: "irc", toolCallId: "irc-1", args: { op: "wait" } }));
+		expect(monitor.progress.currentToolDeadlineMs).toBe(Date.now() + timeoutMs + WATCHDOG_TRANSPORT_SLACK_MS);
+		emit(event("tool_execution_end", { toolName: "irc", toolCallId: "irc-1" }));
+		expect(monitor.progress.currentToolDeadlineMs).toBeUndefined();
+		monitor.finish();
+	});
+
+	it("keeps an IRC wait's deadline reported when a parallel tool ends first", () => {
+		vi.useFakeTimers();
+		const timeoutMs = 40 * 60_000;
+		const settings = Settings.isolated({ "irc.timeoutMs": timeoutMs });
+		const { monitor, emit } = createMonitor({ settings });
+		emit(event("tool_execution_start", { toolName: "irc", toolCallId: "irc-1", args: { op: "wait" } }));
+		emit(event("tool_execution_start", { toolName: "read", toolCallId: "read-1", args: { path: "file.ts" } }));
+		emit(event("tool_execution_end", { toolName: "read", toolCallId: "read-1" }));
+		expect(monitor.progress.currentToolDeadlineMs).toBe(Date.now() + timeoutMs + WATCHDOG_TRANSPORT_SLACK_MS);
+		emit(event("tool_execution_end", { toolName: "irc", toolCallId: "irc-1" }));
+		expect(monitor.progress.currentToolDeadlineMs).toBeUndefined();
+		monitor.finish();
+	});
+
+	it("holds a parent task past its thirty-minute window while the child waits on a bounded IRC wait", () => {
+		vi.useFakeTimers();
+		const waitMs = 40 * 60_000;
+		const { monitor, emit } = createMonitor();
+		emit(event("tool_execution_start", { toolName: "task", toolCallId: "child-1", args: { task: "review" } }));
+		emit(taskChildUpdate("child-1", [{ id: "lane-1", status: "running", currentToolDeadlineMs: Date.now() + waitMs }]));
+		vi.advanceTimersByTime(waitMs + WATCHDOG_TRANSPORT_SLACK_MS - 1);
+		expect(monitor.abortKind()).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(monitor.abortKind()).toBe("stalled");
+		monitor.finish();
+	});
+
+	it("does not extend a parent task watch for a parallel tool beside the child's wait", () => {
+		vi.useFakeTimers();
+		const { monitor, emit } = createMonitor();
+		emit(event("tool_execution_start", { toolName: "task", toolCallId: "child-1", args: { task: "review" } }));
+		emit(taskChildUpdate("child-1", [{ id: "lane-1", status: "running", currentToolDeadlineMs: Date.now() + 40 * 60_000 }]));
+		emit(event("tool_execution_start", { toolName: "read", toolCallId: "read-1", args: { path: "file.ts" } }));
+		vi.advanceTimersByTime(PHASE_WATCHDOG_LIMITS_MS["waiting-child"] - 1);
+		expect(monitor.abortKind()).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(monitor.abortKind()).toBe("stalled");
+		monitor.finish();
+	});
+
+	it("does not time out a parent task while its child waits without bound, so only the run cap applies", () => {
+		vi.useFakeTimers();
+		const maxRuntimeMs = 2 * 60 * 60_000;
+		const { monitor, emit } = createMonitor({ maxRuntimeMs });
+		emit(event("tool_execution_start", { toolName: "task", toolCallId: "child-1", args: { task: "review" } }));
+		emit(taskChildUpdate("child-1", [{ id: "lane-1", status: "running", currentToolDeadlineMs: Number.MAX_SAFE_INTEGER }]));
+		vi.advanceTimersByTime(maxRuntimeMs - 1);
+		expect(monitor.abortKind()).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(monitor.abortKind()).toBe("timeout");
+		monitor.finish();
+	});
+
+	it("resumes the streaming window once the child's wait returns and the task ends", () => {
+		vi.useFakeTimers();
+		const { monitor, emit } = createMonitor();
+		emit(event("tool_execution_start", { toolName: "task", toolCallId: "child-1", args: { task: "review" } }));
+		emit(taskChildUpdate("child-1", [{ id: "lane-1", status: "running", currentToolDeadlineMs: Date.now() + 10 * 60_000 }]));
+		vi.advanceTimersByTime(10 * 60_000);
+		emit(taskChildUpdate("child-1", [{ id: "lane-1", status: "completed" }]));
+		emit(event("tool_execution_end", { toolName: "task", toolCallId: "child-1" }));
+		vi.advanceTimersByTime(PHASE_WATCHDOG_LIMITS_MS.streaming - 1);
+		expect(monitor.abortKind()).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(monitor.abortKind()).toBe("stalled");
+		monitor.finish();
+	});
+
+	it("stops holding a parent task for a child that drops out of later progress", () => {
+		vi.useFakeTimers();
+		const { monitor, emit } = createMonitor();
+		emit(event("tool_execution_start", { toolName: "task", toolCallId: "child-1", args: { task: "review" } }));
+		emit(taskChildUpdate("child-1", [{ id: "lane-1", status: "running", currentToolDeadlineMs: Date.now() + 40 * 60_000 }]));
+		vi.advanceTimersByTime(60_000);
+		emit(taskChildUpdate("child-1", []));
+		vi.advanceTimersByTime(PHASE_WATCHDOG_LIMITS_MS["waiting-child"] - 1);
+		expect(monitor.abortKind()).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(monitor.abortKind()).toBe("stalled");
+		monitor.finish();
+	});
+
+	it("cancels a job poll that never returns at the tool deadline", () => {
+		vi.useFakeTimers();
+		const { monitor, emit } = createMonitor();
+		emit(event("tool_execution_start", { toolName: "job", toolCallId: "job-1", args: { poll: ["job-a"] } }));
+		vi.advanceTimersByTime(PHASE_WATCHDOG_LIMITS_MS["tool-running"] - 1);
+		expect(monitor.abortSignal.aborted).toBe(false);
+		vi.advanceTimersByTime(1);
+		expect(monitor.abortKind()).toBe("stalled");
+		monitor.finish();
+	});
+
+	it("names the stuck tool in the stall reason", () => {
+		vi.useFakeTimers();
+		const { monitor, emit } = createMonitor();
+		emit(event("tool_execution_start", { toolName: "read", toolCallId: "read-1", args: { path: "file.ts" } }));
+		vi.advanceTimersByTime(PHASE_WATCHDOG_LIMITS_MS["tool-running"]);
+		expect(monitor.abortKind()).toBe("stalled");
+		expect(monitor.resolveAbortReasonText()).toBe("Agent stalled after 1 no-progress interval(s) while running read");
 		monitor.finish();
 	});
 

@@ -477,6 +477,12 @@ export interface AgentProgress {
 	currentTool?: string;
 	currentToolArgs?: string;
 	currentToolStartMs?: number;
+	/**
+	 * Absolute ms by which the current bounded IRC wait must return, including transport slack. Set only
+	 * while such a wait runs; `Number.MAX_SAFE_INTEGER` marks an unbounded one. A parent `task` watch reads
+	 * it so a child's allowed wait is not cut short by the parent's no-progress window.
+	 */
+	currentToolDeadlineMs?: number;
 	recentTools: Array<{ tool: string; args: string; endMs: number }>;
 	recentOutput: string[];
 	toolCount: number;

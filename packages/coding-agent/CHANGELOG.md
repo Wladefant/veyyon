@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep a parent `task` alive while its child waits on an IRC wait, up to the child's own deadline. The overall run limit still applies ([Refs #1330](https://github.com/Wladefant/veyyon/issues/1330)).
+
 ## [1.12.5] - 2026-12-03
 
 ### Added
