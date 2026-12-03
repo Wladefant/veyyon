@@ -4261,7 +4261,7 @@ export class AgentSession {
 			this.#stopRetries.acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
 
 			await this.#retry.maybeRestoreFallbackPrimary(signal);
-			if (signal.aborted) return;
+			if (this.#promptGeneration !== generation) return;
 
 			// Validate model
 			if (!this.model) throw new Error(noModelSelectedMessage(this.#config.modelRegistry.getError()?.message));
