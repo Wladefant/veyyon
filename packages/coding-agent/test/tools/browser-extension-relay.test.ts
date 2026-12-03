@@ -468,10 +468,17 @@ describe("CDP over the extension RPC", () => {
 				}
 			}
 
-			deadlineMs = performance.now() - 1;
-			await expect(session.send("Runtime.evaluate", { expression: "1+1" })).rejects.toThrow(
-				"deadline expired before the CDP command was sent",
-			);
+			const now = spyOn(performance, "now").mockReturnValue(100);
+			try {
+				for (const offset of [-1, 0, 0.5]) {
+					deadlineMs = 100 + offset;
+					await expect(session.send("Runtime.evaluate", { expression: "1+1" })).rejects.toThrow(
+						"deadline expired before the CDP command was sent",
+					);
+				}
+			} finally {
+				now.mockRestore();
+			}
 			expect(ext.callsOf("chrome.debugger.sendCommand").filter(call => call.params[1] === "Runtime.evaluate"))
 				.toHaveLength(2);
 		} finally {

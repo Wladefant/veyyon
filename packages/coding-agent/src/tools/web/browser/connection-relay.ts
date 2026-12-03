@@ -16,11 +16,11 @@ const CLOSED = null;
 
 export const MAX_EXTENSION_CDP_TIMEOUT_MS = 120_000;
 
-/** Match Puppeteer's timer to the relay request. Null means the caller's budget is already spent. */
+/** Match Puppeteer's timer to the relay request. Null means no whole millisecond remains. */
 export function extensionCdpTimeout(timeoutMs?: number, deadlineMs?: number): number | undefined | null {
 	const explicit = timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : undefined;
-	const remaining = deadlineMs === undefined ? undefined : deadlineMs - performance.now();
-	if (remaining !== undefined && remaining <= 0) return null;
+	const remaining = deadlineMs === undefined ? undefined : Math.floor(deadlineMs - performance.now());
+	if (remaining !== undefined && remaining < 1) return null;
 	if (explicit === undefined && remaining === undefined) return undefined;
 	return Math.max(1, Math.min(MAX_EXTENSION_CDP_TIMEOUT_MS, explicit ?? Infinity, remaining ?? Infinity));
 }
