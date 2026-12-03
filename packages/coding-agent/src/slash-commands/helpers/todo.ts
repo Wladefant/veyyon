@@ -164,8 +164,8 @@ function reminderText(action: string, phases: TodoPhase[], removed: boolean): st
  */
 function commitTodos(port: TodoCommandPort, phases: TodoPhase[], action: string, removed = false): void {
 	port.session.setTodoPhases(phases);
-	port.showTodos?.(phases);
 	port.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases });
+	port.showTodos?.(phases);
 	const message = {
 		role: "developer" as const,
 		content: [{ type: "text" as const, text: reminderText(action, phases, removed) }],
@@ -358,11 +358,16 @@ export async function handleTodoAcp(
 	command: ParsedSlashCommand,
 	runtime: SlashCommandRuntime,
 ): Promise<SlashCommandResult> {
+	let changed: TodoPhase[] | undefined;
 	const outcome = await runTodoCommand(command.args, {
 		session: runtime.session,
 		agent: runtime.session.agent,
 		sessionManager: runtime.sessionManager,
+		showTodos: phases => {
+			changed = phases;
+		},
 	});
+	if (changed !== undefined) await runtime.notifyTodoChanged?.(changed);
 	await runtime.output(outcome.message);
 	return commandConsumed();
 }

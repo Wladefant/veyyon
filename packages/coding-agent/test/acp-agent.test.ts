@@ -58,6 +58,7 @@ import {
 	TTS_LOCAL_VOICE_OPTIONS,
 } from "@veyyon/coding-agent/speech/tts/models";
 import { CONFIGURED_THINKING_LEVELS, configuredThinkingLevelsForModel } from "@veyyon/coding-agent/thinking";
+import type { TodoPhase } from "@veyyon/coding-agent/tools/agent/todo";
 import { coldFieldsOf } from "@veyyon/kernel/session/session-cold-payloads";
 import type { SessionEntry } from "@veyyon/kernel/session/session-entries";
 import { STREAM_LOAD_THRESHOLD_BYTES } from "@veyyon/kernel/session/session-loader";
@@ -140,7 +141,7 @@ function makeAssistantMessage(text: string, thinking?: string) {
 class FakeAgentSession {
 	sessionManager: SessionManager;
 	sessionId: string;
-	agent: { sessionId: string; waitForIdle: () => Promise<void> };
+	agent: { sessionId: string; waitForIdle: () => Promise<void>; appendMessage: (message: AgentMessage) => void };
 	model: Model | undefined;
 	thinkingLevel: string | undefined;
 	customCommands: [] = [];
@@ -177,6 +178,7 @@ class FakeAgentSession {
 	waitForIdleCalls = 0;
 	waitForIdleBlocker: (() => Promise<void>) | undefined;
 	asyncJobDrain: ((options?: { timeoutMs?: number }) => Promise<boolean>) | undefined;
+	#todoPhases: TodoPhase[] = [];
 	#listeners = new Set<(event: AgentSessionEvent) => void>();
 
 	constructor(
@@ -187,6 +189,7 @@ class FakeAgentSession {
 		this.sessionId = this.sessionManager.getSessionId();
 		this.agent = {
 			sessionId: this.sessionId,
+			appendMessage: () => {},
 			waitForIdle: async () => {
 				await this.waitForIdle();
 			},
@@ -223,6 +226,14 @@ class FakeAgentSession {
 				} as AgentSessionEvent);
 			}
 		}
+	}
+
+	getTodoPhases(): TodoPhase[] {
+		return this.#todoPhases;
+	}
+
+	setTodoPhases(phases: TodoPhase[]): void {
+		this.#todoPhases = phases;
 	}
 
 	setSlashCommands(_commands: unknown[]): void {
@@ -2672,6 +2683,25 @@ describe("ACP agent", () => {
 		expect(harness.updates.map(update => update.update).filter(update => update.sessionUpdate === "plan")).toEqual([
 			{ sessionUpdate: "plan", entries: [] },
 		]);
+		expectAcpNotifications(harness.updates);
+		harness.abortController.abort();
+	});
+
+	it("publishes the new ACP plan when a slash command clears todos", async () => {
+		const harness = await createHarness();
+		const { sessionId } = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		const session = harness.findSession(sessionId)!;
+		session.setTodoPhases([{ name: "Work", tasks: [{ content: "Remove me", status: "pending" }] }]);
+
+		await harness.agent.prompt({
+			sessionId,
+			prompt: [{ type: "text", text: "/todo rm" }],
+		} as PromptRequest);
+
+		expect(harness.updates.map(update => update.update).filter(update => update.sessionUpdate === "plan")).toEqual([
+			{ sessionUpdate: "plan", entries: [] },
+		]);
+		expect(session.getTodoPhases()).toEqual([]);
 		expectAcpNotifications(harness.updates);
 		harness.abortController.abort();
 	});
