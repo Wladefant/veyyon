@@ -2929,13 +2929,16 @@ describe("AgentSession retry fallback", () => {
 			await delivery;
 			const modelDuringLookup = run.model?.id;
 			const inFlightDuringLookup = run.isStreaming;
+			const requestsDuringLookup = requests.length;
 			promptKey.resolve("anthropic-test-key");
 			await next;
 
 			expect(streamingAfterAbort).toBe(false);
 			expect(inFlightDuringLookup).toBe(true);
 			expect(modelDuringLookup).toBe(fallback);
-			expect(requests).toEqual([primary, primary, fallback, primary]);
+			expect(requestsDuringLookup).toBe(3);
+			// The aborted yield can be redelivered after the new prompt starts.
+			expect(requests.slice(0, 4)).toEqual([primary, primary, fallback, primary]);
 		});
 
 		it("probes primary once on cooldown expiry and falls back on 503 without replaying maxRetries", async () => {
