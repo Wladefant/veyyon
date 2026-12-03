@@ -436,8 +436,8 @@ describe("RemoteAuthCredentialStore SSE integration", () => {
 		let replayedFrames = 0;
 		let fullSnapshotsObserved = 0;
 		spyOn(client, "openSnapshotStream").mockImplementation(async function* (opts = {}) {
+			// Neither copy changes the constructor snapshot.
 			yield { kind: "snapshot" as const, ...initial.snapshot };
-			// No-progress full replay must not trigger a second full-snapshot callback.
 			yield { kind: "snapshot" as const, ...initial.snapshot };
 			connected.resolve();
 			yield {
@@ -479,12 +479,13 @@ describe("RemoteAuthCredentialStore SSE integration", () => {
 		await connected.promise;
 		await waitUntil(() => remote!.snapshot.credentials.some(entry => entry.id === additional.id));
 		expect(remote.snapshot.credentials.map(entry => entry.id)).toContain(additional.id);
-		expect(fullSnapshotsObserved).toBe(1);
+		expect(fullSnapshotsObserved).toBe(0);
 		await waitUntil(() => replayedFrames >= 5);
 		expect(storage!.disableCredentialById(original.id, "synthetic peer revocation behind replay")).toBe(true);
 		// Only the production idle verifier can discover the canonical broker
 		// state; no explicit refreshSnapshot() or fresh SSE event is allowed.
 		await waitUntil(() => remote!.snapshot.credentials.length === 0);
+		expect(fullSnapshotsObserved).toBe(1); // The canonical revocation is accepted.
 		expect(remote.listAuthCredentials()).toEqual([]);
 		const canonical = await peer.fetchSnapshot();
 		if (canonical.status !== 200) throw new Error("expected authoritative broker snapshot");

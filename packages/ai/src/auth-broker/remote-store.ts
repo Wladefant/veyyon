@@ -530,11 +530,16 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		// A faulty proxy may return 304 or an unchanged 200 immediately instead
 		// of holding the requested long-poll. Pace only the unused wait window,
 		// capped by the monotonic canonical-GET deadline.
-		const remainingPollMs = BACKGROUND_WAIT_MS - (performance.now() - pollStartedAt);
-		const remainingVerifyMs =
-			this.#snapshotStreamVerifyIntervalMs - (performance.now() - this.#snapshotReceivedMonotonicAt);
-		const paceMs = Math.min(remainingPollMs, remainingVerifyMs);
-		if (paceMs > 0) await scheduler.wait(paceMs, { signal: this.#backgroundAbort.signal });
+		const paceUntil = Math.min(
+			pollStartedAt + BACKGROUND_WAIT_MS,
+			this.#snapshotReceivedMonotonicAt + this.#snapshotStreamVerifyIntervalMs,
+		);
+		// A timer can wake before a fractional monotonic deadline.
+		for (;;) {
+			const remaining = paceUntil - performance.now();
+			if (remaining <= 0) break;
+			await scheduler.wait(Math.ceil(remaining), { signal: this.#backgroundAbort.signal });
+		}
 	}
 
 	/**
