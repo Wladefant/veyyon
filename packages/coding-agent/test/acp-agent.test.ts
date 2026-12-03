@@ -1851,6 +1851,8 @@ describe("ACP agent", () => {
 			const completion = toolUpdates.find(
 				update => update.sessionUpdate === "tool_call_update" && update.status === "completed",
 			);
+			if (!start || !completion)
+				throw new Error("Expected both start and completion updates for the replayed tool call");
 			expect(start).toEqual(
 				expect.objectContaining({
 					sessionUpdate: "tool_call",
