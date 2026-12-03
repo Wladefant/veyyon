@@ -27,6 +27,7 @@ import { FileSessionStorage } from "@veyyon/kernel/session/session-storage";
 import { releaseEmbeddedModulePages } from "@veyyon/natives";
 import {
 	$env,
+	compareSemver,
 	errorMessage,
 	getActiveProfileOrDefault,
 	getLogPath,
@@ -145,7 +146,7 @@ export async function checkForNewVersion(currentVersion: string): Promise<Releas
 	}
 	try {
 		const release = await getLatestRelease(STARTUP_VERSION_CHECK_TIMEOUT_MS);
-		return release.version !== currentVersion ? release : undefined;
+		return compareSemver(release.version, currentVersion) > 0 ? release : undefined;
 	} catch (error) {
 		// Not reachable, rate-limited, or offline. None of that should interrupt a launch,
 		// but none of it is allowed to vanish either.

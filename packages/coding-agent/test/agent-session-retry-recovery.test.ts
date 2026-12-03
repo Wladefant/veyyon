@@ -148,10 +148,13 @@ interface RetryFixture {
 
 /**
  * A RetryRuntime with the real retry settings and settlement logic. No model is active, so no
- * fallback chain or provider is consulted. `continuationScheduler`, when given, handles each
- * continuation in place of the fixture's record of it.
+ * fallback chain is consulted. `continuationScheduler`, when given, handles each continuation
+ * after the fixture records it.
  */
-function createRetryFixture(continuationScheduler?: (options: ScheduledAgentContinueOptions) => void): RetryFixture {
+function createRetryFixture(
+	modelRegistry: ModelRegistry,
+	continuationScheduler?: (options: ScheduledAgentContinueOptions) => void,
+): RetryFixture {
 	const messages: AgentMessage[] = [];
 	const events: AgentSessionEvent[] = [];
 	const scheduled: ScheduledAgentContinueOptions[] = [];
@@ -163,7 +166,7 @@ function createRetryFixture(continuationScheduler?: (options: ScheduledAgentCont
 			"retry.maxDelayMs": 100,
 			"retry.maxRetries": 3,
 		}),
-		modelRegistry: undefined,
+		modelRegistry,
 		model: undefined,
 		thinkingLevel: undefined,
 		sessionId: "retry-fixture",
@@ -470,7 +473,7 @@ describe("AgentSession retry recovery", () => {
 			postCompactionNudges: () => [],
 			promptWith: async () => {},
 		});
-		const fixture = createRetryFixture(options => continuations.scheduleContinue(options));
+		const fixture = createRetryFixture(modelRegistry, options => continuations.scheduleContinue(options));
 		const message = assistantMessage({ stopReason: "error", errorMessage: RETRIABLE_SERVER_ERROR });
 		expect(await fixture.runtime.recoverFailedTurn(message)).toBe(true);
 		const gate = fixture.runtime.gate;
@@ -491,7 +494,7 @@ describe("AgentSession retry recovery", () => {
 	});
 
 	it("keeps a newer retry gate when an older continuation is skipped after it was created", async () => {
-		const fixture = createRetryFixture();
+		const fixture = createRetryFixture(modelRegistry);
 		const message = assistantMessage({ stopReason: "error", errorMessage: RETRIABLE_SERVER_ERROR });
 		expect(await fixture.runtime.recoverFailedTurn(message)).toBe(true);
 		const staleSkip = fixture.scheduled.at(-1)?.onSkip;

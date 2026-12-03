@@ -25,6 +25,23 @@
       "components": ["browser", "extension-relay"],
       "docs": ["docs/tools/browser.md"]
     },
+    "app-release-updater": {
+      "name": "App release updater",
+      "description": "Check the fork release and offer only a version newer than the running build.",
+      "entry_files": [
+        "packages/coding-agent/src/cli/update-cli.ts",
+        "packages/coding-agent/src/main.ts"
+      ],
+      "tests": [
+        "packages/coding-agent/test/a-later-published-release-is-the-newer-one.test.ts",
+        "packages/coding-agent/test/update-cli.test.ts"
+      ],
+      "owning_issue": "https://github.com/Wladefant/veyyon/issues/736",
+      "risk": "medium",
+      "components": ["coding-agent", "updater"],
+      "cli_command": "veyyon update --check",
+      "docs": ["docs/handbook/src/using/install.md"]
+    },
     "stats-range-aggregates": {
       "name": "Stats range aggregates",
       "description": "Count and rank usage within the selected time range without scanning older messages for the model and folder totals.",

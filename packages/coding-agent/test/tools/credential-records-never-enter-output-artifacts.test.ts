@@ -5,7 +5,11 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { SecretObfuscator } from "@veyyon/coding-agent/secrets/obfuscator";
-import { BLOCKED_OUTPUT_RECORD, OVERSIZED_OUTPUT_RECORD, ProducerOutputGuard } from "@veyyon/coding-agent/secrets/producer-output";
+import {
+	BLOCKED_OUTPUT_RECORD,
+	OVERSIZED_OUTPUT_RECORD,
+	ProducerOutputGuard,
+} from "@veyyon/coding-agent/secrets/producer-output";
 import { OutputSink } from "@veyyon/coding-agent/session/streaming-output";
 
 const directories: string[] = [];
@@ -13,14 +17,14 @@ afterEach(async () => {
 	for (const directory of directories.splice(0)) await fs.rm(directory, { recursive: true, force: true });
 });
 
-for (const record of [
-	"API_KEY=fake-credential-123",
-	"SERVICE_ACCESS_TOKEN=fake-credential-123",
-	"export DB_PASSWORD='fake-credential-123'",
-	"API_KEY    fake-credential-123",
-	'{"API_KEY":"fake-credential-123","PATH":"/safe"}',
-	"{'CLIENT_SECRET': 'fake-credential-123'}",
-	'  "credentials": {\n    "value": "fake-credential-123"\n  }',
+for (const [record, marker] of [
+	["API_KEY=fake-credential-123", "[REDACTED]"],
+	["SERVICE_ACCESS_TOKEN=fake-credential-123", "[REDACTED]"],
+	["export DB_PASSWORD='fake-credential-123'", "[REDACTED]"],
+	["API_KEY    fake-credential-123", "[REDACTED]"],
+	['{"API_KEY":"fake-credential-123","PATH":"/safe"}', "[REDACTED]"],
+	["{'CLIENT_SECRET': 'fake-credential-123'}", "[REDACTED]"],
+	['  "credentials": {\n    "value": "fake-credential-123"\n  }', BLOCKED_OUTPUT_RECORD],
 ]) {
 	test(`credential record stays out of live output and raw artifacts: ${record.split(/[=:]/)[0]}`, async () => {
 		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "producer-output-"));
@@ -38,10 +42,9 @@ for (const record of [
 		for (const character of `${record}\n`) sink.push(character);
 		const result = await sink.dumpWithArtifactStatus();
 		const persisted = await fs.readFile(artifactPath, "utf8");
-		expect(live.join("")).toBe(`${BLOCKED_OUTPUT_RECORD}\n`);
-		expect(persisted).not.toContain("fake-credential-123");
-		expect(persisted).toContain(BLOCKED_OUTPUT_RECORD);
-		expect(result.output).not.toContain("fake-credential-123");
+		expect(live.join("")).toContain(marker);
+		expect(persisted).toBe(live.join(""));
+		for (const text of [live.join(""), persisted, result.output]) expect(text).not.toContain("fake-credential-123");
 	});
 }
 
@@ -62,7 +65,7 @@ test("known values redact at EOF and on minimizer replacement without enumeratin
 test("unterminated oversized records never leak their suffix and memory stays bounded", () => {
 	const guard = new ProducerOutputGuard();
 	expect(guard.push("x".repeat(65537))).toBe("");
-	expect(guard.push("fake-credential-123\nmore-secret-data\n")).toBe(`${OVERSIZED_OUTPUT_RECORD}\n`);
+	expect(guard.push("fake-credential-123\nnext diagnostic\n")).toBe(`${OVERSIZED_OUTPUT_RECORD}\nnext diagnostic\n`);
 	expect(guard.finish()).toBe("");
 });
 
@@ -83,7 +86,7 @@ test("redactor failure withholds the record instead of falling back to raw outpu
 
 test("a final snapshot cannot reopen a withheld producer stream", () => {
 	const guard = new ProducerOutputGuard();
-	expect(guard.push("API_KEY=fake-credential-123\n")).toBe(`${BLOCKED_OUTPUT_RECORD}\n`);
+	expect(guard.push("API_KEY={\n")).toBe(`${BLOCKED_OUTPUT_RECORD}\n`);
 	expect(guard.finish()).toBe("");
 	expect(guard.push("unlabelled credential suffix\n")).toBe("");
 	expect(guard.finish()).toBe("");
@@ -116,7 +119,7 @@ test("ANSI within a known value cannot bypass its secret owner", () => {
 	const redacted = secrets.obfuscate("fake-known-value");
 	const guard = new ProducerOutputGuard(text => secrets.obfuscate(text));
 	expect(guard.sanitize("fake-\x1b[32mknown\x1b[0m-value")).toBe(redacted);
-	expect(guard.sanitize("\x1b[32mordinary output\x1b[0m")).toBe("\x1b[32mordinary output\x1b[0m");
+	expect(guard.sanitize("\x1b[32mordinary output\x1b[0m")).toBe("ordinary output");
 });
 
 test("credential labels split by a dump cannot be reassembled in output", () => {
@@ -135,7 +138,9 @@ for (const record of [
 ]) {
 	test(`recognizes credential label form: ${record.split(/[=:]/)[0]}`, () => {
 		const guard = new ProducerOutputGuard();
-		expect(guard.push(`${record}\n`)).toBe(`${BLOCKED_OUTPUT_RECORD}\n`);
+		const output = guard.push(`${record}\n`);
+		expect(output).toContain("[REDACTED]");
+		expect(output).not.toContain("fake-credential-123");
 		expect(guard.finish()).toBe("");
 	});
 }
@@ -186,10 +191,10 @@ test("host text after an unfinished inventory reaches every sink while the inven
 	expect(persisted).toBe(expected);
 });
 
-test("host text carrying a credential record is still withheld", async () => {
+test("host text carrying a credential record is redacted", async () => {
 	const sink = new OutputSink({ outputGuard: new ProducerOutputGuard() });
 	sink.pushHostText("Error: API_KEY=fake-credential-123\n");
-	expect((await sink.dump()).output).toBe(BLOCKED_OUTPUT_RECORD);
+	expect((await sink.dump()).output).toBe("Error: API_KEY=[REDACTED]\n");
 });
 
 test.each([

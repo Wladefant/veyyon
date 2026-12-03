@@ -46,7 +46,7 @@ if "__veyyon_prelude_loaded__" not in globals():
         """Get/set environment variables."""
         if key is None:
             items = dict(sorted(os.environ.items()))
-            _emit_status("env", count=len(items), keys=list(items.keys())[:20])
+            _emit_status("env", count=len(items))
             return items
         if value is not None:
             os.environ[key] = value

@@ -234,6 +234,8 @@ maintenance, unrelated to cutting one.
 
 Release order is publication order. A version string such as `0.0.1` or `1.4.0` is a label. Release B is newer than release A if and only if B was published after A. No tool sorts changelog sections by version number. Changelog document order preserves publication order, with `## [Unreleased]` first and released sections newest first.
 
+The fork's updater uses semantic version precedence to protect installed builds from downgrades. The latest published release can be behind a local build. In that case, startup checks and `veyyon update` leave the install alone, even with `--force`. Release lists and rollback still use publication order.
+
 ## What a release produces
 
 Three surfaces, and all three are required.

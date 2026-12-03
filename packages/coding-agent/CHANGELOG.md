@@ -9,6 +9,7 @@
 ### Fixed
 
 - Honor caller deadlines for Chrome extension relay commands instead of always waiting up to 30 seconds ([Refs #680](https://github.com/Wladefant/veyyon/issues/680)).
+- Stop update checks and installs from offering an older release as an upgrade ([Refs #736](https://github.com/Wladefant/veyyon/issues/736)).
 - Keep ACP checklists in sync with `/todo` edits and restored sessions. Reminders no longer hide completed items.
 - Restore the expected confirmation text for `/todo pending` and `/todo reset`.
 - Replay compacted assistant messages and tool results in ACP without warming their stored payloads ([Refs #1019](https://github.com/Wladefant/veyyon/issues/1019)).
@@ -24,6 +25,7 @@
 - Emit one `[image omitted: provider image limit]` marker per affected message when the provider image cap drops images from a mixed message, while preserving existing `no-vision` and `images.blockImages` behavior ([Refs #1323](https://github.com/Wladefant/veyyon/issues/1323)).
 - Keep a replacement agent registered when an older session closes. Let other agents park while the replacement waits for that close ([Refs #1192](https://github.com/Wladefant/veyyon/pull/1192)).
 - Return the shared per-server teardown promise directly from `MCPManager.disconnectServer` so concurrent callers join the active disconnect ([Refs #893](https://github.com/Wladefant/veyyon/issues/893)).
+- Reject mixed JSON-RPC method-and-response envelopes on MCP Streamable HTTP SSE streams without invoking request or notification handlers ([Refs #927](https://github.com/Wladefant/veyyon/issues/927)).
 
 - Send workflow run, job, and log requests to the run URL's host even when a matching bare repository is supplied ([#1345](https://github.com/Wladefant/veyyon/pull/1345)).
 ### Added

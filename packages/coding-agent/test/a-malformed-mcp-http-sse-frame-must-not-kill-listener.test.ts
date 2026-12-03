@@ -7,7 +7,7 @@ type SSEFrame = unknown;
 
 async function bounded<T>(promise: Promise<T>, phase: string): Promise<T> {
 	const deadline = Promise.withResolvers<never>();
-	const timer = setTimeout(() => deadline.reject(new Error("Timed out waiting for " + phase)), 4_000);
+	const timer = setTimeout(() => deadline.reject(new Error(`Timed out waiting for ${phase}`)), 4_000);
 	try {
 		return await Promise.race([promise, deadline.promise]);
 	} finally {
@@ -23,7 +23,7 @@ async function withLiveSSE<T>(
 	let liveSSE: ServerResponse | null = null;
 	const sendFrame = (frame: SSEFrame): void => {
 		if (!liveSSE || liveSSE.destroyed) throw new Error("Disposable GET SSE connection is not open");
-		liveSSE.write("data: " + JSON.stringify(frame) + "\n\n");
+		liveSSE.write(`data: ${JSON.stringify(frame)}\n\n`);
 	};
 	const server: Server = createServer((request, response) => {
 		if (request.method !== "GET" || request.url !== "/mcp") {
@@ -56,7 +56,7 @@ async function withLiveSSE<T>(
 	}
 	const transport = new HttpTransport({
 		type: "http",
-		url: "http://127.0.0.1:" + address.port + "/mcp",
+		url: `http://127.0.0.1:${address.port}/mcp`,
 		timeout: 1_500,
 	});
 	try {
@@ -339,25 +339,29 @@ describe("MCP persistent HTTP SSE frame validation", () => {
 	// Oversized valid requests cannot disappear while the connection remains
 	// healthy. Closing with a static error accounts for the rejected batch
 	// without starting one callback or response POST for every request.
-	it.each([257, 300])("fails the transport for an oversized batch of %i valid requests", async count => {
-		await withLiveSSE([], async (transport, sendFrame) => {
-			const closed = Promise.withResolvers<void>();
-			const errors: string[] = [];
-			let requests = 0;
-			transport.onClose = closed.resolve;
-			transport.onError = error => errors.push(error.message);
-			transport.onRequest = async () => {
-				requests++;
-				return { roots: [] };
-			};
-			await bounded(transport.startSSEListener(), "oversized request fixture GET");
-			sendFrame(Array.from({ length: count }, (_, id) => ({ jsonrpc: "2.0", id, method: "roots/list" })));
-			await bounded(closed.promise, "explicit oversized batch transport failure");
-			expect(errors).toEqual(["MCP HTTP SSE batch exceeds the 256-member limit"]);
-			expect(transport.connected).toBe(false);
-			expect(requests).toBe(0);
-		});
-	}, 15_000);
+	it.each([257, 300])(
+		"fails the transport for an oversized batch of %i valid requests",
+		async count => {
+			await withLiveSSE([], async (transport, sendFrame) => {
+				const closed = Promise.withResolvers<void>();
+				const errors: string[] = [];
+				let requests = 0;
+				transport.onClose = closed.resolve;
+				transport.onError = error => errors.push(error.message);
+				transport.onRequest = async () => {
+					requests++;
+					return { roots: [] };
+				};
+				await bounded(transport.startSSEListener(), "oversized request fixture GET");
+				sendFrame(Array.from({ length: count }, (_, id) => ({ jsonrpc: "2.0", id, method: "roots/list" })));
+				await bounded(closed.promise, "explicit oversized batch transport failure");
+				expect(errors).toEqual(["MCP HTTP SSE batch exceeds the 256-member limit"]);
+				expect(transport.connected).toBe(false);
+				expect(requests).toBe(0);
+			});
+		},
+		15_000,
+	);
 
 	// A legal-size frame retains its valid sibling and the next event.
 
@@ -371,10 +375,7 @@ describe("MCP persistent HTTP SSE frame validation", () => {
 		const warnSpy = spyOn(logger, "warn").mockImplementation(message => warnings.push(String(message)));
 		try {
 			await withLiveSSE(
-				[
-					[...Array.from({ length: 255 }, () => null), notification("at-limit")],
-					notification("later"),
-				],
+				[[...Array.from({ length: 255 }, () => null), notification("at-limit")], notification("later")],
 				async transport => {
 					const received: string[] = [];
 					const next = Promise.withResolvers<void>();
@@ -397,5 +398,187 @@ describe("MCP persistent HTTP SSE frame validation", () => {
 		expect(warnings.filter(message => message === "Skipping invalid MCP HTTP SSE batch member")).toEqual([
 			"Skipping invalid MCP HTTP SSE batch member",
 		]);
+	}, 15_000);
+
+	// A JSON-RPC 2.0 frame cannot carry both a `method` and a `result`/`error`
+	// response arm. Reject mixed envelopes before any request, notification, or
+	// response POST runs, while keeping ordinary responses harmless and
+	// preserving valid server requests and later events.
+	it("rejects mixed method-and-response SSE envelopes without invoking callbacks or response POSTs", async () => {
+		const mixedFrames: SSEFrame[] = [
+			{
+				jsonrpc: "2.0",
+				id: 71,
+				method: "roots/list",
+				params: { marker: "mixed-req-result" },
+				result: { secret: "leak-1" },
+			},
+			{
+				jsonrpc: "2.0",
+				id: 72,
+				method: "roots/list",
+				params: { marker: "mixed-req-error" },
+				error: { code: -32000, message: "leak-2" },
+			},
+			{
+				jsonrpc: "2.0",
+				method: "notifications/tools/list_changed",
+				params: { marker: "mixed-notif-result" },
+				result: { secret: "leak-3" },
+			},
+			{
+				jsonrpc: "2.0",
+				method: "notifications/tools/list_changed",
+				params: { marker: "mixed-notif-error" },
+				error: { code: -32000, message: "leak-4" },
+			},
+			[
+				{
+					jsonrpc: "2.0",
+					id: 73,
+					method: "roots/list",
+					params: { marker: "batch-mixed-req" },
+					result: { secret: "leak-5" },
+				},
+				{
+					jsonrpc: "2.0",
+					method: "notifications/tools/list_changed",
+					params: { marker: "batch-mixed-notif" },
+					error: { code: -32000, message: "leak-6" },
+				},
+				{ jsonrpc: "2.0", method: "notifications/tools/list_changed", params: { source: "batch-valid" } },
+				{ jsonrpc: "2.0", id: 74, method: "roots/list", params: { source: "batch-valid-req" } },
+			],
+			{ jsonrpc: "2.0", id: 75, result: { ok: true } },
+			{ jsonrpc: "2.0", id: 76, method: "roots/list", params: { source: "later-valid-req" } },
+			{ jsonrpc: "2.0", method: "notifications/tools/list_changed", params: { source: "after-mixed" } },
+		];
+		const warnings: Array<{ message: string; meta: string }> = [];
+		const warnSpy = spyOn(logger, "warn").mockImplementation((message, meta) => {
+			warnings.push({ message: String(message), meta: meta === undefined ? "" : JSON.stringify(meta) });
+		});
+		const postedReplies: Array<{ jsonrpc?: unknown; id?: unknown; result?: unknown; error?: unknown }> = [];
+		const expectedPostsDone = Promise.withResolvers<void>();
+		try {
+			await withLiveSSE(
+				mixedFrames,
+				async transport => {
+					const requests: Array<{ method: string; params: unknown }> = [];
+					const notifications: Array<{ method: string; params: unknown }> = [];
+					const errors: string[] = [];
+					const afterMixed = Promise.withResolvers<void>();
+					transport.onError = error => errors.push(error.message);
+					transport.onRequest = async (method, params) => {
+						requests.push({ method, params });
+						return { roots: [] };
+					};
+					transport.onNotification = (method, params) => {
+						notifications.push({ method, params });
+						if (
+							typeof params === "object" &&
+							params !== null &&
+							"source" in params &&
+							params.source === "after-mixed"
+						) {
+							afterMixed.resolve();
+						}
+					};
+					await bounded(transport.startSSEListener(), "mixed-envelope SSE GET connection");
+					await bounded(afterMixed.promise, "valid notification after mixed envelopes");
+					await bounded(expectedPostsDone.promise, "correlated valid request response POSTs");
+					expect(requests).toEqual([
+						{ method: "roots/list", params: { source: "batch-valid-req" } },
+						{ method: "roots/list", params: { source: "later-valid-req" } },
+					]);
+					expect(notifications).toEqual([
+						{ method: "notifications/tools/list_changed", params: { source: "batch-valid" } },
+						{ method: "notifications/tools/list_changed", params: { source: "after-mixed" } },
+					]);
+					expect([...postedReplies].sort((a, b) => Number(a.id) - Number(b.id))).toEqual([
+						{ jsonrpc: "2.0", id: 74, result: { roots: [] } },
+						{ jsonrpc: "2.0", id: 76, result: { roots: [] } },
+					]);
+					expect(errors).toEqual([]);
+				},
+				(request, response) => {
+					let body = "";
+					request.setEncoding("utf8");
+					request.on("data", chunk => {
+						body += chunk;
+					});
+					request.on("end", () => {
+						postedReplies.push(
+							JSON.parse(body) as { jsonrpc?: unknown; id?: unknown; result?: unknown; error?: unknown },
+						);
+						response.writeHead(202).end();
+						if (postedReplies.length >= 2) expectedPostsDone.resolve();
+					});
+				},
+			);
+		} finally {
+			warnSpy.mockRestore();
+		}
+		expect(warnings.filter(entry => entry.message === "Skipping invalid MCP HTTP SSE batch member")).toHaveLength(5);
+		for (const entry of warnings) {
+			for (const secret of ["leak-", "mixed-req-", "mixed-notif-", "batch-mixed-"]) {
+				expect(entry.message).not.toContain(secret);
+				expect(entry.meta).not.toContain(secret);
+			}
+		}
+	}, 15_000);
+
+	it("rejects mixed method-and-response frames piggybacked on a POST SSE response stream", async () => {
+		const warnings: string[] = [];
+		const warnSpy = spyOn(logger, "warn").mockImplementation(message => {
+			warnings.push(String(message));
+		});
+		try {
+			await withLiveSSE(
+				[],
+				async transport => {
+					const requests: Array<{ method: string; params: unknown }> = [];
+					transport.onRequest = async (method, params) => {
+						requests.push({ method, params });
+						return { roots: [] };
+					};
+					const result = await bounded(transport.request("tools/list"), "POST SSE response with mixed frame");
+					expect(result).toEqual({ tools: [] });
+					expect(requests).toEqual([]);
+				},
+				(request, response) => {
+					let body = "";
+					request.setEncoding("utf8");
+					request.on("data", chunk => {
+						body += chunk;
+					});
+					request.on("end", () => {
+						const parsed: unknown = JSON.parse(body);
+						if (typeof parsed !== "object" || parsed === null || !("method" in parsed) || !("id" in parsed)) {
+							response.writeHead(202).end();
+							return;
+						}
+						response.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+						response.write(
+							"data: " +
+								JSON.stringify({
+									jsonrpc: "2.0",
+									id: 777,
+									method: "roots/list",
+									params: { marker: "post-mixed" },
+									result: { secret: "post-leak" },
+								}) +
+								"\n\n",
+						);
+						response.write(
+							`data: ${JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: { tools: [] } })}\n\n`,
+						);
+						response.end();
+					});
+				},
+			);
+		} finally {
+			warnSpy.mockRestore();
+		}
+		expect(warnings).toContain("Skipping invalid MCP HTTP SSE stream frame");
 	}, 15_000);
 });
