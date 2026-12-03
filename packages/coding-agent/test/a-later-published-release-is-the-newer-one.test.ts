@@ -1,20 +1,8 @@
 /**
- * Releases are ordered by publication date, not semantic version numbers.
- *
- * WHY THIS EXISTS. Releases were previously ordered by comparing semver strings
- * numerically. A project resetting its version line (for example cutting v0.0.1
- * after v1.4.0) caused update checks, auto-update, update dispatch, release listing,
- * and rollback row construction to judge the new release as "older" than the running
- * build, refusing updates and mis-ranking rollback rows.
- *
- * THE CLASS: every surface deciding whether a release is newer, latest, previous,
- * or where you stand in release history must compare publication timestamps rather
- * than version numbers. Version strings are labels.
- *
- * WHAT THIS DOES NOT CATCH: non-product scripts or third-party package managers
- * that independently sort semver numbers.
+ * Update checks and installs must not downgrade the running fork. The release
+ * catalog and rollback picker still show publication order, not version order.
  */
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -34,6 +22,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
 	globalThis.fetch = realFetch;
+	vi.restoreAllMocks();
 	if (tempDir) {
 		await fs.rm(tempDir, { recursive: true, force: true });
 		tempDir = "";
@@ -49,12 +38,10 @@ function stubGithubRedirect(version: string): void {
 }
 
 describe("startup update check: checkForNewVersion", () => {
-	it("offers 0.0.1 as an update when running 1.4.0", async () => {
-		stubGithubRedirect("0.0.1");
+	it("does not offer published 1.8.5 when running 1.12.4", async () => {
+		stubGithubRedirect("1.8.5");
 
-		const release = await checkForNewVersion("1.4.0");
-
-		expect(release).toEqual({ tag: "v0.0.1", version: "0.0.1" });
+		expect(await checkForNewVersion("1.12.4")).toBeUndefined();
 	});
 	it("offers the published release when running a local-tagged version", async () => {
 		stubGithubRedirect("1.6.4");
@@ -81,11 +68,11 @@ describe("startup update check: checkForNewVersion", () => {
 });
 
 describe("auto-update: runAutoUpdate", () => {
-	it("attempts update when latest release is 0.0.1 over running 1.4.0", async () => {
+	it("does not install published 1.8.5 over running 1.12.4", async () => {
 		const installed: string[] = [];
 		const outcome = await runAutoUpdate(
-			"1.4.0",
-			{ tag: "v0.0.1", version: "0.0.1" },
+			"1.12.4",
+			{ tag: "v1.8.5", version: "1.8.5" },
 			path.join(tempDir, "auto-update.json"),
 			() => "binary",
 			async version => {
@@ -94,8 +81,8 @@ describe("auto-update: runAutoUpdate", () => {
 			},
 		);
 
-		expect(outcome.status).toBe("updated");
-		expect(installed).toEqual(["0.0.1"]);
+		expect(outcome.status).toBe("up-to-date");
+		expect(installed).toEqual([]);
 	});
 
 	it("returns up-to-date when latest release is equal to running version", async () => {
@@ -117,7 +104,12 @@ describe("auto-update: runAutoUpdate", () => {
 });
 
 describe("update command: runUpdateCommand", () => {
-	it("installs 0.0.1 when latest release is 0.0.1 and running version is not 0.0.1", async () => {
+	it.each([
+		{ force: false, check: true },
+		{ force: true, check: true },
+		{ force: false, check: false },
+		{ force: true, check: false },
+	])("neither advertises nor installs a downgrade (%j)", async opts => {
 		const logs: string[] = [];
 		spyOn(console, "log").mockImplementation((...args: unknown[]) => {
 			logs.push(args.map(String).join(" "));
@@ -125,13 +117,13 @@ describe("update command: runUpdateCommand", () => {
 		stubGithubRedirect("0.0.1");
 		const installed: string[] = [];
 
-		await runUpdateCommand({ force: false, check: false }, async version => {
+		await runUpdateCommand(opts, async version => {
 			installed.push(version);
 		});
 
-		// When VERSION is 1.4.0 and latest is 0.0.1, it announces new version and installs
-		expect(installed).toEqual(["0.0.1"]);
-		expect(logs.join("\n")).toContain("New version available: 0.0.1");
+		expect(installed).toEqual([]);
+		expect(logs.join("\n")).toContain("Latest published release: 0.0.1 (older than the installed version)");
+		expect(logs.join("\n")).not.toContain("New version available");
 	});
 });
 
