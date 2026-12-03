@@ -2882,7 +2882,7 @@ describe("AgentSession retry fallback", () => {
 			expect(requests).toEqual([primary, primary, fallback, primary]);
 		});
 
-		it("keeps a new prompt in flight after an aborted idle yield finishes credential lookup", async () => {
+		it.each([false, true])("isolates new turns after an idle yield abort (throws: %p)", async abortThrows => {
 			const { prompt, primary, fallback, requests, advance, run } = setup((isPrimary, call) =>
 				isPrimary && call <= 2 ? "503 Service Unavailable" : undefined,
 			);
@@ -2915,7 +2915,13 @@ describe("AgentSession retry fallback", () => {
 			run.yieldQueue.enqueue("recovery-test", "Deliver the background result");
 			const delivery = run.yieldQueue.flush("idle");
 			await yieldLookup.promise;
-			await run.abort();
+			if (abortThrows) {
+				vi.spyOn(run.agent, "waitForIdle").mockRejectedValueOnce(new Error("Idle cleanup failed"));
+				await expect(run.abort()).rejects.toThrow("Idle cleanup failed");
+			} else {
+				await run.abort();
+			}
+			const streamingAfterAbort = run.isStreaming;
 
 			const next = prompt("Start a new prompt after abort");
 			await promptLookup.promise;
@@ -2926,6 +2932,7 @@ describe("AgentSession retry fallback", () => {
 			promptKey.resolve("anthropic-test-key");
 			await next;
 
+			expect(streamingAfterAbort).toBe(false);
 			expect(inFlightDuringLookup).toBe(true);
 			expect(modelDuringLookup).toBe(fallback);
 			expect(requests).toEqual([primary, primary, fallback, primary]);
@@ -2950,6 +2957,32 @@ describe("AgentSession retry fallback", () => {
 			advance(1);
 			await prompt("Restore primary at the next five-minute boundary");
 			expect(requests).toEqual([primary, primary, primary, fallback, primary, fallback, fallback, primary]);
+		});
+
+		it("keeps the one-shot probe armed when the user aborts before the primary request", async () => {
+			const { prompt, primary, fallback, requests, advance, run } = setup((isPrimary, call) =>
+				isPrimary && call <= 5 ? "503 Service Unavailable" : undefined,
+			);
+			await prompt("Trigger a fallback");
+			advance(300_000);
+
+			const lookupStarted = Promise.withResolvers<void>();
+			const key = Promise.withResolvers<string>();
+			vi.spyOn(modelRegistry, "getApiKey")
+				.mockResolvedValueOnce("anthropic-test-key")
+				.mockImplementationOnce(() => {
+					lookupStarted.resolve();
+					return key.promise;
+				});
+			const cancelled = run.prompt("Start recovery");
+			await lookupStarted.promise;
+			await run.abort();
+			key.resolve("anthropic-test-key");
+			await cancelled;
+
+			expect(requests).toEqual([primary, primary, fallback]);
+			await prompt("Probe after the abort");
+			expect(requests).toEqual([primary, primary, fallback, primary, fallback]);
 		});
 
 		it.each([
