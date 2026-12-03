@@ -498,6 +498,8 @@ When the active model keeps failing (429s, quota walls, provider outages) and `r
 
 On a transient provider outage, the primary uses its configured retry budget for up to 60 seconds before the session consults the chain. Quota failures, authentication failures, and malformed function calls bypass this wait.
 
+The first idle turn after cooldown tries the primary once. If the outage continues, the session consults the chain without repeating the initial outage retries. An explicit `/model` selection cancels the return to the old primary. Use an exact model key with `[]` to override a provider wildcard without allowing any fallback for that model.
+
 ### Tools and approvals
 
 ```yaml

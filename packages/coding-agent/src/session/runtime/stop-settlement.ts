@@ -192,7 +192,7 @@ export class StopSettlement {
 					continuationScheduled: compactionResult.continuationScheduled,
 					automaticContinuationBlocked: compactionResult.automaticContinuationBlocked === true,
 				});
-				host.retry.resolve();
+				host.retry.resolve(msg.stopReason);
 				return;
 			}
 		}
@@ -208,7 +208,7 @@ export class StopSettlement {
 		if (isProviderRefusalMessage(msg)) {
 			host.dropFromActiveContext(msg);
 		}
-		host.retry.resolve();
+		host.retry.resolve(msg.stopReason);
 
 		if (!compactionResult) {
 			route("bottom-checkCompaction");

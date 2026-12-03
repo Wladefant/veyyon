@@ -73,6 +73,7 @@ export class RetryFallback {
 	readonly #session: RetryFallbackSession;
 	readonly #host: RetryFallbackHost;
 	#activeFallback: ActiveRetryFallbackState | undefined = undefined;
+	#primaryProbeModel: Model | undefined;
 	#sessionCooldowns = new Map<string, number>();
 
 	constructor(session: RetryFallbackSession, host: RetryFallbackHost) {
@@ -83,6 +84,14 @@ export class RetryFallback {
 	/** The chain key of the active fallback, or undefined when the primary model is active. */
 	get activeRole(): string | undefined {
 		return this.#activeFallback?.role;
+	}
+
+	get probingPrimary(): boolean {
+		return this.#primaryProbeModel !== undefined && this.#session.model === this.#primaryProbeModel;
+	}
+
+	closePrimaryProbe(): void {
+		this.#primaryProbeModel = undefined;
 	}
 
 	get chainEnabled(): boolean {
@@ -96,6 +105,7 @@ export class RetryFallback {
 	/** Forget the active fallback: an explicit model change supersedes it. */
 	clear(): void {
 		this.#activeFallback = undefined;
+		this.closePrimaryProbe();
 	}
 
 	/** What chain resolution reads, as of this call: the sanitized chains, the default model and the active model. */
@@ -194,6 +204,7 @@ export class RetryFallback {
 	#switchModel(model: Model): string {
 		const selector = formatModelStringWithRouting(model);
 		this.#host.setModelWithProviderSessionReset(model);
+		this.closePrimaryProbe();
 		this.#session.sessionManager.appendModelChange(selector, EPHEMERAL_MODEL_CHANGE_ROLE);
 		AgentStorage.forAgentDir(this.#session.settings.getAgentDir())?.recordModelUsage(selector);
 		return selector;
@@ -322,13 +333,16 @@ export class RetryFallback {
 	}
 
 	/** Restore the primary at a turn boundary, once its cooldown has expired. */
-	async maybeRestorePrimary(): Promise<void> {
+	async maybeRestorePrimary(signal: AbortSignal): Promise<void> {
 		const fallback = this.#activeFallback;
-		if (!fallback || fallback.pinned || this.#session.agent.state.isStreaming) return;
+		if (!fallback || signal.aborted || fallback.pinned || this.#session.agent.state.isStreaming) return;
 		if (this.#revertPolicy() !== "cooldown-expiry") return;
 
-		const { originalSelector: originalSelectorRaw, originalThinkingLevel, lastAppliedFallbackThinkingLevel } =
-			fallback;
+		const {
+			originalSelector: originalSelectorRaw,
+			originalThinkingLevel,
+			lastAppliedFallbackThinkingLevel,
+		} = fallback;
 		const originalSelector = parseRetryFallbackSelector(originalSelectorRaw, this.#session.modelRegistry);
 		if (!originalSelector) {
 			this.clear();
@@ -347,8 +361,8 @@ export class RetryFallback {
 		if (this.#isSuppressed(originalSelector)) return;
 
 		const primaryModel = await this.#usableModel(originalSelector);
-		// Credential resolution can yield to a new turn or an explicit model switch.
-		if (this.#activeFallback !== fallback || this.#session.agent.state.isStreaming) return;
+		// Credential resolution can yield to an abort, a new turn, or an explicit model switch.
+		if (signal.aborted || this.#activeFallback !== fallback || this.#session.agent.state.isStreaming) return;
 		if (!primaryModel) return;
 
 		const currentThinkingLevel = this.#session.configuredThinkingLevel();
@@ -356,6 +370,7 @@ export class RetryFallback {
 			currentThinkingLevel === lastAppliedFallbackThinkingLevel ? originalThinkingLevel : currentThinkingLevel;
 		this.#switchModel(primaryModel);
 		this.#session.setThinkingLevel(thinkingToApply, false, "resolved");
-		this.clear();
+		this.#activeFallback = undefined;
+		this.#primaryProbeModel = primaryModel;
 	}
 }
