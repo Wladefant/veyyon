@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- Show the selected repository and its GitHub App and worktree commands in task prompts. Keep delegation ancestors out of the IRC peer roster ([Refs #738](https://github.com/Wladefant/veyyon/issues/738), [Refs #883](https://github.com/Wladefant/veyyon/issues/883)).
 - Honor IRC wait deadlines up to the parent lane's configured limit. Keep the overall run limit active ([Refs #1330](https://github.com/Wladefant/veyyon/issues/1330)).
 - Reload edited extension entry files on Windows without restarting Veyyon ([Refs #1370](https://github.com/Wladefant/veyyon/issues/1370)).
 - Honor caller deadlines for Chrome extension relay commands instead of always waiting up to 30 seconds ([Refs #680](https://github.com/Wladefant/veyyon/issues/680)).

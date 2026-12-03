@@ -228,9 +228,11 @@ describe("the irc card for a peer list", () => {
 		const collapsed = await card(result, { op: "list" });
 		expect(collapsed.some(line => line.includes("AuthLoader"))).toBe(true);
 		expect(collapsed.some(line => line.includes("more sessions"))).toBe(true);
-		expect(collapsed.some(line => line.includes("session:session-12"))).toBe(false);
+		expect(collapsed.filter(line => line.includes("session:session-"))).toHaveLength(8);
+		expect(collapsed.some(line => line.includes("session:session-9"))).toBe(false);
 		const expanded = await card(result, { op: "list" }, true);
-		expect(expanded.some(line => line.includes("session:session-12"))).toBe(true);
+		expect(expanded.filter(line => line.includes("session:session-"))).toHaveLength(12);
+		expect(expanded.some(line => line.includes("session:session-9"))).toBe(true);
 		expect(expanded.some(line => line.includes("more sessions"))).toBe(false);
 	});
 
@@ -241,6 +243,17 @@ describe("the irc card for a peer list", () => {
 				details: {
 					op: "list",
 					from: "Main",
+					ancestors: [
+						{
+							id: "Owner",
+							displayName: "owner",
+							kind: "main",
+							status: "running",
+							relation: "parent",
+							unread: 3,
+							lastActivity: Date.now() - 1000,
+						},
+					],
 					peers: [
 						{
 							id: "RateLimiter",
@@ -268,6 +281,7 @@ describe("the irc card for a peer list", () => {
 		expect(rendered[0]).toContain("1 running");
 		expect(rendered[0]).toContain("1 parked");
 		expect(rendered[0]).toContain("2 unread");
+		expect(rendered.some(line => line.includes("Owner") && line.includes("direct parent"))).toBe(true);
 		// Running peers sort above parked ones regardless of input order.
 		const authIndex = rendered.findIndex(line => line.includes("AuthLoader"));
 		const rateIndex = rendered.findIndex(line => line.includes("RateLimiter"));
