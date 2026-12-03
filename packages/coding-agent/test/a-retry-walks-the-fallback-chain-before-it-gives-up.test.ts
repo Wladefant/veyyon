@@ -2955,7 +2955,7 @@ describe("AgentSession retry fallback", () => {
 		it.each([
 			{ name: "transient", error: { status: 503 } },
 			{ name: "auth", error: { status: 401, text: "Unauthorized" } },
-		])("gives a fresh outage its retry budget after a failed $name probe with no usable fallback", ({ error }) => {
+		])("resets retry budget after a failed $name probe without a fallback", async ({ error }) => {
 			const { prompt, primary, fallback, requests, advance, run } = setup((isPrimary, call) => {
 				if (!isPrimary) return;
 				if (call === 4) return error;
