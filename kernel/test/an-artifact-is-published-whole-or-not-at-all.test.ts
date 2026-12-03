@@ -38,12 +38,6 @@ describe("artifact publication is whole-or-nothing", () => {
 		for (const dir of dirs.splice(0)) await removeWithRetries(dir);
 	});
 
-	/** Directory entries other than the exact hidden id reservations, which outlive a failed save on purpose. */
-	async function listPublished(dir: string, reservedIds: (string | number)[] = []): Promise<string[]> {
-		const expectedReservations = new Set(reservedIds.map(id => `.artifact-id-${id}`));
-		return (await fs.readdir(dir)).filter(name => !expectedReservations.has(name));
-	}
-
 	/** Model a short write faithfully: partial bytes land, and the count reports short. */
 	function shortWrite(keep: number): void {
 		const realWrite = Bun.write.bind(Bun);
@@ -65,9 +59,9 @@ describe("artifact publication is whole-or-nothing", () => {
 
 		// Neither the artifact nor a leftover staging sibling may survive, or the
 		// directory scan resolves a truncated payload as a finished result.
-		// Exactly the reservation directory survived.
-		expect(await fs.readdir(dir)).toEqual([`.artifact-id-${id}`]);
-		expect(await listPublished(dir, [id])).toEqual([]);
+		// The allocation persists, but the incomplete artifact does not.
+		expect((await fs.readdir(dir)).filter(name => name !== ".artifact-sequence")).toEqual([]);
+		expect(new ArtifactManager(dir).allocateId()).toBe(Number(id) + 1);
 		expect(await manager.getPath(id)).toBeNull();
 		expect(await manager.exists(id)).toBe(false);
 	});
@@ -86,7 +80,6 @@ describe("artifact publication is whole-or-nothing", () => {
 		// One file: the staging sibling was removed, and the backup a Windows
 		// replacement would own is not left behind either.
 		expect(await fs.readdir(dir)).toEqual(["0.task.log"]);
-		expect(await listPublished(dir)).toEqual(["0.task.log"]);
 	});
 
 	it("resolves the exact bytes a completed save wrote", async () => {
@@ -100,9 +93,7 @@ describe("artifact publication is whole-or-nothing", () => {
 		const resolved = await manager.getPath(id);
 		expect(resolved).not.toBeNull();
 		expect(await Bun.file(resolved as string).text()).toBe(body);
-		// Exactly the artifact and the reservation directory, with no staging sibling left next to it.
-		expect((await fs.readdir(dir)).sort()).toEqual([`.artifact-id-${id}`, path.basename(resolved as string)].sort());
-		expect(await listPublished(dir, [id])).toEqual([path.basename(resolved as string)]);
+		expect(await manager.listFiles()).toEqual([path.basename(resolved as string)]);
 	});
 
 	it("assigns the next id past whatever the directory already holds", async () => {
@@ -114,8 +105,6 @@ describe("artifact publication is whole-or-nothing", () => {
 
 		expect(id).toBe("8");
 		expect((await manager.listFiles()).sort()).toEqual(["7.task.log", "8.task.log"]);
-		expect((await fs.readdir(dir)).sort()).toEqual([`.artifact-id-${id}`, "7.task.log", "8.task.log"].sort());
-		expect((await listPublished(dir, [id])).sort()).toEqual(["7.task.log", "8.task.log"]);
 	});
 
 	it("reserves distinct IDs after restart without adding per-ID marker directories", async () => {
@@ -204,7 +193,7 @@ describe("artifact publication is whole-or-nothing", () => {
 
 			expect(await fs.readdir(artifactsDir)).toEqual([]);
 			expect(manager.allocateId()).toBe(0);
-			expect(await fs.readdir(artifactsDir)).toEqual([".artifact-id-0"]);
+			expect(await manager.listFiles()).toEqual([]);
 		},
 	);
 

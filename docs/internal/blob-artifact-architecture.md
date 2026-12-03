@@ -73,16 +73,16 @@ No session-local counter is used.
 
 ### Artifact IDs: session-local monotonic integer
 
-`ArtifactManager` scans existing `*.log` artifact files on first directory-backed allocation to find max existing numeric ID and sets `nextId = max + 1`.
+`ArtifactManager` reserves an ID under an advisory lock, then durably replaces `.artifact-sequence` with the next ID before returning. It initializes this counter above the largest legacy reservation marker or published numeric log ID. It leaves legacy markers untouched.
 
 Allocation behavior:
 
 - file format: `{id}.{toolType}.log`
 - IDs are sequential strings (`"0"`, `"1"`, ...)
-- resume does not overwrite existing artifacts because scan happens before allocation
+- resume keeps IDs reserved even if an artifact write never completed
 - the directory is created lazily on first save/allocation
 
-If the artifact directory is missing, scanning yields an empty list and allocation starts from `0`.
+An empty artifact directory starts at `0`. Older binaries do not honor the counter. Stop legacy writers before upgrading a store; do not reopen an upgraded store for writes with a legacy binary.
 
 Non-persistent sessions without an adopted manager can store `saveArtifact(...)` content in memory under numeric IDs, but `artifact://` resolution is file-backed through registered artifact directories.
 
