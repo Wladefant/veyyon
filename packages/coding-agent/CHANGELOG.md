@@ -2,8 +2,12 @@
 
 ## [Unreleased]
 
+## [1.12.6] - 2026-12-03
+
 ### Fixed
 
+- Keep just one launch grant receipt per child when Veyyon rewrites the parent session journal ([#1380](https://github.com/Wladefant/veyyon/pull/1380)).
+- Honor IRC wait deadlines up to the parent lane's configured limit. Keep the overall run limit active ([Refs #1330](https://github.com/Wladefant/veyyon/issues/1330)).
 - Keep a parent `task` alive while its child waits on an IRC wait, up to the child's own deadline. The overall run limit still applies ([Refs #1330](https://github.com/Wladefant/veyyon/issues/1330)).
 
 ## [1.12.5] - 2026-12-03
@@ -16,7 +20,6 @@
 
 ### Fixed
 
-- Honor IRC wait deadlines up to the parent lane's configured limit. Keep the overall run limit active ([Refs #1330](https://github.com/Wladefant/veyyon/issues/1330)).
 - Reload edited extension entry files on Windows without restarting Veyyon ([Refs #1370](https://github.com/Wladefant/veyyon/issues/1370)).
 - Honor caller deadlines for Chrome extension relay commands instead of always waiting up to 30 seconds ([Refs #680](https://github.com/Wladefant/veyyon/issues/680)).
 - Stop update checks and installs from offering an older release as an upgrade ([Refs #736](https://github.com/Wladefant/veyyon/issues/736)).
