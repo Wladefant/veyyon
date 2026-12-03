@@ -1274,6 +1274,51 @@ describe("AgentSession retry delay cap", () => {
 		expect(last.stopReason).toBe("aborted");
 	});
 
+	it.each(["disposal during credential lookup", "prompt during abort cleanup"])(
+		"does not start a provider request after %s",
+		async scenario => {
+			const model = requireBundledModel("anthropic", "claude-sonnet-4-5");
+			const mock = createMockModel({ responses: [{ content: ["unexpected provider request"] }] });
+			const agent = new Agent({
+				getApiKey: () => "anthropic-test-key",
+				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+				streamFn: mock.stream,
+			});
+			const settings = Settings.isolated({ "compaction.enabled": false });
+			settings.setDefaultModel(`${model.provider}/${model.id}`);
+			session = new AgentSession({ agent, sessionManager: SessionManager.inMemory(), settings, modelRegistry });
+
+			const blocked = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			if (scenario === "disposal during credential lookup") {
+				vi.spyOn(modelRegistry, "getApiKey").mockImplementationOnce(async () => {
+					blocked.resolve();
+					await release.promise;
+					return "anthropic-test-key";
+				});
+				const prompt = session.prompt("Do not start this turn");
+				await blocked.promise;
+				session.beginDispose();
+				release.resolve();
+				await prompt;
+			} else {
+				vi.spyOn(agent, "waitForIdle").mockImplementationOnce(() => {
+					blocked.resolve();
+					return release.promise;
+				});
+				const abort = session.abort();
+				try {
+					await blocked.promise;
+					await session.prompt("Do not start this turn");
+				} finally {
+					release.resolve();
+					await abort;
+				}
+			}
+			expect(mock.calls).toHaveLength(0);
+		},
+	);
+
 	it("defaults 502 auto-retry to ten capped backoff attempts", async () => {
 		const model = requireBundledModel("anthropic", "claude-sonnet-4-5");
 
