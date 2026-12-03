@@ -6,6 +6,7 @@
 ### Fixed
 
 - Reject a Gemini `-latest` alias whose reported model belongs to a different family, so tools no longer run on that turn.
+- Keep native OpenAI Responses tool results paired with their calls when continuing a saved turn ([#698](https://github.com/Wladefant/veyyon/issues/698)).
 
 ### Added
 
