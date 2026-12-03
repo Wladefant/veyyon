@@ -26,6 +26,7 @@
 - Keep a replacement agent registered when an older session closes. Let other agents park while the replacement waits for that close ([Refs #1192](https://github.com/Wladefant/veyyon/pull/1192)).
 - Return the shared per-server teardown promise directly from `MCPManager.disconnectServer` so concurrent callers join the active disconnect ([Refs #893](https://github.com/Wladefant/veyyon/issues/893)).
 - Reject mixed JSON-RPC method-and-response envelopes on MCP Streamable HTTP SSE streams without invoking request or notification handlers ([Refs #927](https://github.com/Wladefant/veyyon/issues/927)).
+- Refresh MCP Streamable HTTP request credentials at most once and keep the server's challenge if the request still fails.
 
 - Send workflow run, job, and log requests to the run URL's host even when a matching bare repository is supplied ([#1345](https://github.com/Wladefant/veyyon/pull/1345)).
 ### Added
