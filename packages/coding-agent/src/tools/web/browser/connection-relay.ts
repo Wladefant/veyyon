@@ -16,10 +16,11 @@ const CLOSED = null;
 
 export const MAX_EXTENSION_CDP_TIMEOUT_MS = 120_000;
 
-/** Match Puppeteer's timer to the budget carried by the extension relay request. */
-export function extensionCdpTimeout(timeoutMs?: number, deadlineMs?: number): number | undefined {
+/** Match Puppeteer's timer to the relay request. Null means the caller's budget is already spent. */
+export function extensionCdpTimeout(timeoutMs?: number, deadlineMs?: number): number | undefined | null {
 	const explicit = timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : undefined;
 	const remaining = deadlineMs === undefined ? undefined : deadlineMs - performance.now();
+	if (remaining !== undefined && remaining <= 0) return null;
 	if (explicit === undefined && remaining === undefined) return undefined;
 	return Math.max(1, Math.min(MAX_EXTENSION_CDP_TIMEOUT_MS, explicit ?? Infinity, remaining ?? Infinity));
 }
@@ -63,12 +64,16 @@ export class PortTransport implements ConnectionTransport {
 	onmessage?: (message: string) => void;
 	onclose?: () => void;
 	/** Read by our Puppeteer patch. Unset for connections to a real Chrome CDP endpoint. */
-	readonly veyyonCdpTimeout: ((timeoutMs?: number) => number | undefined) | undefined;
+	readonly veyyonCdpTimeout: ((timeoutMs?: number) => number | undefined | null) | undefined;
 	readonly #closePeer: (() => void) | undefined;
 	#port: MessagePort;
 	#closed = false;
 
-	constructor(port: MessagePort, resolveTimeout?: (timeoutMs?: number) => number | undefined, closePeer?: () => void) {
+	constructor(
+		port: MessagePort,
+		resolveTimeout?: (timeoutMs?: number) => number | undefined | null,
+		closePeer?: () => void,
+	) {
 		this.veyyonCdpTimeout = resolveTimeout;
 		this.#closePeer = closePeer;
 		this.#port = port;

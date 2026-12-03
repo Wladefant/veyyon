@@ -467,6 +467,13 @@ describe("CDP over the extension RPC", () => {
 					release();
 				}
 			}
+
+			deadlineMs = performance.now() - 1;
+			await expect(session.send("Runtime.evaluate", { expression: "1+1" })).rejects.toThrow(
+				"deadline expired before the CDP command was sent",
+			);
+			expect(ext.callsOf("chrome.debugger.sendCommand").filter(call => call.params[1] === "Runtime.evaluate"))
+				.toHaveLength(2);
 		} finally {
 			vi.useRealTimers();
 			connection?.dispose();
