@@ -12,6 +12,7 @@ import { upsertStatusEvent } from "../../eval/status-events";
 import type { EvalCellResult, EvalLanguage, EvalStatusEvent, EvalToolDetails } from "../../eval/types";
 import { appendNotice, formatExitCodeNotice } from "../../exec/exit-notice";
 import { toolsPrompts } from "../../prompts/tools/rows";
+import { ProducerOutputGuard } from "../../secrets/producer-output";
 import {
 	artifactFooter,
 	DEFAULT_MAX_BYTES,
@@ -647,6 +648,7 @@ export class EvalTool implements AgentTool<typeof evalSchema.value, EvalToolDeta
 					artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(session.settings),
 					artifactId,
 					spillWideRecords: true,
+					outputGuard: ProducerOutputGuard.forShellCapture(),
 					// eval is the single largest producer of tool-result bytes, and its
 					// largest tenth of results carried two thirds of them. Price the
 					// inline window through the one owner rather than the flat default.
