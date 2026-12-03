@@ -14,6 +14,16 @@ import { ToolError } from "../../core/tool-errors";
 /** What the worker's end receives after the last message: the connection has closed. */
 const CLOSED = null;
 
+export const MAX_EXTENSION_CDP_TIMEOUT_MS = 120_000;
+
+/** Match Puppeteer's timer to the budget carried by the extension relay request. */
+export function extensionCdpTimeout(timeoutMs?: number, deadlineMs?: number): number | undefined {
+	const explicit = timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : undefined;
+	const remaining = deadlineMs === undefined ? undefined : deadlineMs - performance.now();
+	if (explicit === undefined && remaining === undefined) return undefined;
+	return Math.max(1, Math.min(MAX_EXTENSION_CDP_TIMEOUT_MS, explicit ?? Infinity, remaining ?? Infinity));
+}
+
 export interface ConnectionRelay {
 	/** The worker's end, transferred with the worker's `init`. */
 	readonly port: MessagePort;
@@ -35,7 +45,7 @@ export function openConnectionRelay(endpoint: string): ConnectionRelay {
 		event => {
 			opened.reject(
 				new ToolError(
-					`The browser connection at ${endpoint} closed before it opened (code ${event.code}). Check that the browser is still running, then open the tab again.`,
+					`The browser connection closed before it opened (code ${event.code}). Check that the browser is still running, then open the tab again.`,
 				),
 			);
 			relayEnd.postMessage(CLOSED);
@@ -52,10 +62,15 @@ export function openConnectionRelay(endpoint: string): ConnectionRelay {
 export class PortTransport implements ConnectionTransport {
 	onmessage?: (message: string) => void;
 	onclose?: () => void;
+	/** Read by our Puppeteer patch. Unset for connections to a real Chrome CDP endpoint. */
+	readonly veyyonCdpTimeout: ((timeoutMs?: number) => number | undefined) | undefined;
+	readonly #closePeer: (() => void) | undefined;
 	#port: MessagePort;
 	#closed = false;
 
-	constructor(port: MessagePort) {
+	constructor(port: MessagePort, resolveTimeout?: (timeoutMs?: number) => number | undefined, closePeer?: () => void) {
+		this.veyyonCdpTimeout = resolveTimeout;
+		this.#closePeer = closePeer;
 		this.#port = port;
 		port.addEventListener("message", event => {
 			if (typeof event.data === "string") this.onmessage?.(event.data);
@@ -68,7 +83,7 @@ export class PortTransport implements ConnectionTransport {
 		if (!this.#closed) this.#port.postMessage(message);
 	}
 
-	/** The main thread closes the connection when it ends the worker; this end only stops listening. */
+	/** A thread's peer is owned by the supervisor. An inline connection closes its own peer. */
 	close(): void {
 		this.#end();
 	}
@@ -77,6 +92,7 @@ export class PortTransport implements ConnectionTransport {
 		if (this.#closed) return;
 		this.#closed = true;
 		this.#port.close();
+		this.#closePeer?.();
 		this.onclose?.();
 	}
 }

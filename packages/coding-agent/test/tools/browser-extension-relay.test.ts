@@ -4,6 +4,11 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as vm from "node:vm";
+import {
+	extensionCdpTimeout,
+	openConnectionRelay,
+	PortTransport,
+} from "@veyyon/coding-agent/tools/web/browser/connection-relay";
 import { writeExtensionToken } from "@veyyon/coding-agent/tools/web/browser/extension-policy";
 import {
 	buildConnectUrl,
@@ -12,6 +17,7 @@ import {
 } from "@veyyon/coding-agent/tools/web/browser/extension-relay";
 import { EXTENSION_SETUP_HINT, openExtensionSession } from "@veyyon/coding-agent/tools/web/browser/extension-session";
 import { logger, setAgentDir } from "@veyyon/utils";
+import { Connection } from "puppeteer-core";
 
 const EXTENSION_TOKEN = "extension-token-SECRET-0123456789";
 
@@ -137,7 +143,12 @@ class CdpTestClient {
 		return new CdpTestClient(ws);
 	}
 
-	send(method: string, params: Record<string, unknown> = {}, sessionId?: string, timeoutMs?: number): Promise<CdpMessage> {
+	send(
+		method: string,
+		params: Record<string, unknown> = {},
+		sessionId?: string,
+		timeoutMs?: number,
+	): Promise<CdpMessage> {
 		const id = this.#nextId++;
 		const { promise, resolve } = Promise.withResolvers<CdpMessage>();
 		this.#pending.set(id, resolve);
@@ -394,6 +405,7 @@ describe("CDP over the extension RPC", () => {
 		{ timeoutMs: 60_000, advanceMs: 45_000, expires: false },
 		{ timeoutMs: 5_000, advanceMs: 5_000, expires: true },
 		{ timeoutMs: 180_000, advanceMs: 120_000, expires: true },
+		{ timeoutMs: undefined, advanceMs: 30_000, expires: true },
 	])("uses a bounded caller deadline of $timeoutMs ms for a forwarded CDP call", async ({
 		timeoutMs,
 		advanceMs,
@@ -418,6 +430,47 @@ describe("CDP over the extension RPC", () => {
 		} finally {
 			release();
 			vi.useRealTimers();
+		}
+	});
+
+	test("Puppeteer sends the run budget and per-call override through the worker port", async () => {
+		const { r, ext } = await connected();
+		const bridge = openConnectionRelay(r.cdpUrl);
+		let deadlineMs: number | undefined;
+		const transport = new PortTransport(bridge.port, timeoutMs => extensionCdpTimeout(timeoutMs, deadlineMs));
+		let connection: Connection | undefined;
+		try {
+			await bridge.opened;
+			connection = new Connection("", transport);
+			const { targetId } = await connection.send("Target.createTarget", { url: "about:blank" });
+			const { sessionId } = await connection.send("Target.attachToTarget", { targetId, flatten: true });
+			const session = connection.session(sessionId);
+			if (!session) throw new Error("Puppeteer did not attach to the tab");
+
+			vi.useFakeTimers();
+			for (const timeout of [undefined, 60_000]) {
+				deadlineMs = performance.now() + 75_000;
+				const { received, release } = ext.delayNext("Runtime.evaluate");
+				try {
+					const reply = session.send(
+						"Runtime.evaluate",
+						{ expression: "1+1" },
+						timeout === undefined ? undefined : { timeout },
+					);
+					void reply.catch(() => undefined);
+					await received;
+					vi.advanceTimersByTime(timeout ?? 45_000);
+					release();
+					if (timeout === undefined) expect(await reply).toEqual({});
+					else await expect(reply).rejects.toThrow("timed out");
+				} finally {
+					release();
+				}
+			}
+		} finally {
+			vi.useRealTimers();
+			connection?.dispose();
+			bridge.close();
 		}
 	});
 
