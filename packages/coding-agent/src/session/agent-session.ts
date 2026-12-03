@@ -1711,10 +1711,15 @@ export class AgentSession {
 			injectIdle: async messages => {
 				const first = messages[0];
 				if (!first) return;
-				const signal = this.#wakeAbortController.signal;
-				await this.#retry.maybeRestoreFallbackPrimary();
-				signal.throwIfAborted();
-				await this.agent.prompt(messages.length === 1 ? first : messages);
+				this.#inFlight.begin();
+				try {
+					const signal = this.#wakeAbortController.signal;
+					await this.#retry.maybeRestoreFallbackPrimary();
+					signal.throwIfAborted();
+					await this.agent.prompt(messages.length === 1 ? first : messages);
+				} finally {
+					this.#endInFlight();
+				}
 				if (messages.some(message => message.role === "custom" && message.customType === "mcp-event")) {
 					let persisted = false;
 					let lastError: unknown;

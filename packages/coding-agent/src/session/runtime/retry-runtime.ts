@@ -856,6 +856,7 @@ export class RetryRuntime {
 	async #closeUnrecoverable(attempt: RetryAttempt, maxDelayMs: number): Promise<boolean> {
 		const { message, switchedModel } = attempt;
 		if (attempt.primaryProbeFailed && !switchedModel) {
+			this.#fallback.closePrimaryProbe();
 			return this.#endWithFailure(message, this.#attempt - 1, message.errorMessage);
 		}
 		if (attempt.budgetExhausted) {
