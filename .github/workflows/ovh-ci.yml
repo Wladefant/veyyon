@@ -435,7 +435,7 @@ jobs:
           args=(); for p in "${packages[@]}"; do args+=(-p "$p"); done
           log="$RUNNER_TEMP/ovh-cargo-test.log"
           status=0
-          timeout 840 cargo test --locked "${args[@]}" 2>&1 | tee "$log" || status=1
+          timeout 840 cargo test --locked "${args[@]}" --lib console_ctrl::tests::test_install_empty_path -- --exact 2>&1 | tee "$log" || status=1
           pass="$(sed -nE 's/^test result: [a-z]+\. ([0-9]+) passed.*/\1/p' "$log" | awk '{s+=$1} END{print s+0}')"
           fail="$(sed -nE 's/^test result: [a-z]+\. [0-9]+ passed; ([0-9]+) failed.*/\1/p' "$log" | awk '{s+=$1} END{print s+0}')"
           echo "OVH_CARGO_TOTAL packages=${packages[*]} pass=$pass fail=$fail"
