@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Reload edited extension entry files on Windows without restarting Veyyon ([Refs #1370](https://github.com/Wladefant/veyyon/issues/1370)).
 - Honor caller deadlines for Chrome extension relay commands instead of always waiting up to 30 seconds ([Refs #680](https://github.com/Wladefant/veyyon/issues/680)).
 - Stop update checks and installs from offering an older release as an upgrade ([Refs #736](https://github.com/Wladefant/veyyon/issues/736)).
 - Keep ACP checklists in sync with `/todo` edits and restored sessions. Reminders no longer hide completed items.
@@ -21,7 +22,7 @@
 - Stop an interrupted IRC phase retry before it calls the provider ([Refs #1159](https://github.com/Wladefant/veyyon/issues/1159)).
 - Keep incremental sections when a resumed IRC phase's saved result is recovered after another restart ([Refs #1159](https://github.com/Wladefant/veyyon/issues/1159)).
 - Persist daemon process start identities so a replacement broker can stop verified leftover daemons and their tracked descendants without signalling reused PIDs. Keep `process-exit` attribution for detached daemons whose root died while unsupervised. If the broker cannot account for the old tree, it refuses a replacement while the old ready port is in use ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
-- Retry transient outages on the primary model for up to one minute before switching. After a fallback, retry the primary at a turn boundary once five minutes, a longer provider retry hint, or the quota reset allows it ([Refs #1284](https://github.com/Wladefant/veyyon/issues/1284)).
+- Retry transient outages on the primary model for up to one minute before switching. After a fallback, try the primary on the next idle turn once the cooldown ends. If the primary is still down, switch back without repeating the initial outage retries ([Refs #1284](https://github.com/Wladefant/veyyon/issues/1284)).
 - Emit one `[image omitted: provider image limit]` marker per affected message when the provider image cap drops images from a mixed message, while preserving existing `no-vision` and `images.blockImages` behavior ([Refs #1323](https://github.com/Wladefant/veyyon/issues/1323)).
 - Keep a replacement agent registered when an older session closes. Let other agents park while the replacement waits for that close ([Refs #1192](https://github.com/Wladefant/veyyon/pull/1192)).
 - Return the shared per-server teardown promise directly from `MCPManager.disconnectServer` so concurrent callers join the active disconnect ([Refs #893](https://github.com/Wladefant/veyyon/issues/893)).

@@ -388,7 +388,7 @@
     },
     "session-retry-fallback": {
       "name": "Session retry fallback",
-      "description": "Keep the primary through a short provider outage and restore it from fallback only at a turn boundary.",
+      "description": "Keep the primary through a short provider outage, then try it once on the next idle turn after cooldown before switching back to fallback.",
       "entry_files": [
         "packages/coding-agent/src/session/runtime/retry-runtime.ts",
         "packages/coding-agent/src/session/runtime/retry-fallback.ts"

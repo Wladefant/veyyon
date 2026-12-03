@@ -2559,15 +2559,17 @@ describe("AgentSession retry fallback", () => {
 
 	describe("primary outage window and turn-boundary restore", () => {
 		function setup(
-			fail: (primary: boolean, call: number, advance: (ms: number) => void) =>
-				| string
-				| { status: number; text?: string }
-				| undefined,
+			fail: (
+				primary: boolean,
+				call: number,
+				advance: (ms: number) => void,
+			) => string | { status: number; text?: string } | undefined,
 			maxRetries = 1,
 			primary: Model = requireBundledModel("anthropic", "claude-sonnet-4-5"),
 			options?: {
 				chainPrimarySelector?: string;
 				fallbackRevertPolicy?: "cooldown-expiry" | "never";
+				extraFallbackChains?: Record<string, string[]>;
 			},
 		) {
 			let elapsed = 0;
@@ -2627,18 +2629,19 @@ describe("AgentSession retry fallback", () => {
 						[`${primary.provider}/*`]: options?.chainPrimarySelector
 							? [`${fallback.provider}/${fallback.id}`, options.chainPrimarySelector]
 							: [`${fallback.provider}/${fallback.id}`],
+						...options?.extraFallbackChains,
 					},
-					...(options?.fallbackRevertPolicy
-						? { "retry.fallbackRevertPolicy": options.fallbackRevertPolicy }
-						: {}),
+					...(options?.fallbackRevertPolicy ? { "retry.fallbackRevertPolicy": options.fallbackRevertPolicy } : {}),
 				}),
 				modelRegistry,
 			});
 			session = run;
 			const { retryStartEvents } = trackRetryEvents(run);
 			return {
+				run,
 				primary: primary.id,
 				fallback: fallback.id,
+				fallbackModel: fallback,
 				requests,
 				retryStartEvents,
 				advance,
@@ -2680,15 +2683,12 @@ describe("AgentSession retry fallback", () => {
 		});
 
 		it("switches to fallback at 60 seconds with primary retries still available", async () => {
-			const { prompt, primary, fallback, requests } = setup(
-				(isPrimary, call, advance) => {
-					if (!isPrimary) return undefined;
-					if (call === 2) advance(59_000);
-					if (call === 3) advance(970);
-					return call <= 3 ? "502 Bad Gateway" : undefined;
-				},
-				10,
-			);
+			const { prompt, primary, fallback, requests } = setup((isPrimary, call, advance) => {
+				if (!isPrimary) return undefined;
+				if (call === 2) advance(59_000);
+				if (call === 3) advance(970);
+				return call <= 3 ? "502 Bad Gateway" : undefined;
+			}, 10);
 			await prompt("Expire the outage window before exhausting the retry count");
 			expect(requests).toEqual([primary, primary, primary, fallback]);
 		});
@@ -2816,6 +2816,221 @@ describe("AgentSession retry fallback", () => {
 			await prompt("Fall back immediately on malformed function call");
 			expect(requests).toEqual([primary, fallback]);
 			expect(retryStartEvents.map(event => event.delayMs)).toEqual([0]);
+		});
+
+		it("restores primary after five minutes for an idle agent-initiated custom message turn", async () => {
+			const { prompt, primary, fallback, requests, advance, run } = setup((isPrimary, call) =>
+				isPrimary && call <= 2 ? "503 Service Unavailable" : undefined,
+			);
+			await prompt("Trigger a fallback");
+			expect(requests).toEqual([primary, primary, fallback]);
+
+			advance(300_000);
+			const started = await run.sendCustomMessage(
+				{
+					customType: "agent-followup",
+					content: "Continue on restored primary",
+					display: false,
+					attribution: "agent",
+				},
+				{ triggerTurn: true },
+			);
+			await run.waitForIdle();
+
+			expect(started).toBe(true);
+			expect(getLastAssistantMessage(run).stopReason).toBe("stop");
+			expect(requests).toEqual([primary, primary, fallback, primary]);
+		});
+
+		it("keeps an idle yield turn in flight while it resolves the primary credential", async () => {
+			const { prompt, primary, fallback, requests, advance, run } = setup((isPrimary, call) =>
+				isPrimary && call <= 2 ? "503 Service Unavailable" : undefined,
+			);
+			await prompt("Trigger a fallback");
+			advance(300_000);
+
+			const lookupStarted = Promise.withResolvers<void>();
+			const credential = Promise.withResolvers<string>();
+			vi.spyOn(modelRegistry, "getApiKey").mockImplementationOnce(() => {
+				lookupStarted.resolve();
+				return credential.promise;
+			});
+			run.yieldQueue.register<string>("recovery-test", {
+				build: entries => ({
+					role: "custom",
+					customType: "recovery-test",
+					content: entries.join("\n"),
+					display: false,
+					attribution: "agent",
+					timestamp: Date.now(),
+				}),
+			});
+			run.yieldQueue.enqueue("recovery-test", "Deliver the background result");
+			const delivery = run.yieldQueue.flush("idle");
+			const pendingLookup = await Promise.race([lookupStarted.promise.then(() => true), delivery.then(() => false)]);
+			const inFlightDuringLookup = run.isStreaming;
+			credential.resolve("anthropic-test-key");
+			await delivery;
+			await run.waitForIdle();
+
+			expect(pendingLookup).toBe(true);
+			expect(inFlightDuringLookup).toBe(true);
+			expect(requests).toEqual([primary, primary, fallback, primary]);
+		});
+
+		it.each([false, true])("isolates new turns after an idle yield abort (throws: %p)", async abortThrows => {
+			const { prompt, primary, fallback, requests, advance, run } = setup((isPrimary, call) =>
+				isPrimary && call <= 2 ? "503 Service Unavailable" : undefined,
+			);
+			await prompt("Trigger a fallback");
+			advance(300_000);
+
+			const yieldLookup = Promise.withResolvers<void>();
+			const yieldKey = Promise.withResolvers<string>();
+			const promptLookup = Promise.withResolvers<void>();
+			const promptKey = Promise.withResolvers<string>();
+			vi.spyOn(modelRegistry, "getApiKey")
+				.mockImplementationOnce(() => {
+					yieldLookup.resolve();
+					return yieldKey.promise;
+				})
+				.mockImplementationOnce(() => {
+					promptLookup.resolve();
+					return promptKey.promise;
+				});
+			run.yieldQueue.register<string>("recovery-test", {
+				build: entries => ({
+					role: "custom",
+					customType: "recovery-test",
+					content: entries.join("\n"),
+					display: false,
+					attribution: "agent",
+					timestamp: Date.now(),
+				}),
+			});
+			run.yieldQueue.enqueue("recovery-test", "Deliver the background result");
+			const delivery = run.yieldQueue.flush("idle");
+			await yieldLookup.promise;
+			if (abortThrows) {
+				vi.spyOn(run.agent, "waitForIdle").mockRejectedValueOnce(new Error("Idle cleanup failed"));
+				await expect(run.abort()).rejects.toThrow("Idle cleanup failed");
+			} else {
+				await run.abort();
+			}
+			const streamingAfterAbort = run.isStreaming;
+
+			const next = prompt("Start a new prompt after abort");
+			await promptLookup.promise;
+			yieldKey.resolve("anthropic-test-key");
+			await delivery;
+			const modelDuringLookup = run.model?.id;
+			const inFlightDuringLookup = run.isStreaming;
+			const requestsDuringLookup = requests.length;
+			promptKey.resolve("anthropic-test-key");
+			await next;
+
+			expect(streamingAfterAbort).toBe(false);
+			expect(inFlightDuringLookup).toBe(true);
+			expect(modelDuringLookup).toBe(fallback);
+			expect(requestsDuringLookup).toBe(3);
+			// The aborted yield can be redelivered after the new prompt starts.
+			expect(requests.slice(0, 4)).toEqual([primary, primary, fallback, primary]);
+		});
+
+		it("probes primary once on cooldown expiry and falls back on 503 without replaying maxRetries", async () => {
+			const { prompt, primary, fallback, requests, advance } = setup(
+				(isPrimary, call) => (isPrimary && call <= 5 ? "503 Service Unavailable" : undefined),
+				2,
+			);
+			await prompt("Exhaust primary retries on first 503 outage");
+			expect(requests).toEqual([primary, primary, primary, fallback]);
+
+			advance(300_000);
+			await prompt("Probe primary once after cooldown expiry and fall back on 503");
+			expect(requests).toEqual([primary, primary, primary, fallback, primary, fallback]);
+
+			advance(299_999);
+			await prompt("Stay on fallback during the next near-term turn");
+			expect(requests).toEqual([primary, primary, primary, fallback, primary, fallback, fallback]);
+
+			advance(1);
+			await prompt("Restore primary at the next five-minute boundary");
+			expect(requests).toEqual([primary, primary, primary, fallback, primary, fallback, fallback, primary]);
+		});
+
+		it("keeps the one-shot probe armed when the user aborts before the primary request", async () => {
+			const { prompt, primary, fallback, requests, advance, run } = setup((isPrimary, call) =>
+				isPrimary && call <= 5 ? "503 Service Unavailable" : undefined,
+			);
+			await prompt("Trigger a fallback");
+			advance(300_000);
+
+			const lookupStarted = Promise.withResolvers<void>();
+			const key = Promise.withResolvers<string>();
+			vi.spyOn(modelRegistry, "getApiKey")
+				.mockResolvedValueOnce("anthropic-test-key")
+				.mockImplementationOnce(() => {
+					lookupStarted.resolve();
+					return key.promise;
+				});
+			const cancelled = run.prompt("Start recovery");
+			await lookupStarted.promise;
+			await run.abort();
+			key.resolve("anthropic-test-key");
+			await cancelled;
+
+			expect(requests).toEqual([primary, primary, fallback]);
+			await prompt("Probe after the abort");
+			expect(requests).toEqual([primary, primary, fallback, primary, fallback]);
+		});
+
+		it.each([
+			{ name: "transient", error: { status: 503 } },
+			{ name: "auth", error: { status: 401, text: "Unauthorized" } },
+		])("resets retry budget after a failed $name probe without a fallback", async ({ error }) => {
+			const { prompt, primary, fallback, requests, advance, run } = setup((isPrimary, call) => {
+				if (!isPrimary) return;
+				if (call === 4) return error;
+				return call <= 5 ? "503 Service Unavailable" : undefined;
+			});
+			await prompt("Trigger a fallback");
+			expect(requests).toEqual([primary, primary, fallback]);
+
+			run.settings.override("retry.fallbackChains", { "anthropic/*": [] });
+			advance(300_000);
+			await run.prompt("Probe primary with no fallback available");
+			await run.waitForIdle();
+			expect(getLastAssistantMessage(run).stopReason).toBe("error");
+			expect(requests).toEqual([primary, primary, fallback, primary]);
+
+			await prompt("Retry an independent primary outage");
+			expect(requests).toEqual([primary, primary, fallback, primary, primary, primary]);
+		});
+
+		it("does not restore old primary after cooldown expiry when current fallback is explicitly selected", async () => {
+			const { prompt, primary, fallback, fallbackModel, requests, advance, run } = setup((isPrimary, call) =>
+				isPrimary && call <= 2 ? "503 Service Unavailable" : undefined,
+			);
+			await prompt("Trigger a fallback");
+			expect(requests).toEqual([primary, primary, fallback]);
+
+			advance(60_000);
+			expect(await run.setModel(fallbackModel)).toEqual({ switched: true });
+
+			advance(300_000);
+			await prompt("Keep explicitly selected fallback after old primary cooldown expires");
+			expect(requests).toEqual([primary, primary, fallback, fallback]);
+		});
+
+		it("stays on primary for a recoverable 429 when an exact empty chain shadows a provider wildcard", async () => {
+			const { prompt, primary, requests } = setup(
+				(isPrimary, call) => (isPrimary && call === 1 ? "429 Too Many Requests" : undefined),
+				1,
+				undefined,
+				{ extraFallbackChains: { "anthropic/claude-sonnet-4-5": [] } },
+			);
+			await prompt("Retry recoverable 429 on primary when exact empty chain shadows wildcard");
+			expect(requests).toEqual([primary, primary]);
 		});
 	});
 });
