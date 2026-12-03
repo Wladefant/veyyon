@@ -356,7 +356,7 @@ describe("telegram delivery tracing end-to-end", () => {
 		]);
 	});
 
-	it("traces streaming steer and followUp with exact-turn attribution and strict order", async () => {
+	it("delivers steering and follow-up through the busy terminal with a 160 MiB journal", async () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "trace-streaming-root-"));
 		cleanup.push(async () => {
 			await fs.rm(tempDir, { recursive: true, force: true });
@@ -372,6 +372,7 @@ describe("telegram delivery tracing end-to-end", () => {
 
 		const { promise: toolRunning, resolve: signalToolRunning } = Promise.withResolvers<void>();
 		const { promise: canFinishTool, resolve: signalFinishTool } = Promise.withResolvers<void>();
+		cleanup.push(signalFinishTool);
 
 		const probeTool: AgentTool = {
 			name: "probe",
@@ -390,6 +391,13 @@ describe("telegram delivery tracing end-to-end", () => {
 		auth.setRuntimeApiKey("mock", "test-key");
 		const registry = new ModelRegistry(auth, path.join(tempDir, "models.yml"));
 		const store = SessionManager.create(tempDir, tempDir);
+		cleanup.push(() => store.close());
+		const chunk = "x".repeat(16 * 1024);
+		for (let i = 0; i < 10_240; i++) store.appendCustomEntry("qa:historical-payload", chunk);
+		await store.ensureOnDisk();
+		await store.flush();
+		const journalBytes = (await fs.stat(store.getSessionFile()!)).size;
+		expect(journalBytes).toBeGreaterThanOrEqual(160 * 1024 * 1024);
 		const mock = createMockModel({
 			responses: [
 				// Turn 1 step 1: call probe tool
@@ -445,6 +453,8 @@ describe("telegram delivery tracing end-to-end", () => {
 
 		const owner = await readOwner(tempDir);
 		const client = connect(owner);
+		client.send({ id: "history-subscription", op: "subscribe" });
+		expect(await client.next(f => f.id === "history-subscription")).toMatchObject({ ok: true });
 
 		// Start initial prompt
 		const promptPromise = session.prompt("Initial task");
@@ -465,6 +475,7 @@ describe("telegram delivery tracing end-to-end", () => {
 		};
 
 		// 1. Deliver steer via socket while streaming
+		const steerStart = performance.now();
 		client.send({
 			id: "req-steer",
 			op: "deliver",
@@ -482,6 +493,7 @@ describe("telegram delivery tracing end-to-end", () => {
 		});
 
 		// 2. Deliver followUp via socket while streaming
+		const followUpStart = performance.now();
 		client.send({
 			id: "req-followup",
 			op: "deliver",
@@ -498,8 +510,14 @@ describe("telegram delivery tracing end-to-end", () => {
 			result: { accepted: true, messageId: "msg-followup-1" },
 		});
 
-		await client.next(f => client.isDeliveryEvent(f, "msg-steer-1"));
-		await client.next(f => client.isDeliveryEvent(f, "msg-followup-1"));
+		const steerFinished = client.next(f => client.isDeliveryEvent(f, "msg-steer-1")).then(() => performance.now() - steerStart);
+		const followUpFinished = client
+			.next(f => client.isDeliveryEvent(f, "msg-followup-1"))
+			.then(() => performance.now() - followUpStart);
+		const [steerMs, followUpMs] = await Promise.all([steerFinished, followUpFinished]);
+		expect(steerMs).toBeLessThan(10_000);
+		expect(followUpMs).toBeLessThan(10_000);
+		console.info(`busy-terminal replay: journalBytes=${journalBytes} steerMs=${steerMs.toFixed(1)} followUpMs=${followUpMs.toFixed(1)}`);
 		// Release the tool execution now
 		signalFinishTool();
 
@@ -536,7 +554,8 @@ describe("telegram delivery tracing end-to-end", () => {
 			),
 		];
 		expect(live).toEqual(expected);
-		expect(await journalUserMessages(store)).toEqual(expected);
+		await store.flush();
+		expect(store.getEntries().filter(row => row.type === "message" && row.message.role === "user").map(row => row.message)).toEqual(expected);
 
 		// Exact lifecycle order checks
 		const steerRecords = loggedTraces.filter(t => t.context.traceId === "-100222333:7001:101");
@@ -573,7 +592,7 @@ describe("telegram delivery tracing end-to-end", () => {
 		for (const record of [...steerRecords, ...followUpRecords]) {
 			expect(record.context.sessionId).toBe(store.getSessionId());
 		}
-	});
+	}, 30_000);
 
 	it("traces a replayed operator answer as a successful duplicate without injecting it twice", async () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "trace-operator-answer-"));
