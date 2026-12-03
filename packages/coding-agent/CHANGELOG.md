@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Reload edited extension entry files on Windows without restarting Veyyon ([Refs #1370](https://github.com/Wladefant/veyyon/issues/1370)).
 - Stop update checks and installs from offering an older release as an upgrade ([Refs #736](https://github.com/Wladefant/veyyon/issues/736)).
 - Keep ACP checklists in sync with `/todo` edits and restored sessions. Reminders no longer hide completed items.
 - Restore the expected confirmation text for `/todo pending` and `/todo reset`.
