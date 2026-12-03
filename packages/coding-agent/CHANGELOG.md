@@ -2,9 +2,13 @@
 
 ## [Unreleased]
 
+## [1.12.5] - 2026-12-03
+
 ### Added
 
 - Use `--account N` with an explicit print model to select a stored OAuth account for that run only ([Refs #1205](https://github.com/Wladefant/veyyon/issues/1205)).
+- Opt in to compacting older user screenshots after `images.compactAfterTurns` later user turns. A saved session replaces screenshots only after the summary syncs to disk. Add `[keep-originals]` to a visual follow-up to keep earlier pixels in the request. The transcript keeps every original ([Refs #1326](https://github.com/Wladefant/veyyon/issues/1326)).
+- Log monotonic child permit wait times for both admitted and cancelled task spawns ([Refs Wladefant/superboard#2869](https://github.com/Wladefant/superboard/issues/2869)).
 
 ### Fixed
 
@@ -29,11 +33,20 @@
 - Reject mixed JSON-RPC method-and-response envelopes on MCP Streamable HTTP SSE streams without invoking request or notification handlers ([Refs #927](https://github.com/Wladefant/veyyon/issues/927)).
 - Refresh MCP Streamable HTTP request credentials at most once and keep the server's challenge if the request still fails.
 - Report only the final HTTP status when an MCP Streamable HTTP reply is rejected ([Refs #931](https://github.com/Wladefant/veyyon/issues/931)).
-
 - Send workflow run, job, and log requests to the run URL's host even when a matching bare repository is supplied ([#1345](https://github.com/Wladefant/veyyon/pull/1345)).
-### Added
-
-- Opt in to compacting older user screenshots after `images.compactAfterTurns` later user turns. A saved session replaces screenshots only after the summary syncs to disk. Add `[keep-originals]` to a visual follow-up to keep earlier pixels in the request. The transcript keeps every original ([Refs #1326](https://github.com/Wladefant/veyyon/issues/1326)).
+- Return the exit code and available output when a launched child exits before readiness ([#1094](https://github.com/Wladefant/veyyon/issues/1094)).
+- Do not retry an optional Auto-Learn capture when the provider reports tool use without a tool call or text ([Refs #1026](https://github.com/Wladefant/veyyon/issues/1026)).
+- Tell spawned lanes that a verified direct parent can amend its own assignment without overriding operator instructions or safety rules ([Refs #1020](https://github.com/Wladefant/veyyon/issues/1020)).
+- Exclude inline spawn queue waits from the parent run's no-progress clock ([Refs Wladefant/superboard#2561](https://github.com/Wladefant/superboard/issues/2561)).
+- Restore unconsumed Telegram steering when its terminal session reopens, and check the child's saved result before reporting a parked assignment stalled ([Refs Wladefant/superboard#3061](https://github.com/Wladefant/superboard/issues/3061)).
+- Let Escape cancel stalled compaction preparation and bound hook and summary waits without racing journal writes ([Refs #1225](https://github.com/Wladefant/veyyon/issues/1225)).
+- Refuse direct test runners in the Windows Bash tool. Send tests to CI, or use the installed slot helper when local checks are permitted ([Refs Wladefant/superboard#2596](https://github.com/Wladefant/superboard/issues/2596)).
+- Preserve terminal control delivery IDs in live user messages and saved sessions, and reject scheduler-attested requests without a valid ID ([Refs Wladefant/superboard#2823](https://github.com/Wladefant/superboard/issues/2823)).
+- Pass the verified native caller ID to eval subprocesses so task-spawned builders can use recorded GitHub grants ([Refs Wladefant/superboard#3307](https://github.com/Wladefant/superboard/issues/3307)).
+- Keep credential requests available under full tool discovery when the session supports intake.
+- Refuse recognized recursive deletes in agent `bash` and `launch start` calls before starting a process ([Refs #1189](https://github.com/Wladefant/veyyon/issues/1189)).
+- Omit non-display custom messages when ACP replays history on `session/load` ([#990](https://github.com/Wladefant/veyyon/issues/990)).
+- Keep restored agent history quiet when pruning, but report a stall if the latest assignment exited with pending tool calls.
 
 ## [1.12.4] - 2026-11-28
 
@@ -41,26 +54,16 @@
 
 - Set different auto-compaction thresholds by model with `compaction.thresholdByModel` ([#1088](https://github.com/Wladefant/veyyon/issues/1088)).
 - Expose a bounded live agent roster through the session owner's authenticated terminal control endpoint ([Refs Wladefant/superboard#3039](https://github.com/Wladefant/superboard/issues/3039)).
-- Log monotonic child permit wait times for both admitted and cancelled task spawns ([Refs Wladefant/superboard#2869](https://github.com/Wladefant/superboard/issues/2869)).
 
 ### Fixed
 
-- Return the exit code and available output when a launched child exits before readiness ([#1094](https://github.com/Wladefant/veyyon/issues/1094)).
-- Do not retry an optional Auto-Learn capture when the provider reports tool use without a tool call or text ([Refs #1026](https://github.com/Wladefant/veyyon/issues/1026)).
-- Tell spawned lanes that a verified direct parent can amend its own assignment without overriding operator instructions or safety rules ([Refs #1020](https://github.com/Wladefant/veyyon/issues/1020)).
 - Sanitize eval tool status, including shell commands and nested summaries, before sending live updates or retaining results ([Refs #939](https://github.com/Wladefant/veyyon/issues/939)).
 - Give forwarded browser extension CDP commands 30 seconds to receive a reply from Chrome ([Refs #709](https://github.com/Wladefant/veyyon/issues/709)).
 - Include source file, line, and column in legacy Pi export prepass errors when Bun provides them ([Refs #985](https://github.com/Wladefant/veyyon/issues/985)).
-- Exclude inline spawn queue waits from the parent run's no-progress clock ([Refs Wladefant/superboard#2561](https://github.com/Wladefant/superboard/issues/2561)).
-- Restore unconsumed Telegram steering when its terminal session reopens, and check the child's saved result before reporting a parked assignment stalled ([Refs Wladefant/superboard#3061](https://github.com/Wladefant/superboard/issues/3061)).
-- Let Escape cancel stalled compaction preparation and bound hook and summary waits without racing journal writes ([Refs #1225](https://github.com/Wladefant/veyyon/issues/1225)).
 - Report whether a launch broker candidate exited or startup timed out. Keep a missing endpoint separate from the unknown cause ([Refs Wladefant/superboard#2626](https://github.com/Wladefant/superboard/issues/2626)).
 - Bound stderr history across supervised child runs. Keep active files and seven days of sealed evidence when the profile reaches the cap ([Refs Wladefant/superboard#3367](https://github.com/Wladefant/superboard/issues/3367)).
 - Keep scanned long Bash output lines in a readable artifact without losing the command's exit status ([Refs Wladefant/superboard#2616](https://github.com/Wladefant/superboard/issues/2616)).
-- Refuse direct test runners in the Windows Bash tool. Send tests to CI, or use the installed slot helper when local checks are permitted ([Refs Wladefant/superboard#2596](https://github.com/Wladefant/superboard/issues/2596)).
 - Report terminal queue capacity while delivery is blocked. Keep durable Telegram input IDs separate from confirmed journal entries ([Refs Wladefant/superboard#3473](https://github.com/Wladefant/superboard/issues/3473)).
-- Preserve terminal control delivery IDs in live user messages and saved sessions, and reject scheduler-attested requests without a valid ID ([Refs Wladefant/superboard#2823](https://github.com/Wladefant/superboard/issues/2823)).
-- Pass the verified native caller ID to eval subprocesses so task-spawned builders can use recorded GitHub grants ([Refs Wladefant/superboard#3307](https://github.com/Wladefant/superboard/issues/3307)).
 - Show detached child startup phases in `job list` and `irc list`, even before the child registers. Measure transcript open and launch-grant publication separately ([Refs Wladefant/superboard#3081](https://github.com/Wladefant/superboard/issues/3081)).
 - Report when a detached child cannot receive IRC yet, with its job ID and confirmation that no message was buffered ([Refs Wladefant/superboard#3110](https://github.com/Wladefant/superboard/issues/3110)).
 - Retry known provider DNS failures on the current model before trying a fallback, and keep the remaining retry budget for retryable errors when no fallback can switch ([Refs #1274](https://github.com/Wladefant/veyyon/issues/1274)).
@@ -75,10 +78,7 @@
 - Keep MCP authentication refresh within the request deadline ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Repair nine headless regression suites for OVH CI without changing runtime behavior ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Bind native worker claims before accepting detached dispatch, retain the previous stage on rejected dispatch, and restore task lifecycle notifications ([Refs #1110](https://github.com/Wladefant/veyyon/issues/1110)).
-- Keep credential requests available under full tool discovery when the session supports intake.
 - Reject all queued ACP prompts when their session closes ([#851](https://github.com/Wladefant/veyyon/issues/851)).
-- Refuse recognized recursive deletes in agent `bash` and `launch start` calls before starting a process ([Refs #1189](https://github.com/Wladefant/veyyon/issues/1189)).
-- Omit non-display custom messages when ACP replays history on `session/load` ([#990](https://github.com/Wladefant/veyyon/issues/990)).
 - Stage Windows WriteTool edits and archive rewrites with the existing file's DACL. Write archive bytes through the staging handle instead of reopening the temp path ([Refs #1157](https://github.com/Wladefant/veyyon/issues/1157)).
 - Fence synchronized sessions after an invalid initial lease, and wait for queued message writes before deduplicating results ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Defer ArkType schema creation for BTW history and the browser extension relay until validation needs it ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
@@ -127,7 +127,6 @@
 
 ### Fixed
 
-- Keep restored agent history quiet when pruning, but report a stall if the latest assignment exited with pending tool calls.
 - Keep admission limits read-only during ordinary calls, add explicit host-cap updates, and bound failed release attempts with fenced reconciliation.
 - Keep parent IRC delivery and retained result receipts durable while an asynchronous session rewrite holds the journal lock ([Refs #774](https://github.com/Wladefant/veyyon/issues/774)).
 - Give every native result wake one durable continuation phase. Keep pending tool results ahead of completion notices and prevent reuse of an earlier phase's terminal result ([Refs #1159](https://github.com/Wladefant/veyyon/issues/1159)).

@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [1.12.5] - 2026-12-03
+
 ### Fixed
 
 - Retry transient Windows sharing denials before moving a session journal aside during an asynchronous rewrite ([#774](https://github.com/Wladefant/veyyon/issues/774)).
