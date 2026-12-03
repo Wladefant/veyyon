@@ -173,7 +173,11 @@ function assertBrokerOAuthRefresh(
  * Refuse an unrelated grant before broker-side refresh and a revoked grant after reply.
  * The broker alone rotates refresh credentials; this is a client identity fence.
  */
-function requireLocalOAuthRefresh(snapshot: SnapshotResponse, credentialId: number, provider?: string): SnapshotEntry & { credential: OAuthCredential } {
+function requireLocalOAuthRefresh(
+	snapshot: SnapshotResponse,
+	credentialId: number,
+	provider?: string,
+): SnapshotEntry & { credential: OAuthCredential } {
 	const current = snapshot.credentials.find(candidate => candidate.id === credentialId);
 	if (
 		!current ||
@@ -181,7 +185,9 @@ function requireLocalOAuthRefresh(snapshot: SnapshotResponse, credentialId: numb
 		current.credential.type !== "oauth" ||
 		current.credential.refresh !== REMOTE_REFRESH_SENTINEL
 	) {
-		throw new AIError.AuthBrokerError(`Broker refresh refused unknown or mismatched OAuth credential id=${credentialId}`);
+		throw new AIError.AuthBrokerError(
+			`Broker refresh refused unknown or mismatched OAuth credential id=${credentialId}`,
+		);
 	}
 	return current as SnapshotEntry & { credential: OAuthCredential };
 }
@@ -264,6 +270,8 @@ function mergeUsageReports(base: UsageReport, overlay: UsageReport): UsageReport
 			...(overlayMetadata.headersUpdatedAt !== undefined
 				? { headersUpdatedAt: overlayMetadata.headersUpdatedAt }
 				: {}),
+			// An overlay may replace a window without providing authoritative quota.
+			...(base.provider === "google-antigravity" ? { authoritativeLimitIds: undefined } : {}),
 		},
 	};
 }
@@ -394,8 +402,17 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		for (const block of previous.blocks ?? []) {
 			const key = credentialBlockKey(incoming.id, block.providerKey, block.blockScope);
 			const authoritative = merged.get(key);
-			if (!authoritative || block.blockedUntilMs > authoritative.blockedUntilMs) {
+			if (!authoritative) {
 				merged.set(key, block);
+			} else if (
+				block.blockedUntilMs > authoritative.blockedUntilMs ||
+				(block.updatedAtMs ?? 0) > (authoritative.updatedAtMs ?? 0)
+			) {
+				merged.set(key, {
+					...authoritative,
+					blockedUntilMs: Math.max(block.blockedUntilMs, authoritative.blockedUntilMs),
+					updatedAtMs: Math.max(block.updatedAtMs ?? 0, authoritative.updatedAtMs ?? 0) || undefined,
+				});
 			}
 		}
 		const blocks = [...merged.values()].sort(compareCredentialBlockSnapshots);
@@ -470,9 +487,12 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			isDeepStrictEqual(
 				snapshot.credentials
 					.map(entry =>
-						credentialSseProgressState(this.#retainPendingCredentialBlocks(
-							normalizeSnapshotEntryBlocks(entry, Date.now()), previousById.get(entry.id),
-						)),
+						credentialSseProgressState(
+							this.#retainPendingCredentialBlocks(
+								normalizeSnapshotEntryBlocks(entry, Date.now()),
+								previousById.get(entry.id),
+							),
+						),
 					)
 					.sort((a, b) => a.id - b.id),
 				this.#snapshot.credentials.map(credentialSseProgressState).sort((a, b) => a.id - b.id),
@@ -519,11 +539,16 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		// A faulty proxy may return 304 or an unchanged 200 immediately instead
 		// of holding the requested long-poll. Pace only the unused wait window,
 		// capped by the monotonic canonical-GET deadline.
-		const remainingPollMs = BACKGROUND_WAIT_MS - (performance.now() - pollStartedAt);
-		const remainingVerifyMs =
-			this.#snapshotStreamVerifyIntervalMs - (performance.now() - this.#snapshotReceivedMonotonicAt);
-		const paceMs = Math.min(remainingPollMs, remainingVerifyMs);
-		if (paceMs > 0) await scheduler.wait(paceMs, { signal: this.#backgroundAbort.signal });
+		const paceUntil = Math.min(
+			pollStartedAt + BACKGROUND_WAIT_MS,
+			this.#snapshotReceivedMonotonicAt + this.#snapshotStreamVerifyIntervalMs,
+		);
+		// A timer can wake before a fractional monotonic deadline.
+		for (;;) {
+			const remaining = paceUntil - performance.now();
+			if (remaining <= 0) break;
+			await scheduler.wait(Math.ceil(remaining), { signal: this.#backgroundAbort.signal });
+		}
 	}
 
 	/**
@@ -663,14 +688,19 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 				if (event.generation < this.#generation) return;
 				const current = this.#snapshot.credentials.find(entry => entry.id === event.entry.id);
 				const effectiveIncoming = this.#retainPendingCredentialBlocks(
-					normalizeSnapshotEntryBlocks(event.entry, Date.now()), current,
+					normalizeSnapshotEntryBlocks(event.entry, Date.now()),
+					current,
 				);
 				if (
 					event.generation === this.#generation &&
 					current &&
 					isDeepStrictEqual(credentialSseProgressState(current), credentialSseProgressState(effectiveIncoming)) &&
-					isDeepStrictEqual(refresherSseProgressState(event.refresher), refresherSseProgressState(this.#snapshot.refresher))
-				) return;
+					isDeepStrictEqual(
+						refresherSseProgressState(event.refresher),
+						refresherSseProgressState(this.#snapshot.refresher),
+					)
+				)
+					return;
 				this.#applyStreamEntry(event.entry, event.refresher, event.generation, event.serverNowMs);
 				return;
 			}
@@ -679,8 +709,12 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 				if (
 					event.generation === this.#generation &&
 					!this.#snapshot.credentials.some(entry => entry.id === event.id) &&
-					isDeepStrictEqual(refresherSseProgressState(event.refresher), refresherSseProgressState(this.#snapshot.refresher))
-				) return;
+					isDeepStrictEqual(
+						refresherSseProgressState(event.refresher),
+						refresherSseProgressState(this.#snapshot.refresher),
+					)
+				)
+					return;
 				this.#removeStreamCredential(event.id, event.refresher, event.generation, event.serverNowMs);
 				return;
 			}
@@ -751,7 +785,12 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		return out;
 	}
 
-	getCredentialBlock(credentialId: number, providerKey: string, blockScope: string): number | undefined {
+	getCredentialBlock(
+		credentialId: number,
+		providerKey: string,
+		blockScope: string,
+		ignoreWritesBeforeMs?: number,
+	): number | undefined {
 		const nowMs = Date.now();
 		this.cleanExpiredCredentialBlocks(nowMs);
 		const entry = this.#snapshot.credentials.find(candidate => candidate.id === credentialId);
@@ -765,6 +804,13 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		// stamped ahead of this reader cannot be measured against this clock, so
 		// it is dropped rather than held; see credential-clock.
 		if (isRecordFromFutureClock(block.updatedAtMs, nowMs)) return undefined;
+		if (
+			block.updatedAtMs !== undefined &&
+			ignoreWritesBeforeMs !== undefined &&
+			block.updatedAtMs < ignoreWritesBeforeMs
+		) {
+			return undefined;
+		}
 		return block.blockedUntilMs;
 	}
 
@@ -839,7 +885,8 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			this.#credentialBlockReconciliationInFlight ||
 			this.#pendingCredentialBlockMutations.size > 0 ||
 			this.#credentialBlockReconciliationPending.size === 0
-		) return;
+		)
+			return;
 		this.#credentialBlockReconciliationInFlight = true;
 		// A newer write can settle while an earlier reconciliation GET is still
 		// in flight, preventing its settlement from starting a fresh read.
@@ -855,7 +902,10 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 				// a GET started before that write was sent.
 				if (this.#pendingCredentialBlockMutations.size > 0) return;
 				if (mutationEpochAtRequest !== this.#credentialBlockMutationEpoch) continue;
-				if (result.status === 200 && this.#applyFetchedSnapshot(result.snapshot, result.generation, revisionAtRequest)) {
+				if (
+					result.status === 200 &&
+					this.#applyFetchedSnapshot(result.snapshot, result.generation, revisionAtRequest)
+				) {
 					this.#credentialBlockReconciliationPending.clear();
 					return;
 				}
@@ -863,7 +913,10 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			this.#reportStaleSnapshot(
 				cause,
 				new AIError.AuthBrokerError("Broker credential block reconciliation superseded repeatedly"),
-				{ credentialIds: [...this.#credentialBlockReconciliationPending], attempts: MAX_FAILED_BLOCK_RECONCILE_ATTEMPTS },
+				{
+					credentialIds: [...this.#credentialBlockReconciliationPending],
+					attempts: MAX_FAILED_BLOCK_RECONCILE_ATTEMPTS,
+				},
 			);
 		} catch (error) {
 			this.#reportStaleSnapshot(cause, error, { credentialIds: [...this.#credentialBlockReconciliationPending] });
@@ -882,7 +935,6 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			}
 		}
 	}
-
 
 	upsertCredentialBlock(block: StoredCredentialBlock): void {
 		const mutation = Symbol("block-upsert");
@@ -915,7 +967,6 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 				this.#settleCredentialBlockMutation(block.credentialId, mutation, true);
 			});
 	}
-
 
 	deleteCredentialBlocks(credentialId: number): void {
 		// A DELETE covers every block scope for this ID. Its success cannot
@@ -1041,7 +1092,9 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		assertBrokerOAuthRefresh(entry, credentialId, current.provider);
 		const reconciled = requireLocalOAuthRefresh(this.#snapshot, credentialId, current.provider);
 		if (reconciled.credential.access !== selectedAccess && reconciled.credential.access !== entry.credential.access) {
-			throw new AIError.AuthBrokerError(`Broker suspect refresh superseded by newer OAuth credential id=${credentialId}`);
+			throw new AIError.AuthBrokerError(
+				`Broker suspect refresh superseded by newer OAuth credential id=${credentialId}`,
+			);
 		}
 		this.#applyCredentialEntry(entry);
 		this.#maybeRefreshSnapshot("suspect credential refresh");
@@ -1164,11 +1217,15 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 				throw new AIError.AuthBrokerError(`Broker upload identity mismatch for provider=${provider}`);
 			}
 			if (returnedIds.has(entry.id) || retainedIds.has(entry.id)) {
-				throw new AIError.AuthBrokerError(`Broker upload identity collision for credential id=${entry.id} provider=${provider}`);
+				throw new AIError.AuthBrokerError(
+					`Broker upload identity collision for credential id=${entry.id} provider=${provider}`,
+				);
 			}
 			returnedIds.add(entry.id);
 			if (entry.credential.type === "oauth" && entry.credential.refresh !== REMOTE_REFRESH_SENTINEL) {
-				throw new AIError.AuthBrokerError(`Broker upload returned unredacted OAuth refresh for provider=${provider}`);
+				throw new AIError.AuthBrokerError(
+					`Broker upload returned unredacted OAuth refresh for provider=${provider}`,
+				);
 			}
 		}
 		// A later GET/SSE or local write can supersede a response formed before
@@ -1228,6 +1285,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			const existing = blocks[blockIndex]!;
 			blocks[blockIndex] = {
 				...existing,
+				...incoming,
 				blockedUntilMs: Math.max(existing.blockedUntilMs, incoming.blockedUntilMs),
 			};
 		}

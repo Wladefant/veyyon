@@ -27,7 +27,14 @@
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { isEnoent, isFsError, nonRegularKind } from "./fs-error";
+import {
+	closeWindowsWriteStage,
+	publishWindowsWriteStage,
+	reserveWindowsWriteStage,
+	writeWindowsWriteStage,
+} from "./windows-file-replace";
 
 export interface AtomicWriteOptions {
 	/**
@@ -345,33 +352,36 @@ const RENAME_RETRY_BUDGET_MS = 2_000;
 const RENAME_RETRY_INITIAL_MS = 5;
 const RENAME_RETRY_MAX_MS = 100;
 
+/**
+ * Retry a transient Windows rename denial without displacing the destination.
+ * A guarded publisher must recheck its guard inside each attempt.
+ */
+export async function retryWindowsRename<T>(attempt: () => T | Promise<T>): Promise<T> {
+	const deadline = Date.now() + RENAME_RETRY_BUDGET_MS;
+	for (let failures = 0; ; failures++) {
+		try {
+			return await attempt();
+		} catch (error) {
+			if (!isRetryableWindowsRenameError(error)) throw error;
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) throw error;
+			await delay(Math.min(remaining, RENAME_RETRY_MAX_MS, RENAME_RETRY_INITIAL_MS * 2 ** failures));
+		}
+	}
+}
+
 async function renameTempOverTarget(
 	tmpPath: string,
 	target: string,
 	requireAtomicReplace = false,
 	retryRename = false,
 ): Promise<void> {
-	// Windows readers briefly deny replacement with EPERM/EACCES/EEXIST/EBUSY;
-	// when retryRename is enabled, retry the same staged sibling rename first so
-	// readers never observe a missing target.
-	const deadline = retryRename ? Date.now() + RENAME_RETRY_BUDGET_MS : 0;
-	for (let failures = 0; ; failures++) {
-		try {
-			await fsp.rename(tmpPath, target);
-			return;
-		} catch (error) {
-			if (!retryRename) {
-				if (!isRenameClobberError(error) || requireAtomicReplace) throw error;
-				break;
-			}
-			if (!isRetryableWindowsRenameError(error)) throw error;
-			const remaining = deadline - Date.now();
-			if (remaining <= 0) {
-				if (requireAtomicReplace || !isRenameClobberError(error)) throw error;
-				break;
-			}
-			await Bun.sleep(Math.min(remaining, RENAME_RETRY_MAX_MS, RENAME_RETRY_INITIAL_MS * 2 ** failures));
-		}
+	try {
+		if (retryRename) await retryWindowsRename(() => fsp.rename(tmpPath, target));
+		else await fsp.rename(tmpPath, target);
+		return;
+	} catch (error) {
+		if (!isRenameClobberError(error) || requireAtomicReplace) throw error;
 	}
 	// Windows lacks a consistently atomic replace-existing rename. Preserve the
 	// displaced inode under an owned sibling until the replacement succeeds, so
@@ -493,9 +503,22 @@ async function atomicWriteBytes(
 export async function atomicWriteFilePreservingMode(
 	filePath: string,
 	data: string | NodeJS.ArrayBufferView,
-	options: { fsync?: boolean; defaultMode?: number; requireAtomicReplace?: boolean } = {},
+	options: {
+		fsync?: boolean;
+		defaultMode?: number;
+		requireAtomicReplace?: boolean;
+		/**
+		 * On Windows, stage with the existing destination's security and publish with a single NTFS rename.
+		 * No retry or fallback displaces the old file on failure. This does not compare-and-swap the leaf name.
+		 */
+		preserveWindowsDacl?: boolean;
+	} = {},
 ): Promise<void> {
-	const { fsync = true, defaultMode = 0o644, requireAtomicReplace = false } = options;
+	const { fsync = true, defaultMode = 0o644, requireAtomicReplace = false, preserveWindowsDacl = false } = options;
+	if (process.platform === "win32" && preserveWindowsDacl) {
+		await writeWindowsFile(filePath, data, defaultMode, fsync);
+		return;
+	}
 	let mode = defaultMode;
 	let existed = true;
 	try {
@@ -505,6 +528,27 @@ export async function atomicWriteFilePreservingMode(
 		existed = false;
 	}
 	await atomicWriteBytes(filePath, data, mode, fsync, existed, requireAtomicReplace);
+}
+
+async function writeWindowsFile(
+	filePath: string,
+	data: string | NodeJS.ArrayBufferView,
+	defaultMode: number,
+	fsync: boolean,
+): Promise<void> {
+	const { target, viaSymlink } = await resolveWriteTarget(filePath);
+	const dir = path.dirname(target);
+	if (!viaSymlink) await fsp.mkdir(dir, { recursive: true });
+	const bytes =
+		typeof data === "string" ? Buffer.from(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+	const stage = reserveWindowsWriteStage(path.resolve(target), { readOnly: (defaultMode & 0o200) === 0 });
+	try {
+		writeWindowsWriteStage(stage, bytes, fsync);
+		publishWindowsWriteStage(stage);
+	} finally {
+		closeWindowsWriteStage(stage);
+	}
+	if (fsync) await fsyncDirEntry(dir);
 }
 
 /**

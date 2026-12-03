@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
+import { join } from "node:path";
 import type {
 	AgentTool,
 	AgentToolContext,
@@ -15,6 +16,7 @@ import type {
 	ClientBridgeTerminalOutput,
 } from "@veyyon/kernel/session/client-bridge";
 import { errorMessage, isEnoent, logger, normalizePathForComparison, prompt, settleWithin } from "@veyyon/utils";
+import { getGlobalConfigRootDir } from "@veyyon/utils/config-root";
 import { SIGNAL_EXIT_BASE, signalNumber } from "@veyyon/utils/signal-exit";
 import { resolveAutoBackgroundWaitMs } from "../../async/auto-background";
 import type { AsyncJobManager } from "../../async/job-manager";
@@ -55,8 +57,10 @@ import { registerForegroundBashWait } from "./bash-foreground-registry";
 import {
 	bashCredentialTargets,
 	findBroadProcessStopDenial,
+	findBuildSlotDenial,
 	findCriticalBashRisk,
 	findFlaggedBashPattern,
+	findRecursiveShellDeleteDenial,
 	hostReachableCommand,
 	isHomedirUnsafePackageCommand,
 } from "./bash-guard";
@@ -206,13 +210,14 @@ export function bashApprovalDecision(
 	}
 	const processStopDenial = findBroadProcessStopDenial(command, judgementEnv);
 	if (processStopDenial) return { tier: "exec", deny: true, reason: processStopDenial };
+	const deleteDenial = findRecursiveShellDeleteDenial(command, judgementEnv);
+	if (deleteDenial) return { tier: "exec", deny: true, reason: deleteDenial };
 	const risk =
 		command === "" ? undefined : findCriticalBashRisk(command, undefined, extraProtectedPaths, judgementEnv, cwd);
 	// Same split as the flagged patterns below: `critical` is the floor yolo
-	// keeps, `override` is a prompt every rung below yolo raises. A delete whose
-	// verdict rests on ASSUMING an unknown variable holds `/` is `dangerous`, so
-	// `rm -rf "$BUILD_DIR"` no longer stops a yolo session while `rm -rf /`,
-	// `rm -rf ~` and `rm -rf "$OUT"/*` still do. See judgeUnsettledDeleteTarget.
+	// keeps; `override` is a prompt every rung below yolo raises. For requests
+	// not already denied above, the risk classifier distinguishes a known
+	// destructive target from one that depends on an unproven expansion.
 	if (risk) {
 		return risk.severity === "destroys"
 			? { tier: "exec", critical: true, reason: risk.reason }
@@ -321,7 +326,10 @@ export interface BashToolDetails {
 	};
 }
 
-export interface BashToolOptions {}
+export interface BashToolOptions {
+	/** Host-supplied helper path; tests can select an isolated installation. */
+	buildSlotPath?: string;
+}
 
 type ManagedBashJobCompletion =
 	| {
@@ -606,8 +614,15 @@ export class BashTool
 	readonly #autoBackgroundThresholdMs: number;
 	readonly #stallDetectionEnabled: boolean;
 	readonly #stallMs: number;
+	readonly #buildSlotPath: string | undefined;
 
-	constructor(private readonly session: ToolSession) {
+	constructor(
+		private readonly session: ToolSession,
+		options: BashToolOptions = {},
+	) {
+		this.#buildSlotPath =
+			options.buildSlotPath ??
+			(process.platform === "win32" ? join(getGlobalConfigRootDir(), "workflows", "build_slot.py") : undefined);
 		this.#asyncEnabled = this.session.settings.get("async.enabled");
 		this.#autoBackgroundEnabled = this.session.settings.get("bash.autoBackground.enabled");
 		this.#autoBackgroundThresholdMs = Math.max(
@@ -632,19 +647,22 @@ export class BashTool
 	 * handle instead of re-saving a possibly middle-elided body as a second
 	 * artifact — the sink's file holds the full pre-truncation stream.
 	 */
-	async #boundBashOutput(text: string, existingArtifactId?: string): Promise<string> {
+	async #boundBashOutput(text: string, result: BashResult | BashInteractiveResult): Promise<string> {
+		const { artifactId, artifactError } = result;
+		const incomplete = "outputIncomplete" in result && result.outputIncomplete === true;
 		const capped = await enforceInlineByteCap(text, {
 			...inlineOutputPricing(this.session),
-			saveArtifact: existingArtifactId
-				? async () => existingArtifactId
-				: full => saveBashOriginalArtifact(this.session, full),
+			saveArtifact:
+				artifactError || incomplete || (result.wideRecord && !artifactId)
+					? undefined
+					: full => artifactId ?? saveBashOriginalArtifact(this.session, full),
 		});
 		// enforceInlineByteCap only appends a footer when it itself truncated. If
 		// the sink already truncated into the budget (and wrote the full stream
 		// to its artifact), still advertise the recoverable handle.
-		if (existingArtifactId && !capped.includes(`artifact://${existingArtifactId}`)) {
+		if (artifactId && !artifactError && !incomplete && !capped.includes(`artifact://${artifactId}`)) {
 			const sep = capped.length === 0 || capped.endsWith("\n") ? "" : "\n";
-			return `${capped}${sep}${artifactFooter(existingArtifactId)}`;
+			return `${capped}${sep}${artifactFooter(artifactId)}`;
 		}
 		return capped;
 	}
@@ -665,30 +683,23 @@ export class BashTool
 		timeoutSec: number | undefined,
 		outputText: string,
 	): Promise<void> {
-		const captureNotice =
-			"artifactError" in result && result.artifactError
-				? `\n\n[${formatArtifactErrorNotice(result.artifactError)}]`
-				: "";
+		const captureNotice = result.artifactError ? `\n\n[${formatArtifactErrorNotice(result.artifactError)}]` : "";
 		if (result.cancelled) {
 			// executeBash output already carries a `[Command cancelled]` notice from
 			// the sink; PTY/bridge interactive output does not, so annotate it here.
 			// The annotation is appended AFTER the cap so it is never elided.
-			const out = await this.#boundBashOutput(normalizeResultOutput(result), result.artifactId);
+			const out = await this.#boundBashOutput(normalizeResultOutput(result), result);
 			const annotated = isInteractiveResult(result) && out ? `${out}\n\n[Command aborted]` : out;
 			throw new ToolError(`${annotated || "Command aborted"}${captureNotice}`);
 		}
 		if (isInteractiveResult(result) && result.timedOut) {
-			const captureNotice =
-				"artifactError" in result && result.artifactError
-					? `\n\n[${formatArtifactErrorNotice(result.artifactError)}]`
-					: "";
-			const out = await this.#boundBashOutput(normalizeResultOutput(result), result.artifactId);
+			const out = await this.#boundBashOutput(normalizeResultOutput(result), result);
 			const message =
 				timeoutSec === undefined ? "Command timed out" : `Command timed out after ${timeoutSec} seconds`;
 			throw new ToolError(`${out ? `${out}\n\n[${message}]` : message}${captureNotice}`);
 		}
 		if (result.exitCode === undefined) {
-			const out = await this.#boundBashOutput(outputText, result.artifactId);
+			const out = await this.#boundBashOutput(outputText, result);
 			throw new ToolError(`${out}\n\nCommand failed: missing exit status${captureNotice}`);
 		}
 	}
@@ -750,18 +761,28 @@ export class BashTool
 		// already held to the budget is not cut again for the bytes a notice adds. A
 		// sink that spilled saved the full stream already, so a cut here points at that
 		// artifact rather than saving the sink's window as a second one.
+		const incomplete = "outputIncomplete" in result && result.outputIncomplete === true;
+		const unavailable = result.wideRecord && !result.artifactId && !result.artifactError;
 		const cappedBody = await enforceInlineByteCap(body, {
 			...inlineOutputPricing(this.session),
 			saveArtifact:
-				"artifactError" in result && result.artifactError
+				result.artifactError || incomplete || unavailable
 					? undefined
 					: full => result.artifactId ?? saveBashOriginalArtifact(this.session, full),
 		});
 
-		const resultBuilder = toolResult(details).text(withNotices(cappedBody));
+		let output = cappedBody;
+		if (unavailable && !incomplete) {
+			output = appendNotice(output, "[Full output was not saved (artifact storage is unavailable)]");
+		} else if (result.wideRecord && result.artifactId && !result.artifactElidedBytes && !incomplete) {
+			const footer = artifactFooter(result.artifactId);
+			if (!cappedBody.includes(footer)) output = appendNotice(output, footer);
+		}
+		const resultBuilder = toolResult(details).text(withNotices(output));
 		// The summary describes the sink's window. A body cut again here carries its own
 		// elision marker and artifact footer, which a summary notice would contradict.
 		if (cappedBody === body) resultBuilder.truncationFromSummary(result, { direction: "tail" });
+		else if (result.artifactError) details.meta = { artifactError: result.artifactError };
 		if (failedExit) resultBuilder.error();
 		return resultBuilder.done();
 	}
@@ -883,6 +904,7 @@ export class BashTool
 			},
 			{
 				ownerId: this.session.getAgentId?.() ?? undefined,
+				endsOnItsOwn: options.timeoutSec !== undefined,
 				onProgress: async (text, details) => {
 					latestText = text;
 					if (!forwardUpdates) return;
@@ -1105,6 +1127,17 @@ export class BashTool
 		const expanded = await this.#expandInternalUrls(extracted.command, env, extracted.cwd);
 		const processStopDenial = findBroadProcessStopDenial(expanded.command, bashJudgementEnv(input));
 		if (processStopDenial) throw new ToolError(processStopDenial);
+		if (this.#buildSlotPath) {
+			const slotDenial = findBuildSlotDenial(
+				stripHeredocBodies(expanded.command),
+				this.#buildSlotPath,
+				bashJudgementEnv({ env: expanded.env }),
+				expanded.env,
+			);
+			if (slotDenial) throw new ToolError(slotDenial);
+		}
+		const deleteDenial = findRecursiveShellDeleteDenial(expanded.command, { ...process.env, ...expanded.env });
+		if (deleteDenial) throw new ToolError(deleteDenial);
 
 		// Best-effort cache invalidation: drop github-cache rows for any issue/PR
 		// number touched by a mutating `gh` subcommand inside this bash call so
@@ -1434,7 +1467,7 @@ export class BashTool
 			// PTY output carries no cancel/timeout notice of its own; annotate so
 			// the model can tell an abort from a plain failure. Cap first so a
 			// killed command's output cannot exceed the inline budget.
-			const out = await this.#boundBashOutput(normalizeResultOutput(result), result.artifactId);
+			const out = await this.#boundBashOutput(normalizeResultOutput(result), result);
 			const message =
 				isInteractiveResult(result) && out ? appendNotice(out, "[Command aborted]") : out || "Command aborted";
 			if (signal?.aborted) {
@@ -1443,7 +1476,7 @@ export class BashTool
 			throw new ToolError(`${message}${captureNotice}`);
 		}
 		if (isInteractiveResult(result) && result.timedOut) {
-			const out = await this.#boundBashOutput(normalizeResultOutput(result), result.artifactId);
+			const out = await this.#boundBashOutput(normalizeResultOutput(result), result);
 			const message =
 				timeoutSec === undefined ? "Command timed out" : `Command timed out after ${timeoutSec} seconds`;
 			throw new ToolError(`${out ? `${out}\n\n[${message}]` : message}${captureNotice}`);

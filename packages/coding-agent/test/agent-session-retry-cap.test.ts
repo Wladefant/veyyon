@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
-import { Agent } from "@veyyon/agent-core";
+import { Agent, AgentBusyError } from "@veyyon/agent-core";
 import type { ApiKeyResolveContext, AssistantMessage, Context, ToolCall } from "@veyyon/ai";
 import { unregisterCustomApis } from "@veyyon/ai/api-registry";
 import { AuthStorage } from "@veyyon/ai/auth-storage";
@@ -346,9 +346,9 @@ describe("AgentSession retry delay cap", () => {
 		{ name: "1006", responses: [codexClose(1006), recovered], order: ["primary", "primary"] },
 		{ name: "1012", responses: [codexClose(1012), recovered], order: ["primary", "primary"] },
 		{
-			name: "a second eligible close uses fallback",
-			responses: [codexClose(1006), codexClose(1012), recovered],
-			order: ["primary", "primary", "fallback"],
+			name: "repeated eligible closes exhaust primary retries before fallback",
+			responses: [codexClose(1006), codexClose(1012), codexClose(1006), recovered],
+			order: ["primary", "primary", "primary", "fallback"],
 		},
 		{
 			name: "a policy close uses fallback",
@@ -356,9 +356,9 @@ describe("AgentSession retry delay cap", () => {
 			order: ["primary", "fallback"],
 		},
 		{
-			name: "another provider uses fallback",
+			name: "another provider keeps its primary on a transient close",
 			responses: [codexClose(1006), recovered],
-			order: ["primary", "fallback"],
+			order: ["primary", "primary"],
 			otherProvider: true,
 		},
 		{
@@ -1273,6 +1273,51 @@ describe("AgentSession retry delay cap", () => {
 		const last = lastAssistant(session);
 		expect(last.stopReason).toBe("aborted");
 	});
+
+	it.each(["disposal during credential lookup", "prompt during abort cleanup"])(
+		"does not start a provider request after %s",
+		async scenario => {
+			const model = requireBundledModel("anthropic", "claude-sonnet-4-5");
+			const mock = createMockModel({ responses: [{ content: ["unexpected provider request"] }] });
+			const agent = new Agent({
+				getApiKey: () => "anthropic-test-key",
+				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+				streamFn: mock.stream,
+			});
+			const settings = Settings.isolated({ "compaction.enabled": false });
+			settings.setDefaultModel(`${model.provider}/${model.id}`);
+			session = new AgentSession({ agent, sessionManager: SessionManager.inMemory(), settings, modelRegistry });
+
+			const blocked = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			if (scenario === "disposal during credential lookup") {
+				vi.spyOn(modelRegistry, "getApiKey").mockImplementationOnce(async () => {
+					blocked.resolve();
+					await release.promise;
+					return "anthropic-test-key";
+				});
+				const prompt = session.prompt("Do not start this turn");
+				await blocked.promise;
+				session.beginDispose();
+				release.resolve();
+				await prompt;
+			} else {
+				vi.spyOn(agent, "waitForIdle").mockImplementationOnce(() => {
+					blocked.resolve();
+					return release.promise;
+				});
+				const abort = session.abort();
+				try {
+					await blocked.promise;
+					await expect(session.prompt("Do not start this turn")).rejects.toBeInstanceOf(AgentBusyError);
+				} finally {
+					release.resolve();
+					await abort;
+				}
+			}
+			expect(mock.calls).toHaveLength(0);
+		},
+	);
 
 	it("defaults 502 auto-retry to ten capped backoff attempts", async () => {
 		const model = requireBundledModel("anthropic", "claude-sonnet-4-5");

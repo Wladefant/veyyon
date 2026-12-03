@@ -165,8 +165,6 @@ export interface AdvisorRosterHost extends AdvisorContextEnv {
 	sessionId(): string;
 	isDisposed(): boolean;
 	abortInProgress(): boolean;
-	/** Session streaming: the loop running or a prompt still unwinding. */
-	isStreaming(): boolean;
 	planModeEnabled(): boolean;
 	/** Whether the conversation rests on an answer with nothing queued behind it. */
 	hasTerminalTextAnswerWithoutQueuedWork(): boolean;
@@ -233,6 +231,15 @@ export class AdvisorRoster {
 		this.#contextFiles = scope.advisorContextFiles;
 		this.#sharedInstructions = scope.advisorSharedInstructions;
 		this.#configs = scope.advisorConfigs;
+	}
+
+	/** Read live advisor state without opening its transcript or exposing its agent. */
+	*liveStates() {
+		for (const { name, slug, agent } of this.#advisors) {
+			const { model, isStreaming, messages } = agent.state;
+			const lastActivity = messages.at(-1)?.timestamp ?? null;
+			yield { name, slug, model, isStreaming, lastActivity };
+		}
 	}
 
 	// ------------------------------------------------------------ the setting
@@ -419,7 +426,7 @@ export class AdvisorRoster {
 	 *  Only while an abort is still tearing a live turn down do we park it hidden, so
 	 *  abort's settle step replays it once idle — never appended into a live streamMessage. */
 	preserveCard(card: CustomMessage): void {
-		if (this.#host.abortInProgress() && this.#host.isStreaming()) {
+		if (this.#host.abortInProgress() && this.#host.agent.state.isStreaming) {
 			this.#host.parkForNextTurn(card);
 			return;
 		}

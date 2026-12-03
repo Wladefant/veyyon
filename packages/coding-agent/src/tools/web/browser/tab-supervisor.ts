@@ -1079,6 +1079,7 @@ async function buildInitPayload(
 	return {
 		mode: "attach",
 		browserWSEndpoint,
+		...(browser.kind.kind === "extension" ? { extensionRelay: true } : {}),
 		targetId,
 		dialogs: opts.dialogs,
 		url: opts.url,
@@ -1225,6 +1226,7 @@ async function recycleTimedOutWorkerTab(tab: WorkerTabSession, timeoutMs: number
 	const payload: WorkerInitPayload = {
 		mode: "attach",
 		browserWSEndpoint,
+		...(tab.browser.kind.kind === "extension" ? { extensionRelay: true } : {}),
 		targetId: tab.targetId,
 		dialogs: tab.dialogPolicy,
 		timeoutMs,

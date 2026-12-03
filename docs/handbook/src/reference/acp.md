@@ -65,6 +65,11 @@ Distinct transcripts with the same ID fail with `ACP session ID is ambiguous` be
 A fork of a loaded session uses that session's own transcript.
 `session/resume` stays scoped to the requested directory.
 
+`session/load` replays the conversation in order, including messages before compaction.
+It sends custom messages only when the session records them with `display: true`.
+It sends the latest saved checklist as one `plan` update, not one update per past todo tool call.
+`session/resume` and `session/fork` also send the saved checklist, when present.
+
 The session's MCP servers, approval mode and settings come from the active profile's
 `config.yml`, plus any `--config` overlay passed to the server process; see
 [Approval modes](./approval-mode.md#acp-sessions).
@@ -94,6 +99,8 @@ The response and a `config_option_update` contain the resolved option set.
 
 `session/prompt` accepts text, embedded context and image blocks. A prompt that begins with a
 slash runs the matching slash or skill command and streams the command's output as agent text.
+Commands that change `/todo` also send the full checklist as a `plan` update.
+Clearing it sends an empty checklist.
 A prompt sent while a turn is still streaming cancels that turn first, then runs. `session/cancel`
 aborts the running turn; the prompt response reports `cancelled`.
 

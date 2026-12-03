@@ -467,6 +467,8 @@ export interface AgentProgress {
 	id: string;
 	agent: string;
 	agentSource: AgentSource;
+	/** Last pre-turn phase reported by a detached child. */
+	startupPhase?: TaskStartupPhase;
 	status: "pending" | "running" | "completed" | "failed" | "aborted";
 	task: string;
 	assignment?: string;
@@ -656,6 +658,8 @@ export interface TaskToolDetails {
 	usage?: Usage;
 	outputPaths?: string[];
 	progress?: AgentProgress[];
+	/** Queue-only update: every unfinished inline spawn in this call is waiting for a permit. */
+	waitingForSpawnSlot?: boolean;
 	/** Operator-facing warning for a spawn refused before any agent started. */
 	warning?: {
 		kind: "homogeneous-triage";
@@ -667,3 +671,13 @@ export interface TaskToolDetails {
 		type: "task";
 	};
 }
+
+export type TaskStartupPhase =
+	| "prepare-spawn"
+	| "resolve-model"
+	| "open-transcript"
+	| "record-launch-grant"
+	| "create-session"
+	| "start-session"
+	| "autoload-skills"
+	| "ready";

@@ -1,15 +1,23 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as vm from "node:vm";
 import {
+	extensionCdpTimeout,
+	openConnectionRelay,
+	PortTransport,
+} from "@veyyon/coding-agent/tools/web/browser/connection-relay";
+import { writeExtensionToken } from "@veyyon/coding-agent/tools/web/browser/extension-policy";
+import {
 	buildConnectUrl,
 	ExtensionRelay,
 	type NavigationAudit,
 } from "@veyyon/coding-agent/tools/web/browser/extension-relay";
+import { EXTENSION_SETUP_HINT, openExtensionSession } from "@veyyon/coding-agent/tools/web/browser/extension-session";
 import { logger, setAgentDir } from "@veyyon/utils";
+import { Connection } from "puppeteer-core";
 
 const EXTENSION_TOKEN = "extension-token-SECRET-0123456789";
 
@@ -25,12 +33,16 @@ class FakeExtension {
 	readonly calls: Recorded[] = [];
 	#nextTab = 100;
 	readonly #failing = new Set<string>();
-	readonly #delayed = new Map<string, Promise<void>>();
+	readonly #delayed = new Map<string, () => Promise<void>>();
 
-	delayNext(cdpMethod: string): () => void {
+	delayNext(cdpMethod: string): { received: Promise<void>; release: () => void } {
+		const received = Promise.withResolvers<void>();
 		const reply = Promise.withResolvers<void>();
-		this.#delayed.set(cdpMethod, reply.promise);
-		return () => reply.resolve();
+		this.#delayed.set(cdpMethod, () => {
+			received.resolve();
+			return reply.promise;
+		});
+		return { received: received.promise, release: () => reply.resolve() };
 	}
 
 	/** Make the next `chrome.debugger.sendCommand` of this CDP method fail once. */
@@ -70,7 +82,7 @@ class FakeExtension {
 		const delayed = this.#delayed.get(target);
 		if (delayed) {
 			this.#delayed.delete(target);
-			await delayed;
+			await delayed();
 			if (!this.open) return;
 		}
 		if (this.#failing.delete(target)) {
@@ -131,11 +143,16 @@ class CdpTestClient {
 		return new CdpTestClient(ws);
 	}
 
-	send(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<CdpMessage> {
+	send(
+		method: string,
+		params: Record<string, unknown> = {},
+		sessionId?: string,
+		timeoutMs?: number,
+	): Promise<CdpMessage> {
 		const id = this.#nextId++;
 		const { promise, resolve } = Promise.withResolvers<CdpMessage>();
 		this.#pending.set(id, resolve);
-		this.#ws.send(JSON.stringify({ id, method, params, ...(sessionId === undefined ? {} : { sessionId }) }));
+		this.#ws.send(JSON.stringify({ id, method, params, sessionId, timeoutMs }));
 		return promise;
 	}
 
@@ -237,7 +254,7 @@ describe("owned connect bootstrap", () => {
 			relay = ExtensionRelay.start({ instance: "test", bootstrap });
 			const r = relay;
 			const ext = await FakeExtension.connect(r.extensionUrl);
-			const release = ext.delayNext("Fetch.enable");
+			const { release } = ext.delayNext("Fetch.enable");
 			const url = buildConnectUrl({ ...bootstrap, relayUrl: r.extensionUrl });
 			ext.emit("chrome.tabs.onCreated", [{ id: 41, url: `${url}&unrelated=1` }]);
 			ext.emit("chrome.tabs.onCreated", [{ id: 42, url }]);
@@ -360,6 +377,115 @@ describe("CDP over the extension RPC", () => {
 			"Runtime.evaluate",
 			{ expression: "1+1" },
 		]);
+	});
+
+	test("accepts a CDP reply after the old 15 s deadline without sending the command again", async () => {
+		const { ext, cdp } = await connected();
+		await cdp.send("Target.createTarget", { url: "about:blank" });
+		const sessionId = String(cdp.events.find(event => event.method === "Target.attachedToTarget")?.params?.sessionId);
+		const { received, release } = ext.delayNext("Runtime.evaluate");
+
+		vi.useFakeTimers();
+		try {
+			const reply = cdp.send("Runtime.evaluate", { expression: "1+1" }, sessionId);
+			await received;
+			vi.advanceTimersByTime(20_000);
+			release();
+			expect(await reply).toMatchObject({ sessionId, result: {} });
+			expect(
+				ext.callsOf("chrome.debugger.sendCommand").filter(call => call.params[1] === "Runtime.evaluate"),
+			).toHaveLength(1);
+		} finally {
+			release();
+			vi.useRealTimers();
+		}
+	});
+
+	test.each([
+		{ timeoutMs: 60_000, advanceMs: 45_000, expires: false },
+		{ timeoutMs: 5_000, advanceMs: 5_000, expires: true },
+		{ timeoutMs: 180_000, advanceMs: 120_000, expires: true },
+		{ timeoutMs: undefined, advanceMs: 30_000, expires: true },
+	])("uses a bounded caller deadline of $timeoutMs ms for a forwarded CDP call", async ({
+		timeoutMs,
+		advanceMs,
+		expires,
+	}) => {
+		const { ext, cdp } = await connected();
+		await cdp.send("Target.createTarget", { url: "about:blank" });
+		const sessionId = String(cdp.events.find(event => event.method === "Target.attachedToTarget")?.params?.sessionId);
+		const { received, release } = ext.delayNext("Runtime.evaluate");
+
+		vi.useFakeTimers();
+		try {
+			const reply = cdp.send("Runtime.evaluate", { expression: "1+1" }, sessionId, timeoutMs);
+			await received;
+			vi.advanceTimersByTime(advanceMs);
+			release();
+			if (expires) {
+				expect((await reply).error?.message).toContain(`within ${advanceMs / 1000} s`);
+			} else {
+				expect(await reply).toMatchObject({ sessionId, result: {} });
+			}
+		} finally {
+			release();
+			vi.useRealTimers();
+		}
+	});
+
+	test("Puppeteer sends the run budget and per-call override through the worker port", async () => {
+		const { r, ext } = await connected();
+		const bridge = openConnectionRelay(r.cdpUrl);
+		let deadlineMs: number | undefined;
+		const transport = new PortTransport(bridge.port, timeoutMs => extensionCdpTimeout(timeoutMs, deadlineMs));
+		let connection: Connection | undefined;
+		try {
+			await bridge.opened;
+			connection = new Connection("", transport);
+			const { targetId } = await connection.send("Target.createTarget", { url: "about:blank" });
+			const { sessionId } = await connection.send("Target.attachToTarget", { targetId, flatten: true });
+			const session = connection.session(sessionId);
+			if (!session) throw new Error("Puppeteer did not attach to the tab");
+
+			vi.useFakeTimers();
+			for (const timeout of [undefined, 60_000]) {
+				deadlineMs = performance.now() + 75_000;
+				const { received, release } = ext.delayNext("Runtime.evaluate");
+				try {
+					const reply = session.send(
+						"Runtime.evaluate",
+						{ expression: "1+1" },
+						timeout === undefined ? undefined : { timeout },
+					);
+					void reply.catch(() => undefined);
+					await received;
+					vi.advanceTimersByTime(timeout ?? 45_000);
+					release();
+					if (timeout === undefined) expect(await reply).toEqual({});
+					else await expect(reply).rejects.toThrow("timed out");
+				} finally {
+					release();
+				}
+			}
+
+			const now = spyOn(performance, "now").mockReturnValue(100);
+			try {
+				for (const offset of [-1, 0, 0.5]) {
+					deadlineMs = 100 + offset;
+					await expect(session.send("Runtime.evaluate", { expression: "1+1" })).rejects.toThrow(
+						"deadline expired before the CDP command was sent",
+					);
+				}
+			} finally {
+				now.mockRestore();
+			}
+			expect(ext.callsOf("chrome.debugger.sendCommand").filter(call => call.params[1] === "Runtime.evaluate"))
+				.toHaveLength(2);
+		} finally {
+			vi.useRealTimers();
+			connection?.dispose();
+			bridge.close();
+		}
 	});
 
 	test("debugger events reach the session of the tab they came from", async () => {
@@ -1155,9 +1281,13 @@ describe("secrets stay out of logs", () => {
 				const rejected = await cdp.send(hostileMethod);
 				expect(rejected.error?.code).toBe(-32601);
 				await cdp.send("Target.createTarget", { url: "about:blank" });
-				const sessionId = String(cdp.events.find(event => event.method === "Target.attachedToTarget")?.params?.sessionId);
+				const sessionId = String(
+					cdp.events.find(event => event.method === "Target.attachedToTarget")?.params?.sessionId,
+				);
 				ext.failNext("Runtime.evaluate");
-				expect((await cdp.send("Runtime.evaluate", { expression: "private-expression" }, sessionId)).error).toBeDefined();
+				expect(
+					(await cdp.send("Runtime.evaluate", { expression: "private-expression" }, sessionId)).error,
+				).toBeDefined();
 				const joined = lines.join("\n");
 				expect(joined).toContain('"port":');
 				expect(joined).toContain('"cdpMethod":"Runtime.evaluate"');
@@ -1207,17 +1337,19 @@ describe("secrets stay out of logs", () => {
 				await cdp.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
 				await cdp.send("Target.createTarget", { url: "about:blank" });
 				await until(() => cdp.events.some(event => event.method === "Target.attachedToTarget"), "session attach");
-				const sessionId = String(cdp.events.find(event => event.method === "Target.attachedToTarget")?.params?.sessionId);
-				// The extension never answers this call. The 15 s RPC timer is fired at once so the test stays fast.
+				const sessionId = String(
+					cdp.events.find(event => event.method === "Target.attachedToTarget")?.params?.sessionId,
+				);
+				// Fire the stalled command's timer immediately instead of waiting 30 s.
 				const method = `Runtime.${token}`;
-				const release = ext.delayNext(method);
+				const { release } = ext.delayNext(method);
 				timers = spyOn(globalThis, "setTimeout").mockImplementation(((handler: () => void, ms?: number) =>
-					realSetTimeout(handler, ms === 15_000 ? 0 : ms)) as typeof setTimeout);
+					realSetTimeout(handler, ms === 30_000 ? 0 : ms)) as typeof setTimeout);
 				const reply = await cdp.send(method, {}, sessionId).finally(() => {
 					timers?.mockRestore();
 					release();
 				});
-				expect(reply.error?.message).toContain("did not answer chrome.debugger.sendCommand within 15 s");
+				expect(reply.error?.message).toContain("did not answer chrome.debugger.sendCommand within 30 s");
 				const joined = lines.join("\n");
 				expect(joined).toContain("extension RPC timed out");
 				expect(joined).not.toContain(token);
@@ -1228,5 +1360,40 @@ describe("secrets stay out of logs", () => {
 				timers?.mockRestore();
 			}
 		});
+	});
+});
+
+describe("openExtensionSession", () => {
+	test("refuses before starting a relay when no token is stored", async () => {
+		await expect(openExtensionSession({ kind: "extension" })).rejects.toThrow(EXTENSION_SETUP_HINT);
+	});
+
+	test("gives Chrome a connect URL with the stored token and the relay the extension dials", async () => {
+		writeExtensionToken(undefined, EXTENSION_TOKEN);
+		let connectUrl = "";
+		const session = await openExtensionSession(
+			{ kind: "extension" },
+			{
+				timeoutMs: 2000,
+				launchConnect: async url => {
+					connectUrl = url;
+					const ext = await FakeExtension.connect(new URL(url).searchParams.get("mcpRelayUrl") ?? "");
+					ext.emit("chrome.tabs.onCreated", [{ id: 42, url }]);
+				},
+			},
+		);
+		relay = session;
+		const sent = new URL(connectUrl);
+		expect(sent.searchParams.get("token")).toBe(EXTENSION_TOKEN);
+		expect(sent.searchParams.get("mcpRelayUrl")).toBe(session.extensionUrl);
+		expect(session.extensionConnected).toBe(true);
+		expect(session.tabCount).toBe(1);
+	});
+
+	test("a connect page that never reaches the relay fails at the timeout", async () => {
+		writeExtensionToken(undefined, EXTENSION_TOKEN);
+		await expect(
+			openExtensionSession({ kind: "extension" }, { timeoutMs: 20, launchConnect: async () => {} }),
+		).rejects.toThrow("Could not connect to the Chrome extension");
 	});
 });

@@ -65,7 +65,7 @@ import type { MCPManager } from "./mcp";
 import { holdSessionMcpManager, type McpManagerRelease } from "./mcp/manager-lease";
 import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memory/backend";
 import { AgentLifecycleManager } from "./registry/agent-lifecycle";
-import { AgentRegistry } from "./registry/agent-registry";
+import { type AgentRef, AgentRegistry } from "./registry/agent-registry";
 import { resolveHarnessProfileForModel, resolvePromptSectionOrderForModel } from "./registry/model-profile";
 import { prepareSecretIntakeHost } from "./secrets/intake-host";
 import {
@@ -203,7 +203,7 @@ import {
 	projectAdvisorScope,
 	workspaceTreeWithinDeadline,
 } from "./session/factory-extensions";
-import { openSessionMCP, type SessionMCP, wireReactiveMCPManager } from "./session/factory-mcp";
+import { openSessionMCP, type SessionMCP } from "./session/factory-mcp";
 import {
 	buildAsyncResultBatchMessage,
 	buildLateDiagnosticsBatchMessage,
@@ -233,6 +233,7 @@ import {
 	ProjectPromptInputs,
 	promptDiscoverableTools,
 } from "./session/prompt-inputs";
+import { wireReactiveMCPManager } from "./session/reactive-mcp";
 import { deferMemoryStartup, prewarmCodexTransport, startLspServers } from "./session/startup-background";
 import { CredentialDisabledRelay } from "./session/startup-credential-relay";
 import {
@@ -347,7 +348,7 @@ class SessionStartup {
 	#createdMcpManager: MCPManager | undefined;
 	#releaseMcpManager: McpManagerRelease | undefined;
 	#asyncJobManager: AsyncJobManager | undefined;
-	#registered = false;
+	#registration: AgentRef | undefined;
 	#session: AgentSession | undefined;
 	#agent: Agent | undefined;
 	readonly #secretIntakeCleanup: Array<() => void> = [];
@@ -604,7 +605,7 @@ class SessionStartup {
 
 	/** Release what no session took over. */
 	async #releaseUnstarted(): Promise<void> {
-		if (this.#registered) this.#unregisterUnlessParked();
+		this.#unregisterUnlessParked();
 		const jobs = this.#asyncJobManager;
 		if (jobs) {
 			if (AsyncJobManager.instance() === jobs) AsyncJobManager.setInstance(undefined);
@@ -634,16 +635,15 @@ class SessionStartup {
 	}
 
 	/**
-	 * Forget the agent ref on teardown, unless the agent is being parked or already is. Parking disposes
-	 * the session but keeps the ref addressable (history://, revive); only process teardown or an
-	 * explicit kill unregisters.
+	 * Remove only this startup's registration. A park closes the session but keeps its ref
+	 * addressable for history and revival.
 	 */
 	#unregisterUnlessParked(): void {
-		const id = this.#identity.id;
-		if (this.#agentRegistry.get(id)?.status === "parked") return;
-		if (AgentLifecycleManager.global().isParking(id)) return;
-		this.#agentRegistry.unregister(id);
-		if (this.#isSpawned) this.#scopedAsyncJobManager?.markOwnerDisposed(id);
+		const ref = this.#registration;
+		if (!ref || this.#agentRegistry.get(ref.id) !== ref || ref.status === "parked") return;
+		if (this.#session && AgentLifecycleManager.global().isParking(this.#session)) return;
+		this.#agentRegistry.unregister(ref.id);
+		if (this.#isSpawned) this.#scopedAsyncJobManager?.markOwnerDisposed(ref.id);
 	}
 
 	/**
@@ -1529,7 +1529,7 @@ class SessionStartup {
 		const sessionManager = this.#sessionManager;
 		const { id, displayName, kind } = this.#identity;
 		const parentId = this.#options.parentAgentId;
-		this.#agentRegistry.register({
+		this.#registration = this.#agentRegistry.register({
 			id,
 			displayName,
 			kind,
@@ -1540,7 +1540,6 @@ class SessionStartup {
 			status: "running",
 			model: this.#tools.activeModelString(),
 		});
-		this.#registered = true;
 	}
 
 	/** Build the starting system prompt, letting pending input and rendering run on either side of it. */
@@ -1743,6 +1742,10 @@ class SessionStartup {
 			titleSystemPrompt: options.titleSystemPrompt,
 		});
 		this.#session = session;
+		orderSessionDisposal(session, {
+			topLevel: this.#identity.kind === "main",
+			finalize: () => this.#finalize(),
+		});
 		if (this.#identity.kind === "main" && this.#secretIntakeCleanup.length > 0) {
 			this.#secretIntakeCleanup.push(installSessionSecretIntakeAlias(session, toolSession));
 		}
@@ -1780,7 +1783,7 @@ class SessionStartup {
 		}
 	}
 
-	/** Register the session's yield queues, attach it to its registry ref, and order its disposal. */
+	/** Register the session's yield queues and attach it to the ref startup owns. */
 	#attachSession(session: AgentSession): void {
 		const jobs = this.#scopedAsyncJobManager;
 		if (jobs) {
@@ -1805,16 +1808,15 @@ class SessionStartup {
 		// age a mid-turn session from process start. The status is left alone: the bus routes an incoming
 		// message by it, and flipping the operator's own session to idle between turns would change how a
 		// peer reaches it.
-		const agentId = this.#identity.id;
-		this.#agentRegistry.attachSession(agentId, session, this.#sessionManager.getSessionFile() ?? null);
+		const ref = this.#registration;
+		if (!ref || this.#agentRegistry.get(ref.id) !== ref) {
+			throw new Error(`Agent "${this.#identity.id}" lost its registry entry during startup.`);
+		}
+		this.#agentRegistry.attachSession(ref.id, session, this.#sessionManager.getSessionFile() ?? null);
 		session.subscribe(event => {
-			if (event.type === "agent_start" || event.type === "agent_end") {
-				this.#agentRegistry.noteTurn(agentId);
+			if ((event.type === "agent_start" || event.type === "agent_end") && this.#agentRegistry.get(ref.id) === ref) {
+				this.#agentRegistry.noteTurn(ref.id);
 			}
-		});
-		orderSessionDisposal(session, {
-			topLevel: this.#identity.kind === "main",
-			finalize: () => this.#finalize(),
 		});
 	}
 

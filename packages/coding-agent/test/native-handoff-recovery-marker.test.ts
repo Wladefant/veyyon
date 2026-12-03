@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
-import { serializeTitleSlot } from "@veyyon/kernel/session/session-title-slot";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { serializeTitleSlot } from "@veyyon/kernel/session/session-title-slot";
 import {
 	persistSessionResumeCapability,
 	readSessionOwnershipMarker,
@@ -71,7 +71,7 @@ test("ownership sidecars reject overlong capabilities and 64 KiB overflow before
 	const sessionFile = join(sessions, "session.jsonl");
 	await writeFile(
 		sessionFile,
-		JSON.stringify({ type: "session", id: "transfer", cwd: root, checkpointHandoff: identity }) + "\n",
+		`${JSON.stringify({ type: "session", id: "transfer", cwd: root, checkpointHandoff: identity })}\n`,
 	);
 	const recoveryPath = join(root, "recovery.json");
 	await writeFile(recoveryPath, JSON.stringify({ sessionId: "transfer", checkpointTransfer: true }));
@@ -88,8 +88,13 @@ test("ownership sidecars reject overlong capabilities and 64 KiB overflow before
 	await writeFile(markerPath, JSON.stringify(marker).padEnd(64 * 1024 + 1, " "));
 	await expect(readSessionOwnershipMarker(sessionFile, "transfer")).rejects.toThrow(/ownership marker is unreadable/);
 	await writeFile(markerPath, JSON.stringify(marker));
-	await writeFile(recoveryPath, JSON.stringify({ sessionId: "transfer", checkpointTransfer: true }).padEnd(64 * 1024 + 1, " "));
-	await expect(readSessionOwnershipMarker(sessionFile, "transfer")).rejects.toThrow(/Cannot verify restored checkpoint ownership/);
+	await writeFile(
+		recoveryPath,
+		JSON.stringify({ sessionId: "transfer", checkpointTransfer: true }).padEnd(64 * 1024 + 1, " "),
+	);
+	await expect(readSessionOwnershipMarker(sessionFile, "transfer")).rejects.toThrow(
+		/Cannot verify restored checkpoint ownership/,
+	);
 });
 
 test("invalid rotated resume inputs leave the original claim marker unchanged", async () => {
@@ -105,8 +110,9 @@ test("invalid rotated resume inputs leave the original claim marker unchanged", 
 		[validToken, Number.NaN],
 		[validToken, 6],
 	] as [string, number][]) {
-		await expect(persistSessionResumeCapability(markerPath, marker, token, epoch))
-			.rejects.toThrow(/Invalid checkpoint resume capability or fencing epoch/);
+		await expect(persistSessionResumeCapability(markerPath, marker, token, epoch)).rejects.toThrow(
+			/Invalid checkpoint resume capability or fencing epoch/,
+		);
 		expect(await readFile(markerPath, "utf8")).toBe(original);
 		expect(await readdir(root)).toEqual(["checkpoint-ownership.json"]);
 	}
@@ -148,13 +154,13 @@ test("an oversized native handoff header cannot masquerade as an ordinary sessio
 	const transferredFile = join(root, "transferred.jsonl");
 	await writeFile(
 		transferredFile,
-		JSON.stringify({
+		`${JSON.stringify({
 			type: "session",
 			id: "transfer",
 			cwd: root,
 			padding: "x".repeat(70 * 1024),
 			checkpointHandoff: identity,
-		}) + "\n",
+		})}\n`,
 	);
 	// There is deliberately no recovery.json or ownership sidecar: this is the
 	// source journal whose transfer fence must live in its own header.
@@ -163,7 +169,7 @@ test("an oversized native handoff header cannot masquerade as an ordinary sessio
 	);
 
 	const ordinaryFile = join(root, "ordinary.jsonl");
-	await writeFile(ordinaryFile, JSON.stringify({ type: "session", id: "ordinary", cwd: root }) + "\n");
+	await writeFile(ordinaryFile, `${JSON.stringify({ type: "session", id: "ordinary", cwd: root })}\n`);
 	await expect(readSessionOwnershipMarker(ordinaryFile, "ordinary")).resolves.toBeNull();
 });
 
@@ -186,7 +192,8 @@ test("a corrupt first native header cannot be replaced by a later ordinary heade
 	await writeFile(
 		file,
 		'{"type":"session","id":"transfer","checkpointHandoff":\n' +
-			JSON.stringify({ type: "session", id: "transfer", cwd: "/scratch" }) + "\n",
+			JSON.stringify({ type: "session", id: "transfer", cwd: "/scratch" }) +
+			"\n",
 	);
 	await expect(readSessionOwnershipMarker(file, "transfer")).rejects.toThrow(
 		/Native session header is missing or exceeds the ownership-read limit/,
@@ -195,13 +202,13 @@ test("a corrupt first native header cannot be replaced by a later ordinary heade
 	const validFile = join(root, "valid.jsonl");
 	await writeFile(
 		validFile,
-		JSON.stringify({ type: "session", id: "ordinary", cwd: root }) + "\n" +
-			JSON.stringify({ type: "message", id: "entry-1", parentId: null }) + "\n",
+		JSON.stringify({ type: "session", id: "ordinary", cwd: root }) +
+			"\n" +
+			JSON.stringify({ type: "message", id: "entry-1", parentId: null }) +
+			"\n",
 	);
 	await expect(readSessionOwnershipMarker(validFile, "ordinary")).resolves.toBeNull();
 });
-
-
 
 // WHY: a syntactically complete 64-KiB prefix is not proof the same physical
 // journal header ends there; a trailing unchecked suffix must fail closed.
@@ -210,7 +217,7 @@ test("a native header whose valid prefix hides a longer physical line is rejecte
 	roots.push(root);
 	const file = join(root, "oversized-trailing-header.jsonl");
 	const prefix = JSON.stringify({ type: "session", id: "transfer", cwd: root });
-	const malformed = prefix.padEnd(64 * 1024, " ") + ', "checkpointHandoff": ' + JSON.stringify(identity) + "\n";
+	const malformed = `${prefix.padEnd(64 * 1024, " ")}, "checkpointHandoff": ${JSON.stringify(identity)}\n`;
 	await writeFile(file, malformed);
 	// The old 64-KiB read parsed a complete JSON prefix and ignored the suffix.
 	await expect(readSessionOwnershipMarker(file, "transfer")).rejects.toThrow(
@@ -219,7 +226,7 @@ test("a native header whose valid prefix hides a longer physical line is rejecte
 
 	const allowed = join(root, "max-size-ordinary.jsonl");
 	const normal = JSON.stringify({ type: "session", id: "ordinary", cwd: root });
-	await writeFile(allowed, normal.padEnd(64 * 1024, " ") + "\n");
+	await writeFile(allowed, `${normal.padEnd(64 * 1024, " ")}\n`);
 	await expect(readSessionOwnershipMarker(allowed, "ordinary")).resolves.toBeNull();
 });
 
@@ -231,13 +238,13 @@ test("canonical native title slots precede ordinary and transferred session iden
 	const titleSlot = serializeTitleSlot({ title: "Scoped scratch session", updatedAt: "2026-11-01T00:00:00.000Z" });
 
 	const ordinary = join(sessions, "ordinary.jsonl");
-	await writeFile(ordinary, titleSlot + JSON.stringify({ type: "session", id: "ordinary", cwd: root }) + "\n");
+	await writeFile(ordinary, `${titleSlot + JSON.stringify({ type: "session", id: "ordinary", cwd: root })}\n`);
 	await expect(readSessionOwnershipMarker(ordinary, "ordinary")).resolves.toBeNull();
 
 	const transferred = join(sessions, "transfer.jsonl");
 	await writeFile(
 		transferred,
-		titleSlot + JSON.stringify({ type: "session", id: "transfer", cwd: root, checkpointHandoff: identity }) + "\n",
+		`${titleSlot + JSON.stringify({ type: "session", id: "transfer", cwd: root, checkpointHandoff: identity })}\n`,
 	);
 	await writeFile(join(root, "recovery.json"), JSON.stringify({ sessionId: "transfer", checkpointTransfer: true }));
 	const markerPath = join(sessions, "checkpoint-ownership.json");
@@ -249,11 +256,11 @@ test("title-prefixed native journals reject malformed slots and forged later hea
 	const root = await mkdtemp(join(tmpdir(), "session-ownership-title-invalid-"));
 	roots.push(root);
 	const titleSlot = serializeTitleSlot({ title: "Scratch", updatedAt: "2026-11-01T00:00:00.000Z" });
-	const header = JSON.stringify({ type: "session", id: "ordinary", cwd: root }) + "\n";
+	const header = `${JSON.stringify({ type: "session", id: "ordinary", cwd: root })}\n`;
 
 	const malformed = join(root, "malformed-title.jsonl");
 	const invalidSlot = JSON.stringify({ type: "title", v: 1, title: "Bad", updatedAt: "now", pad: 123 });
-	await writeFile(malformed, invalidSlot.padEnd(255, " ") + "\n" + header);
+	await writeFile(malformed, `${invalidSlot.padEnd(255, " ")}\n${header}`);
 	await expect(readSessionOwnershipMarker(malformed, "ordinary")).rejects.toThrow(/Native session header/);
 
 	const repeated = join(root, "repeated-title.jsonl");
@@ -261,10 +268,10 @@ test("title-prefixed native journals reject malformed slots and forged later hea
 	await expect(readSessionOwnershipMarker(repeated, "ordinary")).rejects.toThrow(/Native session header/);
 
 	const forged = join(root, "forged-title-follow-up.jsonl");
-	await writeFile(forged, titleSlot + JSON.stringify({ type: "message", id: "fake" }) + "\n" + header);
+	await writeFile(forged, `${titleSlot + JSON.stringify({ type: "message", id: "fake" })}\n${header}`);
 	await expect(readSessionOwnershipMarker(forged, "ordinary")).rejects.toThrow(/Native session header/);
 
 	const truncated = join(root, "truncated-title-header.jsonl");
-	await writeFile(truncated, titleSlot + '{"type":"session","id":"ordinary","cwd":');
+	await writeFile(truncated, `${titleSlot}{"type":"session","id":"ordinary","cwd":`);
 	await expect(readSessionOwnershipMarker(truncated, "ordinary")).rejects.toThrow(/Native session header/);
 });

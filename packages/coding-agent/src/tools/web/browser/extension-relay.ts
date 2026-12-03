@@ -19,6 +19,7 @@ import * as path from "node:path";
 import { type } from "@veyyon/ai/utils/schema/arktype";
 import { lazy, logger } from "@veyyon/utils";
 import type { Server, ServerWebSocket } from "bun";
+import { extensionCdpTimeout } from "./connection-relay";
 import {
 	checkCdpMethod,
 	checkNavigation,
@@ -32,6 +33,8 @@ import {
 } from "./extension-policy";
 
 const EXTENSION_CALL_TIMEOUT_MS = 15_000;
+// A busy Chrome can reply late without losing the connection.
+const FORWARDED_CDP_TIMEOUT_MS = 30_000;
 const DETACH_TIMEOUT_MS = 2_000;
 const CDP_ERROR_CODE = -32000;
 const METHOD_NOT_FOUND_CODE = -32601;
@@ -168,6 +171,7 @@ const relaySchemas = lazy(() => {
 			method: "string",
 			"params?": "Record<string, unknown>",
 			"sessionId?": "string",
+			"timeoutMs?": "number",
 		}),
 		extensionMessage: type({
 			"id?": "number",
@@ -534,7 +538,7 @@ export class ExtensionRelay {
 		if (request instanceof type.errors) return;
 		const client = ws.data.clientId === undefined ? undefined : this.#clients.get(ws.data.clientId);
 		if (!client) return;
-		void this.#handleCdp(client, request.id, request.method, request.params ?? {}, request.sessionId);
+		void this.#handleCdp(client, request.id, request.method, request.params ?? {}, request.sessionId, request.timeoutMs);
 	}
 
 	// ----- Extension RPC -----------------------------------------------------------------
@@ -959,12 +963,13 @@ export class ExtensionRelay {
 		method: string,
 		params: Record<string, unknown>,
 		sessionId: string | undefined,
+		timeoutMs: number | undefined,
 	): Promise<void> {
 		try {
 			const result =
 				sessionId === undefined
 					? await this.#browserCommand(client, method, params)
-					: await this.#sessionCommand(sessionId, client, method, params);
+					: await this.#sessionCommand(sessionId, client, method, params, timeoutMs);
 			this.#reply(client, id, sessionId, { result });
 		} catch (error) {
 			const mappedTabId =
@@ -994,6 +999,7 @@ export class ExtensionRelay {
 		client: CdpClient,
 		method: string,
 		params: Record<string, unknown>,
+		timeoutMs: number | undefined,
 	): Promise<unknown> {
 		const rootTab = client.sessions.get(sessionId);
 		const childTab = this.#childSessions.get(sessionId);
@@ -1029,7 +1035,11 @@ export class ExtensionRelay {
 				throw new Error("That isolated world could not be guarded and is refused.");
 			}
 		}
-		const result = await this.#call("chrome.debugger.sendCommand", [debuggee, method, params]);
+		const result = await this.#call(
+			"chrome.debugger.sendCommand",
+			[debuggee, method, params],
+			extensionCdpTimeout(timeoutMs) ?? FORWARDED_CDP_TIMEOUT_MS,
+		);
 		return result ?? {};
 	}
 

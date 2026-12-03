@@ -2140,9 +2140,6 @@ export class MCPManager {
 		return Array.from(names);
 	}
 
-	/**
-	 * Disconnect from a specific server.
-	 */
 	#eventDisconnectCanReach(from: string, target: string, visited = new Set<string>()): boolean {
 		if (from === target) return true;
 		if (visited.has(from)) return false;
@@ -2157,7 +2154,7 @@ export class MCPManager {
 		return false;
 	}
 
-	async #withEventCrossServerWait<T>(name: string, operation: () => Promise<T>): Promise<T> {
+	#withEventCrossServerWait<T>(name: string, operation: () => Promise<T>): Promise<T> {
 		const scope = this.#eventCallbackContext.getStore();
 		if (!scope?.active || scope.serverName === name) return operation();
 		const origin = scope.serverName;
@@ -2165,38 +2162,38 @@ export class MCPManager {
 		// handler. Preserve one-direction B-awaits-A, but explicitly reject a
 		// reciprocal wait instead of indefinitely awaiting JavaScript callbacks.
 		if (this.#eventDisconnectCanReach(name, origin)) {
-			throw new Error("cyclic MCP event disconnect/reconnect request rejected");
+			return Promise.reject(new Error("cyclic MCP event disconnect/reconnect request rejected"));
 		}
 		const edges = this.#eventCrossDisconnectWaits.get(origin) ?? new Map<string, Map<{ active: boolean }, number>>();
 		const callbackCounts = edges.get(name) ?? new Map<{ active: boolean }, number>();
 		callbackCounts.set(scope, (callbackCounts.get(scope) ?? 0) + 1);
 		edges.set(name, callbackCounts);
 		this.#eventCrossDisconnectWaits.set(origin, edges);
-		try {
-			return await operation();
-		} finally {
+		return operation().finally(() => {
 			const count = callbackCounts.get(scope) ?? 0;
 			if (count <= 1) callbackCounts.delete(scope);
 			else callbackCounts.set(scope, count - 1);
 			if (callbackCounts.size === 0) edges.delete(name);
 			if (edges.size === 0) this.#eventCrossDisconnectWaits.delete(origin);
-		}
+		});
 	}
 
-	async disconnectServer(name: string): Promise<void> {
-		await this.#withEventCrossServerWait(name, () => this.#disconnectServerWithDedup(name));
+	/**
+	 * Disconnect from a specific server.
+	 */
+	disconnectServer(name: string): Promise<void> {
+		return this.#withEventCrossServerWait(name, () => this.#disconnectServerWithDedup(name));
 	}
 
-	async #disconnectServerWithDedup(name: string): Promise<void> {
+	#disconnectServerWithDedup(name: string): Promise<void> {
 		const existing = this.#activeDisconnects.get(name) ?? this.#eventServerDisconnects.get(name);
 		if (existing) {
 			const scope = this.#eventCallbackContext.getStore();
 			// An A callback cannot await the external A teardown that is awaiting
 			// that callback. Only this exact server-origin path returns early;
 			// unrelated B callbacks still await the real A disconnect outcome.
-			if (scope?.active && scope.serverName === name) return;
-			await existing;
-			return;
+			if (scope?.active && scope.serverName === name) return Promise.resolve();
+			return existing;
 		}
 		// Revoke A's callback authority before the first async drain yields,
 		// without revoking unrelated B's shared event consumer.
@@ -2216,7 +2213,7 @@ export class MCPManager {
 				if (this.#eventServerDisconnects.get(name) === disconnect) this.#eventServerDisconnects.delete(name);
 			}
 		})();
-		await disconnect;
+		return disconnect;
 	}
 
 	async #disconnectServerOnce(name: string): Promise<void> {

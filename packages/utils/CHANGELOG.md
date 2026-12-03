@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+## [1.12.5] - 2026-12-03
+
+### Changed
+
+- Share the Windows rename retry policy with guarded file publishers.
+
+### Fixed
+
+- Bound file-lock release retries and caller waits to two seconds. Let queued contenders recover when a read-only release probe stalls, including during Windows sharing-error recovery. Keep contenders fenced during pending shared mutations, and use lease-scoped slots so later cleanup cannot touch a successor's lock. Report release-step timings when a wait stalls or removal fails ([Refs #1328](https://github.com/Wladefant/veyyon/issues/1328)).
+
+## [1.12.4] - 2026-11-28
+
 ### Added
 
 - Allow async file locks to prepare the owner record before entering a caller's publication guard ([#1183](https://github.com/Wladefant/veyyon/issues/1183)).
@@ -11,6 +23,8 @@
 ### Fixed
 
 - Label secret requests in session trees without exposing submitted values ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- Apply the destination's Windows DACL when creating an opt-in atomic write stage and refuse to overwrite a file that appears during a create ([Refs #1157](https://github.com/Wladefant/veyyon/issues/1157)).
+- Keep Windows NTFS replacement to one rename, and reject new alternate streams or changed attributes before publication ([Refs #1157](https://github.com/Wladefant/veyyon/issues/1157)).
 
 ## [1.12.1] - 2026-11-20
 

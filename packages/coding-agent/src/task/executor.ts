@@ -98,6 +98,7 @@ import {
 	type SalvageState,
 	type SingleResult,
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+	type TaskStartupPhase,
 	type YieldItem,
 } from "./types";
 import { arrayValuedLabels, assembleYieldResult } from "./yield-assembly";
@@ -301,6 +302,8 @@ export interface ExecutorOptions {
 	parentToolCallId?: string;
 	/** Root-only startup gate, after reserving a fresh transcript and before constructing the child. */
 	beforeChildStart?: (childSessionId: string, sessionFile: string) => Promise<void>;
+	/** Synchronous observation only; must not hold up readiness or grant publication. */
+	onStartupPhase?: (phase: TaskStartupPhase) => void;
 	/**
 	 * Spawn runs as a detached background job (parent turn not blocked on it).
 	 * Rides the agent lifecycle/progress payloads so HUD-style surfaces can
@@ -336,12 +339,9 @@ export interface ExecutorOptions {
 	signal?: AbortSignal;
 	onProgress?: (progress: AgentProgress) => void;
 	/**
-	 * Epochs (ms, `Date.now()`) bracketing the concurrency-semaphore wait:
-	 * `invokedAt` is stamped at the spawn boundary before `acquire()`,
-	 * `acquiredAt` immediately after. {@link runSubprocess} reports true queue
-	 * wait (`acquiredAt - invokedAt`) and pre-run setup (`startTime - acquiredAt`)
-	 * separately in the launch-timing debug log. Undefined for callers that
-	 * bypass the semaphore path.
+	 * Monotonic marks (ms, `performance.now()`) immediately before and after permit admission.
+	 * The launch-timing log uses them to separate queue wait from pre-run setup.
+	 * Undefined for callers that bypass the semaphore.
 	 */
 	invokedAt?: number;
 	acquiredAt?: number;
@@ -944,6 +944,7 @@ interface DriveOutcome {
 	/** The most precise reason available for {@link DriveOutcome.turnAborted}. */
 	turnAbortReason?: string;
 	startupFailed?: boolean;
+	startupStallPhase?: SetupPhase;
 }
 
 const MAX_YIELD_RETRIES = 3;
@@ -1360,7 +1361,10 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		turnAborted: done.turnAborted,
 		turnAbortReason: done.turnAbortReason,
 		callerAborted: Boolean(signal?.aborted),
-		resolveAbortReason: () => monitor.resolveAbortReasonText(),
+		resolveAbortReason: () =>
+			done.startupStallPhase
+				? `${monitor.resolveAbortReasonText()} during setup (${done.startupStallPhase})`
+				: monitor.resolveAbortReasonText(),
 		resolveSignalAbortReason: () => monitor.resolveSignalAbortReason(),
 	});
 	const terminalOutcome: AgentTerminalOutcome = done.startupFailed
@@ -1928,6 +1932,14 @@ function throwIfRunAborted(abortSignal: AbortSignal): void {
 	if (abortSignal.aborted) throw new ToolAbortError();
 }
 
+type SetupPhase =
+	| "resolve-model"
+	| "open-transcript"
+	| "record-launch-grant"
+	| "create-session"
+	| "start-session"
+	| "autoload-skills";
+
 /**
  * `performance.now()` marks of a run's launch. A mark stays undefined when setup threw before
  * reaching it, which itself localizes the cost.
@@ -1935,6 +1947,10 @@ function throwIfRunAborted(abortSignal: AbortSignal): void {
 interface LaunchMarks {
 	perfStart: number;
 	resolvedAt?: number;
+	/** Native transcript file opened (`SessionManager.open` returned), before launch-grant persistence. */
+	transcriptOpenedAt?: number;
+	/** Launch grant persisted via `beforeChildStart` (when configured). */
+	grantRecordedAt?: number;
 	sessionOpenedAt?: number;
 	sessionCreatedAt?: number;
 	readyAt?: number;
@@ -1962,6 +1978,7 @@ interface ChildSessionContext {
 	ircEnabled: boolean;
 	awaitAbortable: AbortableAwaiter;
 	marks: LaunchMarks;
+	setupPhase?: SetupPhase;
 }
 
 /** The model a child runs on and the effort it runs at. */
@@ -2221,23 +2238,39 @@ interface OpenedChildSession {
 /** Open the child's durable session on its resolved model and register it with the monitor and the agent registry. */
 async function openChildSession(ctx: ChildSessionContext): Promise<OpenedChildSession> {
 	const { options, monitor, marks } = ctx;
+	ctx.setupPhase = "resolve-model";
+	options.onStartupPhase?.(ctx.setupPhase);
 	const runModel = await resolveRunModel(ctx);
+	monitor.abortSignal.throwIfAborted();
 	marks.resolvedAt = performance.now();
 	const buildSessionOptions = childSessionOptionsBuilder(ctx, runModel);
-	const opening = openNativeTranscript(ctx.sessionFile, ctx.effectiveCwd, async sessionManager => {
-		monitor.abortSignal.throwIfAborted();
-		if (options.beforeChildStart) {
-			await options.beforeChildStart(sessionManager.getSessionId(), sessionManager.getSessionFile()!);
+	ctx.setupPhase = "open-transcript";
+	options.onStartupPhase?.(ctx.setupPhase);
+	const opening = openNativeTranscript(
+		ctx.sessionFile,
+		ctx.effectiveCwd,
+		async sessionManager => {
 			monitor.abortSignal.throwIfAborted();
-		}
-		if (options.parentArtifactManager) sessionManager.adoptArtifactManager(options.parentArtifactManager);
-		marks.sessionOpenedAt = performance.now();
-		const { session } = await createSubagentSession(
-			options.parentSessionId,
-			buildSessionOptions(sessionManager, ctx.settings),
-		);
-		return session;
-	}, options.beforeChildStart !== undefined);
+			marks.transcriptOpenedAt = performance.now();
+			if (options.beforeChildStart) {
+				ctx.setupPhase = "record-launch-grant";
+				options.onStartupPhase?.(ctx.setupPhase);
+				await options.beforeChildStart(sessionManager.getSessionId(), sessionManager.getSessionFile()!);
+				marks.grantRecordedAt = performance.now();
+				monitor.abortSignal.throwIfAborted();
+			}
+			if (options.parentArtifactManager) sessionManager.adoptArtifactManager(options.parentArtifactManager);
+			marks.sessionOpenedAt = performance.now();
+			ctx.setupPhase = "create-session";
+			options.onStartupPhase?.(ctx.setupPhase);
+			const { session } = await createSubagentSession(
+				options.parentSessionId,
+				buildSessionOptions(sessionManager, ctx.settings),
+			);
+			return session;
+		},
+		options.beforeChildStart !== undefined,
+	);
 	let session: AgentSession;
 	try {
 		session = await ctx.awaitAbortable(opening);
@@ -2403,17 +2436,23 @@ async function startChildSession(
  * the spawner cannot match the declared names: it forwards them as a `deferred` plan and they are
  * judged present or missing against the tree the child was pointed at.
  */
-async function autoloadChildSkills(session: AgentSession, options: ExecutorOptions): Promise<void> {
+async function autoloadChildSkills(ctx: ChildSessionContext, session: AgentSession): Promise<void> {
+	const { options, monitor, awaitAbortable } = ctx;
+	const abortSignal = monitor.abortSignal;
 	for (const skill of settleAutoloadSkills(options.autoloadSkills, session.skills, options.agent.name)) {
-		const { message } = await buildSkillPromptMessage(skill, "", "autoload");
-		await session.sendCustomMessage(
-			{
-				customType: SKILL_PROMPT_MESSAGE_TYPE,
-				content: message,
-				display: false,
-				details: { name: skill.name, path: skill.filePath },
-			},
-			{ triggerTurn: false },
+		throwIfRunAborted(abortSignal);
+		const { message } = await awaitAbortable(buildSkillPromptMessage(skill, "", "autoload"));
+		throwIfRunAborted(abortSignal);
+		await awaitAbortable(
+			session.sendCustomMessage(
+				{
+					customType: SKILL_PROMPT_MESSAGE_TYPE,
+					content: message,
+					display: false,
+					details: { name: skill.name, path: skill.filePath },
+				},
+				{ triggerTurn: false },
+			),
 		);
 	}
 }
@@ -2422,14 +2461,24 @@ async function autoloadChildSkills(session: AgentSession, options: ExecutorOptio
  * Complete the turn facts for a run whose setup may have been cancelled before `driveSessionToYield`
  * ever ran: they are completed here rather than assumed. No verdict is formed; see `resolveRunVerdict`.
  */
-function withSetupAbort(outcome: DriveOutcome, monitor: AgentRunMonitor): DriveOutcome {
+function withSetupAbort(
+	outcome: DriveOutcome,
+	monitor: AgentRunMonitor,
+	setupPhase: SetupPhase | undefined,
+): DriveOutcome {
 	if (!monitor.abortSignal.aborted) return outcome;
 	if (!monitor.isAbortedRun()) return { ...outcome, turnCutShort: true };
+	const startupStallPhase = setupPhase !== undefined && monitor.abortKind() === "stalled" ? setupPhase : undefined;
 	return {
 		...outcome,
 		turnCutShort: true,
 		turnAborted: true,
-		turnAbortReason: outcome.turnAbortReason ?? monitor.resolveAbortReasonText(),
+		startupStallPhase,
+		turnAbortReason:
+			outcome.turnAbortReason ??
+			(startupStallPhase
+				? `${monitor.resolveAbortReasonText()} during setup (${startupStallPhase})`
+				: monitor.resolveAbortReasonText()),
 	};
 }
 
@@ -2494,30 +2543,24 @@ function elapsedMs(from: number | undefined, to: number | undefined): number | u
 	return from !== undefined && to !== undefined ? Math.round(to - from) : undefined;
 }
 
-/**
- * Log the launch-latency breakdown (agent invocation → first chat dispatch). Phase deltas are
- * `performance.now()` spans; the task-tool concurrency brackets use the `Date.now()` epochs captured
- * by the spawn site (invokedAt before acquire, acquiredAt after) so queue wait and pre-run setup are
- * reported apart.
- */
-function logLaunchTiming(options: ExecutorOptions, startTime: number, marks: LaunchMarks): void {
+/** Log monotonic launch spans from permit wait through first chat dispatch. */
+function logLaunchTiming(options: ExecutorOptions, perfStartedAt: number, marks: LaunchMarks): void {
 	const { invokedAt, acquiredAt } = options;
 	const setupToFirstChatMs = elapsedMs(marks.perfStart, marks.firstChatDispatchAt);
 	logger.debug("agent launch timing", {
 		id: options.id,
 		agent: options.agent.name,
 		queueMs: elapsedMs(invokedAt, acquiredAt),
-		preRunMs: elapsedMs(acquiredAt, startTime),
+		preRunMs: elapsedMs(acquiredAt, perfStartedAt),
 		resolveMs: elapsedMs(marks.perfStart, marks.resolvedAt),
+		transcriptOpenMs: elapsedMs(marks.resolvedAt, marks.transcriptOpenedAt),
+		launchGrantMs: elapsedMs(marks.transcriptOpenedAt, marks.grantRecordedAt),
 		sessionOpenMs: elapsedMs(marks.resolvedAt, marks.sessionOpenedAt),
 		createSessionMs: elapsedMs(marks.sessionOpenedAt, marks.sessionCreatedAt),
 		readyMs: elapsedMs(marks.sessionCreatedAt, marks.readyAt),
 		promptToFirstChatMs: elapsedMs(marks.readyAt, marks.firstChatDispatchAt),
 		setupToFirstChatMs,
-		invokeToFirstChatMs:
-			invokedAt !== undefined && setupToFirstChatMs !== undefined
-				? Math.round(startTime - invokedAt) + setupToFirstChatMs
-				: undefined,
+		invokeToFirstChatMs: elapsedMs(invokedAt, marks.firstChatDispatchAt),
 	});
 }
 
@@ -2528,6 +2571,7 @@ function logLaunchTiming(options: ExecutorOptions, startTime: number, marks: Lau
 async function driveChildRun(
 	ctx: ChildSessionContext,
 	startTime: number,
+	perfStartedAt: number,
 	lifecycle: Pick<RunRelease, "agentIdleTtlMs" | "prune">,
 ): Promise<DriveOutcome & { durationMs: number }> {
 	const { options, monitor } = ctx;
@@ -2540,12 +2584,19 @@ async function driveChildRun(
 	try {
 		const opened = await openChildSession(ctx);
 		reviveSession = opened.reviveSession;
+		ctx.setupPhase = "start-session";
+		options.onStartupPhase?.(ctx.setupPhase);
 		await startChildSession(ctx, opened.session, sessionAbortController.signal);
 		unsubscribe = monitor.attach(opened.session);
 		throwIfRunAborted(abortSignal);
-		await autoloadChildSkills(opened.session, options);
+		ctx.setupPhase = "autoload-skills";
+		options.onStartupPhase?.(ctx.setupPhase);
+		await autoloadChildSkills(ctx, opened.session);
+		throwIfRunAborted(abortSignal);
 		ctx.marks.readyAt = performance.now();
+		ctx.setupPhase = undefined;
 		driveStarted = true;
+		options.onStartupPhase?.("ready");
 		outcome = await driveSessionToYield(opened.session, monitor, options.task, options.outputSchema);
 		if (monitor.abortKind() === "stalled") {
 			if ((await settleActiveSessionAbort(monitor)) && monitor.prepareStallRecovery()) {
@@ -2571,7 +2622,7 @@ async function driveChildRun(
 			};
 		}
 	} finally {
-		outcome = withSetupAbort(outcome, monitor);
+		outcome = withSetupAbort(outcome, monitor, driveStarted ? undefined : ctx.setupPhase);
 		sessionAbortController.abort();
 		await releaseRunSession({
 			options,
@@ -2582,7 +2633,7 @@ async function driveChildRun(
 			reviveSession,
 		});
 	}
-	logLaunchTiming(options, startTime, ctx.marks);
+	logLaunchTiming(options, perfStartedAt, ctx.marks);
 	return { ...outcome, durationMs: Date.now() - startTime };
 }
 
@@ -2593,6 +2644,7 @@ export async function runSubprocess(spawnOptions: ExecutorOptions): Promise<Sing
 	const { agent, id, worktree, modelOverride, signal } = spawnOptions;
 	const startTime = Date.now();
 	if (signal?.aborted) return cancelledBeforeStart(spawnOptions);
+	const perfStartedAt = performance.now();
 
 	// An agent ALWAYS gets a durable session file — never an in-memory session that would silently lose
 	// its transcript (Law 10, no silent fallback). When the caller provides no artifacts dir, route the
@@ -2680,6 +2732,7 @@ export async function runSubprocess(spawnOptions: ExecutorOptions): Promise<Sing
 				marks: { perfStart: performance.now() },
 			},
 			startTime,
+			perfStartedAt,
 			{ agentIdleTtlMs: resolveAgentIdleTtlMs(settings), prune: resolveAgentPruneBudget(settings) },
 		);
 		monitor.finish();

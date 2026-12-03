@@ -697,6 +697,26 @@ export class StdioTransport implements MCPTransport {
 		// a request/error hybrid must not reject every pending client call.
 		// Correlated client replies have a separate validation path.
 		if ("method" in message) {
+			// A mixed frame carrying both `method` and `result`/`error` with a
+			// matching pending id is a malformed correlated reply, not a peer
+			// request; reject that call immediately instead of dropping it.
+			if (
+				("result" in message || "error" in message) &&
+				"id" in message &&
+				(typeof message.id === "string" || typeof message.id === "number")
+			) {
+				const pending = this.#pendingRequests.get(message.id);
+				if (pending) {
+					this.#pendingRequests.delete(message.id);
+					pending.reject(new Error("MCP stdio server returned an invalid JSON-RPC response envelope"));
+					return;
+				}
+				const stream = this.#streamRequests.get(message.id);
+				if (stream) {
+					stream.reject(new Error("MCP stdio server returned an invalid JSON-RPC response envelope"));
+					return;
+				}
+			}
 			const params = message.params;
 			if (
 				message.jsonrpc !== "2.0" ||

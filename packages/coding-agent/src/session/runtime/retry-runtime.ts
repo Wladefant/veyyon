@@ -11,6 +11,8 @@ import { scheduler } from "node:timers/promises";
 import { isProviderRefusalMessage } from "@veyyon/agent-core/replay-policy";
 import type { AssistantMessage, AssistantRetryRecovery, Model } from "@veyyon/ai";
 import * as AIError from "@veyyon/ai/error";
+import { parseRateLimitReason } from "@veyyon/ai/error/rate-limit";
+import { ANTHROPIC_API_ENDPOINT, ANTIGRAVITY_ENDPOINTS, CLOUD_CODE_ENDPOINT } from "@veyyon/catalog/provider-endpoints";
 import type { OperatorNotices } from "@veyyon/kernel/session/operator-notices";
 import {
 	calculateRetryBackoffDelayMs,
@@ -21,6 +23,7 @@ import {
 } from "@veyyon/kernel/session/retry-policy";
 import type { SessionEntry } from "@veyyon/kernel/session/session-entries";
 import { errorMessage, extractRetryHint, formatDuration, logger } from "@veyyon/utils";
+import { isUnexpectedSocketCloseMessage } from "@veyyon/utils/fetch-retry";
 import type { RecoveredRetryError } from "../../extensibility/shared-events";
 import { turnControlPrompts } from "../../prompts/turn-control/rows";
 import { isEmptyAssistantStop, isSameAssistantMessage } from "../agent-session-message-shapes";
@@ -43,8 +46,28 @@ import { sameMessageContent, sessionMessagePersistenceKey } from "../turn-persis
 import { parkUsageLimitedCredential } from "./provider-usage";
 import { RetryFallback, type RetryFallbackSession } from "./retry-fallback";
 
-// Match the exact socket-close error that the Codex transport emits.
-const CODEX_RETRYABLE_CLOSE = /^websocket closed \((?:1000|1006|1012)\)$/;
+// Match the exact close that the WebSocket transport emits.
+const WEBSOCKET_CLOSE = /^websocket closed \((\d+)\)$/;
+const PRIMARY_OUTAGE_WINDOW_MS = 60_000;
+const DNS_LOOKUP_FAILURE = /\bENOTFOUND[\s"']+([a-z0-9.-]+)/i;
+const CLOUD_CODE_DNS_HOSTS = [CLOUD_CODE_ENDPOINT, ...ANTIGRAVITY_ENDPOINTS].map(
+	endpoint => new URL(endpoint).hostname,
+);
+
+function isKnownEndpointDnsFailure(message: AssistantMessage, model: Model): boolean {
+	const text = message.errorMessage ?? "";
+	const host = DNS_LOOKUP_FAILURE.exec(text)?.[1]?.toLowerCase();
+	if (!host) return false;
+	const status = message.errorStatus ?? AIError.status({ message: text });
+	const baseUrl = model.baseUrl || (model.api === "anthropic-messages" ? ANTHROPIC_API_ENDPOINT : "");
+	if (status === undefined && host === URL.parse(baseUrl)?.hostname) return true;
+	// The Cloud Code Assist sidecar can wrap the upstream lookup failure in a 502.
+	return (
+		(model.provider === "google-antigravity" || model.provider === "google-gemini-cli") &&
+		(status === undefined || status === 502) &&
+		CLOUD_CODE_DNS_HOSTS.includes(host)
+	);
+}
 
 /** How a failed turn entered retry handling: which switches the recovery may make. */
 interface RetryEntryOptions {
@@ -52,6 +75,7 @@ interface RetryEntryOptions {
 	fireworksFastFallback?: boolean;
 	hardErrorFallback?: boolean;
 	preserveFailedTurn?: boolean;
+	knownEndpointDns?: boolean;
 }
 
 /** One retry attempt: the failure it answers, and the wait and switches decided for it. */
@@ -71,6 +95,8 @@ interface RetryAttempt {
 	delayMs: number;
 	switchedCredential: boolean;
 	switchedModel: boolean;
+	primaryProbeFailed?: boolean;
+	retryingDnsSelector?: boolean;
 	/** Set when a usage limit pinned the wait to credential availability; the retry-after bump then stays off. */
 	usageLimitWaitMs: number | undefined;
 	quotaMessage?: string;
@@ -93,6 +119,8 @@ export interface RetryHost {
 	 * message rather than for the session, because the settle runs after `abort()` has returned.
 	 */
 	abortIsDeliberate(message: AssistantMessage): boolean;
+	/** Check and retract the live draft synchronously; false if its rows cannot be removed. */
+	tryRetractRetryDraft(persistenceKey: string): boolean;
 	/** Switch the active model and reset the provider sessions the switch invalidates. */
 	setModelWithProviderSessionReset(model: Model): void;
 	resetCurrentResponsesProviderSession(reason: string): void;
@@ -109,7 +137,9 @@ export class RetryRuntime {
 	readonly #host: RetryHost;
 	#abortController: AbortController | undefined = undefined;
 	#attempt = 0;
+	#primaryOutageDeadline: number | undefined;
 	#retriedCodexClose = false;
+	readonly #retriedDnsSelectors = new Set<string>();
 	/** Continuations spent on transport deaths inside an unreplayable tool batch;
 	 *  charged against the same budget as a retry, and restored both by a turn that
 	 *  lands and by a new prompt, which is a new incident. */
@@ -118,6 +148,7 @@ export class RetryRuntime {
 	#release: (() => void) | undefined = undefined;
 	readonly #fallback: RetryFallback;
 	#pendingRecoveredErrors: PendingRecoveredRetryError[] = [];
+	stopOnModelNotFound = false;
 	/** The classification each failed message last logged: one failure is classified at each recovery check, and logged once. */
 	readonly #loggedClassification = new WeakMap<AssistantMessage, string>();
 
@@ -156,6 +187,8 @@ export class RetryRuntime {
 		// provider that dies every attempt.
 		this.#batchContinues = 0;
 		this.#retriedCodexClose = false;
+		this.#primaryOutageDeadline = undefined;
+		this.#retriedDnsSelectors.clear();
 	}
 
 	/**
@@ -167,7 +200,7 @@ export class RetryRuntime {
 		const activeModel = this.#session.model;
 		const trace: string[] = [];
 		const sameApi = !activeModel || message.api === activeModel.api;
-		const id = sameApi
+		let id = sameApi
 			? AIError.classifyMessage(message, trace)
 			: AIError.classifyMessage(
 					{
@@ -178,6 +211,13 @@ export class RetryRuntime {
 					},
 					trace,
 				);
+		const bareServerError = !message.errorMessage && id >= 500 && id < 600;
+		// A numeric id means no classifier flag took precedence over the gateway status.
+		const unclassifiedBadGateway = id === 502 && message.errorStatus === 502;
+		if (bareServerError || unclassifiedBadGateway) {
+			trace.push(bareServerError ? "bare-server-error" : "structured-bad-gateway");
+			id = AIError.create(AIError.Flag.Transient);
+		}
 		// The rules that decided it, not only what it decided: a retry nobody expected, or a failure
 		// that surfaced when a retry was due, is diagnosed from this line instead of by re-running the
 		// classifier's conditions by hand against the provider's sentence.
@@ -227,6 +267,25 @@ export class RetryRuntime {
 	}
 
 	/**
+	 * A socket reset leaves a draft, not an answer. Restart only plain assistant
+	 * output, whose interrupted draft we can retract. Never take this path on a
+	 * tool turn or when a remote agent may have done work inside the request.
+	 */
+	#canRestartSocketResetDraft(message: AssistantMessage): boolean {
+		const api = this.#session.model?.api ?? message.api;
+		if (api.endsWith("-agent") || message.api.endsWith("-agent")) return false;
+		const error = message.errorMessage ?? "";
+		return (
+			message.stopReason === "error" &&
+			(isUnexpectedSocketCloseMessage(error) || /\bECONNRESET\b/.test(error)) &&
+			!message.incompleteToolCalls?.length &&
+			message.content.every(block => block.type === "text" || block.type === "thinking") &&
+			message.content.some(block => block.type === "text" && block.text.trim().length > 0) &&
+			!this.#host.abortIsDeliberate(message)
+		);
+	}
+
+	/**
 	 * Check if an error is retryable (transient errors or usage limits).
 	 * Context overflow is NOT retryable (handled by compaction instead).
 	 * Usage-limit errors are retryable because the retry handler performs credential switching.
@@ -240,9 +299,10 @@ export class RetryRuntime {
 		if (AIError.isContextOverflow(message, contextWindow)) return false;
 
 		if (isProviderRefusalMessage(message)) return true;
-		return AIError.retriable(id, {
-			replayUnsafe: hasReplayUnsafeOutput(message, this.#session.agent.state.messages),
-		});
+		const replayUnsafe =
+			!this.#canRestartSocketResetDraft(message) &&
+			hasReplayUnsafeOutput(message, this.#session.agent.state.messages);
+		return AIError.retriable(id, { replayUnsafe });
 	}
 
 	/**
@@ -343,21 +403,16 @@ export class RetryRuntime {
 
 	/** Forget the active fallback: an explicit model change supersedes it. */
 	clearActiveFallback(): void {
+		this.#primaryOutageDeadline = undefined;
 		this.#fallback.clear();
 	}
 
 	/** Restore the primary model a fallback replaced, once its cooldown has expired between retry sequences. */
-	async maybeRestoreFallbackPrimary(): Promise<void> {
-		// Restoring the primary means "the fallback is no longer needed", which is
-		// only ever true between retry sequences, never inside one. The cooldown
-		// that guards this is shorter than a retry budget takes to burn
-		// (SERVER_ERROR suppresses for 20s; ten retries capped at
-		// RETRY_BACKOFF_MAX_DELAY_MS run ~55s), so without this check the primary
-		// came back mid-sequence, the next failure hopped away again on a budget
-		// freshly reset to 1, and the pair cycled for as long as the fault lasted.
-		// Every lap re-sent the whole prompt at full input rate.
-		if (this.#attempt > 0) return;
-		await this.#fallback.maybeRestorePrimary();
+	async maybeRestoreFallbackPrimary(signal: AbortSignal): Promise<void> {
+		// An expired cooldown can start a new turn on the primary, but must not
+		// restart the same failing turn on a fresh retry budget.
+		if (this.#attempt > 0 || this.#batchContinues > 0) return;
+		await this.#fallback.maybeRestorePrimary(signal);
 	}
 
 	/**
@@ -393,6 +448,17 @@ export class RetryRuntime {
 			this.#host.resetSessionStopContinuationState();
 			return true;
 		}
+		const pinned = this.#session.modelRegistry.authStorage.hasRunOAuthPin(msg.provider);
+		const status = msg.errorStatus;
+		if (
+			msg.stopReason === "error" &&
+			((this.stopOnModelNotFound && status === 404) ||
+				(pinned && (status === 401 || status === 403 || status === 404 || status === 429)))
+		) {
+			if (this.#gate) await this.#endWithFailure(msg, this.#attempt, msg.errorMessage);
+			else this.resolve(msg.stopReason);
+			return true;
+		}
 		// Fireworks Fast variants degrade to their base model on a failed turn — including hard
 		// router errors the generic retry classifier rejects — so this runs before the standard
 		// retryability check.
@@ -402,7 +468,23 @@ export class RetryRuntime {
 		) {
 			return true;
 		}
-		if (this.#isRetryableError(msg)) {
+		const model = this.#session.model;
+		let knownEndpointDns = false;
+		if (
+			model &&
+			msg.stopReason === "error" &&
+			isKnownEndpointDnsFailure(msg, model) &&
+			!this.#host.abortIsDeliberate(msg) &&
+			!isProviderRefusalMessage(msg) &&
+			!AIError.isContextOverflow(msg, model.contextWindow ?? 0) &&
+			!hasReplayUnsafeOutput(msg, this.#session.agent.state.messages)
+		) {
+			const id = this.#classify(msg);
+			knownEndpointDns = (id === 0 || AIError.retriable(id)) && !AIError.is(id, AIError.Flag.UsageLimit);
+		}
+		if (knownEndpointDns) {
+			if (await this.#handleRetryableError(msg, { knownEndpointDns })) return true;
+		} else if (this.#isRetryableError(msg)) {
 			if (await this.#handleRetryableError(msg)) return true;
 		} else if (
 			// A non-retryable hard error on a model covered by a configured fallback chain: retrying
@@ -420,6 +502,7 @@ export class RetryRuntime {
 		// The provider's own words are the only record of why the request failed; the session file holds
 		// them, and without this line the log held only the classification.
 		if (msg.stopReason === "error") {
+			if (!isProviderRefusalMessage(msg)) await this.#host.persistLifecycleErrorMessage(msg);
 			logger.warn("Provider error ended the turn", {
 				provider: msg.provider,
 				model: msg.model,
@@ -478,14 +561,15 @@ export class RetryRuntime {
 		// Create the retry gate on the first attempt so waitForRetry() can await it.
 		this.#ensureGate();
 
-		const errorMessage = message.errorMessage || "Unknown error";
+		const originalError = message.errorMessage || "Unknown error";
 		const id = this.#classify(message);
 		const staleReplay = AIError.is(id, AIError.Flag.StaleResponsesItem);
+		const discardDraft = this.#canRestartSocketResetDraft(message);
 		const attempt: RetryAttempt = {
 			message,
 			id,
-			errorMessage,
-			parsedRetryAfterMs: extractRetryHint(undefined, errorMessage),
+			errorMessage: originalError,
+			parsedRetryAfterMs: extractRetryHint(undefined, originalError),
 			// All attempts on the current model are spent. Don't fail yet: the
 			// fallback chain gets one last consult. Credential rotation can
 			// consume the entire budget without the fallback branch ever running
@@ -495,7 +579,7 @@ export class RetryRuntime {
 			budgetExhausted: this.#attempt > policy.maxRetries,
 			classifierRefusal: isProviderRefusalMessage(message),
 			modelNotInPlan: AIError.is(id, AIError.Flag.ModelNotInPlan),
-			options,
+			options: discardDraft ? { ...options, allowModelFallback: false } : options,
 			delayMs: staleReplay ? 0 : calculateRetryBackoffDelayMs(policy.baseDelayMs, this.#attempt),
 			switchedCredential: false,
 			switchedModel: false,
@@ -511,9 +595,38 @@ export class RetryRuntime {
 			}
 			if (!attempt.switchedCredential) await this.#switchModel(attempt, policy.maxDelayMs);
 		}
-		if (await this.#closeUnrecoverable(attempt, policy.maxDelayMs)) return false;
+		const attemptNumber = this.#attempt;
+		const unrecoverable = await this.#closeUnrecoverable(attempt, policy.maxDelayMs);
+		if (options?.knownEndpointDns) {
+			logger.debug("Known endpoint DNS recovery", {
+				sessionId: this.#session.sessionId,
+				generation,
+				attempt: attemptNumber,
+				kind: AIError.stringify(id),
+				policySource: describeRetryPolicySource(policy),
+				maxAttempts: policy.maxRetries,
+				delayMs: attempt.delayMs,
+				selection: unrecoverable ? "surface" : attempt.switchedModel ? "fallback" : "same-selector",
+			});
+		}
+		if (unrecoverable) return false;
 
-		await this.#recordPendingRecoveredError(message, id, attempt);
+		const recorded = await this.#recordPendingRecoveredError(
+			message,
+			id,
+			attempt,
+			discardDraft ? generation : undefined,
+		);
+		if (!recorded) {
+			const retriesSpent = this.#attempt - 1;
+			if (retriesSpent > 0) {
+				await this.#endWithFailure(message, retriesSpent, message.errorMessage);
+			} else {
+				this.#attempt = 0;
+				this.resolve(message.stopReason);
+			}
+			return false;
+		}
 
 		await this.#host.emitSessionEvent({
 			type: "auto_retry_start",
@@ -571,10 +684,24 @@ export class RetryRuntime {
 		// continuation that still fails locally must close the retry saga —
 		// otherwise auto_retry_end never fires, retryPromise stays pending, and
 		// the in-flight prompt() (and the TUI retry indicator) hang forever.
+		const gate = this.#gate;
+		const failScheduledRetry = (error: unknown) => {
+			if (!gate || this.#gate !== gate) return;
+			void this.#failRetryAfterLocalContinueError(message, error).catch(failure => {
+				logger.warn("Could not report retry continuation failure", { error: errorMessage(failure) });
+			});
+		};
+		logger.debug("Retry continuation scheduled", {
+			sessionId: this.#session.sessionId,
+			generation,
+			attempt: this.#attempt,
+			model: this.#session.model?.id,
+		});
 		this.#host.scheduleAgentContinue({
 			delayMs: 1,
 			generation,
-			onError: error => void this.#failRetryAfterLocalContinueError(message, error),
+			onError: failScheduledRetry,
+			onSkip: reason => failScheduledRetry(new Error(`Retry continuation skipped: ${reason}`)),
 		});
 
 		return true;
@@ -585,6 +712,7 @@ export class RetryRuntime {
 	 * credential or a banked Codex reset takes over, else {@link parkUsageLimitedCredential}'s.
 	 */
 	async #parkUsageLimit(attempt: RetryAttempt, model: Model): Promise<void> {
+		if (this.#session.modelRegistry.authStorage.hasRunOAuthPin(model.provider)) return;
 		const failedCredentialId = Number(attempt.message.usage?.credentialId);
 		const park = await parkUsageLimitedCredential(
 			this.#session.modelRegistry.authStorage,
@@ -621,26 +749,79 @@ export class RetryRuntime {
 		const activeModel = this.#session.model;
 		if (!activeModel) return;
 		const currentSelector = formatRetryFallbackSelector(activeModel, this.#session.thinkingLevel);
-		const allowModelFallback = attempt.options?.allowModelFallback !== false;
+		const allowModelFallback =
+			attempt.options?.allowModelFallback !== false &&
+			!this.#session.modelRegistry.authStorage.hasRunOAuthPin(activeModel.provider);
+		const chainEnabled = this.#fallback.chainEnabled;
+		const isUsageLimit = AIError.is(attempt.id, AIError.Flag.UsageLimit);
+		const status = attempt.message.errorStatus ?? AIError.status({ message: attempt.errorMessage });
+		const closeCode = WEBSOCKET_CLOSE.exec(attempt.errorMessage)?.[1];
+		const retryableClose = closeCode === "1000" || closeCode === "1006" || closeCode === "1012";
+		const authFailed = status === 401 || status === 403 || AIError.is(attempt.id, AIError.Flag.AuthFailed);
+		const primaryOutage =
+			allowModelFallback &&
+			chainEnabled &&
+			this.#fallback.activeRole === undefined &&
+			!attempt.classifierRefusal &&
+			!attempt.options?.hardErrorFallback &&
+			!attempt.options?.fireworksFastFallback &&
+			(closeCode === undefined || retryableClose) &&
+			!isUsageLimit &&
+			!authFailed &&
+			!AIError.is(attempt.id, AIError.Flag.MalformedFunctionCall) &&
+			status !== 429 &&
+			parseRateLimitReason(attempt.errorMessage) !== "RATE_LIMIT_EXCEEDED" &&
+			(attempt.options?.knownEndpointDns || AIError.is(attempt.id, AIError.Flag.Transient));
+		attempt.primaryProbeFailed = primaryOutage && this.#fallback.probingPrimary;
+		const delayWithHint = Math.max(attempt.delayMs, attempt.parsedRetryAfterMs ?? 0);
+		if (primaryOutage && !attempt.primaryProbeFailed) {
+			const now = performance.now();
+			this.#primaryOutageDeadline ??= now + PRIMARY_OUTAGE_WINDOW_MS;
+			const delayMs = Math.max(1, delayWithHint);
+			if (
+				!attempt.budgetExhausted &&
+				now + delayMs < this.#primaryOutageDeadline &&
+				(maxDelayMs <= 0 || delayMs <= maxDelayMs)
+			) {
+				attempt.delayMs = delayMs;
+				attempt.retryingDnsSelector = attempt.options?.knownEndpointDns;
+				return;
+			}
+		} else {
+			this.#primaryOutageDeadline = undefined;
+			if (
+				attempt.options?.knownEndpointDns &&
+				!attempt.primaryProbeFailed &&
+				!attempt.budgetExhausted &&
+				!this.#retriedDnsSelectors.has(currentSelector)
+			) {
+				const delayMs = Math.max(1, delayWithHint);
+				if (maxDelayMs <= 0 || delayMs <= maxDelayMs) {
+					attempt.delayMs = delayMs;
+					this.#retriedDnsSelectors.add(currentSelector);
+					attempt.retryingDnsSelector = true;
+					return;
+				}
+			}
+		}
 		// A refusal chain stops at the retry budget: the exhausted-attempt
 		// last resort is for provider failures, not classifier decisions.
-		const chainEnabled = this.#fallback.chainEnabled;
 		if (
 			allowModelFallback &&
 			chainEnabled &&
 			!attempt.budgetExhausted &&
 			(maxDelayMs <= 0 || attempt.delayMs <= maxDelayMs) &&
 			!attempt.options?.hardErrorFallback &&
+			!primaryOutage &&
 			!attempt.classifierRefusal &&
 			!this.#retriedCodexClose &&
 			activeModel.api === "openai-codex-responses" &&
-			CODEX_RETRYABLE_CLOSE.test(attempt.errorMessage)
+			retryableClose
 		) {
 			// Do not cool down the model until it has had one chance to recover.
 			this.#retriedCodexClose = true;
 			return;
 		}
-		const isUsageLimit = AIError.is(attempt.id, AIError.Flag.UsageLimit);
 		if (allowModelFallback && !attempt.classifierRefusal && (chainEnabled || isUsageLimit)) {
 			this.#fallback.noteCooldown(currentSelector, attempt.parsedRetryAfterMs, attempt.errorMessage, {
 				scope: isUsageLimit ? "global" : "session",
@@ -649,6 +830,7 @@ export class RetryRuntime {
 		if (allowModelFallback && chainEnabled && !(attempt.budgetExhausted && attempt.classifierRefusal)) {
 			attempt.switchedModel = await this.#fallback.tryChain(currentSelector, {
 				pinFallback: attempt.classifierRefusal,
+				usageLimited: isUsageLimit,
 			});
 		}
 		// Auto fallback from a Fireworks Fast variant to its base model. Independent
@@ -674,6 +856,9 @@ export class RetryRuntime {
 	 */
 	async #closeUnrecoverable(attempt: RetryAttempt, maxDelayMs: number): Promise<boolean> {
 		const { message, switchedModel } = attempt;
+		if (attempt.primaryProbeFailed && !switchedModel) {
+			return this.#endWithFailure(message, this.#attempt - 1, message.errorMessage);
+		}
 		if (attempt.budgetExhausted) {
 			// Max retries exceeded and no fallback model to switch to.
 			if (!switchedModel) return this.#endWithFailure(message, this.#attempt - 1, message.errorMessage);
@@ -681,9 +866,17 @@ export class RetryRuntime {
 			// counter in place would exhaust it again on its first error.
 			this.#attempt = 1;
 		}
+		if (
+			attempt.options?.knownEndpointDns &&
+			!switchedModel &&
+			!attempt.retryingDnsSelector &&
+			!AIError.retriable(attempt.id)
+		) {
+			return this.#endWithFailure(message, this.#attempt, attempt.errorMessage);
+		}
 		if (attempt.classifierRefusal && !switchedModel) {
 			this.#attempt = 0;
-			this.resolve();
+			this.resolve(message.stopReason);
 			return true;
 		}
 		// No account of this provider can serve the model on its plan and no fallback model took over.
@@ -699,7 +892,7 @@ export class RetryRuntime {
 		const switchOnly = attempt.options?.fireworksFastFallback || attempt.options?.hardErrorFallback;
 		if (switchOnly && !switchedModel && !this.#isRetryableError(message)) {
 			this.#attempt = 0;
-			this.resolve();
+			this.resolve(message.stopReason);
 			return true;
 		}
 		// Fail-fast cap: if the provider asks us to wait longer than
@@ -727,7 +920,7 @@ export class RetryRuntime {
 		this.#attempt = 0;
 		await this.#host.emitSessionEvent({ type: "auto_retry_end", success: false, attempt, finalError });
 		this.#pendingRecoveredErrors = [];
-		this.resolve(); // Resolve so waitForRetry() completes
+		this.resolve(message.stopReason); // Resolve so waitForRetry() completes
 		return true;
 	}
 
@@ -814,17 +1007,21 @@ export class RetryRuntime {
 	async #failRetryAfterLocalContinueError(message: AssistantMessage, error: unknown): Promise<void> {
 		if (this.#attempt === 0) return;
 		const attempt = this.#attempt;
+		const gate = this.#gate;
 		this.#attempt = 0;
 		const localError = errorMessage(error);
-		await this.#host.persistLifecycleErrorMessage(message);
-		await this.#host.emitSessionEvent({
-			type: "auto_retry_end",
-			success: false,
-			attempt,
-			finalError: `Retry continuation failed locally: ${localError}. Original error: ${message.errorMessage ?? "Unknown error"}`,
-		});
 		this.#pendingRecoveredErrors = [];
-		this.resolve();
+		try {
+			await this.#host.persistLifecycleErrorMessage(message);
+			await this.#host.emitSessionEvent({
+				type: "auto_retry_end",
+				success: false,
+				attempt,
+				finalError: `Retry continuation failed locally: ${localError}. Original error: ${message.errorMessage ?? "Unknown error"}`,
+			});
+		} finally {
+			if (this.#gate === gate) this.resolve(message.stopReason);
+		}
 	}
 
 	/** Cancel an in-progress retry wait and release the gate. */
@@ -852,7 +1049,9 @@ export class RetryRuntime {
 
 		// Reset retry budget for a fresh attempt
 		this.#attempt = 0;
+		this.#primaryOutageDeadline = undefined;
 		this.#retriedCodexClose = false;
+		this.#retriedDnsSelectors.clear();
 
 		// Re-attempt the turn
 		this.#host.scheduleAgentContinue({ delayMs: 1 });
@@ -876,8 +1075,10 @@ export class RetryRuntime {
 		this.#release = resolve;
 	}
 
-	/** Resolve the pending retry gate. */
-	resolve(): void {
+	/** Resolve the retry gate; a terminal provider error also ends a recovery probe. */
+	resolve(stopReason?: AssistantMessage["stopReason"]): void {
+		this.#primaryOutageDeadline = undefined;
+		if (stopReason === "error") this.#fallback.closePrimaryProbe();
 		if (this.#release) {
 			this.#release();
 			this.#release = undefined;
@@ -895,11 +1096,13 @@ export class RetryRuntime {
 		const batchContinues = this.#batchContinues;
 		const landed = message.stopReason !== "error" && !isEmptyAssistantStop(message);
 		if (landed) {
+			if (message.stopReason !== "aborted") this.#fallback.closePrimaryProbe();
 			// A turn that reached the provider and came back with something is the evidence the
 			// transport recovered; the next transport death gets the full budget. An EMPTY turn is
 			// not that evidence: clearing the counter on one would leave the end event below nothing
 			// to fire on once the empty-stop ladder produced a real turn.
 			this.#batchContinues = 0;
+			this.#primaryOutageDeadline = undefined;
 			this.#retriedCodexClose = false;
 		}
 		// An unreplayable-batch continuation announces its wait through the same event as the retry
@@ -981,10 +1184,11 @@ export class RetryRuntime {
 		message: AssistantMessage,
 		id: number,
 		options: { switchedCredential: boolean; switchedModel: boolean; delayMs: number },
-	): Promise<void> {
+		draftGeneration: number | undefined,
+	): Promise<boolean> {
 		await this.#host.persistLifecycleErrorMessage(message);
 		const persistenceKey = sessionMessagePersistenceKey(message);
-		if (!persistenceKey) return;
+		if (!persistenceKey) return draftGeneration === undefined;
 		let branchEntry: SessionEntry | undefined;
 		for (const entry of this.#session.sessionManager.getBranch().slice().reverse()) {
 			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
@@ -995,8 +1199,31 @@ export class RetryRuntime {
 			branchEntry = entry;
 			break;
 		}
-		if (!branchEntry) return;
-		if (this.#pendingRecoveredErrors.some(error => error.entryId === branchEntry.id)) return;
+		if (draftGeneration !== undefined) {
+			// A check without retraction would race terminal rendering during
+			// the journal write. Refuse before changing the journal or context.
+			if (
+				this.#host.promptGeneration() !== draftGeneration ||
+				this.#host.abortIsDeliberate(message) ||
+				!this.#host.tryRetractRetryDraft(persistenceKey)
+			) {
+				return false;
+			}
+		}
+		if (branchEntry?.type !== "message" || branchEntry.message.role !== "assistant") return true;
+		if (draftGeneration !== undefined) {
+			// Keep the diagnostic, not the draft. On reload the transcript must
+			// show the same replacement as the live display.
+			const previous = branchEntry.message;
+			branchEntry.message = { ...previous, content: [] };
+			try {
+				await this.#session.sessionManager.rewriteEntries([branchEntry]);
+			} catch (error) {
+				branchEntry.message = previous;
+				throw error;
+			}
+		}
+		if (this.#pendingRecoveredErrors.some(error => error.entryId === branchEntry.id)) return true;
 		const rateLimited = AIError.is(id, AIError.Flag.UsageLimit);
 		const recovery = retryRecoveryKind(id, options.switchedCredential, options.switchedModel, options.delayMs);
 		const note = retryRecoveryNote(recovery, rateLimited);
@@ -1007,6 +1234,7 @@ export class RetryRuntime {
 			attempt: this.#attempt,
 			note,
 		});
+		return true;
 	}
 
 	async #markPendingRecoveredErrors(supersedingMessage: AssistantMessage): Promise<RecoveredRetryError[]> {

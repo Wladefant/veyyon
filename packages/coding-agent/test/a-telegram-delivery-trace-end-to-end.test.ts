@@ -17,9 +17,9 @@ import { type as arkType } from "arktype";
 import { ModelRegistry } from "../src/config/model-registry";
 import { resetSettingsForTest, Settings } from "../src/config/settings";
 import { serveTerminalControl, type TerminalOwner } from "../src/launch/terminal-control";
+import { startTerminalControl } from "../src/launch/terminal-control-session";
 import { submitInteractiveInput } from "../src/main";
 import { InteractiveMode } from "../src/modes/terminal/interactive-mode";
-import { startTerminalControl } from "../src/modes/terminal/terminal-control";
 import type { SubmittedUserInput } from "../src/modes/terminal/types";
 import { AgentSession } from "../src/session/agent-session";
 import { OperatorAnswerInbox } from "../src/session/operator-answer-inbox";
@@ -126,6 +126,26 @@ async function createInteractiveMode(session: AgentSession, cwd: string): Promis
 	return mode;
 }
 
+function observeUserMessages(session: AgentSession) {
+	const messages: unknown[] = [];
+	cleanup.push(
+		session.subscribe(event => {
+			if (event.type === "message_start" && event.message.role === "user") messages.push(event.message);
+		}),
+	);
+	return messages;
+}
+
+async function journalUserMessages(store: SessionManager) {
+	await store.flush();
+	return (await fs.readFile(store.getSessionFile()!, "utf8"))
+		.trimEnd()
+		.split("\n")
+		.map(line => JSON.parse(line))
+		.filter(row => row.type === "message" && row.message.role === "user")
+		.map(row => row.message);
+}
+
 describe("telegram delivery tracing end-to-end", () => {
 	it("traces all 5 delivery stages with fake provider and no prompt text leaked", async () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "trace-test-root-"));
@@ -174,6 +194,7 @@ describe("telegram delivery tracing end-to-end", () => {
 		});
 		cleanup.push(() => session.dispose());
 
+		const live = observeUserMessages(session);
 		const mode = await createInteractiveMode(session, tempDir);
 
 		const serverClose = await startTerminalControl(mode);
@@ -182,11 +203,14 @@ describe("telegram delivery tracing end-to-end", () => {
 		const owner = await readOwner(tempDir);
 		const client = connect(owner);
 
-		// Wire input callback to trigger submitInteractiveInput
+		// The interactive loop installs a fresh one-shot callback for every idle turn.
 		let submissionSettled: Promise<void> | undefined;
-		mode.onInputCallback = (input: SubmittedUserInput) => {
-			submissionSettled = submitInteractiveInput(mode, session, input);
+		const armInput = () => {
+			mode.onInputCallback = (input: SubmittedUserInput) => {
+				submissionSettled = submitInteractiveInput(mode, session, input);
+			};
 		};
+		armInput();
 
 		const SECRET_PROMPT_TEXT = "super-secret-user-prompt-12345";
 		const traceData: utils.TelegramDeliveryTraceData = {
@@ -234,6 +258,9 @@ describe("telegram delivery tracing end-to-end", () => {
 			state: "delivered",
 			outcome: "started",
 		});
+		const provenance = { version: 1, origin: "terminal", messageId: "msg-trace-1", targetSessionId: owner.sessionId };
+		expect(live).toEqual([expect.objectContaining({ provenance })]);
+		expect(await journalUserMessages(store)).toEqual([expect.objectContaining({ provenance })]);
 
 		// Verify logged stages and exact order
 		const stages = loggedTraces.map(t => t.context.stage);
@@ -297,6 +324,36 @@ describe("telegram delivery tracing end-to-end", () => {
 
 		// No new trace entries for dedup delivery!
 		expect(loggedTraces.length).toBe(countBefore);
+
+		armInput();
+		const scheduler = { op: "deliver", text: "Scheduled prompt", mode: "auto", origin: "scheduler" };
+		const durableId = `telegram-${"a".repeat(64)}`;
+		client.send({ ...scheduler, id: "req-scheduler-trace", messageId: "scheduled-trace", telegramTrace: traceData });
+		expect(await client.next(f => f.id === "req-scheduler-trace")).toMatchObject({
+			ok: false,
+			error: "Error: Invalid delivery",
+		});
+		client.send({ ...scheduler, id: "req-scheduler-durable", messageId: durableId });
+		expect(await client.next(f => f.id === "req-scheduler-durable")).toMatchObject({
+			ok: false,
+			error: "Error: Invalid delivery",
+		});
+		expect(live).toHaveLength(1);
+
+		const messageId = "scheduled-1";
+		client.send({ ...scheduler, id: "req-scheduler", messageId });
+		expect(await client.next(f => f.id === "req-scheduler")).toMatchObject({ ok: true, result: "started" });
+		await submissionSettled;
+		await session.waitForIdle();
+		const schedulerProvenance = { version: 1, origin: "scheduler", messageId, targetSessionId: owner.sessionId };
+		expect(live).toEqual([
+			expect.objectContaining({ provenance }),
+			expect.objectContaining({ provenance: schedulerProvenance }),
+		]);
+		expect(await journalUserMessages(store)).toEqual([
+			expect.objectContaining({ provenance }),
+			expect.objectContaining({ provenance: schedulerProvenance }),
+		]);
 	});
 
 	it("traces streaming steer and followUp with exact-turn attribution and strict order", async () => {
@@ -380,6 +437,7 @@ describe("telegram delivery tracing end-to-end", () => {
 		});
 		cleanup.push(() => session.dispose());
 
+		const live = observeUserMessages(session);
 		const mode = await createInteractiveMode(session, tempDir);
 
 		const serverClose = await startTerminalControl(mode);
@@ -440,6 +498,8 @@ describe("telegram delivery tracing end-to-end", () => {
 			result: { accepted: true, messageId: "msg-followup-1" },
 		});
 
+		await client.next(f => client.isDeliveryEvent(f, "msg-steer-1"));
+		await client.next(f => client.isDeliveryEvent(f, "msg-followup-1"));
 		// Release the tool execution now
 		signalFinishTool();
 
@@ -467,6 +527,16 @@ describe("telegram delivery tracing end-to-end", () => {
 			state: "delivered",
 			outcome: "queued",
 		});
+		const expected = [
+			expect.not.objectContaining({ provenance: expect.anything() }),
+			...["msg-steer-1", "msg-followup-1"].map(messageId =>
+				expect.objectContaining({
+					provenance: { version: 1, origin: "terminal", messageId, targetSessionId: owner.sessionId },
+				}),
+			),
+		];
+		expect(live).toEqual(expected);
+		expect(await journalUserMessages(store)).toEqual(expected);
 
 		// Exact lifecycle order checks
 		const steerRecords = loggedTraces.filter(t => t.context.traceId === "-100222333:7001:101");

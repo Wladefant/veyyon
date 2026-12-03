@@ -20,6 +20,7 @@ interface Job {
 	name?: string;
 	needs?: string | string[];
 	if?: string;
+	"timeout-minutes"?: number | string;
 	"runs-on": string[];
 	outputs?: Record<string, string>;
 	steps: Step[];
@@ -84,6 +85,7 @@ function context({
 	prepared = "success",
 	focusedTests = "",
 	workflowChanged = "true",
+	workflowOnly = "false",
 	installed = "success",
 	native = false,
 	headRef = "feature/example",
@@ -100,6 +102,7 @@ function context({
 	prepared?: string;
 	focusedTests?: string;
 	workflowChanged?: string;
+	workflowOnly?: string;
 	installed?: string;
 	native?: boolean;
 	headRef?: string;
@@ -136,11 +139,11 @@ function context({
 		needs: {
 			prepare: {
 				result: prepared,
-				outputs: { native_ready: nativeReady },
+				outputs: { native_ready: nativeReady, workflow_only: workflowOnly },
 			},
 		},
 		steps: {
-			changed: { outputs: { workflow_changed: workflowChanged } },
+			changed: { outputs: { workflow_changed: workflowChanged, workflow_only: workflowOnly } },
 			install: { outcome: installed },
 			native: { outputs: { native_ready: nativeReady } },
 		},
@@ -163,24 +166,48 @@ function validate(workflow: Workflow): void {
 		equal(typeof workflow.on.workflow_dispatch?.inputs, "object");
 	});
 
-	check("only superseded tmp runs cancel on the same source ref", () => {
+	check("PR updates cancel only earlier runs in their own merge-ref group", () => {
+		const normalPr = context({ ref: "refs/pull/125/merge" });
 		const tmpPr = context({ headRef: "tmp/branch", ref: "refs/pull/123/merge" });
-		const nextTmpPr = context({ headRef: "tmp/branch", ref: "refs/pull/123/merge" });
-		const anotherTmpPr = context({ headRef: "tmp/other", ref: "refs/pull/124/merge" });
-		const normalPr = context({ headRef: "feature/example", ref: "refs/pull/125/merge" });
-		const tmpDispatch = context({ event: "workflow_dispatch", ref: "refs/heads/tmp/branch", target: head });
-		const normalDispatch = context({ event: "workflow_dispatch", target: head });
-		equal(evaluate(workflow.concurrency?.group, tmpPr), evaluate(workflow.concurrency?.group, nextTmpPr));
-		equal(evaluate(workflow.concurrency?.group, tmpPr), evaluate(workflow.concurrency?.group, tmpDispatch));
-		equal(
-			evaluate(workflow.concurrency?.group, tmpPr) === evaluate(workflow.concurrency?.group, anotherTmpPr),
-			false,
-		);
-		equal(evaluate(workflow.concurrency?.group, normalDispatch), `OVH CI-${head}`);
+		const anotherTmpPr = context({ headRef: "tmp/branch", ref: "refs/pull/124/merge" });
+		equal(evaluate(workflow.concurrency?.group, normalPr), "OVH CI-refs/pull/125/merge");
+		equal(evaluate(workflow.concurrency?.group, tmpPr), "OVH CI-refs/pull/123/merge");
+		equal(evaluate(workflow.concurrency?.group, anotherTmpPr), "OVH CI-refs/pull/124/merge");
+		equal(evaluate(workflow.concurrency?.["cancel-in-progress"], normalPr), true);
 		equal(evaluate(workflow.concurrency?.["cancel-in-progress"], tmpPr), true);
+	});
+
+	check("same-ref tmp manual dispatches keep cancelling superseded runs", () => {
+		const tmpDispatch = context({ event: "workflow_dispatch", ref: "refs/heads/tmp/branch", target: head });
+		equal(evaluate(workflow.concurrency?.group, tmpDispatch), "OVH CI-tmp/branch");
 		equal(evaluate(workflow.concurrency?.["cancel-in-progress"], tmpDispatch), true);
-		equal(evaluate(workflow.concurrency?.["cancel-in-progress"], normalPr), false);
-		equal(evaluate(workflow.concurrency?.["cancel-in-progress"], normalDispatch), false);
+	});
+
+	check("regular manual dispatches keep their groups without cancelling runs", () => {
+		const pinnedDispatch = context({ event: "workflow_dispatch", target: head });
+		const mainDispatch = context({ event: "workflow_dispatch" });
+		equal(evaluate(workflow.concurrency?.group, pinnedDispatch), `OVH CI-${head}`);
+		equal(evaluate(workflow.concurrency?.group, mainDispatch), "OVH CI-refs/heads/main");
+		for (const fixture of [pinnedDispatch, mainDispatch]) {
+			equal(evaluate(workflow.concurrency?.["cancel-in-progress"], fixture), false);
+		}
+	});
+
+	check("PR runs never share a concurrency group with any manual dispatch", () => {
+		const prs = [
+			context({ ref: "refs/pull/125/merge" }),
+			context({ headRef: "tmp/branch", ref: "refs/pull/123/merge" }),
+		];
+		const dispatches = [
+			context({ event: "workflow_dispatch", ref: "refs/heads/tmp/branch", target: head }),
+			context({ event: "workflow_dispatch", target: head }),
+			context({ event: "workflow_dispatch" }),
+		];
+		for (const pr of prs) {
+			for (const dispatch of dispatches) {
+				equal(evaluate(workflow.concurrency?.group, pr) === evaluate(workflow.concurrency?.group, dispatch), false);
+			}
+		}
 	});
 
 	check("draft allocates no job even after admission is activated", () => {
@@ -195,6 +222,60 @@ function validate(workflow: Workflow): void {
 
 	check("admitted ready same-repository PR runs related-test path", () => {
 		equal(eligibleJobs(context()), ["prepare", "test"]);
+	});
+
+	check("workflow-only PRs run the workflow validator without native or product test jobs", () => {
+		const fixture = context({ workflowOnly: "true" });
+		equal(eligibleJobs(fixture), ["prepare"]);
+		for (const id of ["selection", "native", "planner"]) {
+			const step = workflow.jobs.prepare!.steps.find(candidate => candidate.id === id);
+			equal(evaluate(step?.if, fixture), false);
+		}
+	});
+
+	check("automatic PR prepare has ten minutes and manual prepare has fifteen", () => {
+		const limit = String(workflow.jobs.prepare!["timeout-minutes"]);
+		equal(evaluate(limit, context()), 10);
+		equal(evaluate(limit, context({ event: "workflow_dispatch" })), 15);
+	});
+
+	check("automatic PR shards keep five minutes and manual shards keep fifteen", () => {
+		const limit = String(workflow.jobs.test!["timeout-minutes"]);
+		equal(evaluate(limit, context()), 5);
+		equal(evaluate(limit, context({ event: "workflow_dispatch" })), 15);
+	});
+
+	check("PR shard plans reserve two minutes for setup while manual plans keep their budget", () => {
+		const planner = workflow.jobs.prepare!.steps.find(step => step.id === "planner");
+		const dir = mkdtempSync(join(tmpdir(), "ovh-shard-budget-"));
+		try {
+			const input = join(dir, "selected.txt");
+			const output = join(dir, "out");
+			writeFileSync(input, "scripts/example.test.ts\n");
+			for (const [event, expected] of [
+				["pull_request", 180_000],
+				["workflow_dispatch", 480_000],
+			] as const) {
+				const limit = evaluate(planner?.env?.OVH_TARGET_SHARD_MS, context({ event }));
+				const run = spawnSync("node", ["scripts/ovh-test-shards.mjs", "--input", input, "--output", output], {
+					env: { ...process.env, GITHUB_OUTPUT: "", OVH_TARGET_SHARD_MS: String(limit) },
+					encoding: "utf8",
+					timeout: 10_000,
+				});
+				if (run.status !== 0) throw new Error(run.stderr || "Shard planner failed");
+				equal(JSON.parse(readFileSync(join(output, "plan.json"), "utf8")).targetDurationMs, expected);
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	check("full CI has no PR trigger and retains main, tags and manual dispatch", () => {
+		const source = new URL("../.github/workflows/ci.yml", import.meta.url);
+		const full = Bun.YAML.parse(readFileSync(source, "utf8")) as Workflow;
+		equal(full.on.pull_request, undefined);
+		equal(full.on.push, { branches: ["main"], tags: ["v*"] });
+		equal(Object.hasOwn(full.on, "workflow_dispatch"), true);
 	});
 
 	check("fork PR allocates no job", () => {

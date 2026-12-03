@@ -631,12 +631,19 @@ describe("config hot reload", () => {
 		before: SettingValue<SettingPath>;
 		after: SettingValue<SettingPath>;
 		retired?: true;
+		outcomePaths?: readonly string[];
 	}[] = [
 		{ path: "compaction.enabled", before: true, after: false },
 		{ path: "compaction.remote", before: true, after: false },
 		{ path: "compaction.midTurnEnabled", before: true, after: false },
 		{ path: "compaction.strategy", before: "summary", after: "summary" },
 		{ path: "compaction.threshold", before: "200000", after: "400000" },
+		{
+			path: "compaction.thresholdByModel",
+			before: { "openai/old": "80%" },
+			after: { "openai/new": 180000 },
+			outcomePaths: ["compaction.thresholdByModel.openai/old", "compaction.thresholdByModel.openai/new"],
+		},
 		{ path: "compaction.thresholdTokens", before: 100000, after: 200000, retired: true },
 		{ path: "compaction.thresholdPercent", before: 80, after: 90, retired: true },
 		{ path: "compaction.model", before: "openai/old", after: "openai/new" },
@@ -681,7 +688,9 @@ describe("config hot reload", () => {
 		for (const row of COMPACTION_RELOAD_CASES) {
 			const expected =
 				row.retired || JSON.stringify(row.before) === JSON.stringify(row.after) ? "unchanged" : "applied";
-			expect(result.outcomes).toContainEqual({ path: row.path, status: expected });
+			for (const outcomePath of row.outcomePaths ?? [row.path]) {
+				expect(result.outcomes).toContainEqual({ path: outcomePath, status: expected });
+			}
 			if (!row.retired) expect(settings.get(row.path as SettingPath)).toEqual(row.after);
 		}
 	});

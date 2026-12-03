@@ -166,17 +166,12 @@ interface GoogleWireTraits {
 	 */
 	readonly sendsPartId: boolean;
 	/**
-	 * What a tool call with no usable signature sends. Gemini 3 requires a thought signature on
-	 * function calls across conversation history. An imported turn's first function call may
-	 * carry Google's `skip_thought_signature_validator` bypass sentinel.
-	 *
-	 * - Public Gemini API (`google-generative-ai`): sends sentinel on all unsigned calls.
-	 * - Cloud Code Assist (`google-gemini-cli`): sends sentinel only on the first imported call
-	 *   per model turn; same-model unsigned parallel calls stay unsigned. (#9638, #844)
-	 * - Vertex AI: omits signatures on unsigned calls.
+	 * Where to use Google's `skip_thought_signature_validator` for a call with no usable signature.
+	 * Public Gemini 3 uses it on every unsigned call. Cloud Code Assist uses it when the
+	 * first call of a Gemini 4 step or an imported Gemini 3 step is unsigned (#1284, #844).
+	 * Unsigned parallel siblings stay unsigned (#9638). Vertex AI never sends the marker.
 	 */
-	readonly unsignedCallSignature: string | undefined;
-	readonly unsignedForeignCallSignature: string | undefined;
+	readonly unsignedToolCallPolicy: "all" | "first" | "first-foreign" | "none";
 	/**
 	 * Tool-result images nest inside `functionResponse.parts`. Gemini 3+ and the
 	 * non-Gemini models behind Cloud Code Assist / Antigravity accept that shape;
@@ -188,6 +183,13 @@ interface GoogleWireTraits {
 function googleWireTraits<T extends GoogleApiType>(model: Model<T>): GoogleWireTraits {
 	const gemini3 = isGemini3Model(model.id);
 	const geminiMajorVersion = getGeminiMajorVersion(model.id);
+	let unsignedToolCallPolicy: GoogleWireTraits["unsignedToolCallPolicy"] = "none";
+	if (model.api === "google-gemini-cli") {
+		if (geminiMajorVersion === 4) unsignedToolCallPolicy = "first";
+		else if (gemini3) unsignedToolCallPolicy = "first-foreign";
+	} else if (model.api === "google-generative-ai" && gemini3) {
+		unsignedToolCallPolicy = "all";
+	}
 	return {
 		supportsImages: model.input.includes("image"),
 		supportsVideos: model.input.includes("video"),
@@ -198,11 +200,7 @@ function googleWireTraits<T extends GoogleApiType>(model: Model<T>): GoogleWireT
 				(model.api === "google-generative-ai" && gemini3) ||
 				((model.api === "google-gemini-cli" || model.provider === "google-antigravity") &&
 					model.id.startsWith("gpt-oss-"))),
-		unsignedCallSignature: gemini3 && model.api === "google-generative-ai" ? SKIP_THOUGHT_SIGNATURE : undefined,
-		unsignedForeignCallSignature:
-			gemini3 && (model.api === "google-generative-ai" || model.api === "google-gemini-cli")
-				? SKIP_THOUGHT_SIGNATURE
-				: undefined,
+		unsignedToolCallPolicy,
 		multimodalFunctionResponse: geminiMajorVersion === undefined || geminiMajorVersion >= 3,
 	};
 }
@@ -338,12 +336,15 @@ class GoogleContentWriter {
 		const functionCall: FunctionCallPart = { name: block.name, args: block.arguments ?? {} };
 		if (this.traits.sendsPartId) functionCall.id = block.id;
 		const part: Part = { functionCall };
-		const effectiveSignature =
-			thoughtSignature ||
-			(!sameModel && firstFunctionCall
-				? this.traits.unsignedForeignCallSignature
-				: this.traits.unsignedCallSignature);
-		if (effectiveSignature) part.thoughtSignature = effectiveSignature;
+		const policy = this.traits.unsignedToolCallPolicy;
+		if (thoughtSignature) {
+			part.thoughtSignature = thoughtSignature;
+		} else if (
+			policy === "all" ||
+			(firstFunctionCall && (policy === "first" || (policy === "first-foreign" && !sameModel)))
+		) {
+			part.thoughtSignature = SKIP_THOUGHT_SIGNATURE;
+		}
 		return part;
 	}
 
@@ -736,23 +737,53 @@ export function applyGoogleUsage(model: Model<Api>, output: AssistantMessage, us
 	calculateCost(model, output.usage);
 }
 
-/**
- * Settle a response body that ended without a `finishReason`.
- *
- * That is a transport-clean EOF, not a dropped connection, and several Gemini-compatible
- * servers never send the marker at all; `stopReasonForTerminallessEof` holds the judgement
- * for every dialect. Google delivers a function call whole in one part, with `args` already
- * parsed and an id minted, so a name is the only field a partial call can be missing.
- */
-export function settleGoogleTerminallessEof(output: AssistantMessage, provider: string, surface: string): void {
+export function throwGoogleIncompleteStream(provider: string, surface: string): never {
+	throw new AIError.ProviderResponseError(
+		`${surface} stream ended without a finish reason (connection dropped or response truncated)`,
+		{ provider, kind: "incomplete-stream" },
+	);
+}
+
+function matchesGoogleModelVersion(reported: string, requested: string): boolean {
+	const expected = requested.replace(/^models\//, "");
+	if (reported === expected) return true;
+	// Google's "Latest" alias is hot-swapped to a concrete release of the same variant, so a
+	// `gemini-<variant>-latest` request accepts only `gemini-<major>[.<minor>]-<variant>` with an
+	// optional `-preview` and `-NNN` revision. Any other family is a different model.
+	const floating = /^gemini-([a-z-]+)-latest$/.exec(expected);
+	if (floating) {
+		return new RegExp(`^gemini-\\d+(\\.\\d+)?-${floating[1]}(-preview)?(-\\d{3})?$`).test(reported);
+	}
+	return reported.startsWith(`${expected}-`) && /^\d{3}$/.test(reported.slice(expected.length + 1));
+}
+
+/** Check reported identities without treating a missing modelVersion as an identity claim. */
+export function observeGoogleModelVersion(
+	reported: string | undefined,
+	previous: string | undefined,
+	requested: string,
+	provider: string,
+	canonical?: string,
+): string | undefined {
+	if (!reported) return previous;
+	const id = reported.replace(/^models\//, "");
+	if (
+		(previous && id !== previous) ||
+		(!matchesGoogleModelVersion(id, requested) && !(canonical && matchesGoogleModelVersion(id, canonical)))
+	) {
+		throw new AIError.ProviderResponseError("Google stream reported a mismatched model", {
+			provider,
+			kind: "output",
+		});
+	}
+	return id;
+}
+
+/** Retain the marker-less EOF policy for Vertex-compatible endpoints. */
+function settleGoogleVertexTerminallessEof(output: AssistantMessage, provider: string): void {
 	const toolBatchIsComplete = output.content.every(block => block.type !== "toolCall" || block.name.length > 0);
 	const stopReason = stopReasonForTerminallessEof(output.content, toolBatchIsComplete);
-	if (stopReason === undefined) {
-		throw new AIError.ProviderResponseError(
-			`${surface} stream ended without a finish reason (connection dropped or response truncated)`,
-			{ provider, kind: "incomplete-stream" },
-		);
-	}
+	if (stopReason === undefined) throwGoogleIncompleteStream(provider, "Google API");
 	output.stopReason = stopReason;
 }
 
@@ -796,6 +827,7 @@ export async function consumeGoogleStream<T extends GoogleApiType>(args: {
 	const blocks = new GoogleResponseBlocks(output, stream, args.retainTextSignature === true);
 	let firstTokenSeen = false;
 	let sawFinishReason = false;
+	let reportedModel: string | undefined;
 
 	for await (const chunk of googleStream) {
 		if (chunk.error) {
@@ -806,6 +838,9 @@ export async function consumeGoogleStream<T extends GoogleApiType>(args: {
 				: new AIError.ProviderResponseError(message, { provider: model.provider, kind: "output" });
 		}
 		throwIfGooglePromptBlocked(chunk, model.provider);
+		if (model.api === "google-generative-ai") {
+			reportedModel = observeGoogleModelVersion(chunk.modelVersion, reportedModel, model.id, model.provider);
+		}
 		const candidate = chunk.candidates?.[0];
 		const parts = candidate?.content?.parts;
 		if (parts) {
@@ -834,7 +869,10 @@ export async function consumeGoogleStream<T extends GoogleApiType>(args: {
 	if (options?.signal?.aborted) {
 		throw new AIError.RequestAbortError();
 	}
-	if (!sawFinishReason) settleGoogleTerminallessEof(output, model.provider, "Google API");
+	if (!sawFinishReason) {
+		if (model.api === "google-generative-ai") throwGoogleIncompleteStream(model.provider, "Google API");
+		settleGoogleVertexTerminallessEof(output, model.provider);
+	}
 	googleDoneReason(output, model.provider);
 }
 
