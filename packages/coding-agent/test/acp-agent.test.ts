@@ -58,7 +58,10 @@ import {
 	TTS_LOCAL_VOICE_OPTIONS,
 } from "@veyyon/coding-agent/speech/tts/models";
 import { CONFIGURED_THINKING_LEVELS, configuredThinkingLevelsForModel } from "@veyyon/coding-agent/thinking";
+import type { TodoPhase } from "@veyyon/coding-agent/tools/agent/todo";
+import { coldFieldsOf } from "@veyyon/kernel/session/session-cold-payloads";
 import type { SessionEntry } from "@veyyon/kernel/session/session-entries";
+import { STREAM_LOAD_THRESHOLD_BYTES } from "@veyyon/kernel/session/session-loader";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { setAgentDir } from "@veyyon/utils";
 import type { z } from "zod/v4";
@@ -138,7 +141,7 @@ function makeAssistantMessage(text: string, thinking?: string) {
 class FakeAgentSession {
 	sessionManager: SessionManager;
 	sessionId: string;
-	agent: { sessionId: string; waitForIdle: () => Promise<void> };
+	agent: { sessionId: string; waitForIdle: () => Promise<void>; appendMessage: (message: AgentMessage) => void };
 	model: Model | undefined;
 	thinkingLevel: string | undefined;
 	customCommands: [] = [];
@@ -175,6 +178,7 @@ class FakeAgentSession {
 	waitForIdleCalls = 0;
 	waitForIdleBlocker: (() => Promise<void>) | undefined;
 	asyncJobDrain: ((options?: { timeoutMs?: number }) => Promise<boolean>) | undefined;
+	#todoPhases: TodoPhase[] = [];
 	#listeners = new Set<(event: AgentSessionEvent) => void>();
 
 	constructor(
@@ -185,6 +189,7 @@ class FakeAgentSession {
 		this.sessionId = this.sessionManager.getSessionId();
 		this.agent = {
 			sessionId: this.sessionId,
+			appendMessage: () => {},
 			waitForIdle: async () => {
 				await this.waitForIdle();
 			},
@@ -221,6 +226,14 @@ class FakeAgentSession {
 				} as AgentSessionEvent);
 			}
 		}
+	}
+
+	getTodoPhases(): TodoPhase[] {
+		return this.#todoPhases;
+	}
+
+	setTodoPhases(phases: TodoPhase[]): void {
+		this.#todoPhases = phases;
 	}
 
 	setSlashCommands(_commands: unknown[]): void {
@@ -1703,39 +1716,191 @@ describe("ACP agent", () => {
 		}
 	}
 
-	it("replays the full transcript after loading a compacted session from disk", async () => {
+	it.each(["live", "cold"] as const)("replays displayable messages from a %s compacted session", async mode => {
+		const harness = await createHarness();
+		const { sessionId } = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		const session = harness.sessions.at(-1)!;
+		const manager = session.sessionManager;
+		try {
+			manager.appendMessage({ role: "user", content: "EARLY-USER-ORIGINAL", timestamp: Date.now() });
+			manager.appendMessage(makeAssistantMessage("EARLY-ASSISTANT-ORIGINAL"));
+			manager.appendCustomMessageEntry("early-visible", "EARLY-VISIBLE-CUSTOM", true);
+			manager.appendCustomMessageEntry("early-hidden", "EARLY-HIDDEN-CUSTOM", false);
+			const tailUserId = manager.appendMessage({
+				role: "user",
+				content: "TAIL-USER-ORIGINAL",
+				timestamp: Date.now(),
+			});
+			manager.appendMessage(makeAssistantMessage("TAIL-ASSISTANT-ORIGINAL"));
+			manager.appendCompaction("COMPACTION-SUMMARY", undefined, tailUserId, 1000);
+			manager.appendCustomMessageEntry("late-visible", "LATE-VISIBLE-CUSTOM", true);
+			manager.appendCustomMessageEntry("late-hidden", "LATE-HIDDEN-CUSTOM", false);
+			manager.appendCustomMessageEntry("late-default", "LATE-DEFAULT-CUSTOM", undefined);
+			await manager.ensureOnDisk();
+			await manager.flush();
+			const file = manager.getSessionFile();
+			if (!file) throw new Error("ACP session has no transcript file");
+			if (mode === "cold") {
+				await harness.agent.closeSession({ sessionId });
+				expect(session.disposed).toBe(true);
+			}
+
+			harness.updates.length = 0;
+			await harness.agent.loadSession({ sessionId, cwd: harness.cwdA, mcpServers: [] });
+			const loaded = harness.sessions.at(-1)!;
+			expect(loaded.sessionId).toBe(sessionId);
+			expect(loaded.sessionManager.getSessionFile()).toBe(file);
+			expect(loaded === session).toBe(mode === "live");
+			const replay = harness.updates.flatMap(({ update }) =>
+				(update.sessionUpdate === "user_message_chunk" || update.sessionUpdate === "agent_message_chunk") &&
+				update.content.type === "text"
+					? [update.content.text]
+					: [],
+			);
+			expect(replay).toEqual([
+				"EARLY-USER-ORIGINAL",
+				"EARLY-ASSISTANT-ORIGINAL",
+				"EARLY-VISIBLE-CUSTOM",
+				"TAIL-USER-ORIGINAL",
+				"TAIL-ASSISTANT-ORIGINAL",
+				"LATE-VISIBLE-CUSTOM",
+			]);
+		} finally {
+			await harness.agent.closeSession({ sessionId });
+			harness.abortController.abort();
+		}
+	});
+
+	it("replays compacted assistant and tool content without warming it and appends the next prompt", async () => {
 		const harness = await createHarness();
 		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
-		const session = harness.sessions.at(-1)!;
-		session.sessionManager.appendMessage({ role: "user", content: "EARLY-USER-ORIGINAL", timestamp: Date.now() });
-		session.sessionManager.appendMessage(makeAssistantMessage("EARLY-ASSISTANT-ORIGINAL"));
-		const tailUserId = session.sessionManager.appendMessage({
-			role: "user",
-			content: "TAIL-USER-ORIGINAL",
-			timestamp: Date.now(),
-		});
-		session.sessionManager.appendMessage(makeAssistantMessage("TAIL-ASSISTANT-ORIGINAL"));
-		session.sessionManager.appendCompaction("COMPACTION-SUMMARY", undefined, tailUserId, 1000);
-		await session.sessionManager.ensureOnDisk();
-		await session.sessionManager.flush();
-		const file = session.sessionManager.getSessionFile();
-		if (!file) throw new Error("ACP session has no transcript file");
-		harness.updates.length = 0;
-		await harness.agent.loadSession({ sessionId: created.sessionId, cwd: harness.cwdA, mcpServers: [] });
-		const replay = harness.updates.flatMap(({ update }) =>
-			(update.sessionUpdate === "user_message_chunk" || update.sessionUpdate === "agent_message_chunk") &&
-			update.content.type === "text"
-				? [update.content.text]
-				: [],
-		);
-		expect(replay).toContain("EARLY-USER-ORIGINAL");
-		expect(replay).toContain("EARLY-ASSISTANT-ORIGINAL");
-		expect(replay).toContain("TAIL-USER-ORIGINAL");
-		expect(replay).toContain("TAIL-ASSISTANT-ORIGINAL");
-		expect(session.sessionId).toBe(created.sessionId);
-		expect(session.sessionManager.getSessionFile()).toBe(file);
-		await harness.agent.closeSession({ sessionId: created.sessionId });
-		harness.abortController.abort();
+		try {
+			const original = harness.findSession(created.sessionId);
+			if (!original) throw new Error("ACP session was not registered");
+			const earlyToolCallId = "toolu_compacted_replay";
+			const earlyPayload = Array.from({ length: 33 }, (_, index) => ({
+				type: "text" as const,
+				text: `EARLY-TOOL-PAYLOAD-${index}:${"x".repeat(256 * 1024)}`,
+			}));
+			const earlyDetails = { marker: "EARLY-TOOL-DETAILS", retained: true };
+			original.sessionManager.appendMessage({ role: "user", content: "run the early tool", timestamp: Date.now() });
+			const assistantId = original.sessionManager.appendMessage({
+				role: "assistant",
+				content: [
+					{ type: "text", text: "EARLY-ASSISTANT-COLD" },
+					{ type: "toolCall", id: earlyToolCallId, name: "inspect", arguments: { target: "early-file" } },
+					{ type: "toolCall", id: "toolu_dangling", name: "inspect", arguments: {} },
+				],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: TEST_MODELS[0].id,
+				usage: { ...emptyUsage(), input: 1, output: 1, totalTokens: 2 },
+				stopReason: "toolUse",
+				timestamp: Date.now(),
+			});
+			const toolResultId = original.sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: earlyToolCallId,
+				toolName: "inspect",
+				content: earlyPayload,
+				details: earlyDetails,
+				isError: false,
+				timestamp: Date.now(),
+			});
+			const tailUserId = original.sessionManager.appendMessage({
+				role: "user",
+				content: "TAIL-USER-KEPT",
+				timestamp: Date.now(),
+			});
+			original.sessionManager.appendMessage(makeAssistantMessage("TAIL-ASSISTANT-KEPT"));
+			original.sessionManager.appendCompaction("compact the early turn", undefined, tailUserId, 1000);
+			await original.sessionManager.ensureOnDisk();
+			await original.sessionManager.flush();
+			const file = original.sessionManager.getSessionFile();
+			if (!file) throw new Error("ACP session has no transcript file");
+			expect(fs.statSync(file).size).toBeGreaterThanOrEqual(STREAM_LOAD_THRESHOLD_BYTES);
+			const jsonlFilesBefore = fs
+				.readdirSync(path.dirname(file))
+				.filter(name => name.endsWith(".jsonl"))
+				.sort();
+
+			await harness.agent.closeSession({ sessionId: created.sessionId });
+			harness.updates.length = 0;
+			await harness.agent.loadSession({ sessionId: created.sessionId, cwd: harness.cwdA, mcpServers: [] });
+			const reopened = harness.sessions.at(-1);
+			if (!reopened) throw new Error("cold-loaded ACP session was not registered");
+			expect(reopened).not.toBe(original);
+			expect(reopened.sessionManager.getSessionFile()).toBe(file);
+			// Windows does not pin session file readers, so its replay starts warm.
+			if (process.platform !== "win32") {
+				const branch = reopened.sessionManager.getBranch();
+				const assistant = branch.find(entry => entry.id === assistantId);
+				const toolResult = branch.find(entry => entry.id === toolResultId);
+				if (assistant?.type !== "message" || toolResult?.type !== "message") {
+					throw new Error("Cold entries are missing from the reopened transcript");
+				}
+				expect(coldFieldsOf(toolResult.message)?.includes("content")).toBe(true);
+				expect(coldFieldsOf(assistant.message)?.includes("content")).toBe(true);
+			}
+
+			const toolUpdates = harness.updates
+				.filter(notification => notification.sessionId === created.sessionId)
+				.map(notification => notification.update)
+				.filter(update => "toolCallId" in update && update.toolCallId === earlyToolCallId);
+			const start = toolUpdates.find(update => update.sessionUpdate === "tool_call");
+			const completion = toolUpdates.find(
+				update => update.sessionUpdate === "tool_call_update" && update.status === "completed",
+			);
+			if (!start || !completion)
+				throw new Error("Expected both start and completion updates for the replayed tool call");
+			expect(start).toEqual(
+				expect.objectContaining({
+					sessionUpdate: "tool_call",
+					toolCallId: earlyToolCallId,
+					rawInput: { target: "early-file" },
+				}),
+			);
+			expect(completion).toEqual(
+				expect.objectContaining({
+					sessionUpdate: "tool_call_update",
+					toolCallId: earlyToolCallId,
+					rawOutput: expect.objectContaining({ content: earlyPayload, details: earlyDetails }),
+				}),
+			);
+			const replayText = harness.updates
+				.filter(notification => notification.sessionId === created.sessionId)
+				.flatMap(({ update }) =>
+					(update.sessionUpdate === "user_message_chunk" || update.sessionUpdate === "agent_message_chunk") &&
+					update.content.type === "text"
+						? [update.content.text]
+						: [],
+				)
+				.join("\n");
+			expect(replayText).toContain("EARLY-ASSISTANT-COLD");
+			expect(
+				harness.updates.some(({ update }) => "toolCallId" in update && update.toolCallId === "toolu_dangling"),
+			).toBe(false);
+			expect(replayText).toContain("TAIL-USER-KEPT");
+			expect(replayText).toContain("TAIL-ASSISTANT-KEPT");
+			expect(toolUpdates.indexOf(start)).toBeLessThan(toolUpdates.indexOf(completion));
+
+			const entriesBeforePrompt = fs.statSync(file).size;
+
+			await harness.agent.prompt({
+				sessionId: created.sessionId,
+				prompt: [{ type: "text", text: "continue after replay" }],
+			});
+			const jsonlFilesAfter = fs
+				.readdirSync(path.dirname(file))
+				.filter(name => name.endsWith(".jsonl"))
+				.sort();
+			expect(jsonlFilesAfter).toEqual(jsonlFilesBefore);
+			expect(fs.statSync(file).size).toBeGreaterThan(entriesBeforePrompt);
+			expect(reopened.sessionManager.getSessionFile()).toBe(file);
+		} finally {
+			await harness.agent.closeSession({ sessionId: created.sessionId });
+			harness.abortController.abort();
+		}
 	});
 
 	it("loads a stored session by ID when the client cwd has changed", async () => {
@@ -2423,6 +2588,10 @@ describe("ACP agent", () => {
 					},
 				} as AgentSessionEvent);
 				listener({
+					type: "todo_reminder",
+					todos: [{ content: "Fix bug", status: "in_progress" }],
+				} as AgentSessionEvent);
+				listener({
 					type: "tool_execution_end",
 					toolCallId: "todo_empty",
 					toolName: "todo",
@@ -2444,14 +2613,16 @@ describe("ACP agent", () => {
 			prompt: [{ type: "text", text: "write todos" }],
 		} as PromptRequest);
 
-		expect(harness.updates.map(update => update.update)).toContainEqual({
-			sessionUpdate: "plan",
-			entries: [
-				{ content: "Fix bug", priority: "medium", status: "in_progress" },
-				{ content: "Run tests", priority: "medium", status: "completed" },
-			],
-		});
-		expect(harness.updates.map(update => update.update)).toContainEqual({ sessionUpdate: "plan", entries: [] });
+		expect(harness.updates.map(update => update.update).filter(update => update.sessionUpdate === "plan")).toEqual([
+			{
+				sessionUpdate: "plan",
+				entries: [
+					{ content: "Fix bug", priority: "medium", status: "in_progress" },
+					{ content: "Run tests", priority: "medium", status: "completed" },
+				],
+			},
+			{ sessionUpdate: "plan", entries: [] },
+		]);
 		expectAcpNotifications(harness.updates);
 
 		harness.abortController.abort();
@@ -2490,6 +2661,51 @@ describe("ACP agent", () => {
 
 		harness.abortController.abort();
 		await Bun.sleep(0);
+	});
+
+	it("replays the recorded clear instead of an obsolete todo result", async () => {
+		const harness = await createHarness();
+		const stored = new FakeAgentSession(harness.cwdA);
+		harness.sessions.push(stored);
+		stored.sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: "todo_old",
+			toolName: "todo",
+			content: [{ type: "text", text: "updated" }],
+			details: { phases: [{ name: "Replay", tasks: [{ content: "Removed task", status: "pending" }] }] },
+			isError: false,
+			timestamp: Date.now(),
+		});
+		stored.sessionManager.appendCustomEntry("user_todo_edit", { phases: [] });
+		await stored.sessionManager.ensureOnDisk();
+		await stored.sessionManager.flush();
+
+		await harness.agent.loadSession({ sessionId: stored.sessionId, cwd: harness.cwdA, mcpServers: [] });
+
+		expect(harness.updates.map(update => update.update).filter(update => update.sessionUpdate === "plan")).toEqual([
+			{ sessionUpdate: "plan", entries: [] },
+		]);
+		expectAcpNotifications(harness.updates);
+		harness.abortController.abort();
+	});
+
+	it("publishes the new ACP plan when a slash command clears todos", async () => {
+		const harness = await createHarness();
+		const { sessionId } = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		const session = harness.findSession(sessionId)!;
+		session.setTodoPhases([{ name: "Work", tasks: [{ content: "Remove me", status: "pending" }] }]);
+
+		await harness.agent.prompt({
+			sessionId,
+			prompt: [{ type: "text", text: "/todo rm" }],
+		} as PromptRequest);
+
+		expect(harness.updates.map(update => update.update).filter(update => update.sessionUpdate === "plan")).toEqual([
+			{ sessionUpdate: "plan", entries: [] },
+		]);
+		expect(session.getTodoPhases()).toEqual([]);
+		expectAcpNotifications(harness.updates);
+		harness.abortController.abort();
 	});
 
 	it("advertises ACP-safe builtins and skill commands", async () => {

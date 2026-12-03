@@ -195,7 +195,7 @@
           "changes": 151
         },
         {
-          "filename": "packages/coding-agent/test/checkpoint-cli.test.ts",
+          "filename": "packages/coding-agent/test/checkpoint-cli-lease-and-handoff.test.ts",
           "status": "modified",
           "sha": "894f39bea400c140097b8c31e16c1919c0712be1",
           "previous_filename": null,
@@ -204,7 +204,7 @@
           "changes": 220
         },
         {
-          "filename": "packages/coding-agent/test/native-recovery.test.ts",
+          "filename": "packages/coding-agent/test/native-recovery-blob-capture.test.ts",
           "status": "modified",
           "sha": "5433caa26a03b32272cbde12a4e8cf5a9039f7f9",
           "previous_filename": null,
@@ -213,7 +213,7 @@
           "changes": 50
         },
         {
-          "filename": "packages/coding-agent/test/session-ownership-marker.test.ts",
+          "filename": "packages/coding-agent/test/native-handoff-recovery-marker.test.ts",
           "status": "added",
           "sha": "129f3312478cd42742fa94a2660a8391ef027da0",
           "previous_filename": null,
@@ -222,7 +222,7 @@
           "changes": 53
         },
         {
-          "filename": "packages/coding-agent/test/synchronized-session.test.ts",
+          "filename": "packages/coding-agent/test/synchronized-session-server-epoch-loss.test.ts",
           "status": "modified",
           "sha": "802e581292e934761c70ab7adb05a1a3301820eb",
           "previous_filename": null,

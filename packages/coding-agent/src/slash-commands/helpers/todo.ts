@@ -164,8 +164,8 @@ function reminderText(action: string, phases: TodoPhase[], removed: boolean): st
  */
 function commitTodos(port: TodoCommandPort, phases: TodoPhase[], action: string, removed = false): void {
 	port.session.setTodoPhases(phases);
-	port.showTodos?.(phases);
 	port.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases });
+	port.showTodos?.(phases);
 	const message = {
 		role: "developer" as const,
 		content: [{ type: "text" as const, text: reminderText(action, phases, removed) }],
@@ -292,7 +292,7 @@ function targetTodo(verb: TodoTargetVerb, argument: string, port: TodoCommandPor
 		const { phases, errors } = applyOpsToPhases(current, [{ op: verb }]);
 		if (errors.length > 0) return failure(errors.join("; "));
 		commitTodos(port, phases, `/todo ${verb} (all)`, removed);
-		return info(`Marked all tasks ${status}.`);
+		return info(verb === "pending" ? "Reset all tasks to pending." : `Marked all tasks ${status}.`);
 	}
 
 	for (const query of targetQueries(argument)) {
@@ -301,14 +301,18 @@ function targetTodo(verb: TodoTargetVerb, argument: string, port: TodoCommandPor
 			const { phases, errors } = applyOpsToPhases(current, [{ op: verb, task: taskHit.task.content }]);
 			if (errors.length > 0) return failure(errors.join("; "));
 			commitTodos(port, phases, `/todo ${verb} ${taskHit.task.content}`, removed);
-			return info(removed ? `Removed: ${taskHit.task.content}` : `Marked ${status}: ${taskHit.task.content}`);
+			if (removed) return info(`Removed: ${taskHit.task.content}`);
+			if (verb === "pending") return info(`Reset to pending: ${taskHit.task.content}`);
+			return info(`Marked ${status}: ${taskHit.task.content}`);
 		}
 		const phaseHit = findPhaseFuzzy(current, query);
 		if (phaseHit) {
 			const { phases, errors } = applyOpsToPhases(current, [{ op: verb, phase: phaseHit.name }]);
 			if (errors.length > 0) return failure(errors.join("; "));
 			commitTodos(port, phases, `/todo ${verb} ${phaseHit.name}`, removed);
-			return info(removed ? `Removed phase: ${phaseHit.name}` : `Marked phase ${phaseHit.name} ${status}.`);
+			if (removed) return info(`Removed phase: ${phaseHit.name}`);
+			if (verb === "pending") return info(`Reset phase ${phaseHit.name} to pending.`);
+			return info(`Marked phase ${phaseHit.name} ${status}.`);
 		}
 	}
 	return failure(`No task or phase matched "${argument}".`);
@@ -358,11 +362,16 @@ export async function handleTodoAcp(
 	command: ParsedSlashCommand,
 	runtime: SlashCommandRuntime,
 ): Promise<SlashCommandResult> {
+	let changed: TodoPhase[] | undefined;
 	const outcome = await runTodoCommand(command.args, {
 		session: runtime.session,
 		agent: runtime.session.agent,
 		sessionManager: runtime.sessionManager,
+		showTodos: phases => {
+			changed = phases;
+		},
 	});
+	if (changed !== undefined) await runtime.notifyTodoChanged?.(changed);
 	await runtime.output(outcome.message);
 	return commandConsumed();
 }

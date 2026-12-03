@@ -54,7 +54,6 @@ import {
 	type GhUser,
 	ghApiHostArgs,
 	githubRepoSlugEquals,
-	normalizeBlock,
 	normalizeOptionalString,
 	normalizeText,
 	parseRepoRef,
@@ -62,6 +61,7 @@ import {
 	repoFromUrl,
 	requireNonEmpty,
 } from "./gh-format";
+
 export type {
 	GhIssueViewData,
 	GhPrViewData,
@@ -71,7 +71,6 @@ export type {
 	PrDiffPayload,
 	PrViewLookupOptions,
 } from "./gh-fetch";
-export type { CacheLookupResult as ViewLookupResult } from "./github-cache";
 /**
  * The fetchers moved to `./gh-fetch`, which imports neither the prompt registry nor this tool. Every
  * name is re-exported here because the `github` tool was their only public home for a long time and
@@ -86,6 +85,7 @@ export {
 	resolveDefaultRepoMemoized,
 } from "./gh-fetch";
 export { formatRepoRef, parsePositiveDecimalInt } from "./gh-format";
+export type { CacheLookupResult as ViewLookupResult } from "./github-cache";
 
 import { checkGithubToolPolysimMainDenial, checkPushTargetPolysimMainDenial } from "../core/polysim-main-guard";
 import {
@@ -804,7 +804,6 @@ async function resolvePrBranchPushTarget(
 	};
 }
 
-
 async function resolveRepoFromCwd(cwd: string, signal?: AbortSignal): Promise<string> {
 	const url = requireNonEmpty(
 		await git.github.text(cwd, ["repo", "view", "--json", "url", "-q", ".url"], signal),
@@ -829,12 +828,13 @@ async function resolveGitHubRepo(
 		throw new ToolError("run URL repository does not match the provided repo");
 	}
 
-	if (repo) {
-		return repo;
-	}
-
+	// A bare repo would let gh choose a configured host instead of the URL's host.
 	if (runRepo) {
 		return runRepo;
+	}
+
+	if (repo) {
+		return repo;
 	}
 
 	return resolveRepoFromCwd(cwd, signal);
@@ -898,7 +898,6 @@ async function resolveSearchRepoScope(
 	if (query && REPO_SCOPE_QUALIFIER_PATTERN.test(query)) return undefined;
 	return tryResolveCurrentRepo(cwd, signal);
 }
-
 
 function formatRepoView(data: GhRepoViewData, input: { repo?: string; branch?: string }): string {
 	const lines: string[] = [];
@@ -1248,7 +1247,6 @@ async function executeRepoView(
 	});
 	return buildTextResult(formatRepoView(data, { repo, branch }), data.url);
 }
-
 
 const BINARY_SNIFF_BYTES = 8192;
 

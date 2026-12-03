@@ -5044,14 +5044,19 @@ export function convertCodexResponsesMessages(model: Model<"openai-codex-respons
 		}
 
 		if (msg.role === "toolResult") {
-			const callId = normalizeResponsesToolCallId(msg.toolCallId).callId;
+			const normalizedCallId = normalizeResponsesToolCallId(msg.toolCallId).callId;
+			// Older stored results can carry a bare provider ID. Keep it only
+			// when it names a call already present in the replay.
+			const bareNativeId =
+				normalizedCallId !== msg.toolCallId && !msg.toolCallId.includes("|") && knownCallIds.has(msg.toolCallId);
+			const callId = bareNativeId ? msg.toolCallId : normalizedCallId;
 			if (answeredCallIds.has(callId)) {
 				msgIndex += 1;
 				continue;
 			}
 			appendResponsesToolResultMessages(
 				messages,
-				msg,
+				bareNativeId ? { ...msg, toolCallId: encodeResponsesToolCallId(callId, undefined) } : msg,
 				model,
 				true,
 				model.compat.supportsImageDetailOriginal,

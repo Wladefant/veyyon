@@ -20,6 +20,7 @@ const MOVEFILE_WRITE_THROUGH = 0x8;
 const ERROR_FILE_NOT_FOUND = 2;
 const ERROR_PATH_NOT_FOUND = 3;
 const ERROR_ACCESS_DENIED = 5;
+const ERROR_SHARING_VIOLATION = 32;
 
 function widePath(path: string): Buffer {
 	if (path.includes("\0")) throw new TypeError("A journal path cannot contain a NUL character");
@@ -35,8 +36,9 @@ export function windowsWriteThroughRenameSync(source: string, target: string): v
 
 	const win32 = GetLastError();
 	const error = new Error(`MoveFileExW write-through rename failed (Win32 error ${win32}): '${source}' -> '${target}'`);
-	// Preserve the two error distinctions the journal's move-aside fallback uses.
+	// Keep sharing denials retryable without treating them as move-aside failures.
 	if (win32 === ERROR_ACCESS_DENIED) throw Object.assign(error, { code: "EPERM" });
+	if (win32 === ERROR_SHARING_VIOLATION) throw Object.assign(error, { code: "EBUSY" });
 	if (win32 === ERROR_FILE_NOT_FOUND || win32 === ERROR_PATH_NOT_FOUND) {
 		throw Object.assign(error, { code: "ENOENT" });
 	}
