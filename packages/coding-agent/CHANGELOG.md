@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Honor caller deadlines for Chrome extension relay commands instead of always waiting up to 30 seconds ([Refs #680](https://github.com/Wladefant/veyyon/issues/680)).
 - Stop update checks and installs from offering an older release as an upgrade ([Refs #736](https://github.com/Wladefant/veyyon/issues/736)).
 - Keep ACP checklists in sync with `/todo` edits and restored sessions. Reminders no longer hide completed items.
 - Restore the expected confirmation text for `/todo pending` and `/todo reset`.
