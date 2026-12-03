@@ -246,6 +246,44 @@ describe("run monitor phase supervision", () => {
 		monitor.finish();
 	});
 
+	it.each(["wait", "send"])("does not stall before a long IRC %s expires", op => {
+		vi.useFakeTimers();
+		const { monitor, emit } = createMonitor();
+		const timeoutMs = 20 * 60_000;
+		emit(event("tool_execution_start", {
+			toolName: "irc", toolCallId: "irc-1", args: { op, await: op === "send", timeoutMs },
+		}));
+		vi.advanceTimersByTime(timeoutMs - 1);
+		expect(monitor.abortKind()).toBeUndefined();
+		emit(event("tool_execution_end", { toolName: "irc", toolCallId: "irc-1" }));
+		vi.advanceTimersByTime(PHASE_WATCHDOG_LIMITS_MS.streaming);
+		expect(monitor.abortKind()).toBe("stalled");
+	});
+
+	it("keeps the run limit armed during an unbounded IRC wait", () => {
+		vi.useFakeTimers();
+		const maxRuntimeMs = 20 * 60_000;
+		const { monitor, emit } = createMonitor({ maxRuntimeMs });
+		emit(event("tool_execution_start", {
+			toolName: "irc", toolCallId: "irc-1", args: { op: "wait", timeoutMs: 0 },
+		}));
+		vi.advanceTimersByTime(maxRuntimeMs - 1);
+		expect(monitor.abortKind()).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(monitor.abortKind()).toBe("timeout");
+	});
+
+	it("does not let an unbounded IRC wait hide a parallel stuck tool", () => {
+		vi.useFakeTimers();
+		const { monitor, emit } = createMonitor();
+		emit(event("tool_execution_start", {
+			toolName: "irc", toolCallId: "irc-1", args: { op: "wait", timeoutMs: 0 },
+		}));
+		emit(event("tool_execution_start", { toolName: "read", toolCallId: "read-1", args: { path: "file.ts" } }));
+		vi.advanceTimersByTime(PHASE_WATCHDOG_LIMITS_MS["tool-running"]);
+		expect(monitor.abortKind()).toBe("stalled");
+	});
+
 	it.each(["bash", "eval"])(
 		"keeps a foreground %s tool alive past startup and streaming, then cancels at its tool deadline",
 		toolName => {
