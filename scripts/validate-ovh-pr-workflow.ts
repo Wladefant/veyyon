@@ -205,10 +205,7 @@ function validate(workflow: Workflow): void {
 		];
 		for (const pr of prs) {
 			for (const dispatch of dispatches) {
-				equal(
-					evaluate(workflow.concurrency?.group, pr) === evaluate(workflow.concurrency?.group, dispatch),
-					false,
-				);
+				equal(evaluate(workflow.concurrency?.group, pr) === evaluate(workflow.concurrency?.group, dispatch), false);
 			}
 		}
 	});
