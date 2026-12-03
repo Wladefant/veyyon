@@ -23,6 +23,7 @@ function createMonitor(options?: { model?: Record<string, unknown>; settings?: S
 		agent,
 		task: "test phase watchdog",
 		settings: options?.settings,
+		parentIrcTimeoutMs: options?.settings?.get("irc.timeoutMs"),
 		softRequestBudget: 0,
 		softRequestBudgetNotice: false,
 		maxRuntimeMs: options?.maxRuntimeMs ?? 0,
@@ -244,6 +245,83 @@ describe("run monitor phase supervision", () => {
 		expect(monitor.abortSignal.aborted).toBe(true);
 		expect(monitor.abortKind()).toBe("stalled");
 		monitor.finish();
+	});
+
+	it.each(["wait", "send"])("does not stall before a long IRC %s expires", op => {
+		vi.useFakeTimers();
+		const timeoutMs = 20 * 60_000;
+		const settings = Settings.isolated({ "irc.timeoutMs": timeoutMs + 60_000 });
+		const { monitor, emit } = createMonitor({ settings });
+		emit(event("tool_execution_start", {
+			toolName: "irc", toolCallId: "irc-1", args: { op, await: op === "send", timeoutMs },
+		}));
+		vi.advanceTimersByTime(timeoutMs - 1);
+		expect(monitor.abortKind()).toBeUndefined();
+		emit(event("tool_execution_end", { toolName: "irc", toolCallId: "irc-1" }));
+		vi.advanceTimersByTime(PHASE_WATCHDOG_LIMITS_MS.streaming);
+		expect(monitor.abortKind()).toBe("stalled");
+	});
+
+	it("stops a stuck IRC wait after its configured timeout and transport slack", () => {
+		vi.useFakeTimers();
+		const timeoutMs = 20 * 60_000;
+		const settings = Settings.isolated({ "irc.timeoutMs": timeoutMs });
+		const { monitor, emit } = createMonitor({ settings });
+		emit(event("tool_execution_start", { toolName: "irc", toolCallId: "irc-1", args: { op: "wait" } }));
+		vi.advanceTimersByTime(timeoutMs + WATCHDOG_TRANSPORT_SLACK_MS - 1);
+		expect(monitor.abortKind()).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(monitor.abortKind()).toBe("stalled");
+	});
+
+	it.each([0, 60 * 60_000])("caps a child IRC timeout of %i ms at the configured limit", requestedMs => {
+		vi.useFakeTimers();
+		const configuredMs = 20 * 60_000;
+		const settings = Settings.isolated({ "irc.timeoutMs": configuredMs });
+		const { monitor, emit } = createMonitor({ settings });
+		emit(event("tool_execution_start", {
+			toolName: "irc", toolCallId: "irc-1", args: { op: "wait", timeoutMs: requestedMs },
+		}));
+		vi.advanceTimersByTime(configuredMs + WATCHDOG_TRANSPORT_SLACK_MS - 1);
+		expect(monitor.abortKind()).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(monitor.abortKind()).toBe("stalled");
+	});
+
+	it("does not grant a deadline extension without configured settings", () => {
+		vi.useFakeTimers();
+		const { monitor, emit } = createMonitor();
+		emit(event("tool_execution_start", {
+			toolName: "irc", toolCallId: "irc-1", args: { op: "wait", timeoutMs: 0 },
+		}));
+		vi.advanceTimersByTime(PHASE_WATCHDOG_LIMITS_MS["tool-running"]);
+		expect(monitor.abortKind()).toBe("stalled");
+	});
+
+	it("keeps the run limit armed during an unbounded IRC wait", () => {
+		vi.useFakeTimers();
+		const maxRuntimeMs = 20 * 60_000;
+		const settings = Settings.isolated({ "irc.timeoutMs": 0 });
+		const { monitor, emit } = createMonitor({ maxRuntimeMs, settings });
+		emit(event("tool_execution_start", {
+			toolName: "irc", toolCallId: "irc-1", args: { op: "wait", timeoutMs: 0 },
+		}));
+		vi.advanceTimersByTime(maxRuntimeMs - 1);
+		expect(monitor.abortKind()).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(monitor.abortKind()).toBe("timeout");
+	});
+
+	it("does not let an unbounded IRC wait hide a parallel stuck tool", () => {
+		vi.useFakeTimers();
+		const settings = Settings.isolated({ "irc.timeoutMs": 0 });
+		const { monitor, emit } = createMonitor({ settings });
+		emit(event("tool_execution_start", {
+			toolName: "irc", toolCallId: "irc-1", args: { op: "wait", timeoutMs: 0 },
+		}));
+		emit(event("tool_execution_start", { toolName: "read", toolCallId: "read-1", args: { path: "file.ts" } }));
+		vi.advanceTimersByTime(PHASE_WATCHDOG_LIMITS_MS["tool-running"]);
+		expect(monitor.abortKind()).toBe("stalled");
 	});
 
 	it.each(["bash", "eval"])(

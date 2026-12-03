@@ -49,7 +49,7 @@ import { createAssistantMessage } from "../helpers/agent-session-setup";
 /** What the fake session's hooks do; a test replaces one to hold or fail it. */
 interface Hooks {
 	continue: () => Promise<void>;
-	restore: () => Promise<void>;
+	restore: (signal?: AbortSignal) => Promise<void>;
 }
 
 /** A prompt the collaborator ran through the host. */
@@ -97,9 +97,9 @@ function fakeSession(): FakeSession {
 		endTurn: () => {
 			calls.push("endTurn");
 		},
-		restoreFallbackPrimary: async () => {
+		restoreFallbackPrimary: async (signal?: AbortSignal) => {
 			calls.push("restore");
-			await hooks.restore();
+			await hooks.restore(signal);
 			calls.push("restored");
 		},
 		retryGate: () => undefined,
@@ -198,6 +198,29 @@ describe("a scheduled agent.continue()", () => {
 		run.resolve();
 		await session.tasks.drained;
 		expect(session.calls).toEqual(RAN);
+	});
+
+	it("cancels a continuation without waiting for the primary credential lookup", async () => {
+		const session = fakeSession();
+		const restore = Promise.withResolvers<void>();
+		const skips: AgentContinueSkipReason[] = [];
+		let abortedBeforeRestoreFinished = false;
+		session.hooks.restore = async signal => {
+			await restore.promise;
+			abortedBeforeRestoreFinished = signal?.aborted === true;
+		};
+		session.continuations.scheduleContinue({ onSkip: reason => skips.push(reason) });
+		const cancelledInFlight = session.continuations.cancel().then(() => !session.calls.includes("restored"));
+		const didCancel = await Promise.race([cancelledInFlight, flush().then(() => false)]);
+		restore.resolve();
+		await cancelledInFlight;
+		await flush();
+
+		expect(didCancel).toBe(true);
+		expect(abortedBeforeRestoreFinished).toBe(true);
+		expect(skips).toEqual(["post-restore-unavailable"]);
+		expect(session.calls).not.toContain("continue");
+		expect(session.calls.filter(call => call === "endTurn")).toHaveLength(1);
 	});
 
 	it("reports a continue() that throws to onError and still ends its turn", async () => {

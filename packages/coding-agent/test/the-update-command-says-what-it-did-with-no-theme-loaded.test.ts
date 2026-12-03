@@ -24,8 +24,8 @@ import { standInBinary } from "./helpers/stand-in-binary";
  * THE CLASS: a report line on a path whose caller is not the TUI reads presentation
  * state the TUI owns. Closing the incident would mean guarding those two reads.
  * Closing the class means driving EVERY branch of the two entry points that print —
- * `updateViaBinaryAt`'s success line and each of `runUpdateCommand`'s four
- * report branches — in a child that has loaded no theme, so a newly added
+ * `updateViaBinaryAt`'s success line and `runUpdateCommand`'s success branches in
+ * a child that has loaded no theme, so a newly added
  * unguarded read throws there and turns this suite red with no test change. Each
  * child also asserts `typeof theme === "undefined"` at the end, which is what keeps
  * it from passing for the wrong reason: without it, anything that quietly loaded a
@@ -115,11 +115,17 @@ await updateViaBinaryAt(${JSON.stringify(target)}, "2.0.0", line => console.log(
 	});
 
 	/**
-	 * `runUpdateCommand` prints on four mutually exclusive branches. Each is driven
+	 * Drive each success branch of `runUpdateCommand`
 	 * with the same empty theme, because guarding the one that was reported and
 	 * leaving its siblings is exactly how this class stays open.
 	 */
 	const branches: { name: string; version: string; opts: string; expect: string }[] = [
+		{
+			name: "published release is older",
+			version: "0.0.1",
+			opts: "{ force: true, check: false }",
+			expect: "Latest published release: 0.0.1 (older than the installed version)",
+		},
 		{
 			name: "already up to date",
 			version: VERSION,

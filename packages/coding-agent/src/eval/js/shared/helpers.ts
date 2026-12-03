@@ -117,7 +117,7 @@ export function createHelpers(ctx: HelperContext): HelperBundle {
 		env: (key, value) => {
 			if (!key) {
 				const merged = Object.fromEntries(Object.entries(getMergedEnv(ctx)).sort(([a], [b]) => a.localeCompare(b)));
-				ctx.emitStatus({ op: "env", count: Object.keys(merged).length, keys: Object.keys(merged).slice(0, 20) });
+				ctx.emitStatus({ op: "env", count: Object.keys(merged).length });
 				return merged;
 			}
 			if (value !== undefined) {

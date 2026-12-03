@@ -281,6 +281,7 @@ A page's challenge is reported once: a later run on the same document adds no li
 - Supervisor grace period around init/run/close: `750` ms (`GRACE_MS` in `packages/coding-agent/src/tools/web/browser/tab-supervisor.ts`).
 - Challenge probe: the page read is abandoned after 3 s (`PROBE_READ_MS`); a page with an open dialog or a busy main thread gets no challenge line. Interstitial wait: at most 20 s (`CHALLENGE_WAIT_MAX_MS`) or the call's timeout, polled every 500 ms.
 - Puppeteer protocol timeout for launch/connect operations: `60_000` ms (`BROWSER_PROTOCOL_TIMEOUT_MS` in `packages/coding-agent/src/tools/web/browser/launch.ts`).
+- Forwarded extension CDP commands use the earliest of the caller deadline, the Puppeteer command timeout, and the 120 s relay cap. When less than 1 ms remains on the caller deadline, the worker rejects the command without sending it to Chrome. The relay defaults to 30 s if neither caller limit is set. Internal extension requests still use 15 s.
 - Connected-browser CDP readiness wait: `5_000` ms before `puppeteer.connect()` (`packages/coding-agent/src/tools/web/browser/registry.ts`).
 - Spawned-app CDP readiness wait after spawn: `30_000` ms (`packages/coding-agent/src/tools/web/browser/registry.ts`).
 - CDP polling cadence: 150 ms in `waitForCdp()` (`packages/coding-agent/src/tools/web/browser/attach.ts`).

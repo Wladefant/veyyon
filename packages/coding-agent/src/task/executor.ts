@@ -2709,6 +2709,7 @@ export async function runSubprocess(spawnOptions: ExecutorOptions): Promise<Sing
 			softRequestBudget: resolveSoftRequestBudget(settings, agent.name),
 			softRequestBudgetNotice: settings.get("agent.softRequestBudgetNotice") ?? false,
 			maxRuntimeMs: nonNegativeInt(options.maxRuntimeMs ?? settings.get("agent.maxRuntimeMs")),
+			parentIrcTimeoutMs: spawnOptions.settings?.get("irc.timeoutMs"),
 		});
 		monitor.beginSessionInitialization();
 

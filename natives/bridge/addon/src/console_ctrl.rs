@@ -404,14 +404,20 @@ mod tests {
 
 	#[test]
 	fn test_install_empty_path() {
-		let res = install_console_ctrl_handler("".to_string());
-		assert!(!res.installed);
-		assert_eq!(res.status, "empty_path");
-		assert!(res.path.is_none());
+		let supported = cfg!(windows);
+		let status = if supported {
+			"empty_path"
+		} else {
+			"unsupported_platform"
+		};
 
-		let res2 = install_console_ctrl_handler("   ".to_string());
-		assert!(!res2.installed);
-		assert_eq!(res2.status, "empty_path");
+		for path in ["", "   "] {
+			let res = install_console_ctrl_handler(path.to_string());
+			assert!(!res.installed);
+			assert_eq!(res.supported, supported);
+			assert_eq!(res.status, status);
+			assert!(res.path.is_none());
+		}
 	}
 
 	#[cfg(windows)]

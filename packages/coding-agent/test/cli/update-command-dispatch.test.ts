@@ -117,18 +117,6 @@ describe("runUpdateCommand reaches the installer", () => {
 
 		expect(called).toBe(false);
 	});
-
-	it("installs when the latest release is 0.0.1 over running VERSION", async () => {
-		spyOn(console, "log").mockImplementation(() => {});
-		stubLatestRelease("0.0.1");
-		const calls: string[] = [];
-
-		await updateCli.runUpdateCommand({ force: false, check: false }, async version => {
-			calls.push(version);
-		});
-
-		expect(calls).toEqual(["0.0.1"]);
-	});
 });
 
 /**

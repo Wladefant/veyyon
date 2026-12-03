@@ -228,9 +228,11 @@ describe("the irc card for a peer list", () => {
 		const collapsed = await card(result, { op: "list" });
 		expect(collapsed.some(line => line.includes("AuthLoader"))).toBe(true);
 		expect(collapsed.some(line => line.includes("more sessions"))).toBe(true);
-		expect(collapsed.some(line => line.includes("session:session-12"))).toBe(false);
+		expect(collapsed.filter(line => line.includes("session:session-"))).toHaveLength(10);
+		expect(collapsed.some(line => line.includes("session:session-9"))).toBe(false);
 		const expanded = await card(result, { op: "list" }, true);
-		expect(expanded.some(line => line.includes("session:session-12"))).toBe(true);
+		expect(expanded.filter(line => line.includes("session:session-"))).toHaveLength(12);
+		expect(expanded.some(line => line.includes("session:session-9"))).toBe(true);
 		expect(expanded.some(line => line.includes("more sessions"))).toBe(false);
 	});
 
