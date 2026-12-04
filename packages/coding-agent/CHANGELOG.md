@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Let the SDK opt a fresh session into the context-compaction benchmark without changing the default behavior ([#1235](https://github.com/Wladefant/veyyon/issues/1235)).
+
 ### Fixed
 
 - Show bounded summaries for harmless oversized JSON in streamed and complete tool output, including standalone JSON strings ([Refs #1386](https://github.com/Wladefant/veyyon/issues/1386)).
