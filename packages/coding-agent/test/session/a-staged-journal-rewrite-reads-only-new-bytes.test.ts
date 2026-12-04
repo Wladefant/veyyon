@@ -132,6 +132,14 @@ function receiptPair(rootSessionId: string, dir: string, kind: "bom" | "invalid 
 	return { receipt, line, repeated };
 }
 
+const invalidReceiptRewrite = "Cannot rewrite session journal with invalid launch grant encoding";
+
+async function expectCloseToRefuseRewrite(manager: SessionManager, journal: string, original: string): Promise<void> {
+	// Close retries a failed write. The retry must not change the journal either.
+	await expect(manager.close()).rejects.toThrow(invalidReceiptRewrite);
+	expect(await fsp.readFile(journal, "latin1")).toBe(original);
+}
+
 async function appendLargeHistory(manager: SessionManager): Promise<void> {
 	const payload = "retained session history ".repeat(45);
 	for (let i = 0; i < 9_000; i++) {
@@ -717,7 +725,6 @@ describe("staged journal rewrite reads only new bytes", () => {
 				reopened = await SessionManager.open(journal, dir, storage);
 				const fullWrite = spyOn(storage, "writeTextAtomic");
 				const tailWrite = spyOn(storage, "rewriteTailAtomic");
-				const failedWrite = "Cannot rewrite session journal with invalid launch grant encoding";
 				for (const publish of ["tail", "full"] as const) {
 					const write = publish === "tail"
 						? reopened.setCwd(path.join(dir, "moved"), { validate: false })
@@ -726,7 +733,7 @@ describe("staged journal rewrite reads only new bytes", () => {
 						await write;
 						expect(publish === "tail" ? tailWrite : fullWrite).toHaveBeenCalledTimes(1);
 					} else {
-						await expect(write).rejects.toThrow(failedWrite);
+						await expect(write).rejects.toThrow(invalidReceiptRewrite);
 						expect(await fsp.readFile(journal, "latin1")).toBe(original);
 					}
 					const receiptRows = (await fsp.readFile(journal, "latin1"))
@@ -740,6 +747,11 @@ describe("staged journal rewrite reads only new bytes", () => {
 					} finally {
 						await saved.close();
 					}
+				}
+				if (!identical) {
+					const refusing = reopened;
+					reopened = undefined;
+					await expectCloseToRefuseRewrite(refusing, journal, original);
 				}
 			} finally {
 				await reopened?.close();
@@ -780,16 +792,19 @@ describe("staged journal rewrite reads only new bytes", () => {
 					} else {
 						await fsp.appendFile(journal, late, "latin1");
 					}
-					const problem = "Cannot rewrite session journal with invalid launch grant encoding";
-					if (sync) expect(() => manager!.flushSync()).toThrow(problem);
-					else await expect(manager.rewriteEntries()).rejects.toThrow(problem);
-					expect(await fsp.readFile(journal, "latin1")).toBe(`${known}\n${repeated}\n`);
+					if (sync) expect(() => manager!.flushSync()).toThrow(invalidReceiptRewrite);
+					else await expect(manager.rewriteEntries()).rejects.toThrow(invalidReceiptRewrite);
+					const original = `${known}\n${repeated}\n`;
+					expect(await fsp.readFile(journal, "latin1")).toBe(original);
 					const reopened = await SessionManager.open(journal);
 					try {
 						expect(() => reopened.getSubagentLaunchGrants()).toThrow("Subagent launch grants are unverified");
 					} finally {
 						await reopened.close();
 					}
+					const refusing = manager;
+					manager = undefined;
+					await expectCloseToRefuseRewrite(refusing, journal, original);
 				} finally {
 					vi.restoreAllMocks();
 					await manager?.close();
