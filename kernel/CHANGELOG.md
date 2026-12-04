@@ -7,6 +7,7 @@
 ### Fixed
 
 - Stop reporting a disk error when an IRC message arrives while the recipient's first journal write is waiting for its lock ([Refs #1173](https://github.com/Wladefant/veyyon/issues/1173)).
+- Save session entries that arrive while a subagent launch grant is syncing before acknowledging the grant ([Refs #1402](https://github.com/Wladefant/veyyon/issues/1402)).
 - Avoid rewriting the session journal twice when an append queues recovery before `ensureOnDisk()` ([Refs #1397](https://github.com/Wladefant/veyyon/issues/1397)).
 
 ## [1.12.6] - 2026-12-03

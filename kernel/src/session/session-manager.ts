@@ -589,7 +589,9 @@ export class SessionManager {
 	 * freshly-published file.
 	 */
 	#atomicRewriteFenceEpoch: number | null = null;
-	/** Set by synchronous appends that land while an atomic replacement is active. */
+	/** The grant queue owns this fence independently of the atomic rewrite queue. */
+	#grantAppendFenceEpoch: number | null = null;
+	/** Set by synchronous appends that land while publication is fenced. */
 	#atomicRewriteDirty = false;
 
 	/**
@@ -1812,6 +1814,10 @@ export class SessionManager {
 		}
 	}
 
+	#hasAppendFence(): boolean {
+		return this.#atomicRewriteFenceEpoch === this.#diskEpoch || this.#grantAppendFenceEpoch === this.#diskEpoch;
+	}
+
 	#appendToSessionFile(entry: SessionEntry): void {
 		if (!this.#persist || !this.#sessionFile) return;
 		// A latched fault does not refuse this entry: it makes the entry the reason to
@@ -1834,7 +1840,7 @@ export class SessionManager {
 		// the pending atomic publish is guaranteed to abandon via its
 		// `commitGuard`, so appends can (and must) take the hot path so they
 		// don't strand in memory while `close()` returns without a rewrite.
-		if (this.#atomicRewriteFenceEpoch !== null && this.#atomicRewriteFenceEpoch === this.#diskEpoch) {
+		if (this.#hasAppendFence()) {
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = true;
 			this.#atomicRewriteDirty = true;
@@ -2013,7 +2019,7 @@ export class SessionManager {
 			!this.#fileIsCurrent ||
 			this.#rewriteRequired ||
 			this.#firstUpdatedEntry !== Number.POSITIVE_INFINITY ||
-			this.#atomicRewriteFenceEpoch !== null ||
+			this.#hasAppendFence() ||
 			this.#foreignLines.length > 0 ||
 			!this.#fileIsExactlyAsPublished()
 		) {
@@ -2143,12 +2149,10 @@ export class SessionManager {
 			return;
 		}
 
-		// The entry is in `#entries` already, so a whole-file publish that runs after this point writes
-		// it, and its title slot, with the rest. A publish in progress may have serialized its body
-		// before the entry arrived: marking it dirty makes it publish again, as an append landing
-		// inside the rewrite does. The task below then finds the file replaced since it was scheduled
-		// and writes nothing, since appending the line a publish wrote records the change twice.
-		if (this.#atomicRewriteFenceEpoch !== null && this.#atomicRewriteFenceEpoch === this.#diskEpoch) {
+		// A publish may already own the title line. A rewrite replaces the published state;
+		// a grant append can add the line to the same state while draining its suffix.
+		const fenced = this.#hasAppendFence();
+		if (fenced) {
 			this.#atomicRewriteDirty = true;
 		}
 		const epoch = this.#diskEpoch;
@@ -2159,12 +2163,12 @@ export class SessionManager {
 				const sessionFile = this.#sessionFile;
 				if (!sessionFile || this.#publishedFileState !== published) return;
 				try {
-					const appended = this.#appendWriter().append(line);
-					// A synchronous append that ran since the entry joined `#entries` is ahead of it in
-					// the file, so the file order differs from the log's there and a rewrite plan ends
-					// its kept run at that entry.
-					this.#notePublishedAppend(entry, line);
-					await appended;
+					if (!fenced || !(published?.ownedIds?.has(entry.id) || published?.lines?.appended.includes(entry))) {
+						const appended = this.#appendWriter().append(line);
+						// An immediate append may have reached disk ahead of this queued entry.
+						this.#notePublishedAppend(entry, line);
+						await appended;
+					}
 					await this.#storage.updateSessionTitle(sessionFile, update);
 					if (this.#diskEpoch === epoch) this.#fileIsCurrent = true;
 				} catch {
@@ -3597,7 +3601,7 @@ export class SessionManager {
 		const dirty = this.#rewriteRequired && (!this.#deferredLegacyRewrite || !this.#fileIsCurrent);
 		// The active publish already owns entries that arrived under its append fence.
 		// Queue the flush behind it instead of asking for another full publish per child report.
-		const appendFence = this.#atomicRewriteFenceEpoch === this.#diskEpoch && this.#atomicRewriteDirty;
+		const appendFence = this.#hasAppendFence() && this.#atomicRewriteDirty;
 		if (retry || pendingMigration || (dirty && !appendFence)) {
 			await this.#rewriteAtomically();
 			this.#deferredLegacyRewrite = false;
@@ -4455,7 +4459,7 @@ export class SessionManager {
 		// Appending avoids relocating every entry when the receipt list, stored at the file head, grows.
 		// Fence synchronous appends until the receipt and every entry accumulated behind it are durable.
 		let appendAttempted = false;
-		this.#atomicRewriteFenceEpoch = epoch;
+		this.#grantAppendFenceEpoch = epoch;
 		try {
 			await this.#scheduleDiskWork(async () => {
 				await this.#closeWriterHandle();
@@ -4478,22 +4482,27 @@ export class SessionManager {
 						if (entryCount > 0) published.firstNonHeadReceiptOffset ??= published.size;
 						published.size += Buffer.byteLength(line, "utf8");
 					}
-					for (; entryCount < this.#entries.length; entryCount++) {
-						const entry = this.#entries[entryCount]!;
-						const line = this.#lineFor(entry);
-						await writer.append(line);
-						this.#notePublishedAppend(entry, line);
-					}
-					await writer.sync();
+					// Drain entries that arrive during sync under the same journal lock.
+					do {
+						for (; entryCount < this.#entries.length; entryCount++) {
+							const entry = this.#entries[entryCount]!;
+							const line = this.#lineFor(entry);
+							await writer.append(line);
+							this.#notePublishedAppend(entry, line);
+						}
+						await writer.sync();
+						if (this.#diskEpoch !== epoch || this.#sessionFile !== sessionFile || this.#sessionId !== rootId) {
+							throw new Error("Root session changed before launch grant publication completed");
+						}
+					} while (entryCount < this.#entries.length);
+					this.#atomicRewriteDirty = false;
+					this.#rewriteRequired = this.#firstUpdatedEntry !== Number.POSITIVE_INFINITY;
+					this.#fileIsCurrent = !this.#rewriteRequired;
+					// Later appends can queue behind the journal lock instead of joining this drain.
+					this.#grantAppendFenceEpoch = null;
 				};
 				if (this.#storage.withJournalLock) await this.#storage.withJournalLock(sessionFile, append);
 				else await append();
-				if (this.#diskEpoch !== epoch || this.#sessionFile !== sessionFile || this.#sessionId !== rootId) {
-					throw new Error("Root session changed before launch grant publication completed");
-				}
-				this.#atomicRewriteDirty = false;
-				this.#rewriteRequired = this.#firstUpdatedEntry !== Number.POSITIVE_INFINITY;
-				this.#fileIsCurrent = !this.#rewriteRequired;
 			});
 			if (
 				this.#diskEpoch !== epoch ||
@@ -4514,7 +4523,7 @@ export class SessionManager {
 			this.#fileIsCurrent = false;
 			throw error;
 		} finally {
-			if (this.#atomicRewriteFenceEpoch === epoch) this.#atomicRewriteFenceEpoch = null;
+			if (this.#grantAppendFenceEpoch === epoch) this.#grantAppendFenceEpoch = null;
 		}
 	}
 
