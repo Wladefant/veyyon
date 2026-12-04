@@ -21,6 +21,7 @@ import { makeToolSession } from "../helpers/tool-session";
 
 const definition: AgentDefinition = { name: "task", description: "Work", systemPrompt: "Work", source: "bundled" };
 const assignment = "Continue work on the shared marker.";
+const selector = "openai/gpt-4o-mini";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -33,7 +34,8 @@ it("does not report a stopped child or admit its successor while a tool can stil
 	const auth = await AuthStorage.create(dir.join("auth.db"));
 	const marker = dir.join("marker.txt");
 	await writeFile(marker, "");
-	auth.setRuntimeApiKey("mock", "test-key");
+	// Task admission resolves a configured model before the session gets its scripted provider.
+	auth.setRuntimeApiKey("openai", "test-key");
 	const modelRegistry = new ModelRegistry(auth, dir.join("models.yml"));
 	const settings = Settings.isolated({
 		"async.enabled": false,
@@ -120,8 +122,8 @@ it("does not report a stopped child or admit its successor while a tool can stil
 		modelRegistry,
 		getSessionFile: () => dir.join("parent.jsonl"),
 		getSessionSpawns: () => "*",
-		getModelString: () => "openai/gpt-5",
-		getActiveModelString: () => "openai/gpt-5",
+		getModelString: () => selector,
+		getActiveModelString: () => selector,
 	}));
 	const dispatch = (name: string, successorOf?: string, signal?: AbortSignal) =>
 		task.execute(name, { agent: "task", name, task: assignment, successorOf }, signal);
