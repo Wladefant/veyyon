@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { STREAM_LOAD_THRESHOLD_BYTES } from "@veyyon/kernel/session/session-loader";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import {
 	FileSessionStorage,
@@ -662,6 +663,51 @@ describe("staged journal rewrite reads only new bytes", () => {
 					const error = `Subagent launch grants are unverified: ${problem}`;
 					expect(() => reopened!.getSubagentLaunchGrants()).toThrow(error);
 					await expect(reopened.appendSubagentLaunchGrant(later)).rejects.toThrow(error);
+				}
+			} finally {
+				await reopened?.close();
+				await manager.close();
+			}
+		});
+	}
+
+	for (const kind of ["invalid UTF-8", "streamed BOM", "valid replacement character"] as const) {
+		it(`checks physical receipt duplicates with ${kind}`, async () => {
+			const dir = temp("rewrite-receipt-encoding-");
+			const manager = SessionManager.create(dir, path.join(dir, "sessions", "project"), new FileSessionStorage());
+			let reopened: SessionManager | undefined;
+			try {
+				await manager.ensureOnDisk();
+				const journal = manager.getSessionFile()!;
+				await manager.close();
+				const pad = kind === "streamed BOM" ? `${" ".repeat(STREAM_LOAD_THRESHOLD_BYTES)}\n` : "";
+				const receipt = {
+					type: "subagent_launch_grant",
+					version: 1,
+					rootSessionId: manager.getSessionId(),
+					agentId: kind === "streamed BOM" ? "Child" : "Child\ufffd",
+					childSessionId: "11111111-2222-4333-8444-555555555555",
+					sessionFile: path.join(dir, "child.jsonl"),
+					grants: { mergeRepos: ["Example/project"], dismissRepos: [] },
+				};
+				const line = JSON.stringify(receipt);
+				const encoded = Buffer.from(line);
+				const marker = Buffer.from("\ufffd");
+				const markerIndex = encoded.indexOf(marker);
+				const repeated =
+					kind === "invalid UTF-8"
+						? Buffer.concat([
+								encoded.subarray(0, markerIndex),
+								Buffer.from([0xff]),
+								encoded.subarray(markerIndex + marker.length),
+							])
+						: Buffer.from((kind === "streamed BOM" ? "\ufeff" : "") + line);
+				await fsp.appendFile(journal, Buffer.concat([Buffer.from(`${pad}${line}\n`), repeated, Buffer.from("\n")]));
+				reopened = await SessionManager.open(journal);
+				if (kind === "valid replacement character") {
+					expect(reopened.getSubagentLaunchGrants()).toEqual([receipt]);
+				} else {
+					expect(() => reopened!.getSubagentLaunchGrants()).toThrow("two receipts share an identity");
 				}
 			} finally {
 				await reopened?.close();
