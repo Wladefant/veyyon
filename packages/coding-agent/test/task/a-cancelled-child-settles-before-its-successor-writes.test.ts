@@ -30,10 +30,16 @@ afterEach(() => {
 });
 
 it.each([
-	{ case: "a held tool", section: false, nested: false },
-	{ case: "a held tool after an incremental yield", section: true, nested: false },
-	{ case: "a held tool in a nested inline child", section: false, nested: true },
-])("does not report a stopped child or admit its successor with $case", async ({ section, nested }) => {
+	{ case: "a held tool", mode: "plain" },
+	{ case: "a held tool after an incremental yield", mode: "section" },
+	{ case: "a held tool in a nested inline child", mode: "nested" },
+	{ case: "a held tool beside a terminal yield", mode: "terminal" },
+	{ case: "a held tool during disposal", mode: "disposal" },
+])("does not report a stopped child or admit its successor with $case", async ({ mode }) => {
+	const section = mode === "section";
+	const nested = mode === "nested";
+	const terminal = mode === "terminal";
+	const disposal = mode === "disposal";
 	using dir = TempDir.createSync("cancel-child-settlement-");
 	const auth = await AuthStorage.create(dir.join("auth.db"));
 	const marker = dir.join("marker.txt");
@@ -47,6 +53,7 @@ it.each([
 		"agent.batch": false,
 		"agent.isolation.mode": "none",
 		"agent.maxNestedSpawnDepth": 2,
+		"agent.maxRuntimeMs": disposal ? 2_000 : 0,
 		"agent.agents": { task: { enabled: true } },
 		"compaction.enabled": false,
 		"retry.enabled": false,
@@ -55,6 +62,7 @@ it.each([
 	});
 	const started = Promise.withResolvers<void>();
 	const cancellationRequested = Promise.withResolvers<void>();
+	const disposalStarted = Promise.withResolvers<void>();
 	const releaseWrite = Promise.withResolvers<void>();
 	const settled = Promise.withResolvers<string>();
 	let terminalRecorded = false;
@@ -90,7 +98,13 @@ it.each([
 				content: [{ type: "toolCall" as const, id: "section", name: "yield", arguments: {} }],
 				stopReason: "toolUse" as const,
 			}] : []),
-			{ content: [{ type: "toolCall", id: "write", name: "write_marker", arguments: {} }], stopReason: "toolUse" },
+			{
+				content: [
+					...(terminal ? [{ type: "toolCall" as const, id: "final", name: "yield", arguments: {} }] : []),
+					{ type: "toolCall", id: "write", name: "write_marker", arguments: {} },
+				],
+				stopReason: "toolUse",
+			},
 			{ content: [{ type: "toolCall", id: "late", name: "late_write", arguments: {} }], stopReason: "toolUse" },
 		],
 	});
@@ -138,16 +152,17 @@ it.each([
 				getSessionFile: () => sessionManager.getSessionFile(),
 			})),
 		];
-		if (section) {
+		if (section || terminal) {
 			sessionTools.push({
 				name: "yield",
-				label: "Yield section",
-				description: "Submit an incremental section without ending the run.",
+				label: "Yield",
+				description: "Submit child output.",
 				parameters: type({}),
 				async execute() {
+					if (terminal) await started.promise;
 					return {
-						content: [{ type: "text", text: "Section submitted." }],
-						details: { status: "success", type: ["section"], data: "Partial work" },
+						content: [{ type: "text", text: "Result submitted." }],
+						details: { status: "success", ...(section ? { type: ["section"] } : {}), data: "Child output" },
 					};
 				},
 			});
@@ -166,6 +181,13 @@ it.each([
 			modelRegistry,
 			toolRegistry: new Map(sessionTools.map(tool => [tool.name, tool])),
 		});
+		if (disposal) {
+			const dispose = session.dispose.bind(session);
+			vi.spyOn(session, "dispose").mockImplementation(options => {
+				disposalStarted.resolve();
+				return dispose(options);
+			});
+		}
 		sessions.push(session);
 		AgentRegistry.global().register({
 			id,
@@ -200,6 +222,8 @@ it.each([
 				);
 			}),
 		]);
+		if (terminal) await cancellationRequested.promise;
+		if (disposal) await disposalStarted.promise;
 		controller.abort();
 		await cancellationRequested.promise;
 		const pending = await Promise.race([run, delay(11_500).then(() => undefined)]);
@@ -227,13 +251,17 @@ it.each([
 			terminalWhilePending: false,
 			refused: true,
 			whilePending: "",
-			stopped: "cancelled",
+			stopped: terminal ? "completed" : "cancelled",
 			succeeded: true,
 			afterSuccessor: "original\nsuccessor\n",
 			writerCalls: section ? 2 : 1,
 			outerCalls: nested ? 1 : undefined,
 		});
 		expect(pending?.details).toMatchObject({ pendingCancellations: ["Original"], results: [] });
+		expect(pending?.content).toContainEqual({
+			type: "text",
+			text: "Cancellation pending for Original. Wait for settlement before starting a successor.",
+		});
 	} finally {
 		controller.abort();
 		releaseWrite.resolve();
