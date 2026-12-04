@@ -1615,9 +1615,11 @@ export class SessionManager {
 	 * a superseding synchronous rewrite from being overwritten by the stale body
 	 * serialized before it ran.
 	 */
-	async #rewriteAtomically(updatedFrom = 0): Promise<void> {
+	async #rewriteAtomically(updatedFrom: number | "if-needed" = 0): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
-		this.#firstUpdatedEntry = Math.min(this.#firstUpdatedEntry, updatedFrom);
+		if (updatedFrom !== "if-needed") {
+			this.#firstUpdatedEntry = Math.min(this.#firstUpdatedEntry, updatedFrom);
+		}
 
 		const startEpoch = this.#diskEpoch;
 		// A full publish can heal a fault that latches while it waits on the chain.
@@ -1626,6 +1628,11 @@ export class SessionManager {
 		await this.#scheduleDiskWork(
 			async () => {
 				if (this.#queuedAtomicRewrite === options) this.#queuedAtomicRewrite = undefined;
+				if (updatedFrom === "if-needed") {
+					// A publish ahead of this request may already have made the journal current.
+					if (this.#fileIsCurrent && !this.#rewriteRequired) return;
+					this.#firstUpdatedEntry = 0;
+				}
 				if (await this.#runFencedAtomicRewrite(startEpoch)) {
 					// Same as the synchronous publish: the episode ends when the file is whole.
 					this.#clearDiskError();
@@ -3571,7 +3578,7 @@ export class SessionManager {
 		this.#forceFileCreation = true;
 		this.#retryPersistenceAfterFailure();
 		if (this.#fileIsCurrent && !this.#rewriteRequired) return;
-		await this.#rewriteAtomically();
+		await this.#rewriteAtomically("if-needed");
 	}
 
 	/** Flush pending writes. Call before switching sessions or on shutdown. */
