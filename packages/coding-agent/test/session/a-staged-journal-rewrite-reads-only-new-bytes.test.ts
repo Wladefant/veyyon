@@ -615,30 +615,54 @@ describe("staged journal rewrite reads only new bytes", () => {
 		}
 	}
 
-	for (const malformed of [false, true]) {
-		it(`retains ${malformed ? "malformed" : "duplicate"} foreign receipt bytes and refuses ambiguous authorization`, async () => {
-			const dir = temp("rewrite-ambiguous-peer-grant-");
-			const manager = await SessionManager.open(path.join(dir, "session.jsonl"), dir);
+	for (const kind of ["identical", "conflicting", "malformed"] as const) {
+		it(`preserves ${kind} receipt bytes and verifies the grant set on resume`, async () => {
+			const dir = temp("rewrite-historical-receipts-");
+			const manager = SessionManager.create(dir, path.join(dir, "sessions", "project"), new FileSessionStorage());
 			let reopened: SessionManager | undefined;
 			try {
 				manager.appendMessage({ role: "user", content: "retained history", timestamp: 1 });
 				await manager.flush();
+				await manager.ensureOnDisk();
 				const journal = manager.getSessionFile()!;
-				const raw = JSON.stringify({
-					type: "subagent_launch_grant",
-					version: malformed ? 2 : 1,
+				const artifactDir = path.join(await fsp.realpath(path.dirname(journal)), path.basename(journal, ".jsonl"));
+				const grant = (agentId: string, index: number) => ({
+					type: "subagent_launch_grant" as const,
+					version: 1 as const,
 					rootSessionId: manager.getSessionId(),
-					agentId: "PeerGrant",
-					childSessionId: "11111111-2222-4333-8444-555555555555",
-					sessionFile: path.join(dir, "child.jsonl"),
+					agentId,
+					childSessionId: `11111111-2222-4333-8444-55555555555${index}`,
+					sessionFile: path.join(artifactDir, `${agentId}.jsonl`),
 					grants: { mergeRepos: ["Example/project"], dismissRepos: [] },
 				});
-				const copies = malformed ? 1 : 2;
-				await fsp.appendFile(journal, `${raw}\n`.repeat(copies));
+				const first = grant("First", 1);
+				const second = grant("Second", 2);
+				const later = grant("Later", 3);
+				const firstLine = JSON.stringify(first);
+				const secondLine = JSON.stringify(second);
+				// Historical journals contain two interleaved pairs: A, B, A, B.
+				const repeatedLine =
+					kind === "identical"
+						? firstLine
+						: kind === "conflicting"
+							? JSON.stringify({ ...first, grants: { mergeRepos: ["Example/other"], dismissRepos: [] } })
+							: JSON.stringify({ ...first, version: 2 });
+				const lines = [firstLine, secondLine, repeatedLine, secondLine];
+				await fsp.appendFile(journal, `${lines.join("\n")}\n`);
 				await manager.rewriteEntries();
-				expect((await fsp.readFile(journal, "utf8")).split("\n").filter(line => line === raw)).toHaveLength(copies);
+				const rewritten = (await fsp.readFile(journal, "utf8")).split("\n").filter(line => lines.includes(line));
+				expect(rewritten).toEqual(lines);
 				reopened = await SessionManager.open(journal);
-				expect(() => reopened!.getSubagentLaunchGrants()).toThrow("unverified");
+				if (kind === "identical") {
+					expect(reopened.getSubagentLaunchGrants()).toEqual([first, second]);
+					await reopened.appendSubagentLaunchGrant(later);
+					expect(reopened.getSubagentLaunchGrants()).toEqual([first, second, later]);
+				} else {
+					const problem = kind === "conflicting" ? "two receipts share an identity" : "the receipt version is not 1";
+					const error = `Subagent launch grants are unverified: ${problem}`;
+					expect(() => reopened!.getSubagentLaunchGrants()).toThrow(error);
+					await expect(reopened.appendSubagentLaunchGrant(later)).rejects.toThrow(error);
+				}
 			} finally {
 				await reopened?.close();
 				await manager.close();
