@@ -1636,7 +1636,11 @@ function startFencedRelease(
 	};
 }
 
-function stalledQueueError(filePath: string, turn: ActiveTurn | undefined, budgetMs: number): FileLockQueueTimeoutError {
+function stalledQueueError(
+	filePath: string,
+	turn: ActiveTurn | undefined,
+	budgetMs: number,
+): FileLockQueueTimeoutError {
 	const lock = escapeTerminalText(filePath);
 	const owner = escapeTerminalText(turn?.context?.owner ?? "(unknown)");
 	const site = escapeTerminalText(turn?.context?.site ?? "(unspecified)");
