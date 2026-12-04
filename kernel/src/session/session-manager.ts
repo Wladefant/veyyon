@@ -2276,12 +2276,17 @@ export class SessionManager {
 	 * copies of a verified receipt once. Every other receipt must name this root and have unique identities,
 	 * or the session refuses grant reads and new receipts.
 	 */
-	#adoptSubagentLaunchGrants(lines: readonly string[], rootSessionId: string): void {
+	#adoptSubagentLaunchGrants(
+		{ receiptLines: lines, nonExactReceiptIndexes }: LoadedSessionFile,
+		rootSessionId: string,
+	): void {
 		const grants: SubagentLaunchGrant[] = [];
 		const verifiedLines = new Set<string>();
 		let problem: string | undefined;
-		for (const line of lines) {
-			if (verifiedLines.has(line)) continue;
+		for (let i = 0; i < lines.length; i++) {
+			const line = lines[i]!;
+			const exact = !nonExactReceiptIndexes?.has(i);
+			if (exact && verifiedLines.has(line)) continue;
 			const checked = parseSubagentLaunchGrantLine(line);
 			if (!checked.ok) {
 				problem ??= checked.problem;
@@ -2309,7 +2314,7 @@ export class SessionManager {
 				continue;
 			}
 			grants.push(grant);
-			verifiedLines.add(line);
+			if (exact) verifiedLines.add(line);
 		}
 		this.#receiptLines = [...lines];
 		this.#grants = grants;
@@ -2655,7 +2660,7 @@ export class SessionManager {
 
 		if (cold !== undefined) this.#cold = cold.payloads;
 		this.#applyEntries(header, fileEntries.slice(1) as SessionEntry[], cold?.usage);
-		this.#adoptSubagentLaunchGrants(loaded.receiptLines, header.id);
+		this.#adoptSubagentLaunchGrants(loaded, header.id);
 		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
 		this.#hasTitleSlot = titleSlot !== undefined;
 		this.#fileIsCurrent = true;
@@ -3772,7 +3777,7 @@ export class SessionManager {
 		if (this.#index.leafId() !== capturedLeafId) return [];
 		if (loaded.cold !== undefined) this.#cold = loaded.cold.payloads;
 		this.#applyEntries(header, entries, loaded.cold?.usage);
-		this.#adoptSubagentLaunchGrants(loaded.receiptLines, header.id);
+		this.#adoptSubagentLaunchGrants(loaded, header.id);
 		this.#lifecycleStarted = lifecycleStarted;
 		this.#lifecycleEnded = lifecycleEnded;
 		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;

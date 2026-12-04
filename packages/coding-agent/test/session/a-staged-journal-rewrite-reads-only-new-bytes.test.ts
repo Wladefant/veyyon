@@ -649,13 +649,15 @@ describe("staged journal rewrite reads only new bytes", () => {
 							? JSON.stringify({ ...first, grants: { mergeRepos: ["Example/other"], dismissRepos: [] } })
 							: JSON.stringify({ ...first, version: 2 });
 				const lines = [firstLine, secondLine, repeatedLine, secondLine];
-				await fsp.appendFile(journal, `${lines.join("\n")}\n`);
-				await manager.rewriteEntries();
-				const rewritten = (await fsp.readFile(journal, "utf8")).split("\n").filter(line => lines.includes(line));
-				expect(rewritten).toEqual(lines);
+				await manager.close();
+				const journalLines = (await fsp.readFile(journal, "utf8")).split("\n");
+				// The staged rewrite put the copied receipts after the title slot and header.
+				journalLines.splice(2, 0, ...lines);
+				await fsp.writeFile(journal, journalLines.join("\n"));
 				reopened = await SessionManager.open(journal);
 				if (kind === "identical") {
 					expect(reopened.getSubagentLaunchGrants()).toEqual([first, second]);
+					expect(await fsp.readFile(journal, "utf8")).toBe(journalLines.join("\n"));
 					await reopened.appendSubagentLaunchGrant(later);
 					expect(reopened.getSubagentLaunchGrants()).toEqual([first, second, later]);
 				} else {

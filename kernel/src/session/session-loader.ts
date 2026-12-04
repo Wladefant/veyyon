@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
@@ -216,6 +217,7 @@ class SessionRecordLoop {
 	readonly entries: FileEntry[] = [];
 	/** Raw text of each receipt line, in file order. Receipts are never entries. */
 	readonly receiptLines: string[] = [];
+	nonExactReceiptIndexes?: Set<number>;
 	readonly #issues: SessionRecordIssue[] = [];
 	readonly #streaming: boolean;
 	readonly #logSource: string | undefined;
@@ -259,7 +261,9 @@ class SessionRecordLoop {
 	}
 
 	/** Feed one physical line and its byte length. A blank line only moves the cursor. */
-	push(text: string, byteLength: number): void {
+	push(text: string, byteLength: number, bytes?: Buffer, start = 0): void {
+		const strippedBom = bytes !== undefined && text.charCodeAt(0) === 0xfeff;
+		if (strippedBom) text = text.slice(1);
 		if (text.trim().length === 0) {
 			this.skip(byteLength);
 			return;
@@ -279,6 +283,12 @@ class SessionRecordLoop {
 			return;
 		}
 		if (isSubagentLaunchGrantRecord(value)) {
+			if (
+				strippedBom ||
+				(bytes !== undefined && text.includes("\ufffd") && !isUtf8(bytes.subarray(start, start + byteLength)))
+			) {
+				(this.nonExactReceiptIndexes ??= new Set()).add(this.receiptLines.length);
+			}
 			this.#keepReceipt(text, byteLength);
 			return;
 		}
@@ -302,7 +312,7 @@ class SessionRecordLoop {
 				return;
 			}
 		}
-		this.push(decodeLine(bytes, start, end), end - start);
+		this.push(bytes.toString("utf8", start, end), end - start, bytes, start);
 	}
 
 	/**
@@ -315,14 +325,14 @@ class SessionRecordLoop {
 			this.pushBytes(bytes, start, end);
 			return;
 		}
-		const text = decodeLine(bytes, start, end);
+		const text = bytes.toString("utf8", start, end);
 		const slot = parseTitleSlotLine(text.trim());
 		if (slot) {
 			this.titleSlot = titleUpdateFromSlot(slot);
 			this.skipTitleSlot(end - start);
 			return;
 		}
-		this.push(text, end - start);
+		this.push(text, end - start, bytes, start);
 	}
 
 	/**
@@ -418,6 +428,8 @@ export interface ParsedSessionContent {
 	layout: SessionRecordLayout | undefined;
 	/** Raw text of each receipt line in the file, in file order. */
 	receiptLines: string[];
+	/** Receipt indexes whose decoded text does not represent their original bytes. */
+	nonExactReceiptIndexes?: ReadonlySet<number>;
 	/** What a load asked to {@link SessionLoadOptions.coolCompactedHistory} moved to disk. */
 	cold?: LoadedColdHistory;
 }
@@ -439,15 +451,6 @@ export function parseSessionContent(content: string, context: SessionLoadOptions
 const STREAM_READ_BYTES = 1 << 20;
 
 const LINE_FEED = 0x0a;
-
-/**
- * The text of `bytes[start, end)`, decoded the way `TextDecoder.decode` decodes it: invalid
- * sequences become U+FFFD and a leading UTF-8 byte order mark is dropped.
- */
-function decodeLine(bytes: Buffer, start: number, end: number): string {
-	if (end - start >= 3 && bytes[start] === 0xef && bytes[start + 1] === 0xbb && bytes[start + 2] === 0xbf) start += 3;
-	return bytes.toString("utf-8", start, end);
-}
 
 /**
  * Hand each line of the file open at `handle` from byte `from` on to `onLine` as the window
@@ -751,7 +754,14 @@ export async function loadEntriesFromFileStream(
 		const cold = cooling?.finish();
 		cooling = undefined;
 		options.signal?.throwIfAborted();
-		return { entries, titleSlot: loop.titleSlot, layout: loop.layout(), cold, receiptLines: loop.receiptLines };
+		return {
+			entries,
+			titleSlot: loop.titleSlot,
+			layout: loop.layout(),
+			cold,
+			receiptLines: loop.receiptLines,
+			nonExactReceiptIndexes: loop.nonExactReceiptIndexes,
+		};
 	} finally {
 		cooling?.finish();
 		await handle.close();
@@ -797,6 +807,7 @@ export interface LoadedSessionFile {
 	entries: FileEntry[];
 	/** Raw text of each receipt line the file holds, in file order. */
 	receiptLines: string[];
+	nonExactReceiptIndexes?: ReadonlySet<number>;
 	layout: SessionFileLayout | undefined;
 	/** What a load asked to {@link SessionLoadOptions.coolCompactedHistory} moved to disk. */
 	cold?: LoadedColdHistory;
@@ -828,15 +839,19 @@ export async function loadSessionFile(
 	try {
 		before = storage.statSync(filePath);
 		options.signal?.throwIfAborted();
-		loaded =
-			storage instanceof FileSessionStorage && (options.stream || before.size >= STREAM_LOAD_THRESHOLD_BYTES)
-				? await loadEntriesFromFileStream(filePath, { ...options, source: options.source ?? filePath }, storage)
-				: parseSessionContent(
-						await (storage instanceof FileSessionStorage && options.signal
-							? fs.promises.readFile(filePath, { encoding: "utf8", signal: options.signal })
-							: storage.readText(filePath)),
-						{ ...options, source: options.source ?? filePath },
-					);
+		const context = { ...options, source: options.source ?? filePath };
+		if (storage instanceof FileSessionStorage && (options.stream || before.size >= STREAM_LOAD_THRESHOLD_BYTES)) {
+			loaded = await loadEntriesFromFileStream(filePath, context, storage);
+		} else {
+			const text = await (storage instanceof FileSessionStorage && options.signal
+				? fs.promises.readFile(filePath, { encoding: "utf8", signal: options.signal })
+				: storage.readText(filePath));
+			loaded = parseSessionContent(text, context);
+			// A text read can't distinguish a literal U+FFFD from an invalid byte sequence.
+			if (storage instanceof FileSessionStorage && loaded.receiptLines.some(line => line.includes("\ufffd"))) {
+				loaded = await loadEntriesFromFileStream(filePath, { ...context, coolCompactedHistory: false }, storage);
+			}
+		}
 	} catch (err) {
 		if (isEnoent(err)) return { entries: [], layout: undefined, endsMidLine: false, receiptLines: [] };
 		throw err;
@@ -858,7 +873,14 @@ export async function loadSessionFile(
 	// without one can end inside a line.
 	const endsMidLine = layout === undefined && (await endsInsideALine(storage, filePath));
 	options.signal?.throwIfAborted();
-	return { entries, layout, cold: loaded.cold, endsMidLine, receiptLines: loaded.receiptLines };
+	return {
+		entries,
+		layout,
+		cold: loaded.cold,
+		endsMidLine,
+		receiptLines: loaded.receiptLines,
+		nonExactReceiptIndexes: loaded.nonExactReceiptIndexes,
+	};
 }
 
 /** Whether the last byte of the file at `filePath` is there and is not a line feed. */
