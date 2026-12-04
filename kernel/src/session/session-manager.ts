@@ -2272,14 +2272,16 @@ export class SessionManager {
 	}
 
 	/**
-	 * Adopt the receipt lines a load read, keeping each line verbatim for the next publish. Receipts are
-	 * trusted only when every one validates, names this root, and has identities no other receipt holds.
-	 * Otherwise the session fails closed: reads and new receipts are refused until the journal is repaired.
+	 * Adopt the receipt lines a load read, keeping each line verbatim for the next publish. Count exact
+	 * copies of a verified receipt once. Every other receipt must name this root and have unique identities,
+	 * or the session refuses grant reads and new receipts.
 	 */
 	#adoptSubagentLaunchGrants(lines: readonly string[], rootSessionId: string): void {
 		const grants: SubagentLaunchGrant[] = [];
+		const verifiedLines = new Set<string>();
 		let problem: string | undefined;
 		for (const line of lines) {
+			if (verifiedLines.has(line)) continue;
 			const checked = parseSubagentLaunchGrantLine(line);
 			if (!checked.ok) {
 				problem ??= checked.problem;
@@ -2307,6 +2309,7 @@ export class SessionManager {
 				continue;
 			}
 			grants.push(grant);
+			verifiedLines.add(line);
 		}
 		this.#receiptLines = [...lines];
 		this.#grants = grants;
