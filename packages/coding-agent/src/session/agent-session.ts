@@ -144,6 +144,7 @@ import {
 	type IrcMessage,
 	type IrcPersistedDeliveryFacts,
 	type IrcPersistedDeliveryTelemetry,
+	IrcQueuedDeliveryError,
 	projectIrcDeliveryTelemetry,
 } from "../task/irc-bus";
 import { reserveNativeLane } from "../task/native-lane-capacity";
@@ -5498,6 +5499,19 @@ export class AgentSession {
 		}
 	}
 
+	async #deliverQueuedIrcPhase(outbox: IrcContinuationOutbox, id: string, record: CustomMessage): Promise<void> {
+		outbox.begin(id, record, true);
+		try {
+			await this.sessionManager.ensureOnDisk();
+			await this.sessionManager.sync();
+			if (!this.#isDisposed && !this.#ircActivePhase && !this.isStreaming) {
+				await this.replayIrcContinuations();
+			}
+		} catch (error) {
+			throw new IrcQueuedDeliveryError(errorMessage(error), { cause: error });
+		}
+	}
+
 	/**
 	 * Deliver an IRC message through the session's verified frame, durable inbox, and phase owner.
 	 */
@@ -5659,13 +5673,8 @@ export class AgentSession {
 						}
 					}
 				} else {
-					outbox.begin(msg.id, record, true);
-					await this.sessionManager.ensureOnDisk();
-					await this.sessionManager.sync();
+					await this.#deliverQueuedIrcPhase(outbox, msg.id, record);
 					if (this.#isDisposed) return "injected";
-					if (!this.#ircActivePhase && !this.isStreaming) {
-						await this.replayIrcContinuations();
-					}
 				}
 			} else {
 				this.#irc.inbox.queueInterrupt(record);
@@ -5680,10 +5689,7 @@ export class AgentSession {
 			const outbox = this.#ircContinuations;
 			if (!this.isStreaming && (this.#ircActivePhase || outbox.unfinished().length > 0)) {
 				// Idle continuations retain separate phases; live input must reach the next model step.
-				outbox.begin(msg.id, record, true);
-				await this.sessionManager.ensureOnDisk();
-				await this.sessionManager.sync();
-				if (!this.#ircActivePhase) await this.replayIrcContinuations();
+				await this.#deliverQueuedIrcPhase(outbox, msg.id, record);
 				return "injected";
 			}
 		}

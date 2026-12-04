@@ -120,14 +120,14 @@ async function retainedIrcFixture(holdSecondPhase = false) {
 	};
 	const tool = (id: string) => new IrcTool({ getAgentId: () => id, agentRegistry: registry } as ToolSession);
 	const parentTool = tool("owner");
-	const send = async (body: string) => {
+	const send = async (body: string, outcome = /^(injected|woken)$/) => {
 		const result = await parentTool.execute(`send-${body}`, { op: "send", to: "worker", message: body });
-		expect(result.details?.receipts?.[0]?.outcome).toMatch(/^(injected|woken)$/);
+		expect(result.details?.receipts?.[0]?.outcome).toMatch(outcome);
 		const messageId = IrcBus.global().log().find(entry => entry.message.body === body)!.message.id;
 		return { messageId, result };
 	};
 	const cancel = (messageId: string, caller = "owner") =>
-		tool(caller).execute("cancel", { op: "cancel", to: "worker", messageId } as never);
+		tool(caller).execute("cancel", { op: "cancel", to: "worker", messageId });
 	const a = await send("Phase A");
 	await gates[0]!.entered.promise;
 	const b = await send("Phase B");
@@ -183,6 +183,30 @@ describe("retained agent result delivery", () => {
 		const refused = await cancel(b.messageId);
 		expect(refused.isError).toBe(true);
 		expect(refused.content).toContainEqual({ type: "text", text: expect.stringContaining("already started") });
+	});
+
+	it("does not buffer a failed queued handoff or acknowledge cancellation before sync", async () => {
+		const { worker, send, cancel } = await retainedIrcFixture();
+		const sync = spyOn(worker.sessionManager, "sync");
+		sync.mockRejectedValueOnce(new Error("Send sync failed"));
+		const c = await send("Phase C with failed receipt", /^failed$/);
+		expect(c.result.details?.messageId).toBe(c.messageId);
+		expect(IrcBus.global().inbox("worker", { peek: true })).toEqual([]);
+
+		sync.mockRejectedValueOnce(new Error("Cancel sync failed"));
+		const unconfirmed = await cancel(c.messageId);
+		expect(unconfirmed.isError).toBe(true);
+		expect(unconfirmed.content).toContainEqual({
+			type: "text",
+			text: expect.stringContaining("Could not confirm durable IRC cancellation"),
+		});
+		const retried = await cancel(c.messageId);
+		expect(retried.isError).not.toBe(true);
+		const reopened = await SessionManager.open(worker.sessionManager.getSessionFile()!);
+		const pending = new IrcContinuationOutbox(reopened).unfinishedPhases().map(phase => phase.phaseId);
+		expect(pending).not.toContain(c.messageId);
+		expect(IrcBus.global().inbox("worker", { peek: true })).toEqual([]);
+		expect(worker.model.calls).toHaveLength(0);
 	});
 
 	it("keeps A immutable and gives B a separate replay-stable handle", async () => {

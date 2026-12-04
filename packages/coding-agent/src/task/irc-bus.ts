@@ -53,6 +53,9 @@ export interface IrcDeliveryReceipt {
 	error?: string;
 }
 
+/** The live journal owns this queued input even though the handoff could not confirm delivery. */
+export class IrcQueuedDeliveryError extends Error {}
+
 /** The delivery path taken inside the bus. */
 export type IrcDeliveryRoute = "refused" | "waiter" | "injected" | "wake" | "revival" | "buffered" | "unavailable";
 
@@ -697,17 +700,16 @@ export class IrcBus {
 				revived,
 			};
 		} catch (error) {
-			// Live hand-off failed (e.g. recipient disposed mid-shutdown): buffer
-			// the message so a later `wait`/`inbox` from the recipient can still
-			// pick it up. The receipt stays "failed" — the recipient has not
-			// seen it.
-			if (!message.completion) this.#enqueue(message);
+			// A queued phase belongs to the journal. A mailbox copy could bypass
+			// its start and cancellation claims even if the send lost its receipt.
+			const journalOwnsPhase = error instanceof IrcQueuedDeliveryError;
+			if (!message.completion && !journalOwnsPhase) this.#enqueue(message);
 			return {
 				to: message.to,
 				outcome: "failed",
 				error: errorMessage(error),
 				recipientClass: ref.kind,
-				route: "buffered",
+				route: journalOwnsPhase ? "unavailable" : "buffered",
 				revived,
 			};
 		}

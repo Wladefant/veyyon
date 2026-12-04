@@ -407,9 +407,8 @@ export class IrcContinuationOutbox {
 		if (!queued || Reflect.get(details, "from") !== parentId) {
 			throw new Error("No matching queued parent phase. Only explicitly queued messages can be cancelled.");
 		}
-		if (started) throw new Error("This IRC phase already started.");
-		if (cancelled) throw new Error("Cancellation was already claimed for this IRC phase.");
-		this.#store.appendCustomEntry("irc:continuation-cancelled", phaseId);
+		if (started) throw new Error("This IRC phase already started: the child claimed it for wake.");
+		if (!cancelled) this.#store.appendCustomEntry("irc:continuation-cancelled", phaseId);
 	}
 
 	#phaseClaim(phaseId: string): { queued: CustomMessage | undefined; started: boolean; cancelled: boolean } {

@@ -5,6 +5,7 @@
 ### Fixed
 
 - Show bounded summaries for harmless oversized JSON in streamed and complete tool output, including standalone JSON strings ([Refs #1386](https://github.com/Wladefant/veyyon/issues/1386)).
+- Let a parent cancel one queued IRC message by ID before its child claims it for a turn, without waking or stopping the child ([Refs #1134](https://github.com/Wladefant/veyyon/issues/1134)).
 
 ## [1.12.6] - 2026-12-03
 
