@@ -4451,16 +4451,17 @@ export class SessionManager {
 		// Appending avoids relocating every entry when the receipt list, stored at the file head, grows.
 		// Fence synchronous appends until the receipt and every entry accumulated behind it are durable.
 		let appendAttempted = false;
+		let fenceReleased = false;
 		this.#atomicRewriteFenceEpoch = epoch;
 		try {
 			await this.#scheduleDiskWork(async () => {
 				await this.#closeWriterHandle();
+				let entryCount = 0;
 				const append = async () => {
 					const published = this.#publishedFileState;
 					if (
 						!published ||
-						!this.#fileIsCurrent ||
-						this.#rewriteRequired ||
+						(!appendAttempted && (!this.#fileIsCurrent || this.#rewriteRequired)) ||
 						!this.#fileIsExactlyAsPublished()
 					) {
 						throw new Error("Cannot append a launch grant to a changed session journal");
@@ -4468,16 +4469,20 @@ export class SessionManager {
 					if (this.#diskEpoch !== epoch || this.#sessionFile !== sessionFile || this.#sessionId !== rootId) {
 						throw new Error("Root session changed before recording launch grants");
 					}
-					this.#receiptLines = nextLines;
-					this.#grants = nextGrants;
-					this.#forceFileCreation = true;
-					let entryCount = published.lines?.entryOffsets.length ?? published.ownedIds?.size ?? 0;
+					if (!appendAttempted) {
+						this.#receiptLines = nextLines;
+						this.#grants = nextGrants;
+						this.#forceFileCreation = true;
+						entryCount = published.lines?.entryOffsets.length ?? published.ownedIds?.size ?? 0;
+					}
 					const writer = this.#appendWriter();
-					appendAttempted = true;
-					for (const line of appendedLines) {
-						await writer.append(line);
-						if (entryCount > 0) published.firstNonHeadReceiptOffset ??= published.size;
-						published.size += Buffer.byteLength(line, "utf8");
+					if (!appendAttempted) {
+						appendAttempted = true;
+						for (const line of appendedLines) {
+							await writer.append(line);
+							if (entryCount > 0) published.firstNonHeadReceiptOffset ??= published.size;
+							published.size += Buffer.byteLength(line, "utf8");
+						}
 					}
 					for (; entryCount < this.#entries.length; entryCount++) {
 						const entry = this.#entries[entryCount]!;
@@ -4487,14 +4492,21 @@ export class SessionManager {
 					}
 					await writer.sync();
 				};
-				if (this.#storage.withJournalLock) await this.#storage.withJournalLock(sessionFile, append);
-				else await append();
-				if (this.#diskEpoch !== epoch || this.#sessionFile !== sessionFile || this.#sessionId !== rootId) {
-					throw new Error("Root session changed before launch grant publication completed");
-				}
+				// An append can arrive while sync or lock release is pending. Sync
+				// the new suffix too, but never append the receipts a second time.
+				do {
+					if (this.#storage.withJournalLock) await this.#storage.withJournalLock(sessionFile, append);
+					else await append();
+					if (this.#diskEpoch !== epoch || this.#sessionFile !== sessionFile || this.#sessionId !== rootId) {
+						throw new Error("Root session changed before launch grant publication completed");
+					}
+				} while (entryCount < this.#entries.length);
 				this.#atomicRewriteDirty = false;
 				this.#rewriteRequired = this.#firstUpdatedEntry !== Number.POSITIVE_INFINITY;
 				this.#fileIsCurrent = !this.#rewriteRequired;
+				// Retire the fence in the same turn as the final cursor check.
+				if (this.#atomicRewriteFenceEpoch === epoch) this.#atomicRewriteFenceEpoch = null;
+				fenceReleased = true;
 			});
 			if (
 				this.#diskEpoch !== epoch ||
@@ -4515,7 +4527,7 @@ export class SessionManager {
 			this.#fileIsCurrent = false;
 			throw error;
 		} finally {
-			if (this.#atomicRewriteFenceEpoch === epoch) this.#atomicRewriteFenceEpoch = null;
+			if (!fenceReleased && this.#atomicRewriteFenceEpoch === epoch) this.#atomicRewriteFenceEpoch = null;
 		}
 	}
 
