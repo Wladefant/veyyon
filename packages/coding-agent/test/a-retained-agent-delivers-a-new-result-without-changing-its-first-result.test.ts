@@ -105,15 +105,16 @@ async function retainedIrcFixture(holdSecondPhase = false) {
 		entered: Promise.withResolvers<void>(),
 		release: Promise.withResolvers<void>(),
 	}));
-	const prompt = worker.instance.agent.prompt.bind(worker.instance.agent);
+	const agent = worker.instance.agent;
+	const prompt = agent.prompt;
 	let promptCount = 0;
-	spyOn(worker.instance.agent, "prompt").mockImplementation(async (...args) => {
+	spyOn(agent, "prompt").mockImplementation(async (...args) => {
 		const gate = gates[promptCount++];
 		if (gate) {
 			gate.entered.resolve();
 			await gate.release.promise;
 		}
-		return prompt(...args);
+		await Reflect.apply(prompt, agent, args);
 	});
 	resource.release = () => {
 		for (const gate of gates) gate.release.resolve();
