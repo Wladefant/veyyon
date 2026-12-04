@@ -3,12 +3,14 @@
  * Gap: it proves the mock-provider turn path, not delivery through an external provider or host process.
  */
 import { afterEach, describe, expect, it } from "bun:test";
+import { readFile } from "node:fs/promises";
 import * as path from "node:path";
 import { setTimeout as delay, setImmediate } from "node:timers/promises";
 import { Agent, type AgentTool } from "@veyyon/agent-core";
 import type { Message } from "@veyyon/ai";
 import { AuthStorage } from "@veyyon/ai/auth-storage";
-import { createMockModel, type MockResponse } from "@veyyon/ai/providers/mock";
+import { createMockModel, type MockHandler } from "@veyyon/ai/providers/mock";
+import { OperatorNotices } from "@veyyon/kernel/session/operator-notices";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { withJournalLock } from "@veyyon/kernel/session/session-storage";
 import { isRecord, TempDir } from "@veyyon/utils";
@@ -32,7 +34,7 @@ afterEach(async () => {
 	IrcBus.resetGlobalForTests();
 });
 
-async function makeSession(id: string, response: MockResponse | MockResponse[], tools: AgentTool[] = []) {
+async function makeSession(id: string, response: MockHandler | MockHandler[], tools: AgentTool[] = []) {
 	const temp = TempDir.createSync("active-child-irc-");
 	const auth = await AuthStorage.create(path.join(temp.path(), "auth.db"));
 	auth.setRuntimeApiKey("mock", "test-key");
@@ -216,6 +218,86 @@ describe("parent IRC delivery to an active child", () => {
 			expect(durableIncomingBodies(child.sessionManager)).toEqual([firstBody, secondBody]);
 		} finally {
 			blocker.release();
+			await child.session.waitForIdle();
+		}
+	});
+
+	it("does not report a disk failure when a parent steer overlaps the first journal publish", async () => {
+		const providerStarted = Promise.withResolvers<void>();
+		const releaseProvider = Promise.withResolvers<void>();
+		const parent = await makeSession("parent", { content: ["parent response"] });
+		const child = await makeSession("child", [
+			async () => {
+				providerStarted.resolve();
+				await releaseProvider.promise;
+				return { content: ["first response"] };
+			},
+			{ content: ["steer received"] },
+		]);
+		const registry = AgentRegistry.global();
+		registry.register({ id: "parent", displayName: "Parent", kind: "main", scope: "test", session: parent.session });
+		registry.register({
+			id: "child",
+			displayName: "Child",
+			kind: "sub",
+			parentId: "parent",
+			scope: "test",
+			session: child.session,
+		});
+		const errors: string[] = [];
+		child.sessionManager.setOperatorNotices(
+			new OperatorNotices(notice => {
+				if (notice.source === "session" && notice.severity === "error") errors.push(notice.text);
+			}),
+		);
+		const journal = child.sessionManager.getSessionFile()!;
+		const lockEntered = Promise.withResolvers<void>();
+		const releaseLock = Promise.withResolvers<void>();
+		const turn = child.session.prompt("Start the first turn.", { attribution: "agent" });
+		try {
+			await Promise.race([providerStarted.promise, turn]);
+			expect(child.session.isStreaming).toBe(true);
+			const lock = withJournalLock(journal, async () => {
+				lockEntered.resolve();
+				await releaseLock.promise;
+			});
+			const bus = IrcBus.global();
+			const body = "Steer while the first journal publish is pending.";
+			try {
+				await Promise.race([lockEntered.promise, lock]);
+				const publish = child.sessionManager.ensureOnDisk();
+				// Send in the same turn, before the queued publish can acquire its append fence.
+				let acknowledged = false;
+				const delivery = bus.send({ from: "parent", to: "child", body }).then(receipt => {
+					acknowledged = true;
+					return receipt;
+				});
+				await setImmediate();
+				const acknowledgedUnderLock = acknowledged;
+				releaseLock.resolve();
+				await Promise.all([lock, publish]);
+				expect(await delivery).toEqual({ to: "child", outcome: "injected" });
+				expect(acknowledgedUnderLock).toBe(false);
+			} finally {
+				releaseLock.resolve();
+				await lock;
+			}
+			releaseProvider.resolve();
+			await turn;
+			await child.session.waitForIdle();
+			await child.sessionManager.flush();
+			const sent = bus.log().filter(entry => entry.message.body === body);
+			expect(sent).toHaveLength(1);
+			const receipts = (await readFile(journal, "utf8"))
+				.trimEnd()
+				.split("\n")
+				.map(line => JSON.parse(line))
+				.filter(entry => entry.customType === "irc:incoming" && entry.details?.message === body);
+			expect(receipts).toHaveLength(1);
+			expect(receipts[0].details).toMatchObject({ from: "parent", id: sent[0]!.message.id });
+			expect(errors).toEqual([]);
+		} finally {
+			releaseProvider.resolve();
 			await child.session.waitForIdle();
 		}
 	});
