@@ -1628,7 +1628,9 @@ describe("ACP agent", () => {
 				const canonicalize =
 					scenario === "second unavailable"
 						? spyOn(fsp, "realpath").mockImplementation(async (file, options) => {
-								if (file === secondPath) throw Object.assign(new Error("transcript unavailable"), { code: "ENOENT" });
+								if (file === secondPath) {
+									throw Object.assign(new Error("transcript unavailable"), { code: "ENOENT" });
+								}
 								return realpath(file, options);
 							})
 						: undefined;
