@@ -128,8 +128,15 @@ it("does not report a stopped child or admit its successor while a tool can stil
 	const run = dispatch("Original", undefined, controller.signal);
 	try {
 		// Fail on startup errors rather than timing out waiting for a tool that never starts.
-		const reachedTool = await Promise.race([started.promise.then(() => true), run.then(() => false)]);
-		expect(reachedTool).toBe(true);
+		await Promise.race([
+			started.promise,
+			run.then(result => {
+				const child = result.details?.results[0];
+				throw new Error(
+					`Original stopped before entering write_marker: ${child?.error ?? (child?.stderr || JSON.stringify(result.content))}`,
+				);
+			}),
+		]);
 		controller.abort();
 		await cancellationRequested.promise;
 		const premature = await Promise.race([run, delay(11_500).then(() => undefined)]);
