@@ -144,6 +144,7 @@ import {
 	type IrcMessage,
 	type IrcPersistedDeliveryFacts,
 	type IrcPersistedDeliveryTelemetry,
+	IrcQueuedDeliveryError,
 	projectIrcDeliveryTelemetry,
 } from "../task/irc-bus";
 import { reserveNativeLane } from "../task/native-lane-capacity";
@@ -961,6 +962,7 @@ export class AgentSession {
 	 *  because #canAutoContinueForFollowUp suppresses follow-up auto-resume while a user interrupt is
 	 *  in effect, even though the wake left a provider-valid tail. */
 	#wakeForIrc(records: CustomMessage[], recovering = false): Promise<void> {
+		if (this.#isDisposed) return Promise.resolve();
 		if (!this.#ircContinuations) {
 			this.#ircContinuations = new IrcContinuationOutbox(this.sessionManager);
 		}
@@ -1009,8 +1011,9 @@ export class AgentSession {
 					: undefined;
 		if (typeof phaseId === "string" && selfId) {
 			if (this.#ircActivePhase === phaseId) return Promise.resolve();
-			if (!recovering && outbox.hasPhase(phaseId)) return Promise.resolve();
-			outbox.begin(phaseId, parentRecord);
+			if (!outbox.begin(phaseId, parentRecord) && (!recovering || !outbox.startRetained(phaseId))) {
+				return Promise.resolve();
+			}
 			this.#ircActivePhase = phaseId;
 		}
 		if (typeof completionId === "string" && parentRecord) this.#irc.inbox.takeCompletion(parentRecord);
@@ -5481,6 +5484,34 @@ export class AgentSession {
 		return this.#irc.inbox.takeIncoming(agentId, opts);
 	}
 
+	/** Withdraw one queued phase without waking the child or handing off its journal. */
+	async cancelQueuedIrcPhase(agentId: string, parentId: string, messageId: string): Promise<void> {
+		if (this.#isDisposed || this.#config.agentId !== agentId) {
+			throw new Error("The child has no live IRC session owner.");
+		}
+		if (!this.#ircContinuations) this.#ircContinuations = new IrcContinuationOutbox(this.sessionManager);
+		this.#ircContinuations.cancelQueued(messageId, parentId);
+		try {
+			await this.sessionManager.ensureOnDisk();
+			await this.sessionManager.sync();
+		} catch (error) {
+			throw new Error(`Could not confirm durable IRC cancellation: ${errorMessage(error)}`);
+		}
+	}
+
+	async #deliverQueuedIrcPhase(outbox: IrcContinuationOutbox, id: string, record: CustomMessage): Promise<void> {
+		outbox.begin(id, record, true);
+		try {
+			await this.sessionManager.ensureOnDisk();
+			await this.sessionManager.sync();
+			if (!this.#isDisposed && !this.#ircActivePhase && !this.isStreaming) {
+				await this.replayIrcContinuations();
+			}
+		} catch (error) {
+			throw new IrcQueuedDeliveryError(errorMessage(error), { cause: error });
+		}
+	}
+
 	/**
 	 * Deliver an IRC message through the session's verified frame, durable inbox, and phase owner.
 	 */
@@ -5642,13 +5673,8 @@ export class AgentSession {
 						}
 					}
 				} else {
-					outbox.begin(msg.id, record);
-					await this.sessionManager.ensureOnDisk();
-					await this.sessionManager.sync();
+					await this.#deliverQueuedIrcPhase(outbox, msg.id, record);
 					if (this.#isDisposed) return "injected";
-					if (!this.#ircActivePhase && !this.isStreaming) {
-						await this.replayIrcContinuations();
-					}
 				}
 			} else {
 				this.#irc.inbox.queueInterrupt(record);
@@ -5663,10 +5689,7 @@ export class AgentSession {
 			const outbox = this.#ircContinuations;
 			if (!this.isStreaming && (this.#ircActivePhase || outbox.unfinished().length > 0)) {
 				// Idle continuations retain separate phases; live input must reach the next model step.
-				outbox.begin(msg.id, record);
-				await this.sessionManager.ensureOnDisk();
-				await this.sessionManager.sync();
-				if (!this.#ircActivePhase) await this.replayIrcContinuations();
+				await this.#deliverQueuedIrcPhase(outbox, msg.id, record);
 				return "injected";
 			}
 		}

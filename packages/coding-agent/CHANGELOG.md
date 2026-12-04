@@ -5,6 +5,7 @@
 ### Fixed
 
 - Show bounded summaries for harmless oversized JSON in streamed and complete tool output, including standalone JSON strings ([Refs #1386](https://github.com/Wladefant/veyyon/issues/1386)).
+- Let a parent cancel one queued IRC message by ID before its child claims it for a turn, without waking or stopping the child ([Refs #1134](https://github.com/Wladefant/veyyon/issues/1134)).
 - Report a stalled same-process session journal instead of leaving a flush waiting indefinitely ([Refs #1399](https://github.com/Wladefant/veyyon/issues/1399)).
 - Report a clear error without local file paths when ACP cannot verify duplicate stored session IDs during load or fork ([Refs #901](https://github.com/Wladefant/veyyon/issues/901)).
 
