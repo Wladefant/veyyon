@@ -27,6 +27,44 @@ describe("harmless structured records above the record cap keep a bounded summar
 		expect(out).toContain("not shown");
 	});
 
+	it("summarizes a complete GitHub CI record with a long body", () => {
+		const record = JSON.stringify({ id: 713, body: "validation output ".repeat(3800) });
+		const guard = new ProducerOutputGuard();
+		const out = guard.sanitizeComplete(record);
+		expect(out).toContain('"id":713');
+		expect(out).toContain("not shown");
+		expect(out.length).toBeLessThanOrEqual(MAX_CHARS);
+	});
+
+	it("screens the complete record before emitting a chunked GitHub CI summary", () => {
+		const record = runList(20);
+		const guard = new ProducerOutputGuard();
+		expect(guard.push(record.slice(0, 100_000))).toBe("");
+		const out = guard.push(`${record.slice(100_000)}\n`) + guard.finish();
+		expect(out).toContain('"id":1000000');
+		expect(out).toContain("not shown");
+		expect(out.trimEnd().length).toBeLessThanOrEqual(MAX_CHARS);
+	});
+
+	it("summarizes a harmless oversized top-level JSON string", () => {
+		const record = JSON.stringify("harmless validation output ".repeat(2600));
+		const guard = new ProducerOutputGuard();
+		const out = guard.sanitize(record);
+		expect(out).toContain("harmless validation output");
+		expect(out).toContain("not shown");
+		expect(out.length).toBeLessThanOrEqual(MAX_CHARS);
+		expect(guard.sanitizeComplete(record)).toBe(out);
+		expect(guard.push(record.slice(0, 32_000)) + guard.push(record.slice(32_000)) + guard.finish()).toBe(out);
+	});
+
+	it("withholds a chunked oversized record that contains a credential", () => {
+		const record = JSON.stringify({ log: `${"x".repeat(66_000)} token=${FAKE_GITHUB_TOKEN}` });
+		const guard = new ProducerOutputGuard();
+		expect(guard.push(record.slice(0, 66_000))).toBe("");
+		expect(guard.push(record.slice(66_000)) + guard.finish()).toBe(OVERSIZED_OUTPUT_RECORD);
+		expect(guard.sanitizeComplete(record)).toBe(OVERSIZED_OUTPUT_RECORD);
+	});
+
 	it("summarizes a harmless single-line record whose only string is past the line cap", () => {
 		const record = JSON.stringify({ result: "x".repeat(66_000) });
 		const out = new ProducerOutputGuard().sanitize(record);
