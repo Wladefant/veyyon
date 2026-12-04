@@ -32,7 +32,7 @@ import {
 	type SessionTitleSlotEntry,
 } from "./session-entries";
 import { checkSessionEntryShape } from "./session-entry-shape";
-import { isSubagentLaunchGrantRecord } from "./session-launch-grants";
+import { hasInvalidLaunchGrantEncoding, isSubagentLaunchGrantRecord } from "./session-launch-grants";
 import { LoadCooling, type LoadedColdHistory, type SkimmedProjection } from "./session-load-cooling";
 import { migrateToCurrentVersion } from "./session-migrations";
 import { isImageBlock, isImageDataPayload } from "./session-persistence";
@@ -103,7 +103,7 @@ function splitTitleSlot(content: string): {
 	slot: SessionTitleUpdate | undefined;
 	slotLineBytes: number | undefined;
 } {
-	const slot = titleUpdateFromSlot(parseTitleSlotFromContent(content));
+	const slot = titleUpdateFromSlot(parseTitleSlotFromContent(content.charCodeAt(0) === 0xfeff ? content.slice(1) : content));
 	if (!slot) return { body: content, slot: undefined, slotLineBytes: undefined };
 	const newlineIndex = content.indexOf("\n");
 	return {
@@ -214,8 +214,9 @@ function emitStitchedRecordNotice(options: SessionLoadOptions, stitched: number)
  */
 class SessionRecordLoop {
 	readonly entries: FileEntry[] = [];
-	/** Raw text of each receipt line, in file order. Receipts are never entries. */
+	/** Receipt lines in file order. Never entries. */
 	readonly receiptLines: string[] = [];
+	invalidReceiptEncoding = false;
 	readonly #issues: SessionRecordIssue[] = [];
 	readonly #streaming: boolean;
 	readonly #logSource: string | undefined;
@@ -259,14 +260,19 @@ class SessionRecordLoop {
 	}
 
 	/** Feed one physical line and its byte length. A blank line only moves the cursor. */
-	push(text: string, byteLength: number): void {
+	push(text: string, byteLength: number, bytes?: Buffer, start = 0): void {
+		const bom = text.charCodeAt(0) === 0xfeff;
 		if (text.trim().length === 0) {
 			this.skip(byteLength);
 			return;
 		}
 		let value: unknown;
 		try {
-			value = JSON.parse(text);
+			value = JSON.parse(bom ? text.slice(1) : text);
+			// A receipt is never an ordinary malformed row to drop, even on a text read.
+			if (bom && this.#line > 1 && bytes === undefined && !isSubagentLaunchGrantRecord(value)) {
+				throw new SyntaxError("Unexpected BOM in session record");
+			}
 		} catch {
 			this.#issues.push({ line: this.#line, byteOffset: this.#byteOffset, problem: "invalid JSON" });
 			logger.warn(
@@ -279,6 +285,7 @@ class SessionRecordLoop {
 			return;
 		}
 		if (isSubagentLaunchGrantRecord(value)) {
+			this.invalidReceiptEncoding ||= hasInvalidLaunchGrantEncoding(text, bytes, start, start + byteLength);
 			this.#keepReceipt(text, byteLength);
 			return;
 		}
@@ -302,7 +309,7 @@ class SessionRecordLoop {
 				return;
 			}
 		}
-		this.push(decodeLine(bytes, start, end), end - start);
+		this.push(bytes.toString("utf8", start, end), end - start, bytes, start);
 	}
 
 	/**
@@ -315,14 +322,14 @@ class SessionRecordLoop {
 			this.pushBytes(bytes, start, end);
 			return;
 		}
-		const text = decodeLine(bytes, start, end);
+		const text = bytes.toString("utf8", start, end);
 		const slot = parseTitleSlotLine(text.trim());
 		if (slot) {
 			this.titleSlot = titleUpdateFromSlot(slot);
 			this.skipTitleSlot(end - start);
 			return;
 		}
-		this.push(text, end - start);
+		this.push(text, end - start, bytes, start);
 	}
 
 	/**
@@ -364,7 +371,7 @@ class SessionRecordLoop {
 		this.skip(byteLength);
 	}
 
-	/** Keep a receipt line's exact text for the manager to validate and publish. */
+	/** Keep a receipt line outside the entry graph and step over its original bytes. */
 	#keepReceipt(text: string, byteLength: number): void {
 		if (this.entries.length !== 1) this.#hasNonHeadReceipt = true;
 		this.receiptLines.push(text);
@@ -416,8 +423,9 @@ export interface ParsedSessionContent {
 	entries: FileEntry[];
 	titleSlot: SessionTitleUpdate | undefined;
 	layout: SessionRecordLayout | undefined;
-	/** Raw text of each receipt line in the file, in file order. */
+	/** Receipt lines to validate and publish, in file order. */
 	receiptLines: string[];
+	invalidReceiptEncoding: boolean;
 	/** What a load asked to {@link SessionLoadOptions.coolCompactedHistory} moved to disk. */
 	cold?: LoadedColdHistory;
 }
@@ -428,7 +436,13 @@ export function parseSessionContent(content: string, context: SessionLoadOptions
 	const loop = new SessionRecordLoop({ streaming: false, logSource: context.source, notices: context });
 	if (slotLineBytes !== undefined) loop.skipTitleSlot(slotLineBytes);
 	for (const rawLine of body.split("\n")) loop.push(rawLine, Buffer.byteLength(rawLine, "utf-8"));
-	return { entries: foldTitleSlot(loop.finish(), slot), titleSlot: slot, layout: loop.layout(), receiptLines: loop.receiptLines };
+	return {
+		entries: foldTitleSlot(loop.finish(), slot),
+		titleSlot: slot,
+		layout: loop.layout(),
+		receiptLines: loop.receiptLines,
+		invalidReceiptEncoding: loop.invalidReceiptEncoding,
+	};
 }
 
 /**
@@ -439,15 +453,6 @@ export function parseSessionContent(content: string, context: SessionLoadOptions
 const STREAM_READ_BYTES = 1 << 20;
 
 const LINE_FEED = 0x0a;
-
-/**
- * The text of `bytes[start, end)`, decoded the way `TextDecoder.decode` decodes it: invalid
- * sequences become U+FFFD and a leading UTF-8 byte order mark is dropped.
- */
-function decodeLine(bytes: Buffer, start: number, end: number): string {
-	if (end - start >= 3 && bytes[start] === 0xef && bytes[start + 1] === 0xbb && bytes[start + 2] === 0xbf) start += 3;
-	return bytes.toString("utf-8", start, end);
-}
 
 /**
  * Hand each line of the file open at `handle` from byte `from` on to `onLine` as the window
@@ -751,7 +756,14 @@ export async function loadEntriesFromFileStream(
 		const cold = cooling?.finish();
 		cooling = undefined;
 		options.signal?.throwIfAborted();
-		return { entries, titleSlot: loop.titleSlot, layout: loop.layout(), cold, receiptLines: loop.receiptLines };
+		return {
+			entries,
+			titleSlot: loop.titleSlot,
+			layout: loop.layout(),
+			cold,
+			receiptLines: loop.receiptLines,
+			invalidReceiptEncoding: loop.invalidReceiptEncoding,
+		};
 	} finally {
 		cooling?.finish();
 		await handle.close();
@@ -795,8 +807,9 @@ export interface SessionFileLayout {
 
 export interface LoadedSessionFile {
 	entries: FileEntry[];
-	/** Raw text of each receipt line the file holds, in file order. */
+	/** Receipt lines to validate and publish, in file order. */
 	receiptLines: string[];
+	invalidReceiptEncoding: boolean;
 	layout: SessionFileLayout | undefined;
 	/** What a load asked to {@link SessionLoadOptions.coolCompactedHistory} moved to disk. */
 	cold?: LoadedColdHistory;
@@ -828,23 +841,32 @@ export async function loadSessionFile(
 	try {
 		before = storage.statSync(filePath);
 		options.signal?.throwIfAborted();
-		loaded =
-			storage instanceof FileSessionStorage && (options.stream || before.size >= STREAM_LOAD_THRESHOLD_BYTES)
-				? await loadEntriesFromFileStream(filePath, { ...options, source: options.source ?? filePath }, storage)
-				: parseSessionContent(
-						await (storage instanceof FileSessionStorage && options.signal
-							? fs.promises.readFile(filePath, { encoding: "utf8", signal: options.signal })
-							: storage.readText(filePath)),
-						{ ...options, source: options.source ?? filePath },
-					);
+		const context = { ...options, source: options.source ?? filePath };
+		if (storage instanceof FileSessionStorage && (options.stream || before.size >= STREAM_LOAD_THRESHOLD_BYTES)) {
+			loaded = await loadEntriesFromFileStream(filePath, context, storage);
+		} else {
+			// Read the first BOM too: if it belongs to a receipt it is not a file prefix to strip.
+			const text = await (storage instanceof FileSessionStorage
+				? fs.promises.readFile(filePath, { encoding: "utf8", signal: options.signal })
+				: storage.readText(filePath));
+			loaded = parseSessionContent(text, context);
+			// A text read can't distinguish a literal U+FFFD from an invalid byte sequence.
+			if (storage instanceof FileSessionStorage && loaded.receiptLines.some(line => line.includes("\ufffd"))) {
+				loaded = await loadEntriesFromFileStream(filePath, { ...context, coolCompactedHistory: false }, storage);
+			}
+		}
 	} catch (err) {
-		if (isEnoent(err)) return { entries: [], layout: undefined, endsMidLine: false, receiptLines: [] };
+		if (isEnoent(err)) {
+			return { entries: [], layout: undefined, endsMidLine: false, receiptLines: [], invalidReceiptEncoding: false };
+		}
 		throw err;
 	}
 	options.signal?.throwIfAborted();
 	const { entries } = loaded;
 
-	if (before.size === 0) return { entries: [], layout: undefined, endsMidLine: false, receiptLines: [] };
+	if (before.size === 0) {
+		return { entries: [], layout: undefined, endsMidLine: false, receiptLines: [], invalidReceiptEncoding: false };
+	}
 	if (entries.length === 0) {
 		throw new CorruptSessionFileError(filePath, "the non-empty file has no readable session header");
 	}
@@ -858,7 +880,14 @@ export async function loadSessionFile(
 	// without one can end inside a line.
 	const endsMidLine = layout === undefined && (await endsInsideALine(storage, filePath));
 	options.signal?.throwIfAborted();
-	return { entries, layout, cold: loaded.cold, endsMidLine, receiptLines: loaded.receiptLines };
+	return {
+		entries,
+		layout,
+		cold: loaded.cold,
+		endsMidLine,
+		receiptLines: loaded.receiptLines,
+		invalidReceiptEncoding: loaded.invalidReceiptEncoding,
+	};
 }
 
 /** Whether the last byte of the file at `filePath` is there and is not a line feed. */

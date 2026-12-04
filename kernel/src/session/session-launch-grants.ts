@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import path from "node:path";
 import { stringifyJson } from "@veyyon/utils";
 import { isRecord } from "@veyyon/utils/type-guards";
@@ -96,6 +97,14 @@ function bad(problem: string): SubagentLaunchGrantCheck {
  */
 export function isSubagentLaunchGrantRecord(value: unknown): boolean {
 	return isRecord(value) && value.type === SUBAGENT_LAUNCH_GRANT_ENTRY_TYPE;
+}
+
+/** Whether UTF-8 text publication could erase an encoding distinction on a receipt line. */
+export function hasInvalidLaunchGrantEncoding(text: string, bytes?: Buffer, start = 0, end = bytes?.length): boolean {
+	return (
+		text.charCodeAt(0) === 0xfeff ||
+		(bytes !== undefined && text.includes("\ufffd") && !isUtf8(bytes.subarray(start, end)))
+	);
 }
 
 /**

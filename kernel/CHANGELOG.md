@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Let existing sessions resume with byte-identical copies of launch grant receipts while still refusing conflicting receipts ([Refs #1389](https://github.com/Wladefant/veyyon/issues/1389)).
+
 ## [1.12.7] - 2026-12-04
 
 ### Fixed
