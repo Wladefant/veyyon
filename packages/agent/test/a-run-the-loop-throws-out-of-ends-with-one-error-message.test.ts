@@ -10,11 +10,13 @@
  * Gap: the output-blocked variant with no streamed message, emitted as a full
  * turn, is covered in agent.test.ts.
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
+import { setImmediate } from "node:timers/promises";
 import { Agent, type AgentEvent, type AgentMessage } from "@veyyon/agent-core";
+import { agentLoop } from "@veyyon/agent-core/agent-loop";
 import { createMockModel } from "@veyyon/ai/providers/mock";
 import { AssistantMessageEventStream } from "@veyyon/ai/utils/event-stream";
-import { createAssistantMessage } from "./helpers";
+import { createAssistantMessage, createUserMessage, identityConverter } from "./helpers";
 
 interface Settled {
 	agent: Agent;
@@ -52,6 +54,42 @@ describe("a run the loop throws out of ends with one error message", () => {
 		});
 
 		expectOneErrorMessage(await settle(agent), "error", "connection reset");
+	});
+
+	it("surfaces a retryable timeout when opening a Codex request never resolves", async () => {
+		vi.useFakeTimers();
+		const mock = createMockModel({ handler: { content: ["late response"] } });
+		const model = { ...mock.model, api: "openai-codex-responses" as const };
+		const opened = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let requestSignal: AbortSignal | undefined;
+		const turn = agentLoop(
+			[createUserMessage("go")],
+			{ systemPrompt: ["Test"], messages: [] },
+			{ model, convertToLlm: identityConverter, streamFirstEventTimeoutMs: 20 },
+			undefined,
+			async (_model, context, options) => {
+				requestSignal = options?.signal;
+				opened.resolve();
+				await release.promise;
+				return mock.stream(mock.model, context);
+			},
+		).result();
+		try {
+			await opened.promise;
+			vi.advanceTimersByTime(20);
+			const messages = await Promise.race([turn, setImmediate()]);
+			expect(messages?.at(-1)).toMatchObject({
+				role: "assistant",
+				stopReason: "error",
+				errorMessage: expect.stringContaining("timed out"),
+			});
+			expect(requestSignal?.aborted).toBe(true);
+		} finally {
+			release.resolve();
+			await turn;
+			vi.useRealTimers();
+		}
 	});
 
 	it("records a throw after an abort as aborted, with the abort's reason", async () => {
