@@ -251,6 +251,7 @@ it.each([
 
 		releaseWrite.resolve();
 		const stopped = await settled.promise;
+		const retainedAfterSettlement = disposal && AgentRegistry.global().get("Original") !== undefined;
 		const successor = await dispatch("Successor", "Original");
 		const afterSuccessor = await readFile(marker, "utf8");
 		expect({
@@ -273,6 +274,7 @@ it.each([
 			outerCalls: nested ? 1 : undefined,
 		});
 		if (disposal) {
+			expect(retainedAfterSettlement).toBe(false);
 			expect(listed?.details.agents).toContainEqual(
 				expect.objectContaining({ id: "Original", activity: "Cancellation pending" }),
 			);
