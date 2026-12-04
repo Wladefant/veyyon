@@ -23,6 +23,7 @@ import { Snowflake } from "@veyyon/utils/snowflake";
 import { escapeTerminalText } from "@veyyon/utils/terminal-safe";
 import { toError } from "@veyyon/utils/type-guards";
 import { SESSION_TITLE_SLOT_ENTRY_TYPE } from "./session-entries";
+import { hasInvalidLaunchGrantEncoding, isSubagentLaunchGrantRecord } from "./session-launch-grants";
 import { overlayTitleSlotContent, type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import { windowsWriteThroughRenameSync } from "./windows-write-through-rename";
 
@@ -1419,7 +1420,20 @@ export class FileSessionStorage implements SessionStorage {
 						lines.push(line);
 					}
 				} catch {
-					// Malformed rows are not journal records.
+					// Ordinary malformed rows are skipped, but dropping a misencoded
+					// receipt could leave a conflicting copy as the only surviving one.
+					const raw = tail.toString("utf8", from, to);
+					if (hasInvalidLaunchGrantEncoding(raw, tail, from, to)) {
+						let value: unknown;
+						try {
+							value = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw);
+						} catch {
+							// The bytes do not decode to a receipt record.
+						}
+						if (isSubagentLaunchGrantRecord(value)) {
+							throw new Error("Cannot rewrite session journal with invalid launch grant encoding");
+						}
+					}
 				}
 				from = to + 1;
 			}

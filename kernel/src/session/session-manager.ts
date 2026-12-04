@@ -71,8 +71,8 @@ import {
 } from "./session-entries";
 import { SessionEntryIndex } from "./session-entry-index";
 import {
+	hasInvalidLaunchGrantEncoding,
 	hasDuplicateJsonMemberNames,
-	launchGrantLineForPublication,
 	parseSubagentLaunchGrantLine,
 	serializeSubagentLaunchGrant,
 	validateSubagentLaunchGrant,
@@ -451,6 +451,7 @@ export interface SessionManagerStateSnapshot {
 	header: SessionHeader;
 	entries: SessionEntry[];
 	receiptLines: string[];
+	invalidReceiptEncoding: boolean;
 	grants: SubagentLaunchGrant[];
 	grantsAmbiguous: string | undefined;
 	publishedFileState?: { size: number; identity?: string; lines?: PublishedLines; ownedIds?: Set<string> } | null;
@@ -637,6 +638,7 @@ export class SessionManager {
 	} | null = null;
 	/** Receipt lines in file order, published in the journal head. */
 	#receiptLines: string[] = [];
+	#invalidReceiptEncoding = false;
 	/** The receipts in {@link #receiptLines} that validate for this root. */
 	#grants: SubagentLaunchGrant[] = [];
 	/** Why {@link #grants} cannot be trusted (malformed, stale, or duplicate receipt), or undefined. */
@@ -1051,6 +1053,7 @@ export class SessionManager {
 		sourceSnapshot: JournalSnapshot | null | undefined,
 		canPublishSource?: (sourcePath?: string) => boolean,
 	): Promise<number> {
+		this.#assertCanPublishReceiptLines();
 		const options = {
 			commitGuard: (sourcePath?: string) => this.#diskEpoch === epoch && (canPublishSource?.(sourcePath) ?? true),
 			sourceSnapshot,
@@ -1198,22 +1201,10 @@ export class SessionManager {
 			if (!stats.isFile() || fileObjectIdentity(stats) !== snapshot.identity || stats.size < snapshot.size) {
 				throw new Error(`Session journal was replaced or truncated during refresh: ${file}`);
 			}
-			let firstLine = true;
 			await forEachFileLine(
 				handle,
 				0,
 				(bytes, start, end) => {
-					if (firstLine) {
-						firstLine = false;
-						if (
-							end - start >= 3 &&
-							bytes[start] === 0xef &&
-							bytes[start + 1] === 0xbb &&
-							bytes[start + 2] === 0xbf
-						) {
-							start += 3;
-						}
-					}
 					if (start === end) return;
 					// Decode only the prefix of ordinary entries we already hold.
 					const leadingId = LEADING_ENTRY_ID.exec(bytes.toString("utf8", start, Math.min(start + 64, end)))?.[1];
@@ -1227,9 +1218,10 @@ export class SessionManager {
 						return;
 					}
 					if (entry?.type === SUBAGENT_LAUNCH_GRANT_ENTRY_TYPE) {
-						// Match with multiplicity after the same encoding check as the loader.
+						if (hasInvalidLaunchGrantEncoding(raw, bytes, start, end)) this.#refuseReceiptRewrite();
+						// Match with multiplicity without altering the receipt text.
 						ownReceipts ??= this.#ownReceiptCounts();
-						this.#retainForeignReceipt(launchGrantLineForPublication(raw, bytes, start, end), ownReceipts, foreign);
+						this.#retainForeignReceipt(raw, ownReceipts, foreign);
 						return;
 					}
 					if (bom) return;
@@ -1267,6 +1259,7 @@ export class SessionManager {
 			throw new Error("Cannot verify current session journal");
 		}
 		let text: string | undefined;
+		const fileStorage = this.#storage instanceof FileSessionStorage ? this.#storage : undefined;
 		try {
 			if (repairingFailedFork) {
 				if (!this.#storage.readTextSyncStrict) throw new Error("Cannot verify current session journal");
@@ -1275,14 +1268,27 @@ export class SessionManager {
 				text = this.#storage.readTextSync?.(this.#sessionFile);
 			}
 		} catch {
-			if (repairingFailedFork) throw new Error("Cannot verify current session journal");
+			if (repairingFailedFork || fileStorage) throw new Error("Cannot verify current session journal");
 			return;
 		}
 		if (text === undefined) {
 			if (repairingFailedFork) throw new Error("Cannot verify current session journal");
 			return;
 		}
-		this.#adoptForeignLines(text, repairingFailedFork);
+		this.#adoptForeignLines(
+			text,
+			repairingFailedFork,
+			fileStorage && !repairingFailedFork ? () => fileStorage.readTextSyncStrict(this.#sessionFile!) === text : undefined,
+		);
+	}
+
+	#assertCanPublishReceiptLines(): void {
+		if (this.#invalidReceiptEncoding) this.#refuseReceiptRewrite();
+	}
+
+	#refuseReceiptRewrite(): never {
+		this.#grantsAmbiguous = "a receipt has invalid encoding";
+		throw new Error("Cannot rewrite session journal with invalid launch grant encoding");
 	}
 
 	#ownReceiptCounts(): Map<string, number> {
@@ -1314,7 +1320,7 @@ export class SessionManager {
 	 * share the parent buffer while `indexOf`/`slice` over a string that size
 	 * materializes copies.
 	 */
-	#adoptForeignLines(text: string, requireCompleteHistory = false): void {
+	#adoptForeignLines(text: string, requireCompleteHistory = false, verifyEncoding?: () => boolean): void {
 		// A partial final record can belong to another active writer. Do not
 		// replace the original journal while a failed-fork repair cannot prove
 		// which foreign bytes it would discard. Ordinary rewrites stay best-effort.
@@ -1371,9 +1377,10 @@ export class SessionManager {
 				}
 				continue;
 			}
-			let parsed: { type?: unknown; id?: unknown; customType?: unknown } | undefined;
+			let parsed: { type?: unknown; id?: unknown; customType?: unknown } | null;
+			const bom = raw.charCodeAt(0) === 0xfeff;
 			try {
-				parsed = JSON.parse(raw) as { type?: unknown; id?: unknown; customType?: unknown };
+				parsed = JSON.parse(bom && !requireCompleteHistory ? raw.slice(1) : raw);
 			} catch {
 				if (requireCompleteHistory) {
 					throw new Error("Cannot preserve malformed session journal during failed-fork repair");
@@ -1386,6 +1393,7 @@ export class SessionManager {
 			if (requireCompleteHistory && (!parsed || typeof parsed !== "object" || Array.isArray(parsed))) {
 				throw new Error("Cannot preserve unrecognized session journal entry during failed-fork repair");
 			}
+			if (!parsed) continue;
 			// The title slot is a fixed-width line this manager rewrites every time,
 			// and a header belongs to whoever owns the file's identity.
 			if (parsed.type === "session") {
@@ -1425,12 +1433,24 @@ export class SessionManager {
 				throw new Error("Cannot preserve journal entry before source header during failed-fork repair");
 			}
 			if (parsed.type === SUBAGENT_LAUNCH_GRANT_ENTRY_TYPE) {
+				if (bom) this.#refuseReceiptRewrite();
+				if (verifyEncoding && raw.includes("\ufffd")) {
+					let verified = false;
+					try {
+						verified = verifyEncoding();
+					} catch {
+						// A lossy text read cannot prove that U+FFFD was in the source.
+					}
+					if (!verified) this.#refuseReceiptRewrite();
+					verifyEncoding = undefined;
+				}
 				// Our receipts are published from memory in the head. Any other receipt is another writer's:
 				// carried as-is, never adopted, and refused outright by a strict repair.
 				ownReceipts ??= this.#ownReceiptCounts();
 				this.#retainForeignReceipt(raw, ownReceipts, foreign, requireCompleteHistory);
 				continue;
 			}
+			if (bom) continue;
 			const id = typeof parsed.id === "string" ? parsed.id : undefined;
 			if (requireCompleteHistory && !id) {
 				throw new Error("Cannot preserve unrecognized session journal entry during failed-fork repair");
@@ -1540,6 +1560,9 @@ export class SessionManager {
 		const repairingFailedFork = this.#abortedForkLifecycleLinesByFile.has(sessionFile);
 		const runRewrite = (): void => {
 			try {
+				this.#assertCanPublishReceiptLines();
+				const fileStorage = this.#storage instanceof FileSessionStorage ? this.#storage : undefined;
+				const sourceSnapshot = fileStorage?.snapshotJournal(sessionFile);
 				// Strict failed-fork repair must recheck the original object at publication,
 				// including its EPERM backup. This is not cross-process append-at-rename CAS.
 				let originalState: SessionStorageStat | undefined;
@@ -1551,6 +1574,10 @@ export class SessionManager {
 					}
 				}
 				this.#refreshForeignLinesSync();
+				const refreshed = fileStorage?.snapshotJournal(sessionFile);
+				if (sourceSnapshot?.identity !== refreshed?.identity || sourceSnapshot?.size !== refreshed?.size) {
+					throw new Error("Session journal changed during synchronous refresh");
+				}
 				const sourceUnchanged = (sourcePath = sessionFile): boolean => {
 					if (!originalState) return true;
 					try {
@@ -1575,11 +1602,10 @@ export class SessionManager {
 				this.#diskTail = Promise.resolve();
 				this.#closeWriterEventually();
 				this.#firstUpdatedEntry = Number.POSITIVE_INFINITY;
-				this.#storage.writeTextSync(
-					sessionFile,
-					body,
-					repairingFailedFork ? { commitGuard: sourceUnchanged } : undefined,
-				);
+				this.#storage.writeTextSync(sessionFile, body, {
+					sourceSnapshot,
+					commitGuard: repairingFailedFork ? sourceUnchanged : undefined,
+				});
 				this.#notePublishedFile();
 				// The file matches memory again, so the fault episode is over and a later one
 				// is a new thing to report.
@@ -2269,18 +2295,19 @@ export class SessionManager {
 	/** Forget every receipt: a fork, branch or new session starts with none of its source's. */
 	#clearSubagentLaunchGrants(): void {
 		this.#receiptLines = [];
+		this.#invalidReceiptEncoding = false;
 		this.#grants = [];
 		this.#grantsAmbiguous = undefined;
 	}
 
 	/**
-	 * Count exact copies of a verified receipt once. A receipt with invalid encoding already carries
-	 * a marker that fails v1 validation. Unverified receipts block grant reads and new receipts.
+	 * Count exact copies of a verified receipt once. If decoding was lossy, the decoded
+	 * text is not evidence of equality and must never be published back to disk.
 	 */
-	#adoptSubagentLaunchGrants({ receiptLines: lines }: LoadedSessionFile, rootSessionId: string): void {
+	#adoptSubagentLaunchGrants({ receiptLines: lines, invalidReceiptEncoding }: LoadedSessionFile, rootSessionId: string): void {
 		const grants: SubagentLaunchGrant[] = [];
 		const verifiedLines = new Set<string>();
-		let problem: string | undefined;
+		let problem = invalidReceiptEncoding ? "a receipt has invalid encoding" : undefined;
 		for (const line of lines) {
 			if (verifiedLines.has(line)) continue;
 			const checked = parseSubagentLaunchGrantLine(line);
@@ -2313,6 +2340,7 @@ export class SessionManager {
 			verifiedLines.add(line);
 		}
 		this.#receiptLines = [...lines];
+		this.#invalidReceiptEncoding = invalidReceiptEncoding;
 		this.#grants = grants;
 		this.#grantsAmbiguous = problem;
 		if (problem === undefined) return;
@@ -2503,6 +2531,7 @@ export class SessionManager {
 			header: this.#header,
 			entries: this.#entries.slice(),
 			receiptLines: this.#receiptLines.slice(),
+			invalidReceiptEncoding: this.#invalidReceiptEncoding,
 			grants: this.#grants.slice(),
 			grantsAmbiguous: this.#grantsAmbiguous,
 			publishedFileState: this.#publishedFileState
@@ -2549,6 +2578,7 @@ export class SessionManager {
 		this.#draftOnlySessionCleanupArmed = snapshot.draftOnlySessionCleanupArmed;
 		this.#applyEntries(snapshot.header, snapshot.entries.slice());
 		this.#receiptLines = snapshot.receiptLines.slice();
+		this.#invalidReceiptEncoding = snapshot.invalidReceiptEncoding;
 		this.#grants = snapshot.grants.slice();
 		this.#grantsAmbiguous = snapshot.grantsAmbiguous;
 		if (snapshot.publishedFileState !== undefined) {

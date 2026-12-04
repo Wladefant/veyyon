@@ -32,7 +32,7 @@ import {
 	type SessionTitleSlotEntry,
 } from "./session-entries";
 import { checkSessionEntryShape } from "./session-entry-shape";
-import { isSubagentLaunchGrantRecord, launchGrantLineForPublication } from "./session-launch-grants";
+import { hasInvalidLaunchGrantEncoding, isSubagentLaunchGrantRecord } from "./session-launch-grants";
 import { LoadCooling, type LoadedColdHistory, type SkimmedProjection } from "./session-load-cooling";
 import { migrateToCurrentVersion } from "./session-migrations";
 import { isImageBlock, isImageDataPayload } from "./session-persistence";
@@ -103,7 +103,7 @@ function splitTitleSlot(content: string): {
 	slot: SessionTitleUpdate | undefined;
 	slotLineBytes: number | undefined;
 } {
-	const slot = titleUpdateFromSlot(parseTitleSlotFromContent(content));
+	const slot = titleUpdateFromSlot(parseTitleSlotFromContent(content.charCodeAt(0) === 0xfeff ? content.slice(1) : content));
 	if (!slot) return { body: content, slot: undefined, slotLineBytes: undefined };
 	const newlineIndex = content.indexOf("\n");
 	return {
@@ -214,8 +214,9 @@ function emitStitchedRecordNotice(options: SessionLoadOptions, stitched: number)
  */
 class SessionRecordLoop {
 	readonly entries: FileEntry[] = [];
-	/** Receipt lines in file order, with invalid encodings marked for publication. Never entries. */
+	/** Receipt lines in file order. Never entries. */
 	readonly receiptLines: string[] = [];
+	invalidReceiptEncoding = false;
 	readonly #issues: SessionRecordIssue[] = [];
 	readonly #streaming: boolean;
 	readonly #logSource: string | undefined;
@@ -269,7 +270,7 @@ class SessionRecordLoop {
 		try {
 			value = JSON.parse(bom ? text.slice(1) : text);
 			// A receipt is never an ordinary malformed row to drop, even on a text read.
-			if (bom && bytes === undefined && !isSubagentLaunchGrantRecord(value)) {
+			if (bom && this.#line > 1 && bytes === undefined && !isSubagentLaunchGrantRecord(value)) {
 				throw new SyntaxError("Unexpected BOM in session record");
 			}
 		} catch {
@@ -284,7 +285,8 @@ class SessionRecordLoop {
 			return;
 		}
 		if (isSubagentLaunchGrantRecord(value)) {
-			this.#keepReceipt(launchGrantLineForPublication(text, bytes, start, start + byteLength), byteLength);
+			this.invalidReceiptEncoding ||= hasInvalidLaunchGrantEncoding(text, bytes, start, start + byteLength);
+			this.#keepReceipt(text, byteLength);
 			return;
 		}
 		this.#take(value, byteLength);
@@ -423,6 +425,7 @@ export interface ParsedSessionContent {
 	layout: SessionRecordLayout | undefined;
 	/** Receipt lines to validate and publish, in file order. */
 	receiptLines: string[];
+	invalidReceiptEncoding: boolean;
 	/** What a load asked to {@link SessionLoadOptions.coolCompactedHistory} moved to disk. */
 	cold?: LoadedColdHistory;
 }
@@ -433,7 +436,13 @@ export function parseSessionContent(content: string, context: SessionLoadOptions
 	const loop = new SessionRecordLoop({ streaming: false, logSource: context.source, notices: context });
 	if (slotLineBytes !== undefined) loop.skipTitleSlot(slotLineBytes);
 	for (const rawLine of body.split("\n")) loop.push(rawLine, Buffer.byteLength(rawLine, "utf-8"));
-	return { entries: foldTitleSlot(loop.finish(), slot), titleSlot: slot, layout: loop.layout(), receiptLines: loop.receiptLines };
+	return {
+		entries: foldTitleSlot(loop.finish(), slot),
+		titleSlot: slot,
+		layout: loop.layout(),
+		receiptLines: loop.receiptLines,
+		invalidReceiptEncoding: loop.invalidReceiptEncoding,
+	};
 }
 
 /**
@@ -753,6 +762,7 @@ export async function loadEntriesFromFileStream(
 			layout: loop.layout(),
 			cold,
 			receiptLines: loop.receiptLines,
+			invalidReceiptEncoding: loop.invalidReceiptEncoding,
 		};
 	} finally {
 		cooling?.finish();
@@ -799,6 +809,7 @@ export interface LoadedSessionFile {
 	entries: FileEntry[];
 	/** Receipt lines to validate and publish, in file order. */
 	receiptLines: string[];
+	invalidReceiptEncoding: boolean;
 	layout: SessionFileLayout | undefined;
 	/** What a load asked to {@link SessionLoadOptions.coolCompactedHistory} moved to disk. */
 	cold?: LoadedColdHistory;
@@ -834,7 +845,8 @@ export async function loadSessionFile(
 		if (storage instanceof FileSessionStorage && (options.stream || before.size >= STREAM_LOAD_THRESHOLD_BYTES)) {
 			loaded = await loadEntriesFromFileStream(filePath, context, storage);
 		} else {
-			const text = await (storage instanceof FileSessionStorage && options.signal
+			// Read the first BOM too: if it belongs to a receipt it is not a file prefix to strip.
+			const text = await (storage instanceof FileSessionStorage
 				? fs.promises.readFile(filePath, { encoding: "utf8", signal: options.signal })
 				: storage.readText(filePath));
 			loaded = parseSessionContent(text, context);
@@ -844,13 +856,17 @@ export async function loadSessionFile(
 			}
 		}
 	} catch (err) {
-		if (isEnoent(err)) return { entries: [], layout: undefined, endsMidLine: false, receiptLines: [] };
+		if (isEnoent(err)) {
+			return { entries: [], layout: undefined, endsMidLine: false, receiptLines: [], invalidReceiptEncoding: false };
+		}
 		throw err;
 	}
 	options.signal?.throwIfAborted();
 	const { entries } = loaded;
 
-	if (before.size === 0) return { entries: [], layout: undefined, endsMidLine: false, receiptLines: [] };
+	if (before.size === 0) {
+		return { entries: [], layout: undefined, endsMidLine: false, receiptLines: [], invalidReceiptEncoding: false };
+	}
 	if (entries.length === 0) {
 		throw new CorruptSessionFileError(filePath, "the non-empty file has no readable session header");
 	}
@@ -870,6 +886,7 @@ export async function loadSessionFile(
 		cold: loaded.cold,
 		endsMidLine,
 		receiptLines: loaded.receiptLines,
+		invalidReceiptEncoding: loaded.invalidReceiptEncoding,
 	};
 }
 

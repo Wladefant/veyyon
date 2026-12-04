@@ -99,17 +99,12 @@ export function isSubagentLaunchGrantRecord(value: unknown): boolean {
 	return isRecord(value) && value.type === SUBAGENT_LAUNCH_GRANT_ENTRY_TYPE;
 }
 
-/**
- * Keep valid receipt text verbatim. If decoding changed its bytes, add a field
- * outside the v1 schema so publishing text cannot turn it into a valid copy.
- * Keep the identity fields: the external verifier checks them before the schema.
- */
-export function launchGrantLineForPublication(text: string, bytes?: Buffer, start = 0, end = bytes?.length): string {
-	const bom = text.charCodeAt(0) === 0xfeff;
-	if (!bom && !(bytes !== undefined && text.includes("\ufffd") && !isUtf8(bytes.subarray(start, end)))) return text;
-	const json = bom ? text.slice(1) : text;
-	const objectStart = json.indexOf("{") + 1;
-	return `${json.slice(0, objectStart)}"invalidEncoding":true,${json.slice(objectStart)}`;
+/** Whether UTF-8 text publication could erase an encoding distinction on a receipt line. */
+export function hasInvalidLaunchGrantEncoding(text: string, bytes?: Buffer, start = 0, end = bytes?.length): boolean {
+	return (
+		text.charCodeAt(0) === 0xfeff ||
+		(bytes !== undefined && text.includes("\ufffd") && !isUtf8(bytes.subarray(start, end)))
+	);
 }
 
 /**

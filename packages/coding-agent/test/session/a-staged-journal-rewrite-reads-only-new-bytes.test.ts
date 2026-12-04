@@ -113,6 +113,25 @@ function foreignMessageRow(id: string, content: string): string {
 	})}\n`;
 }
 
+function receiptPair(rootSessionId: string, dir: string, kind: "bom" | "invalid UTF-8" | "identical") {
+	const receipt = {
+		type: "subagent_launch_grant",
+		version: 1,
+		rootSessionId,
+		agentId: kind === "bom" ? "Child" : "Child\ufffd",
+		childSessionId: "11111111-2222-4333-8444-555555555555",
+		sessionFile: path.join(dir, "child.jsonl"),
+		grants: { mergeRepos: [], dismissRepos: [] },
+	};
+	const line = Buffer.from(JSON.stringify(receipt)).toString("latin1");
+	const repeated = kind === "bom"
+		? Buffer.from("\ufeff").toString("latin1") + line
+		: kind === "invalid UTF-8"
+			? line.replace(Buffer.from("\ufffd").toString("latin1"), "\xff")
+			: line;
+	return { receipt, line, repeated };
+}
+
 async function appendLargeHistory(manager: SessionManager): Promise<void> {
 	const payload = "retained session history ".repeat(45);
 	for (let i = 0; i < 9_000; i++) {
@@ -684,53 +703,42 @@ describe("staged journal rewrite reads only new bytes", () => {
 				await manager.ensureOnDisk();
 				const journal = manager.getSessionFile()!;
 				await manager.close();
-				const pad = kind === "streamed BOM" ? `${" ".repeat(STREAM_LOAD_THRESHOLD_BYTES)}\n` : "";
-				const receipt = {
-					type: "subagent_launch_grant",
-					version: 1,
-					rootSessionId: manager.getSessionId(),
-					agentId: kind.endsWith("BOM") ? "Child" : "Child\ufffd",
-					childSessionId: "11111111-2222-4333-8444-555555555555",
-					sessionFile: path.join(dir, "child.jsonl"),
-					grants: { mergeRepos: [], dismissRepos: [] },
-				};
-				const line = JSON.stringify(receipt);
-				const encoded = Buffer.from(line);
-				const marker = Buffer.from("\ufffd");
-				const markerIndex = encoded.indexOf(marker);
-				const repeated =
-					kind === "invalid UTF-8"
-						? Buffer.concat([
-								encoded.subarray(0, markerIndex),
-								Buffer.from([0xff]),
-								encoded.subarray(markerIndex + marker.length),
-							])
-						: Buffer.from((kind.endsWith("BOM") ? "\ufeff" : "") + line);
-				await fsp.appendFile(journal, Buffer.concat([Buffer.from(`${pad}${line}\n`), repeated, Buffer.from("\n")]));
+				const identical = kind === "valid replacement character";
+				const { receipt, line, repeated } = receiptPair(
+					manager.getSessionId(),
+					dir,
+					identical ? "identical" : kind.endsWith("BOM") ? "bom" : "invalid UTF-8",
+				);
+				const rows = (await fsp.readFile(journal, "latin1")).split("\n");
+				rows.splice(2, 0, line, repeated);
+				if (kind === "streamed BOM") rows.splice(4, 0, " ".repeat(STREAM_LOAD_THRESHOLD_BYTES));
+				const original = rows.join("\n");
+				await fsp.writeFile(journal, original, "latin1");
 				reopened = await SessionManager.open(journal, dir, storage);
-				if (kind === "valid replacement character") {
-					expect(reopened.getSubagentLaunchGrants()).toEqual([receipt]);
-				} else {
-					const fullWrite = spyOn(storage, "writeTextAtomic");
-					const tailWrite = spyOn(storage, "rewriteTailAtomic");
-					await reopened.rewriteEntries();
-					expect(fullWrite).toHaveBeenCalledTimes(1);
-					for (const publish of ["full", "tail"] as const) {
-						if (publish === "tail") {
-							await reopened.setCwd(path.join(dir, "moved"), { validate: false });
-							expect(tailWrite).toHaveBeenCalledTimes(1);
-						}
-						const lines = (await fsp.readFile(journal, "latin1"))
-							.split("\n")
-							.filter(raw => raw.includes('"subagent_launch_grant"'));
-						expect(lines).toHaveLength(2);
-						expect(lines[0]).not.toBe(lines[1]);
-						const saved = await SessionManager.open(journal);
-						try {
-							expect(() => saved.getSubagentLaunchGrants()).toThrow("Subagent launch grants are unverified");
-						} finally {
-							await saved.close();
-						}
+				const fullWrite = spyOn(storage, "writeTextAtomic");
+				const tailWrite = spyOn(storage, "rewriteTailAtomic");
+				const failedWrite = "Cannot rewrite session journal with invalid launch grant encoding";
+				for (const publish of ["tail", "full"] as const) {
+					const write = publish === "tail"
+						? reopened.setCwd(path.join(dir, "moved"), { validate: false })
+						: reopened.rewriteEntries();
+					if (identical) {
+						await write;
+						expect(publish === "tail" ? tailWrite : fullWrite).toHaveBeenCalledTimes(1);
+					} else {
+						await expect(write).rejects.toThrow(failedWrite);
+						expect(await fsp.readFile(journal, "latin1")).toBe(original);
+					}
+					const receiptRows = (await fsp.readFile(journal, "latin1"))
+						.split("\n")
+						.filter(raw => raw.includes('"subagent_launch_grant"'));
+					expect(receiptRows).toEqual([line, repeated]);
+					const saved = await SessionManager.open(journal);
+					try {
+						if (identical) expect(saved.getSubagentLaunchGrants()).toEqual([receipt]);
+						else expect(() => saved.getSubagentLaunchGrants()).toThrow("Subagent launch grants are unverified");
+					} finally {
+						await saved.close();
 					}
 				}
 			} finally {
@@ -738,6 +746,57 @@ describe("staged journal rewrite reads only new bytes", () => {
 				await manager.close();
 			}
 		});
+	}
+
+	for (const kind of ["bom", "invalid UTF-8"] as const) {
+		for (const phase of ["async refresh", "sync refresh", "late replay"] as const) {
+			it(`keeps original ${kind} receipt bytes on refusal during ${phase}`, async () => {
+				const dir = temp("rewrite-foreign-receipt-encoding-");
+				const storage = new FileSessionStorage();
+				const root = SessionManager.create(dir, path.join(dir, "sessions", "project"), storage);
+				let manager: SessionManager | undefined;
+				try {
+					root.appendMessage({ role: "user", content: "retained history", timestamp: 1 });
+					await root.ensureOnDisk();
+					const journal = root.getSessionFile()!;
+					const { receipt, line, repeated } = receiptPair(root.getSessionId(), dir, kind);
+					await root.close();
+					const known = (await fsp.readFile(journal, "latin1")) + line;
+					// A last line without a delimiter makes flushSync take the rewrite path.
+					const sync = phase === "sync refresh";
+					await fsp.writeFile(journal, known + (sync ? "" : "\n"), "latin1");
+					manager = await SessionManager.open(journal, dir, storage);
+					expect(manager.getSubagentLaunchGrants()).toEqual([receipt]);
+					const late = `${sync ? "\n" : ""}${repeated}\n`;
+					if (phase === "late replay") {
+						const realRename = storage.renameSync.bind(storage);
+						const rename = spyOn(storage, "renameSync").mockImplementation((source, target) => {
+							if (target === journal && source.includes(".tmp")) {
+								fs.appendFileSync(journal, late, "latin1");
+								rename.mockRestore();
+							}
+							realRename(source, target);
+						});
+					} else {
+						await fsp.appendFile(journal, late, "latin1");
+					}
+					const problem = "Cannot rewrite session journal with invalid launch grant encoding";
+					if (sync) expect(() => manager!.flushSync()).toThrow(problem);
+					else await expect(manager.rewriteEntries()).rejects.toThrow(problem);
+					expect(await fsp.readFile(journal, "latin1")).toBe(`${known}\n${repeated}\n`);
+					const reopened = await SessionManager.open(journal);
+					try {
+						expect(() => reopened.getSubagentLaunchGrants()).toThrow("Subagent launch grants are unverified");
+					} finally {
+						await reopened.close();
+					}
+				} finally {
+					vi.restoreAllMocks();
+					await manager?.close();
+					await root.close();
+				}
+			});
+		}
 	}
 
 	it("preserves a peer append that lands before writeTextAtomic during a full rewrite", async () => {
