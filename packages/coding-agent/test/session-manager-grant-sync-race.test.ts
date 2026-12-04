@@ -12,7 +12,18 @@ const makeTempDir = useTempDirs();
 class PausedSyncStorage extends FileSessionStorage {
 	readonly syncStarted = Promise.withResolvers<void>();
 	readonly releaseSync = Promise.withResolvers<void>();
+	rewritePause?: { started: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> };
 	#paused = false;
+
+	override async writeTextAtomic(...args: Parameters<FileSessionStorage["writeTextAtomic"]>): Promise<void> {
+		const pause = this.rewritePause;
+		this.rewritePause = undefined;
+		if (pause) {
+			pause.started.resolve();
+			await pause.release.promise;
+		}
+		await super.writeTextAtomic(...args);
+	}
 
 	override openWriter(...args: Parameters<FileSessionStorage["openWriter"]>) {
 		const writer = super.openWriter(...args);
@@ -29,7 +40,7 @@ class PausedSyncStorage extends FileSessionStorage {
 	}
 }
 
-it("persists entries appended during grant sync before acknowledging the grant", async () => {
+function createGrantRoot() {
 	const cwd = realpathSync(makeTempDir("veyyon-grant-sync-"));
 	const sessionDir = path.join(cwd, "sessions", "project");
 	const storage = new PausedSyncStorage();
@@ -45,6 +56,11 @@ it("persists entries appended during grant sync before acknowledging the grant",
 		sessionFile: path.join(sessionDir, sessionFileStem(path.basename(file)), `child_${childSessionId}.jsonl`),
 		grants: { mergeRepos: ["Example/project"], dismissRepos: [] },
 	};
+	return { root, storage, file, receipt };
+}
+
+it("persists entries appended during grant sync before acknowledging the grant", async () => {
+	const { root, storage, file, receipt } = createGrantRoot();
 	const readJournalOrder = () =>
 		readFileSync(file, "utf8")
 			.trimEnd()
@@ -85,5 +101,69 @@ it("persists entries appended during grant sync before acknowledging the grant",
 		storage.releaseSync.resolve();
 		await root.close();
 		await reopened?.close();
+	}
+});
+
+it("records a title changed during grant sync once and updates the title slot", async () => {
+	const { root, storage, file, receipt } = createGrantRoot();
+	try {
+		await root.ensureOnDisk();
+		const grant = root.appendSubagentLaunchGrant(receipt);
+		await Promise.race([storage.syncStarted.promise, grant]);
+		const rename = root.setSessionName("Renamed during sync", "user");
+		storage.releaseSync.resolve();
+		await grant;
+		await rename;
+		await root.flush();
+
+		const journal = readFileSync(file, "utf8")
+			.trimEnd()
+			.split("\n")
+			.map(line => JSON.parse(line) as { type: string; title?: string });
+		expect(journal[0]).toMatchObject({ type: "title", title: "Renamed during sync" });
+		expect(
+			journal.filter(entry => entry.type === receipt.type || entry.type === "title_change").map(entry => entry.type),
+		).toEqual([receipt.type, "title_change"]);
+	} finally {
+		storage.releaseSync.resolve();
+		await root.close();
+	}
+});
+
+it("keeps appends fenced during grant sync after a preceding rewrite", async () => {
+	const { root, storage, file, receipt } = createGrantRoot();
+	const rewritePause = { started: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+	const validationStarted = Promise.withResolvers<void>();
+	try {
+		await root.ensureOnDisk();
+		storage.rewritePause = rewritePause;
+		const rewrite = root.rewriteEntries();
+		await Promise.race([rewritePause.started.promise, rewrite]);
+		const grant = root.appendSubagentLaunchGrant({
+			...receipt,
+			get agentId() {
+				// Let the grant queue its disk work before allowing the earlier rewrite to finish.
+				validationStarted.resolve();
+				return receipt.agentId;
+			},
+		});
+		await Promise.race([validationStarted.promise, grant]);
+		rewritePause.release.resolve();
+		await rewrite;
+		await Promise.race([storage.syncStarted.promise, grant]);
+		const during = root.appendCustomEntry("during-grant-after-rewrite");
+		storage.releaseSync.resolve();
+		await grant;
+
+		const journal = readFileSync(file, "utf8")
+			.trimEnd()
+			.split("\n")
+			.map(line => JSON.parse(line) as { type: string; id?: string });
+		expect(journal.filter(entry => entry.type === receipt.type)).toEqual([receipt]);
+		expect(journal.filter(entry => entry.type === "custom").map(entry => entry.id)).toEqual([during]);
+	} finally {
+		rewritePause.release.resolve();
+		storage.releaseSync.resolve();
+		await root.close();
 	}
 });
