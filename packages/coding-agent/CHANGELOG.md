@@ -5,6 +5,7 @@
 ### Fixed
 
 - Show bounded summaries for harmless oversized JSON in streamed and complete tool output, including standalone JSON strings ([Refs #1386](https://github.com/Wladefant/veyyon/issues/1386)).
+- Report a clear error without local file paths when ACP cannot verify duplicate stored session IDs during load or fork ([Refs #901](https://github.com/Wladefant/veyyon/issues/901)).
 
 ## [1.12.6] - 2026-12-03
 
