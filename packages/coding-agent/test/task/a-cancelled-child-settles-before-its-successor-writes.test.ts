@@ -36,6 +36,7 @@ it("does not report a stopped child or admit its successor while a tool can stil
 	await writeFile(marker, "");
 	// Task admission resolves a configured model before the session gets its scripted provider.
 	auth.setRuntimeApiKey("openai", "test-key");
+	auth.setRuntimeApiKey("mock", "test-key");
 	const modelRegistry = new ModelRegistry(auth, dir.join("models.yml"));
 	const settings = Settings.isolated({
 		"async.enabled": false,
@@ -50,6 +51,8 @@ it("does not report a stopped child or admit its successor while a tool can stil
 	const started = Promise.withResolvers<void>();
 	const cancellationRequested = Promise.withResolvers<void>();
 	const releaseWrite = Promise.withResolvers<void>();
+	const settled = Promise.withResolvers<string>();
+	let terminalRecorded = false;
 	const controller = new AbortController();
 	const tools: AgentTool[] = [
 		{
@@ -124,6 +127,11 @@ it("does not report a stopped child or admit its successor while a tool can stil
 		getSessionSpawns: () => "*",
 		getModelString: () => selector,
 		getActiveModelString: () => selector,
+		async onSubagentComplete(record) {
+			if (record.agentId !== "Original") return;
+			terminalRecorded = true;
+			settled.resolve(record.status);
+		},
 	}));
 	const dispatch = (name: string, successorOf?: string, signal?: AbortSignal) =>
 		task.execute(name, { agent: "task", name, task: assignment, successorOf }, signal);
@@ -141,32 +149,33 @@ it("does not report a stopped child or admit its successor while a tool can stil
 		]);
 		controller.abort();
 		await cancellationRequested.promise;
-		const premature = await Promise.race([run, delay(11_500).then(() => undefined)]);
+		const pending = await Promise.race([run, delay(11_500).then(() => undefined)]);
+		const terminalWhilePending = terminalRecorded;
 		const refused = await dispatch("TooEarly", "Original");
 		const whilePending = await readFile(marker, "utf8");
 
 		releaseWrite.resolve();
-		const stopped = await run;
-		await original!.agent.waitForIdle();
+		const stopped = await settled.promise;
 		const successor = await dispatch("Successor", "Original");
 		const afterSuccessor = await readFile(marker, "utf8");
 		expect({
-			premature: premature?.details?.results[0]?.cancellationAcknowledged ?? (premature ? "no result" : undefined),
+			terminalWhilePending,
 			refused: refused.isError,
 			whilePending,
-			stopped: stopped.details?.results[0]?.cancellationAcknowledged,
+			stopped,
 			succeeded: !successor.isError,
 			afterSuccessor,
 			providerCalls: mock.calls.length,
 		}).toEqual({
-			premature: undefined,
+			terminalWhilePending: false,
 			refused: true,
 			whilePending: "",
-			stopped: true,
+			stopped: "cancelled",
 			succeeded: true,
 			afterSuccessor: "original\nsuccessor\n",
 			providerCalls: 1,
 		});
+		expect(pending?.details).toMatchObject({ pendingCancellations: ["Original"], results: [] });
 	} finally {
 		controller.abort();
 		releaseWrite.resolve();
