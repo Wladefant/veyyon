@@ -346,12 +346,16 @@ describe("task live progress rendering", () => {
 				results,
 				pendingCancellations: ["StillWriting"],
 				totalDurationMs: 1,
+				progress: [{ ...makeProgress([]), id: "StillWriting" }, { ...makeProgress([]), id: "Background" }],
 			};
 			const view = taskToolView.renderResult({ content: [], details }, { partial: false });
 			expect(view).toMatchObject({ state: "warning", header: { status: "warning" } });
 			const text = renderResultText(details, true, uiTheme);
 			expect(text).toContain("Cancellation pending");
 			expect(text).toContain("Cancellation requested for StillWriting (awaiting settlement)");
+			expect(text.match(/StillWriting/g)).toHaveLength(1);
+			expect(text).toContain("Background");
+			expect(text).toContain(results.length ? "3 agents" : "2 agents");
 		}
 	});
 
