@@ -782,6 +782,12 @@ export class ProducerOutputGuard {
 					try {
 						const value: unknown = JSON.parse(text);
 						if (typeof value === "string") {
+							if (hasOversizedLine(text, this.maxRecordChars)) {
+								if (value.length > MAX_DIRECT_SANITIZE_CHARS) return OVERSIZED_OUTPUT_RECORD;
+								const screened = this.#jsonStringScanner().sanitize(value);
+								if (screened !== value || isInventory(sanitizeText(text))) return OVERSIZED_OUTPUT_RECORD;
+								return summarizeOversizedJson(text.trim(), this.maxRecordChars);
+							}
 							const safe = this.sanitize(value);
 							return safe === value ? text : text.slice(0, first) + JSON.stringify(safe);
 						}
@@ -827,16 +833,38 @@ export class ProducerOutputGuard {
 			// util.inspect records are not JSON; the bounded record guard owns them.
 			return undefined;
 		}
-		// The whole record is already in hand, so each string is scanned without the line cap.
-		const scanner = new ProducerOutputGuard(
+		const safe = sanitizeProducerJson(value, this.#jsonStringScanner(), this.maxRecordChars);
+		if (typeof safe === "string") return safe;
+		const serialized = JSON.stringify(safe);
+		return serialized === JSON.stringify(value) ? original : serialized;
+	}
+
+	#jsonStringScanner(): ProducerOutputGuard {
+		// The complete record is in hand; inspect each string without the line cap.
+		return new ProducerOutputGuard(
 			this.#redact ? value => this.#redact!(value) : undefined,
 			this.#pendingPrefixLength ? value => this.#pendingPrefixLength!(value) : undefined,
 			Infinity,
 		);
-		const safe = sanitizeProducerJson(value, scanner, this.maxRecordChars);
-		if (typeof safe === "string") return safe;
-		const serialized = JSON.stringify(safe);
-		return serialized === JSON.stringify(value) ? original : serialized;
+	}
+
+	#screenOversizedJsonRecord(text: string): string | undefined {
+		if (
+			text.length <= this.maxRecordChars ||
+			text.length > MAX_DIRECT_SANITIZE_CHARS ||
+			!/^\s*[{[]/.test(text)
+		) {
+			return undefined;
+		}
+		const original = sanitizeText(text);
+		if (isInventory(original)) return BLOCKED_OUTPUT_RECORD;
+		try {
+			if (this.#pendingPrefixLength?.(original)) return OVERSIZED_OUTPUT_RECORD;
+		} catch {
+			return BLOCKED_OUTPUT_RECORD;
+		}
+		const result = this.#sanitizeJsonRecord(text, original);
+		return result !== undefined && result.length > this.maxRecordChars ? OVERSIZED_OUTPUT_RECORD : result;
 	}
 
 	// Scan records separately so a dropped long line cannot hide later diagnostics.
@@ -851,6 +879,8 @@ export class ProducerOutputGuard {
 
 	/** Validate a separate, complete payload without reopening this producer stream. */
 	sanitizeComplete(text: string): string {
+		const oversizedJson = this.#screenOversizedJsonRecord(text);
+		if (oversizedJson !== undefined) return oversizedJson;
 		const sanitized = this.sanitize(text);
 		if (sanitized === BLOCKED_OUTPUT_RECORD || sanitized === OVERSIZED_OUTPUT_RECORD) return sanitized;
 		const guard = new ProducerOutputGuard(
@@ -945,6 +975,11 @@ export class ProducerOutputGuard {
 		this.#quote = "";
 		this.#escaped = false;
 		if (oversized) return `${OVERSIZED_OUTPUT_RECORD}${endsWithNewline ? "\n" : ""}`;
+		if (candidate.length > this.maxRecordChars) {
+			const safe = this.#screenOversizedJsonRecord(candidate) ?? OVERSIZED_OUTPUT_RECORD;
+			const screened = safe === BLOCKED_OUTPUT_RECORD ? this.#block(safe) : safe;
+			return screened + (endsWithNewline && !screened.endsWith("\n") ? "\n" : "");
+		}
 		const filtered = this.#sanitize(candidate, false);
 		return filtered === BLOCKED_OUTPUT_RECORD || filtered === OVERSIZED_OUTPUT_RECORD
 			? this.#block(filtered)
@@ -1029,9 +1064,13 @@ export class ProducerOutputGuard {
 		if (this.#withholding) return prefix;
 		const structured = this.#structured || lines.some(line => structuredStart(line, true) >= 0);
 		if (structured || assignment || separator) {
+			const candidateCap =
+				structured && /^\s*[{[]/.test(this.#candidate || record)
+					? Math.max(MAX_DIRECT_SANITIZE_CHARS, this.maxRecordChars)
+					: this.maxRecordChars;
 			if (
 				!this.#candidateOversized &&
-				this.#candidate.length + record.length + newline.length > this.maxRecordChars
+				this.#candidate.length + record.length + newline.length > candidateCap
 			) {
 				this.#candidate = "";
 				this.#candidateOversized = true;
@@ -1264,6 +1303,20 @@ export class ProducerOutputGuard {
 					this.#recordLength + segmentLength + separator.length > this.maxRecordChars ||
 					this.#pending.length + segmentLength + separator.length > this.maxRecordChars
 				) {
+					if (
+						!this.#structured &&
+						!this.#candidate &&
+						!this.#candidateOversized &&
+						!this.#authorizationHeading &&
+						this.#assignments === 0 &&
+						this.#pending.length + segment.length <= MAX_DIRECT_SANITIZE_CHARS &&
+						/^\s*[{[]/.test(this.#pending || segment) &&
+						this.#acceptOversizedJsonLine(segment, separator, output)
+					) {
+						if (newline < 0 || this.#withholding) break;
+						offset = newline + 1;
+						continue;
+					}
 					const buffered = this.#pending;
 					const prospective = buffered + segment + separator;
 					let pendingPrefix = 0;
@@ -1419,6 +1472,28 @@ export class ProducerOutputGuard {
 		return output.join("");
 	}
 
+	#acceptOversizedJsonLine(segment: string, separator: string, output: string[]): boolean {
+		const text = this.#pending + segment;
+		if (!separator) {
+			this.#pending = text;
+			this.#recordLength += segment.length;
+			return true;
+		}
+		try {
+			if (this.#pendingPrefixLength?.(sanitizeText(text + separator))) return false;
+		} catch {
+			output.push(this.#block());
+			return true;
+		}
+		const safe = this.#screenOversizedJsonRecord(text);
+		if (safe === undefined) return false;
+		this.#pending = "";
+		this.#recordLength = 0;
+		const result = safe === BLOCKED_OUTPUT_RECORD ? this.#block(safe) : safe;
+		output.push(result + separator);
+		return true;
+	}
+
 	finish(): string {
 		if (this.#scalarState === "in_string" || this.#scalarState === "after_string") {
 			const serialized = this.#scalarParts!.join("");
@@ -1495,6 +1570,13 @@ export class ProducerOutputGuard {
 			if (partOfCandidate || !wasAssignment) output.push(this.#block(label));
 			else this.#withholding = true;
 			return output.join("");
+		}
+		if (this.#pending.length > this.maxRecordChars && /^\s*[{[]/.test(this.#pending)) {
+			const safe =
+				!this.#structured && !this.#candidate && !pendingPrefix
+					? this.#screenOversizedJsonRecord(this.#pending)
+					: undefined;
+			return this.#block(safe ?? OVERSIZED_OUTPUT_RECORD);
 		}
 		const text = this.#record(this.#pending, "");
 		this.#pending = "";
