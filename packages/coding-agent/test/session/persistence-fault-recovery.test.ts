@@ -151,6 +151,7 @@ class FlakyFileStorage extends FileSessionStorage {
 
 	/** Whole-file publishes attempted, healthy or not, so a row can bound how many a fault costs. */
 	atomicWrites = 0;
+	tailWrites = 0;
 	syncWrites = 0;
 
 	#beforeAtomicWrite: (() => Promise<void>) | undefined;
@@ -173,6 +174,11 @@ class FlakyFileStorage extends FileSessionStorage {
 		if (beforeWrite) await beforeWrite();
 		if (this.failure) throw this.#fault();
 		return super.writeTextAtomic(path, content, options);
+	}
+
+	override async rewriteTailAtomic(...args: Parameters<FileSessionStorage["rewriteTailAtomic"]>): Promise<void> {
+		this.tailWrites += 1;
+		await super.rewriteTailAtomic(...args);
 	}
 
 	writeTextSync(path: string, content: string): void {
@@ -279,6 +285,7 @@ describe("a persistence fault does not end the transcript", () => {
 		storage.failure = undefined;
 
 		const atomicBefore = storage.atomicWrites;
+		const tailBefore = storage.tailWrites;
 		const syncBefore = storage.syncWrites;
 		const write = storage.holdNextAtomicWrite();
 		let acknowledged = false;
@@ -300,7 +307,10 @@ describe("a persistence fault does not end the transcript", () => {
 			expect(raw.split(`"${text}"`).length - 1).toBe(1);
 		}
 		await manager.flush();
-		expect(storage.atomicWrites - atomicBefore).toBe(1);
+		expect({ full: storage.atomicWrites - atomicBefore, tail: storage.tailWrites - tailBefore }).toEqual({
+			full: 1,
+			tail: 0,
+		});
 		expect(storage.syncWrites).toBe(syncBefore);
 	});
 
