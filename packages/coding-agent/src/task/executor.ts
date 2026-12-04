@@ -337,6 +337,8 @@ export interface ExecutorOptions {
 	maxRuntimeMs?: number;
 	enableLsp?: boolean;
 	signal?: AbortSignal;
+	/** Allows a native inline caller to stop waiting without releasing the child. */
+	onCancellationPending?: (id: string) => void;
 	onProgress?: (progress: AgentProgress) => void;
 	/**
 	 * Monotonic marks (ms, `performance.now()`) immediately before and after permit admission.
@@ -2493,28 +2495,47 @@ interface RunRelease {
 }
 
 /**
- * Wait, at most 5s, for an in-flight session abort to settle. A timeout or error leaves the teardown
- * that follows to proceed best-effort.
+ * Bound ordinary abort cleanup. For a cancelled inline caller, the same deadline only bounds
+ * the caller's wait: the run keeps ownership until abort and session idle have both settled.
  */
-async function settleActiveSessionAbort(monitor: AgentRunMonitor): Promise<boolean> {
+async function settleActiveSessionAbort(
+	monitor: AgentRunMonitor,
+	options: ExecutorOptions,
+): Promise<boolean | "caller-drained"> {
 	const { signal, cancel } = scopedTimeoutSignal(5000);
 	try {
-		await untilAborted(signal, () => monitor.waitForActiveSessionAbort());
+		try {
+			await untilAborted(signal, () => monitor.waitForActiveSessionAbort());
+		} catch {
+			// A caller can cancel while an ordinary abort is already being drained.
+		}
+		if (monitor.drainingCallerCancellation()) {
+			const settlement = monitor.waitForActiveSessionAbort().then(() => monitor.waitForActiveSessionIdle());
+			try {
+				await untilAborted(signal, () => settlement);
+			} catch {
+				options.onCancellationPending?.(options.id);
+				await settlement;
+			}
+			return "caller-drained";
+		} else if (signal.aborted) {
+			return false;
+		}
 		return monitor.abortCleanupSettled();
-	} catch {
-		return false;
 	} finally {
 		cancel();
 	}
 }
 
 /**
- * Tear down a finished run: wait (bounded) for the session abort to settle, detach the monitor, and
- * settle the session's registry lifecycle.
+ * Tear down a finished run after the applicable abort settlement boundary.
  */
 async function releaseRunSession(release: RunRelease): Promise<void> {
 	const { options, monitor } = release;
-	await settleActiveSessionAbort(monitor);
+	const settled = await settleActiveSessionAbort(monitor, options);
+	if (settled !== "caller-drained" && monitor.drainingCallerCancellation()) {
+		await settleActiveSessionAbort(monitor, options);
+	}
 	try {
 		release.unsubscribe?.();
 	} catch {
@@ -2526,7 +2547,7 @@ async function releaseRunSession(release: RunRelease): Promise<void> {
 	await finalizeSubagentLifecycle({
 		id: options.id,
 		session,
-		aborted: release.turnAborted,
+		aborted: release.turnAborted || monitor.drainingCallerCancellation(),
 		abortKind: monitor.abortKind(),
 		keepAlive: options.keepAlive !== false,
 		isolated: options.worktree !== undefined,
@@ -2599,7 +2620,7 @@ async function driveChildRun(
 		options.onStartupPhase?.("ready");
 		outcome = await driveSessionToYield(opened.session, monitor, options.task, options.outputSchema);
 		if (monitor.abortKind() === "stalled") {
-			if ((await settleActiveSessionAbort(monitor)) && monitor.prepareStallRecovery()) {
+			if ((await settleActiveSessionAbort(monitor, options)) === true && monitor.prepareStallRecovery()) {
 				unsubscribe();
 				abortSignal = monitor.abortSignal;
 				unsubscribe = monitor.attach(opened.session);
@@ -2701,6 +2722,7 @@ export async function runSubprocess(spawnOptions: ExecutorOptions): Promise<Sing
 			completeImpl: options.completeImpl,
 			modelOverride,
 			signal,
+			trackCallerCancellation: options.onCancellationPending !== undefined,
 			onProgress: options.onProgress,
 			eventBus: options.eventBus,
 			parentToolCallId: options.parentToolCallId,

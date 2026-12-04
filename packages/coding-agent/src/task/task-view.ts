@@ -1114,14 +1114,29 @@ function appendNestedCall(
 		appendSiblings(rows, visible, ordered.length, depth, (result, place) =>
 			appendResult(rows, result, place, card, seen, nestedDepth),
 		);
-		return;
+	} else {
+		const inflight = details.progress;
+		if (frozen !== undefined && inflight?.length) {
+			const ordered = orderProgressForDisplay(inflight);
+			const visible = card.expanded ? ordered : ordered.slice(Math.max(0, ordered.length - COLLAPSED_AGENT_LIMIT));
+			appendSiblings(rows, visible, ordered.length, depth, (progress, place) =>
+				appendProgress(rows, progress, place, card, frozen, seen, nestedDepth),
+			);
+		}
 	}
-	const inflight = details.progress;
-	if (frozen === undefined || !inflight || inflight.length === 0) return;
-	const ordered = orderProgressForDisplay(inflight);
-	const visible = card.expanded ? ordered : ordered.slice(Math.max(0, ordered.length - COLLAPSED_AGENT_LIMIT));
-	appendSiblings(rows, visible, ordered.length, depth, (progress, place) =>
-		appendProgress(rows, progress, place, card, frozen, seen, nestedDepth),
+	if (details.pendingCancellations?.length) {
+		rows.push(...pendingCancellationRows(details.pendingCancellations, depth));
+	}
+}
+
+/** Receipt rows for cancellation requests whose child settlement has not arrived yet. */
+function pendingCancellationRows(ids: readonly string[], depth: number): TaskRow[] {
+	return ids.map((id, index) =>
+		openRow({ depth, last: index === ids.length - 1 }, [
+			span("Cancellation requested for ", "warning"),
+			span(formatTaskId(id), "warning", true),
+			span(" (awaiting settlement)", "dim"),
+		]),
 	);
 }
 
@@ -1220,7 +1235,7 @@ function renderResult(result: TaskViewResult, context: ToolViewContext, rawArgs?
 	const headerRow = header(state, agentCount > 0 ? formatCount("agent", agentCount) : agentHeaderLabel(args));
 	const rows = settled
 		? settledAgentRows(details, card, frozen, tally)
-		: liveAgentRows(details.progress ?? [], card, frozen);
+		: liveAgentRows(details.progress ?? [], card, frozen, details.pendingCancellations ?? []);
 	const sections: ViewSection[] = [];
 	appendMarkdownBriefSections(sections, args);
 	if (rows.length === 0) {
@@ -1280,7 +1295,12 @@ function cardState(partial: boolean, refused: boolean, counts: Record<AgentOutco
  * A call's live agents. Folding from the top keeps the live edge: finished rows sort first, so a
  * collapsed card stands one summary row in for them and keeps the agents still working.
  */
-function liveAgentRows(progress: readonly AgentProgress[], card: CardOptions, frozen: boolean): TaskRow[] {
+function liveAgentRows(
+	progress: readonly AgentProgress[],
+	card: CardOptions,
+	frozen: boolean,
+	pendingCancellations: readonly string[] = [],
+): TaskRow[] {
 	const ordered = orderProgressForDisplay(progress);
 	const visible = card.expanded ? ordered : ordered.slice(Math.max(0, ordered.length - COLLAPSED_AGENT_LIMIT));
 	const rows: TaskRow[] = [];
@@ -1288,6 +1308,7 @@ function liveAgentRows(progress: readonly AgentProgress[], card: CardOptions, fr
 		rows.push(openRow(TOP, hiddenProgressSpans(ordered.slice(0, ordered.length - visible.length))));
 	}
 	for (const agent of visible) appendProgress(rows, agent, TOP, card, frozen, undefined, 0);
+	rows.push(...pendingCancellationRows(pendingCancellations, 0));
 	return rows;
 }
 
@@ -1311,6 +1332,7 @@ function settledAgentRows(details: TaskToolDetails, card: CardOptions, frozen: b
 			appendProgress(rows, agent, TOP, card, frozen, undefined, 0);
 		}
 	}
+	rows.push(...pendingCancellationRows(details.pendingCancellations ?? [], 0));
 	rows.push(openRow(TOP, totalsSpans(tally, details.totalDurationMs)));
 	return rows;
 }

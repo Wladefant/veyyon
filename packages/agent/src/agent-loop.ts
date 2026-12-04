@@ -977,9 +977,9 @@ async function runTurn(run: LoopRun, state: LoopState): Promise<boolean> {
 
 	const toolResults = await settleTurnToolCalls(run, state, message);
 	await emitTurnEnd(run.stream, run.context, message, toolResults, run.config, run.signal, {
-		willContinue: state.hasMoreToolCalls && !isDeadlineExceeded(run.config.deadline),
+		willContinue: state.hasMoreToolCalls && !run.signal?.aborted && !isDeadlineExceeded(run.config.deadline),
 	});
-	if (state.endsRun) {
+	if (state.endsRun || run.signal?.aborted) {
 		endAgentStream(run.stream, run.newMessages, run.telemetry, run.stepCounter.count);
 		return true;
 	}
