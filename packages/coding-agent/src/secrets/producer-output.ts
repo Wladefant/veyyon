@@ -849,11 +849,7 @@ export class ProducerOutputGuard {
 	}
 
 	#screenOversizedJsonRecord(text: string): string | undefined {
-		if (
-			text.length <= this.maxRecordChars ||
-			text.length > MAX_DIRECT_SANITIZE_CHARS ||
-			!/^\s*[{[]/.test(text)
-		) {
+		if (text.length <= this.maxRecordChars || text.length > MAX_DIRECT_SANITIZE_CHARS || !/^\s*[{[]/.test(text)) {
 			return undefined;
 		}
 		try {
@@ -1068,10 +1064,7 @@ export class ProducerOutputGuard {
 				structured && /^\s*[{[]/.test(this.#candidate || record)
 					? Math.max(MAX_DIRECT_SANITIZE_CHARS, this.maxRecordChars)
 					: this.maxRecordChars;
-			if (
-				!this.#candidateOversized &&
-				this.#candidate.length + record.length + newline.length > candidateCap
-			) {
+			if (!this.#candidateOversized && this.#candidate.length + record.length + newline.length > candidateCap) {
 				this.#candidate = "";
 				this.#candidateOversized = true;
 			}
