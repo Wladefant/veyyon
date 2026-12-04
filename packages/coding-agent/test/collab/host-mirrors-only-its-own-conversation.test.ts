@@ -213,3 +213,45 @@ describe("A collab host mirrors only the conversation it is hosting", () => {
 		expect(reply.text).toBe("");
 	});
 });
+
+describe("A collab host's stop command respects a disposal that is still settling", () => {
+	/**
+	 * A writable collaborator sends `kill` while a cancelled task holds its final
+	 * drain open. The run has detached its session, so the host finds no session
+	 * to abort, but it still owns the slot and can still write. The stop must
+	 * refuse, keep the entry registered, and report that it is still settling.
+	 */
+	it("keeps a settling agent registered and reports the stop is still pending", async () => {
+		const registry = AgentRegistry.global();
+		registry.register({
+			id: "Shared-Scout",
+			displayName: "scout",
+			kind: "sub",
+			parentId: "Main",
+			session: null,
+			status: "running",
+		});
+		const ref = registry.get("Shared-Scout");
+		if (!ref) throw new Error("expected Shared-Scout to be registered");
+		ref.abortSettling = true;
+
+		const guest = await joinAsGuest(host.link);
+		guestCleanups.push(() => guest.socket.close());
+		await frameOfType(guest, "welcome");
+
+		guest.socket.send({ t: "agent-cmd", cmd: "kill", agentId: "Shared-Scout" });
+		// Frames are answered in order, so the transcript reply is a barrier past the kill.
+		guest.socket.send({ t: "fetch-transcript", reqId: 1, agentId: "Shared-Scout", fromByte: 0 });
+		const beforeBarrier: CollabFrame[] = [];
+		let reply: CollabFrame;
+		do {
+			reply = await guest.nextFrame();
+			beforeBarrier.push(reply);
+		} while (reply.t !== "transcript");
+
+		expect(registry.get("Shared-Scout")).toBeDefined();
+		expect(beforeBarrier).toContainEqual(
+			expect.objectContaining({ t: "error", message: "agent Shared-Scout: still settling; cancellation is pending" }),
+		);
+	});
+});

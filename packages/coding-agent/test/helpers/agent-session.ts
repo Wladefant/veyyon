@@ -271,6 +271,7 @@ export function createMockSessionHandle(
 		// prompt, so the suite that owns that contract asserts both the payloads and the ordering.
 		sendCustomMessage: vi.fn(async () => {}),
 		deliverIrcMessage: async () => "woken",
+		fenceTurnsForCancellation: () => {},
 		abort: async () => {
 			abortCount += 1;
 			options.onAbort?.({ emit });

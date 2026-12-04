@@ -642,7 +642,8 @@ class SessionStartup {
 		const ref = this.#registration;
 		if (!ref || this.#agentRegistry.get(ref.id) !== ref || ref.status === "parked") return;
 		if (this.#session && AgentLifecycleManager.global().isParking(this.#session)) return;
-		this.#agentRegistry.unregister(ref.id);
+		// The inline run owns its registry ref until abort settlement.
+		if (!ref.abortSettling) this.#agentRegistry.unregister(ref.id);
 		if (this.#isSpawned) this.#scopedAsyncJobManager?.markOwnerDisposed(ref.id);
 	}
 

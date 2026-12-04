@@ -690,8 +690,17 @@ export class CollabHost {
 				break;
 			}
 			case "kill": {
+				const ref = AgentRegistry.global().get(agentId);
+				// A held disposal has detached its session but still owns the slot and can still write.
+				// Releasing it now would unregister it mid-settle, so refuse as the other stop paths do.
+				if (ref?.abortSettling) {
+					this.#sendTo(
+						{ t: "error", message: `agent ${agentId}: still settling; cancellation is pending` },
+						fromPeer,
+					);
+					return;
+				}
 				const kill = async () => {
-					const ref = AgentRegistry.global().get(agentId);
 					if (ref && ref.status === "running" && ref.session) {
 						await ref.session.abort({ reason: USER_INTERRUPT_LABEL });
 					}

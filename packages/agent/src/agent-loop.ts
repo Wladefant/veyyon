@@ -978,12 +978,13 @@ async function runTurn(run: LoopRun, state: LoopState): Promise<boolean> {
 
 	const toolResults = await settleTurnToolCalls(run, state, message);
 	await emitTurnEnd(run.stream, run.context, message, toolResults, run.config, run.signal, {
-		willContinue: state.hasMoreToolCalls && !isDeadlineExceeded(run.config.deadline),
+		willContinue: state.hasMoreToolCalls && !run.signal?.aborted && !isDeadlineExceeded(run.config.deadline),
 	});
-	if (state.endsRun) {
+	if (state.endsRun || run.signal?.reason === TERMINAL_TOOL_RESULT_ABORT_REASON) {
 		endAgentStream(run.stream, run.newMessages, run.telemetry, run.stepCounter.count);
 		return true;
 	}
+	if (run.signal?.aborted) return endAbortedRun(run);
 	if (endIfDeadlinePassed(run)) return true;
 	state.pendingMessages = await nextTurnMessages(run, state.hasMoreToolCalls);
 	return false;
@@ -1002,20 +1003,25 @@ async function parkWhilePaused(run: LoopRun): Promise<boolean> {
 		return false;
 	} catch (err) {
 		if (!isAbortError(err) && !run.signal?.aborted) throw err;
-		const message = emitAbortedAssistantMessage(
-			null,
-			false,
-			EMPTY_STRING_SET,
-			run.context,
-			run.config,
-			run.stream,
-			run.signal,
-		);
-		run.newMessages.push(message);
-		await emitTurnEnd(run.stream, run.context, message, [], run.config, run.signal, { willContinue: false });
-		endAgentStream(run.stream, run.newMessages, run.telemetry, run.stepCounter.count);
-		return true;
+		return endAbortedRun(run);
 	}
+}
+
+/** Close an aborted boundary without sending another model request. */
+async function endAbortedRun(run: LoopRun): Promise<true> {
+	const message = emitAbortedAssistantMessage(
+		null,
+		false,
+		EMPTY_STRING_SET,
+		run.context,
+		run.config,
+		run.stream,
+		run.signal,
+	);
+	run.newMessages.push(message);
+	await emitTurnEnd(run.stream, run.context, message, [], run.config, run.signal, { willContinue: false });
+	endAgentStream(run.stream, run.newMessages, run.telemetry, run.stepCounter.count);
+	return true;
 }
 
 /**
@@ -1198,12 +1204,7 @@ async function settleTurnToolCalls(
 ): Promise<ToolResultMessage[]> {
 	const toolCalls = unansweredToolCalls(message, run.context.messages);
 	const toolResults: ToolResultMessage[] = [];
-	let hasMoreToolCalls = await dispatchTurnToolCalls(run, state, message, toolCalls, toolResults);
-	// A tool hook may mark its completed result as terminal (e.g. agent yield).
-	// Stop before the next provider call without changing external/user abort semantics.
-	if (run.signal?.reason === TERMINAL_TOOL_RESULT_ABORT_REASON) {
-		hasMoreToolCalls = false;
-	}
+	const hasMoreToolCalls = await dispatchTurnToolCalls(run, state, message, toolCalls, toolResults);
 	state.hasMoreToolCalls = continuesPausedTurn(state, message, toolCalls.length, hasMoreToolCalls);
 	return toolResults;
 }

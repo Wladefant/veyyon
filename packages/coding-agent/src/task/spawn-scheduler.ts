@@ -88,6 +88,7 @@ function observeInlineQueue(call: SpawnCall, unfinished: number): InlineQueueObs
 interface MergedInlinePayloads {
 	contentParts: string[];
 	results: SingleResult[];
+	pendingCancellations?: string[];
 	usage?: Usage;
 	outputPaths?: string[];
 	projectAgentsDir: string | null;
@@ -186,6 +187,7 @@ function mergeInlinePayloads(
 	payloads: (AgentToolResult<TaskToolDetails> | undefined)[],
 ): MergedInlinePayloads {
 	const results: SingleResult[] = [];
+	let pendingCancellations: string[] | undefined;
 	const contentParts: string[] = [];
 	const outputPaths: string[] = [];
 	const usageTotals = emptyUsage();
@@ -202,12 +204,14 @@ function mergeInlinePayloads(
 			continue;
 		}
 		projectAgentsDir ??= payload.details?.projectAgentsDir ?? null;
+		const pending = payload.details?.pendingCancellations;
+		if (pending?.length) (pendingCancellations ??= []).push(...pending);
 		const spawnResults = payload.details?.results;
 		// The batch summary classifies child outcomes, including cancellation. A refusal
 		// has no child results to classify, so preserve its error flag separately.
 		if (payload.isError === true && !spawnResults?.length) hasError = true;
 		const text = payload.content.find(part => part.type === "text")?.text;
-		if (text) contentParts.push(text);
+		if (text && !pending?.length) contentParts.push(text);
 		if (spawnResults) {
 			hasUsage = appendSpawnResults(results, usageTotals, outputPaths, spawnResults, index) || hasUsage;
 		}
@@ -215,6 +219,7 @@ function mergeInlinePayloads(
 	return {
 		contentParts,
 		results,
+		pendingCancellations,
 		usage: hasUsage ? usageTotals : undefined,
 		outputPaths: outputPaths.length > 0 ? outputPaths : undefined,
 		projectAgentsDir,
@@ -246,6 +251,10 @@ function appendSpawnResults(
 	return hasUsage;
 }
 
+function describePendingCancellation(ids: readonly string[]): string {
+	return `Cancellation pending for ${ids.join(", ")}. Wait for settlement before starting a successor.`;
+}
+
 /** An inline batch's headline and whether it failed. A cancelled child is not a failure: see `AgentBatchSummary.isError`. */
 interface InlineSummary {
 	headline: string | undefined;
@@ -261,7 +270,12 @@ interface InlineSummary {
 function summarizeInline(merged: MergedInlinePayloads): InlineSummary {
 	const summary = summarizeAgentBatch(merged.results);
 	summary.cancelled += merged.cancelledBeforeStart;
-	return { headline: describeAgentBatch(summary), isError: summary.isError || merged.hasError };
+	const pending = merged.pendingCancellations;
+	const settled = describeAgentBatch(summary);
+	const headline = pending
+		? [describePendingCancellation(pending), settled].filter(Boolean).join(" ")
+		: settled;
+	return { headline, isError: summary.isError || merged.hasError };
 }
 
 /** Copy a finished job's result onto its progress row. Returns whether the spawn failed. */
@@ -293,6 +307,7 @@ function settleInlineProgress(
 		const spawn = inline[position];
 		const result = merged.results.find(r => r.id === spawn.agentId);
 		if (!result) {
+			if (payloads[position]?.details?.pendingCancellations?.length) continue;
 			spawn.progress.status = payloads[position] ? "failed" : "aborted";
 			continue;
 		}
@@ -373,6 +388,7 @@ class BackgroundBatch {
 		return {
 			projectAgentsDir: inline?.projectAgentsDir ?? null,
 			results: inline ? inline.results.slice() : [],
+			pendingCancellations: inline?.pendingCancellations,
 			totalDurationMs: Date.now() - this.#startedAt,
 			usage: inline?.usage,
 			outputPaths: inline?.outputPaths,
@@ -519,6 +535,7 @@ export class SpawnScheduler {
 			details: {
 				projectAgentsDir: merged.projectAgentsDir,
 				results: merged.results,
+				pendingCancellations: merged.pendingCancellations,
 				totalDurationMs: Date.now() - startTime,
 				usage: merged.usage,
 				outputPaths: merged.outputPaths,
@@ -578,27 +595,58 @@ export class SpawnScheduler {
 					reportQueue(1, 0);
 				}
 			: undefined;
+		const semaphore = this.#semaphore();
 		try {
 			try {
-				await this.#semaphore().acquire(request.signal, request.params.priority, onQueued);
+				await semaphore.acquire(request.signal, request.params.priority, onQueued);
 			} catch (error) {
 				logPermitWait(request.toolCallId, request.index, false, "cancelled", performance.now() - invokedAt);
 				throw error;
 			}
 			const acquiredAt = performance.now();
-			try {
-				logPermitWait(request.toolCallId, request.index, false, "admitted", acquiredAt - invokedAt);
-				if (queued) {
-					queued = false;
-					reportQueue?.(-1, 0);
+			// A receipt can release the top-level caller, but must not end a tool call inside
+			// a child: its ancestor's cancellation fence waits for that tool call to settle.
+			const pending =
+				(this.#session.taskDepth ?? 0) === 0
+					? Promise.withResolvers<AgentToolResult<TaskToolDetails>>()
+					: undefined;
+			let receiptReturned = false;
+			const run = (async () => {
+				try {
+					logPermitWait(request.toolCallId, request.index, false, "admitted", acquiredAt - invokedAt);
+					if (queued) {
+						queued = false;
+						reportQueue?.(-1, 0);
+					}
+					return await runSpawn(this.#session, this.#parentApprovalBypassed, {
+						...request,
+						launchTiming: { invokedAt, acquiredAt },
+						onUpdate: request.onUpdate
+							? update => {
+									if (!receiptReturned) request.onUpdate?.(update);
+								}
+							: undefined,
+						onCancellationPending: id => {
+							if (!pending) return;
+							receiptReturned = true;
+							pending.resolve({
+								content: [{ type: "text", text: describePendingCancellation([id]) }],
+								details: {
+									projectAgentsDir: null,
+									results: [],
+									pendingCancellations: [id],
+									totalDurationMs: performance.now() - invokedAt,
+								},
+							});
+						},
+					});
+				} finally {
+					// The receipt only ends the caller's wait. The run still owns the acquired permit.
+					semaphore.resize(this.#session.settings.get("agent.maxConcurrency"));
+					semaphore.release();
 				}
-				return await runSpawn(this.#session, this.#parentApprovalBypassed, {
-					...request,
-					launchTiming: { invokedAt, acquiredAt },
-				});
-			} finally {
-				this.#release();
-			}
+			})();
+			return await (pending ? Promise.race([run, pending.promise]) : run);
 		} finally {
 			reportQueue?.(queued ? -1 : 0, -1);
 		}

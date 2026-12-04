@@ -230,6 +230,8 @@ export interface RunMonitorArgs {
 	completeImpl?: SideCompleteImpl;
 	modelOverride?: string | string[];
 	signal?: AbortSignal;
+	/** Initial native inline calls can return a receipt without ending the run. */
+	trackCallerCancellation?: boolean;
 	onProgress?: (progress: AgentProgress) => void;
 	eventBus?: EventBus;
 	parentToolCallId?: string;
@@ -316,6 +318,7 @@ export interface AgentRunMonitor {
 	readonly accumulatedUsage: Usage;
 	hasUsage(): boolean;
 	yieldCalled(): boolean;
+	terminalYieldCalled(): boolean;
 	runtimeLimitExceeded(): boolean;
 	budgetStopRequested(): boolean;
 	waitForBudgetStop(): Promise<void>;
@@ -326,10 +329,12 @@ export interface AgentRunMonitor {
 	beginSessionInitialization(): void;
 	abortActiveSession(): Promise<void>;
 	waitForActiveSessionAbort(): Promise<void>;
+	drainingCallerCancellation(): boolean;
+	waitForActiveSessionIdle(): Promise<void>;
 	resolveSignalAbortReason(): string;
 	resolveAbortReasonText(): string;
 	setActiveSession(session: AgentSession | null): void;
-	takeActiveSession(): AgentSession | null;
+	getActiveSession(): AgentSession | null;
 	attach(session: AgentSession): () => void;
 	captureSalvage(session: AgentSession): void;
 	lastAssistantSalvageText(): string | undefined;
@@ -450,6 +455,8 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 	let lastAssistantSalvageText: string | undefined;
 	let activeSessionAbortPromise: Promise<void> | undefined;
 	let abortCleanupSettled = false;
+	let drainingCallerCancellation = false;
+	let terminalYieldCalled = false;
 
 	// Expand the child's own shorthand at the RETURN boundary before its raw
 	// assistant text becomes the parent's tool result. See `expandAgentReturn`
@@ -485,7 +492,17 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 		if (activeSessionAbortPromise) await activeSessionAbortPromise;
 	};
 
+	const markAbortSettling = (settling: boolean): void => {
+		const ref = AgentRegistry.global().get(id);
+		if (ref) ref.abortSettling = settling;
+	};
 	const requestAbort = (reason: AbortReason) => {
+		if (resolved) return;
+		if (reason === "signal" && args.trackCallerCancellation) {
+			drainingCallerCancellation = true;
+			markAbortSettling(true);
+			activeSession?.fenceTurnsForCancellation();
+		}
 		if (reason === "timeout") {
 			runtimeLimitExceeded = true;
 		}
@@ -498,7 +515,6 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 			}
 			return;
 		}
-		if (resolved) return;
 		abortSent = true;
 		abortReason = reason;
 		if (reason === "stalled") stalledToolNames = [...new Set(activeToolNames.values())];
@@ -604,14 +620,10 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 	};
 
 	// Handle abort signal
-	if (signal) {
-		signal.addEventListener(
-			"abort",
-			() => {
-				if (!resolved) requestAbort("signal");
-			},
-			{ once: true, signal: listenerSignal },
-		);
+	if (signal?.aborted) {
+		requestAbort("signal");
+	} else {
+		signal?.addEventListener("abort", () => requestAbort("signal"), { once: true, signal: listenerSignal });
 	}
 
 	// Wall-clock hard limit. Defense-in-depth for the case where a provider stream
@@ -637,7 +649,7 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 		const armRuntimeLimit = (delayMs: number) => {
 			runtimeTimeoutId = setTimeout(
 				() => {
-					if (resolved) return;
+					if (resolved || drainingCallerCancellation) return;
 					const now = Date.now();
 					const openSince = registry.pendingApprovalSince(id);
 					// Closed waits plus the one still open, if the child is blocked right
@@ -961,7 +973,10 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 		const data = handler.extractData?.(toolEvent);
 		if (data !== undefined) recordExtractedToolData(event.toolName, data);
 		if (event.toolName === YIELD_TOOL_NAME) yieldCallPending = false;
-		if (handler.shouldTerminate?.(toolEvent)) requestAbort("terminate");
+		if (handler.shouldTerminate?.(toolEvent)) {
+			if (event.toolName === YIELD_TOOL_NAME && data !== undefined) terminalYieldCalled = true;
+			requestAbort("terminate");
+		}
 	};
 
 	/**
@@ -1354,6 +1369,7 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 		accumulatedUsage,
 		hasUsage: () => hasUsage,
 		yieldCalled: () => yieldCalled,
+		terminalYieldCalled: () => terminalYieldCalled,
 		runtimeLimitExceeded: () => runtimeLimitExceeded,
 		hasExplicitAbortReason: () =>
 			abortReason === "signal" ||
@@ -1377,21 +1393,29 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 		requestAbort,
 		abortActiveSession,
 		waitForActiveSessionAbort,
+		drainingCallerCancellation: () => drainingCallerCancellation,
+		waitForActiveSessionIdle: async () => {
+			try {
+				await activeSession?.waitForIdle();
+			} catch (error) {
+				abortCleanupSettled = false;
+				logger.debug("Cancelled agent session did not confirm idle", { error: errorMessage(error) });
+			}
+		},
 		resolveSignalAbortReason,
 		resolveAbortReasonText,
 		setActiveSession: session => {
 			if (session !== activeSession) clearWaitHints();
 			activeSession = session;
-			if (session && !resolved && !abortSignal.aborted) {
+			if (session && drainingCallerCancellation) {
+				markAbortSettling(true);
+				session.fenceTurnsForCancellation();
+				void abortActiveSession();
+			} else if (session && !resolved && !abortSignal.aborted) {
 				armPhaseWatchdog();
 			}
 		},
-		takeActiveSession: () => {
-			clearWaitHints();
-			const session = activeSession;
-			activeSession = null;
-			return session;
-		},
+		getActiveSession: () => activeSession,
 		attach,
 		captureSalvage,
 		beginSessionInitialization,
@@ -1406,6 +1430,8 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 			clearTimeout(watchdogTimer);
 			watchdogTimer = undefined;
 			resolved = true;
+			activeSession = null;
+			if (drainingCallerCancellation) markAbortSettling(false);
 			clearWaitHints();
 			listenerController.abort();
 			if (runtimeTimeoutId !== undefined) {

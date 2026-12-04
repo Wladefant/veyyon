@@ -51,7 +51,7 @@ import type { MnemopiSessionState } from "../memory/mnemopi/state";
 import { scopeOfAgent, sessionWorkerAccess } from "../native-control/telegram-control-bridge";
 import { agentPrompts } from "../prompts/agent/rows";
 import { AgentLifecycleManager, syncStatusWithTurns } from "../registry/agent-lifecycle";
-import { AgentRegistry, type AgentTerminalOutcome } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, type AgentTerminalOutcome } from "../registry/agent-registry";
 import { createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import { discoverAuthStorage } from "../session/auth-broker-config";
@@ -337,6 +337,8 @@ export interface ExecutorOptions {
 	maxRuntimeMs?: number;
 	enableLsp?: boolean;
 	signal?: AbortSignal;
+	/** Allows a native inline caller to stop waiting without releasing the child. */
+	onCancellationPending?: (id: string) => void;
 	onProgress?: (progress: AgentProgress) => void;
 	/**
 	 * Monotonic marks (ms, `performance.now()`) immediately before and after permit admission.
@@ -1116,6 +1118,7 @@ interface FinalizeRunArgs {
 	detached?: boolean;
 	sessionFile?: string;
 	startTime: number;
+	retainedAbort?: { ref: AgentRef; options: ExecutorOptions };
 }
 
 /**
@@ -1343,6 +1346,14 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		maxLines: MAX_OUTPUT_LINES,
 	});
 	const { outputPath, outputMeta } = await writeOutputArtifact(args.artifactsDir, id, rawOutput, totalLines);
+	if (args.retainedAbort) {
+		// Disposal and artifact output can both yield to the caller's abort.
+		// Stop listening only after checking for that last cancellation.
+		if (monitor.drainingCallerCancellation()) {
+			await settleActiveSessionAbort(monitor, args.retainedAbort.options);
+		}
+		monitor.finish();
+	}
 
 	// The one place the run's outcome is decided. The yield payload is settled by now, which is why
 	// the call happens here and not in the turn loop: `hasYield` is the fact every abort rule turns on.
@@ -1352,7 +1363,8 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		abortReason: finalAbortReason,
 	} = resolveRunVerdict({
 		exitCodeAfterFinalize: finalized.exitCode,
-		hasYield,
+		// Incremental sections are useful output, not proof that the cancelled child finished.
+		hasYield: hasYield && (!monitor.drainingCallerCancellation() || monitor.terminalYieldCalled()),
 		abortedViaYield,
 		yieldAbortReason,
 		runtimeLimitExceeded: monitor.runtimeLimitExceeded(),
@@ -1377,7 +1389,12 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 					? "completed"
 					: "failed";
 	progress.status = wasAborted ? "aborted" : exitCode === 0 ? "completed" : "failed";
-	AgentRegistry.global().recordTerminalOutcome(id, terminalOutcome, finalAbortReason ?? (stderr || undefined));
+	const registry = AgentRegistry.global();
+	if (args.retainedAbort && registry.get(id) === args.retainedAbort.ref) {
+		args.retainedAbort.ref.abortSettling = false;
+		registry.setStatus(id, "aborted");
+	}
+	registry.recordTerminalOutcome(id, terminalOutcome, finalAbortReason ?? (stderr || undefined));
 	monitor.scheduleProgress(true);
 
 	// Emit lifecycle end event after finalization so yield status is reflected
@@ -1517,7 +1534,9 @@ export async function finalizeSubagentLifecycle(args: {
 	 */
 	signOff?: string;
 	reviveSession: (() => Promise<AgentSession>) | null;
-}): Promise<void> {
+	/** The inline executor owns this ref until it publishes the terminal result. */
+	retainAbortedRef?: boolean;
+}): Promise<AgentRef | undefined> {
 	const registry = AgentRegistry.global();
 	const disposeSession = async (): Promise<void> => {
 		// scopedTimeoutSignal clears the 5s cleanup deadline the moment dispose()
@@ -1539,17 +1558,15 @@ export async function finalizeSubagentLifecycle(args: {
 	const resumableAbort =
 		args.abortKind === "budget" && args.keepAlive && !args.isolated && args.reviveSession !== null;
 	if (args.aborted && !resumableAbort) {
-		registry.setStatus(args.id, "aborted");
+		const ref = registry.get(args.id);
+		if (ref && args.retainAbortedRef) {
+			ref.abortSettling = true;
+		} else {
+			registry.setStatus(args.id, "aborted");
+		}
 		await disposeSession();
-		// `AgentRef.session` is null exactly when parked or aborted, and until this
-		// call it was not: the flip to "aborted" left the disposing session hanging off
-		// the ref, and `ensureLive` returns `ref.session` whenever it is set, so a wake
-		// arriving inside the dispose window was handed a session being torn down. The
-		// sdk's dispose wrapper unregisters any ref that is not parked, so this ref is
-		// usually gone a moment later and needs no close budget of its own, but "usually
-		// gone" is not the invariant the field documents.
-		registry.detachSession(args.id);
-		return;
+		if (registry.get(args.id) === ref) registry.detachSession(args.id);
+		return args.retainAbortedRef ? ref : undefined;
 	}
 
 	if (!args.keepAlive) {
@@ -1729,7 +1746,7 @@ export async function runSubagentFollowUpTurn(options: FollowUpTurnOptions): Pro
 		} finally {
 			await settleActiveSessionAbort(monitor);
 			unsubscribe();
-			const active = monitor.takeActiveSession();
+			const active = monitor.getActiveSession();
 			if (active) monitor.captureSalvage(active);
 			monitor.finish();
 			// The waiting flag describes the agent's LATEST word, not its first. A follow-up
@@ -2493,40 +2510,57 @@ interface RunRelease {
 }
 
 /**
- * Wait, at most 5s, for an in-flight session abort to settle. A timeout or error leaves the teardown
- * that follows to proceed best-effort.
+ * Bound ordinary abort cleanup. For a cancelled inline caller, the same deadline only bounds
+ * the caller's wait: the run keeps ownership until abort and session idle have both settled.
  */
-async function settleActiveSessionAbort(monitor: AgentRunMonitor): Promise<boolean> {
+async function settleActiveSessionAbort(
+	monitor: AgentRunMonitor,
+	options?: ExecutorOptions,
+): Promise<"settled" | "timed-out" | "caller-drained"> {
 	const { signal, cancel } = scopedTimeoutSignal(5000);
 	try {
-		await untilAborted(signal, () => monitor.waitForActiveSessionAbort());
-		return monitor.abortCleanupSettled();
-	} catch {
-		return false;
+		try {
+			await untilAborted(signal, () => monitor.waitForActiveSessionAbort());
+		} catch {
+			// A caller can cancel while an ordinary abort is already being drained.
+		}
+		if (monitor.drainingCallerCancellation()) {
+			const settlement = monitor.waitForActiveSessionAbort().then(() => monitor.waitForActiveSessionIdle());
+			try {
+				await untilAborted(signal, () => settlement);
+			} catch {
+				if (options) options.onCancellationPending?.(options.id);
+				await settlement;
+			}
+			return "caller-drained";
+		}
+		return signal.aborted ? "timed-out" : "settled";
 	} finally {
 		cancel();
 	}
 }
 
 /**
- * Tear down a finished run: wait (bounded) for the session abort to settle, detach the monitor, and
- * settle the session's registry lifecycle.
+ * Tear down a finished run after the applicable abort settlement boundary.
  */
-async function releaseRunSession(release: RunRelease): Promise<void> {
+async function releaseRunSession(release: RunRelease): Promise<AgentRef | undefined> {
 	const { options, monitor } = release;
-	await settleActiveSessionAbort(monitor);
+	let abortSettlement = await settleActiveSessionAbort(monitor, options);
+	if (abortSettlement !== "caller-drained" && monitor.drainingCallerCancellation()) {
+		abortSettlement = await settleActiveSessionAbort(monitor, options);
+	}
 	try {
 		release.unsubscribe?.();
 	} catch {
 		// Ignore unsubscribe errors
 	}
-	const session = monitor.takeActiveSession();
+	const session = monitor.getActiveSession();
 	if (!session) return;
 	monitor.captureSalvage(session);
-	await finalizeSubagentLifecycle({
+	const retainedAbortRef = await finalizeSubagentLifecycle({
 		id: options.id,
 		session,
-		aborted: release.turnAborted,
+		aborted: release.turnAborted || monitor.drainingCallerCancellation(),
 		abortKind: monitor.abortKind(),
 		keepAlive: options.keepAlive !== false,
 		isolated: options.worktree !== undefined,
@@ -2536,7 +2570,12 @@ async function releaseRunSession(release: RunRelease): Promise<void> {
 		// rather than every assistant message it produced.
 		signOff: agentSignOffText(monitor),
 		reviveSession: release.reviveSession,
+		retainAbortedRef: options.onCancellationPending !== undefined,
 	});
+	if (!retainedAbortRef && abortSettlement !== "caller-drained" && monitor.drainingCallerCancellation()) {
+		await settleActiveSessionAbort(monitor, options);
+	}
+	return retainedAbortRef;
 }
 
 function elapsedMs(from: number | undefined, to: number | undefined): number | undefined {
@@ -2573,7 +2612,7 @@ async function driveChildRun(
 	startTime: number,
 	perfStartedAt: number,
 	lifecycle: Pick<RunRelease, "agentIdleTtlMs" | "prune">,
-): Promise<DriveOutcome & { durationMs: number }> {
+): Promise<DriveOutcome & { durationMs: number; retainedAbortRef?: AgentRef }> {
 	const { options, monitor } = ctx;
 	let abortSignal = monitor.abortSignal;
 	let driveStarted = false;
@@ -2581,6 +2620,7 @@ async function driveChildRun(
 	let outcome: DriveOutcome = { turnCutShort: false, turnAborted: false };
 	let unsubscribe: (() => void) | undefined;
 	let reviveSession: (() => Promise<AgentSession>) | null = null;
+	let retainedAbortRef: AgentRef | undefined;
 	try {
 		const opened = await openChildSession(ctx);
 		reviveSession = opened.reviveSession;
@@ -2599,7 +2639,7 @@ async function driveChildRun(
 		options.onStartupPhase?.("ready");
 		outcome = await driveSessionToYield(opened.session, monitor, options.task, options.outputSchema);
 		if (monitor.abortKind() === "stalled") {
-			if ((await settleActiveSessionAbort(monitor)) && monitor.prepareStallRecovery()) {
+			if ((await settleActiveSessionAbort(monitor, options)) === "settled" && monitor.prepareStallRecovery()) {
 				unsubscribe();
 				abortSignal = monitor.abortSignal;
 				unsubscribe = monitor.attach(opened.session);
@@ -2624,7 +2664,7 @@ async function driveChildRun(
 	} finally {
 		outcome = withSetupAbort(outcome, monitor, driveStarted ? undefined : ctx.setupPhase);
 		sessionAbortController.abort();
-		await releaseRunSession({
+		retainedAbortRef = await releaseRunSession({
 			options,
 			monitor,
 			unsubscribe,
@@ -2634,7 +2674,7 @@ async function driveChildRun(
 		});
 	}
 	logLaunchTiming(options, perfStartedAt, ctx.marks);
-	return { ...outcome, durationMs: Date.now() - startTime };
+	return { ...outcome, durationMs: Date.now() - startTime, retainedAbortRef };
 }
 
 /**
@@ -2686,6 +2726,7 @@ export async function runSubprocess(spawnOptions: ExecutorOptions): Promise<Sing
 	} catch (error) {
 		return startupFailedBeforeMonitor(options, error, startTime);
 	}
+	let retainedAbortRef: AgentRef | undefined;
 	try {
 		const monitor = createAgentRunMonitor({
 			index: options.index,
@@ -2701,6 +2742,7 @@ export async function runSubprocess(spawnOptions: ExecutorOptions): Promise<Sing
 			completeImpl: options.completeImpl,
 			modelOverride,
 			signal,
+			trackCallerCancellation: options.onCancellationPending !== undefined,
 			onProgress: options.onProgress,
 			eventBus: options.eventBus,
 			parentToolCallId: options.parentToolCallId,
@@ -2736,7 +2778,8 @@ export async function runSubprocess(spawnOptions: ExecutorOptions): Promise<Sing
 			perfStartedAt,
 			{ agentIdleTtlMs: resolveAgentIdleTtlMs(settings), prune: resolveAgentPruneBudget(settings) },
 		);
-		monitor.finish();
+		retainedAbortRef = done.retainedAbortRef;
+		if (!retainedAbortRef) monitor.finish();
 
 		return await finalizeRunResult({
 			monitor,
@@ -2755,8 +2798,11 @@ export async function runSubprocess(spawnOptions: ExecutorOptions): Promise<Sing
 			detached: options.detached,
 			sessionFile,
 			startTime,
+			retainedAbort: retainedAbortRef ? { ref: retainedAbortRef, options } : undefined,
 		});
 	} finally {
+		const registry = AgentRegistry.global();
+		if (retainedAbortRef && registry.get(id) === retainedAbortRef) registry.unregister(id);
 		releaseLane();
 	}
 }

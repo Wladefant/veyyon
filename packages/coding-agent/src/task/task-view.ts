@@ -980,6 +980,9 @@ function appendSettlement(
 	if (!aborted && result.exitCode === 0) {
 		if (result.patchPath) rows.push(detailRow(place, [span(`Patch: ${result.patchPath}`, "dim")]));
 		else if (result.branchName) rows.push(detailRow(place, [span(`Branch: ${result.branchName}`, "dim")]));
+		for (const patchPath of result.nestedPatchPaths ?? []) {
+			rows.push(detailRow(place, [span(`Nested patch: ${patchPath}`, "dim")]));
+		}
 	}
 	// A set error never classifies as completed, and an abort's reason is already drawn under its row.
 	if (result.error && (!aborted || result.error !== result.abortReason)) {
@@ -1114,15 +1117,39 @@ function appendNestedCall(
 		appendSiblings(rows, visible, ordered.length, depth, (result, place) =>
 			appendResult(rows, result, place, card, seen, nestedDepth),
 		);
-		return;
+	} else {
+		const inflight = excludePendingProgress(details.progress ?? [], details.pendingCancellations);
+		if (frozen !== undefined && inflight.length > 0) {
+			const ordered = orderProgressForDisplay(inflight);
+			const visible = card.expanded ? ordered : ordered.slice(Math.max(0, ordered.length - COLLAPSED_AGENT_LIMIT));
+			appendSiblings(rows, visible, ordered.length, depth, (progress, place) =>
+				appendProgress(rows, progress, place, card, frozen, seen, nestedDepth),
+			);
+		}
 	}
-	const inflight = details.progress;
-	if (frozen === undefined || !inflight || inflight.length === 0) return;
-	const ordered = orderProgressForDisplay(inflight);
-	const visible = card.expanded ? ordered : ordered.slice(Math.max(0, ordered.length - COLLAPSED_AGENT_LIMIT));
-	appendSiblings(rows, visible, ordered.length, depth, (progress, place) =>
-		appendProgress(rows, progress, place, card, frozen, seen, nestedDepth),
+	if (details.pendingCancellations?.length) {
+		rows.push(...pendingCancellationRows(details.pendingCancellations, depth));
+	}
+}
+
+/** Receipt rows for cancellation requests whose child settlement has not arrived yet. */
+function pendingCancellationRows(ids: readonly string[], depth: number): TaskRow[] {
+	return ids.map((id, index) =>
+		openRow({ depth, last: index === ids.length - 1 }, [
+			span("Cancellation requested for ", "warning"),
+			span(formatTaskId(id), "warning", true),
+			span(" (awaiting settlement)", "dim"),
+		]),
 	);
+}
+
+function excludePendingProgress(
+	progress: readonly AgentProgress[],
+	pending?: readonly string[],
+): readonly AgentProgress[] {
+	if (!pending?.length) return progress;
+	const pendingIds = new Set(pending);
+	return progress.filter(agent => !pendingIds.has(agent.id));
 }
 
 /** The visible agents of a nested call as sibling nodes, closed by a count of the ones folded away. */
@@ -1213,14 +1240,25 @@ function renderResult(result: TaskViewResult, context: ToolViewContext, rawArgs?
 	const settled = details.results !== undefined && details.results.length > 0;
 	const tally = tallyResults(settled ? details.results : []);
 	const refused = details.warning !== undefined;
-	const state = cardState(context.partial === true, refused, tally.counts);
-	// The header's fact is the spawn count alone; each row carries its own agent badge, so a joined
-	// list of types here would repeat them. Before anything spawns it falls back to the call's type.
-	const agentCount = settled ? details.results.length : (details.progress?.length ?? 0);
-	const headerRow = header(state, agentCount > 0 ? formatCount("agent", agentCount) : agentHeaderLabel(args));
+	const pending = details.pendingCancellations ?? [];
+	const state = cardState(context.partial === true, refused, tally.counts, pending.length > 0);
+	// Each row carries its own agent badge. Before a spawn appears, use the call's type.
+	const progress = excludePendingProgress(details.progress ?? [], pending);
+	let agentCount = progress.length || (details.results?.length ?? 0);
+	if (pending.length) {
+		const ids = new Set(pending);
+		for (const agent of progress) ids.add(agent.id);
+		for (const result of details.results ?? []) ids.add(result.id);
+		agentCount = ids.size;
+	}
+	const headerRow = header(
+		state,
+		agentCount > 0 ? formatCount("agent", agentCount) : agentHeaderLabel(args),
+		pending.length > 0 ? "Cancellation pending" : undefined,
+	);
 	const rows = settled
-		? settledAgentRows(details, card, frozen, tally)
-		: liveAgentRows(details.progress ?? [], card, frozen);
+		? settledAgentRows(details, card, frozen, tally, progress)
+		: liveAgentRows(progress, card, frozen, pending);
 	const sections: ViewSection[] = [];
 	appendMarkdownBriefSections(sections, args);
 	if (rows.length === 0) {
@@ -1268,19 +1306,29 @@ function tallyResults(results: readonly SingleResult[]): ResultTally {
 	return { counts, requests };
 }
 
-/** The card's state: running while partial, then a refused spawn, a failed agent, a failed merge, else success. */
-function cardState(partial: boolean, refused: boolean, counts: Record<AgentOutcomeKind, number>): ViewStatus {
+/** Pending cancellations are not successes, even when other children completed. */
+function cardState(
+	partial: boolean,
+	refused: boolean,
+	counts: Record<AgentOutcomeKind, number>,
+	cancellationPending: boolean,
+): ViewStatus {
 	if (partial) return "running";
 	if (refused) return "warning";
 	if (counts.aborted > 0 || counts.failed > 0) return "error";
-	return counts["merge-failed"] > 0 ? "warning" : "success";
+	return cancellationPending || counts["merge-failed"] > 0 ? "warning" : "success";
 }
 
 /**
  * A call's live agents. Folding from the top keeps the live edge: finished rows sort first, so a
  * collapsed card stands one summary row in for them and keeps the agents still working.
  */
-function liveAgentRows(progress: readonly AgentProgress[], card: CardOptions, frozen: boolean): TaskRow[] {
+function liveAgentRows(
+	progress: readonly AgentProgress[],
+	card: CardOptions,
+	frozen: boolean,
+	pendingCancellations: readonly string[] = [],
+): TaskRow[] {
 	const ordered = orderProgressForDisplay(progress);
 	const visible = card.expanded ? ordered : ordered.slice(Math.max(0, ordered.length - COLLAPSED_AGENT_LIMIT));
 	const rows: TaskRow[] = [];
@@ -1288,6 +1336,7 @@ function liveAgentRows(progress: readonly AgentProgress[], card: CardOptions, fr
 		rows.push(openRow(TOP, hiddenProgressSpans(ordered.slice(0, ordered.length - visible.length))));
 	}
 	for (const agent of visible) appendProgress(rows, agent, TOP, card, frozen, undefined, 0);
+	rows.push(...pendingCancellationRows(pendingCancellations, 0));
 	return rows;
 }
 
@@ -1297,7 +1346,13 @@ function liveAgentRows(progress: readonly AgentProgress[], card: CardOptions, fr
  * A mixed call's async spawn never lands in `results`, since its payload arrives through a job, so
  * its row stays beside the finalized ones: live while it runs, settled once it lands.
  */
-function settledAgentRows(details: TaskToolDetails, card: CardOptions, frozen: boolean, tally: ResultTally): TaskRow[] {
+function settledAgentRows(
+	details: TaskToolDetails,
+	card: CardOptions,
+	frozen: boolean,
+	tally: ResultTally,
+	progress: readonly AgentProgress[],
+): TaskRow[] {
 	const ordered = orderResultsForDisplay(details.results);
 	const visible = card.expanded ? ordered : selectCollapsedResults(ordered);
 	const rows: TaskRow[] = [];
@@ -1305,12 +1360,13 @@ function settledAgentRows(details: TaskToolDetails, card: CardOptions, frozen: b
 	if (visible.length < ordered.length) {
 		rows.push(openRow(TOP, [span(formatMoreItems(ordered.length - visible.length, "agent"), "dim")]));
 	}
-	if (details.progress) {
+	if (progress.length > 0) {
 		const finished = new Set(details.results.map(result => result.id));
-		for (const agent of orderProgressForDisplay(details.progress.filter(entry => !finished.has(entry.id)))) {
+		for (const agent of orderProgressForDisplay(progress.filter(entry => !finished.has(entry.id)))) {
 			appendProgress(rows, agent, TOP, card, frozen, undefined, 0);
 		}
 	}
+	rows.push(...pendingCancellationRows(details.pendingCancellations ?? [], 0));
 	rows.push(openRow(TOP, totalsSpans(tally, details.totalDurationMs)));
 	return rows;
 }

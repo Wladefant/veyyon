@@ -659,6 +659,8 @@ export interface SalvageState {
 export interface TaskToolDetails {
 	projectAgentsDir: string | null;
 	results: SingleResult[];
+	/** Child IDs whose cancellation was requested but whose execution has not settled. */
+	pendingCancellations?: string[];
 	totalDurationMs: number;
 	/** Aggregated usage across all agents. */
 	usage?: Usage;

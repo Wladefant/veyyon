@@ -75,6 +75,7 @@ export interface SpawnRequest {
 	/** Monotonic marks bracketing the spawn semaphore wait; see `ExecutorOptions.invokedAt`. */
 	launchTiming?: { invokedAt: number; acquiredAt: number };
 	onStartupPhase?: ExecutorOptions["onStartupPhase"];
+	onCancellationPending?: ExecutorOptions["onCancellationPending"];
 }
 
 /** The isolation an isolated spawn runs in. */
@@ -660,6 +661,7 @@ async function runPreparedSpawn(
 		localProtocolOptions: spawn.localProtocolOptions,
 		signal: request.signal,
 		onStartupPhase: request.onStartupPhase,
+		onCancellationPending: spawn.isolation ? undefined : request.onCancellationPending,
 		onProgress: progress => {
 			// Shallow snapshot; recentTools is mutated in place by the executor, the rest is reassigned or
 			// immutable. A deep clone here cost O(extractedToolData) per progress event.
