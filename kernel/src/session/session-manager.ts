@@ -105,6 +105,7 @@ import { prepareEntryForPersistence } from "./session-persistence";
 import {
 	FileSessionStorage,
 	fileObjectIdentity,
+	JournalLockBusyError,
 	type JournalSnapshot,
 	MemorySessionStorage,
 	type PinnedSessionReader,
@@ -1527,7 +1528,7 @@ export class SessionManager {
 	 * yielding carries only the foreign lines the last atomic publish learned
 	 * about, which is all a synchronous path can do there.
 	 */
-	#rewriteSynchronously(): void {
+	#rewriteSynchronously(deferOnContention = false): void {
 		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
 		const sessionFile = this.#sessionFile;
 		const repairingFailedFork = this.#abortedForkLifecycleLinesByFile.has(sessionFile);
@@ -1589,6 +1590,10 @@ export class SessionManager {
 			try {
 				this.#storage.withJournalLockSync(sessionFile, runRewrite);
 			} catch (err) {
+				if (deferOnContention && err instanceof JournalLockBusyError) {
+					this.#publishInBackground();
+					return;
+				}
 				this.#noteDiskFailure(err);
 			}
 		} else {
@@ -1840,7 +1845,8 @@ export class SessionManager {
 		// Cold/divergent: not on disk yet, or in-memory entries diverged from the
 		// file → rewrite the whole file synchronously and keep going.
 		if (!this.#fileIsCurrent || this.#rewriteRequired) {
-			this.#rewriteSynchronously();
+			// A lock held in this process can advance only after this append returns.
+			this.#rewriteSynchronously(true);
 			return;
 		}
 
