@@ -979,7 +979,7 @@ async function runTurn(run: LoopRun, state: LoopState): Promise<boolean> {
 	await emitTurnEnd(run.stream, run.context, message, toolResults, run.config, run.signal, {
 		willContinue: state.hasMoreToolCalls && !run.signal?.aborted && !isDeadlineExceeded(run.config.deadline),
 	});
-	if (state.endsRun) {
+	if (state.endsRun || run.signal?.reason === TERMINAL_TOOL_RESULT_ABORT_REASON) {
 		endAgentStream(run.stream, run.newMessages, run.telemetry, run.stepCounter.count);
 		return true;
 	}
@@ -1203,12 +1203,7 @@ async function settleTurnToolCalls(
 ): Promise<ToolResultMessage[]> {
 	const toolCalls = unansweredToolCalls(message, run.context.messages);
 	const toolResults: ToolResultMessage[] = [];
-	let hasMoreToolCalls = await dispatchTurnToolCalls(run, state, message, toolCalls, toolResults);
-	// A tool hook may mark its completed result as terminal (e.g. agent yield).
-	// Stop before the next provider call without changing external/user abort semantics.
-	if (run.signal?.reason === TERMINAL_TOOL_RESULT_ABORT_REASON) {
-		hasMoreToolCalls = false;
-	}
+	const hasMoreToolCalls = await dispatchTurnToolCalls(run, state, message, toolCalls, toolResults);
 	state.hasMoreToolCalls = continuesPausedTurn(state, message, toolCalls.length, hasMoreToolCalls);
 	return toolResults;
 }

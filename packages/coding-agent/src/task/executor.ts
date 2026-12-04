@@ -2502,7 +2502,7 @@ interface RunRelease {
 async function settleActiveSessionAbort(
 	monitor: AgentRunMonitor,
 	options?: ExecutorOptions,
-): Promise<boolean> {
+): Promise<"settled" | "timed-out" | "caller-drained"> {
 	const { signal, cancel } = scopedTimeoutSignal(5000);
 	try {
 		try {
@@ -2518,9 +2518,9 @@ async function settleActiveSessionAbort(
 				if (options) options.onCancellationPending?.(options.id);
 				await settlement;
 			}
-			return true;
+			return "caller-drained";
 		}
-		return false;
+		return signal.aborted ? "timed-out" : "settled";
 	} finally {
 		cancel();
 	}
@@ -2531,9 +2531,9 @@ async function settleActiveSessionAbort(
  */
 async function releaseRunSession(release: RunRelease): Promise<void> {
 	const { options, monitor } = release;
-	let callerDrained = await settleActiveSessionAbort(monitor, options);
-	if (!callerDrained && monitor.drainingCallerCancellation()) {
-		callerDrained = await settleActiveSessionAbort(monitor, options);
+	let abortSettlement = await settleActiveSessionAbort(monitor, options);
+	if (abortSettlement !== "caller-drained" && monitor.drainingCallerCancellation()) {
+		abortSettlement = await settleActiveSessionAbort(monitor, options);
 	}
 	try {
 		release.unsubscribe?.();
@@ -2559,7 +2559,7 @@ async function releaseRunSession(release: RunRelease): Promise<void> {
 	});
 	// A caller can cancel after the bounded abort wait, while disposal is in progress.
 	// Keep the session reachable until that cancellation has also settled.
-	if (!callerDrained && monitor.drainingCallerCancellation()) {
+	if (abortSettlement !== "caller-drained" && monitor.drainingCallerCancellation()) {
 		await settleActiveSessionAbort(monitor, options);
 	}
 }
@@ -2624,7 +2624,7 @@ async function driveChildRun(
 		options.onStartupPhase?.("ready");
 		outcome = await driveSessionToYield(opened.session, monitor, options.task, options.outputSchema);
 		if (monitor.abortKind() === "stalled") {
-			if ((await settleActiveSessionAbort(monitor, options)) === true && monitor.prepareStallRecovery()) {
+			if ((await settleActiveSessionAbort(monitor, options)) === "settled" && monitor.prepareStallRecovery()) {
 				unsubscribe();
 				abortSignal = monitor.abortSignal;
 				unsubscribe = monitor.attach(opened.session);
