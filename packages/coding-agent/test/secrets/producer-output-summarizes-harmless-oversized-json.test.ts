@@ -77,6 +77,29 @@ describe("harmless structured records above the record cap keep a bounded summar
 		expect(guard.push(record.slice(0, 32_000)) + guard.push(record.slice(32_000)) + guard.finish()).toBe(out);
 	});
 
+	it("withholds an oversized standalone JSON string that contains a credential", () => {
+		const record = JSON.stringify(`token=${FAKE_GITHUB_TOKEN} ${"x".repeat(66_000)}`);
+		const guard = new ProducerOutputGuard();
+		const out = guard.sanitize(record);
+		expect(out).toBe(OVERSIZED_OUTPUT_RECORD);
+		expect(out).not.toContain(FAKE_GITHUB_TOKEN);
+
+		expect(guard.push(record.slice(0, 32_000))).toBe("");
+		expect(guard.push(record.slice(32_000))).toBe("");
+		expect(guard.finish()).toBe(OVERSIZED_OUTPUT_RECORD);
+	});
+
+	it("withholds an oversized JSON line before emitting the next stream record", () => {
+		const record = JSON.stringify({ log: `token=${FAKE_GITHUB_TOKEN} ${"x".repeat(66_000)}` });
+		const guard = new ProducerOutputGuard();
+		expect(guard.push(record.slice(0, 32_000))).toBe("");
+
+		const out = guard.push(`${record.slice(32_000)}\nnext diagnostic\n`);
+		expect(out).toBe(`${OVERSIZED_OUTPUT_RECORD}\nnext diagnostic\n`);
+		expect(out).not.toContain(FAKE_GITHUB_TOKEN);
+		expect(guard.finish()).toBe("");
+	});
+
 	it("withholds a chunked oversized record that contains a credential", () => {
 		const record = JSON.stringify({ log: `${"x".repeat(66_000)} token=${FAKE_GITHUB_TOKEN}` });
 		const guard = new ProducerOutputGuard();
