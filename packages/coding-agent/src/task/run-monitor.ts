@@ -492,10 +492,15 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 		if (activeSessionAbortPromise) await activeSessionAbortPromise;
 	};
 
+	const markAbortSettling = (settling: boolean): void => {
+		const ref = AgentRegistry.global().get(id);
+		if (ref) ref.abortSettling = settling;
+	};
 	const requestAbort = (reason: AbortReason) => {
 		if (resolved) return;
 		if (reason === "signal" && args.trackCallerCancellation) {
 			drainingCallerCancellation = true;
+			markAbortSettling(true);
 			activeSession?.fenceTurnsForCancellation();
 		}
 		if (reason === "timeout") {
@@ -1403,6 +1408,7 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 			if (session !== activeSession) clearWaitHints();
 			activeSession = session;
 			if (session && drainingCallerCancellation) {
+				markAbortSettling(true);
 				session.fenceTurnsForCancellation();
 				void abortActiveSession();
 			} else if (session && !resolved && !abortSignal.aborted) {
@@ -1425,6 +1431,7 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 			watchdogTimer = undefined;
 			resolved = true;
 			activeSession = null;
+			if (drainingCallerCancellation) markAbortSettling(false);
 			clearWaitHints();
 			listenerController.abort();
 			if (runtimeTimeoutId !== undefined) {

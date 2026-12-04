@@ -14,6 +14,7 @@ import { convertToLlm } from "@veyyon/coding-agent/session/messages";
 import { TaskTool } from "@veyyon/coding-agent/task";
 import * as discovery from "@veyyon/coding-agent/task/discovery";
 import type { AgentDefinition } from "@veyyon/coding-agent/task/types";
+import { JobTool } from "@veyyon/coding-agent/tools/shell/job";
 import { TempDir } from "@veyyon/utils";
 import { type } from "arktype";
 import { createMockSession, createSessionResult, yieldSuccessEvent } from "../helpers/agent-session";
@@ -63,6 +64,7 @@ it.each([
 	const started = Promise.withResolvers<void>();
 	const cancellationRequested = Promise.withResolvers<void>();
 	const disposalStarted = Promise.withResolvers<void>();
+	const terminalYieldReported = Promise.withResolvers<void>();
 	const releaseWrite = Promise.withResolvers<void>();
 	const settled = Promise.withResolvers<string>();
 	let terminalRecorded = false;
@@ -181,6 +183,13 @@ it.each([
 			modelRegistry,
 			toolRegistry: new Map(sessionTools.map(tool => [tool.name, tool])),
 		});
+		if (terminal) {
+			session.subscribe(event => {
+				if (event.type === "tool_execution_end" && event.toolName === "yield" && !event.isError) {
+					terminalYieldReported.resolve();
+				}
+			});
+		}
 		if (disposal) {
 			const dispose = session.dispose.bind(session);
 			vi.spyOn(session, "dispose").mockImplementation(options => {
@@ -222,7 +231,7 @@ it.each([
 				);
 			}),
 		]);
-		if (terminal) await cancellationRequested.promise;
+		if (terminal) await terminalYieldReported.promise;
 		if (disposal) await disposalStarted.promise;
 		controller.abort();
 		await cancellationRequested.promise;
@@ -231,6 +240,12 @@ it.each([
 		// receipt. Give an incorrectly unblocked outer tool time to publish completion.
 		if (nested) await Promise.race([settled.promise, delay(1000)]);
 		const terminalWhilePending = terminalRecorded;
+		const listed = disposal
+			? await new JobTool(makeToolSession({
+					agentRegistry: AgentRegistry.global(),
+					asyncJobManager: { getAllJobs: () => [], getRunningJobs: () => [] } as never,
+				})).execute("list", { list: true })
+			: undefined;
 		const refused = await dispatch("TooEarly", "Original");
 		const whilePending = await readFile(marker, "utf8");
 
@@ -257,6 +272,11 @@ it.each([
 			writerCalls: section ? 2 : 1,
 			outerCalls: nested ? 1 : undefined,
 		});
+		if (disposal) {
+			expect(listed?.details.agents).toContainEqual(
+				expect.objectContaining({ id: "Original", activity: "Cancellation pending" }),
+			);
+		}
 		expect(pending?.details).toMatchObject({ pendingCancellations: ["Original"], results: [] });
 		expect(pending?.content).toContainEqual({
 			type: "text",

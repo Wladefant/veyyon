@@ -139,6 +139,8 @@ export interface AgentRef {
 	kind: AgentKind;
 	parentId?: string;
 	status: AgentStatus;
+	/** This run still owns its slot while an abort or disposal settles. */
+	abortSettling?: boolean;
 	/** Null exactly when parked/aborted. */
 	session: AgentSession | null;
 	sessionFile: string | null;

@@ -1520,6 +1520,8 @@ export async function finalizeSubagentLifecycle(args: {
 	 */
 	signOff?: string;
 	reviveSession: (() => Promise<AgentSession>) | null;
+	/** An inline run may have to drain a caller abort that arrives during hard disposal. */
+	settleAfterDispose?: () => Promise<void>;
 }): Promise<void> {
 	const registry = AgentRegistry.global();
 	const disposeSession = async (): Promise<void> => {
@@ -1542,15 +1544,20 @@ export async function finalizeSubagentLifecycle(args: {
 	const resumableAbort =
 		args.abortKind === "budget" && args.keepAlive && !args.isolated && args.reviveSession !== null;
 	if (args.aborted && !resumableAbort) {
-		registry.setStatus(args.id, "aborted");
+		const ref = registry.get(args.id);
+		if (ref && args.settleAfterDispose) {
+			ref.abortSettling = true;
+		} else {
+			registry.setStatus(args.id, "aborted");
+		}
 		await disposeSession();
-		// `AgentRef.session` is null exactly when parked or aborted, and until this
-		// call it was not: the flip to "aborted" left the disposing session hanging off
-		// the ref, and `ensureLive` returns `ref.session` whenever it is set, so a wake
-		// arriving inside the dispose window was handed a session being torn down. The
-		// sdk's dispose wrapper unregisters any ref that is not parked, so this ref is
-		// usually gone a moment later and needs no close budget of its own, but "usually
-		// gone" is not the invariant the field documents.
+		if (args.settleAfterDispose) {
+			await args.settleAfterDispose();
+			if (ref) ref.abortSettling = false;
+			registry.setStatus(args.id, "aborted");
+		}
+		// A tracked inline ref survives SDK disposal so the run can publish its outcome.
+		// In either path the disposed session is no longer available for a wake.
 		registry.detachSession(args.id);
 		return;
 	}
@@ -2556,6 +2563,13 @@ async function releaseRunSession(release: RunRelease): Promise<void> {
 		// rather than every assistant message it produced.
 		signOff: agentSignOffText(monitor),
 		reviveSession: release.reviveSession,
+		settleAfterDispose: options.onCancellationPending
+			? async () => {
+					if (abortSettlement !== "caller-drained" && monitor.drainingCallerCancellation()) {
+						abortSettlement = await settleActiveSessionAbort(monitor, options);
+					}
+				}
+			: undefined,
 	});
 	// A caller can cancel after the bounded abort wait, while disposal is in progress.
 	// Keep the session reachable until that cancellation has also settled.
