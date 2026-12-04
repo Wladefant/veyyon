@@ -24,7 +24,7 @@ function createGoogleModel<
 		id,
 		name: id,
 		api,
-		provider: api === "google-vertex" ? "google-vertex" : "google",
+		provider,
 		baseUrl: "https://example.com",
 		reasoning: false,
 		input: ["text", "image"],
