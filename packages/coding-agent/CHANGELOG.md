@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Show bounded summaries for harmless oversized JSON in streamed and complete tool output, including standalone JSON strings ([Refs #1386](https://github.com/Wladefant/veyyon/issues/1386)).
+
 ## [1.12.6] - 2026-12-03
 
 ### Fixed
