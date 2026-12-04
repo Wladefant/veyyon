@@ -123,7 +123,9 @@ async function retainedIrcFixture(holdSecondPhase = false) {
 	const send = async (body: string, outcome = /^(injected|woken)$/) => {
 		const result = await parentTool.execute(`send-${body}`, { op: "send", to: "worker", message: body });
 		expect(result.details?.receipts?.[0]?.outcome).toMatch(outcome);
-		const messageId = IrcBus.global().log().find(entry => entry.message.body === body)!.message.id;
+		const messageId = IrcBus.global()
+			.log()
+			.find(entry => entry.message.body === body)!.message.id;
 		return { messageId, result };
 	};
 	const cancel = (messageId: string, caller = "owner") =>
