@@ -29,7 +29,11 @@ afterEach(() => {
 	AgentRegistry.resetGlobalForTests();
 });
 
-it("does not report a stopped child or admit its successor while a tool can still write", async () => {
+it.each([
+	{ case: "a held tool", section: false, nested: false },
+	{ case: "a held tool after an incremental yield", section: true, nested: false },
+	{ case: "a held tool in a nested inline child", section: false, nested: true },
+])("does not report a stopped child or admit its successor with $case", async ({ section, nested }) => {
 	using dir = TempDir.createSync("cancel-child-settlement-");
 	const auth = await AuthStorage.create(dir.join("auth.db"));
 	const marker = dir.join("marker.txt");
@@ -42,6 +46,7 @@ it("does not report a stopped child or admit its successor while a tool can stil
 		"async.enabled": false,
 		"agent.batch": false,
 		"agent.isolation.mode": "none",
+		"agent.maxNestedSpawnDepth": 2,
 		"agent.agents": { task: { enabled: true } },
 		"compaction.enabled": false,
 		"retry.enabled": false,
@@ -79,54 +84,102 @@ it("does not report a stopped child or admit its successor while a tool can stil
 			},
 		},
 	];
-	const mock = createMockModel({
+	const writer = createMockModel({
 		responses: [
+			...(section ? [{
+				content: [{ type: "toolCall" as const, id: "section", name: "yield", arguments: {} }],
+				stopReason: "toolUse" as const,
+			}] : []),
 			{ content: [{ type: "toolCall", id: "write", name: "write_marker", arguments: {} }], stopReason: "toolUse" },
 			{ content: [{ type: "toolCall", id: "late", name: "late_write", arguments: {} }], stopReason: "toolUse" },
 		],
 	});
-	let original: AgentSession | undefined;
+	const outer = nested ? createMockModel({
+		responses: [
+			{
+				content: [{
+					type: "toolCall",
+					id: "inner",
+					name: "task",
+					arguments: { agent: "task", name: "Inner", task: assignment },
+				}],
+				stopReason: "toolUse",
+			},
+			{ content: ["must not be reached"] },
+		],
+	}) : undefined;
+	const writerId = nested ? "Inner" : "Original";
+	const sessions: AgentSession[] = [];
+	const taskSession = {
+		cwd: dir.path(),
+		settings,
+		modelRegistry,
+		getSessionSpawns: () => "*",
+		getModelString: () => selector,
+		getActiveModelString: () => selector,
+	};
 	vi.spyOn(discovery, "discoverAgents").mockResolvedValue({ agents: [definition], projectAgentsDir: null });
 	vi.spyOn(sdk, "createAgentSession").mockImplementation(async options => {
-		if (options.agentId !== "Original") {
+		const id = options.agentId!;
+		if (id !== "Original" && id !== writerId) {
 			return createSessionResult(createMockSession(async ({ emit }) => {
 				await appendFile(marker, "successor\n");
 				emit(yieldSuccessEvent({ done: true }));
 			}));
 		}
 		const sessionManager = options.sessionManager!;
+		const mock = id === writerId ? writer : outer!;
+		const sessionTools: AgentTool[] = id === writerId ? [...tools] : [
+			await TaskTool.create(makeToolSession({
+				...taskSession,
+				taskDepth: 1,
+				maxNestedSpawnDepth: 2,
+				getAgentId: () => id,
+				getSessionFile: () => sessionManager.getSessionFile(),
+			})),
+		];
+		if (section) {
+			sessionTools.push({
+				name: "yield",
+				label: "Yield section",
+				description: "Submit an incremental section without ending the run.",
+				parameters: type({}),
+				async execute() {
+					return {
+						content: [{ type: "text", text: "Section submitted." }],
+						details: { status: "success", type: ["section"], data: "Partial work" },
+					};
+				},
+			});
+		}
 		const agent = new Agent({
 			getApiKey: () => "test-key",
-			initialState: { model: mock, systemPrompt: ["Test child."], tools },
+			initialState: { model: mock, systemPrompt: ["Test child."], tools: sessionTools },
 			convertToLlm,
 			streamFn: mock.stream,
 		});
-		original = new AgentSession({
+		const session = new AgentSession({
 			agent,
-			agentId: "Original",
+			agentId: id,
 			sessionManager,
 			settings,
 			modelRegistry,
-			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
+			toolRegistry: new Map(sessionTools.map(tool => [tool.name, tool])),
 		});
+		sessions.push(session);
 		AgentRegistry.global().register({
-			id: "Original",
-			displayName: "Original",
+			id,
+			displayName: id,
 			kind: "sub",
 			parentId: options.parentAgentId,
-			session: original,
+			session,
 			sessionFile: sessionManager.getSessionFile(),
 		});
-		return createSessionResult(original);
+		return createSessionResult(session);
 	});
 	const task = await TaskTool.create(makeToolSession({
-		cwd: dir.path(),
-		settings,
-		modelRegistry,
+		...taskSession,
 		getSessionFile: () => dir.join("parent.jsonl"),
-		getSessionSpawns: () => "*",
-		getModelString: () => selector,
-		getActiveModelString: () => selector,
 		async onSubagentComplete(record) {
 			if (record.agentId !== "Original") return;
 			terminalRecorded = true;
@@ -150,6 +203,9 @@ it("does not report a stopped child or admit its successor while a tool can stil
 		controller.abort();
 		await cancellationRequested.promise;
 		const pending = await Promise.race([run, delay(11_500).then(() => undefined)]);
+		// In the nested case, the outer receipt can arrive on the same tick as the inner
+		// receipt. Give an incorrectly unblocked outer tool time to publish completion.
+		if (nested) await Promise.race([settled.promise, delay(1000)]);
 		const terminalWhilePending = terminalRecorded;
 		const refused = await dispatch("TooEarly", "Original");
 		const whilePending = await readFile(marker, "utf8");
@@ -165,7 +221,8 @@ it("does not report a stopped child or admit its successor while a tool can stil
 			stopped,
 			succeeded: !successor.isError,
 			afterSuccessor,
-			providerCalls: mock.calls.length,
+			writerCalls: writer.calls.length,
+			outerCalls: outer?.calls.length,
 		}).toEqual({
 			terminalWhilePending: false,
 			refused: true,
@@ -173,14 +230,15 @@ it("does not report a stopped child or admit its successor while a tool can stil
 			stopped: "cancelled",
 			succeeded: true,
 			afterSuccessor: "original\nsuccessor\n",
-			providerCalls: 1,
+			writerCalls: section ? 2 : 1,
+			outerCalls: nested ? 1 : undefined,
 		});
 		expect(pending?.details).toMatchObject({ pendingCancellations: ["Original"], results: [] });
 	} finally {
 		controller.abort();
 		releaseWrite.resolve();
 		await run;
-		await original?.dispose();
+		await Promise.all(sessions.map(session => session.dispose()));
 		auth.close();
 	}
 }, 30_000);
