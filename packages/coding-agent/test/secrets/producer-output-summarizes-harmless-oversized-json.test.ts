@@ -1,10 +1,15 @@
 import { describe, expect, it } from "bun:test";
-import { OVERSIZED_OUTPUT_RECORD, ProducerOutputGuard, sanitizeProducerJson } from "../../src/secrets/producer-output";
+import {
+	BLOCKED_OUTPUT_RECORD,
+	OVERSIZED_OUTPUT_RECORD,
+	ProducerOutputGuard,
+	sanitizeProducerJson,
+} from "../../src/secrets/producer-output";
 
 const MAX_CHARS = 64 * 1024;
 const FAKE_GITHUB_TOKEN = `ghs_${"E".repeat(36)}`;
 
-function runList(count: number): string {
+function runList(count: number, indent?: number): string {
 	const runs = Array.from({ length: count }, (_, index) => ({
 		id: 1_000_000 + index,
 		name: "OVH CI",
@@ -12,7 +17,7 @@ function runList(count: number): string {
 		conclusion: "success",
 		title: "y".repeat(11_000),
 	}));
-	return JSON.stringify(runs);
+	return JSON.stringify(runs, null, indent);
 }
 
 describe("harmless structured records above the record cap keep a bounded summary", () => {
@@ -44,6 +49,21 @@ describe("harmless structured records above the record cap keep a bounded summar
 		expect(out).toContain('"id":1000000');
 		expect(out).toContain("not shown");
 		expect(out.trimEnd().length).toBeLessThanOrEqual(MAX_CHARS);
+	});
+
+	it("summarizes an oversized JSON array spread over short lines", () => {
+		const record = runList(20, 2);
+		const guard = new ProducerOutputGuard();
+		const out = guard.push(`${record}\n`) + guard.finish();
+		expect(out).toContain('"id":1000000');
+		expect(out).toContain("not shown");
+		expect(out.trimEnd().length).toBeLessThanOrEqual(MAX_CHARS);
+	});
+
+	it("withholds the complete record when screening cannot preserve distinct keys", () => {
+		const guard = new ProducerOutputGuard(text => (text === "second" ? "first" : text));
+		const record = JSON.stringify({ first: "one", second: "two", runs: JSON.parse(runList(20)) });
+		expect(guard.sanitizeComplete(record)).toBe(BLOCKED_OUTPUT_RECORD);
 	});
 
 	it("summarizes a harmless oversized top-level JSON string", () => {

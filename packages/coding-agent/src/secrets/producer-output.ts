@@ -856,15 +856,15 @@ export class ProducerOutputGuard {
 		) {
 			return undefined;
 		}
-		const original = sanitizeText(text);
-		if (isInventory(original)) return BLOCKED_OUTPUT_RECORD;
 		try {
+			const original = sanitizeText(text);
+			if (isInventory(original)) return BLOCKED_OUTPUT_RECORD;
 			if (this.#pendingPrefixLength?.(original)) return OVERSIZED_OUTPUT_RECORD;
+			const result = this.#sanitizeJsonRecord(text, original);
+			return result !== undefined && result.length > this.maxRecordChars ? OVERSIZED_OUTPUT_RECORD : result;
 		} catch {
 			return BLOCKED_OUTPUT_RECORD;
 		}
-		const result = this.#sanitizeJsonRecord(text, original);
-		return result !== undefined && result.length > this.maxRecordChars ? OVERSIZED_OUTPUT_RECORD : result;
 	}
 
 	// Scan records separately so a dropped long line cannot hide later diagnostics.
