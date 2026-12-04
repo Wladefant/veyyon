@@ -112,6 +112,13 @@ async function withJournalLocks<T>(filePaths: readonly string[], fn: () => Promi
 	return await acquireNext(0);
 }
 
+/** A synchronous caller cannot wait for an asynchronous holder in this process. */
+export class JournalLockBusyError extends Error {
+	constructor(canonical: string) {
+		super(`Journal lock for ${canonical} is held asynchronously in this process`);
+	}
+}
+
 export function withJournalLockSync<T>(filePath: string, fn: () => T): T {
 	const canonical = path.resolve(filePath);
 	const held = journalLockStorage.getStore();
@@ -119,7 +126,7 @@ export function withJournalLockSync<T>(filePath: string, fn: () => T): T {
 		return fn();
 	}
 	if (inProcessJournalQueues.has(canonical)) {
-		throw new Error(`Journal lock for ${canonical} is held asynchronously in this process`);
+		throw new JournalLockBusyError(canonical);
 	}
 	appendBatch?.end();
 	const currentDepth = syncJournalLockDepths.get(canonical) ?? 0;
