@@ -5,7 +5,9 @@ import { AuthStorage } from "@veyyon/ai/auth-storage";
 import { ModelRegistry } from "@veyyon/coding-agent/config/model-registry";
 import { Settings } from "@veyyon/coding-agent/config/settings";
 import { loadSkillsFromDir } from "@veyyon/coding-agent/extensibility/skills";
+import { AgentRegistry } from "@veyyon/coding-agent/registry/agent-registry";
 import { runSubprocess } from "@veyyon/coding-agent/task/executor";
+import { IrcBus, type IrcDeliveryReceipt } from "@veyyon/coding-agent/task/irc-bus";
 import { resolveAutoloadSkills } from "@veyyon/coding-agent/task/inherited-collections";
 import type { AgentDefinition } from "@veyyon/coding-agent/task/types";
 import { YIELD_TOOL_NAME } from "@veyyon/coding-agent/task/subprocess-tool-registry";
@@ -18,6 +20,7 @@ useIsolatedAgentDir();
 const SKILL_NAME = "qa-first-turn";
 const SKILL_BODY = "QA_AUTOLOAD_SKILL_BODY_762: preserve this exact test-only instruction.";
 const TASK_PROMPT = "Complete the temporary QA task after reading its autoloaded skill.";
+const IRC_BODY = "QA_STARTUP_IRC_571: keep the original assignment.";
 
 interface AnthropicMessage {
 	role: string;
@@ -83,9 +86,12 @@ describe("task skill autoload provider-context boundary", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("sends the loaded skill body in the real child's first provider request", async () => {
+	it.each([false, true])("sends the skill and any startup IRC in the first provider request (IRC: %s)", async withIrc => {
 		const temp = TempDir.createSync("@veyyon-task-autoload-first-turn-");
 		let auth: AuthStorage | undefined;
+		const childId = "qa-task-autoload-first-turn";
+		const parentId = "qa-task-autoload-parent";
+		const registry = AgentRegistry.global();
 		try {
 			const projectDir = temp.path();
 			const skillsDir = path.join(projectDir, ".qa-skills");
@@ -126,13 +132,25 @@ describe("task skill autoload provider-context boundary", () => {
 				return yieldToolResponse();
 			}));
 
+			if (withIrc) {
+				registry.register({ id: parentId, displayName: "QA parent", kind: "main", scope: parentId, session: null });
+			}
+
+			let delivery: Promise<IrcDeliveryReceipt> | undefined;
+
 			const result = await runSubprocess({
 				cwd: projectDir,
 				agent,
 				task: TASK_PROMPT,
 				description: "QA task",
 				index: 0,
-				id: "qa-task-autoload-first-turn",
+				id: childId,
+				parentAgentId: withIrc ? parentId : undefined,
+				onStartupPhase: phase => {
+					if (withIrc && phase === "start-session") {
+						delivery = IrcBus.global().send({ from: parentId, to: childId, body: IRC_BODY });
+					}
+				},
 				modelOverride: "anthropic/claude-sonnet-4-5",
 				authStorage: auth,
 				modelRegistry,
@@ -156,7 +174,12 @@ describe("task skill autoload provider-context boundary", () => {
 			expect(skillMessages).toHaveLength(1);
 			expect(requestMessages.map(message => message.text).join("\n")).toContain(TASK_PROMPT);
 			expect(textContent(firstRequest.system)).not.toContain(SKILL_BODY);
+			if (withIrc) {
+				expect(await delivery).toMatchObject({ to: childId, outcome: "injected" });
+				expect(requestMessages.filter(message => message.text.includes(IRC_BODY))).toHaveLength(1);
+			}
 		} finally {
+			if (withIrc) registry.unregister(parentId);
 			auth?.close();
 			temp.removeSync();
 		}

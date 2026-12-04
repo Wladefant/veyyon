@@ -347,6 +347,34 @@ describe("run monitor phase supervision", () => {
 		},
 	);
 
+	it("honors a tool owner's deadline even when it reports no output", () => {
+		vi.useFakeTimers();
+		const { monitor, emit } = createMonitor();
+		const deadlineMs = Date.now() + 20 * 60_000;
+		emit(event("tool_execution_start", { toolName: "eval", toolCallId: "cell" }));
+		vi.advanceTimersByTime(60_000);
+		emit(event("tool_execution_watchdog", { toolCallId: "cell", deadlineMs }));
+		vi.advanceTimersByTime(19 * 60_000 - 1);
+		expect(monitor.abortKind()).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(monitor.abortKind()).toBe("stalled");
+	});
+
+	it("keeps a quiet live process alive without masking an unprotected parallel tool", () => {
+		vi.useFakeTimers();
+		const { monitor, emit } = createMonitor();
+		const limit = PHASE_WATCHDOG_LIMITS_MS["tool-running"];
+		emit(event("tool_execution_start", { toolName: "bash", toolCallId: "process" }));
+		emit(event("tool_execution_watchdog", { toolCallId: "process", deadlineMs: Infinity }));
+		vi.advanceTimersByTime(limit + 1);
+		expect(monitor.abortKind()).toBeUndefined();
+		emit(event("tool_execution_start", { toolName: "read", toolCallId: "stuck" }));
+		vi.advanceTimersByTime(limit - 1);
+		expect(monitor.abortKind()).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(monitor.abortKind()).toBe("stalled");
+	});
+
 	it("does not charge an inline spawn queue wait to the child no-progress window", () => {
 		vi.useFakeTimers();
 		const { monitor, emit } = createMonitor();
