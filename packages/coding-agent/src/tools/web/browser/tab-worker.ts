@@ -47,7 +47,7 @@ import {
 	resolveAriaRefHandle,
 } from "./aria-snapshot";
 import { type ChainedHandle, chainHandle } from "./chained-handle";
-import { PortTransport } from "./connection-relay";
+import { type ConnectionRelay, extensionCdpTimeout, openConnectionRelay, PortTransport } from "./connection-relay";
 import {
 	type ElementIdentity,
 	focusConnected,
@@ -1023,6 +1023,7 @@ interface ActiveRun {
 	id: string;
 	ac: AbortController;
 	signal: AbortSignal;
+	deadlineMs: number;
 	output: RunOutput;
 	screenshots: ScreenshotResult[];
 	pendingTools: Map<string, { resolve(value: unknown): void; reject(error: Error): void }>;
@@ -1251,13 +1252,26 @@ export class WorkerCore {
 	}
 
 	async #init(payload: WorkerInitPayload, port: MessagePort | undefined): Promise<void> {
+		let inlineRelay: ConnectionRelay | undefined;
+		let initDeadlineMs: number | undefined = performance.now() + payload.timeoutMs;
 		try {
 			// A tab of a browser this process launched stays one when a new worker re-adopts it.
 			this.#mode = payload.mode === "attach" && payload.present ? "headless" : payload.mode;
 			this.#visible = payload.mode === "headless" ? payload.visible === true : payload.present?.visible === true;
 			const puppeteer = await loadPuppeteer();
+			const useExtensionDeadline = payload.mode === "attach" && payload.extensionRelay;
+			if (useExtensionDeadline && !port) {
+				inlineRelay = openConnectionRelay(payload.browserWSEndpoint);
+				await inlineRelay.opened;
+				port = inlineRelay.port;
+			}
+			const resolveTimeout = useExtensionDeadline
+				? (timeoutMs?: number) => extensionCdpTimeout(timeoutMs, this.#active?.deadlineMs ?? initDeadlineMs)
+				: undefined;
 			this.#browser = await puppeteer.connect({
-				...(port ? { transport: new PortTransport(port) } : { browserWSEndpoint: payload.browserWSEndpoint }),
+				...(port
+					? { transport: new PortTransport(port, resolveTimeout, inlineRelay?.close) }
+					: { browserWSEndpoint: payload.browserWSEndpoint }),
 				defaultViewport: null,
 				protocolTimeout: BROWSER_PROTOCOL_TIMEOUT_MS,
 			});
@@ -1316,6 +1330,7 @@ export class WorkerCore {
 			this.#targetId = await targetIdForPage(this.#page);
 			this.#transport.send({ type: "ready", info: await this.#currentReadyInfo() });
 		} catch (error) {
+			inlineRelay?.close();
 			// A failed headless init leaves the worker's page orphaned in the shared
 			// browser (the supervisor retries with a fresh worker), so close it before
 			// reporting. Attach mode adopts an existing target — never close it.
@@ -1324,6 +1339,8 @@ export class WorkerCore {
 				await page.close().catch(() => undefined);
 			}
 			this.#transport.send({ type: "init-failed", error: errorPayload(error) });
+		} finally {
+			initDeadlineMs = undefined;
 		}
 	}
 
@@ -1456,6 +1473,7 @@ export class WorkerCore {
 			});
 			return;
 		}
+		const deadlineMs = performance.now() + msg.timeoutMs;
 		const cellTimeout = scopedTimeoutSignal(msg.timeoutMs);
 		const ac = new AbortController();
 		const runAc = new AbortController();
@@ -1466,6 +1484,7 @@ export class WorkerCore {
 			id: msg.id,
 			ac,
 			signal,
+			deadlineMs,
 			output,
 			screenshots,
 			pendingTools: new Map(),

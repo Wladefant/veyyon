@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [1.12.5] - 2026-12-03
+
 ### Changed
 
 - Share the Windows rename retry policy with guarded file publishers.

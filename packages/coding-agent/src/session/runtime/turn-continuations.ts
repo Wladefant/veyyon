@@ -7,7 +7,7 @@
  * hidden next-turn queue shares, and reads the session only through {@link TurnContinuationsHost}.
  */
 import type { AgentMessage } from "@veyyon/agent-core";
-import { errorMessage, logger } from "@veyyon/utils";
+import { errorMessage, logger, untilAborted } from "@veyyon/utils";
 import { turnControlPrompts } from "../../prompts/turn-control/rows";
 import type { AgentContinueSkipReason, ScheduledAgentContinueOptions } from "../agent-session-types";
 import type { PostPromptTasks } from "./post-prompt-tasks";
@@ -32,7 +32,7 @@ export interface TurnContinuationsHost {
 	beginTurn(): void;
 	endTurn(): void;
 	/** Return to the primary model a retry fell back from, once its cool-down ended. */
-	restoreFallbackPrimary(): Promise<void>;
+	restoreFallbackPrimary(signal: AbortSignal): Promise<void>;
 	/** The retry in progress, if one is. */
 	retryGate(): Promise<void> | undefined;
 	/** The resume a matched TTSR rule holds the turn on, if one does. */
@@ -80,7 +80,9 @@ export class TurnContinuations {
 				}
 				host.beginTurn();
 				try {
-					await host.restoreFallbackPrimary();
+					await untilAborted(signal, () => host.restoreFallbackPrimary(signal)).catch(error => {
+						if (!signal.aborted) throw error;
+					});
 					if (signal.aborted || host.disposed()) {
 						skipAgentContinue("post-restore-unavailable", options);
 						return;

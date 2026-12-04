@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { setImmediate, setTimeout } from "node:timers/promises";
@@ -1594,15 +1595,15 @@ describe("ACP agent", () => {
 		harness.abortController.abort();
 		await Bun.sleep(0);
 	});
-	// WHY: copied transcripts can retain an ID in another project bucket. Neither
-	// load nor unloaded fork may pick a history by recency or mutate either copy.
-	// These fixtures do not cover aliases to one file or concurrent replacement.
-	for (const operation of ["load", "fork"] as const) {
-		for (const newerProject of ["first", "second"] as const) {
-			it(`rejects ambiguous stored IDs during ${operation} with the ${newerProject} project newer`, async () => {
+	// Load and fork search across project buckets. Resume searches one bucket.
+	// None may pick a history by recency or mutate either copy.
+	for (const operation of ["load", "fork", "resume"] as const) {
+		for (const scenario of ["first newer", "second newer", "second unavailable", "first unavailable"] as const) {
+			if (operation === "resume" && scenario.endsWith("unavailable")) continue;
+			it(`rejects a stored ID during ${operation} with the ${scenario} transcript`, async () => {
 				const harness = await createHarness();
 				const first = new FakeAgentSession(harness.cwdA);
-				const second = new FakeAgentSession(harness.cwdB);
+				const second = new FakeAgentSession(operation === "resume" ? harness.cwdA : harness.cwdB);
 				harness.sessions.push(first, second);
 				first.sessionManager.appendMessage({ role: "user", content: "FIRST-HISTORY", timestamp: Date.now() });
 				second.sessionManager.appendMessage({ role: "user", content: "SECOND-HISTORY", timestamp: Date.now() });
@@ -1617,24 +1618,50 @@ describe("ACP agent", () => {
 				fs.writeFileSync(secondPath, secondBytes);
 				const older = new Date("2025-01-01T00:00:00Z");
 				const newer = new Date("2025-01-02T00:00:00Z");
-				fs.utimesSync(firstPath, older, newerProject === "first" ? newer : older);
-				fs.utimesSync(secondPath, older, newerProject === "second" ? newer : older);
+				fs.utimesSync(firstPath, older, scenario === "first newer" ? newer : older);
+				fs.utimesSync(secondPath, older, scenario === "first newer" ? older : newer);
 				const storedBefore = (await SessionManager.listAll()).map(session => session.path).sort();
 				const updatesBefore = harness.updates.length;
 				const sessionsBefore = harness.sessions.length;
+				// The file can disappear after listing but before the duplicate check.
+				// For both unavailable cases, the first transcript is the older candidate.
+				let unavailablePath: string | undefined;
+				if (scenario === "first unavailable") unavailablePath = firstPath;
+				if (scenario === "second unavailable") unavailablePath = secondPath;
+				const realpath = fsp.realpath;
+				const canonicalize = unavailablePath === undefined ? undefined : spyOn(fsp, "realpath");
+				canonicalize?.mockImplementation(
+					new Proxy(realpath, {
+						async apply(target, receiver, args) {
+							if (args[0] === unavailablePath) {
+								throw Object.assign(new Error("transcript unavailable"), { code: "ENOENT" });
+							}
+							return Reflect.apply(target, receiver, args);
+						},
+					}),
+				);
 				try {
-					const request = { sessionId: first.sessionId, cwd: harness.cwdB, mcpServers: [] };
-					await expect(
-						operation === "load"
-							? harness.agent.loadSession(request)
-							: harness.agent.unstable_forkSession(request),
-					).rejects.toMatchObject({ message: "ACP session ID is ambiguous" });
+					const request = {
+						sessionId: first.sessionId,
+						cwd: operation === "resume" ? harness.cwdA : harness.cwdB,
+						mcpServers: [],
+					};
+					const result =
+						operation === "resume"
+							? harness.agent.resumeSession(request)
+							: operation === "load"
+								? harness.agent.loadSession(request)
+								: harness.agent.unstable_forkSession(request);
+					await expect(result).rejects.toMatchObject({
+						message: canonicalize ? "ACP could not verify the stored session ID" : "ACP session ID is ambiguous",
+					});
 					expect(harness.sessions).toHaveLength(sessionsBefore);
 					expect(harness.updates).toHaveLength(updatesBefore);
 					expect(fs.readFileSync(firstPath, "utf8")).toBe(firstBytes);
 					expect(fs.readFileSync(secondPath, "utf8")).toBe(secondBytes);
 					expect((await SessionManager.listAll()).map(session => session.path).sort()).toEqual(storedBefore);
 				} finally {
+					canonicalize?.mockRestore();
 					harness.abortController.abort();
 				}
 			});
@@ -1999,14 +2026,13 @@ describe("ACP agent", () => {
 		}
 	});
 
-	it("resumes a stored session without replaying it, and refuses a missing id or a foreign cwd", async () => {
+	it("resumes stored and already-loaded sessions without replay, but rejects a missing ID or foreign cwd", async () => {
 		const harness = await createHarness();
 		const stored = new FakeAgentSession(harness.cwdA);
-		harness.sessions.push(stored);
 		stored.sessionManager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
 		stored.sessionManager.appendMessage(makeAssistantMessage("reply", "reasoning"));
 		await stored.sessionManager.ensureOnDisk();
-		await stored.sessionManager.flush();
+		await stored.sessionManager.close();
 
 		const resumed = await harness.agent.resumeSession({ sessionId: stored.sessionId, cwd: harness.cwdA });
 		expectAcpStructure(zResumeSessionResponse, resumed);
@@ -2039,6 +2065,23 @@ describe("ACP agent", () => {
 		expect(resumedReplay.join("\n")).toContain("EXTERNAL-AFTER-RESUME");
 		expect(resumedReplay.join("\n")).not.toContain("hello");
 		expect(resumedReplay.join("\n")).not.toContain("reasoning");
+
+		const loaded = harness.findSession(stored.sessionId)!;
+		const copy = new FakeAgentSession(harness.cwdA);
+		copy.sessionManager.appendMessage({ role: "user", content: "copied history", timestamp: Date.now() });
+		await copy.sessionManager.ensureOnDisk();
+		await copy.sessionManager.close();
+		const copyPath = copy.sessionManager.getSessionFile()!;
+		const copyBytes = fs.readFileSync(copyPath, "utf8").replace(copy.sessionId, stored.sessionId);
+		fs.writeFileSync(copyPath, copyBytes);
+
+		const sessionsBefore = harness.sessions.length;
+		expectAcpStructure(
+			zResumeSessionResponse,
+			await harness.agent.resumeSession({ sessionId: stored.sessionId, cwd: harness.cwdA }),
+		);
+		expect(harness.sessions).toHaveLength(sessionsBefore);
+		expect(loaded.sessionManager.getSessionFile()).toBe(file);
 
 		await expect(harness.agent.resumeSession({ sessionId: stored.sessionId, cwd: harness.cwdB })).rejects.toThrow(
 			`ACP session ${stored.sessionId} is already loaded for`,

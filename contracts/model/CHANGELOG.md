@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [1.12.5] - 2026-12-03
+
 ### Added
 
 - Add optional terminal delivery provenance to `UserMessage` without changing the journal entry ID.

@@ -75,6 +75,7 @@ export type WorkerInitPayload =
 	| {
 			mode: "attach";
 			browserWSEndpoint: string;
+			extensionRelay?: true;
 			targetId: string;
 			dialogs?: "accept" | "dismiss";
 			url?: string;

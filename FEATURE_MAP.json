@@ -4,6 +4,27 @@
   "repository": "Wladefant/veyyon",
   "description": "Feature map for Veyyon coding-agent capabilities.",
   "features": {
+    "extension-relay-cdp-deadlines": {
+      "name": "Extension relay CDP deadlines",
+      "description": "Bound forwarded Chrome extension commands by the caller deadline and command timeout.",
+      "entry_files": [
+        "packages/coding-agent/src/tools/web/browser/connection-relay.ts",
+        "packages/coding-agent/src/tools/web/browser/extension-relay.ts",
+        "packages/coding-agent/src/tools/web/browser/tab-protocol.ts",
+        "packages/coding-agent/src/tools/web/browser/tab-supervisor.ts",
+        "packages/coding-agent/src/tools/web/browser/tab-worker.ts",
+        "patches/puppeteer-core@25.3.0.patch"
+      ],
+      "tests": [
+        "packages/coding-agent/test/tools/browser-extension-relay.test.ts",
+        "packages/coding-agent/test/tools/puppeteer-stealth-patch.test.ts",
+        "packages/coding-agent/test/tools/browser-tab-worker-startup.test.ts"
+      ],
+      "owning_issue": "https://github.com/Wladefant/veyyon/issues/680",
+      "risk": "medium",
+      "components": ["browser", "extension-relay"],
+      "docs": ["docs/tools/browser.md"]
+    },
     "app-release-updater": {
       "name": "App release updater",
       "description": "Check the fork release and offer only a version newer than the running build.",
@@ -367,7 +388,7 @@
     },
     "session-retry-fallback": {
       "name": "Session retry fallback",
-      "description": "Keep the primary through a short provider outage and restore it from fallback only at a turn boundary.",
+      "description": "Keep the primary through a short provider outage, then try it once on the next idle turn after cooldown before switching back to fallback.",
       "entry_files": [
         "packages/coding-agent/src/session/runtime/retry-runtime.ts",
         "packages/coding-agent/src/session/runtime/retry-fallback.ts"

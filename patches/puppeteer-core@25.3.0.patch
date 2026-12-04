@@ -134,6 +134,29 @@ index 81454fe2af73518f7e76f04cbe3a7f170d735fa5..ee6b042c87861f00d7fcbb6e3eb6e87a
                      }),
                  ]);
                  return result;
+diff --git a/lib/puppeteer/cdp/Connection.js b/lib/puppeteer/cdp/Connection.js
+--- a/lib/puppeteer/cdp/Connection.js
++++ b/lib/puppeteer/cdp/Connection.js
+@@ -115,12 +115,18 @@ export class Connection extends EventEmitter {
+             this.rejectEmulateNetworkConditionsCalls) {
+             return Promise.reject(new Error('Cannot reset network conditions: rule-based emulation is enabled.'));
+         }
+-        return callbacks.create(method, options?.timeout ?? this.#timeout, id => {
++        // Only Veyyon's extension relay transport understands timeoutMs on the wire.
++        const timeoutMs = this.#transport.veyyonCdpTimeout?.(options?.timeout);
++        if (timeoutMs === null) {
++            return Promise.reject(new Error('The caller deadline expired before the CDP command was sent.'));
++        }
++        return callbacks.create(method, timeoutMs ?? options?.timeout ?? this.#timeout, id => {
+             const stringifiedMessage = JSON.stringify({
+                 method,
+                 params,
+                 id,
+                 sessionId,
++                timeoutMs,
+             });
+             debugProtocolSend?.(stringifiedMessage);
+             this.#transport.send(stringifiedMessage);
 diff --git a/lib/puppeteer/api/Frame.js b/lib/puppeteer/api/Frame.js
 index 8698d2a5a976b277344fe42e90ffe985bdf0fbd7..62c3b7ca8ec987cc62ceacec69acf6545bb59b86 100644
 --- a/lib/puppeteer/api/Frame.js

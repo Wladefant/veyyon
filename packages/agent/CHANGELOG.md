@@ -5,6 +5,13 @@
 ### Added
 
 - Add an opt-in experiment that restarts provider context with a tool-free recap and emits numeric usage receipts ([#1235](https://github.com/Wladefant/veyyon/issues/1235)).
+
+## [1.12.5] - 2026-12-03
+
+### Fixed
+
+- Reject late staged summaries after cancellation so they cannot refill shared checkpoints ([Refs #1225](https://github.com/Wladefant/veyyon/issues/1225)).
+
 ## [1.12.4] - 2026-11-28
 
 ### Added
@@ -13,7 +20,6 @@
 
 ### Fixed
 
-- Reject late staged summaries after cancellation so they cannot refill shared checkpoints ([Refs #1225](https://github.com/Wladefant/veyyon/issues/1225)).
 - Let the retry ladder move past a Codex fallback when credential lookup stalls ([Refs #1273](https://github.com/Wladefant/veyyon/issues/1273)).
 - Exclude restated session blocks from the retained-history budget so manual compaction leaves genuinely small conversations alone ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 

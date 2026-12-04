@@ -144,6 +144,7 @@ import {
 	type IrcMessage,
 	type IrcPersistedDeliveryFacts,
 	type IrcPersistedDeliveryTelemetry,
+	IrcQueuedDeliveryError,
 	projectIrcDeliveryTelemetry,
 } from "../task/irc-bus";
 import { reserveNativeLane } from "../task/native-lane-capacity";
@@ -961,6 +962,7 @@ export class AgentSession {
 	 *  because #canAutoContinueForFollowUp suppresses follow-up auto-resume while a user interrupt is
 	 *  in effect, even though the wake left a provider-valid tail. */
 	#wakeForIrc(records: CustomMessage[], recovering = false): Promise<void> {
+		if (this.#isDisposed) return Promise.resolve();
 		if (!this.#ircContinuations) {
 			this.#ircContinuations = new IrcContinuationOutbox(this.sessionManager);
 		}
@@ -1009,8 +1011,9 @@ export class AgentSession {
 					: undefined;
 		if (typeof phaseId === "string" && selfId) {
 			if (this.#ircActivePhase === phaseId) return Promise.resolve();
-			if (!recovering && outbox.hasPhase(phaseId)) return Promise.resolve();
-			outbox.begin(phaseId, parentRecord);
+			if (!outbox.begin(phaseId, parentRecord) && (!recovering || !outbox.startRetained(phaseId))) {
+				return Promise.resolve();
+			}
 			this.#ircActivePhase = phaseId;
 		}
 		if (typeof completionId === "string" && parentRecord) this.#irc.inbox.takeCompletion(parentRecord);
@@ -1173,6 +1176,8 @@ export class AgentSession {
 							);
 						}
 						wakeAdmitted = true;
+						await this.#retry.maybeRestoreFallbackPrimary(wakeSignal);
+						if (this.#isDisposed || wakeSignal.aborted) return;
 						if (
 							inputs.length === 0 &&
 							parentRecord &&
@@ -1252,7 +1257,7 @@ export class AgentSession {
 						);
 					}
 				} finally {
-					this.#endInFlight();
+					if (wakeSignal === this.#wakeAbortController.signal) this.#endInFlight();
 				}
 			});
 		this.#ircWakeSettled = settled;
@@ -1319,7 +1324,7 @@ export class AgentSession {
 			disposed: () => this.#isDisposed,
 			beginTurn: () => this.#inFlight.begin(),
 			endTurn: () => this.#endInFlight(),
-			restoreFallbackPrimary: () => this.#retry.maybeRestoreFallbackPrimary(),
+			restoreFallbackPrimary: signal => this.#retry.maybeRestoreFallbackPrimary(signal),
 			retryGate: () => this.#retry.gate,
 			ttsrResume: () => this.#ttsr.resumePromise,
 			releaseTtsrResume: () => this.#ttsr.resolveResume(),
@@ -1709,7 +1714,16 @@ export class AgentSession {
 			injectIdle: async messages => {
 				const first = messages[0];
 				if (!first) return;
-				await this.agent.prompt(messages.length === 1 ? first : messages);
+				const signal = this.#wakeAbortController.signal;
+				this.#inFlight.begin();
+				try {
+					await this.#retry.maybeRestoreFallbackPrimary(signal);
+					signal.throwIfAborted();
+					await this.agent.prompt(messages.length === 1 ? first : messages);
+				} finally {
+					// Abort already cleared the old turn count before replacing its signal.
+					if (signal === this.#wakeAbortController.signal) this.#endInFlight();
+				}
 				if (messages.some(message => message.role === "custom" && message.customType === "mcp-event")) {
 					let persisted = false;
 					let lastError: unknown;
@@ -2131,7 +2145,6 @@ export class AgentSession {
 			sessionId: () => this.sessionId,
 			isDisposed: () => this.#isDisposed,
 			abortInProgress: () => this.#abortInProgress,
-			isStreaming: () => this.isStreaming,
 			planModeEnabled: () => this.#planMode.enabled,
 			hasTerminalTextAnswerWithoutQueuedWork: () => this.hasTerminalTextAnswerWithoutQueuedWork(),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
@@ -4116,6 +4129,9 @@ export class AgentSession {
 		});
 		// A command handled the text without the model.
 		if (expandedText === undefined) return false;
+		if (this.#abortInProgress && (!this.isStreaming || !options?.streamingBehavior)) {
+			throw new AgentBusyError();
+		}
 
 		// Magic keywords ("ultrathink", "orchestratez"): append hidden system notices after the
 		// user's message that steer this turn. User-authored prompts only — synthetic /
@@ -4215,6 +4231,10 @@ export class AgentSession {
 		return this.#custom.prompt(message, options);
 	}
 
+	#promptSetupInterrupted(generation: number, disposedAtStart: boolean): boolean {
+		return this.#promptGeneration !== generation || (!disposedAtStart && this.#isDisposed);
+	}
+
 	async #promptWithMessage(
 		message: AgentMessage,
 		expandedText: string,
@@ -4226,9 +4246,12 @@ export class AgentSession {
 			acceptTerminalEmptyStop?: boolean;
 		},
 	): Promise<void> {
+		if (this.#abortInProgress) throw new AgentBusyError();
+		const signal = this.#wakeAbortController.signal;
 		this.#inFlight.begin();
 		startupMarker("prompt:start");
 		const generation = this.#promptGeneration;
+		const disposedAtStart = this.#isDisposed;
 		// Queued context leaves its queue only when the agent takes this prompt's input; a prompt that
 		// ends before that (an interrupt, a throw) puts it back for the next one.
 		let queued: NextTurnLease | undefined;
@@ -4248,7 +4271,8 @@ export class AgentSession {
 			this.#resetPromptMaintenanceState();
 			this.#stopRetries.acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
 
-			await this.#retry.maybeRestoreFallbackPrimary();
+			await this.#retry.maybeRestoreFallbackPrimary(signal);
+			if (this.#promptSetupInterrupted(generation, disposedAtStart)) return;
 
 			// Validate model
 			if (!this.model) throw new Error(noModelSelectedMessage(this.#config.modelRegistry.getError()?.message));
@@ -4257,6 +4281,7 @@ export class AgentSession {
 			// `getApiKey` refreshed it and produced nothing; the message tells those apart.
 			const registry = this.#config.modelRegistry;
 			const apiKey = await registry.getApiKey(this.model, this.sessionId);
+			if (this.#promptSetupInterrupted(generation, disposedAtStart)) return;
 			if (!apiKey) {
 				const provider = this.model.provider;
 				const signedIn = registry.authStorage.hasAuth(provider);
@@ -4272,9 +4297,7 @@ export class AgentSession {
 			// rebuilt context re-expands every message the window stood in for, and
 			// any check below would measure (and compact) that expanded span.
 			await this.#compaction.portUnreadableRemoteCompaction();
-			if (this.#promptGeneration !== generation) {
-				return;
-			}
+			if (this.#promptSetupInterrupted(generation, disposedAtStart)) return;
 			// Check whether an aborted response left enough context pressure to require
 			// in-place compaction before this prompt starts its agent loop.
 			const lastAssistant = findLastAssistantMessage(this.agent.state.messages);
@@ -4299,11 +4322,8 @@ export class AgentSession {
 
 			messages.push(message);
 
-			// Early bail-out: if a newer abort/prompt cycle started during setup,
-			// return before mutating shared state (nextTurn messages, system prompt).
-			if (this.#promptGeneration !== generation) {
-				return;
-			}
+			// Don't take queued context if setup was interrupted.
+			if (this.#promptSetupInterrupted(generation, disposedAtStart)) return;
 
 			// Inject any pending "nextTurn" messages as context alongside the user message
 			queued = this.#nextTurn.lease();
@@ -4326,10 +4346,7 @@ export class AgentSession {
 			messages.push(...(await this.#turnInput.beforeAgentStart(expandedText, options?.images, message)));
 			startupMarker("prompt:before-agent-start:done");
 
-			// Bail out if a newer abort/prompt cycle has started since we began setup
-			if (this.#promptGeneration !== generation) {
-				return;
-			}
+			if (this.#promptSetupInterrupted(generation, disposedAtStart)) return;
 
 			// Auto thinking: classify this real user turn and set the effective level
 			// before the model request. Synthetic/tool-continuation turns (developer/
@@ -4337,17 +4354,13 @@ export class AgentSession {
 			// failures fall back to a concrete level inside the helper.
 			if (this.#thinking.isAuto && message.role === "user") {
 				await this.#thinking.applyAuto(expandedText, generation);
-				if (this.#promptGeneration !== generation) {
-					return;
-				}
+				if (this.#promptSetupInterrupted(generation, disposedAtStart)) return;
 			}
 
 			startupMarker("prompt:pre-prompt-compaction:start");
 			await this.#contextCheck.beforePrompt(messages);
 			startupMarker("prompt:pre-prompt-compaction:done");
-			if (this.#promptGeneration !== generation) {
-				return;
-			}
+			if (this.#promptSetupInterrupted(generation, disposedAtStart)) return;
 
 			// Built after the pre-prompt compaction, which restates a block it summarized
 			// away, so the two never both send one. Ahead of the memories for the same reason
@@ -4371,7 +4384,7 @@ export class AgentSession {
 			}
 		} finally {
 			queued?.release();
-			this.#endInFlight();
+			if (signal === this.#wakeAbortController.signal) this.#endInFlight();
 		}
 	}
 
@@ -4534,8 +4547,11 @@ export class AgentSession {
 		message: CustomMessage,
 		options?: { acceptTerminalEmptyStop?: boolean },
 	): Promise<void> {
+		const signal = this.#wakeAbortController.signal;
 		this.#inFlight.begin();
 		try {
+			await this.#retry.maybeRestoreFallbackPrimary(signal);
+			signal.throwIfAborted();
 			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
 			if (acceptTerminalEmptyStop) {
 				this.#resetPromptMaintenanceState();
@@ -4545,7 +4561,7 @@ export class AgentSession {
 			await this.#continuations.waitForRecovery();
 		} finally {
 			this.#stopRetries.acceptTerminalEmptyStop = false;
-			this.#endInFlight();
+			if (signal === this.#wakeAbortController.signal) this.#endInFlight();
 		}
 	}
 
@@ -4761,10 +4777,6 @@ export class AgentSession {
 			await postPromptDrain;
 			await this.agent.waitForIdle();
 			await this.#goalRuntime.onTaskAborted({ reason: options?.goalReason ?? "interrupted" });
-			// Clear prompt-in-flight state: waitForIdle resolves when the agent loop's finally
-			// block runs, but nested prompt setup/finalizers may still be unwinding. Without this,
-			// a subsequent prompt() can incorrectly observe the session as busy after an abort.
-			this.#endInFlight(true);
 			this.#stopHook.reset();
 			this.#nextTurn.remove(message => message.customType === "session-stop-continuation");
 			// Safety net: if the agent loop aborted without producing an assistant
@@ -4785,6 +4797,9 @@ export class AgentSession {
 				this.#advisorRoster.preserveCard(card);
 			}
 		} finally {
+			// Prompt setup can outlive an abort. Clear its count before advancing
+			// the signal, even when abort cleanup failed.
+			this.#endInFlight(true);
 			if (!this.#isDisposed) this.#wakeAbortController = new AbortController();
 			this.#abortInProgress = false;
 			this.#drainStrandedQueuedMessages();
@@ -5303,6 +5318,7 @@ export class AgentSession {
 	 * returns without prompting; the prompt's own messages are dropped like every
 	 * other setup-time bail-out in `#promptWithMessage`, and the queued context
 	 * it leased goes back to its queue.
+	 * Do not start a waiting turn if the session is disposing.
 	 *
 	 * `accepted` runs the moment the agent takes `messages`. `Agent.prompt`
 	 * refuses a busy agent before it takes anything, so the busy agent is waited
@@ -5320,9 +5336,7 @@ export class AgentSession {
 				throw new Error("Timed out waiting for prior agent run to finish before prompting.");
 			}
 			await this.#queue.whileWaitingOnIdle(() => this.agent.waitForIdle());
-			if (this.#promptGeneration !== generation) {
-				return;
-			}
+			if (this.#promptGeneration !== generation || this.#isDisposed) return;
 		}
 		accepted();
 		await this.agent.prompt(messages, options);
@@ -5468,6 +5482,34 @@ export class AgentSession {
 	 */
 	drainPendingIrcInboxMessages(agentId: string, opts?: { from?: string; limit?: number }): IrcMessage[] {
 		return this.#irc.inbox.takeIncoming(agentId, opts);
+	}
+
+	/** Withdraw one queued phase without waking the child or handing off its journal. */
+	async cancelQueuedIrcPhase(agentId: string, parentId: string, messageId: string): Promise<void> {
+		if (this.#isDisposed || this.#config.agentId !== agentId) {
+			throw new Error("The child has no live IRC session owner.");
+		}
+		if (!this.#ircContinuations) this.#ircContinuations = new IrcContinuationOutbox(this.sessionManager);
+		this.#ircContinuations.cancelQueued(messageId, parentId);
+		try {
+			await this.sessionManager.ensureOnDisk();
+			await this.sessionManager.sync();
+		} catch (error) {
+			throw new Error(`Could not confirm durable IRC cancellation: ${errorMessage(error)}`);
+		}
+	}
+
+	async #deliverQueuedIrcPhase(outbox: IrcContinuationOutbox, id: string, record: CustomMessage): Promise<void> {
+		outbox.begin(id, record, true);
+		try {
+			await this.sessionManager.ensureOnDisk();
+			await this.sessionManager.sync();
+			if (!this.#isDisposed && !this.#ircActivePhase && !this.isStreaming) {
+				await this.replayIrcContinuations();
+			}
+		} catch (error) {
+			throw new IrcQueuedDeliveryError(errorMessage(error), { cause: error });
+		}
 	}
 
 	/**
@@ -5631,13 +5673,8 @@ export class AgentSession {
 						}
 					}
 				} else {
-					outbox.begin(msg.id, record);
-					await this.sessionManager.ensureOnDisk();
-					await this.sessionManager.sync();
+					await this.#deliverQueuedIrcPhase(outbox, msg.id, record);
 					if (this.#isDisposed) return "injected";
-					if (!this.#ircActivePhase && !this.isStreaming) {
-						await this.replayIrcContinuations();
-					}
 				}
 			} else {
 				this.#irc.inbox.queueInterrupt(record);
@@ -5652,10 +5689,7 @@ export class AgentSession {
 			const outbox = this.#ircContinuations;
 			if (!this.isStreaming && (this.#ircActivePhase || outbox.unfinished().length > 0)) {
 				// Idle continuations retain separate phases; live input must reach the next model step.
-				outbox.begin(msg.id, record);
-				await this.sessionManager.ensureOnDisk();
-				await this.sessionManager.sync();
-				if (!this.#ircActivePhase) await this.replayIrcContinuations();
+				await this.#deliverQueuedIrcPhase(outbox, msg.id, record);
 				return "injected";
 			}
 		}

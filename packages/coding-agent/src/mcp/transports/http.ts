@@ -4,7 +4,6 @@
  * Implements JSON-RPC 2.0 over HTTP POST with optional SSE streaming.
  * Based on MCP spec 2025-03-26.
  */
-import * as AIError from "@veyyon/ai/error";
 import { isAbortError, logger, readSseEvents, readSseJson, Snowflake, untilAborted } from "@veyyon/utils";
 import { isRecord } from "@veyyon/utils/type-guards";
 import { describeJsonRpcError } from "../incoming-message";
@@ -107,14 +106,15 @@ async function sendJsonRpc(
 /**
  * POST one JSON-RPC message to `url` for either HTTP transport. A 401 or 403 runs the target's
  * credential refresh once and sends the message again with the refreshed headers, rebuilding
- * provider-bound tool arguments for the new attempt. A response that is still not OK is thrown as
- * {@link mcpHttpFailure}, so a caller only ever receives a 2xx response.
+ * provider-bound tool arguments for the new attempt. Only a 2xx response is returned.
+ * The Streamable HTTP reply path discards error bodies and reports only the status.
  */
 export async function postJsonRpc(
 	target: JsonRpcPostTarget,
 	url: string,
 	body: JsonRpcMessage,
 	signal: AbortSignal | undefined,
+	failureDetail: "full" | "status" = "full",
 ): Promise<Response> {
 	let response = await sendJsonRpc(target, url, body, signal);
 	const refresh = response.status === 401 || response.status === 403 ? target.authRefresh() : undefined;
@@ -130,7 +130,11 @@ export async function postJsonRpc(
 			response = await sendJsonRpc(target, url, retryBody, signal);
 		}
 	}
-	if (!response.ok) throw await mcpHttpFailure(target.serverUrl(), response);
+	if (!response.ok) {
+		if (failureDetail === "full") throw await mcpHttpFailure(target.serverUrl(), response);
+		void response.body?.cancel().catch(() => {});
+		throw new Error(`HTTP ${response.status}`);
+	}
 	return response;
 }
 
@@ -146,10 +150,11 @@ export async function deliverServerResponse(
 	url: string,
 	body: ServerRequestResponse,
 	timeoutMs: number,
+	failureDetail?: "status",
 ): Promise<void> {
 	const operation = createMCPTimeout(timeoutMs);
 	try {
-		const response = await postJsonRpc(target, url, body, operation.signal);
+		const response = await postJsonRpc(target, url, body, operation.signal, failureDetail);
 		await response.body?.cancel();
 	} catch (cause) {
 		reportUndeliveredServerResponse({
@@ -182,6 +187,8 @@ export function resolveSSEConnectTimeoutMs(configTimeout?: number): number {
 function isStreamMessage(value: unknown): value is JsonRpcMessage {
 	if (!isRecord(value) || value.jsonrpc !== "2.0") return false;
 	if ("method" in value) {
+		// JSON-RPC 2.0 requests/notifications and result/error responses are mutually exclusive.
+		if ("result" in value || "error" in value) return false;
 		if (typeof value.method !== "string" || (value.params !== undefined && !isRecord(value.params))) return false;
 		return !("id" in value) || typeof value.id === "string" || typeof value.id === "number";
 	}
@@ -566,29 +573,6 @@ export class HttpTransport implements MCPTransport {
 		const operation = createMCPTimeout(timeout, signal);
 		try {
 			return await this.#executeRequest<T>(method, params, options, operation, timeout);
-		} catch (error) {
-			// Retry once on auth failure if onAuthError is wired and operation has not aborted
-			const status = error instanceof Error ? AIError.status(error) : undefined;
-			if (this.onAuthError && (status === 401 || status === 403) && !operation.signal?.aborted) {
-				try {
-					const newHeaders = await untilAborted(operation.signal, this.onAuthError());
-					if (newHeaders && !operation.signal?.aborted) {
-						// Persist refreshed headers so subsequent requests use them directly
-						this.config = { ...this.config, headers: newHeaders };
-						const retryParams = await untilAborted(operation.signal, rebuildMCPToolCallParamsForAttempt(params));
-						return await this.#executeRequest<T>(method, retryParams, options, operation, timeout);
-					}
-				} catch (authError) {
-					if (operation.isTimeoutAbort(authError)) {
-						throw new Error(mcpTimeoutMessage({ url: this.config.url }, `request "${method}"`, timeout));
-					}
-					throw authError;
-				}
-			}
-			if (operation.isTimeoutAbort(error)) {
-				throw new Error(mcpTimeoutMessage({ url: this.config.url }, `request "${method}"`, timeout));
-			}
-			throw error;
 		} finally {
 			operation.clear();
 		}
@@ -729,7 +713,13 @@ export class HttpTransport implements MCPTransport {
 	 */
 	async #sendServerResponse(body: ServerRequestResponse): Promise<void> {
 		if (!this.#connected) return;
-		await deliverServerResponse(this.#postTarget, this.config.url, body, resolveMCPTimeoutMs(this.config.timeout));
+		await deliverServerResponse(
+			this.#postTarget,
+			this.config.url,
+			body,
+			resolveMCPTimeoutMs(this.config.timeout),
+			"status",
+		);
 	}
 	async notify(method: string, params?: Record<string, unknown>): Promise<void> {
 		if (!this.#connected) {

@@ -105,6 +105,7 @@ import { prepareEntryForPersistence } from "./session-persistence";
 import {
 	FileSessionStorage,
 	fileObjectIdentity,
+	JournalLockBusyError,
 	type JournalSnapshot,
 	MemorySessionStorage,
 	type PinnedSessionReader,
@@ -571,6 +572,8 @@ export class SessionManager {
 	#diskFailureLogged = false;
 	/** Bumped on every sync rewrite / chain reset so stale queued tasks become no-ops. */
 	#diskEpoch = 0;
+	/** Most recently queued atomic rewrite, until its disk work starts. */
+	#queuedAtomicRewrite: DiskQueueOptions | undefined;
 	/**
 	 * UTF-8 bytes of the file the most recent {@link #fileLines} or {@link #tailLines} pass produced. The body is
 	 * never held whole, so this is how a publish knows the file's size without
@@ -586,7 +589,9 @@ export class SessionManager {
 	 * freshly-published file.
 	 */
 	#atomicRewriteFenceEpoch: number | null = null;
-	/** Set by synchronous appends that land while an atomic replacement is active. */
+	/** The grant queue owns this fence independently of the atomic rewrite queue. */
+	#grantAppendFenceEpoch: number | null = null;
+	/** Set by synchronous appends that land while publication is fenced. */
 	#atomicRewriteDirty = false;
 
 	/**
@@ -621,8 +626,14 @@ export class SessionManager {
 	 * without reading the file: a different inode means someone republished the
 	 * path, whether or not the body they wrote is the same length as ours.
 	 */
-	#publishedFileState: { size: number; identity?: string; lines?: PublishedLines; ownedIds?: Set<string> } | null =
-		null;
+	#publishedFileState: {
+		size: number;
+		identity?: string;
+		lines?: PublishedLines;
+		ownedIds?: Set<string>;
+		/** Start of the first receipt appended after an entry. Loaded layouts exclude such receipts. */
+		firstNonHeadReceiptOffset?: number;
+	} | null = null;
 	/** Raw receipt lines this journal holds, in file order: ours and any preserved as read. Published in the head. */
 	#receiptLines: string[] = [];
 	/** The receipts in {@link #receiptLines} that validate for this root. */
@@ -1022,6 +1033,9 @@ export class SessionManager {
 		}
 		if (keep === 0) return undefined;
 		const keepBytes = keep < entryOffsets.length ? entryOffsets[keep]! : state.size;
+		// The new head already includes every receipt. Do not copy one again with the entries.
+		const receiptOffset = state.firstNonHeadReceiptOffset;
+		if (receiptOffset !== undefined && receiptOffset < keepBytes) return undefined;
 		return { lines, keep, keepBytes };
 	}
 
@@ -1518,7 +1532,7 @@ export class SessionManager {
 	 * yielding carries only the foreign lines the last atomic publish learned
 	 * about, which is all a synchronous path can do there.
 	 */
-	#rewriteSynchronously(): void {
+	#rewriteSynchronously(deferOnContention = false): void {
 		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
 		const sessionFile = this.#sessionFile;
 		const repairingFailedFork = this.#abortedForkLifecycleLinesByFile.has(sessionFile);
@@ -1580,6 +1594,10 @@ export class SessionManager {
 			try {
 				this.#storage.withJournalLockSync(sessionFile, runRewrite);
 			} catch (err) {
+				if (deferOnContention && err instanceof JournalLockBusyError) {
+					this.#publishInBackground();
+					return;
+				}
 				this.#noteDiskFailure(err);
 			}
 		} else {
@@ -1599,27 +1617,31 @@ export class SessionManager {
 	 * a superseding synchronous rewrite from being overwritten by the stale body
 	 * serialized before it ran.
 	 */
-	async #rewriteAtomically(updatedFrom = 0): Promise<void> {
+	async #rewriteAtomically(updatedFrom: number | "if-needed" = 0): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
-		this.#firstUpdatedEntry = Math.min(this.#firstUpdatedEntry, updatedFrom);
+		if (updatedFrom !== "if-needed") {
+			this.#firstUpdatedEntry = Math.min(this.#firstUpdatedEntry, updatedFrom);
+		}
 
 		const startEpoch = this.#diskEpoch;
-		await this.#scheduleDiskWork(
-			async () => {
-				if (await this.#runFencedAtomicRewrite(startEpoch)) {
-					// Same as the synchronous publish: the episode ends when the file is whole.
-					this.#clearDiskError();
-					this.#materializeBreadcrumb();
-					this.#hasTitleSlot = true;
-					this.#coolUnreachablePayloads();
-				}
-			},
-			// A whole-file publish is how a fault heals, so a fault latched while this waited its turn
-			// is no reason to skip it. Skipping also stranded the fence `#publishInBackground` takes:
-			// every later append was absorbed for a publish that never ran, and `flush()` resolved
-			// with those entries in memory only.
-			{ epoch: startEpoch, ignorePriorError: true },
-		);
+		// A full publish can heal a fault that latches while it waits on the chain.
+		const options = { epoch: startEpoch, ignorePriorError: true };
+		this.#queuedAtomicRewrite = options;
+		await this.#scheduleDiskWork(async () => {
+			if (this.#queuedAtomicRewrite === options) this.#queuedAtomicRewrite = undefined;
+			if (updatedFrom === "if-needed") {
+				// A publish ahead of this request may already have made the journal current.
+				if (this.#fileIsCurrent && !this.#rewriteRequired) return;
+				this.#firstUpdatedEntry = 0;
+			}
+			if (await this.#runFencedAtomicRewrite(startEpoch)) {
+				// Same as the synchronous publish: the episode ends when the file is whole.
+				this.#clearDiskError();
+				this.#materializeBreadcrumb();
+				this.#hasTitleSlot = true;
+				this.#coolUnreachablePayloads();
+			}
+		}, options);
 	}
 
 	/**
@@ -1634,6 +1656,11 @@ export class SessionManager {
 		this.#rewriteRequired = true;
 		this.#atomicRewriteDirty = true;
 		this.#atomicRewriteFenceEpoch = this.#diskEpoch;
+		if (this.#queuedAtomicRewrite?.epoch === this.#diskEpoch) {
+			// The queued publish has not serialized its body yet. Make it a full rewrite.
+			this.#firstUpdatedEntry = 0;
+			return;
+		}
 		this.#rewriteAtomically().catch(() => undefined);
 	}
 
@@ -1787,6 +1814,10 @@ export class SessionManager {
 		}
 	}
 
+	#hasAppendFence(): boolean {
+		return this.#atomicRewriteFenceEpoch === this.#diskEpoch || this.#grantAppendFenceEpoch === this.#diskEpoch;
+	}
+
 	#appendToSessionFile(entry: SessionEntry): void {
 		if (!this.#persist || !this.#sessionFile) return;
 		// A latched fault does not refuse this entry: it makes the entry the reason to
@@ -1809,7 +1840,7 @@ export class SessionManager {
 		// the pending atomic publish is guaranteed to abandon via its
 		// `commitGuard`, so appends can (and must) take the hot path so they
 		// don't strand in memory while `close()` returns without a rewrite.
-		if (this.#atomicRewriteFenceEpoch !== null && this.#atomicRewriteFenceEpoch === this.#diskEpoch) {
+		if (this.#hasAppendFence()) {
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = true;
 			this.#atomicRewriteDirty = true;
@@ -1831,7 +1862,8 @@ export class SessionManager {
 		// Cold/divergent: not on disk yet, or in-memory entries diverged from the
 		// file → rewrite the whole file synchronously and keep going.
 		if (!this.#fileIsCurrent || this.#rewriteRequired) {
-			this.#rewriteSynchronously();
+			// A lock held in this process can advance only after this append returns.
+			this.#rewriteSynchronously(true);
 			return;
 		}
 
@@ -1987,7 +2019,7 @@ export class SessionManager {
 			!this.#fileIsCurrent ||
 			this.#rewriteRequired ||
 			this.#firstUpdatedEntry !== Number.POSITIVE_INFINITY ||
-			this.#atomicRewriteFenceEpoch !== null ||
+			this.#hasAppendFence() ||
 			this.#foreignLines.length > 0 ||
 			!this.#fileIsExactlyAsPublished()
 		) {
@@ -2117,12 +2149,10 @@ export class SessionManager {
 			return;
 		}
 
-		// The entry is in `#entries` already, so a whole-file publish that runs after this point writes
-		// it, and its title slot, with the rest. A publish in progress may have serialized its body
-		// before the entry arrived: marking it dirty makes it publish again, as an append landing
-		// inside the rewrite does. The task below then finds the file replaced since it was scheduled
-		// and writes nothing, since appending the line a publish wrote records the change twice.
-		if (this.#atomicRewriteFenceEpoch !== null && this.#atomicRewriteFenceEpoch === this.#diskEpoch) {
+		// A publish may already own the title line. A rewrite replaces the published state;
+		// a grant append can add the line to the same state while draining its suffix.
+		const fenced = this.#hasAppendFence();
+		if (fenced) {
 			this.#atomicRewriteDirty = true;
 		}
 		const epoch = this.#diskEpoch;
@@ -2133,12 +2163,12 @@ export class SessionManager {
 				const sessionFile = this.#sessionFile;
 				if (!sessionFile || this.#publishedFileState !== published) return;
 				try {
-					const appended = this.#appendWriter().append(line);
-					// A synchronous append that ran since the entry joined `#entries` is ahead of it in
-					// the file, so the file order differs from the log's there and a rewrite plan ends
-					// its kept run at that entry.
-					this.#notePublishedAppend(entry, line);
-					await appended;
+					if (!fenced || !(published?.ownedIds?.has(entry.id) || published?.lines?.appended.includes(entry))) {
+						const appended = this.#appendWriter().append(line);
+						// An immediate append may have reached disk ahead of this queued entry.
+						this.#notePublishedAppend(entry, line);
+						await appended;
+					}
 					await this.#storage.updateSessionTitle(sessionFile, update);
 					if (this.#diskEpoch === epoch) this.#fileIsCurrent = true;
 				} catch {
@@ -3549,7 +3579,7 @@ export class SessionManager {
 		this.#forceFileCreation = true;
 		this.#retryPersistenceAfterFailure();
 		if (this.#fileIsCurrent && !this.#rewriteRequired) return;
-		await this.#rewriteAtomically();
+		await this.#rewriteAtomically("if-needed");
 	}
 
 	/** Flush pending writes. Call before switching sessions or on shutdown. */
@@ -3571,7 +3601,7 @@ export class SessionManager {
 		const dirty = this.#rewriteRequired && (!this.#deferredLegacyRewrite || !this.#fileIsCurrent);
 		// The active publish already owns entries that arrived under its append fence.
 		// Queue the flush behind it instead of asking for another full publish per child report.
-		const appendFence = this.#atomicRewriteFenceEpoch === this.#diskEpoch && this.#atomicRewriteDirty;
+		const appendFence = this.#hasAppendFence() && this.#atomicRewriteDirty;
 		if (retry || pendingMigration || (dirty && !appendFence)) {
 			await this.#rewriteAtomically();
 			this.#deferredLegacyRewrite = false;
@@ -4429,18 +4459,13 @@ export class SessionManager {
 		// Appending avoids relocating every entry when the receipt list, stored at the file head, grows.
 		// Fence synchronous appends until the receipt and every entry accumulated behind it are durable.
 		let appendAttempted = false;
-		this.#atomicRewriteFenceEpoch = epoch;
+		this.#grantAppendFenceEpoch = epoch;
 		try {
 			await this.#scheduleDiskWork(async () => {
 				await this.#closeWriterHandle();
 				const append = async () => {
 					const published = this.#publishedFileState;
-					if (
-						!published ||
-						!this.#fileIsCurrent ||
-						this.#rewriteRequired ||
-						!this.#fileIsExactlyAsPublished()
-					) {
+					if (!published || !this.#fileIsCurrent || this.#rewriteRequired || !this.#fileIsExactlyAsPublished()) {
 						throw new Error("Cannot append a launch grant to a changed session journal");
 					}
 					if (this.#diskEpoch !== epoch || this.#sessionFile !== sessionFile || this.#sessionId !== rootId) {
@@ -4454,24 +4479,30 @@ export class SessionManager {
 					appendAttempted = true;
 					for (const line of appendedLines) {
 						await writer.append(line);
+						if (entryCount > 0) published.firstNonHeadReceiptOffset ??= published.size;
 						published.size += Buffer.byteLength(line, "utf8");
 					}
-					for (; entryCount < this.#entries.length; entryCount++) {
-						const entry = this.#entries[entryCount]!;
-						const line = this.#lineFor(entry);
-						await writer.append(line);
-						this.#notePublishedAppend(entry, line);
-					}
-					await writer.sync();
+					// Drain entries that arrive during sync under the same journal lock.
+					do {
+						for (; entryCount < this.#entries.length; entryCount++) {
+							const entry = this.#entries[entryCount]!;
+							const line = this.#lineFor(entry);
+							await writer.append(line);
+							this.#notePublishedAppend(entry, line);
+						}
+						await writer.sync();
+						if (this.#diskEpoch !== epoch || this.#sessionFile !== sessionFile || this.#sessionId !== rootId) {
+							throw new Error("Root session changed before launch grant publication completed");
+						}
+					} while (entryCount < this.#entries.length);
+					this.#atomicRewriteDirty = false;
+					this.#rewriteRequired = this.#firstUpdatedEntry !== Number.POSITIVE_INFINITY;
+					this.#fileIsCurrent = !this.#rewriteRequired;
+					// Later appends can queue behind the journal lock instead of joining this drain.
+					this.#grantAppendFenceEpoch = null;
 				};
 				if (this.#storage.withJournalLock) await this.#storage.withJournalLock(sessionFile, append);
 				else await append();
-				if (this.#diskEpoch !== epoch || this.#sessionFile !== sessionFile || this.#sessionId !== rootId) {
-					throw new Error("Root session changed before launch grant publication completed");
-				}
-				this.#atomicRewriteDirty = false;
-				this.#rewriteRequired = this.#firstUpdatedEntry !== Number.POSITIVE_INFINITY;
-				this.#fileIsCurrent = !this.#rewriteRequired;
 			});
 			if (
 				this.#diskEpoch !== epoch ||
@@ -4492,7 +4523,7 @@ export class SessionManager {
 			this.#fileIsCurrent = false;
 			throw error;
 		} finally {
-			if (this.#atomicRewriteFenceEpoch === epoch) this.#atomicRewriteFenceEpoch = null;
+			if (this.#grantAppendFenceEpoch === epoch) this.#grantAppendFenceEpoch = null;
 		}
 	}
 

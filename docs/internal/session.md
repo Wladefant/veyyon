@@ -955,6 +955,7 @@ Rationale in code: avoid persisting sessions that never produced an assistant re
 ### Error behavior
 
 - Persistence errors are latched (`#diskFailure`) and rethrown on subsequent operations.
+- A same-process journal waiter rejects with `FileLockQueueTimeoutError` if the queue makes no progress for the default file-lock queue budget. This does not release the active holder or change the order of the remaining waiters.
 - First error is logged once with session file context.
 - Writer close is best-effort but propagates the first meaningful error.
 
