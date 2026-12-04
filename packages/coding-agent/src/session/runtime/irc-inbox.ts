@@ -264,21 +264,27 @@ export class IrcContinuationOutbox {
 	/** Retained native input with its durable phase ID lets activation recover a phase interrupted before its result was saved. */
 	unfinishedPhases(): Array<{ phaseId: string; record: CustomMessage }> {
 		const entries = this.#store.getEntries();
-		const completed = new Set(this.#results().map(result => result.phaseId));
+		const finished = new Set(this.#results().map(result => result.phaseId));
 		for (const entry of entries) {
 			if (
+				entry.type === "custom" &&
+				entry.customType === "irc:continuation-cancelled" &&
+				typeof entry.data === "string"
+			) {
+				finished.add(entry.data);
+			} else if (
 				entry.type === "custom" &&
 				entry.customType === "irc:completion-consumed" &&
 				typeof entry.data === "string"
 			) {
-				completed.add(`completion:${entry.data}`);
+				finished.add(`completion:${entry.data}`);
 			} else if (
 				entry.type === "custom_message" &&
 				entry.customType === "task:continuation" &&
 				Reflect.get(entry.details ?? {}, "streamingCompletion") === true
 			) {
 				const id = Reflect.get(entry.details ?? {}, "completionId");
-				if (typeof id === "string") completed.add(`completion:${id}`);
+				if (typeof id === "string") finished.add(`completion:${id}`);
 			}
 		}
 		const consumedSteers = new Set(
@@ -302,7 +308,7 @@ export class IrcContinuationOutbox {
 			const phaseId = Reflect.get(entry.data, "phaseId");
 			const record = Reflect.get(entry.data, "record") as CustomMessage | undefined;
 			return typeof phaseId === "string" &&
-				!completed.has(phaseId) &&
+				!finished.has(phaseId) &&
 				!consumedSteers.has(phaseId) &&
 				record?.role === "custom" &&
 				(record.customType === "irc:incoming" || record.customType === "task:continuation")
@@ -374,11 +380,63 @@ export class IrcContinuationOutbox {
 		return [...results.values()];
 	}
 
-	/** Claim synchronously in memory; the caller persists before executing the claimed phase. */
-	begin(phaseId: string, record?: CustomMessage): boolean {
+	/** Record new input. Only explicitly queued parent messages can be cancelled. */
+	begin(phaseId: string, record?: CustomMessage, queued = false): boolean {
 		if (this.hasPhase(phaseId)) return false;
-		this.#store.appendCustomEntry("irc:continuation-phase", { version: 1, phaseId, record });
+		this.#store.appendCustomEntry("irc:continuation-phase", {
+			version: 1,
+			phaseId,
+			record,
+			...(queued ? { queued } : {}),
+		});
 		return true;
+	}
+
+	/** Claim a retained phase before awaiting disk I/O or admitting it to the provider. */
+	startRetained(phaseId: string): boolean {
+		const { queued, started, cancelled } = this.#phaseClaim(phaseId);
+		if (cancelled) return false;
+		if (queued && !started) this.#store.appendCustomEntry("irc:continuation-started", phaseId);
+		return true;
+	}
+
+	/** Competes with startRetained in the same live owner. The caller must sync before acknowledging. */
+	cancelQueued(phaseId: string, parentId: string): void {
+		const { queued, started, cancelled } = this.#phaseClaim(phaseId);
+		const details = queued?.details ?? {};
+		if (!queued || Reflect.get(details, "from") !== parentId) {
+			throw new Error("No matching queued parent phase. Only explicitly queued messages can be cancelled.");
+		}
+		if (started) throw new Error("This IRC phase already started.");
+		if (cancelled) throw new Error("Cancellation was already claimed for this IRC phase.");
+		this.#store.appendCustomEntry("irc:continuation-cancelled", phaseId);
+	}
+
+	#phaseClaim(phaseId: string): { queued: CustomMessage | undefined; started: boolean; cancelled: boolean } {
+		let queued: CustomMessage | undefined;
+		let phases = 0;
+		let started = false;
+		let cancelled = false;
+		for (const entry of this.#store.getEntries()) {
+			if (entry.type !== "custom") continue;
+			if (entry.customType === "irc:continuation-started" && entry.data === phaseId) started = true;
+			if (entry.customType === "irc:continuation-cancelled" && entry.data === phaseId) cancelled = true;
+			if (entry.customType !== "irc:continuation-phase" || !entry.data || typeof entry.data !== "object") continue;
+			if (Reflect.get(entry.data, "phaseId") !== phaseId || ++phases !== 1) continue;
+			if (Reflect.get(entry.data, "version") !== 1 || Reflect.get(entry.data, "queued") !== true) continue;
+			const record = Reflect.get(entry.data, "record") as CustomMessage | undefined;
+			const details = record?.details ?? {};
+			if (
+				record?.role === "custom" &&
+				record.customType === "irc:incoming" &&
+				Reflect.get(details, "id") === phaseId &&
+				Reflect.get(details, "relation") === "parent" &&
+				Reflect.get(details, "streamingSteer") !== true
+			) {
+				queued = record;
+			}
+		}
+		return { queued: phases === 1 ? queued : undefined, started, cancelled };
 	}
 
 	beginAttempt(phaseId: string): void {

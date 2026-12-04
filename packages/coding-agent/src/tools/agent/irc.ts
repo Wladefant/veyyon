@@ -58,12 +58,15 @@ const DEFAULT_IRC_NOTICE_RUNTIME: IrcNoticeRuntime = {
 
 const ircSchema = toolSchema("irc", () =>
 	type({
-		op: type("'send' | 'wait' | 'inbox' | 'list'").describe("irc operation"),
+		op: type("'send' | 'wait' | 'inbox' | 'list' | 'cancel'").describe(
+			"cancel: withdraw one queued, unstarted message without waking or stopping your direct child",
+		),
 		"to?": type("string").describe(
-			'send: agent id, "all", "session:<id>", "session:project=<cwd-leaf>", "session:cwd=<absolute path>", or "session:all"',
+			'send: agent id, "all", "session:<id>", "session:project=<cwd-leaf>", "session:cwd=<absolute path>", or "session:all"; cancel: exact child agent id',
 		),
 		"message?": type("string").describe("send: message body"),
 		"replyTo?": type("string").describe("send: message id being answered"),
+		"messageId?": type("string").describe("cancel: queued message ID from a direct send receipt"),
 		"await?": type("boolean").describe('send: wait for the recipient\'s reply (invalid with to:"all")'),
 		"from?": type("string").describe("wait: only accept a message from this agent id"),
 		"timeoutMs?": type("number").describe("wait: timeout in milliseconds (0 waits indefinitely)"),
@@ -121,9 +124,10 @@ interface IrcTaskStartupRefusal extends IrcDeliveryReceipt {
 type IrcSendReceipt = IrcDeliveryReceipt | IrcTaskStartupRefusal;
 
 export interface IrcDetails {
-	op: "send" | "wait" | "inbox" | "list";
+	op: IrcParams["op"];
 	from?: string;
 	to?: string;
+	messageId?: string;
 	receipts?: IrcSendReceipt[];
 	/** Message consumed by `wait` / `send await:true`; null when the wait timed out. */
 	waited?: IrcMessage | null;
@@ -237,12 +241,29 @@ export class IrcTool implements AgentTool<typeof ircSchema.value, IrcDetails> {
 				);
 			case "send":
 				return this.#executeSend(registry, senderId, params, signal);
+			case "cancel":
+				return this.#executeCancel(senderId, params);
 			case "wait":
 				return this.#executeWait(registry, senderId, params, signal);
 			case "inbox":
 				return executeInbox(registry, senderId, params);
 			default:
 				return errorResult("Unknown irc op.", { op: params.op });
+		}
+	}
+
+	async #executeCancel(senderId: string, params: IrcParams): Promise<AgentToolResult<IrcDetails>> {
+		const to = params.to?.trim();
+		const messageId = params.messageId?.trim();
+		const details: IrcDetails = { op: "cancel", from: senderId, to, messageId };
+		if (!to || to === "all" || to.startsWith("session:") || !messageId) {
+			return errorResult('`to` (exact child ID) and `messageId` are required for op="cancel".', details);
+		}
+		try {
+			await IrcBus.global().cancelQueuedPhase(senderId, to, messageId);
+			return { content: [{ type: "text", text: `Cancelled queued IRC phase ${messageId} for ${to}.` }], details };
+		} catch (error) {
+			return errorResult(errorMessage(error), details);
 		}
 	}
 
@@ -469,6 +490,12 @@ export class IrcTool implements AgentTool<typeof ircSchema.value, IrcDetails> {
 			// Matched by role, because a driving agent's id names its conversation.
 			const suppressRelay = targetRefs.some(ref => ref.kind === "main");
 			const legs: (IrcDeliveryReceipt | undefined)[] = targets.map(() => undefined);
+			let messageId: string | undefined;
+			const onMessageId = isBroadcast
+				? undefined
+				: (id: string) => {
+						messageId = id;
+					};
 			const sends = Promise.all(
 				targets.map((target, index) =>
 					bus
@@ -477,7 +504,7 @@ export class IrcTool implements AgentTool<typeof ircSchema.value, IrcDetails> {
 							// Awaited sends mark the sender as blocked on an answer so a
 							// busy recipient that cannot reach a step boundary (async
 							// disabled) auto-replies instead of stranding the sender.
-							{ expectsReply: params.await || undefined, suppressRelay: suppressRelay || undefined },
+							{ expectsReply: params.await || undefined, suppressRelay: suppressRelay || undefined, onMessageId },
 						)
 						.then(receipt => {
 							legs[index] = receipt;
@@ -492,6 +519,7 @@ export class IrcTool implements AgentTool<typeof ircSchema.value, IrcDetails> {
 					? `- ${receipt.to}: failed — ${receipt.error ?? "unknown error"}`
 					: `- ${receipt.to}: ${receipt.outcome}`,
 			);
+			if (messageId) receiptLines.push(`Message ID: ${messageId}`);
 			const unconfirmed = targets.filter((_, index) => legs[index] === undefined);
 			if (unconfirmed.length > 0) {
 				const cause = signal?.aborted
@@ -507,7 +535,7 @@ export class IrcTool implements AgentTool<typeof ircSchema.value, IrcDetails> {
 							].join("\n"),
 						},
 					],
-					details: { op: "send", from: senderId, to, receipts },
+					details: { op: "send", from: senderId, to, receipts, ...(messageId ? { messageId } : {}) },
 				};
 			}
 
@@ -565,6 +593,7 @@ export class IrcTool implements AgentTool<typeof ircSchema.value, IrcDetails> {
 					from: senderId,
 					to,
 					receipts,
+					...(messageId ? { messageId } : {}),
 					...(waited !== undefined ? { waited } : {}),
 				},
 				isError: delivered.length === 0 && targets.length > 0,
