@@ -5,7 +5,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fsyncDirEntrySync, retryWindowsRename } from "@veyyon/utils/atomic-write";
 import { reportFault } from "@veyyon/utils/fault-sink";
-import { acquireFileLockSync, withFileLock, withFileLockSync } from "@veyyon/utils/file-lock";
+import {
+	acquireFileLockSync,
+	DEFAULT_FILE_LOCK_QUEUE_WAIT_MS,
+	FileLockQueueTimeoutError,
+	waitForFileLockQueueTurn,
+	withFileLock,
+	withFileLockSync,
+} from "@veyyon/utils/file-lock";
 import { hasFsCode, isEnoent } from "@veyyon/utils/fs-error";
 import { type PathState, pathStateSync } from "@veyyon/utils/fs-optional";
 // Owners, not the `@veyyon/utils` barrel: 5 modules against 74.
@@ -13,6 +20,7 @@ import * as logger from "@veyyon/utils/logger";
 import { peekFileEnds } from "@veyyon/utils/peek-file";
 import { isSessionFileName, sessionBackupName, sessionFileStem } from "@veyyon/utils/session-file";
 import { Snowflake } from "@veyyon/utils/snowflake";
+import { escapeTerminalText } from "@veyyon/utils/terminal-safe";
 import { toError } from "@veyyon/utils/type-guards";
 import { SESSION_TITLE_SLOT_ENTRY_TYPE } from "./session-entries";
 import { overlayTitleSlotContent, type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
@@ -21,7 +29,11 @@ import { windowsWriteThroughRenameSync } from "./windows-write-through-rename";
 const utf8Decoder = new TextDecoder("utf-8");
 
 const journalLockStorage = new AsyncLocalStorage<Set<string>>();
-const inProcessJournalQueues = new Map<string, Promise<void>>();
+interface JournalQueue {
+	tail: Promise<void>;
+	progress: PromiseWithResolvers<void>;
+}
+const inProcessJournalQueues = new Map<string, JournalQueue>();
 const syncJournalLockDepths = new Map<string, number>();
 interface JournalAppendBatch {
 	canonical: string;
@@ -77,26 +89,42 @@ export async function withJournalLock<T>(filePath: string, fn: () => Promise<T>)
 	if (held?.has(canonical)) {
 		return await fn();
 	}
-	let releaseQueue: () => void;
-	const gate = new Promise<void>(resolve => {
-		releaseQueue = resolve;
-	});
-	const priorQueue = inProcessJournalQueues.get(canonical) ?? Promise.resolve();
-	const queued = priorQueue.then(() => gate);
-	inProcessJournalQueues.set(canonical, queued);
-	await priorQueue;
-	const nextHeld = new Set(held);
-	nextHeld.add(canonical);
+	const existing = inProcessJournalQueues.get(canonical);
+	const priorQueue = existing?.tail;
+	const { promise: gate, resolve: releaseQueue } = Promise.withResolvers<void>();
+	const queued = priorQueue ? priorQueue.then(() => gate) : gate;
+	const queue = existing ?? { tail: queued, progress: Promise.withResolvers<void>() };
+	queue.tail = queued;
+	if (!existing) inProcessJournalQueues.set(canonical, queue);
+	let acquired = false;
 	try {
+		const budget = DEFAULT_FILE_LOCK_QUEUE_WAIT_MS;
+		acquired = await (!priorQueue || waitForFileLockQueueTurn(queue, priorQueue, budget));
+		if (!acquired) {
+			throw new FileLockQueueTimeoutError(
+				`Failed to acquire lock for ${escapeTerminalText(canonical)}: in-process journal queue made no progress for ${budget}ms`,
+			);
+		}
+		const nextHeld = new Set(held);
+		nextHeld.add(canonical);
 		appendBatch?.end();
 		await fsp.mkdir(path.dirname(canonical), { recursive: true });
 		return await withFileLock(canonical, async () => {
 			return await journalLockStorage.run(nextHeld, fn);
 		});
 	} finally {
-		releaseQueue!();
-		if (inProcessJournalQueues.get(canonical) === queued) {
+		releaseQueue();
+		if (!acquired) {
+			// A timed-out turn does not advance or remove the queue before its predecessor finishes.
+			void queued.then(() => {
+				if (queue.tail === queued) inProcessJournalQueues.delete(canonical);
+			});
+		} else if (queue.tail === queued) {
 			inProcessJournalQueues.delete(canonical);
+		} else {
+			const progressed = queue.progress;
+			queue.progress = Promise.withResolvers<void>();
+			progressed.resolve();
 		}
 	}
 }
