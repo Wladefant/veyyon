@@ -572,6 +572,8 @@ export class SessionManager {
 	#diskFailureLogged = false;
 	/** Bumped on every sync rewrite / chain reset so stale queued tasks become no-ops. */
 	#diskEpoch = 0;
+	/** Most recently queued atomic rewrite, until its disk work starts. */
+	#queuedAtomicRewrite: DiskQueueOptions | undefined;
 	/**
 	 * UTF-8 bytes of the file the most recent {@link #fileLines} or {@link #tailLines} pass produced. The body is
 	 * never held whole, so this is how a publish knows the file's size without
@@ -1618,8 +1620,12 @@ export class SessionManager {
 		this.#firstUpdatedEntry = Math.min(this.#firstUpdatedEntry, updatedFrom);
 
 		const startEpoch = this.#diskEpoch;
+		// A full publish can heal a fault that latches while it waits on the chain.
+		const options = { epoch: startEpoch, ignorePriorError: true };
+		this.#queuedAtomicRewrite = options;
 		await this.#scheduleDiskWork(
 			async () => {
+				if (this.#queuedAtomicRewrite === options) this.#queuedAtomicRewrite = undefined;
 				if (await this.#runFencedAtomicRewrite(startEpoch)) {
 					// Same as the synchronous publish: the episode ends when the file is whole.
 					this.#clearDiskError();
@@ -1628,11 +1634,7 @@ export class SessionManager {
 					this.#coolUnreachablePayloads();
 				}
 			},
-			// A whole-file publish is how a fault heals, so a fault latched while this waited its turn
-			// is no reason to skip it. Skipping also stranded the fence `#publishInBackground` takes:
-			// every later append was absorbed for a publish that never ran, and `flush()` resolved
-			// with those entries in memory only.
-			{ epoch: startEpoch, ignorePriorError: true },
+			options,
 		);
 	}
 
@@ -1648,6 +1650,11 @@ export class SessionManager {
 		this.#rewriteRequired = true;
 		this.#atomicRewriteDirty = true;
 		this.#atomicRewriteFenceEpoch = this.#diskEpoch;
+		if (this.#queuedAtomicRewrite?.epoch === this.#diskEpoch) {
+			// The queued publish has not serialized its body yet. Make it a full rewrite.
+			this.#firstUpdatedEntry = 0;
+			return;
+		}
 		this.#rewriteAtomically().catch(() => undefined);
 	}
 

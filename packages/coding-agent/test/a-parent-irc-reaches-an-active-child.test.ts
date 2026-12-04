@@ -2,7 +2,7 @@
  * This drives real AgentSession instances, lineage registration and IrcBus; only the provider is scripted.
  * Gap: it proves the mock-provider turn path, not delivery through an external provider or host process.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { readFile } from "node:fs/promises";
 import * as path from "node:path";
 import { setTimeout as delay, setImmediate } from "node:timers/promises";
@@ -12,7 +12,7 @@ import { AuthStorage } from "@veyyon/ai/auth-storage";
 import { createMockModel, type MockHandler } from "@veyyon/ai/providers/mock";
 import { OperatorNotices } from "@veyyon/kernel/session/operator-notices";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
-import { withJournalLock } from "@veyyon/kernel/session/session-storage";
+import { FileSessionStorage, withJournalLock } from "@veyyon/kernel/session/session-storage";
 import { isRecord, TempDir } from "@veyyon/utils";
 import { type } from "arktype";
 import { ModelRegistry } from "../src/config/model-registry";
@@ -34,14 +34,19 @@ afterEach(async () => {
 	IrcBus.resetGlobalForTests();
 });
 
-async function makeSession(id: string, response: MockHandler | MockHandler[], tools: AgentTool[] = []) {
+async function makeSession(
+	id: string,
+	response: MockHandler | MockHandler[],
+	tools: AgentTool[] = [],
+	storage?: FileSessionStorage,
+) {
 	const temp = TempDir.createSync("active-child-irc-");
 	const auth = await AuthStorage.create(path.join(temp.path(), "auth.db"));
 	auth.setRuntimeApiKey("mock", "test-key");
 	const responses = Array.isArray(response) ? response : [response];
 	const mock = createMockModel({ responses });
 	const modelRegistry = new ModelRegistry(auth, path.join(temp.path(), "models.yml"));
-	const sessionManager = SessionManager.create(temp.path(), temp.path());
+	const sessionManager = SessionManager.create(temp.path(), temp.path(), storage);
 	const agent = new Agent({
 		getApiKey: () => "fake-test-key",
 		initialState: {
@@ -226,14 +231,21 @@ describe("parent IRC delivery to an active child", () => {
 		const providerStarted = Promise.withResolvers<void>();
 		const releaseProvider = Promise.withResolvers<void>();
 		const parent = await makeSession("parent", { content: ["parent response"] });
-		const child = await makeSession("child", [
-			async () => {
-				providerStarted.resolve();
-				await releaseProvider.promise;
-				return { content: ["first response"] };
-			},
-			{ content: ["steer received"] },
-		]);
+		const storage = new FileSessionStorage();
+		const publishFile = spyOn(storage, "writeTextAtomic");
+		const child = await makeSession(
+			"child",
+			[
+				async () => {
+					providerStarted.resolve();
+					await releaseProvider.promise;
+					return { content: ["first response"] };
+				},
+				{ content: ["steer received"] },
+			],
+			[],
+			storage,
+		);
 		const registry = AgentRegistry.global();
 		registry.register({ id: "parent", displayName: "Parent", kind: "main", scope: "test", session: parent.session });
 		registry.register({
@@ -278,6 +290,8 @@ describe("parent IRC delivery to an active child", () => {
 				await Promise.all([lock, publish]);
 				expect(await delivery).toEqual({ to: "child", outcome: "injected" });
 				expect(acknowledgedUnderLock).toBe(false);
+				await child.sessionManager.flush();
+				expect(publishFile).toHaveBeenCalledTimes(1);
 			} finally {
 				releaseLock.resolve();
 				await lock;
