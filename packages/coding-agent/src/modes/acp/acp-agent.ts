@@ -1802,8 +1802,15 @@ export class AcpAgent implements Agent {
 				match = session;
 				continue;
 			}
-			canonicalPath ??= await fs.realpath(match.path);
-			if ((await fs.realpath(session.path)) !== canonicalPath) {
+			let candidatePath: string;
+			try {
+				canonicalPath ??= await fs.realpath(match.path);
+				candidatePath = await fs.realpath(session.path);
+			} catch {
+				// Neither transcript is safe to select if its identity could not be verified.
+				throw new Error("ACP could not verify the stored session ID");
+			}
+			if (candidatePath !== canonicalPath) {
 				throw new Error("ACP session ID is ambiguous");
 			}
 		}
