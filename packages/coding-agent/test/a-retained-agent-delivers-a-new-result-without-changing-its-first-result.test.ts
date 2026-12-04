@@ -1,23 +1,190 @@
-/** WHY: IRC wake turns bypass the initial executor result. A second yield disappeared behind immutable A.
- * This exercises the real durable outbox and session store. It does not prove provider behavior or model instruction compliance. */
-import { afterEach, describe, expect, it } from "bun:test";
+/** Exercise retained IRC input and output through the real journal with a scripted provider. */
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { Agent, type AgentTool } from "@veyyon/agent-core";
+import { AuthStorage } from "@veyyon/ai/auth-storage";
+import { createMockModel, type MockResponse } from "@veyyon/ai/providers/mock";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { TempDir } from "@veyyon/utils";
+import { enterIsolatedConfigRoot } from "../../utils/test/helpers/isolated-config-root";
+import { ModelRegistry } from "../src/config/model-registry";
+import { Settings } from "../src/config/settings";
+import { AgentRegistry } from "../src/registry/agent-registry";
+import { AgentSession } from "../src/session/agent-session";
+import { convertToLlm } from "../src/session/messages";
 import { IrcContinuationOutbox } from "../src/session/runtime/irc-inbox";
+import { IrcBus } from "../src/task/irc-bus";
+import type { ToolSession } from "../src/tools";
+import { IrcTool } from "../src/tools/agent/irc";
+import { YieldTool } from "../src/tools/agent/yield";
 
-const resources: TempDir[] = [];
-afterEach(() => {
-	for (const resource of resources.splice(0)) resource.removeSync();
+interface TestResources {
+	temp: TempDir;
+	sessions: AgentSession[];
+	auth: AuthStorage[];
+	release?: () => void;
+	restoreConfig?: () => void;
+}
+
+const resources: TestResources[] = [];
+afterEach(async () => {
+	for (const resource of resources.splice(0)) {
+		resource.release?.();
+		for (const session of resource.sessions) await session.dispose();
+		for (const auth of resource.auth) auth.close();
+		resource.restoreConfig?.();
+		resource.temp.removeSync();
+	}
+	AgentRegistry.resetGlobalForTests();
+	IrcBus.resetGlobalForTests();
 });
 function store(): SessionManager {
 	const temp = TempDir.createSync("native-continuation-");
-	resources.push(temp);
+	resources.push({ temp, sessions: [], auth: [] });
 	return SessionManager.create(temp.path(), temp.path());
 }
 
+function yieldedResult(value: string): MockResponse {
+	return {
+		content: [{ type: "toolCall", id: `yield-${value}`, name: "yield", arguments: { result: { data: { value } } } }],
+		stopReason: "toolUse",
+	};
+}
+
+async function retainedIrcFixture(holdSecondPhase = false) {
+	const temp = TempDir.createSync("retained-irc-cancel-");
+	const resource: TestResources = { temp, sessions: [], auth: [] };
+	resources.push(resource);
+	resource.restoreConfig = enterIsolatedConfigRoot("retained-irc-cancel", { defaultProfile: true }).restore;
+	const registry = AgentRegistry.global();
+	const makeSession = async (id: string, responses: MockResponse[]) => {
+		const auth = await AuthStorage.create(path.join(temp.path(), `${id}.db`));
+		auth.setRuntimeApiKey("mock", "test-key");
+		resource.auth.push(auth);
+		const model = createMockModel({ responses });
+		const modelRegistry = new ModelRegistry(auth, path.join(temp.path(), `${id}-models.yml`));
+		const tools: AgentTool[] = [new YieldTool({ outputSchema: undefined } as ToolSession)];
+		const sessionManager = SessionManager.create(temp.path(), temp.path());
+		const agent = new Agent({
+			getApiKey: () => "fake-test-key",
+			initialState: { model, systemPrompt: ["Test worker"], tools, messages: [] },
+			convertToLlm,
+			streamFn: model.stream,
+		});
+		const instance = new AgentSession({
+			agent,
+			agentId: id,
+			agentKind: id === "owner" ? "main" : "sub",
+			sessionManager,
+			settings: Settings.isolated({
+				"compaction.enabled": false,
+				"retry.enabled": false,
+				"todo.enabled": false,
+				"todo.reminders": false,
+			}),
+			modelRegistry,
+			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
+		});
+		resource.sessions.push(instance);
+		return { instance, sessionManager, model };
+	};
+	const owner = await makeSession("owner", [{ content: ["owner done"], stopReason: "stop" }]);
+	const worker = await makeSession("worker", [yieldedResult("first"), yieldedResult("second")]);
+	registry.register({ id: "owner", displayName: "Owner", kind: "main", scope: "test", session: owner.instance });
+	registry.register({
+		id: "worker",
+		displayName: "Worker",
+		kind: "sub",
+		parentId: "owner",
+		scope: "test",
+		session: worker.instance,
+	});
+
+	const gates = Array.from({ length: holdSecondPhase ? 2 : 1 }, () => ({
+		entered: Promise.withResolvers<void>(),
+		release: Promise.withResolvers<void>(),
+	}));
+	const prompt = worker.instance.agent.prompt.bind(worker.instance.agent);
+	let promptCount = 0;
+	spyOn(worker.instance.agent, "prompt").mockImplementation(async (...args) => {
+		const gate = gates[promptCount++];
+		if (gate) {
+			gate.entered.resolve();
+			await gate.release.promise;
+		}
+		return prompt(...args);
+	});
+	resource.release = () => {
+		for (const gate of gates) gate.release.resolve();
+	};
+	const tool = (id: string) => new IrcTool({ getAgentId: () => id, agentRegistry: registry } as ToolSession);
+	const parentTool = tool("owner");
+	const send = async (body: string) => {
+		const result = await parentTool.execute(`send-${body}`, { op: "send", to: "worker", message: body });
+		expect(result.details?.receipts?.[0]?.outcome).toMatch(/^(injected|woken)$/);
+		const messageId = IrcBus.global().log().find(entry => entry.message.body === body)!.message.id;
+		return { messageId, result };
+	};
+	const cancel = (messageId: string, caller = "owner") =>
+		tool(caller).execute("cancel", { op: "cancel", to: "worker", messageId } as never);
+	const a = await send("Phase A");
+	await gates[0]!.entered.promise;
+	const b = await send("Phase B");
+	return { registry, worker, a, b, send, cancel, gates };
+}
+
 describe("retained agent result delivery", () => {
+	it("cancels a queued phase before provider input and preserves FIFO across journal reopen", async () => {
+		const { worker, a, b, send, cancel, gates } = await retainedIrcFixture();
+		const c = await send("Phase C");
+		const cancelled = await cancel(b.messageId);
+		expect(cancelled.isError).not.toBe(true);
+		expect(cancelled.details).toMatchObject({ op: "cancel", messageId: b.messageId });
+		expect(b.result.details).toMatchObject({ messageId: b.messageId });
+		expect(worker.model.calls).toHaveLength(0);
+
+		const reopened = await SessionManager.open(worker.sessionManager.getSessionFile()!);
+		const pending = new IrcContinuationOutbox(reopened).unfinishedPhases().map(phase => phase.phaseId);
+		expect(pending).toEqual([a.messageId, c.messageId]);
+
+		gates[0]!.release.resolve();
+		await worker.instance.waitForIdle();
+		const inputs = worker.model.calls.map(call => JSON.stringify(call.context.messages));
+		expect(inputs).toHaveLength(2);
+		expect(inputs[0]).toContain("Phase A");
+		expect(inputs[0]).not.toContain("Phase C");
+		expect(inputs[1]).toContain("Phase C");
+		expect(inputs.join("\n")).not.toContain("Phase B");
+	});
+
+	it("refuses cancellation by a non-parent without removing the queued phase", async () => {
+		const { worker, registry, b, cancel } = await retainedIrcFixture();
+		registry.register({
+			id: "outsider",
+			displayName: "Outsider",
+			kind: "sub",
+			parentId: "owner",
+			scope: "test",
+			session: null,
+		});
+		const refused = await cancel(b.messageId, "outsider");
+		expect(refused.isError).toBe(true);
+		expect(refused.content).toContainEqual({ type: "text", text: expect.stringContaining("direct parent") });
+		const pending = new IrcContinuationOutbox(worker.sessionManager).unfinishedPhases();
+		expect(pending.map(phase => phase.phaseId)).toContain(b.messageId);
+	});
+
+	it("refuses cancellation once wake claims a queued phase, before it reaches the provider", async () => {
+		const { worker, b, cancel, gates } = await retainedIrcFixture(true);
+		gates[0]!.release.resolve();
+		await gates[1]!.entered.promise;
+		expect(worker.model.calls).toHaveLength(1);
+		const refused = await cancel(b.messageId);
+		expect(refused.isError).toBe(true);
+		expect(refused.content).toContainEqual({ type: "text", text: expect.stringContaining("already started") });
+	});
+
 	it("keeps A immutable and gives B a separate replay-stable handle", async () => {
 		const session = store();
 		const dir = session.getArtifactsDir()!;
