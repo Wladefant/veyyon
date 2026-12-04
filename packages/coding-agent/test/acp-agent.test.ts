@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { setImmediate, setTimeout } from "node:timers/promises";
@@ -1598,8 +1599,8 @@ describe("ACP agent", () => {
 	// load nor unloaded fork may pick a history by recency or mutate either copy.
 	// These fixtures do not cover aliases to one file or concurrent replacement.
 	for (const operation of ["load", "fork"] as const) {
-		for (const newerProject of ["first", "second"] as const) {
-			it(`rejects ambiguous stored IDs during ${operation} with the ${newerProject} project newer`, async () => {
+		for (const scenario of ["first newer", "second newer", "second unavailable", "first unavailable"] as const) {
+			it(`rejects a stored ID during ${operation} with the ${scenario} transcript`, async () => {
 				const harness = await createHarness();
 				const first = new FakeAgentSession(harness.cwdA);
 				const second = new FakeAgentSession(harness.cwdB);
@@ -1617,24 +1618,44 @@ describe("ACP agent", () => {
 				fs.writeFileSync(secondPath, secondBytes);
 				const older = new Date("2025-01-01T00:00:00Z");
 				const newer = new Date("2025-01-02T00:00:00Z");
-				fs.utimesSync(firstPath, older, newerProject === "first" ? newer : older);
-				fs.utimesSync(secondPath, older, newerProject === "second" ? newer : older);
+				fs.utimesSync(firstPath, older, scenario === "first newer" ? newer : older);
+				fs.utimesSync(secondPath, older, scenario === "first newer" ? older : newer);
 				const storedBefore = (await SessionManager.listAll()).map(session => session.path).sort();
 				const updatesBefore = harness.updates.length;
 				const sessionsBefore = harness.sessions.length;
+				// The file can disappear after listing but before the duplicate check.
+				// For both unavailable cases, the first transcript is the older candidate.
+				let unavailablePath: string | undefined;
+				if (scenario === "first unavailable") unavailablePath = firstPath;
+				if (scenario === "second unavailable") unavailablePath = secondPath;
+				const realpath = fsp.realpath;
+				const canonicalize = unavailablePath === undefined ? undefined : spyOn(fsp, "realpath");
+				canonicalize?.mockImplementation(
+					new Proxy(realpath, {
+						async apply(target, receiver, args) {
+							if (args[0] === unavailablePath) {
+								throw Object.assign(new Error("transcript unavailable"), { code: "ENOENT" });
+							}
+							return Reflect.apply(target, receiver, args);
+						},
+					}),
+				);
 				try {
 					const request = { sessionId: first.sessionId, cwd: harness.cwdB, mcpServers: [] };
 					await expect(
 						operation === "load"
 							? harness.agent.loadSession(request)
 							: harness.agent.unstable_forkSession(request),
-					).rejects.toMatchObject({ message: "ACP session ID is ambiguous" });
+					).rejects.toMatchObject({
+						message: canonicalize ? "ACP could not verify the stored session ID" : "ACP session ID is ambiguous",
+					});
 					expect(harness.sessions).toHaveLength(sessionsBefore);
 					expect(harness.updates).toHaveLength(updatesBefore);
 					expect(fs.readFileSync(firstPath, "utf8")).toBe(firstBytes);
 					expect(fs.readFileSync(secondPath, "utf8")).toBe(secondBytes);
 					expect((await SessionManager.listAll()).map(session => session.path).sort()).toEqual(storedBefore);
 				} finally {
+					canonicalize?.mockRestore();
 					harness.abortController.abort();
 				}
 			});
