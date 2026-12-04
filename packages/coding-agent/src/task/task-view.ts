@@ -980,6 +980,9 @@ function appendSettlement(
 	if (!aborted && result.exitCode === 0) {
 		if (result.patchPath) rows.push(detailRow(place, [span(`Patch: ${result.patchPath}`, "dim")]));
 		else if (result.branchName) rows.push(detailRow(place, [span(`Branch: ${result.branchName}`, "dim")]));
+		for (const patchPath of result.nestedPatchPaths ?? []) {
+			rows.push(detailRow(place, [span(`Nested patch: ${patchPath}`, "dim")]));
+		}
 	}
 	// A set error never classifies as completed, and an abort's reason is already drawn under its row.
 	if (result.error && (!aborted || result.error !== result.abortReason)) {
