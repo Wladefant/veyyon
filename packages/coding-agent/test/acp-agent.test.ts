@@ -1625,15 +1625,17 @@ describe("ACP agent", () => {
 				const sessionsBefore = harness.sessions.length;
 				// The file can disappear after listing but before the duplicate check.
 				const realpath = fsp.realpath;
-				const canonicalize =
-					scenario === "second unavailable"
-						? spyOn(fsp, "realpath").mockImplementation(async file => {
-								if (file === secondPath) {
-									throw Object.assign(new Error("transcript unavailable"), { code: "ENOENT" });
-								}
-								return realpath(file);
-							})
-						: undefined;
+				const canonicalize = scenario === "second unavailable" ? spyOn(fsp, "realpath") : undefined;
+				canonicalize?.mockImplementation(
+					new Proxy(realpath, {
+						async apply(target, receiver, args) {
+							if (args[0] === secondPath) {
+								throw Object.assign(new Error("transcript unavailable"), { code: "ENOENT" });
+							}
+							return Reflect.apply(target, receiver, args);
+						},
+					}),
+				);
 				try {
 					const request = { sessionId: first.sessionId, cwd: harness.cwdB, mcpServers: [] };
 					await expect(
