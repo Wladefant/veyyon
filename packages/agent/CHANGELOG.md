@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.12.7] - 2026-12-04
+
 ### Added
 
 - Add an opt-in experiment that restarts provider context with a tool-free recap and emits numeric usage receipts ([#1235](https://github.com/Wladefant/veyyon/issues/1235)).

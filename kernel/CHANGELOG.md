@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [1.12.7] - 2026-12-04
+
 ### Fixed
 
 - Stop reporting a disk error when an IRC message arrives while the recipient's first journal write is waiting for its lock ([Refs #1173](https://github.com/Wladefant/veyyon/issues/1173)).
