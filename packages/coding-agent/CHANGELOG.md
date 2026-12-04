@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Show the normal folder icon and strip `~/Projects` in the status line even when home sits inside a temporary directory ([Refs #1393](https://github.com/Wladefant/veyyon/issues/1393)).
+
 ## [1.12.6] - 2026-12-03
 
 ### Fixed
