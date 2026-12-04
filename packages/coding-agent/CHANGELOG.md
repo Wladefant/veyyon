@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.12.7] - 2026-12-04
+
 ### Added
 
 - Let the SDK opt a fresh session into the context-compaction benchmark without changing the default behavior ([#1235](https://github.com/Wladefant/veyyon/issues/1235)).
@@ -13,6 +15,7 @@
 - Report a stalled same-process session journal instead of leaving a flush waiting indefinitely ([Refs #1399](https://github.com/Wladefant/veyyon/issues/1399)).
 - Report a clear error without local file paths when ACP cannot verify duplicate stored session IDs during load or fork ([Refs #901](https://github.com/Wladefant/veyyon/issues/901)).
 - Refuse to resume an ACP session when two transcripts in the requested working directory share its ID ([Refs #1405](https://github.com/Wladefant/veyyon/issues/1405)).
+- Show cancellation as pending while an inline child finishes active tool work. Keep its slot until it is safe to start a replacement ([#1410](https://github.com/Wladefant/veyyon/pull/1410)).
 
 ## [1.12.6] - 2026-12-03
 
