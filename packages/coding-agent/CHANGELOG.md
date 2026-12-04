@@ -13,6 +13,7 @@
 - Identify the task request-budget warning as an automated Veyyon notice ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).
 - Give non-isolated child tasks GitHub App command examples for the repository Git fetches from their working directory ([Refs #883](https://github.com/Wladefant/veyyon/issues/883)).
 - Keep a predecessor with a successor claim out of the parked roster and prevent it from waking without removing its history ([Refs #706](https://github.com/Wladefant/veyyon/issues/706)).
+- Show the normal folder icon and strip `~/Projects` in the status line even when home sits inside a temporary directory ([Refs #1393](https://github.com/Wladefant/veyyon/issues/1393)).
 
 ## [1.12.8] - 2026-12-05
 
