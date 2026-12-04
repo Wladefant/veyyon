@@ -72,6 +72,7 @@ import {
 import { SessionEntryIndex } from "./session-entry-index";
 import {
 	hasDuplicateJsonMemberNames,
+	launchGrantLineForPublication,
 	parseSubagentLaunchGrantLine,
 	serializeSubagentLaunchGrant,
 	validateSubagentLaunchGrant,
@@ -634,7 +635,7 @@ export class SessionManager {
 		/** Start of the first receipt appended after an entry. Loaded layouts exclude such receipts. */
 		firstNonHeadReceiptOffset?: number;
 	} | null = null;
-	/** Raw receipt lines this journal holds, in file order: ours and any preserved as read. Published in the head. */
+	/** Receipt lines in file order, published in the journal head. */
 	#receiptLines: string[] = [];
 	/** The receipts in {@link #receiptLines} that validate for this root. */
 	#grants: SubagentLaunchGrant[] = [];
@@ -1218,19 +1219,20 @@ export class SessionManager {
 					const leadingId = LEADING_ENTRY_ID.exec(bytes.toString("utf8", start, Math.min(start + 64, end)))?.[1];
 					if (leadingId !== undefined && this.#isOwnId(leadingId)) return;
 					const raw = bytes.toString("utf8", start, end);
+					const bom = raw.charCodeAt(0) === 0xfeff;
 					let entry: { id?: unknown; type?: unknown; customType?: unknown } | null;
 					try {
-						entry = JSON.parse(raw);
+						entry = JSON.parse(bom ? raw.slice(1) : raw);
 					} catch {
 						return;
 					}
 					if (entry?.type === SUBAGENT_LAUNCH_GRANT_ENTRY_TYPE) {
-						// Match exact bytes with multiplicity: a duplicate must remain visible
-						// to the receipt validator on reopen, not disappear as an owned line.
+						// Match with multiplicity after the same encoding check as the loader.
 						ownReceipts ??= this.#ownReceiptCounts();
-						this.#retainForeignReceipt(raw, ownReceipts, foreign);
+						this.#retainForeignReceipt(launchGrantLineForPublication(raw, bytes, start, end), ownReceipts, foreign);
 						return;
 					}
+					if (bom) return;
 					const id = entry?.id;
 					if (typeof id !== "string" || !id || this.#isOwnId(id) || aborted?.has(id)) return;
 					if (entry?.type === "session" || entry?.type === SESSION_TITLE_SLOT_ENTRY_TYPE) return;
@@ -2272,21 +2274,15 @@ export class SessionManager {
 	}
 
 	/**
-	 * Adopt the receipt lines a load read, keeping each line verbatim for the next publish. Count exact
-	 * copies of a verified receipt once. Every other receipt must name this root and have unique identities,
-	 * or the session refuses grant reads and new receipts.
+	 * Count exact copies of a verified receipt once. A receipt with invalid encoding already carries
+	 * a marker that fails v1 validation. Unverified receipts block grant reads and new receipts.
 	 */
-	#adoptSubagentLaunchGrants(
-		{ receiptLines: lines, nonExactReceiptIndexes }: LoadedSessionFile,
-		rootSessionId: string,
-	): void {
+	#adoptSubagentLaunchGrants({ receiptLines: lines }: LoadedSessionFile, rootSessionId: string): void {
 		const grants: SubagentLaunchGrant[] = [];
 		const verifiedLines = new Set<string>();
 		let problem: string | undefined;
-		for (let i = 0; i < lines.length; i++) {
-			const line = lines[i]!;
-			const exact = !nonExactReceiptIndexes?.has(i);
-			if (exact && verifiedLines.has(line)) continue;
+		for (const line of lines) {
+			if (verifiedLines.has(line)) continue;
 			const checked = parseSubagentLaunchGrantLine(line);
 			if (!checked.ok) {
 				problem ??= checked.problem;
@@ -2314,7 +2310,7 @@ export class SessionManager {
 				continue;
 			}
 			grants.push(grant);
-			if (exact) verifiedLines.add(line);
+			verifiedLines.add(line);
 		}
 		this.#receiptLines = [...lines];
 		this.#grants = grants;

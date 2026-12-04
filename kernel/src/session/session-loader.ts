@@ -1,4 +1,3 @@
-import { isUtf8 } from "node:buffer";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
@@ -33,7 +32,7 @@ import {
 	type SessionTitleSlotEntry,
 } from "./session-entries";
 import { checkSessionEntryShape } from "./session-entry-shape";
-import { isSubagentLaunchGrantRecord } from "./session-launch-grants";
+import { isSubagentLaunchGrantRecord, launchGrantLineForPublication } from "./session-launch-grants";
 import { LoadCooling, type LoadedColdHistory, type SkimmedProjection } from "./session-load-cooling";
 import { migrateToCurrentVersion } from "./session-migrations";
 import { isImageBlock, isImageDataPayload } from "./session-persistence";
@@ -215,9 +214,8 @@ function emitStitchedRecordNotice(options: SessionLoadOptions, stitched: number)
  */
 class SessionRecordLoop {
 	readonly entries: FileEntry[] = [];
-	/** Raw text of each receipt line, in file order. Receipts are never entries. */
+	/** Receipt lines in file order, with invalid encodings marked for publication. Never entries. */
 	readonly receiptLines: string[] = [];
-	nonExactReceiptIndexes?: Set<number>;
 	readonly #issues: SessionRecordIssue[] = [];
 	readonly #streaming: boolean;
 	readonly #logSource: string | undefined;
@@ -262,15 +260,18 @@ class SessionRecordLoop {
 
 	/** Feed one physical line and its byte length. A blank line only moves the cursor. */
 	push(text: string, byteLength: number, bytes?: Buffer, start = 0): void {
-		const strippedBom = bytes !== undefined && text.charCodeAt(0) === 0xfeff;
-		if (strippedBom) text = text.slice(1);
+		const bom = text.charCodeAt(0) === 0xfeff;
 		if (text.trim().length === 0) {
 			this.skip(byteLength);
 			return;
 		}
 		let value: unknown;
 		try {
-			value = JSON.parse(text);
+			value = JSON.parse(bom ? text.slice(1) : text);
+			// A receipt is never an ordinary malformed row to drop, even on a text read.
+			if (bom && bytes === undefined && !isSubagentLaunchGrantRecord(value)) {
+				throw new SyntaxError("Unexpected BOM in session record");
+			}
 		} catch {
 			this.#issues.push({ line: this.#line, byteOffset: this.#byteOffset, problem: "invalid JSON" });
 			logger.warn(
@@ -283,13 +284,7 @@ class SessionRecordLoop {
 			return;
 		}
 		if (isSubagentLaunchGrantRecord(value)) {
-			if (
-				strippedBom ||
-				(bytes !== undefined && text.includes("\ufffd") && !isUtf8(bytes.subarray(start, start + byteLength)))
-			) {
-				(this.nonExactReceiptIndexes ??= new Set()).add(this.receiptLines.length);
-			}
-			this.#keepReceipt(text, byteLength);
+			this.#keepReceipt(launchGrantLineForPublication(text, bytes, start, start + byteLength), byteLength);
 			return;
 		}
 		this.#take(value, byteLength);
@@ -374,7 +369,7 @@ class SessionRecordLoop {
 		this.skip(byteLength);
 	}
 
-	/** Keep a receipt line's exact text for the manager to validate and publish. */
+	/** Keep a receipt line outside the entry graph and step over its original bytes. */
 	#keepReceipt(text: string, byteLength: number): void {
 		if (this.entries.length !== 1) this.#hasNonHeadReceipt = true;
 		this.receiptLines.push(text);
@@ -426,10 +421,8 @@ export interface ParsedSessionContent {
 	entries: FileEntry[];
 	titleSlot: SessionTitleUpdate | undefined;
 	layout: SessionRecordLayout | undefined;
-	/** Raw text of each receipt line in the file, in file order. */
+	/** Receipt lines to validate and publish, in file order. */
 	receiptLines: string[];
-	/** Receipt indexes whose decoded text does not represent their original bytes. */
-	nonExactReceiptIndexes?: ReadonlySet<number>;
 	/** What a load asked to {@link SessionLoadOptions.coolCompactedHistory} moved to disk. */
 	cold?: LoadedColdHistory;
 }
@@ -760,7 +753,6 @@ export async function loadEntriesFromFileStream(
 			layout: loop.layout(),
 			cold,
 			receiptLines: loop.receiptLines,
-			nonExactReceiptIndexes: loop.nonExactReceiptIndexes,
 		};
 	} finally {
 		cooling?.finish();
@@ -805,9 +797,8 @@ export interface SessionFileLayout {
 
 export interface LoadedSessionFile {
 	entries: FileEntry[];
-	/** Raw text of each receipt line the file holds, in file order. */
+	/** Receipt lines to validate and publish, in file order. */
 	receiptLines: string[];
-	nonExactReceiptIndexes?: ReadonlySet<number>;
 	layout: SessionFileLayout | undefined;
 	/** What a load asked to {@link SessionLoadOptions.coolCompactedHistory} moved to disk. */
 	cold?: LoadedColdHistory;
@@ -879,7 +870,6 @@ export async function loadSessionFile(
 		cold: loaded.cold,
 		endsMidLine,
 		receiptLines: loaded.receiptLines,
-		nonExactReceiptIndexes: loaded.nonExactReceiptIndexes,
 	};
 }
 
