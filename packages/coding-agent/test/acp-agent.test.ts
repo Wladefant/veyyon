@@ -1599,7 +1599,7 @@ describe("ACP agent", () => {
 	// load nor unloaded fork may pick a history by recency or mutate either copy.
 	// These fixtures do not cover aliases to one file or concurrent replacement.
 	for (const operation of ["load", "fork"] as const) {
-		for (const scenario of ["first newer", "second newer", "second unavailable"] as const) {
+		for (const scenario of ["first newer", "second newer", "second unavailable", "first unavailable"] as const) {
 			it(`rejects a stored ID during ${operation} with the ${scenario} transcript`, async () => {
 				const harness = await createHarness();
 				const first = new FakeAgentSession(harness.cwdA);
@@ -1624,12 +1624,16 @@ describe("ACP agent", () => {
 				const updatesBefore = harness.updates.length;
 				const sessionsBefore = harness.sessions.length;
 				// The file can disappear after listing but before the duplicate check.
+				// For both unavailable cases, the first transcript is the older candidate.
+				let unavailablePath: string | undefined;
+				if (scenario === "first unavailable") unavailablePath = firstPath;
+				if (scenario === "second unavailable") unavailablePath = secondPath;
 				const realpath = fsp.realpath;
-				const canonicalize = scenario === "second unavailable" ? spyOn(fsp, "realpath") : undefined;
+				const canonicalize = unavailablePath === undefined ? undefined : spyOn(fsp, "realpath");
 				canonicalize?.mockImplementation(
 					new Proxy(realpath, {
 						async apply(target, receiver, args) {
-							if (args[0] === secondPath) {
+							if (args[0] === unavailablePath) {
 								throw Object.assign(new Error("transcript unavailable"), { code: "ENOENT" });
 							}
 							return Reflect.apply(target, receiver, args);
