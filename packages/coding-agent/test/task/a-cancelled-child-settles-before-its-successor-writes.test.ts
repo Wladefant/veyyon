@@ -234,6 +234,10 @@ it.each([
 			outerCalls: nested ? 1 : undefined,
 		});
 		expect(pending?.details).toMatchObject({ pendingCancellations: ["Original"], results: [] });
+		expect(pending?.content).toContainEqual({
+			type: "text",
+			text: "Cancellation pending for Original. Wait for settlement before starting a successor.",
+		});
 	} finally {
 		controller.abort();
 		releaseWrite.resolve();

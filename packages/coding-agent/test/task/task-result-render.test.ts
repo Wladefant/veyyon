@@ -339,6 +339,22 @@ describe("task live progress rendering", () => {
 		expect(second.at(-1)).not.toBe(first.at(-1));
 	});
 
+	it("does not mark a cancellation receipt successful, even beside a completed child", () => {
+		for (const results of [[], [makeSingleResult(0)]]) {
+			const details: TaskToolDetails = {
+				projectAgentsDir: null,
+				results,
+				pendingCancellations: ["StillWriting"],
+				totalDurationMs: 1,
+			};
+			const view = taskToolView.renderResult({ content: [], details }, { partial: false });
+			expect(view).toMatchObject({ state: "warning", header: { status: "warning" } });
+			const text = renderResultText(details, true, uiTheme);
+			expect(text).toContain("Cancellation pending");
+			expect(text).toContain("Cancellation requested for StillWriting (awaiting settlement)");
+		}
+	});
+
 	it("renders artifact rows with Patch, Branch, and Nested patch labels", () => {
 		const patchResult = makeSingleResult(0, {
 			patchPath: "/home/user/.veyyon/artifacts/iso.patch",

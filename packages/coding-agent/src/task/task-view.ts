@@ -1231,14 +1231,18 @@ function renderResult(result: TaskViewResult, context: ToolViewContext, rawArgs?
 	const settled = details.results !== undefined && details.results.length > 0;
 	const tally = tallyResults(settled ? details.results : []);
 	const refused = details.warning !== undefined;
-	const state = cardState(context.partial === true, refused, tally.counts);
-	// The header's fact is the spawn count alone; each row carries its own agent badge, so a joined
-	// list of types here would repeat them. Before anything spawns it falls back to the call's type.
-	const agentCount = settled ? details.results.length : (details.progress?.length ?? 0);
-	const headerRow = header(state, agentCount > 0 ? formatCount("agent", agentCount) : agentHeaderLabel(args));
+	const pending = details.pendingCancellations ?? [];
+	const state = cardState(context.partial === true, refused, tally.counts, pending.length > 0);
+	// Each row carries its own agent badge. Before a spawn appears, use the call's type.
+	const agentCount = details.progress?.length || (details.results?.length ?? 0) + pending.length;
+	const headerRow = header(
+		state,
+		agentCount > 0 ? formatCount("agent", agentCount) : agentHeaderLabel(args),
+		pending.length > 0 ? "Cancellation pending" : undefined,
+	);
 	const rows = settled
 		? settledAgentRows(details, card, frozen, tally)
-		: liveAgentRows(details.progress ?? [], card, frozen, details.pendingCancellations ?? []);
+		: liveAgentRows(details.progress ?? [], card, frozen, pending);
 	const sections: ViewSection[] = [];
 	appendMarkdownBriefSections(sections, args);
 	if (rows.length === 0) {
@@ -1286,12 +1290,17 @@ function tallyResults(results: readonly SingleResult[]): ResultTally {
 	return { counts, requests };
 }
 
-/** The card's state: running while partial, then a refused spawn, a failed agent, a failed merge, else success. */
-function cardState(partial: boolean, refused: boolean, counts: Record<AgentOutcomeKind, number>): ViewStatus {
+/** Pending cancellations are not successes, even when other children completed. */
+function cardState(
+	partial: boolean,
+	refused: boolean,
+	counts: Record<AgentOutcomeKind, number>,
+	cancellationPending: boolean,
+): ViewStatus {
 	if (partial) return "running";
 	if (refused) return "warning";
 	if (counts.aborted > 0 || counts.failed > 0) return "error";
-	return counts["merge-failed"] > 0 ? "warning" : "success";
+	return cancellationPending || counts["merge-failed"] > 0 ? "warning" : "success";
 }
 
 /**

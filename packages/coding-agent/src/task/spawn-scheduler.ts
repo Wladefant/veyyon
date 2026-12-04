@@ -204,15 +204,14 @@ function mergeInlinePayloads(
 			continue;
 		}
 		projectAgentsDir ??= payload.details?.projectAgentsDir ?? null;
-		if (payload.details?.pendingCancellations?.length) {
-			(pendingCancellations ??= []).push(...payload.details.pendingCancellations);
-		}
+		const pending = payload.details?.pendingCancellations;
+		if (pending?.length) (pendingCancellations ??= []).push(...pending);
 		const spawnResults = payload.details?.results;
 		// The batch summary classifies child outcomes, including cancellation. A refusal
 		// has no child results to classify, so preserve its error flag separately.
 		if (payload.isError === true && !spawnResults?.length) hasError = true;
 		const text = payload.content.find(part => part.type === "text")?.text;
-		if (text) contentParts.push(text);
+		if (text && !pending?.length) contentParts.push(text);
 		if (spawnResults) {
 			hasUsage = appendSpawnResults(results, usageTotals, outputPaths, spawnResults, index) || hasUsage;
 		}
@@ -252,6 +251,10 @@ function appendSpawnResults(
 	return hasUsage;
 }
 
+function describePendingCancellation(ids: readonly string[]): string {
+	return `Cancellation pending for ${ids.join(", ")}. Wait for settlement before starting a successor.`;
+}
+
 /** An inline batch's headline and whether it failed. A cancelled child is not a failure: see `AgentBatchSummary.isError`. */
 interface InlineSummary {
 	headline: string | undefined;
@@ -270,7 +273,7 @@ function summarizeInline(merged: MergedInlinePayloads): InlineSummary {
 	const pending = merged.pendingCancellations;
 	const settled = describeAgentBatch(summary);
 	const headline = pending
-		? [`Cancellation pending for ${pending.join(", ")}.`, settled].filter(Boolean).join(" ")
+		? [describePendingCancellation(pending), settled].filter(Boolean).join(" ")
 		: settled;
 	return { headline, isError: summary.isError || merged.hasError };
 }
@@ -601,7 +604,12 @@ export class SpawnScheduler {
 				throw error;
 			}
 			const acquiredAt = performance.now();
-			const pending = Promise.withResolvers<AgentToolResult<TaskToolDetails>>();
+			// A receipt can release the top-level caller, but must not end a tool call inside
+			// a child: its ancestor's cancellation fence waits for that tool call to settle.
+			const pending =
+				(this.#session.taskDepth ?? 0) === 0
+					? Promise.withResolvers<AgentToolResult<TaskToolDetails>>()
+					: undefined;
 			let receiptReturned = false;
 			const run = (async () => {
 				try {
@@ -619,9 +627,10 @@ export class SpawnScheduler {
 								}
 							: undefined,
 						onCancellationPending: id => {
+							if (!pending) return;
 							receiptReturned = true;
 							pending.resolve({
-								content: [],
+								content: [{ type: "text", text: describePendingCancellation([id]) }],
 								details: {
 									projectAgentsDir: null,
 									results: [],
@@ -637,7 +646,7 @@ export class SpawnScheduler {
 					semaphore.release();
 				}
 			})();
-			return await Promise.race([run, pending.promise]);
+			return await (pending ? Promise.race([run, pending.promise]) : run);
 		} finally {
 			reportQueue?.(queued ? -1 : 0, -1);
 		}

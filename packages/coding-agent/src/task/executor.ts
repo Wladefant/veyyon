@@ -1354,7 +1354,8 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		abortReason: finalAbortReason,
 	} = resolveRunVerdict({
 		exitCodeAfterFinalize: finalized.exitCode,
-		hasYield,
+		// Incremental sections are useful output, not proof that the cancelled child finished.
+		hasYield: hasYield && (!monitor.drainingCallerCancellation() || monitor.terminalYieldCalled()),
 		abortedViaYield,
 		yieldAbortReason,
 		runtimeLimitExceeded: monitor.runtimeLimitExceeded(),
@@ -1731,7 +1732,7 @@ export async function runSubagentFollowUpTurn(options: FollowUpTurnOptions): Pro
 		} finally {
 			await settleActiveSessionAbort(monitor);
 			unsubscribe();
-			const active = monitor.takeActiveSession();
+			const active = monitor.getActiveSession();
 			if (active) monitor.captureSalvage(active);
 			monitor.finish();
 			// The waiting flag describes the agent's LATEST word, not its first. A follow-up
@@ -2500,8 +2501,8 @@ interface RunRelease {
  */
 async function settleActiveSessionAbort(
 	monitor: AgentRunMonitor,
-	options: ExecutorOptions,
-): Promise<boolean | "caller-drained"> {
+	options?: ExecutorOptions,
+): Promise<boolean> {
 	const { signal, cancel } = scopedTimeoutSignal(5000);
 	try {
 		try {
@@ -2514,14 +2515,12 @@ async function settleActiveSessionAbort(
 			try {
 				await untilAborted(signal, () => settlement);
 			} catch {
-				options.onCancellationPending?.(options.id);
+				if (options) options.onCancellationPending?.(options.id);
 				await settlement;
 			}
-			return "caller-drained";
-		} else if (signal.aborted) {
-			return false;
+			return true;
 		}
-		return monitor.abortCleanupSettled();
+		return false;
 	} finally {
 		cancel();
 	}
@@ -2532,16 +2531,16 @@ async function settleActiveSessionAbort(
  */
 async function releaseRunSession(release: RunRelease): Promise<void> {
 	const { options, monitor } = release;
-	const settled = await settleActiveSessionAbort(monitor, options);
-	if (settled !== "caller-drained" && monitor.drainingCallerCancellation()) {
-		await settleActiveSessionAbort(monitor, options);
+	let callerDrained = await settleActiveSessionAbort(monitor, options);
+	if (!callerDrained && monitor.drainingCallerCancellation()) {
+		callerDrained = await settleActiveSessionAbort(monitor, options);
 	}
 	try {
 		release.unsubscribe?.();
 	} catch {
 		// Ignore unsubscribe errors
 	}
-	const session = monitor.takeActiveSession();
+	const session = monitor.getActiveSession();
 	if (!session) return;
 	monitor.captureSalvage(session);
 	await finalizeSubagentLifecycle({
@@ -2558,6 +2557,11 @@ async function releaseRunSession(release: RunRelease): Promise<void> {
 		signOff: agentSignOffText(monitor),
 		reviveSession: release.reviveSession,
 	});
+	// A caller can cancel after the bounded abort wait, while disposal is in progress.
+	// Keep the session reachable until that cancellation has also settled.
+	if (!callerDrained && monitor.drainingCallerCancellation()) {
+		await settleActiveSessionAbort(monitor, options);
+	}
 }
 
 function elapsedMs(from: number | undefined, to: number | undefined): number | undefined {

@@ -318,6 +318,7 @@ export interface AgentRunMonitor {
 	readonly accumulatedUsage: Usage;
 	hasUsage(): boolean;
 	yieldCalled(): boolean;
+	terminalYieldCalled(): boolean;
 	runtimeLimitExceeded(): boolean;
 	budgetStopRequested(): boolean;
 	waitForBudgetStop(): Promise<void>;
@@ -333,7 +334,7 @@ export interface AgentRunMonitor {
 	resolveSignalAbortReason(): string;
 	resolveAbortReasonText(): string;
 	setActiveSession(session: AgentSession | null): void;
-	takeActiveSession(): AgentSession | null;
+	getActiveSession(): AgentSession | null;
 	attach(session: AgentSession): () => void;
 	captureSalvage(session: AgentSession): void;
 	lastAssistantSalvageText(): string | undefined;
@@ -455,6 +456,7 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 	let activeSessionAbortPromise: Promise<void> | undefined;
 	let abortCleanupSettled = false;
 	let drainingCallerCancellation = false;
+	let terminalYieldCalled = false;
 
 	// Expand the child's own shorthand at the RETURN boundary before its raw
 	// assistant text becomes the parent's tool result. See `expandAgentReturn`
@@ -492,7 +494,7 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 
 	const requestAbort = (reason: AbortReason) => {
 		if (resolved) return;
-		if (reason === "signal" && args.trackCallerCancellation && !yieldCalled) {
+		if (reason === "signal" && args.trackCallerCancellation) {
 			drainingCallerCancellation = true;
 			activeSession?.fenceTurnsForCancellation();
 		}
@@ -966,7 +968,10 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 		const data = handler.extractData?.(toolEvent);
 		if (data !== undefined) recordExtractedToolData(event.toolName, data);
 		if (event.toolName === YIELD_TOOL_NAME) yieldCallPending = false;
-		if (handler.shouldTerminate?.(toolEvent)) requestAbort("terminate");
+		if (handler.shouldTerminate?.(toolEvent)) {
+			if (event.toolName === YIELD_TOOL_NAME && data !== undefined) terminalYieldCalled = true;
+			requestAbort("terminate");
+		}
 	};
 
 	/**
@@ -1359,6 +1364,7 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 		accumulatedUsage,
 		hasUsage: () => hasUsage,
 		yieldCalled: () => yieldCalled,
+		terminalYieldCalled: () => terminalYieldCalled,
 		runtimeLimitExceeded: () => runtimeLimitExceeded,
 		hasExplicitAbortReason: () =>
 			abortReason === "signal" ||
@@ -1403,12 +1409,7 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 				armPhaseWatchdog();
 			}
 		},
-		takeActiveSession: () => {
-			clearWaitHints();
-			const session = activeSession;
-			activeSession = null;
-			return session;
-		},
+		getActiveSession: () => activeSession,
 		attach,
 		captureSalvage,
 		beginSessionInitialization,
@@ -1423,6 +1424,7 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 			clearTimeout(watchdogTimer);
 			watchdogTimer = undefined;
 			resolved = true;
+			activeSession = null;
 			clearWaitHints();
 			listenerController.abort();
 			if (runtimeTimeoutId !== undefined) {

@@ -979,10 +979,11 @@ async function runTurn(run: LoopRun, state: LoopState): Promise<boolean> {
 	await emitTurnEnd(run.stream, run.context, message, toolResults, run.config, run.signal, {
 		willContinue: state.hasMoreToolCalls && !run.signal?.aborted && !isDeadlineExceeded(run.config.deadline),
 	});
-	if (state.endsRun || run.signal?.aborted) {
+	if (state.endsRun) {
 		endAgentStream(run.stream, run.newMessages, run.telemetry, run.stepCounter.count);
 		return true;
 	}
+	if (run.signal?.aborted) return endAbortedRun(run);
 	if (endIfDeadlinePassed(run)) return true;
 	state.pendingMessages = await nextTurnMessages(run, state.hasMoreToolCalls);
 	return false;
@@ -1001,20 +1002,25 @@ async function parkWhilePaused(run: LoopRun): Promise<boolean> {
 		return false;
 	} catch (err) {
 		if (!isAbortError(err) && !run.signal?.aborted) throw err;
-		const message = emitAbortedAssistantMessage(
-			null,
-			false,
-			EMPTY_STRING_SET,
-			run.context,
-			run.config,
-			run.stream,
-			run.signal,
-		);
-		run.newMessages.push(message);
-		await emitTurnEnd(run.stream, run.context, message, [], run.config, run.signal, { willContinue: false });
-		endAgentStream(run.stream, run.newMessages, run.telemetry, run.stepCounter.count);
-		return true;
+		return endAbortedRun(run);
 	}
+}
+
+/** Close an aborted boundary without sending another model request. */
+async function endAbortedRun(run: LoopRun): Promise<true> {
+	const message = emitAbortedAssistantMessage(
+		null,
+		false,
+		EMPTY_STRING_SET,
+		run.context,
+		run.config,
+		run.stream,
+		run.signal,
+	);
+	run.newMessages.push(message);
+	await emitTurnEnd(run.stream, run.context, message, [], run.config, run.signal, { willContinue: false });
+	endAgentStream(run.stream, run.newMessages, run.telemetry, run.stepCounter.count);
+	return true;
 }
 
 /**
