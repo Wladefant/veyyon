@@ -482,6 +482,7 @@
         "@types/d3-shape": "^3.1.7",
         "@types/react": "catalog:",
         "@types/react-dom": "catalog:",
+        "@veyyon/kernel": "workspace:*",
         "react-refresh": "^0.18.0",
       },
     },

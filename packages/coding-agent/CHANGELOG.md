@@ -5,6 +5,7 @@
 ### Fixed
 
 - Show the normal folder icon and strip `~/Projects` in the status line even when home sits inside a temporary directory ([Refs #1393](https://github.com/Wladefant/veyyon/issues/1393)).
+- Show bounded summaries for harmless oversized JSON in streamed and complete tool output, including standalone JSON strings ([Refs #1386](https://github.com/Wladefant/veyyon/issues/1386)).
 
 ## [1.12.6] - 2026-12-03
 
