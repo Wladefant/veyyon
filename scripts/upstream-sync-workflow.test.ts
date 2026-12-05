@@ -20,6 +20,28 @@ test("scheduled and manual upstream sync runs share a non-cancelling workflow lo
 	expect(workflow.concurrency).toEqual({ group: "upstream-sync", "cancel-in-progress": false });
 });
 
+test.skipIf(process.platform === "win32")("an unreachable upstream skips the draft sync without failing the job", () => {
+	const root = mkdtempSync(join(tmpdir(), "upstream-sync-"));
+	try {
+		const script = job.steps.find(step => step.run)?.run;
+		if (!script) throw new Error("Upstream sync has no executable step");
+		execFileSync("git", ["init"], { cwd: root });
+		const output = execFileSync("bash", ["-c", script], {
+			cwd: root,
+			encoding: "utf8",
+			env: {
+				...process.env,
+				UPSTREAM_REPO: join(root, "unreachable"),
+				UPSTREAM_BRANCH: "main",
+				TARGET_BRANCH: "main",
+			},
+		});
+		expect(output).toContain("upstream_unreachable");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test.skipIf(process.platform === "win32")("drift pushes only the upstream-tip candidate and opens a draft into unchanged main", async () => {
 	const root = mkdtempSync(join(tmpdir(), "upstream-sync-"));
 	try {
