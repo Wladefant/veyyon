@@ -1708,6 +1708,7 @@ class SessionStartup {
 			// move the process working directory or any other process-global project state. See
 			// `AgentSession.rescopeToCwd`.
 			isSpawned: this.#isSpawned,
+			holdIrcUntilFirstPrompt: options.holdIrcUntilFirstPrompt,
 			taskDepth: this.#taskDepth,
 			parentTaskPrefix: options.parentTaskPrefix,
 			builtInToolNames: this.#builtInRegistryToolNames,

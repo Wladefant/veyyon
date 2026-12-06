@@ -2282,7 +2282,7 @@ async function openChildSession(ctx: ChildSessionContext): Promise<OpenedChildSe
 			options.onStartupPhase?.(ctx.setupPhase);
 			const { session } = await createSubagentSession(
 				options.parentSessionId,
-				buildSessionOptions(sessionManager, ctx.settings),
+				{ ...buildSessionOptions(sessionManager, ctx.settings), holdIrcUntilFirstPrompt: true },
 			);
 			return session;
 		},

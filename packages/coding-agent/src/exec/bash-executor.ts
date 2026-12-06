@@ -3,6 +3,7 @@
  *
  * Uses brush-core via native bindings for shell execution.
  */
+import type { AgentToolContext } from "@veyyon/agent-core";
 import { ExponentialYield } from "@veyyon/agent-core/utils/yield";
 import { registerOwnedResourceDisposer } from "@veyyon/kernel/session/owned-resources";
 import {
@@ -42,6 +43,7 @@ export interface BashExecutorOptions {
 	cwd?: string;
 	/** Milliseconds before aborting the command; 0 disables the executor deadline. */
 	timeout?: number;
+	reportWatchdogDeadline?: AgentToolContext["reportWatchdogDeadline"];
 	onChunk?: (chunk: string) => void;
 	redactOutput?: (text: string) => string;
 	chunkThrottleMs?: number;
@@ -388,6 +390,14 @@ async function releaseShell(sessionKey: string, lease: ShellLease, reset: boolea
 const NATIVE_TIMEOUT_BACKSTOP_GRACE_MS = 200;
 // Cover the addon's 3 s absolute post-exit drain plus time to deliver its result to JS.
 const NATIVE_DRAIN_RECONCILE_MS = 3_250;
+// Leave the executor time to reconcile timeout and capture before declaring a stall.
+const BASH_TIMEOUT_CLEANUP_MS = NATIVE_DRAIN_RECONCILE_MS + 5_000;
+let nextWatchdogId = 0;
+
+function liveProcessProbe(shell: Shell): ((watchdogId: number) => boolean) | undefined {
+	if (!("hasLiveRunProcess" in shell) || typeof shell.hasLiveRunProcess !== "function") return;
+	return shell.hasLiveRunProcess.bind(shell);
+}
 
 /**
  * The two ways a run ends before its result: the caller's signal and the executor deadline. Either aborts
@@ -397,6 +407,7 @@ class RunStop {
 	readonly controller = new AbortController();
 	/** The explicit timeout veyyon-natives enforces itself through `timeoutMs`. */
 	readonly nativeTimeoutMs: number | undefined;
+	readonly deadlineAtMs: number | undefined;
 	readonly #shell: Shell;
 	readonly #userSignal: AbortSignal | undefined;
 	readonly #stopped = Promise.withResolvers<string>();
@@ -416,6 +427,7 @@ class RunStop {
 					? remainingDeadlineMs + NATIVE_TIMEOUT_BACKSTOP_GRACE_MS
 					: remainingDeadlineMs;
 			this.#timer = setTimeout(() => this.#onDeadline(deadlineMs!), backstopMs);
+			this.deadlineAtMs = Date.now() + backstopMs;
 		}
 	}
 
@@ -592,6 +604,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	const onUserAbort = () => settleSetup(false);
 	const setupTimer =
 		deadlineTimeoutMs === undefined ? undefined : setTimeout(() => settleSetup(true), deadlineTimeoutMs);
+	if (setupTimer && deadlineTimeoutMs !== undefined) {
+		options?.reportWatchdogDeadline?.(Date.now() + deadlineTimeoutMs + BASH_TIMEOUT_CLEANUP_MS);
+	}
 	userSignal?.addEventListener("abort", onUserAbort, { once: true });
 	// An already-aborted signal never fires its event, and the run only looks at it after setup.
 	if (userSignal?.aborted) settleSetup(false);
@@ -600,6 +615,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		return await Promise.race([run, setupSettled.promise]);
 	} finally {
 		clearTimeout(setupTimer);
+		options?.reportWatchdogDeadline?.(undefined);
 		userSignal?.removeEventListener("abort", onUserAbort);
 		// If the setup deadline won, `run` may still reject later; nobody awaits it.
 		run.catch(() => undefined);
@@ -644,6 +660,11 @@ async function runBash(
 	const lease = leaseShell(sessionKey, plan.shellOptions);
 	const setupElapsedMs = performance.now() - gate.startedAt;
 	const stop = new RunStop(lease.shell, options?.timeout, options?.signal, setupElapsedMs);
+	const reportDeadline = options?.reportWatchdogDeadline;
+	if (stop.deadlineAtMs !== undefined) reportDeadline?.(stop.deadlineAtMs + BASH_TIMEOUT_CLEANUP_MS);
+	const probe = reportDeadline && stop.deadlineAtMs === undefined ? liveProcessProbe(lease.shell) : undefined;
+	const watchdogId = probe ? (nextWatchdogId = (nextWatchdogId + 1) >>> 0) : undefined;
+	let livenessTimer: NodeJS.Timeout | undefined;
 	let acceptingChunks = true;
 	let acceptedOutput = false;
 
@@ -658,6 +679,7 @@ async function runBash(
 				env: buildNonInteractiveEnv(options?.env),
 				timeoutMs: stop.nativeTimeoutMs,
 				signal: stop.controller.signal,
+				...(watchdogId !== undefined ? { watchdogId } : {}),
 				...(cpuBudgetId ? { cpuBudgetId } : {}),
 			},
 			(err, chunk) => {
@@ -667,10 +689,19 @@ async function runBash(
 				}
 			},
 		);
+		if (watchdogId !== undefined && probe && reportDeadline) {
+			// A pending native promise is not evidence that a command ever spawned.
+			livenessTimer = setInterval(() => {
+				if (!reportDeadline(probe(watchdogId) ? Infinity : undefined)) clearInterval(livenessTimer);
+			}, 1_000);
+			livenessTimer.unref?.();
+		}
 		let outcome = await new ExponentialYield().race<RunOutcome>([
 			runPromise.then(result => ({ result })),
 			stop.stopped.then(stopped => ({ stopped })),
 		]);
+		clearInterval(livenessTimer);
+		if (watchdogId !== undefined) reportDeadline?.(undefined);
 		if ("stopped" in outcome) {
 			const reconciled = await settleWithin(
 				runPromise.then(result => ({ result })),
@@ -740,6 +771,8 @@ async function runBash(
 		throw err;
 	} finally {
 		acceptingChunks = false;
+		clearInterval(livenessTimer);
+		reportDeadline?.(undefined);
 		stop.dispose();
 		await releaseShell(sessionKey, lease, resetSession, options?.sessionKey?.includes(":async:") === true);
 	}
