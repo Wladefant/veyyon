@@ -12,10 +12,13 @@
  */
 import { describe, expect, it, vi } from "bun:test";
 import { setImmediate } from "node:timers/promises";
-import { Agent, type AgentEvent, type AgentMessage } from "@veyyon/agent-core";
+import { Agent, type AgentEvent, type AgentMessage, type StreamFn } from "@veyyon/agent-core";
 import { agentLoop } from "@veyyon/agent-core/agent-loop";
+import type { Model } from "@veyyon/ai";
+import * as AIError from "@veyyon/ai/error";
 import { createMockModel } from "@veyyon/ai/providers/mock";
 import { AssistantMessageEventStream } from "@veyyon/ai/utils/event-stream";
+import { getOpenAIStreamFirstEventTimeoutMs } from "@veyyon/ai/utils/idle-iterator";
 import { createAssistantMessage, createUserMessage, identityConverter } from "./helpers";
 
 interface Settled {
@@ -41,6 +44,40 @@ function expectOneErrorMessage({ agent, ends }: Settled, stopReason: "error" | "
 	expect(ends[0]!.messages).toEqual(agent.state.messages.slice(-1));
 }
 
+async function expireCodexOpen<T>(
+	budgetMs: number,
+	run: (model: Model<"openai-codex-responses">, streamFn: StreamFn) => Promise<T>,
+): Promise<T | undefined> {
+	const mock = createMockModel({ handler: { content: ["late response"] } });
+	const model = { ...mock.model, api: "openai-codex-responses" as const };
+	const opened = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	let requestSignal: AbortSignal | undefined;
+	let attempts = 0;
+	let turn: Promise<T> | undefined;
+	vi.useFakeTimers();
+	try {
+		turn = run(model, async (_model, context, options) => {
+			attempts++;
+			requestSignal = options?.signal;
+			opened.resolve();
+			await release.promise;
+			return mock.stream(mock.model, context);
+		});
+		await opened.promise;
+		expect(requestSignal?.aborted).toBe(false);
+		vi.advanceTimersByTime(budgetMs);
+		const result = await Promise.race([turn, setImmediate(undefined)]);
+		expect(requestSignal?.aborted).toBe(true);
+		expect(attempts).toBe(1);
+		return result;
+	} finally {
+		vi.useRealTimers();
+		release.resolve();
+		await turn?.catch(() => undefined);
+	}
+}
+
 describe("a run the loop throws out of ends with one error message", () => {
 	it("records a provider stream failure as an error", async () => {
 		const mock = createMockModel();
@@ -56,40 +93,38 @@ describe("a run the loop throws out of ends with one error message", () => {
 		expectOneErrorMessage(await settle(agent), "error", "connection reset");
 	});
 
-	it("surfaces a retryable timeout when opening a Codex request never resolves", async () => {
-		vi.useFakeTimers();
-		const mock = createMockModel({ handler: { content: ["late response"] } });
-		const model = { ...mock.model, api: "openai-codex-responses" as const };
-		const opened = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		let requestSignal: AbortSignal | undefined;
-		const turn = agentLoop(
-			[createUserMessage("go")],
-			{ systemPrompt: ["Test"], messages: [] },
-			{ model, convertToLlm: identityConverter, streamFirstEventTimeoutMs: 20 },
-			undefined,
-			async (_model, context, options) => {
-				requestSignal = options?.signal;
-				opened.resolve();
-				await release.promise;
-				return mock.stream(mock.model, context);
-			},
-		).result();
-		try {
-			await opened.promise;
-			vi.advanceTimersByTime(20);
-			const messages = await Promise.race([turn, setImmediate()]);
-			expect(messages?.at(-1)).toMatchObject({
-				role: "assistant",
-				stopReason: "error",
-				errorMessage: expect.stringContaining("timed out"),
-			});
-			expect(requestSignal?.aborted).toBe(true);
-		} finally {
-			release.resolve();
-			await turn;
-			vi.useRealTimers();
-		}
+	it("rejects the raw loop when the Codex request does not open by its deadline", async () => {
+		const error = await expireCodexOpen(20, (model, streamFn) =>
+			agentLoop(
+				[createUserMessage("go")],
+				{ systemPrompt: ["Test"], messages: [] },
+				{ model, convertToLlm: identityConverter, streamFirstEventTimeoutMs: 20 },
+				undefined,
+				streamFn,
+			)
+				.result()
+				.then(() => undefined, (error: unknown) => error),
+		);
+		expect(error).toBeInstanceOf(AIError.StreamTimeoutError);
+	});
+
+	it("emits one retryable assistant error when the Codex request does not open", async () => {
+		const budgetMs = getOpenAIStreamFirstEventTimeoutMs() || 300_000;
+		const result = await expireCodexOpen(budgetMs, (model, streamFn) =>
+			settle(
+				new Agent({
+					initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+					streamFn,
+				}),
+			),
+		);
+		if (!result) throw new Error("Agent did not settle at the Codex open deadline");
+		expectOneErrorMessage(result, "error", `OpenAI Codex timed out after ${budgetMs} ms opening the stream`);
+		const message = result.agent.state.messages.at(-1);
+		if (message?.role !== "assistant") throw new Error("Agent did not emit an assistant error");
+		const classification = AIError.classifyMessage(message);
+		expect(AIError.is(classification, AIError.Flag.Timeout)).toBe(true);
+		expect(AIError.retriable(classification, { replayUnsafe: false })).toBe(true);
 	});
 
 	it("records a throw after an abort as aborted, with the abort's reason", async () => {
