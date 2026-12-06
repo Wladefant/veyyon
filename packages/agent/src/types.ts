@@ -673,7 +673,8 @@ export interface RenderResultOptions {
  * Apps can extend via declaration merging.
  */
 export interface AgentToolContext {
-	// Empty by default - apps extend via declaration merging
+	/** Set the call's owned watchdog deadline (epoch ms), or clear it with undefined. False once the call stops accepting reports. */
+	reportWatchdogDeadline?: (deadlineMs: number | undefined) => boolean;
 }
 
 export type AgentToolExecFn<TParameters extends TSchema = TSchema, TDetails = unknown, TTheme = unknown> = (
@@ -845,6 +846,7 @@ export type AgentEvent =
 			args: unknown;
 			partialResult: AgentToolResult<unknown>;
 	  }
+	| { type: "tool_execution_watchdog"; toolCallId: string; deadlineMs: number | undefined }
 	| {
 			type: "tool_execution_end";
 			toolCallId: string;
@@ -864,6 +866,7 @@ const AGENT_EVENT_TYPE_FLAGS: Record<AgentEvent["type"], true> = {
 	message_end: true,
 	tool_execution_start: true,
 	tool_execution_update: true,
+	tool_execution_watchdog: true,
 	tool_execution_end: true,
 };
 

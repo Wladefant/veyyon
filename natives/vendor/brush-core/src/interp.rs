@@ -89,13 +89,18 @@ pub trait SpawnObserver: Send + Sync {
 	///
 	/// Returns the spawn error or an error preparing the child for execution.
 	#[cfg(windows)]
-	fn spawn_windows(&self, mut command: tokio::process::Command) -> std::io::Result<tokio::process::Child> {
+	fn spawn_windows(
+		&self,
+		mut command: tokio::process::Command,
+		_background: bool,
+	) -> std::io::Result<tokio::process::Child> {
 		command.spawn()
 	}
 
 	/// Reports a freshly spawned external child. `pgid` is the child's process
 	/// group id when known (always its own pid under `NewProcessGroup`).
-	fn on_spawn(&self, pid: i32, pgid: Option<i32>);
+	/// `background` is true in an asynchronous command list.
+	fn on_spawn(&self, pid: i32, pgid: Option<i32>, background: bool);
 }
 
 /// Parameters for execution.
@@ -110,6 +115,8 @@ pub struct ExecutionParameters {
 	/// host's descendant-walk teardown. Set for the operand of a transparent
 	/// background wrapper such as `nohup cmd &`.
 	pub detach_reparent: bool,
+	/// Whether this context belongs to an asynchronous command list.
+	pub(crate) background: bool,
 	/// Optional cancellation token shared with callers.
 	cancel_token:             Option<CancellationToken>,
 	/// Optional command-output marker hook.
@@ -434,6 +441,7 @@ async fn spawn_async_ao_list_as_job<'a, SE: extensions::ShellExtensions>(
 	params: &ExecutionParameters,
 ) -> Result<&'a jobs::Job, error::Error> {
 	let mut async_params = params.clone();
+	async_params.background = true;
 	async_params.disable_command_output_marking();
 
 	// Redirect stdin to null, per spec.

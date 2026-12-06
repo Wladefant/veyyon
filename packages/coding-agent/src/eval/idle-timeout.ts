@@ -21,7 +21,10 @@ export class IdleTimeout {
 	#settled = false;
 	#pauseDepth = 0;
 
-	constructor(idleMs: number) {
+	constructor(
+		idleMs: number,
+		private readonly onDeadlineChange?: (deadlineMs: number | undefined) => void,
+	) {
 		this.#idleMs = Math.max(1, Math.floor(idleMs));
 		this.#deadlineMs = Date.now() + this.#idleMs;
 		// Bun retains an asynchronously-set abort reason on a signal only while at
@@ -54,6 +57,7 @@ export class IdleTimeout {
 			clearTimeout(this.#timer);
 			this.#timer = undefined;
 		}
+		this.onDeadlineChange?.(undefined);
 	}
 
 	/** Resume timeout accounting with a fresh timeout window. */
@@ -67,7 +71,7 @@ export class IdleTimeout {
 
 	/** Stop the watchdog. Safe to call multiple times. */
 	dispose(): void {
-		if (this.#settled) return;
+		this.onDeadlineChange?.(undefined);
 		this.#settled = true;
 		if (this.#timer) {
 			clearTimeout(this.#timer);
@@ -84,6 +88,7 @@ export class IdleTimeout {
 		// Never keep the event loop alive for the watchdog itself.
 		timer.unref?.();
 		this.#timer = timer;
+		this.onDeadlineChange?.(this.#deadlineMs);
 	}
 
 	#onExpire(): void {

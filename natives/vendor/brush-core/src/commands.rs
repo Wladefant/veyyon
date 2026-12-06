@@ -713,7 +713,8 @@ pub(crate) async fn execute_external_command(
 	let spawned = match context.params.spawn_observer().filter(|_| !context.params.detach_reparent) {
 		Some(observer) => {
 			let observer = std::sync::Arc::clone(observer);
-			sys::process::spawn_with_op(cmd, move |command| observer.spawn_windows(command)).await
+			let background = context.params.background;
+			sys::process::spawn_with_op(cmd, move |command| observer.spawn_windows(command, background)).await
 		},
 		None => sys::process::spawn(cmd).await,
 	};
@@ -741,7 +742,7 @@ pub(crate) async fn execute_external_command(
 				&& let Some(observer) = context.params.spawn_observer()
 				&& let Some(pid) = pid
 			{
-				observer.on_spawn(pid, actual_pgid);
+				observer.on_spawn(pid, actual_pgid, context.params.background);
 			}
 
 			let mut child_process = processes::ChildProcess::new(child, pid, actual_pgid);
