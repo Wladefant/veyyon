@@ -18,7 +18,6 @@ import type { Model } from "@veyyon/ai";
 import * as AIError from "@veyyon/ai/error";
 import { createMockModel } from "@veyyon/ai/providers/mock";
 import { AssistantMessageEventStream } from "@veyyon/ai/utils/event-stream";
-import { getOpenAIStreamFirstEventTimeoutMs } from "@veyyon/ai/utils/idle-iterator";
 import { createAssistantMessage, createUserMessage, identityConverter } from "./helpers";
 
 interface Settled {
@@ -109,22 +108,48 @@ describe("a run the loop throws out of ends with one error message", () => {
 	});
 
 	it("emits one retryable assistant error when the Codex request does not open", async () => {
-		const budgetMs = getOpenAIStreamFirstEventTimeoutMs() || 300_000;
-		const result = await expireCodexOpen(budgetMs, (model, streamFn) =>
-			settle(
-				new Agent({
-					initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
-					streamFn,
-				}),
-			),
-		);
-		if (!result) throw new Error("Agent did not settle at the Codex open deadline");
-		expectOneErrorMessage(result, "error", `OpenAI Codex timed out after ${budgetMs} ms opening the stream`);
-		const message = result.agent.state.messages.at(-1);
-		if (message?.role !== "assistant") throw new Error("Agent did not emit an assistant error");
-		const classification = AIError.classifyMessage(message);
-		expect(AIError.is(classification, AIError.Flag.Timeout)).toBe(true);
-		expect(AIError.retriable(classification, { replayUnsafe: false })).toBe(true);
+		const budgetMs = 50;
+		const previousBudget = Bun.env.VEYYON_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS;
+		const mock = createMockModel({ handler: { content: ["late response"] } });
+		const model = { ...mock.model, api: "openai-codex-responses" as const };
+		const release = Promise.withResolvers<void>();
+		let requestSignal: AbortSignal | undefined;
+		let attempts = 0;
+		const agent = new Agent({
+			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: async (_model, context, options) => {
+				attempts++;
+				requestSignal = options?.signal;
+				await release.promise;
+				return mock.stream(mock.model, context);
+			},
+		});
+		let guard: ReturnType<typeof setTimeout> | undefined;
+		Bun.env.VEYYON_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS = String(budgetMs);
+		try {
+			// Agent yields to its listeners before it opens the stream.
+			const deadline = new Promise<never>((_, reject) => {
+				guard = setTimeout(() => reject(new Error("Agent did not settle after the Codex open deadline")), 2_000);
+			});
+			const result = await Promise.race([settle(agent), deadline]);
+			expect(requestSignal?.aborted).toBe(true);
+			expect(attempts).toBe(1);
+			expectOneErrorMessage(result, "error", `OpenAI Codex timed out after ${budgetMs} ms opening the stream`);
+			const message = agent.state.messages.at(-1);
+			if (message?.role !== "assistant") throw new Error("Agent did not emit an assistant error");
+			const classification = AIError.classifyMessage(message);
+			expect(AIError.is(classification, AIError.Flag.Timeout)).toBe(true);
+			expect(AIError.retriable(classification, { replayUnsafe: false })).toBe(true);
+		} finally {
+			clearTimeout(guard);
+			if (previousBudget === undefined) {
+				delete Bun.env.VEYYON_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS;
+			} else {
+				Bun.env.VEYYON_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS = previousBudget;
+			}
+			agent.abort("Codex fixture cleanup");
+			release.resolve();
+		}
 	});
 
 	it("records a throw after an abort as aborted, with the abort's reason", async () => {
