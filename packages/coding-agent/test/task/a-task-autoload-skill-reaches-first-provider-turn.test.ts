@@ -11,6 +11,7 @@ import { IrcBus, type IrcDeliveryReceipt } from "@veyyon/coding-agent/task/irc-b
 import { resolveAutoloadSkills } from "@veyyon/coding-agent/task/inherited-collections";
 import type { AgentDefinition } from "@veyyon/coding-agent/task/types";
 import { YIELD_TOOL_NAME } from "@veyyon/coding-agent/task/subprocess-tool-registry";
+import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { TempDir } from "@veyyon/utils";
 import { asGlobalFetch } from "../helpers/fetch-mock";
 import { useIsolatedAgentDir } from "../helpers/isolated-agent-dir";
@@ -21,6 +22,7 @@ const SKILL_NAME = "qa-first-turn";
 const SKILL_BODY = "QA_AUTOLOAD_SKILL_BODY_762: preserve this exact test-only instruction.";
 const TASK_PROMPT = "Complete the temporary QA task after reading its autoloaded skill.";
 const IRC_BODY = "QA_STARTUP_IRC_571: keep the original assignment.";
+const IRC_MODES = ["none", "fire-and-forget", "reply-needed"] as const;
 
 interface AnthropicMessage {
 	role: string;
@@ -86,7 +88,10 @@ describe("task skill autoload provider-context boundary", () => {
 		vi.restoreAllMocks();
 	});
 
-	it.each([false, true])("sends the skill and any startup IRC in the first provider request (IRC: %s)", async withIrc => {
+	it.each(IRC_MODES)("sends the skill and any startup IRC in the first provider request (IRC: %s)", async ircMode => {
+		const withIrc = ircMode !== "none";
+		const expectsReply = ircMode === "reply-needed";
+		const settings = Settings.isolated({ "compaction.enabled": false, ...(expectsReply ? { "async.enabled": false } : {}) });
 		const temp = TempDir.createSync("@veyyon-task-autoload-first-turn-");
 		let auth: AuthStorage | undefined;
 		const childId = "qa-task-autoload-first-turn";
@@ -137,6 +142,36 @@ describe("task skill autoload provider-context boundary", () => {
 			}
 
 			let delivery: Promise<IrcDeliveryReceipt> | undefined;
+			let replyMessageId: string | undefined;
+			let childSessionFile: string | null | undefined;
+			if (expectsReply) {
+				const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
+				vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async (model, sessionId) => {
+					const child = registry.get(childId)?.session;
+					if (!delivery && child && child.sessionId === sessionId && child.isStreaming) {
+						// Prompt setup has started, but the Agent has not accepted the turn.
+						expect(child.agent.state.isStreaming).toBe(false);
+						expect(child.settings.get("async.enabled")).toBe(false);
+						expect(providerRequests).toHaveLength(0);
+						const bus = IrcBus.global();
+						delivery = bus.send(
+							{ from: parentId, to: childId, body: IRC_BODY },
+							{
+								expectsReply: true,
+								onMessageId: id => {
+									replyMessageId = id;
+								},
+							},
+						);
+						expect(await delivery).toMatchObject({ to: childId, outcome: "injected" });
+						const sent = bus.log().find(entry => entry.message.id === replyMessageId);
+						if (!sent) throw new Error("Expected the sent IRC message for replay");
+						expect(await child.deliverIrcMessage(sent.message, { expectsReply: true })).toBe("injected");
+						childSessionFile = child.sessionManager.getSessionFile();
+					}
+					return getApiKey(model, sessionId);
+				});
+			}
 
 			const result = await runSubprocess({
 				cwd: projectDir,
@@ -147,14 +182,14 @@ describe("task skill autoload provider-context boundary", () => {
 				id: childId,
 				parentAgentId: withIrc ? parentId : undefined,
 				onStartupPhase: phase => {
-					if (withIrc && phase === "start-session") {
+					if (ircMode === "fire-and-forget" && phase === "start-session") {
 						delivery = IrcBus.global().send({ from: parentId, to: childId, body: IRC_BODY });
 					}
 				},
 				modelOverride: "anthropic/claude-sonnet-4-5",
 				authStorage: auth,
 				modelRegistry,
-				settings: Settings.isolated({ "compaction.enabled": false }),
+				settings,
 				artifactsDir,
 				skills: [skill],
 				autoloadSkills,
@@ -176,7 +211,25 @@ describe("task skill autoload provider-context boundary", () => {
 			expect(textContent(firstRequest.system)).not.toContain(SKILL_BODY);
 			if (withIrc) {
 				expect(await delivery).toMatchObject({ to: childId, outcome: "injected" });
-				expect(requestMessages.filter(message => message.text.includes(IRC_BODY))).toHaveLength(1);
+				const frames = requestMessages.filter(message => message.text.includes(IRC_BODY));
+				expect(frames).toHaveLength(1);
+				if (expectsReply) {
+					expect(frames[0]!.text).toContain("If a response is expected, reply");
+					expect(frames[0]!.text).toContain("Nobody replies on your behalf.");
+					expect(frames[0]!.text).not.toContain("a side-channel auto-reply was generated");
+					if (!childSessionFile || !replyMessageId) throw new Error("Expected a persisted IRC delivery");
+					const persisted = await SessionManager.open(childSessionFile, projectDir);
+					try {
+						const receipts = persisted.getEntries().filter(entry =>
+							entry.type === "custom_message" &&
+							entry.customType === "irc:incoming" &&
+							Reflect.get(entry.details ?? {}, "id") === replyMessageId,
+						);
+						expect(receipts).toHaveLength(1);
+					} finally {
+						await persisted.close();
+					}
+				}
 			}
 		} finally {
 			if (withIrc) registry.unregister(parentId);
