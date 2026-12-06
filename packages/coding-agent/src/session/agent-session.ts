@@ -5554,9 +5554,12 @@ export class AgentSession {
 		// session cannot produce a real reply turn in time — either mid-turn with
 		// async execution disabled (no step boundary until the sender's own batch
 		// ends), or idle in plan mode (autonomous wake turns are suppressed).
+		// During the startup hold, the first prompt receives the frame without an auto-reply.
 		const planModeIdle = !this.isStreaming && this.#planMode.enabled;
 		const autoReply =
-			(opts?.expectsReply ?? false) && ((this.isStreaming && !this.settings.get("async.enabled")) || planModeIdle);
+			!this.#holdIrcUntilFirstPrompt &&
+			(opts?.expectsReply ?? false) &&
+			((this.isStreaming && !this.settings.get("async.enabled")) || planModeIdle);
 		const registry = AgentRegistry.global();
 		const identity = registry.actorContext(msg.to);
 		const senderIdentity = registry.actorContext(msg.from);
