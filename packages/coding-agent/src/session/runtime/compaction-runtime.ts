@@ -136,6 +136,7 @@ interface AutoCompactionGuardState {
 	readonly modelKey: string;
 	readonly sessionId: string | undefined;
 	readonly branchLength: number;
+	overflowRecoveryAttempted: boolean;
 }
 
 export class CompactionRuntime {
@@ -152,7 +153,7 @@ export class CompactionRuntime {
 	// switch to a smaller window), so the operator's configured amount is never
 	// silently reinterpreted. See #noticeCompactionThresholdClamp.
 	#compactionClampNoticeWindow: number | undefined = undefined;
-	/** Armed when auto-compaction leaves context >= threshold; suppresses future auto-compaction until growth boundary. */
+	/** Pauses maintenance after a pass leaves context at or above the threshold. */
 	#autoCompactionGuard: AutoCompactionGuardState | undefined = undefined;
 	readonly #summarizer: CompactionSummarizer;
 	readonly #recovery: CompactionRecovery;
@@ -578,10 +579,16 @@ export class CompactionRuntime {
 		);
 		// Idle compaction has its own gate; `compaction.enabled` governs the rest.
 		if (reason !== "idle" && !compactionSettings.enabled) return COMPACTION_CHECK_NONE;
-		if (this.isAutoCompactionSuppressed()) {
-			const action = resolveCompactionEngineAction(compactionSettings.strategy);
-			await this.#emitEmptyAutoCompactionEnd(action, "skipped");
-			return COMPACTION_CHECK_NONE;
+		const activeGuard = this.isAutoCompactionSuppressed() ? this.#autoCompactionGuard : undefined;
+		if (activeGuard) {
+			// A provider rejection is stronger evidence than the maintenance estimate.
+			// Spend one recovery attempt per pause, before yielding to any hooks.
+			if (reason !== "overflow" || activeGuard.overflowRecoveryAttempted) {
+				const action = resolveCompactionEngineAction(compactionSettings.strategy);
+				await this.#emitEmptyAutoCompactionEnd(action, "skipped");
+				return compactionCheckOutcome(false, reason === "overflow");
+			}
+			activeGuard.overflowRecoveryAttempted = true;
 		}
 		const generation = this.#host.promptGeneration();
 		this.#summarizer.forgetPayloadGap();
@@ -731,7 +738,7 @@ export class CompactionRuntime {
 			if (deadEndWarning) {
 				this.#session.emitNotice("warning", deadEndWarning, "compaction");
 			}
-			this.#evaluateAutoCompactionGuard();
+			this.#evaluateAutoCompactionGuard(activeGuard !== undefined && this.#autoCompactionGuard === activeGuard);
 			return compactionCheckOutcome(continuationScheduled, progress.deadEnd);
 		} catch (error) {
 			this.#rollbackCompactionTailElisions(preparation);
@@ -1024,11 +1031,11 @@ export class CompactionRuntime {
 			`Context split: system prompt ~${splits.systemPromptTokens.toLocaleString()} tokens, ` +
 			`tool definitions ~${splits.toolDefinitionsTokens.toLocaleString()} tokens, ` +
 			`history ~${splits.historyTokens.toLocaleString()} tokens. ` +
-			`Future auto-compaction is suppressed until context grows by at least ${keepRecentTokens.toLocaleString()} tokens above post-compaction size.`
+			`Routine auto-compaction will resume after context grows by ${keepRecentTokens.toLocaleString()} tokens.`
 		);
 	}
 
-	#evaluateAutoCompactionGuard(): void {
+	#evaluateAutoCompactionGuard(overflowRecoveryAttempted: boolean): void {
 		const model = this.#session.model;
 		const contextWindow = model?.contextWindow ?? 0;
 		if (contextWindow <= 0) return;
@@ -1057,6 +1064,7 @@ export class CompactionRuntime {
 			modelKey,
 			sessionId: this.#session.sessionId,
 			branchLength,
+			overflowRecoveryAttempted,
 		};
 
 		const warning = this.#formatAutoCompactionGuardWarning(

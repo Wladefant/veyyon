@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Allow one provider overflow recovery while routine auto-compaction is paused ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).
+- Identify the task request-budget warning as an automated Veyyon notice ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).
+
 ## [1.12.8] - 2026-12-05
 
 ### Fixed
