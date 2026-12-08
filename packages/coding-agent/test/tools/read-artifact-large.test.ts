@@ -83,6 +83,30 @@ describe("read tool large artifact handling", () => {
 		expect(output).not.toContain("line-032");
 	});
 
+	it("round-trips an oversized JSON line through UTF-8 byte pages", async () => {
+		const json = JSON.stringify({ text: "漢🙂".repeat(12_000) });
+		await Bun.write(path.join(artifactDir, "0.mcp.log"), json);
+		const preview = await tool.execute("call-preview", { path: "artifact://0:raw:1-1" });
+		expect(toolResultText(preview)).toContain("artifact://0?byte=0");
+
+		let nextPath: string | undefined = "artifact://0?byte=0";
+		const chunks: string[] = [];
+		let bytesRead = 0;
+		while (nextPath && chunks.length < 20) {
+			const result = await tool.execute(`call-byte-${chunks.length}`, { path: nextPath });
+			const [chunk, continuation] = result.content;
+			if (chunk?.type !== "text") throw new Error("Missing byte page");
+			expect(chunk.text).not.toContain("\uFFFD");
+			chunks.push(chunk.text);
+			bytesRead += Buffer.byteLength(chunk.text);
+			nextPath = continuation?.type === "text" ? /artifact:\/\/0\?byte=\d+/.exec(continuation.text)?.[0] : undefined;
+			if (nextPath) expect(nextPath).toBe(`artifact://0?byte=${bytesRead}`);
+		}
+		expect(nextPath).toBeUndefined();
+		expect(chunks.length).toBeGreaterThan(1);
+		expect(chunks.join("")).toBe(json);
+	});
+
 	it("shortens artifact paths under the user's home dir instead of leaking the absolute path", async () => {
 		const homeSpy = spyOn(os, "homedir").mockReturnValue(testDir);
 		try {
