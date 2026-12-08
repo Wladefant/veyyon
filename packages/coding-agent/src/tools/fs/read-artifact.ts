@@ -1,17 +1,21 @@
 /**
- * Reads of `artifact://` URLs: artifact files paged by line range without loading the whole file.
+ * Reads of `artifact://` URLs: bounded line or byte pages without loading the whole file.
  */
 
+import * as fs from "node:fs/promises";
 import type { AgentToolResult } from "@veyyon/agent-core";
+import { truncateHeadBytes } from "@veyyon/utils/byte-truncate";
 import { formatBytes, formatMoreLines } from "@veyyon/utils/format";
 import { SNAPSHOT_MAX_BYTES } from "../../edit/file-snapshot-store";
 import { type ResolvedArtifactFile, resolveArtifactFile } from "../../internal-urls/artifact-protocol";
 import type { InternalUrl } from "../../internal-urls/types";
 import { DEFAULT_MAX_BYTES, type TruncationResult, truncationSummary } from "../../session/streaming-output";
 import { resolveFileDisplayMode } from "../../utils/file-display-mode";
+import { inlineBudgetFor } from "../core/output-artifact";
 import type { TruncationOptions } from "../core/output-meta";
 import { isRawSelector, type ParsedSelector } from "../core/path-utils";
 import { shortenPath } from "../core/render-utils";
+import { ToolError, throwIfAborted } from "../core/tool-errors";
 import { toolResult } from "../core/tool-result";
 import type { ReadDisplayContent } from "./read-display";
 import { isMultiRange, selToOffsetLimit } from "./read-in-memory";
@@ -29,16 +33,67 @@ import {
 
 const MAX_ARTIFACT_RAW_INLINE_BYTES = DEFAULT_MAX_BYTES;
 
+function artifactByteUrl(url: InternalUrl, offset: number): string {
+	const cursor = new URL(url.href);
+	cursor.searchParams.set("byte", String(offset));
+	return cursor.href;
+}
+
+async function readArtifactBytePage(
+	ctx: ReadContext,
+	url: InternalUrl,
+	artifact: ResolvedArtifactFile,
+	details: ReadToolDetails,
+	offset: number,
+	signal?: AbortSignal,
+): Promise<AgentToolResult<ReadToolDetails>> {
+	if (offset > artifact.size) throw new ToolError(`Byte offset ${offset} is beyond the ${artifact.size}-byte artifact.`);
+	const result = toolResult(details).sourcePath(artifact.path).sourceInternal(url.href);
+	if (offset === artifact.size) return result.text("").done();
+
+	const continuation = (next: number) => `[More artifact bytes. Continue with ${artifactByteUrl(url, next)}]`;
+	const budget = Math.floor(Math.min(inlineBudgetFor(ctx.session), MAX_ARTIFACT_RAW_INLINE_BYTES));
+	// Reserve room for the continuation and read one extra byte to detect a split UTF-8 character.
+	const pageLimit = Math.min(artifact.size - offset, budget - Buffer.byteLength(continuation(artifact.size)) - 1);
+	if (pageLimit < 4 && pageLimit < artifact.size - offset) {
+		throw new ToolError("Inline output budget is too small to page this artifact.");
+	}
+	throwIfAborted(signal);
+	const buffer = Buffer.allocUnsafe(Math.min(artifact.size - offset, pageLimit + 1));
+	const handle = await fs.open(artifact.path, "r");
+	let read = 0;
+	try {
+		while (read < buffer.length) {
+			throwIfAborted(signal);
+			const { bytesRead } = await handle.read(buffer, read, buffer.length - read, offset + read);
+			if (bytesRead === 0) throw new ToolError("Artifact size changed during the byte read.");
+			read += bytesRead;
+		}
+	} finally {
+		await handle.close();
+	}
+	throwIfAborted(signal);
+	if ((buffer[0] & 0xc0) === 0x80) throw new ToolError("Byte offset is inside a UTF-8 character; use the returned cursor.");
+
+	const page = truncateHeadBytes(buffer, pageLimit);
+	const next = offset + page.bytes;
+	if (next === artifact.size) return result.text(page.text).done();
+	return result
+		.content([{ type: "text", text: page.text }, { type: "text", text: continuation(next) }])
+		.done();
+}
+
 function formatArtifactWorkflowNotice(artifact: ResolvedArtifactFile, artifactUrl: string): string {
 	const displayPath = shortenPath(artifact.path);
 	return `Artifact storage: ${displayPath} (${formatBytes(artifact.size)}). Use ${artifactUrl}:N-M to page, ${artifactUrl}:raw:N-M for verbatim chunks, and the artifact file path for search/copy workflows.`;
 }
 
-function formatRawArtifactBlockedNotice(artifact: ResolvedArtifactFile, artifactUrl: string): string {
+function formatRawArtifactBlockedNotice(artifact: ResolvedArtifactFile, url: InternalUrl): string {
+	const artifactUrl = url.href;
 	const displayPath = shortenPath(artifact.path);
 	return `Unbounded raw read blocked for ${artifactUrl} (${formatBytes(
 		artifact.size,
-	)}). Reading the whole artifact verbatim can exhaust memory. Use ${artifactUrl}:raw:1-3000 for bounded verbatim chunks, ${artifactUrl}:1-3000 for numbered exploration, and the artifact file path for search/copy workflows: ${displayPath}`;
+	)}). Reading the whole artifact verbatim can exhaust memory. Use ${artifactUrl}:raw:1-3000 for bounded verbatim chunks, ${artifactUrl}:1-3000 for numbered exploration, ${artifactByteUrl(url, 0)} to page by byte, or the artifact file path for search/copy workflows: ${displayPath}`;
 }
 
 export async function readArtifactFile(
@@ -47,6 +102,16 @@ export async function readArtifactFile(
 	parsedSel: ParsedSelector,
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<ReadToolDetails>> {
+	const byteOffsets = url.searchParams.getAll("byte");
+	const byteOffset = byteOffsets.length === 0 ? undefined : Number(byteOffsets[0]);
+	if (byteOffset !== undefined) {
+		if (byteOffsets.length !== 1 || !/^\d+$/.test(byteOffsets[0]) || !Number.isSafeInteger(byteOffset)) {
+			throw new ToolError("Artifact byte paging requires one non-negative integer byte offset.");
+		}
+		if (parsedSel.kind !== "none" || url.searchParams.has("view")) {
+			throw new ToolError("Artifact byte paging cannot be combined with a selector or view.");
+		}
+	}
 	const artifact = await resolveArtifactFile(url, {
 		cwd: ctx.session.cwd,
 		settings: ctx.session.settings,
@@ -59,10 +124,11 @@ export async function readArtifactFile(
 		resolvedPath: artifact.path,
 		contentType: "text/plain",
 	};
+	if (byteOffset !== undefined) return readArtifactBytePage(ctx, url, artifact, details, byteOffset, signal);
 
 	if (parsedSel.kind === "raw" && artifact.size > MAX_ARTIFACT_RAW_INLINE_BYTES) {
 		return toolResult<ReadToolDetails>(details)
-			.text(formatRawArtifactBlockedNotice(artifact, artifactUrl))
+			.text(formatRawArtifactBlockedNotice(artifact, url))
 			.sourcePath(artifact.path)
 			.sourceInternal(url.href)
 			.done();
@@ -172,6 +238,7 @@ export async function readArtifactFile(
 				: `[Line ${startLineDisplay} is ${formatBytes(
 						firstLineBytes,
 					)}, exceeds ${formatBytes(maxBytesForRead)} limit. Unable to display a valid UTF-8 snippet.]`;
+		outputText += `\n\n[This line exceeds the output budget. Use ${artifactByteUrl(url, 0)} to page the artifact by byte.]`;
 		truncationInfo = {
 			result: truncation,
 			options: {
