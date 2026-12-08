@@ -47,7 +47,8 @@ async function readArtifactBytePage(
 	offset: number,
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<ReadToolDetails>> {
-	if (offset > artifact.size) throw new ToolError(`Byte offset ${offset} is beyond the ${artifact.size}-byte artifact.`);
+	if (offset > artifact.size)
+		throw new ToolError(`Byte offset ${offset} is beyond the ${artifact.size}-byte artifact.`);
 	const result = toolResult(details).sourcePath(artifact.path).sourceInternal(url.href);
 	if (offset === artifact.size) return result.text("").done();
 
@@ -73,13 +74,17 @@ async function readArtifactBytePage(
 		await handle.close();
 	}
 	throwIfAborted(signal);
-	if ((buffer[0] & 0xc0) === 0x80) throw new ToolError("Byte offset is inside a UTF-8 character; use the returned cursor.");
+	if ((buffer[0] & 0xc0) === 0x80)
+		throw new ToolError("Byte offset is inside a UTF-8 character; use the returned cursor.");
 
 	const page = truncateHeadBytes(buffer, pageLimit);
 	const next = offset + page.bytes;
 	if (next === artifact.size) return result.text(page.text).done();
 	return result
-		.content([{ type: "text", text: page.text }, { type: "text", text: continuation(next) }])
+		.content([
+			{ type: "text", text: page.text },
+			{ type: "text", text: continuation(next) },
+		])
 		.done();
 }
 
