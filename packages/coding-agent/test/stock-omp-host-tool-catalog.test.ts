@@ -58,23 +58,38 @@ test.skipIf(!existsSync(omp))("stock omp exposes host-owned tools without import
 	const root = await mkdtemp(join(tmpdir(), "stock-omp-catalog-"));
 	const cwd = join(root, "workspace");
 	const home = join(root, "home");
+	const agentDir = join(home, "agent");
 	const extensionPath = join(root, "extension.mjs");
 	const mcpPath = join(root, "mcp.py");
 	const config = join(root, "config.yml");
 	try {
-		await Promise.all([mkdir(home), mkdir(join(cwd, ".omp"), { recursive: true })]);
+		await Promise.all([mkdir(agentDir, { recursive: true }), mkdir(join(cwd, ".omp"), { recursive: true })]);
 		await Promise.all([
 			writeFile(extensionPath, extension),
 			writeFile(mcpPath, mcpServer),
 			writeFile(config, "tools:\n  commands: false\nmcp:\n  startupTimeoutMs: 0\n"),
+			// Stock RPC needs a selected model even for get_state. No server listens here.
+			writeFile(join(agentDir, "models.yml"), [
+				"providers:",
+				"  catalog-fixture:",
+				"    baseUrl: http://127.0.0.1:1/v1",
+				"    api: openai-completions",
+				"    auth: none",
+				"    models:",
+				"      - id: not-invoked",
+				"",
+			].join("\n")),
 			writeFile(join(cwd, ".omp/mcp.json"), JSON.stringify({
 				mcpServers: { fixture: { type: "stdio", command: "/usr/bin/python3", args: ["-B", mcpPath] } },
 			})),
 		]);
 
-		const child = spawn(omp, ["--mode", "rpc", "--no-ui", "--no-session", "--config", config, "--extension", extensionPath], {
+		const child = spawn(omp, [
+			"--mode", "rpc", "--no-ui", "--no-session", "--config", config,
+			"--extension", extensionPath, "--model", "catalog-fixture/not-invoked",
+		], {
 			cwd,
-			env: { HOME: home, PATH: "/usr/bin:/bin", TMPDIR: root, XDG_RUNTIME_DIR: root },
+			env: { HOME: home, PI_CODING_AGENT_DIR: agentDir, PATH: "/usr/bin:/bin", TMPDIR: root, XDG_RUNTIME_DIR: root },
 			// A subprocess deadline bounds cleanup; successful calls wait only on RPC frames.
 			timeout: 35_000,
 			killSignal: "SIGKILL",
@@ -100,7 +115,7 @@ test.skipIf(!existsSync(omp))("stock omp exposes host-owned tools without import
 		try {
 			expect(await frameWhere(frame => frame.type === "ready")).toMatchObject({ protocolVersion: 1 });
 			const before = await rpc("get_state", "before") as { model?: unknown; dumpTools: ToolDescriptor[] };
-			expect(before.model).toBeUndefined();
+			expect(before.model).toMatchObject({ provider: "catalog-fixture", id: "not-invoked" });
 			const mcpTool = before.dumpTools.find(tool => tool.description.includes("Stock MCP catalog control"));
 			if (!mcpTool) throw new Error("Stock omp did not mount the stdio MCP control tool");
 			const excluded = ["read", "fixture_extension_tool", mcpTool.name];
