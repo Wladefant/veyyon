@@ -12,12 +12,15 @@
  * test/task/task-schema.test.ts.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { chmod, mkdir } from "node:fs/promises";
+import * as path from "node:path";
 import { ThinkingLevel } from "@veyyon/agent-core";
 import { type AsyncJob, AsyncJobManager } from "@veyyon/coding-agent/async/job-manager";
 import { Settings } from "@veyyon/coding-agent/config/settings";
 import { AgentLifecycleManager } from "@veyyon/coding-agent/registry/agent-lifecycle";
-import { AgentRegistry } from "@veyyon/coding-agent/registry/agent-registry";
+import { AgentRegistry, mainAgentIdFor } from "@veyyon/coding-agent/registry/agent-registry";
 import { TaskTool } from "@veyyon/coding-agent/task";
+import { parseAgent } from "@veyyon/coding-agent/task/agents";
 import * as discoveryModule from "@veyyon/coding-agent/task/discovery";
 import * as executorModule from "@veyyon/coding-agent/task/executor";
 import * as isolationRunner from "@veyyon/coding-agent/task/isolation-runner";
@@ -427,6 +430,99 @@ describe("task spawn routing", () => {
 		expect(job!.resultText).toContain("history://Spawnling");
 		expect(runSpy).toHaveBeenCalledTimes(1);
 	});
+
+	for (const scenario of ["disabled", "off", "overlay", "grants", "unavailable", "selected-model"] as const) {
+		it.skipIf(process.platform === "win32")(`routes an Antigravity task safely: ${scenario}`, async () => {
+			using scratch = TempDir.createSync("task-agy-");
+			const cwd = scratch.join(scenario);
+			const binary = scratch.join("agy");
+			const trace = Bun.file(path.join(cwd, "trace.txt"));
+			const wireFixture = path.resolve(import.meta.dirname, "../fixtures/antigravity-stdio.ts");
+			await mkdir(cwd);
+			await Bun.write(binary, `#!/bin/sh\nexec "${process.execPath}" "${wireFixture}" "$@"\n`);
+			await chmod(binary, 0o700);
+
+			const background = scenario === "selected-model" || scenario === "unavailable";
+			const pin = scenario === "unavailable" ? "unlisted-model" : "gemini-4-hydrogen";
+			const role = parseAgent(
+				"agy-research.md",
+				`---\nname: agy-research\ndescription: One ACP turn\nantigravityModel: ${pin}\ntools: [read]\n---\nReturn findings.`,
+				"user",
+			);
+			vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [taskAgent, role], projectAgentsDir: null });
+			const profileBinary = scenario === "off" || scenario === "overlay" ? "" : `  antigravityBinary: ${JSON.stringify(binary)}\n`;
+			const enabledRole = scenario === "disabled" ? "" : "  agents:\n    agy-research:\n      enabled: true\n";
+			await Bun.write(
+				scratch.join("config.yml"),
+				`async:\n  enabled: ${background}\n${profileBinary || enabledRole ? `agent:\n${profileBinary}${enabledRole}` : ""}`,
+			);
+			const overlay = scratch.join("overlay.yml");
+			if (scenario === "overlay") {
+				await Bun.write(overlay, `agent:\n  antigravityBinary: ${JSON.stringify(binary)}\n`);
+			}
+			const settings = await Settings.loadReadOnly({
+				agentDir: scratch.path(),
+				cwd,
+				configFiles: scenario === "overlay" ? [overlay] : undefined,
+			});
+			const manager = background ? createManager() : undefined;
+			const grantRecord = vi.fn(async () => {});
+			const rootId = "agy-task-root";
+			const tool = await TaskTool.create(
+				makeToolSession({
+					cwd,
+					settings,
+					taskDepth: 0,
+					getSessionId: () => rootId,
+					getAgentId: () => mainAgentIdFor(rootId),
+					getSessionFile: () => scratch.join("parent.jsonl"),
+					getSessionSpawns: () => "*",
+					recordSubagentLaunchGrant: grantRecord,
+					asyncJobManager: manager,
+				}),
+			);
+			const result = await tool.execute("tc-agy", {
+				agent: role.name,
+				name: "AgyResearch",
+				task: "Explain the parser.",
+				...(scenario === "grants" ? { grants: { mergeRepos: ["example/repo"], dismissRepos: ["example/other"] } } : {}),
+			});
+
+			if (!manager) {
+				const expected = scenario === "disabled"
+					? 'Agent "agy-research" is disabled'
+					: scenario === "grants"
+						? "Antigravity tasks cannot receive repository grants."
+						: "Antigravity tasks are off.";
+				expect(result.isError).toBe(true);
+				expect(firstToolResultText(result)).toContain(expected);
+				expect(await trace.exists()).toBe(false);
+				expect(grantRecord).not.toHaveBeenCalled();
+				return;
+			}
+			const receipt = firstToolResultText(result);
+			expect(receipt).toContain("The result will be delivered when its turn ends.");
+			expect(receipt).not.toContain("`irc`");
+			const job = manager.getJob(result.details!.async!.jobId);
+			expect(job).toBeDefined();
+			await job!.promise;
+			const methods = (await trace.text()).trim().split("\n");
+			if (scenario === "unavailable") {
+				expect(job!.status).toBe("failed");
+				expect(job!.errorText).toContain("Requested Antigravity model is unavailable.");
+				expect(methods).toEqual(["spawn", "initialize", "session/new", "session/close"]);
+				return;
+			}
+			expect(job!.status).toBe("completed");
+			expect(job!.resultText).toContain("gemini-4-hydrogen: Return findings.");
+			expect(job!.resultText).toContain("Explain the parser. denied");
+			expect(job!.resultText).not.toContain("is now idle");
+			expect(methods).toEqual([
+				"spawn", "initialize", "session/new", "session/set_config_option", "session/prompt", "response", "session/close",
+			]);
+			expect(AgentRegistry.global().get("AgyResearch")).toBeUndefined();
+		}, 15_000);
+	}
 
 	it("tells the parent an isolated agent cannot be messaged or resumed", async () => {
 		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [taskAgent], projectAgentsDir: null });

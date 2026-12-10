@@ -109,6 +109,7 @@ interface ScheduledSpawn {
 	index: number;
 	/** The agent type declares `blocking: true`, so the spawn runs inline and the parent waits on it. */
 	blocking: boolean;
+	antigravity: boolean;
 	progress: AgentProgress;
 }
 
@@ -116,6 +117,7 @@ interface ScheduledSpawn {
 interface StartedJob {
 	agentId: string;
 	jobId: string;
+	antigravity: boolean;
 }
 
 /** The jobs a call started and the spawns that could not be scheduled, each as `<agent id>: <reason>`. */
@@ -336,13 +338,15 @@ function followUpHint(agentId: string, aborted: boolean, ircEnabled: boolean, is
 
 /** How the parent follows the jobs a call started. */
 function coordinationHint(started: StartedJob[], ircEnabled: boolean): string {
-	if (started.length === 1) {
+	const native = started.filter(job => !job.antigravity);
+	ircEnabled &&= native.length > 0;
+	if (started.length === 1 || (ircEnabled && native.length === 1)) {
 		return ircEnabled
-			? `DM \`${started[0].agentId}\` via \`irc\` to coordinate while it runs; use \`job\` only to inspect (\`list\`), wait (\`poll\`), or cancel a stuck task.`
+			? `DM \`${native[0].agentId}\` via \`irc\` to coordinate while it runs; use \`job\` to inspect (\`list\`), wait (\`poll\`), or cancel a stuck task.`
 			: `Use \`job\` to inspect (\`list\`), wait (\`poll\`), or cancel a stuck task.`;
 	}
 	return ircEnabled
-		? `DM these ids via \`irc\` to coordinate while they run; use \`job\` only to inspect (\`list\`), wait (\`poll\`), or cancel a stuck task.`
+		? `DM ${native.length === started.length ? "these ids" : native.map(job => `\`${job.agentId}\``).join(", ")} via \`irc\` to coordinate while they run; use \`job\` to inspect (\`list\`), wait (\`poll\`), or cancel a stuck task.`
 		: `Use \`job\` to inspect (\`list\`), wait (\`poll\`), or cancel a stuck task by id.`;
 }
 
@@ -425,13 +429,14 @@ function reportStartedJobs(
 ): AgentToolResult<TaskToolDetails> {
 	const { started, failures } = start;
 	const hint = coordinationHint(started, ircEnabled);
+	const hasAntigravity = started.some(job => job.antigravity);
 	if (batch.spawns.length === 1) {
 		const { agentId, jobId } = started[0];
 		call.onUpdate?.({
 			content: [{ type: "text", text: `Spawned agent \`${agentId}\`...` }],
 			details: batch.details(),
 		});
-		const text = `Spawned agent \`${agentId}\` (job \`${jobId}\`). The result will be delivered when it yields. ${hint}`;
+		const text = `Spawned agent \`${agentId}\` (job \`${jobId}\`). The result will be delivered when ${hasAntigravity ? "its turn ends" : "it yields"}. ${hint}`;
 		return { content: [{ type: "text", text }], details: batch.details() };
 	}
 	const agentLabel = Array.from(new Set(batch.jobs.map(spawn => spawn.progress.agent))).join(", ");
@@ -443,7 +448,7 @@ function reportStartedJobs(
 		content: [
 			{
 				type: "text",
-				text: `Spawned ${started.length} background agents using ${agentLabel}.${scheduleFailureSummary(failures)} Each result will be delivered when that agent yields.\n${jobListing(started)}\n${hint}`,
+				text: `Spawned ${started.length} background agents using ${agentLabel}.${scheduleFailureSummary(failures)} Each result will be delivered when ${hasAntigravity ? "that job ends" : "that agent yields"}.\n${jobListing(started)}\n${hint}`,
 			},
 		],
 		// A partial spawn is a failure of the call the parent made, even though the survivors still run.
@@ -702,6 +707,7 @@ export class SpawnScheduler {
 				item,
 				index,
 				blocking: agent.blocking === true,
+				antigravity: agent.antigravityModel !== undefined,
 				progress: pendingSpawnProgress(index, agentId, agentName, agent.source, assignment),
 			});
 		}
@@ -750,7 +756,7 @@ export class SpawnScheduler {
 				}
 				const jobId = this.#registerJob(call, spawn, batch, options, params);
 				if (started.length === 0) batch.primaryJobId = jobId;
-				started.push({ agentId: spawn.agentId, jobId });
+				started.push({ agentId: spawn.agentId, jobId, antigravity: spawn.antigravity });
 			} catch (error) {
 				const reason = errorMessage(error);
 				if (bindAttempted && params.ticketId) {
@@ -851,7 +857,9 @@ export class SpawnScheduler {
 					);
 					const finalText = result.content.find(part => part.type === "text")?.text ?? "(no output)";
 					const delivery = {
-						text: `${finalText}${followUpHint(agentId, single?.aborted === true, options.ircEnabled, params.isolated === true && single !== undefined)}`,
+						text: spawn.antigravity
+							? finalText
+							: `${finalText}${followUpHint(agentId, single?.aborted === true, options.ircEnabled, params.isolated === true && single !== undefined)}`,
 						failed,
 					};
 					if (delivery.failed) throw new Error(delivery.text);
@@ -866,7 +874,7 @@ export class SpawnScheduler {
 						progress.durationMs = Math.max(0, Date.now() - startedAt);
 						batch.settle(true);
 						await reportProgress(`Background task ${agentId} failed.`);
-						const hint = AgentRegistry.global().get(agentId)
+						const hint = !spawn.antigravity && AgentRegistry.global().get(agentId)
 							? followUpHint(agentId, false, options.ircEnabled)
 							: "";
 						throw new Error(`${errorMessage(error)}${hint}`);
@@ -943,7 +951,7 @@ export class SpawnScheduler {
 		const failureSummary = scheduleFailureSummary(failures);
 		const spawnedSummary =
 			started.length > 0
-				? `Spawned ${formatCount("background agent", started.length)}.${failureSummary} Each result will be delivered when that agent yields.\n${jobListing(started)}\n${coordinationHint(started, ircEnabled)}`
+				? `Spawned ${formatCount("background agent", started.length)}.${failureSummary} Each result will be delivered when ${started.some(job => job.antigravity) ? "that job ends" : "that agent yields"}.\n${jobListing(started)}\n${coordinationHint(started, ircEnabled)}`
 				: failureSummary.trim();
 		const { headline, isError } = summarizeInline(merged);
 		const text = [headline ?? "", merged.contentParts.join("\n\n"), spawnedSummary]

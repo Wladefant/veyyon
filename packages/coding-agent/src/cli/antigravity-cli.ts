@@ -70,6 +70,11 @@ async function nativeBillingIssue(home: string): Promise<string | undefined> {
 	}
 }
 
+export function isAntigravityExecutablePath(binary: string): boolean {
+	const name = path.basename(binary);
+	return path.isAbsolute(binary) && (process.platform === "win32" ? name.toLowerCase() === "agy.exe" : name === "agy");
+}
+
 interface AntigravityTurn {
 	binary: string;
 	cwd: string;
@@ -78,6 +83,7 @@ interface AntigravityTurn {
 	signal: AbortSignal;
 	text: (chunk: string) => void;
 	status: (message: string) => void;
+	onReady?: (confirmedModel: string | undefined) => void;
 }
 
 /** Send a whole turn to agy, without starting a Veyyon agent or model client. */
@@ -89,6 +95,7 @@ export async function runAntigravityCliTurn({
 	signal,
 	text,
 	status,
+	onReady,
 }: AntigravityTurn): Promise<number> {
 	const home = homedir();
 	const billingIssue = await nativeBillingIssue(home);
@@ -201,6 +208,8 @@ export async function runAntigravityCliTurn({
 			`Antigravity session model: ${selectedModel === undefined ? "not reported" : sanitizeText(selectedModel)}`,
 		);
 		clearTimeout(startupTimer);
+		if (signal.aborted) return EXIT_INTERRUPTED;
+		onReady?.(selectedModel);
 		if (signal.aborted) return EXIT_INTERRUPTED;
 		stage = "session/prompt";
 		prompting = true;

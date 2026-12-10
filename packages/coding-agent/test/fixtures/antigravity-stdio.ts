@@ -44,6 +44,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 			});
 			break;
 		case "session/new":
+			if (message.params.mcpServers.length !== 0) throw new Error("Veyyon forwarded MCP servers");
 			if (scenario === "unsigned") {
 				send({ id: message.id, error: { code: -32000, message: "Authentication required" } });
 			} else {

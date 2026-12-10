@@ -457,6 +457,12 @@ export const AGENTS_SETTINGS = {
 		},
 	},
 
+	// Consumed from the profile layer only. An overlay cannot authorize an executable.
+	"agent.antigravityBinary": {
+		type: "string",
+		default: undefined,
+	},
+
 	// ────────────────────────────────────────────────────────────────────────
 	// Limits
 	// ────────────────────────────────────────────────────────────────────────

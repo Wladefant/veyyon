@@ -84,8 +84,13 @@ export function parseAgent(
 	if (!fields) {
 		throw new AgentParsingError(new Error(`Invalid agent field: ${filePath}\n${content}`), filePath);
 	}
+	const rawAntigravityModel = frontmatter.antigravityModel;
+	if (rawAntigravityModel !== undefined && (typeof rawAntigravityModel !== "string" || !rawAntigravityModel.trim())) {
+		throw new AgentParsingError(new Error("antigravityModel must name one exact ACP model ID."), filePath);
+	}
 	return {
 		...fields,
+		...(typeof rawAntigravityModel === "string" ? { antigravityModel: rawAntigravityModel.trim() } : {}),
 		systemPrompt: body,
 		source,
 		filePath,
