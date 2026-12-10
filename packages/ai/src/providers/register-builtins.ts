@@ -294,7 +294,7 @@ function createLazyLoadErrorMessage<TApi extends Api>(
 // ---------------------------------------------------------------------------
 
 export function createLazyStream<TApi extends Api>(
-	api: TApi,
+	api: TApi | undefined,
 	loadModule: () => Promise<LazyProviderModule<TApi>>,
 	limits?: LazyStreamLimits,
 ): (model: Model<TApi>, context: Context, options?: OptionsForApi<TApi>) => EventStreamImpl {
@@ -303,7 +303,9 @@ export function createLazyStream<TApi extends Api>(
 	return (model, context, options) => {
 		const outer = new EventStreamImpl();
 		const streamOptions = (options ?? {}) as OptionsForApi<TApi>;
-		const override = providerModuleOverrides.get(api) as LazyProviderModule<TApi> | undefined;
+		const override = (api === undefined ? undefined : providerModuleOverrides.get(api)) as
+			| LazyProviderModule<TApi>
+			| undefined;
 		let modulePromise = override ? Promise.resolve(override) : cachedPromise;
 		if (!modulePromise) {
 			modulePromise = loadModule();
@@ -349,6 +351,10 @@ export const streamGoogle = createLazyStream(
 	"google-generative-ai",
 	() => import("./google").then(module => ({ stream: module.streamGoogle })),
 	GEMINI_LAZY_STREAM_LIMITS,
+);
+// The loopback transport shares Google's event format, not its adapter or test overrides.
+export const streamOmpSim = createLazyStream<"google-generative-ai">(undefined, () =>
+	import("./omp-sim").then(module => ({ stream: module.streamOmpSim })),
 );
 export const streamGoogleGeminiCli = createLazyStream(
 	"google-gemini-cli",

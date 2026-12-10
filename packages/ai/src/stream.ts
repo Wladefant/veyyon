@@ -17,6 +17,7 @@ import {
 	resolveWireModelId,
 } from "@veyyon/catalog/model-thinking";
 import { discardAttemptUsage } from "@veyyon/catalog/models";
+import { OMP_SIM_PROVIDER } from "@veyyon/catalog/provider-models/omp-sim";
 import { CODEX_BASE_URL } from "@veyyon/catalog/wire/codex";
 import { atomicWriteFile } from "@veyyon/utils/atomic-write";
 import { exponentialBackoffDelay } from "@veyyon/utils/backoff";
@@ -73,6 +74,7 @@ import {
 	streamGoogleGeminiCli,
 	streamGoogleVertex,
 	streamOllama,
+	streamOmpSim,
 	streamOpenAICodexResponses,
 	streamOpenAICompletions,
 	streamOpenAIResponses,
@@ -949,6 +951,9 @@ function streamDispatch<TApi extends Api>(
 	context: Context,
 	options?: OptionsForApi<TApi>,
 ): AssistantMessageEventStream {
+	if (model.provider === OMP_SIM_PROVIDER) {
+		return streamOmpSim(model as Model<"google-generative-ai">, context, options as GoogleOptions);
+	}
 	const baseOptions = (options || {}) as StreamOptions;
 	const debugOptions = withExtraCaFetch(withRequestDebugFetch(baseOptions));
 	const requestOptions = {
@@ -1220,6 +1225,10 @@ function streamSimpleDispatch<TApi extends Api>(
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
+	if (model.provider === OMP_SIM_PROVIDER) {
+		const simulator = model as Model<"google-generative-ai">;
+		return stream(simulator, context, mapOptionsForApi(simulator, options));
+	}
 	const baseOptions = (options || {}) as SimpleStreamOptions;
 	const debugOptions = withExtraCaFetch(withRequestDebugFetch(baseOptions));
 	const requestOptions = {

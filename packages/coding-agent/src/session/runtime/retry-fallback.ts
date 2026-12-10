@@ -12,6 +12,7 @@ import type { AssistantMessage, Model } from "@veyyon/ai";
 import * as AIError from "@veyyon/ai/error";
 import { calculateRateLimitBackoffMs, parseRateLimitReason } from "@veyyon/ai/error/rate-limit";
 import { isFireworksFastModelId, toFireworksBaseModelId } from "@veyyon/catalog/fireworks-model-id";
+import { OMP_SIM_PROVIDER } from "@veyyon/catalog/provider-models/omp-sim";
 import { AgentStorage } from "@veyyon/kernel/session/agent-storage";
 import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@veyyon/kernel/session/session-entries";
 import type { SessionManager } from "@veyyon/kernel/session/session-manager";
@@ -95,6 +96,7 @@ export class RetryFallback {
 	}
 
 	get chainEnabled(): boolean {
+		if (this.#session.model?.provider === OMP_SIM_PROVIDER) return false;
 		const role = this.#session.modelPatternFallbackKey;
 		return (
 			(role !== undefined && Array.isArray(this.#session.settings.get("retry.fallbackChains")?.[role])) ||
@@ -226,6 +228,7 @@ export class RetryFallback {
 	}
 
 	async tryChain(currentSelector: string, options?: FallbackSwitchOptions): Promise<boolean> {
+		if (this.#session.model?.provider === OMP_SIM_PROVIDER) return false;
 		const source = this.#source();
 		const activeFallback = this.#activeFallback;
 		const role = activeFallback?.role ?? resolveRetryFallbackKey(source, currentSelector);

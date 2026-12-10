@@ -95980,6 +95980,28 @@
 			"omitMaxOutputTokens": true
 		}
 	},
+	"omp-sim": {
+		"gemini-4-neon": {
+			"id": "gemini-4-neon",
+			"name": "Neon (Offline Simulator)",
+			"api": "google-generative-ai",
+			"provider": "omp-sim",
+			"baseUrl": "http://127.0.0.1",
+			"reasoning": false,
+			"input": [
+				"text"
+			],
+			"cost": {
+				"input": 0,
+				"output": 0,
+				"cacheRead": 0,
+				"cacheWrite": 0
+			},
+			"costKnown": true,
+			"contextWindow": 131072,
+			"maxTokens": 8192
+		}
+	},
 	"openai": {
 		"codex-mini-latest": {
 			"id": "codex-mini-latest",

@@ -5,6 +5,7 @@ import { registerCustomApi, unregisterCustomApis } from "@veyyon/ai/api-registry
 import type { AuthStorage, OAuthCredential } from "@veyyon/ai/auth-storage";
 import { registerOAuthProvider, unregisterOAuthProviders } from "@veyyon/ai/oauth";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@veyyon/ai/oauth/types";
+import { ompSimLiveRequested, ompSimLoopbackOrigin } from "@veyyon/ai/omp-sim-config";
 import type { Api, Context, Model, ModelSpec, SimpleStreamOptions, ThinkingConfig } from "@veyyon/ai/types";
 import type { AssistantMessageEventStream } from "@veyyon/ai/utils/event-stream";
 import { buildModel } from "@veyyon/catalog/build";
@@ -21,6 +22,7 @@ import {
 	openaiCodexModelManagerOptions,
 	PROVIDER_DESCRIPTORS,
 } from "@veyyon/catalog/provider-models";
+import { OMP_SIM_PROVIDER } from "@veyyon/catalog/provider-models/omp-sim";
 import { modelKind } from "@veyyon/catalog/types";
 import { collapseBuiltModelVariants, resolveVariantAlias } from "@veyyon/catalog/variant-collapse";
 import { CODEX_CLIENT_VERSION } from "@veyyon/catalog/wire/codex";
@@ -99,6 +101,10 @@ const BUILT_IN_DISCOVERY_CACHE_TTL_MS = 2 * HOUR_MS;
 const BUILT_IN_DISCOVERY_NON_AUTHORITATIVE_RETRY_MS = 5 * 60 * 1000;
 function isDiscoveryBearerApiKey(apiKey: string | undefined | null): apiKey is string {
 	return isAuthenticated(apiKey) && !LOCAL_PROVIDER_PLACEHOLDERS.has(apiKey);
+}
+
+function ompSimEnabled(): boolean {
+	return ompSimLiveRequested() || ompSimLoopbackOrigin() !== undefined;
 }
 
 /**
@@ -1224,6 +1230,7 @@ export class ModelRegistry {
 		const providerEntries = Object.entries(value.providers ?? {});
 		const configuredProviders = new Set(Object.keys(value.providers ?? {}));
 		for (const [providerName, providerConfig] of providerEntries) {
+			if (providerName === OMP_SIM_PROVIDER) continue;
 			const resolvedProviderHeaders = resolveConfigHeaders(providerConfig.headers);
 			// Always set overrides when baseUrl/headers/apiKey/authHeader/compat/disableStrictTools/transport are present
 			if (
@@ -2038,7 +2045,9 @@ export class ModelRegistry {
 			if (available === undefined) {
 				available =
 					!disabledProviders.has(provider) &&
-					(this.#keylessProviders.has(provider) || this.authStorage.hasAuth(provider));
+					(provider === OMP_SIM_PROVIDER
+						? ompSimEnabled()
+						: this.#keylessProviders.has(provider) || this.authStorage.hasAuth(provider));
 				byProvider.set(provider, available);
 			}
 			return available;
@@ -2073,6 +2082,7 @@ export class ModelRegistry {
 	}
 
 	hasConfiguredAuth(model: Model<Api>): boolean {
+		if (model.provider === OMP_SIM_PROVIDER) return ompSimEnabled();
 		const keyConfig = this.#customProviderApiKeys.get(model.provider)?.keyConfig;
 		return (
 			isConfigValueCommand(keyConfig) ||
@@ -2083,6 +2093,7 @@ export class ModelRegistry {
 
 	/** Prefer explicit credentials and local endpoints over ambient AWS/Vertex auth at startup. */
 	hasConcreteAuth(provider: string): boolean {
+		if (provider === OMP_SIM_PROVIDER) return false;
 		return (
 			isConfigValueCommand(this.#customProviderApiKeys.get(provider)?.keyConfig) ||
 			this.#isKeylessProvider(provider) ||
@@ -2174,6 +2185,7 @@ export class ModelRegistry {
 			onCredentialSelected?: (credentialId: string) => void;
 		},
 	): Promise<string | undefined> {
+		if (provider === OMP_SIM_PROVIDER) return ompSimEnabled() ? kNoAuth : undefined;
 		if (this.authStorage.hasRunOAuthPin(provider)) {
 			const config = this.#customProviderApiKeys.get(provider);
 			if (config && !config.fallback) return undefined;
@@ -2213,6 +2225,7 @@ export class ModelRegistry {
 	}
 
 	async #peekApiKeyForProvider(provider: string): Promise<string | undefined> {
+		if (provider === OMP_SIM_PROVIDER) return ompSimEnabled() ? kNoAuth : undefined;
 		const commandKey = this.#resolveCommandBackedApiKey(provider);
 		if (commandKey.configured && !commandKey.fallback) return commandKey.value;
 		if (this.#keylessProviders.has(provider) && !this.authStorage.hasAuth(provider)) {

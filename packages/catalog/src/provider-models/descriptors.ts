@@ -10,6 +10,7 @@ import { commandCodeModelManagerOptions } from "./command-code";
 import type { ModelManagerConfig, ProviderCatalogEntry, ProviderDescriptor } from "./descriptor-types";
 import { googleModelManagerOptions, googleVertexModelManagerOptions } from "./google";
 import { ollamaCloudModelManagerOptions, ollamaModelManagerOptions } from "./ollama";
+import { OMP_SIM_MODEL_ID, OMP_SIM_PROVIDER } from "./omp-sim";
 import {
 	abliterationModelManagerOptions,
 	aimlApiModelManagerOptions,
@@ -445,6 +446,10 @@ export const CATALOG_PROVIDERS = [
 		createModelManagerOptions: (config: ModelManagerConfig) =>
 			ollamaCloudModelManagerOptions(config),
 		catalogDiscovery: { label: "Ollama Cloud", oauthProvider: "ollama-cloud" },
+	},
+	{
+		id: OMP_SIM_PROVIDER,
+		defaultModel: OMP_SIM_MODEL_ID,
 	},
 	{
 		id: "openai",

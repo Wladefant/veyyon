@@ -48,6 +48,7 @@ import { novitaProvider } from "./novita";
 import { nvidiaProvider } from "./nvidia";
 import { ollamaProvider } from "./ollama";
 import { ollamaCloudProvider } from "./ollama-cloud";
+import { ompSimProvider } from "./omp-sim";
 import { openaiProvider } from "./openai";
 import { openaiCodexProvider } from "./openai-codex";
 import { openaiCodexDeviceProvider } from "./openai-codex-device";
@@ -167,6 +168,7 @@ const ALL = [
 	gmiCloudProvider,
 	stepfunProvider,
 	localProvider,
+	ompSimProvider,
 	webProvider,
 	typesafeProvider,
 ];
