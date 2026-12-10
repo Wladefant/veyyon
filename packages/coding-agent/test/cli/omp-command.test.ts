@@ -90,6 +90,9 @@ if [ "$3" = models ]; then
   fi
 else
   [ -t 0 ] && [ -t 1 ] || exit 91
+  if [ "$3" = --model ]; then
+    [ "$5" = --config ] && cp "$6" "$HOME/omp-chat-policy" || exit 93
+  fi
 fi
 `,
 				{ mode: 0o700 },
@@ -123,6 +126,10 @@ fi
 			expect(catalog).toEqual(["veyyon-ultra-personal", ".omp", "models", "google-ai-ultra", workspace]);
 			expect(chat).toEqual(["veyyon-ultra-personal", ".omp", "--model", "google-ai-ultra/gemini-4-neon", workspace]);
 			expect(otherCatalog).toEqual(["veyyon-ultra-other", ".omp", "models", "google-ai-ultra", workspace]);
+			expect(JSON.parse(await readFile(path.join(home, "omp-chat-policy"), "utf8"))).toMatchObject({
+				autoResume: false,
+				retry: { modelFallback: false, usageAwareFallback: false, waitForUsageReset: false },
+			});
 		} finally {
 			cleanup();
 		}

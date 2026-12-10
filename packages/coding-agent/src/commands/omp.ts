@@ -114,6 +114,7 @@ export default class Omp extends Command {
 			await writeFile(
 				config,
 				JSON.stringify({
+					autoResume: false,
 					enabledModels: [`${PROVIDER}/*`],
 					retry: { modelFallback: false, usageAwareFallback: false, waitForUsageReset: false },
 					startup: { checkUpdate: false },
