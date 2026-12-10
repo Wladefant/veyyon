@@ -1,5 +1,5 @@
 import { expect, it } from "bun:test";
-import { chmod, mkdir } from "node:fs/promises";
+import { chmod, mkdir, stat } from "node:fs/promises";
 import * as path from "node:path";
 import type { Process } from "@veyyon/natives";
 import { processHandle } from "@veyyon/utils/native-process";
@@ -31,6 +31,7 @@ const wireFixture = path.resolve(import.meta.dirname, "../fixtures/antigravity-s
 
 interface FixtureOptions {
 	account?: string;
+	model?: string;
 	settings?: object;
 }
 
@@ -43,13 +44,14 @@ async function fixture(scenario: string, opts: FixtureOptions = {}) {
 	});
 	const binary = path.join(home, "agy");
 	const cwd = path.join(home, scenario);
+	const settingsPath = path.join(home, ".gemini", "antigravity-cli", "settings.json");
+	const settingsText = opts.settings ? JSON.stringify(opts.settings) : undefined;
 	try {
 		await mkdir(cwd);
 		await Bun.write(binary, `#!/bin/sh\nexec "${process.execPath}" "${wireFixture}" "$@"\n`);
 		await chmod(binary, 0o700);
-		if (opts.settings) {
-			await Bun.write(path.join(home, ".gemini", "antigravity-cli", "settings.json"), JSON.stringify(opts.settings));
-		}
+		if (settingsText !== undefined) await Bun.write(settingsPath, settingsText);
+		const settingsMtime = settingsText === undefined ? undefined : (await stat(settingsPath)).mtimeMs;
 		const proc = Bun.spawn(
 			[
 				process.execPath,
@@ -59,10 +61,11 @@ async function fixture(scenario: string, opts: FixtureOptions = {}) {
 				'keep "quotes" and $dollars',
 				"--binary",
 				binary,
+				...(opts.model === undefined ? [] : ["--model", opts.model]),
 			],
 			{ env, cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" },
 		);
-		return { proc, trace: Bun.file(path.join(cwd, "trace.txt")), cleanup };
+		return { proc, trace: Bun.file(path.join(cwd, "trace.txt")), settingsPath, settingsMtime, settingsText, cleanup };
 	} catch (error) {
 		cleanup();
 		throw error;
@@ -70,14 +73,18 @@ async function fixture(scenario: string, opts: FixtureOptions = {}) {
 }
 
 async function turn(scenario: string, opts?: FixtureOptions) {
-	const { proc, trace, cleanup } = await fixture(scenario, opts);
+	const { proc, trace, settingsPath, settingsMtime, settingsText, cleanup } = await fixture(scenario, opts);
 	try {
 		const [code, stdout, stderr] = await Promise.all([
 			proc.exited,
 			new Response(proc.stdout).text(),
 			new Response(proc.stderr).text(),
 		]);
-		return { code, stdout, stderr, trace: (await trace.exists()) ? await trace.text() : "" };
+		const settingsUnchanged =
+			settingsText === undefined ||
+			((await Bun.file(settingsPath).text()) === settingsText &&
+				(await stat(settingsPath)).mtimeMs === settingsMtime);
+		return { code, stdout, stderr, trace: (await trace.exists()) ? await trace.text() : "", settingsUnchanged };
 	} finally {
 		if (proc.exitCode === null) proc.kill("SIGKILL");
 		cleanup();
@@ -97,6 +104,50 @@ posixIt(
 			"session/new",
 			"session/prompt",
 			"response",
+			"session/close",
+		]);
+	},
+	30_000,
+);
+
+posixIt(
+	"switches the current ACP session model before the prompt without writing global preferences",
+	async () => {
+		const result = await turn("selected-model", {
+			model: "gemini-4-hydrogen",
+			settings: { useG1Credits: false, model: "Gemini 4 Neon (High)" },
+		});
+		expect(result.code).toBe(0);
+		expect(result.stdout).toBe('gemini-4-hydrogen: keep "quotes" and $dollars denied');
+		expect(result.stderr).toContain("Antigravity session model: gemini-4-hydrogen");
+		expect(result.trace).toContain("session/set_config_option\nsession/prompt\n");
+		expect(result.settingsUnchanged).toBe(true);
+	},
+	30_000,
+);
+
+posixIt(
+	"refuses an unavailable model before selection or prompting",
+	async () => {
+		const result = await turn("normal", { model: "unavailable-model" });
+		expect(result.code).toBe(1);
+		expect(result.stderr).toContain("Available model IDs: gemini-4-neon, gemini-4-hydrogen");
+		expect(result.trace.trim().split("\n")).toEqual(["spawn", "initialize", "session/new", "session/close"]);
+	},
+	30_000,
+);
+
+posixIt(
+	"does not prompt if the agent returns a different model after selection",
+	async () => {
+		const result = await turn("model-not-applied", { model: "gemini-4-hydrogen" });
+		expect(result.code).toBe(1);
+		expect(result.stderr).toContain("did not confirm the requested model");
+		expect(result.trace.trim().split("\n")).toEqual([
+			"spawn",
+			"initialize",
+			"session/new",
+			"session/set_config_option",
 			"session/close",
 		]);
 	},

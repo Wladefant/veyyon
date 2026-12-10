@@ -13,6 +13,7 @@ export default class Antigravity extends Command {
 
 	static flags = {
 		binary: Flags.string({ description: "Absolute path to the Google-installed agy executable", required: true }),
+		model: Flags.string({ description: "Exact Antigravity ACP model ID for this turn only" }),
 	};
 
 	static examples = ['veyyon antigravity standalone "Review the changes" --binary /absolute/path/to/agy'];
@@ -36,6 +37,8 @@ export default class Antigravity extends Command {
 			);
 		}
 		if (!prompt.trim()) throw new CliUsageError("Enter a nonempty prompt for Antigravity.");
+		const model = flags.model?.trim();
+		if (model === "") throw new CliUsageError("--model must name an Antigravity ACP model.");
 
 		const cancel = new AbortController();
 		const interrupt = () => cancel.abort();
@@ -45,6 +48,7 @@ export default class Antigravity extends Command {
 				binary,
 				cwd: process.cwd(),
 				prompt,
+				model,
 				signal: cancel.signal,
 				text: chunk => process.stdout.write(chunk),
 				status: message => process.stderr.write(`${message}\n`),

@@ -74,6 +74,7 @@ interface AntigravityTurn {
 	binary: string;
 	cwd: string;
 	prompt: string;
+	model?: string;
 	signal: AbortSignal;
 	text: (chunk: string) => void;
 	status: (message: string) => void;
@@ -84,6 +85,7 @@ export async function runAntigravityCliTurn({
 	binary,
 	cwd,
 	prompt,
+	model,
 	signal,
 	text,
 	status,
@@ -165,6 +167,39 @@ export async function runAntigravityCliTurn({
 		stage = "session/new";
 		const session = await startup(agent.request("session/new", { cwd, mcpServers: [] }));
 		sessionId = session.sessionId;
+		const modelOption = session.configOptions?.find(option => option.id === "model");
+		let selectedModel = modelOption?.type === "select" ? modelOption.currentValue : undefined;
+		if (model && !signal.aborted) {
+			const available =
+				modelOption?.type === "select"
+					? modelOption.options.flatMap(option =>
+							"options" in option ? option.options.map(choice => choice.value) : [option.value],
+						)
+					: [];
+			if (!available.includes(model)) {
+				status(
+					available.length
+						? `Requested Antigravity model is unavailable. Available model IDs: ${sanitizeText(available.join(", "))}`
+						: "Antigravity did not advertise any selectable model IDs.",
+				);
+				return EXIT_FAILURE;
+			}
+			if (selectedModel !== model) {
+				stage = "session/set_config_option";
+				const switched = await startup(
+					agent.request("session/set_config_option", { sessionId, configId: "model", value: model }),
+				);
+				const confirmed = switched.configOptions.find(option => option.id === "model");
+				if (confirmed?.type !== "select" || confirmed.currentValue !== model) {
+					status("Antigravity did not confirm the requested model. No prompt was sent.");
+					return EXIT_FAILURE;
+				}
+				selectedModel = confirmed.currentValue;
+			}
+		}
+		status(
+			`Antigravity session model: ${selectedModel === undefined ? "not reported" : sanitizeText(selectedModel)}`,
+		);
 		clearTimeout(startupTimer);
 		if (signal.aborted) return EXIT_INTERRUPTED;
 		stage = "session/prompt";

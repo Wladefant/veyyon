@@ -131,6 +131,9 @@ const FILE_FLAGS: Record<string, true> = {
  * while `knowledge --from` names a directory.
  */
 const COMMAND_FLAGS: Record<string, ValueSource> = {
+	"antigravity.binary": { kind: "file" },
+	// The ACP agent advertises these per session; the Veyyon catalog does not own them.
+	"antigravity.model": { kind: "value" },
 	"knowledge.categories": { kind: "list", values: KNOWLEDGE_CATEGORIES },
 	"knowledge.from": { kind: "dir" },
 };

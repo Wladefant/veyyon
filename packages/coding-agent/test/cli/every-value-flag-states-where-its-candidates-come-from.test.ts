@@ -44,6 +44,7 @@ const flagKinds: ReadonlyArray<readonly [string, string]> = [
  * Adding a flag here is a decision that tab completion offers nothing for it.
  */
 const FREE_TEXT_FLAGS = [
+	"antigravity --model",
 	"auth-broker --bind",
 	"auth-broker --provider",
 	"auth-broker --via",
@@ -120,6 +121,12 @@ describe("every value flag states where its candidates come from", () => {
 
 		expect(kinds.get("launch --compaction-model")).toBe("models");
 		expect(kinds.get("launch --model")).toBe("models");
+	});
+
+	it("completes the Antigravity binary as a file, not a Veyyon model", () => {
+		const kinds = new Map(flagKinds);
+		expect(kinds.get("antigravity --binary")).toBe("file");
+		expect(kinds.get("antigravity --model")).toBe("value");
 	});
 
 	/** Anti-vacuity: the sweep read the real command table, root flags included. */

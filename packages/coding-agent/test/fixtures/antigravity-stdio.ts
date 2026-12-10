@@ -13,6 +13,23 @@ const update = (sessionId: string, text: string) =>
 		params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } },
 	});
 trace("spawn");
+const model = {
+	id: "model",
+	name: "Model",
+	category: "model",
+	type: "select",
+	currentValue: "gemini-4-neon",
+	options: [
+		{
+			group: "gemini",
+			name: "Gemini",
+			options: [
+				{ value: "gemini-4-neon", name: "Gemini 4 Neon" },
+				{ value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+			],
+		},
+	],
+};
 let promptId: number | string | undefined;
 for await (const line of createInterface({ input: process.stdin })) {
 	const message = JSON.parse(line);
@@ -30,11 +47,22 @@ for await (const line of createInterface({ input: process.stdin })) {
 			if (scenario === "unsigned") {
 				send({ id: message.id, error: { code: -32000, message: "Authentication required" } });
 			} else {
-				reply({ sessionId: id });
+				reply({ sessionId: id, configOptions: [model] });
 			}
+			break;
+		case "session/set_config_option":
+			if (
+				scenario !== "model-not-applied" &&
+				message.params.sessionId === id &&
+				message.params.configId === "model"
+			) {
+				model.currentValue = message.params.value;
+			}
+			reply({ configOptions: [model] });
 			break;
 		case "session/prompt":
 			promptId = message.id;
+			if (scenario === "selected-model") update(id, `${model.currentValue}: `);
 			if (scenario === "cancel" || scenario === "cancel-forced") {
 				if (scenario === "cancel-forced") {
 					const helper = Bun.spawn([process.execPath, "-e", "await Bun.sleep(20000)"], {

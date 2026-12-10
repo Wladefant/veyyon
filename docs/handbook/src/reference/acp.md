@@ -39,6 +39,12 @@ rerun the Veyyon command. Veyyon never starts a sign-in or reads OAuth files.
 Google accounts. T3 Code instances and arbitrary profile paths are not supported. The
 standalone CLI does not offer a supported way to verify access to those separate accounts.
 
+Use `--model gemini-4-hydrogen` to choose a model for this turn only. Use the ID from
+Antigravity's ACP options, not a Veyyon model name or an effort suffix from `agy models`.
+Veyyon prints the model that agy confirms for the session. If the model is unavailable
+or agy cannot confirm the switch, the command ends before it sends the prompt. This
+does not change the default model in Veyyon or Antigravity.
+
 The command uses Antigravity plan limits, not the Google AI Ultra third-party pilot.
 Turn **Use AI Credits** off in `agy` with `/config`. The command refuses known API billing
 or credit overage settings and does not inherit API-key or alternate-profile variables.
