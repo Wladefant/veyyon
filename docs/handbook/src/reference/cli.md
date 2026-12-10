@@ -99,6 +99,18 @@ standalone location or finds it on `PATH`. No Veyyon sign-in or model role is us
 3. From a project you trust, run `veyyon omp --model gemini-4-hydrogen`. Start the turn in omp.
    You can also choose `gemini-4-neon`, `gemini-4-carbon`, or `gemini-3.5-flash-lite`.
 
+To keep sign-ins separate, pass the same `--omp-profile` label for login and chat:
+
+```console
+$ veyyon omp --omp-profile personal --login
+$ veyyon omp --omp-profile personal --model gemini-4-neon
+```
+
+This uses omp profile `veyyon-ultra-personal`. With no label, the profile is `veyyon-ultra`.
+Both live under omp's standard `~/.omp` root, even if a project's `.env` names a different root.
+Sign in to each profile separately with its eligible account. Veyyon does not switch profiles
+when a model is unavailable or the allowance runs out.
+
 The command starts a separate stock omp session in the same terminal. omp owns consent, requests,
 tool permissions, and the transcript. A missing pilot model stops the launch without selecting an
 API-key model. The launcher disables omp's automatic model fallback for this run.

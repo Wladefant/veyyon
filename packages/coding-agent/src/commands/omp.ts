@@ -61,32 +61,45 @@ export default class Omp extends Command {
 			description: `Google AI Ultra pilot model (default: ${DEFAULT_MODEL}): ${MODEL_IDS.join(", ")}`,
 			options: MODEL_IDS,
 		}),
+		"omp-profile": Flags.string({
+			description: "Label for a separate stock omp profile. Use the same label for login and chat.",
+		}),
 	};
 
 	static examples = [
 		"# Connect your eligible Google AI Ultra plan in stock omp\n  veyyon omp --login",
 		"# Open a new native omp chat using the separate pilot allowance\n  veyyon omp --model gemini-4-hydrogen",
+		"# Use a separate omp profile for one eligible account\n  veyyon omp --omp-profile personal --login",
 	];
 
 	async run(): Promise<void> {
 		const { flags } = await this.parse(Omp);
 		if (flags.login && flags.model !== undefined) throw new CliUsageError("cannot combine --login with --model");
+		const label = flags["omp-profile"];
+		if (label !== undefined && !/^[a-z0-9][a-z0-9-]{0,39}$/.test(label)) {
+			throw new CliUsageError(
+				"--omp-profile needs 1–40 lowercase letters, digits, or hyphens, starting with a letter or digit.",
+			);
+		}
+		const profile = label === undefined ? PROFILE : `${PROFILE}-${label}`;
 		if (!process.stdin.isTTY || !process.stdout.isTTY) {
 			throw new CliUsageError("veyyon omp requires an interactive terminal; do not pipe input or output.");
 		}
 		const executable = findOmp();
 		if (!executable) throw new Error(`Stock omp not found. Install the vendor's omp binary: ${INSTALL_DOCS}`);
-		const env: Record<string, string> = {};
+		// omp loads dotenv files in priority order, after the process environment.
+		// Pin the default root so a project's .env cannot redirect the login's profile.
+		const env: Record<string, string> = { PI_CONFIG_DIR: ".omp" };
 		for (const key of OS_ENV_KEYS) {
 			const value = process.env[key];
 			if (value !== undefined) env[key] = value;
 		}
-		const command = [executable, "--profile", PROFILE];
+		const command = [executable, "--profile", profile];
 		const scratch = await mkdtemp(join(tmpdir(), "veyyon-omp-"));
 		try {
 			if (flags.login) {
 				process.stderr.write(
-					"Opening stock omp sign-in. Choose one eligible Google AI Ultra account and confirm omp in Google's consent screen. Do not select an upgrade or an API key.\n",
+					`Opening stock omp sign-in for ${profile}. Choose one eligible Google AI Ultra account. Confirm omp in Google's consent screen. Do not select an upgrade or an API key.\n`,
 				);
 				await this.#open([...command, "login", PROVIDER], scratch, env);
 				return;
@@ -122,11 +135,11 @@ export default class Omp extends Command {
 			if (!isRecord(result) || !Array.isArray(result.models)) throw new Error("Stock omp returned no model list.");
 			if (!result.models.some((row: unknown) => isRecord(row) && row.selector === model)) {
 				throw new Error(
-					`${model} is not available in stock omp. Run veyyon omp --login and try again. No other model was started.`,
+					`${model} is not available in stock omp profile ${profile}. Run veyyon omp --login${label === undefined ? "" : ` --omp-profile ${label}`} and try again. No other model was started.`,
 				);
 			}
 			process.stderr.write(
-				`Opening stock omp: ${model} (Google AI Ultra pilot allowance). Start your turn in omp.\n`,
+				`Opening stock omp profile ${profile}: ${model} (Google AI Ultra pilot allowance). Start your turn in omp.\n`,
 			);
 			await this.#open(
 				[

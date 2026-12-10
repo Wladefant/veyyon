@@ -80,6 +80,7 @@ const FREE_TEXT_FLAGS = [
 	"launch --provider-session-id",
 	"launch --skills",
 	"launch --system-prompt",
+	"omp --omp-profile",
 	"plugin --disable",
 	"plugin --enable",
 	"plugin --set",
