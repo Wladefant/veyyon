@@ -5,6 +5,7 @@
 ### Added
 
 - Run the official Antigravity CLI through `veyyon antigravity standalone` without changing Veyyon's models or sign-ins ([Refs #1421](https://github.com/Wladefant/veyyon/issues/1421)).
+- Opt in to Antigravity task roles that run one turn with an explicit model and return a background job result ([Refs #1421](https://github.com/Wladefant/veyyon/issues/1421)).
 
 ### Fixed
 

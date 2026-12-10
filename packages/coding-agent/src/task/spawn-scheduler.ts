@@ -342,11 +342,11 @@ function coordinationHint(started: StartedJob[], ircEnabled: boolean): string {
 	ircEnabled &&= native.length > 0;
 	if (started.length === 1 || (ircEnabled && native.length === 1)) {
 		return ircEnabled
-			? `DM \`${native[0].agentId}\` via \`irc\` to coordinate while it runs; use \`job\` to inspect (\`list\`), wait (\`poll\`), or cancel a stuck task.`
+			? `DM \`${native[0].agentId}\` via \`irc\` to coordinate while it runs; use \`job\` only to inspect (\`list\`), wait (\`poll\`), or cancel a stuck task.`
 			: `Use \`job\` to inspect (\`list\`), wait (\`poll\`), or cancel a stuck task.`;
 	}
 	return ircEnabled
-		? `DM ${native.length === started.length ? "these ids" : native.map(job => `\`${job.agentId}\``).join(", ")} via \`irc\` to coordinate while they run; use \`job\` to inspect (\`list\`), wait (\`poll\`), or cancel a stuck task.`
+		? `DM ${native.length === started.length ? "these ids" : native.map(job => `\`${job.agentId}\``).join(", ")} via \`irc\` to coordinate while they run; use \`job\` only to inspect (\`list\`), wait (\`poll\`), or cancel a stuck task.`
 		: `Use \`job\` to inspect (\`list\`), wait (\`poll\`), or cancel a stuck task by id.`;
 }
 
