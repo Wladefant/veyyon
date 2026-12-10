@@ -21,6 +21,37 @@ reported at `session/new` rather than at startup: the request fails with
 Implementation: `packages/coding-agent/src/modes/acp/`. The RPC surface in
 [The RPC surface](./rpc.md) is a separate protocol; a client uses one or the other.
 
+## Run Antigravity from Veyyon
+
+`veyyon antigravity` is an ACP **client**. It starts the official Google CLI as `agy acp`
+and sends one prompt. It does not expose a Gemini model to Veyyon's own agent loop.
+
+```console
+$ veyyon antigravity standalone "Explain how the parser handles blank lines." --binary /absolute/path/to/agy
+```
+
+Pass the absolute path to the Google-installed executable (`agy.exe` on Windows). Run the
+command in the workspace you want Antigravity to see. Confirm the active account in `agy`
+before the first run. If it is signed out, sign in through `agy` or `agy acp --login` and
+rerun the Veyyon command. Veyyon never starts a sign-in or reads OAuth files.
+
+`standalone` selects the local Antigravity CLI sign-in. Veyyon profiles do not select
+Google accounts. T3 Code instances and arbitrary profile paths are not supported. The
+standalone CLI does not offer a supported way to verify access to those separate accounts.
+
+The command uses Antigravity plan limits, not the Google AI Ultra third-party pilot.
+Turn **Use AI Credits** off in `agy` with `/config`. The command refuses known API billing
+or credit overage settings and does not inherit API-key or alternate-profile variables.
+It does not retry failures or switch accounts.
+
+Antigravity keeps its own tools, permissions and conversation history. Veyyon requests the
+Antigravity terminal sandbox and denies permission requests it receives; it cannot override
+native rules that already grant a tool access. Use a trusted workspace. Press Ctrl+C to cancel.
+Veyyon prints the reply on stdout and the route and result status on stderr.
+
+[Google's ACP guide](https://antigravity.google/docs/cli/acp/) ·
+[AI credit settings](https://antigravity.google/docs/cli/credits/)
+
 ## Client configuration
 
 Zed:

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Run the official Antigravity CLI through `veyyon antigravity standalone` without changing Veyyon's models or sign-ins ([Refs #1421](https://github.com/Wladefant/veyyon/issues/1421)).
+
 ### Fixed
 
 - Allow one provider overflow recovery while routine auto-compaction is paused ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).

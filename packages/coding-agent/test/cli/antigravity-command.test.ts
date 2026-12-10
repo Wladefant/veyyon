@@ -1,4 +1,5 @@
 import { expect, it } from "bun:test";
+import { chmod, mkdir } from "node:fs/promises";
 import * as path from "node:path";
 import { hermeticSpawnEnv } from "../helpers/hermetic-spawn-env";
 
@@ -21,3 +22,156 @@ it("exposes a separate opt-in Antigravity command", async () => {
 		cleanup();
 	}
 }, 30_000);
+
+// The fake executable uses a POSIX shebang; the signed Windows executable is exercised separately.
+const posixIt = it.skipIf(process.platform === "win32");
+const wireFixture = path.resolve(import.meta.dirname, "../fixtures/antigravity-stdio.ts");
+
+interface FixtureOptions {
+	account?: string;
+	settings?: object;
+}
+
+async function fixture(scenario: string, opts: FixtureOptions = {}) {
+	const { home, env, cleanup } = hermeticSpawnEnv({
+		GEMINI_API_KEY: "not-a-real-api-key",
+		GOOGLE_APPLICATION_CREDENTIALS: "not-a-real-credential-file",
+		GEMINI_HOME: "/would-redirect-native-profile",
+		SSH_CONNECTION: "not-a-real-ssh-connection",
+	});
+	const binary = path.join(home, "agy");
+	const cwd = path.join(home, scenario);
+	try {
+		await mkdir(cwd);
+		await Bun.write(binary, `#!/bin/sh\nexec "${process.execPath}" "${wireFixture}" "$@"\n`);
+		await chmod(binary, 0o700);
+		if (opts.settings) {
+			await Bun.write(path.join(home, ".gemini", "antigravity-cli", "settings.json"), JSON.stringify(opts.settings));
+		}
+		const proc = Bun.spawn(
+			[
+				process.execPath,
+				cliEntry,
+				"antigravity",
+				opts.account ?? "standalone",
+				'keep "quotes" and $dollars',
+				"--binary",
+				binary,
+			],
+			{ env, cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" },
+		);
+		return { proc, trace: Bun.file(path.join(cwd, "trace.txt")), cleanup };
+	} catch (error) {
+		cleanup();
+		throw error;
+	}
+}
+
+async function turn(scenario: string, opts?: FixtureOptions) {
+	const { proc, trace, cleanup } = await fixture(scenario, opts);
+	try {
+		const [code, stdout, stderr] = await Promise.all([
+			proc.exited,
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+		]);
+		return { code, stdout, stderr, trace: (await trace.exists()) ? await trace.text() : "" };
+	} finally {
+		if (proc.exitCode === null) proc.kill("SIGKILL");
+		cleanup();
+	}
+}
+
+posixIt(
+	"forwards the exact text to one native session, streams its reply, and denies permission requests",
+	async () => {
+		const result = await turn("normal");
+		expect(result.code).toBe(0);
+		expect(result.stdout).toBe('keep "quotes" and $dollars denied');
+		expect(result.stderr).toContain("standalone Google sign-in");
+		expect(result.trace.trim().split("\n")).toEqual([
+			"spawn",
+			"initialize",
+			"session/new",
+			"session/prompt",
+			"response",
+			"session/close",
+		]);
+	},
+	30_000,
+);
+
+posixIt(
+	"refuses a named T3 account without launching agy or substituting standalone",
+	async () => {
+		const result = await turn("normal", { account: "t3:account-a" });
+		expect(result.code).toBe(2);
+		expect(result.stderr).toContain("T3 Code account");
+		expect(result.trace).toBe("");
+	},
+	30_000,
+);
+
+posixIt(
+	"stops an unsigned native session without starting login or sending the prompt",
+	async () => {
+		const result = await turn("unsigned");
+		expect(result.code).toBe(1);
+		expect(result.stderr).toContain("agy acp --login");
+		expect(result.trace.trim().split("\n")).toEqual(["spawn", "initialize", "session/new"]);
+	},
+	30_000,
+);
+
+posixIt(
+	"stops on an unsupported version before opening a session",
+	async () => {
+		const result = await turn("unsupported");
+		expect(result.code).toBe(1);
+		expect(result.trace.trim().split("\n")).toEqual(["spawn", "initialize"]);
+	},
+	30_000,
+);
+
+posixIt(
+	"reports a failed turn without printing raw agent errors or retrying",
+	async () => {
+		const result = await turn("error");
+		expect(result.code).toBe(1);
+		expect(result.stderr).toContain("session/prompt failed");
+		expect(result.stderr).not.toContain("sensitive error payload");
+		expect(result.trace.match(/session\/prompt/g)).toHaveLength(1);
+	},
+	30_000,
+);
+
+posixIt(
+	"blocks AI credits and paid provider configuration before launching agy",
+	async () => {
+		for (const settings of [{ useG1Credits: true }, { modelProvider: "gemini" }]) {
+			const result = await turn("normal", { settings });
+			expect(result.code).toBe(1);
+			expect(result.trace).toBe("");
+		}
+	},
+	30_000,
+);
+
+posixIt(
+	"cancels the existing ACP turn on Ctrl+C and returns the interrupted exit status",
+	async () => {
+		const { proc, trace, cleanup } = await fixture("cancel");
+		try {
+			const reader = proc.stdout.getReader();
+			const { value } = await reader.read();
+			expect(new TextDecoder().decode(value)).toContain("ready to cancel");
+			proc.kill("SIGINT");
+			expect(await proc.exited).toBe(130);
+			expect((await trace.text()).match(/session\/cancel/g)).toHaveLength(1);
+		} finally {
+			if (proc.exitCode === null) proc.kill("SIGKILL");
+			cleanup();
+		}
+	},
+	30_000,
+);

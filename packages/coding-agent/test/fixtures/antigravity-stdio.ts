@@ -1,0 +1,79 @@
+import { appendFileSync } from "node:fs";
+import * as path from "node:path";
+import { createInterface } from "node:readline";
+
+// A wire peer, never a provider. The CLI launches this fixture instead of contacting Google.
+const scenario = path.basename(process.cwd());
+const id = "test-session";
+const trace = (value: string) => appendFileSync("trace.txt", `${value}\n`);
+const send = (packet: object) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...packet })}\n`);
+const update = (sessionId: string, text: string) =>
+	send({
+		method: "session/update",
+		params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } },
+	});
+trace("spawn");
+let promptId: number | string | undefined;
+for await (const line of createInterface({ input: process.stdin })) {
+	const message = JSON.parse(line);
+	const reply = (result: object) => send({ id: message.id, result });
+	trace(message.method ?? "response");
+	switch (message.method) {
+		case "initialize":
+			reply({
+				protocolVersion: scenario === "unsupported" ? 99 : 1,
+				agentInfo: { name: "Antigravity ACP Server", version: "fixture" },
+				agentCapabilities: { sessionCapabilities: { close: {} } },
+			});
+			break;
+		case "session/new":
+			if (scenario === "unsigned") {
+				send({ id: message.id, error: { code: -32000, message: "Authentication required" } });
+			} else {
+				reply({ sessionId: id });
+			}
+			break;
+		case "session/prompt":
+			promptId = message.id;
+			if (scenario === "cancel") {
+				update(id, "ready to cancel");
+			} else if (scenario === "error") {
+				send({ id: promptId, error: { code: -32603, message: "sensitive error payload" } });
+			} else {
+				if (
+					["GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GEMINI_HOME", "SSH_CONNECTION"].some(
+						key => process.env[key],
+					)
+				) {
+					send({ id: promptId, error: { code: -32603, message: "ambient override inherited" } });
+					break;
+				}
+				update("unrelated-session", "discard this");
+				update(id, message.params.prompt[0].text);
+				send({
+					id: "permission",
+					method: "session/request_permission",
+					params: {
+						sessionId: id,
+						toolCall: { toolCallId: "tool-1" },
+						options: [
+							{ kind: "allow_once", name: "Allow", optionId: "allow" },
+							{ kind: "reject_once", name: "Deny", optionId: "deny" },
+						],
+					},
+				});
+			}
+			break;
+		case "session/cancel":
+			if (message.params.sessionId === id) send({ id: promptId, result: { stopReason: "cancelled" } });
+			break;
+		case "session/close":
+			reply({});
+			break;
+		default:
+			if (message.id === "permission") {
+				update(id, message.result?.outcome?.optionId === "deny" ? " denied" : " not denied");
+				send({ id: promptId, result: { stopReason: "end_turn" } });
+			}
+	}
+}

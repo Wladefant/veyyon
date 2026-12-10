@@ -4,6 +4,20 @@
   "repository": "Wladefant/veyyon",
   "description": "Feature map for Veyyon coding-agent capabilities.",
   "features": {
+    "standalone-antigravity-acp": {
+      "name": "Standalone Antigravity ACP client",
+      "description": "Run a turn with Google's official CLI, using its standalone sign-in and no credit overages.",
+      "entry_files": [
+        "packages/coding-agent/src/commands/antigravity.ts",
+        "packages/coding-agent/src/cli/antigravity-cli.ts"
+      ],
+      "tests": ["packages/coding-agent/test/cli/antigravity-command.test.ts"],
+      "owning_issue": "https://github.com/Wladefant/veyyon/issues/1421",
+      "risk": "high",
+      "components": ["coding-agent", "ACP"],
+      "cli_command": "veyyon antigravity standalone",
+      "docs": ["docs/handbook/src/reference/acp.md"]
+    },
     "extension-relay-cdp-deadlines": {
       "name": "Extension relay CDP deadlines",
       "description": "Bound forwarded Chrome extension commands by the caller deadline and command timeout.",
