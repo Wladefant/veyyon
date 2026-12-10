@@ -87,15 +87,20 @@ export default class Omp extends Command {
 		}
 		const executable = findOmp();
 		if (!executable) throw new Error(`Stock omp not found. Install the vendor's omp binary: ${INSTALL_DOCS}`);
-		// omp loads dotenv files in priority order, after the process environment.
-		// Pin the default root so a project's .env cannot redirect the login's profile.
-		const env: Record<string, string> = { PI_CONFIG_DIR: ".omp" };
+		const scratch = await mkdtemp(join(tmpdir(), "veyyon-omp-"));
+		// Native dotenv loads missing or empty variables. Pin the standard root,
+		// including on hosts where a migrated XDG profile could redirect its data.
+		const env: Record<string, string> = {
+			PI_CONFIG_DIR: ".omp",
+			XDG_DATA_HOME: scratch,
+			XDG_STATE_HOME: scratch,
+			XDG_CACHE_HOME: scratch,
+		};
 		for (const key of OS_ENV_KEYS) {
 			const value = process.env[key];
 			if (value !== undefined) env[key] = value;
 		}
 		const command = [executable, "--profile", profile];
-		const scratch = await mkdtemp(join(tmpdir(), "veyyon-omp-"));
 		try {
 			if (flags.login) {
 				process.stderr.write(

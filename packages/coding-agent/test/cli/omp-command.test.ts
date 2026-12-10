@@ -78,6 +78,9 @@ test.skipIf(process.platform === "win32")(
 			await writeFile(
 				path.join(bin, "omp"),
 				`#!/bin/sh
+for xdg in "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"; do
+  [ -n "$xdg" ] && [ -d "$xdg" ] && [ ! -e "$xdg/omp" ] || exit 92
+done
 printf '%s\\t%s\\t%s\\t%s\\t%s\\n' "$2" "$PI_CONFIG_DIR" "$3" "$4" "$PWD" >> "$HOME/omp-invocations"
 if [ "$3" = models ]; then
   if [ "$2" = veyyon-ultra-personal ]; then
