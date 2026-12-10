@@ -35,7 +35,15 @@ for await (const line of createInterface({ input: process.stdin })) {
 			break;
 		case "session/prompt":
 			promptId = message.id;
-			if (scenario === "cancel") {
+			if (scenario === "cancel" || scenario === "cancel-forced") {
+				if (scenario === "cancel-forced") {
+					const helper = Bun.spawn([process.execPath, "-e", "await Bun.sleep(20000)"], {
+						stdin: "ignore",
+						stdout: "inherit",
+						stderr: "ignore",
+					});
+					trace(`helper:${helper.pid}`);
+				}
 				update(id, "ready to cancel");
 			} else if (scenario === "error") {
 				send({ id: promptId, error: { code: -32603, message: "sensitive error payload" } });
@@ -65,7 +73,9 @@ for await (const line of createInterface({ input: process.stdin })) {
 			}
 			break;
 		case "session/cancel":
-			if (message.params.sessionId === id) send({ id: promptId, result: { stopReason: "cancelled" } });
+			if (scenario !== "cancel-forced" && message.params.sessionId === id) {
+				send({ id: promptId, result: { stopReason: "cancelled" } });
+			}
 			break;
 		case "session/close":
 			reply({});

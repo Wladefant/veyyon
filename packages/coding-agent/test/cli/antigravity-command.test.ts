@@ -1,6 +1,8 @@
 import { expect, it } from "bun:test";
 import { chmod, mkdir } from "node:fs/promises";
 import * as path from "node:path";
+import type { Process } from "@veyyon/natives";
+import { processHandle } from "@veyyon/utils/native-process";
 import { hermeticSpawnEnv } from "../helpers/hermetic-spawn-env";
 
 const cliEntry = path.resolve(import.meta.dirname, "../../src/cli.ts");
@@ -170,6 +172,31 @@ posixIt(
 			expect((await trace.text()).match(/session\/cancel/g)).toHaveLength(1);
 		} finally {
 			if (proc.exitCode === null) proc.kill("SIGKILL");
+			cleanup();
+		}
+	},
+	30_000,
+);
+
+posixIt(
+	"ends an owned helper when agy does not acknowledge cancellation",
+	async () => {
+		const { proc, trace, cleanup } = await fixture("cancel-forced");
+		let helper: Process | null = null;
+		try {
+			const { value } = await proc.stdout.getReader().read();
+			expect(new TextDecoder().decode(value)).toContain("ready to cancel");
+			const pid = Number((await trace.text()).match(/^helper:(\d+)$/m)?.[1]);
+			expect(pid).toBeGreaterThan(0);
+			helper = processHandle(pid);
+			expect(helper?.status()).toBe("running");
+			proc.kill("SIGINT");
+			expect(await proc.exited).toBe(130);
+			expect(await helper?.waitForExit({ timeoutMs: 1_000 })).toBe(true);
+			expect((await trace.text()).match(/session\/cancel/g)).toHaveLength(1);
+		} finally {
+			if (proc.exitCode === null) proc.kill("SIGKILL");
+			if (helper?.status() === "running") helper.killTree();
 			cleanup();
 		}
 	},

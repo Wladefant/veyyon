@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { client, ndJsonStream, PROTOCOL_VERSION, RequestError } from "@agentclientprotocol/sdk";
+import { processHandle } from "@veyyon/utils/native-process";
 import { sanitizeText } from "@veyyon/utils/sanitize-text";
 import { isRecord } from "@veyyon/utils/type-guards";
 import { EXIT_FAILURE, EXIT_INTERRUPTED, EXIT_OK } from "./exit-codes";
@@ -102,10 +103,9 @@ export async function runAntigravityCliTurn({
 		windowsHide: true,
 		detached: process.platform !== "win32",
 	});
-	let launchFailed = false;
-	child.on("error", () => {
-		launchFailed = true;
-	});
+	const root = child.pid === undefined ? null : processHandle(child.pid);
+	// A failed spawn still closes its pipes and rejects the pending ACP request.
+	child.on("error", () => {});
 	const closed = new Promise<void>(resolve => child.once("close", () => resolve()));
 	let sessionId: string | undefined;
 	let prompting = false;
@@ -191,7 +191,7 @@ export async function runAntigravityCliTurn({
 			status("Antigravity turn cancelled.");
 			return EXIT_INTERRUPTED;
 		}
-		if (launchFailed) status("Could not start the selected Antigravity executable.");
+		if (child.pid === undefined) status("Could not start the selected Antigravity executable.");
 		else if (error instanceof RequestError && error.code === -32000) {
 			status("Antigravity sign-in required. Sign in through agy or agy acp --login, then run this command again.");
 		} else {
@@ -209,12 +209,28 @@ export async function runAntigravityCliTurn({
 				delay(1_000, undefined, { ref: false }),
 			]);
 		}
-		connection.close();
-		// Give agy an EOF so it can finish saving its native conversation.
-		child.stdin.end();
-		if (!(await Promise.race([closed.then(() => true), delay(1_000, false, { ref: false })]))) {
-			child.kill("SIGKILL");
-			await closed;
+		// If agy ignored cancellation, stop its owned tree before giving the root a chance
+		// to exit on EOF and leave its helpers behind.
+		const forced = signal.aborted && prompting;
+		if (!forced) {
+			connection.close();
+			child.stdin.end();
+		}
+		if (forced || !(await Promise.race([closed.then(() => true), delay(1_000, false, { ref: false })]))) {
+			try {
+				if (root) root.killTree();
+				else if (child.pid !== undefined) status("Could not confirm Antigravity helper cleanup.");
+			} catch {
+				status("Could not confirm Antigravity helper cleanup.");
+			}
+			if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+			connection.close();
+			child.stdin.destroy();
+			child.stdout.destroy();
+			if (!(await Promise.race([closed.then(() => true), delay(1_000, false, { ref: false })]))) {
+				status("Could not confirm the Antigravity subprocess exited.");
+			}
+			child.unref();
 		}
 	}
 }
