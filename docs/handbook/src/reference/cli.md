@@ -64,6 +64,7 @@ Unknown first tokens route to `launch` as a prompt:
 | `join` | | Join collab session |
 | `licenses` | | Print Veyyon and third-party license notices |
 | `models` | | List models and providers |
+| `omp` | | Open stock omp for the Google AI Ultra pilot |
 | `plugin` | | Plugin lifecycle (`list`, `install`, …) |
 | `profile` | `profiles` | List, create, or remove self-contained profiles |
 | `prompt` | | Inspect the assembled system prompt without starting a session |
@@ -86,6 +87,24 @@ Unknown first tokens route to `launch` as a prompt:
 | `worktree` | `wt` | Git worktree helpers |
 
 Hidden worker selectors and `--smoke-test` are for CI/packaging, not daily use.
+
+## Open stock omp for Google AI Ultra
+
+Install the [stock omp binary](https://omp.sh/docs/install). Veyyon uses its standard
+standalone location or finds it on `PATH`. No Veyyon sign-in or model role is used.
+
+1. In a terminal, run `veyyon omp --login`. Stock omp opens Google's sign-in.
+2. Select your eligible personal Google AI Ultra account. Check that the consent screen says omp.
+   Do not select an upgrade or an API key. Keep just one account in this omp profile.
+3. From a project you trust, run `veyyon omp --model gemini-4-hydrogen`. Start the turn in omp.
+   You can also choose `gemini-4-neon`, `gemini-4-carbon`, or `gemini-3.5-flash-lite`.
+
+The command starts a separate stock omp session in the same terminal. omp owns consent, requests,
+tool permissions, and the transcript. A missing pilot model stops the launch without selecting an
+API-key model. The launcher disables omp's automatic model fallback for this run.
+This is not a Veyyon model provider or an Antigravity session. Google's [pilot
+documentation](https://aistudio.google.com/docs/google-ai-plan-in-other-apps) explains eligibility
+and the shared third-party allowance.
 
 ## Rotating terminal credentials
 

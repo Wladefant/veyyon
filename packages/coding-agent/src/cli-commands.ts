@@ -138,6 +138,11 @@ export const commands: CommandEntry[] = [
 		summary: { description: "List, search, and refresh available models" },
 	},
 	{
+		name: "omp",
+		load: () => import("./commands/omp").then(m => m.default),
+		summary: { description: "Open stock omp for the Google AI Ultra pilot in this terminal" },
+	},
+	{
 		name: "plugin",
 		load: () => import("./commands/plugin").then(m => m.default),
 		summary: { description: "Manage plugins (install, uninstall, list, etc.)" },

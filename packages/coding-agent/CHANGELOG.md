@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Open the separate stock omp terminal for Google AI Ultra pilot sign-in and model selection with `veyyon omp` ([Refs #1420](https://github.com/Wladefant/veyyon/issues/1420)).
+
 ### Fixed
 
 - Allow one provider overflow recovery while routine auto-compaction is paused ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).

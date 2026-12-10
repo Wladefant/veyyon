@@ -75,6 +75,20 @@
       "components": ["coding-agent", "ACP"],
       "docs": ["docs/handbook/src/reference/acp.md"]
     },
+    "stock-omp-handoff": {
+      "name": "Stock omp terminal handoff",
+      "description": "Open the separate stock omp app for Google AI Ultra pilot sign-in or a selected pilot model.",
+      "entry_files": [
+        "packages/coding-agent/src/cli-commands.ts",
+        "packages/coding-agent/src/commands/omp.ts"
+      ],
+      "tests": ["packages/coding-agent/test/cli/omp-command.test.ts"],
+      "owning_issue": "https://github.com/Wladefant/veyyon/issues/1420",
+      "risk": "medium",
+      "components": ["coding-agent", "omp"],
+      "cli_command": "veyyon omp --help",
+      "docs": ["docs/handbook/src/reference/cli.md"]
+    },
     "irc-artifact-links": {
       "name": "IRC artifact links",
       "description": "Bind local IRC links to the artifact store that issued them.",
