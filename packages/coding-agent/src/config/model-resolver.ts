@@ -18,6 +18,7 @@
 // The owner, not the barrel: see the note in `../thinking.ts`.
 import { ThinkingLevel } from "@veyyon/agent-core/thinking";
 import type { Api, KnownProvider, Model, ModelSpec } from "@veyyon/ai";
+import { isNeonRoute } from "@veyyon/ai/neon-registration";
 import { buildModel } from "@veyyon/catalog/build";
 import { modelMatchesHost } from "@veyyon/catalog/hosts";
 import { buildModelProviderPriorityRank } from "@veyyon/catalog/identity";
@@ -62,6 +63,7 @@ export function pickDefaultAvailableModel(
 	availableModels: Model<Api>[],
 	hasConcreteCredential?: (provider: string) => boolean,
 ): Model<Api> | undefined {
+	availableModels = availableModels.filter(model => !isNeonRoute(model));
 	const concrete = hasConcreteCredential
 		? availableModels.filter(model => hasConcreteCredential(model.provider))
 		: undefined;
@@ -1225,7 +1227,7 @@ export function fallbackForUnavailableDefault(
 	configuredDefault: string | undefined,
 	availableModels: readonly Model<Api>[],
 ): { model: Model<Api>; warning: string } | undefined {
-	const model = availableModels[0];
+	const model = availableModels.find(candidate => !isNeonRoute(candidate));
 	if (!model) return undefined;
 	const subject = configuredDefault
 		? `Configured default model "${configuredDefault}"`

@@ -15,6 +15,7 @@ import { exponentialBackoffDelay } from "@veyyon/utils/backoff";
 import { readSseJson } from "@veyyon/utils/stream";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
+import { NEON_API } from "../neon-registration";
 import type {
 	Api,
 	AssistantMessage,
@@ -75,7 +76,7 @@ export type {
 } from "./google-types";
 export { normalizeSchemaForGoogle };
 
-type GoogleApiType = "google-generative-ai" | "google-gemini-cli" | "google-vertex";
+type GoogleApiType = "google-generative-ai" | "google-gemini-cli" | "google-vertex" | typeof NEON_API;
 
 /**
  * Thinking level for Gemini 3 models. Mirrors Google's `ThinkingLevel` enum values.
@@ -439,7 +440,7 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
  */
 export function convertTools(
 	tools: Tool[],
-	model: Model<"google-generative-ai" | "google-gemini-cli" | "google-vertex">,
+	model: Model<GoogleApiType>,
 ): { functionDeclarations: Record<string, unknown>[] }[] | undefined {
 	if (tools.length === 0) return undefined;
 
@@ -870,7 +871,9 @@ export async function consumeGoogleStream<T extends GoogleApiType>(args: {
 		throw new AIError.RequestAbortError();
 	}
 	if (!sawFinishReason) {
-		if (model.api === "google-generative-ai") throwGoogleIncompleteStream(model.provider, "Google API");
+		if (model.api === "google-generative-ai" || model.api === NEON_API) {
+			throwGoogleIncompleteStream(model.provider, "Google-format");
+		}
 		settleGoogleVertexTerminallessEof(output, model.provider);
 	}
 	googleDoneReason(output, model.provider);

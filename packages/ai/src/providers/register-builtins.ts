@@ -14,7 +14,17 @@
 import { emptyUsage } from "@veyyon/catalog/models";
 import { errorMessage } from "@veyyon/utils/type-guards";
 import * as AIError from "../error";
-import type { Api, AssistantMessage, AssistantMessageEvent, Context, Model, OptionsForApi } from "../types";
+import { NEON_API } from "../neon-registration";
+import type {
+	Api,
+	AssistantMessage,
+	AssistantMessageEvent,
+	Context,
+	Model,
+	OptionsForApi,
+	SimpleStreamOptions,
+	StreamOptions,
+} from "../types";
 import { type AbortSourceTracker, createAbortSourceTracker } from "../utils/abort";
 import { AssistantMessageEventStream as EventStreamImpl } from "../utils/event-stream";
 import {
@@ -31,8 +41,10 @@ import type * as OpenAICodexResponses from "./openai-codex-responses";
 // Lazy provider module shape
 // ---------------------------------------------------------------------------
 
-export interface LazyProviderModule<TApi extends Api> {
-	stream: (model: Model<TApi>, context: Context, options: OptionsForApi<TApi>) => AsyncIterable<AssistantMessageEvent>;
+type StreamBudgetOptions = Pick<StreamOptions, "signal" | "streamIdleTimeoutMs" | "streamFirstEventTimeoutMs">;
+
+export interface LazyProviderModule<TApi extends Api, TOptions extends StreamBudgetOptions = OptionsForApi<TApi>> {
+	stream: (model: Model<TApi>, context: Context, options: TOptions) => AsyncIterable<AssistantMessageEvent>;
 }
 
 // ---------------------------------------------------------------------------
@@ -201,7 +213,7 @@ export const CURSOR_LAZY_STREAM_LIMITS: LazyStreamLimits = {
  * for providers that own a watchdog tuned to their own transport.
  */
 export function resolveLazyStreamBudget(
-	options: { streamIdleTimeoutMs?: number; streamFirstEventTimeoutMs?: number },
+	options: StreamBudgetOptions,
 	limits?: LazyStreamLimits,
 ): { idleTimeoutMs: number | undefined; firstItemTimeoutMs: number | undefined } {
 	if (limits?.providerHandlesStreamTimeouts === true) {
@@ -225,7 +237,7 @@ function forwardStream<TApi extends Api>(
 	target: EventStreamImpl,
 	source: AsyncIterable<AssistantMessageEvent>,
 	model: Model<TApi>,
-	options: OptionsForApi<TApi>,
+	options: StreamBudgetOptions,
 	abortTracker: AbortSourceTracker,
 	limits?: LazyStreamLimits,
 ): void {
@@ -293,17 +305,17 @@ function createLazyLoadErrorMessage<TApi extends Api>(
 // Generic lazy stream factory
 // ---------------------------------------------------------------------------
 
-export function createLazyStream<TApi extends Api>(
+export function createLazyStream<TApi extends Api, TOptions extends StreamBudgetOptions = OptionsForApi<TApi>>(
 	api: TApi,
-	loadModule: () => Promise<LazyProviderModule<TApi>>,
+	loadModule: () => Promise<LazyProviderModule<TApi, TOptions>>,
 	limits?: LazyStreamLimits,
-): (model: Model<TApi>, context: Context, options?: OptionsForApi<TApi>) => EventStreamImpl {
-	let cachedPromise: Promise<LazyProviderModule<TApi>> | undefined;
+): (model: Model<TApi>, context: Context, options?: TOptions) => EventStreamImpl {
+	let cachedPromise: Promise<LazyProviderModule<TApi, TOptions>> | undefined;
 
 	return (model, context, options) => {
 		const outer = new EventStreamImpl();
-		const streamOptions = (options ?? {}) as OptionsForApi<TApi>;
-		const override = providerModuleOverrides.get(api) as LazyProviderModule<TApi> | undefined;
+		const streamOptions = (options ?? {}) as TOptions;
+		const override = providerModuleOverrides.get(api) as LazyProviderModule<TApi, TOptions> | undefined;
 		let modulePromise = override ? Promise.resolve(override) : cachedPromise;
 		if (!modulePromise) {
 			modulePromise = loadModule();
@@ -313,7 +325,7 @@ export function createLazyStream<TApi extends Api>(
 		modulePromise
 			.then(module => {
 				const abortTracker = createAbortSourceTracker(streamOptions.signal);
-				const providerOptions = { ...streamOptions, signal: abortTracker.requestSignal } as OptionsForApi<TApi>;
+				const providerOptions = { ...streamOptions, signal: abortTracker.requestSignal };
 				const inner = module.stream(model, context, providerOptions);
 				forwardStream(outer, inner, model, streamOptions, abortTracker, limits);
 			})
@@ -406,4 +418,9 @@ export const streamGitLabDuoWorkflow = createLazyStream(
 	"gitlab-duo-agent",
 	() => import("./gitlab-duo-workflow").then(module => ({ stream: module.streamGitLabDuoWorkflow })),
 	PROVIDER_HANDLED_STREAM_TIMEOUTS,
+);
+
+export const streamNeon = createLazyStream<Api, SimpleStreamOptions>(
+	NEON_API,
+	() => import("./neon-synthetic").then(module => ({ stream: module.streamNeonSynthetic })),
 );

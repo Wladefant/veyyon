@@ -12,6 +12,7 @@ import { isProviderRefusalMessage } from "@veyyon/agent-core/replay-policy";
 import type { AssistantMessage, AssistantRetryRecovery, Model } from "@veyyon/ai";
 import * as AIError from "@veyyon/ai/error";
 import { parseRateLimitReason } from "@veyyon/ai/error/rate-limit";
+import { isNeonRoute } from "@veyyon/ai/neon-registration";
 import { ANTHROPIC_API_ENDPOINT, ANTIGRAVITY_ENDPOINTS, CLOUD_CODE_ENDPOINT } from "@veyyon/catalog/provider-endpoints";
 import type { OperatorNotices } from "@veyyon/kernel/session/operator-notices";
 import {
@@ -436,6 +437,12 @@ export class RetryRuntime {
 	 * stop-time passes must not run.
 	 */
 	async recoverFailedTurn(msg: AssistantMessage): Promise<boolean> {
+		if (isNeonRoute(msg) || (this.#session.model && isNeonRoute(this.#session.model))) {
+			if (msg.stopReason === "error") await this.#host.persistLifecycleErrorMessage(msg);
+			this.resolve(msg.stopReason);
+			this.#host.resetSessionStopContinuationState();
+			return true;
+		}
 		if (
 			this.#isRetryableReasonlessAbort(msg) &&
 			(await this.#handleRetryableError(msg, { allowModelFallback: false }))

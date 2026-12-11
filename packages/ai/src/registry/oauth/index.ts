@@ -5,6 +5,7 @@
 import { kimiCodeApiKey } from "@veyyon/catalog/wire/kimi-code";
 import { decodeJwtPayload } from "@veyyon/utils/jwt";
 import * as AIError from "../../error";
+import { NEON_NAME, NEON_PROVIDER, readNeonRegistration } from "../../neon-registration";
 import { getProviderDefinition, PROVIDER_REGISTRY } from "../registry";
 import type { LoginCredential } from "../types";
 import type {
@@ -35,6 +36,9 @@ const customOAuthProviders = new Map<string, OAuthProviderInterface>();
  * Register a custom OAuth provider.
  */
 export function registerOAuthProvider(provider: OAuthProviderInterface): void {
+	if (provider.id === NEON_PROVIDER || provider.storeCredentialsAs === NEON_PROVIDER) {
+		throw new AIError.ConfigurationError("Synthetic Neon OAuth is reserved.");
+	}
 	customOAuthProviders.set(provider.id, provider);
 }
 
@@ -173,13 +177,16 @@ export async function getOAuthApiKey(
  * Get list of OAuth providers.
  */
 export function getOAuthProviders(): OAuthProviderInfo[] {
-	const customProviders = Array.from(customOAuthProviders.values(), provider => ({
+	const customProviders: OAuthProviderInfo[] = Array.from(customOAuthProviders.values(), provider => ({
 		id: provider.id,
 		name: provider.name,
 		available: true,
 		credential: "oauth" as const,
 		storeCredentialsAs: provider.storeCredentialsAs,
 	}));
+	if (readNeonRegistration()) {
+		customProviders.push({ id: NEON_PROVIDER, name: NEON_NAME, available: true, credential: "oauth" });
+	}
 	return [...builtInOAuthProviders, ...customProviders];
 }
 

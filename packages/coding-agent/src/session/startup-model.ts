@@ -11,6 +11,7 @@
 
 import type { ThinkingLevel } from "@veyyon/agent-core";
 import type { Model, ServiceTierByFamily } from "@veyyon/ai";
+import { isNeonRoute, NEON_SELECTOR } from "@veyyon/ai/neon-registration";
 import { getRestorableSessionModels, type SessionContext } from "@veyyon/kernel/session/session-context";
 import type { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { logger } from "@veyyon/utils";
@@ -175,10 +176,11 @@ export class StartupModelSelection {
 			resolveAllowedModels(modelRegistry, settings, matchPreferences),
 		);
 		const defaultModelSpec = logger.time("resolveDefaultModel", () =>
-			resolveModelSelectorValue(settings.get("defaultModel"), allowedModels, {
-				settings,
-				matchPreferences,
-			}),
+			resolveModelSelectorValue(
+				settings.get("defaultModel"),
+				allowedModels.filter(model => !isNeonRoute(model)),
+				{ settings, matchPreferences },
+			),
 		);
 		const selection = new StartupModelSelection(inputs, matchPreferences, defaultModelSpec);
 		selection.#restoreSessionModel();
@@ -190,7 +192,7 @@ export class StartupModelSelection {
 		// the first `fetch(...)` pays the full handshake serially — 100–300 ms transcontinental
 		// for api.anthropic.com from a residential IP. Every mode benefits (interactive, print,
 		// rpc, acp).
-		if (model) preconnectModelHost(model.baseUrl);
+		if (model && !isNeonRoute(model)) preconnectModelHost(model.baseUrl);
 		return selection;
 	}
 
@@ -379,7 +381,7 @@ export class StartupModelSelection {
 		this.#model = selectedModel;
 		this.#fallbackMessage = undefined;
 		this.#settleThinking(selectedModel);
-		preconnectModelHost(selectedModel.baseUrl);
+		if (!isNeonRoute(selectedModel)) preconnectModelHost(selectedModel.baseUrl);
 	}
 
 	/**
@@ -434,6 +436,7 @@ export class StartupModelSelection {
 	async #resolveDeferredPatterns(): Promise<void> {
 		const { options, settings, modelRegistry } = this.#inputs;
 		const expandedModelPatterns = normalizeModelPatternList(this.#deferredPatterns);
+		const namesNeon = (pattern: string) => pattern.toLowerCase().split(":", 1)[0] === NEON_SELECTOR;
 		let availableModels = modelRegistry.getAll();
 		const matchPreferences = getModelMatchPreferences(settings);
 		// The background refresh (refreshInBackground at startup) may not have completed yet.
@@ -442,13 +445,24 @@ export class StartupModelSelection {
 		// won't resolve against the static-only registry. Do a synchronous cache-aware discovery
 		// pass and retry before reporting failure. This mirrors the non-explicit fallback in
 		// `#resolveFallbackModel`.
-		if (!expandedModelPatterns.some(pattern => parseModelPattern(pattern, availableModels, matchPreferences).model)) {
+		if (!expandedModelPatterns.some(pattern => namesNeon(pattern) || parseModelPattern(pattern, availableModels, matchPreferences).model)) {
 			await logger.time("resolveExplicitModelDiscovery", () => modelRegistry.refresh("online-if-uncached"));
 			availableModels = modelRegistry.getAll();
 		}
 		for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
+			if (namesNeon(expandedModelPatterns[patternIndex])) {
+				const neon = modelRegistry.getAvailable().find(isNeonRoute);
+				if (neon) this.#adopt(neon);
+				else this.#fallbackMessage = "Synthetic Neon requires a loopback registration and sign-in.";
+				return;
+			}
 			const primary = parseModelPattern(expandedModelPatterns[patternIndex], availableModels, matchPreferences);
 			if (!isMatched(primary)) continue;
+			if (isNeonRoute(primary.model)) {
+				if (modelRegistry.hasConfiguredAuth(primary.model)) this.#adopt(primary.model);
+				else this.#fallbackMessage = "Synthetic Neon requires a loopback registration and sign-in.";
+				return;
+			}
 			const authFallback = await this.#authFallback(primary, availableModels, matchPreferences);
 			const selected = authFallback ?? primary;
 			if (authFallback === undefined && options.modelPatternFallbackChain) {
@@ -488,7 +502,7 @@ export class StartupModelSelection {
 		const primaryKey = await modelRegistry.getApiKey(primary.model);
 		if (primaryKey === kNoAuth || isAuthenticated(primaryKey)) return undefined;
 		const fallback = parseModelPattern(options.modelPatternAuthFallback, availableModels, matchPreferences);
-		if (!isMatched(fallback)) return undefined;
+		if (!isMatched(fallback) || isNeonRoute(fallback.model)) return undefined;
 		const fallbackKey = await modelRegistry.getApiKey(fallback.model);
 		return isAuthenticated(fallbackKey) ? fallback : undefined;
 	}
@@ -574,10 +588,11 @@ export class StartupModelSelection {
 		// Re-resolve the allowed set: extension factories and discovery refreshes may have
 		// registered models not visible earlier.
 		const fallbackCandidates = await resolveAllowedModels(modelRegistry, settings, this.#matchPreferences);
-		const reResolvedSpec = resolveModelSelectorValue(settings.get("defaultModel"), fallbackCandidates, {
-			settings,
-			matchPreferences: this.#matchPreferences,
-		});
+		const reResolvedSpec = resolveModelSelectorValue(
+			settings.get("defaultModel"),
+			fallbackCandidates.filter(model => !isNeonRoute(model)),
+			{ settings, matchPreferences: this.#matchPreferences },
+		);
 		const resolvedDefaultModel = reResolvedSpec.model;
 		if (!resolvedDefaultModel) return false;
 		// Set before adopting: the thinking pick reads the value's explicit selector (e.g. `:max`).

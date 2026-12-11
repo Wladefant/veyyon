@@ -11,6 +11,7 @@ import { isProviderRefusalMessage } from "@veyyon/agent-core/replay-policy";
 import type { AssistantMessage, Model } from "@veyyon/ai";
 import * as AIError from "@veyyon/ai/error";
 import { calculateRateLimitBackoffMs, parseRateLimitReason } from "@veyyon/ai/error/rate-limit";
+import { isNeonRoute } from "@veyyon/ai/neon-registration";
 import { isFireworksFastModelId, toFireworksBaseModelId } from "@veyyon/catalog/fireworks-model-id";
 import { AgentStorage } from "@veyyon/kernel/session/agent-storage";
 import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@veyyon/kernel/session/session-entries";
@@ -215,7 +216,7 @@ export class RetryFallback {
 		const registry = this.#session.modelRegistry;
 		const resolved = resolveModelOverride([selector.raw], registry, this.#session.settings);
 		const model = resolved.model ?? registry.find(selector.provider, selector.id);
-		if (!model) return undefined;
+		if (!model || isNeonRoute(model)) return undefined;
 		if (
 			excludedModelKey !== undefined &&
 			registry.normalizeSuppressedSelector(formatModelStringWithRouting(model)).toLowerCase() === excludedModelKey
@@ -249,7 +250,9 @@ export class RetryFallback {
 	/** The active model when it is a Fireworks Fast (`-fast`) variant, else undefined. */
 	#activeFireworksFastModel(): Model | undefined {
 		const model = this.#session.model;
-		return model?.provider === "fireworks" && isFireworksFastModelId(model.id) ? model : undefined;
+		return model?.provider === "fireworks" && !isNeonRoute(model) && isFireworksFastModelId(model.id)
+			? model
+			: undefined;
 	}
 
 	/**
@@ -293,7 +296,7 @@ export class RetryFallback {
 	hardErrorEligible(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
 		const model = this.#session.model;
-		if (!model) return false;
+		if (!model || isNeonRoute(model)) return false;
 		const retrySettings = this.#session.settings.getGroup("retry");
 		if (!retrySettings.enabled || !retrySettings.modelFallback || !this.chainEnabled) return false;
 		if (isProviderRefusalMessage(message)) return false;

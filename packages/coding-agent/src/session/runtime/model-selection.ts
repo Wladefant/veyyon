@@ -9,6 +9,7 @@
  * the base system prompt when the switch moved one of its inputs.
  */
 import type { Model } from "@veyyon/ai";
+import { isNeonRoute } from "@veyyon/ai/neon-registration";
 import { modelsAreEqual } from "@veyyon/catalog/models";
 import { AgentStorage } from "@veyyon/kernel/session/agent-storage";
 import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@veyyon/kernel/session/session-entries";
@@ -109,7 +110,7 @@ export class ModelSelection {
 			previousEditMode,
 			role: slot,
 			thinkingLevel: options?.thinkingLevel,
-			defaultModel: options?.persist
+			defaultModel: options?.persist && !isNeonRoute(target)
 				? this.#defaultModelValue(target, options.selector, options.thinkingLevel)
 				: undefined,
 		});

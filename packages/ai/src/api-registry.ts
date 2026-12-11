@@ -6,6 +6,7 @@
  */
 
 import * as AIError from "./error";
+import { NEON_API } from "./neon-registration";
 import type {
 	Api,
 	AssistantMessageEventStream,
@@ -67,6 +68,7 @@ export interface RegisteredCustomApi {
 const customApiRegistry = new Map<string, RegisteredCustomApi>();
 
 function assertCustomApiName(api: string): void {
+	if (api === NEON_API) throw new AIError.ConfigurationError("The synthetic Neon API is reserved.");
 	if (BUILTIN_APIS.has(api as KnownApi)) {
 		throw new AIError.ConfigurationError(`Cannot register custom API "${api}": built-in API names are reserved.`);
 	}

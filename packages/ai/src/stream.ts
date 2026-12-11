@@ -34,6 +34,7 @@ import { getEnvApiKey } from "./env-api-key";
 import * as AIError from "./error";
 import { ProviderHttpError } from "./error";
 import { isAuthRetryableError } from "./error/auth-classify";
+import { isNeonRoute } from "./neon-registration";
 import { AUTHENTICATED_API_KEY_SENTINEL } from "./provider-env-keys";
 import { resolveProviderInFlightLimit } from "./provider-inflight-limits";
 import { OUTPUT_FALLBACK_BUFFER } from "./providers/anthropic";
@@ -71,6 +72,7 @@ import {
 	streamGitLabDuoWorkflow,
 	streamGoogle,
 	streamGoogleGeminiCli,
+	streamNeon,
 	streamGoogleVertex,
 	streamOllama,
 	streamOpenAICodexResponses,
@@ -934,6 +936,7 @@ export function stream<TApi extends Api>(
 	context: Context,
 	options?: OptionsForApi<TApi>,
 ): AssistantMessageEventStream {
+	if (isNeonRoute(model)) return withUsageIdentity(model, streamNeon(model, context, options), () => "http");
 	const observed = observeRequestTransport(options);
 	return withUsageIdentity(
 		model,
@@ -1211,6 +1214,9 @@ export function streamSimple<TApi extends Api>(
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
+	if (isNeonRoute(model)) {
+		return withUsageIdentity(model, streamNeon(model, context, options), () => "http");
+	}
 	const observed = observeRequestTransport(options);
 	return withUsageIdentity(model, streamSimpleDispatch(model, context, observed.options), observed.transport);
 }

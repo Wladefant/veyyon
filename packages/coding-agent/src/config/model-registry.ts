@@ -3,6 +3,14 @@ import * as path from "node:path";
 import type { ApiKeyResolver, FetchImpl } from "@veyyon/ai";
 import { registerCustomApi, unregisterCustomApis } from "@veyyon/ai/api-registry";
 import type { AuthStorage, OAuthCredential } from "@veyyon/ai/auth-storage";
+import {
+	isNeonRoute,
+	NEON_API,
+	NEON_MODEL,
+	NEON_NAME,
+	NEON_PROVIDER,
+	readNeonRegistration,
+} from "@veyyon/ai/neon-registration";
 import { registerOAuthProvider, unregisterOAuthProviders } from "@veyyon/ai/oauth";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@veyyon/ai/oauth/types";
 import type { Api, Context, Model, ModelSpec, SimpleStreamOptions, ThinkingConfig } from "@veyyon/ai/types";
@@ -1019,7 +1027,31 @@ export class ModelRegistry {
 		});
 	}
 
+	#neonModel: Model<Api> | undefined;
+
+	#getNeonModel(): Model<Api> | undefined {
+		const registration = readNeonRegistration();
+		if (!registration) return undefined;
+		if (this.#neonModel?.baseUrl !== registration.inferenceUrl) {
+			this.#neonModel = buildModel({
+				api: NEON_API,
+				provider: NEON_PROVIDER,
+				id: NEON_MODEL,
+				name: NEON_NAME,
+				baseUrl: registration.inferenceUrl,
+				isOAuth: true,
+				reasoning: false,
+				input: ["text"],
+				contextWindow: 32_768,
+				maxTokens: 4_096,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			});
+		}
+		return this.#neonModel;
+	}
+
 	#getProviderModels(provider: string): Model<Api>[] {
+		if (provider === NEON_PROVIDER) return [];
 		const cached = this.#providerModels.get(provider);
 		if (cached !== undefined) return cached;
 		if (this.#models !== undefined) return [];
@@ -1049,7 +1081,7 @@ export class ModelRegistry {
 		// session picks, resolves and falls back among chat models only.
 		const finalModels = this.#applyProviderReportedWindows(
 			this.#applyRuntimeProviderOverrides(withModelOverrides),
-		).filter(model => modelKind(model) === "chat");
+		).filter(model => modelKind(model) === "chat" && !isNeonRoute(model));
 
 		this.#providerModels.set(provider, finalModels);
 		return finalModels;
@@ -1961,6 +1993,7 @@ export class ModelRegistry {
 	/** Index the complete view without restoring models removed by a provider callback. */
 	#reindexProviderModelsFromGlobal(): void {
 		if (this.#models === undefined) return;
+		this.#models = this.#models.filter(model => !isNeonRoute(model));
 		this.#providerModels.clear();
 		for (const m of this.#models) {
 			const list = this.#providerModels.get(m.provider);
@@ -1976,14 +2009,21 @@ export class ModelRegistry {
 	 * Get all models (built-in + custom).
 	 * If custom config had errors, returns only built-in models.
 	 */
-	getAll(): Model<Api>[] {
-		if (this.#models !== undefined) return this.#models;
-		const models: Model<Api>[] = [];
-		for (const provider of this.#getKnownProviders()) {
-			for (const model of this.#getProviderModels(provider)) models.push(model);
+	#getStandardModels(): Model<Api>[] {
+		if (this.#models === undefined) {
+			const models: Model<Api>[] = [];
+			for (const provider of this.#getKnownProviders()) {
+				for (const model of this.#getProviderModels(provider)) models.push(model);
+			}
+			this.#models = models;
 		}
-		this.#models = models;
-		return models;
+		return this.#models;
+	}
+
+	getAll(): Model<Api>[] {
+		const models = this.#getStandardModels();
+		const neon = this.#getNeonModel();
+		return neon ? [...models, neon] : models;
 	}
 
 	/**
@@ -1993,6 +2033,10 @@ export class ModelRegistry {
 	 */
 	getProviderModels(provider: string): Model<Api>[] {
 		const lower = provider.toLowerCase();
+		if (lower === NEON_PROVIDER) {
+			const neon = this.#getNeonModel();
+			return neon ? [neon] : [];
+		}
 		if (this.#models !== undefined) return this.#models.filter(model => model.provider.toLowerCase() === lower);
 		const models: Model<Api>[] = [];
 		for (const known of this.#getKnownProviders()) {
@@ -2007,19 +2051,26 @@ export class ModelRegistry {
 	 * only, so it does not build a catalog that is not built yet.
 	 */
 	getProviders(): string[] {
-		if (this.#models === undefined) return [...this.#getKnownProviders()];
-		const providers = new Set<string>();
-		for (const model of this.#models) providers.add(model.provider);
+		const providers = this.#models === undefined
+			? this.#getKnownProviders()
+			: new Set(this.#models.map(model => model.provider));
+		if (this.#getNeonModel()) providers.add(NEON_PROVIDER);
+		else providers.delete(NEON_PROVIDER);
 		return [...providers];
 	}
 
 	getAvailable(): Model<Api>[] {
 		const isAvailable = this.#createAvailabilityCheck();
-		if (this.#models !== undefined) return this.#models.filter(model => isAvailable(model.provider));
-		const available: Model<Api>[] = [];
-		for (const provider of this.#getKnownProviders()) {
-			if (!isAvailable(provider)) continue;
-			for (const model of this.#getProviderModels(provider)) available.push(model);
+		const available: Model<Api>[] = this.#models?.filter(model => isAvailable(model.provider)) ?? [];
+		if (this.#models === undefined) {
+			for (const provider of this.#getKnownProviders()) {
+				if (!isAvailable(provider)) continue;
+				for (const model of this.#getProviderModels(provider)) available.push(model);
+			}
+		}
+		if (isAvailable(NEON_PROVIDER)) {
+			const neon = this.#getNeonModel();
+			if (neon) available.push(neon);
 		}
 		return available;
 	}
@@ -2038,7 +2089,7 @@ export class ModelRegistry {
 			if (available === undefined) {
 				available =
 					!disabledProviders.has(provider) &&
-					(this.#keylessProviders.has(provider) || this.authStorage.hasAuth(provider));
+					((provider !== NEON_PROVIDER && this.#keylessProviders.has(provider)) || this.authStorage.hasAuth(provider));
 				byProvider.set(provider, available);
 			}
 			return available;
@@ -2073,6 +2124,17 @@ export class ModelRegistry {
 	}
 
 	hasConfiguredAuth(model: Model<Api>): boolean {
+		if (isNeonRoute(model)) {
+			const neon = this.#getNeonModel();
+			return (
+				neon !== undefined &&
+				model.api === neon.api &&
+				model.provider === neon.provider &&
+				model.id === neon.id &&
+				model.baseUrl === neon.baseUrl &&
+				this.authStorage.hasOAuth(NEON_PROVIDER)
+			);
+		}
 		const keyConfig = this.#customProviderApiKeys.get(model.provider)?.keyConfig;
 		return (
 			isConfigValueCommand(keyConfig) ||
@@ -2122,6 +2184,7 @@ export class ModelRegistry {
 	 * Find a model by provider and ID.
 	 */
 	find(provider: string, modelId: string): Model<Api> | undefined {
+		if (provider === NEON_PROVIDER) return modelId === NEON_MODEL ? this.#getNeonModel() : undefined;
 		if (this.#models !== undefined) {
 			const models = this.#providerModels.get(provider) ?? [];
 			return resolveProviderModelReference(provider, modelId, models);
@@ -2174,6 +2237,7 @@ export class ModelRegistry {
 			onCredentialSelected?: (credentialId: string) => void;
 		},
 	): Promise<string | undefined> {
+		if (provider === NEON_PROVIDER) return this.authStorage.getApiKey(provider);
 		if (this.authStorage.hasRunOAuthPin(provider)) {
 			const config = this.#customProviderApiKeys.get(provider);
 			if (config && !config.fallback) return undefined;
@@ -2213,6 +2277,7 @@ export class ModelRegistry {
 	}
 
 	async #peekApiKeyForProvider(provider: string): Promise<string | undefined> {
+		if (provider === NEON_PROVIDER) return this.authStorage.peekApiKey(provider);
 		const commandKey = this.#resolveCommandBackedApiKey(provider);
 		if (commandKey.configured && !commandKey.fallback) return commandKey.value;
 		if (this.#keylessProviders.has(provider) && !this.authStorage.hasAuth(provider)) {
@@ -2304,6 +2369,9 @@ export class ModelRegistry {
 	 * If provider has oauth: registers OAuth provider for /login support.
 	 */
 	registerProvider(providerName: string, config: ProviderConfigInput, sourceId?: string): void {
+		if (providerName === NEON_PROVIDER || config.api === NEON_API) {
+			throw new Error("Synthetic Neon is a reserved provider.");
+		}
 		if (config.streamSimple && !config.api) {
 			throw new Error(`Provider ${providerName}: "api" is required when registering streamSimple.`);
 		}
@@ -2396,7 +2464,7 @@ export class ModelRegistry {
 				? finalizedModels.map(model => applyProviderTransportOverride(model, runtimeTransportOverride))
 				: finalizedModels;
 
-			const currentAll = this.getAll();
+			const currentAll = this.#getStandardModels();
 			const withoutReplaced = dropProviderModels(currentAll, new Set([providerName]));
 			const fullWithRegistered = withoutReplaced.concat(withRuntimeTransportOverride);
 

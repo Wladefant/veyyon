@@ -127,9 +127,17 @@ import { SqliteAuthCredentialStore } from "./auth-storage-sqlite";
 // streaming engine for them, which is most of why importing auth storage reached 276 modules.
 import { getEnvApiKey, getEnvApiKeyName } from "./env-api-key";
 import * as AIError from "./error";
+import {
+	issueNeonGrantHandle,
+	NEON_PROVIDER,
+	readNeonRegistration,
+	removeNeonGrantHandle,
+	resolveNeonGrant,
+} from "./neon-registration";
 import { AUTHENTICATED_API_KEY_SENTINEL } from "./provider-env-keys";
 import { getProviderDefinition, PASTE_CODE_LOGIN_PROVIDERS } from "./registry";
 import { getOAuthApiKey, getOAuthProvider } from "./registry/oauth";
+import { loginSyntheticNeon } from "./registry/oauth/neon-synthetic";
 import type {
 	OAuthAuthInfo,
 	OAuthController,
@@ -385,6 +393,8 @@ export class AuthStorage {
 	#authDeadCredentials: Set<number> = new Set();
 	#oauthRefreshInFlight: Map<number, Promise<AuthCredentialSnapshotEntry>> = new Map();
 	#closed = false;
+	#neonGrant: string | undefined;
+	#neonLoginEpoch = 0;
 
 	constructor(store: AuthCredentialStore, options: AuthStorageOptions = {}) {
 		this.#store = store;
@@ -484,6 +494,7 @@ export class AuthStorage {
 	close(): void {
 		if (this.#closed) return;
 		this.#closed = true;
+		this.#clearNeonGrant();
 		this.#store.close();
 	}
 
@@ -1838,6 +1849,10 @@ export class AuthStorage {
 	 * Remove credential for a provider.
 	 */
 	async remove(provider: string): Promise<void> {
+		if (provider === NEON_PROVIDER) {
+			this.#clearNeonGrant();
+			return;
+		}
 		if (this.#store.deleteAuthCredentialsRemote) {
 			await this.#store.deleteAuthCredentialsRemote(provider, "deleted by user");
 		} else {
@@ -1990,6 +2005,7 @@ export class AuthStorage {
 	 * Unlike getApiKey(), this doesn't refresh OAuth tokens.
 	 */
 	hasAuth(provider: string): boolean {
+		if (provider === NEON_PROVIDER) return this.#activeNeonGrant() !== undefined;
 		if (this.#runtimeOverrides.has(provider)) return true;
 		if (this.#configOverrides.has(provider)) return true;
 		if (this.#getCredentialsForProvider(provider).length > 0) return true;
@@ -2002,6 +2018,7 @@ export class AuthStorage {
 
 	/** Ambient credential sources remain selectable, but do not outrank concrete startup credentials. */
 	hasConcreteAuth(provider: string): boolean {
+		if (provider === NEON_PROVIDER) return this.hasAuth(provider);
 		if (this.#runtimeOverrides.has(provider)) return true;
 		if (this.#configOverrides.has(provider)) return true;
 		if (this.#getCredentialsForProvider(provider).length > 0) return true;
@@ -2043,6 +2060,7 @@ export class AuthStorage {
 	 * Compact, structured counterpart to {@link describeCredentialSource}.
 	 */
 	getCredentialOrigin(provider: string): CredentialOrigin | undefined {
+		if (provider === NEON_PROVIDER) return this.hasAuth(provider) ? { kind: "oauth" } : undefined;
 		if (this.#runtimeOverrides.has(provider)) return { kind: "runtime" };
 		if (this.#configOverrides.has(provider)) return { kind: "config" };
 		const stored = this.#getCredentialsForProvider(provider);
@@ -2083,6 +2101,7 @@ export class AuthStorage {
 	 * Check if OAuth credentials are configured for a provider.
 	 */
 	hasOAuth(provider: string): boolean {
+		if (provider === NEON_PROVIDER) return this.hasAuth(provider);
 		return (
 			this.#getCredentialsForProvider(provider).some(credential => credential.type === "oauth") ||
 			this.#chatgptWebOAuthFallback(provider)
@@ -2196,6 +2215,20 @@ export class AuthStorage {
 		return result;
 	}
 
+	#activeNeonGrant(): string | undefined {
+		if (!this.#neonGrant) return undefined;
+		const registration = readNeonRegistration();
+		return registration && resolveNeonGrant(this.#neonGrant, registration) ? this.#neonGrant : undefined;
+	}
+
+	#clearNeonGrant(): void {
+		this.#neonLoginEpoch++;
+		if (!this.#neonGrant) return;
+		removeNeonGrantHandle(this.#neonGrant);
+		this.#neonGrant = undefined;
+		this.#events.bumpGeneration("credentials");
+	}
+
 	/**
 	 * Login to an OAuth provider. Resolves with the stored credential's
 	 * identity slice (or `undefined` when nothing was stored) so callers can
@@ -2216,6 +2249,22 @@ export class AuthStorage {
 			onPrompt: (prompt: OAuthPrompt) => Promise<string>;
 		},
 	): Promise<OAuthLoginIdentity | undefined> {
+		if (provider === NEON_PROVIDER) {
+			this.#clearNeonGrant();
+			const epoch = this.#neonLoginEpoch;
+			const { registration, grant } = await loginSyntheticNeon(ctrl.signal);
+			if (
+				this.#closed ||
+				ctrl.signal?.aborted ||
+				epoch !== this.#neonLoginEpoch ||
+				readNeonRegistration()?.fingerprint !== registration.fingerprint
+			) {
+				throw new AIError.ConfigurationError("Synthetic Neon registration or login changed during authorization.");
+			}
+			this.#neonGrant = issueNeonGrantHandle(registration, grant);
+			this.#events.bumpGeneration("credentials");
+			return { type: "oauth", accountId: registration.accountId };
+		}
 		// Only paste-code providers (fixed non-loopback redirect, e.g. GitLab Duo
 		// Agent's vscode:// URI) get a default manual-code prompt. For loopback OAuth
 		// providers the `OAuthCallbackFlow` would otherwise race this readline prompt
@@ -3376,6 +3425,7 @@ export class AuthStorage {
 	 * routing metadata so discovery can hit the correct host.
 	 */
 	async peekApiKey(provider: string): Promise<string | undefined> {
+		if (provider === NEON_PROVIDER) return this.#activeNeonGrant();
 		const runtimeKey = this.#runtimeOverrides.get(provider);
 		if (runtimeKey) {
 			return runtimeKey;
@@ -3448,6 +3498,7 @@ export class AuthStorage {
 	 * 8. Fallback resolver (models.yml custom providers, last-resort)
 	 */
 	async getApiKey(provider: string, sessionId?: string, options?: AuthApiKeyOptions): Promise<string | undefined> {
+		if (provider === NEON_PROVIDER) return this.#activeNeonGrant();
 		const runPin = this.#runOAuthCredentialIds.get(provider);
 		if (runPin !== undefined) {
 			const resolved = await this.#resolvePinnedOAuth(provider, runPin, options);
@@ -3548,6 +3599,7 @@ export class AuthStorage {
 		sessionId?: string,
 		options?: AuthApiKeyOptions,
 	): Promise<OAuthAccess | undefined> {
+		if (provider === NEON_PROVIDER) return undefined;
 		// Runtime / config overrides intentionally short-circuit OAuth: when the
 		// user has pinned an API key, they expect the OAuth identity to be
 		// suppressed (same contract as `getOAuthAccountId`).

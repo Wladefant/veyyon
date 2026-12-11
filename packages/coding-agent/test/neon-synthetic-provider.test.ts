@@ -1,11 +1,26 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { AuthStorage } from "@veyyon/ai/auth-storage";
 import { ModelRegistry } from "@veyyon/coding-agent/config/model-registry";
 import { Settings } from "@veyyon/coding-agent/config/settings";
+import { ExtensionRunner } from "@veyyon/coding-agent/extensibility/extensions/runner";
+import type {
+	ExtensionActions,
+	ExtensionContextActions,
+	ExtensionRuntime,
+	ExtensionUIContext,
+} from "@veyyon/coding-agent/extensibility/extensions/types";
+import { createUsageRowBlock } from "@veyyon/coding-agent/modes/terminal/components/transcript/usage-row";
+import { AgentRegistry } from "@veyyon/coding-agent/registry/agent-registry";
 import { createAgentSession } from "@veyyon/coding-agent/sdk";
+import type { AgentSession } from "@veyyon/coding-agent/session/agent-session";
+import { runSubprocess } from "@veyyon/coding-agent/task/executor";
+import { YIELD_TOOL_NAME } from "@veyyon/coding-agent/task/subprocess-tool-registry";
+import { initTheme } from "@veyyon/coding-agent/theme/theme";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { TempDir } from "@veyyon/utils";
+import { asGlobalFetch } from "./helpers/fetch-mock";
 import { useIsolatedAgentDir } from "./helpers/isolated-agent-dir";
 
 useIsolatedAgentDir();
@@ -29,6 +44,24 @@ let tokenRequests: number;
 let inferenceRequests: number;
 let challenge: string | null;
 let registration: Record<string, string>;
+let respond: (body: string) => unknown[];
+let requests: string[];
+let escapedRequests: string[];
+
+const textPart = { text: "synthetic Neon answer" };
+const approvedWrite = { path: "approved.txt", content: "written by Veyyon" };
+
+function installNetworkBoundary(): void {
+	const loopbackFetch = globalThis.fetch;
+	vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(async (input, init) => {
+		const url = new URL(input instanceof Request ? input.url : String(input));
+		if (url.origin !== issuer.url.origin) {
+			escapedRequests.push(url.origin);
+			throw new Error("Non-fixture network request blocked");
+		}
+		return loopbackFetch(input, init);
+	}));
+}
 
 beforeEach(async () => {
 	previousEnv = process.env[ENV];
@@ -41,6 +74,9 @@ beforeEach(async () => {
 	tokenRequests = 0;
 	inferenceRequests = 0;
 	challenge = null;
+	respond = () => [textPart];
+	requests = [];
+	escapedRequests = [];
 	issuer = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
@@ -76,9 +112,11 @@ beforeEach(async () => {
 				return new Response(null, { status: 401 });
 			}
 			if (inferenceStatus !== 200) return new Response(null, { status: inferenceStatus });
+			const body = await request.text();
+			requests.push(body);
 			const chunk = {
 				modelVersion: MODEL,
-				candidates: [{ content: { role: "model", parts: [{ text: "synthetic Neon answer" }] }, finishReason: "STOP" }],
+				candidates: [{ content: { role: "model", parts: respond(body) }, finishReason: "STOP" }],
 				usageMetadata: { promptTokenCount: 17, candidatesTokenCount: 5, totalTokenCount: 22 },
 			};
 			return new Response(`data: ${JSON.stringify(chunk)}\n\n`, {
@@ -98,14 +136,17 @@ beforeEach(async () => {
 		redirectUri: new URL("/callback", callbackReservation.url).href,
 	};
 	await callbackReservation.stop(true);
+	installNetworkBoundary();
 });
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	await issuer.stop(true);
 	auth.close();
 	temp.removeSync();
 	if (previousEnv === undefined) delete process.env[ENV];
 	else process.env[ENV] = previousEnv;
+	expect(escapedRequests).toEqual([]);
 });
 
 function optIn(overrides?: Record<string, string>): void {
@@ -113,16 +154,10 @@ function optIn(overrides?: Record<string, string>): void {
 }
 
 function login() {
-	const cancel = new AbortController();
-	const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(3_000)]);
 	return auth.login(PROVIDER, {
-		onAuth({ url }) {
-			void fetch(url, { signal }).then(response => {
-				if (!response.ok) cancel.abort(new Error("Synthetic authorization failed"));
-			}).catch(error => cancel.abort(error));
-		},
+		onAuth() { throw new Error("Synthetic OAuth must not open a browser"); },
 		onPrompt: async () => { throw new Error("Synthetic OAuth must not ask for a key or code"); },
-		signal,
+		signal: AbortSignal.timeout(3_000),
 	});
 }
 
@@ -187,6 +222,13 @@ describe("loopback-only native Neon study", () => {
 				content: [{ type: "text", text: "synthetic Neon answer" }],
 				usage: { input: 17, output: 5, totalTokens: 22 },
 			});
+			if (message?.role !== "assistant") throw new Error("Neon assistant message missing");
+			await initTheme();
+			const usageRow = createUsageRowBlock(message.usage, message.duration, message.ttft)
+				.render(120)
+				.map(stripVTControlCharacters)
+				.join(" ");
+			expect(usageRow).toMatch(/\b17\b.*\b5\b/);
 			expect(session.sessionManager.getEntries()).toEqual(expect.arrayContaining([
 				expect.objectContaining({ type: "model_change", model: SELECTOR }),
 				expect.objectContaining({ type: "message", message: expect.objectContaining({ provider: PROVIDER }) }),
@@ -196,6 +238,74 @@ describe("loopback-only native Neon study", () => {
 			await session.dispose();
 		}
 	});
+
+	test.each(["Approve", "Deny"] as const)("runs a native Neon task with a root %s decision", async answer => {
+		optIn();
+		await login();
+		const registry = modelRegistry();
+		const rootId = crypto.randomUUID();
+		const childId = `neon-child-${crypto.randomUUID()}`;
+		const agents = AgentRegistry.global();
+		const cards: string[] = [];
+		const target = Bun.file(path.join(temp.path(), approvedWrite.path));
+		const ui = {
+			async select(body: string) {
+				cards.push(body);
+				expect(await target.exists()).toBe(false);
+				return answer;
+			},
+		} as unknown as ExtensionUIContext;
+		const runner = new ExtensionRunner([], {} as ExtensionRuntime, temp.path(), SessionManager.inMemory(), registry);
+		runner.initialize({} as ExtensionActions, {} as ExtensionContextActions, undefined, ui);
+		agents.register({
+			id: rootId, displayName: "Root", kind: "main", scope: rootId,
+			session: { extensionRunner: runner } as AgentSession,
+		});
+		agents.register({ id: childId, displayName: childId, kind: "sub", parentId: rootId, session: null });
+		respond = () => [{
+			functionCall: requests.length === 1
+				? { name: "write", args: approvedWrite }
+				: { name: YIELD_TOOL_NAME, args: { result: { data: "Neon child finished" } } },
+		}];
+		try {
+			const result = await runSubprocess({
+				cwd: temp.path(),
+				agent: { name: "task", description: "Synthetic task", systemPrompt: "Use the supplied tools.",
+					source: "bundled", tools: ["write", YIELD_TOOL_NAME] },
+				task: "Write the fixture file and return the result.",
+				index: 0,
+				id: childId,
+				parentAgentId: rootId,
+				modelOverride: SELECTOR,
+				authStorage: auth,
+				modelRegistry: registry,
+				settings: Settings.isolated({ "compaction.enabled": false, "tools.approvalMode": "ask" }),
+				artifactsDir: temp.path(),
+				enableLsp: false,
+				keepAlive: false,
+				maxRuntimeMs: 15_000,
+			});
+			expect(result.exitCode).toBe(0);
+			expect(cards).toHaveLength(1);
+			expect(cards[0]).toContain("`write`");
+			expect(cards[0]).toContain(childId);
+			expect(requests).toHaveLength(2);
+			expect(JSON.parse(requests[0]!).tools[0].functionDeclarations).toEqual(expect.arrayContaining([
+				expect.objectContaining({ name: "write" }),
+			]));
+			expect(requests[1]).toContain('"functionResponse"');
+			if (answer === "Approve") {
+				expect(await target.text()).toContain(approvedWrite.content);
+				expect(requests[1]).not.toContain("Tool call denied by user");
+			} else {
+				expect(await target.exists()).toBe(false);
+				expect(requests[1]).toContain("Tool call denied by user");
+			}
+		} finally {
+			agents.unregister(childId);
+			agents.unregister(rootId);
+		}
+	}, 20_000);
 
 	test.each(["x-veyyon-app", "x-veyyon-account", "x-veyyon-model"])("does not expose output for mismatched %s", async header => {
 		optIn();
