@@ -7,23 +7,25 @@ export default class Antigravity extends Command {
 	static description = "Run a turn with Google's official Antigravity CLI over ACP";
 
 	static args = {
-		account: Args.string({ description: "Antigravity account route: standalone or profile", required: true }),
+		account: Args.string({ description: "Antigravity account route: profile", required: true }),
 		prompt: Args.string({ description: "Prompt to send to Antigravity", required: true }),
 	};
 
 	static flags = {
 		binary: Flags.string({ description: "Absolute path to the Google-installed agy executable", required: true }),
-		model: Flags.string({ description: "Exact Antigravity ACP model ID for this turn only" }),
-		"profile-dir": Flags.string({ description: "Absolute path to an existing native Antigravity app-data directory" }),
-		"account-sha256": Flags.string({ description: "SHA-256 of the trimmed, lowercase Google account address" }),
+		model: Flags.string({ description: "Exact Antigravity ACP model ID for this turn only", required: true }),
+		"profile-dir": Flags.string({ description: "Absolute path to an existing native Antigravity app-data directory", required: true }),
+		"account-sha256": Flags.string({ description: "SHA-256 of the trimmed, lowercase Google account address", required: true }),
 	};
 
-	static examples = ['veyyon antigravity standalone "Review the changes" --binary /absolute/path/to/agy'];
+	static examples = [
+		'veyyon antigravity profile "Review the changes" --binary /absolute/path/to/agy --profile-dir /absolute/path/to/profile --account-sha256 <fingerprint> --model gemini-pro-orchestrator-neon',
+	];
 
 	async run(): Promise<void> {
 		const { args, flags } = await this.parse(Antigravity);
-		if (args.account !== "standalone" && args.account !== "profile") {
-			throw new CliUsageError("Select standalone or profile. T3 Code account names are not accepted.");
+		if (args.account !== "profile") {
+			throw new CliUsageError("Select profile. An unpinned sign-in or a T3 Code account name is not accepted.");
 		}
 		const binary = flags.binary ?? "";
 		const prompt = args.prompt ?? "";
@@ -38,23 +40,12 @@ export default class Antigravity extends Command {
 		}
 		if (!prompt.trim()) throw new CliUsageError("Enter a nonempty prompt for Antigravity.");
 		const model = flags.model?.trim();
-		if (model === "") throw new CliUsageError("--model must name an Antigravity ACP model.");
 		const directory = flags["profile-dir"];
 		const accountSha256 = flags["account-sha256"];
-		if (args.account === "profile") {
-			if (
-				!directory ||
-				!path.isAbsolute(directory) ||
-				!accountSha256 ||
-				!/^[a-f0-9]{64}$/.test(accountSha256) ||
-				!model
-			) {
-				throw new CliUsageError(
-					"Select profile with an absolute --profile-dir, a lowercase --account-sha256, and --model.",
-				);
-			}
-		} else if (directory !== undefined || accountSha256 !== undefined) {
-			throw new CliUsageError("Select profile to use --profile-dir or --account-sha256.");
+		if (!directory || !path.isAbsolute(directory) || !accountSha256 || !/^[a-f0-9]{64}$/.test(accountSha256) || !model) {
+			throw new CliUsageError(
+				"Select profile with an absolute --profile-dir, a lowercase --account-sha256, and --model.",
+			);
 		}
 
 		const cancel = new AbortController();
@@ -66,7 +57,7 @@ export default class Antigravity extends Command {
 				cwd: process.cwd(),
 				prompt,
 				model,
-				profile: directory && accountSha256 ? { directory, accountSha256 } : undefined,
+				profile: { directory, accountSha256 },
 				signal: cancel.signal,
 				text: chunk => process.stdout.write(chunk),
 				status: message => process.stderr.write(`${message}\n`),

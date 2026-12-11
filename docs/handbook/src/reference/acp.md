@@ -26,18 +26,9 @@ Implementation: `packages/coding-agent/src/modes/acp/`. The RPC surface in
 `veyyon antigravity` is an ACP **client**. It starts the official Google CLI as `agy acp`
 and sends one prompt. It does not expose a Gemini model to Veyyon's own agent loop.
 
-```console
-$ veyyon antigravity standalone "Explain how the parser handles blank lines." --binary /absolute/path/to/agy
-```
-
 Pass the absolute path to the Google-installed executable (`agy.exe` on Windows). Run the
-command in the workspace you want Antigravity to see. Confirm the active account in `agy`
-before the first run. If it is signed out, sign in through `agy` or `agy acp --login` and
-rerun the Veyyon command. Veyyon never starts a sign-in or reads OAuth files.
-
-`standalone` uses the default local Antigravity sign-in. To select a different sign-in,
-use `profile` with an existing native Antigravity app-data directory, the SHA-256 of
-the trimmed, lowercase Google account address, and an exact model ID.
+command in the workspace you want Antigravity to see. Select an existing native
+Antigravity profile and pass its account fingerprint and model ID.
 
 ```console
 $ veyyon antigravity profile "Explain the parser." --binary /absolute/path/to/agy \
@@ -45,9 +36,10 @@ $ veyyon antigravity profile "Explain the parser." --binary /absolute/path/to/ag
   --account-sha256 <64-lowercase-hex-digits> --model gemini-pro-orchestrator-neon
 ```
 
-The directory must contain the native personal OAuth settings. Veyyon checks the
-account reported by this agy process before it sends the prompt. It does not import
-credentials or accept a T3 Code account name.
+The directory must contain the native personal OAuth settings and a local native sign-in.
+Veyyon checks for a fresh receipt from the launched process in that profile's log directory.
+It checks the account fingerprint before sending the prompt. It does not import credentials,
+use the default sign-in, or accept a T3 Code account name.
 
 Use `--model gemini-4-hydrogen` to choose a model for this turn only. Use the ID from
 Antigravity's ACP options, not a Veyyon model name or an effort suffix from `agy models`.

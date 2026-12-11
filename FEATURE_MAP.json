@@ -6,7 +6,7 @@
   "features": {
     "standalone-antigravity-acp": {
       "name": "Standalone Antigravity ACP client",
-      "description": "Run a turn with Google's official CLI, using its default sign-in or a pinned native profile with no credit overages.",
+      "description": "Run a turn with Google's official CLI, using one pinned native profile with no credit overages.",
       "entry_files": [
         "packages/coding-agent/src/commands/antigravity.ts",
         "packages/coding-agent/src/cli/antigravity-cli.ts"

@@ -56,13 +56,18 @@ for await (const line of createInterface({ input: process.stdin })) {
 				break;
 			}
 			if (profile) {
-				const logs = path.join(profile, "log");
+				const alternate = account === "agy-neon-01" ? "agy-neon-02" : "agy-neon-01";
+				const receiptProfile =
+					scenario === "wrong-profile-same-address"
+						? path.join(path.dirname(path.dirname(profile)), alternate, path.basename(profile))
+						: profile;
+				const logs = path.join(receiptProfile, "log");
 				mkdirSync(logs, { recursive: true });
 				const isolated =
 					process.env.SSH_CONNECTION &&
 					process.env.SSH_CONNECTION !== "not-a-real-ssh-connection" &&
 					process.env.AGY_ACP_FORCE_FILE_STORAGE === "1";
-				const signedInAs = scenario === "wrong-identity" || !isolated ? "wrong-account" : account;
+				const signedInAs = scenario === "wrong-identity" || !isolated ? "wrong-account" : "agy-neon-01";
 				const log = path.join(logs, `acp-server-fixture-${process.pid}.log`);
 				appendFileSync(log, `INFO OAuth: authenticated successfully as ${signedInAs}@fixture.invalid\n`);
 				if (scenario === "stale-identity") utimesSync(log, 0, 0);

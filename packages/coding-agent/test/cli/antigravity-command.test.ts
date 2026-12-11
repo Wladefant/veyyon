@@ -19,7 +19,7 @@ it("exposes a separate opt-in Antigravity command", async () => {
 		});
 		const [output, code] = await Promise.all([new Response(cli.stdout).text(), cli.exited]);
 		expect(code).toBe(0);
-		expect(output).toContain("standalone");
+		expect(output).toContain("--profile-dir");
 		expect(output).toContain("--binary");
 	} finally {
 		cleanup();
@@ -34,9 +34,8 @@ interface FixtureOptions {
 	account?: string;
 	model?: string;
 	settings?: object;
-	profile?: boolean;
-	profileSettings?: object;
 	signedIn?: boolean;
+	profileName?: "agy-neon-01" | "agy-neon-02";
 }
 
 async function fixture(scenario: string, opts: FixtureOptions = {}) {
@@ -48,40 +47,33 @@ async function fixture(scenario: string, opts: FixtureOptions = {}) {
 	});
 	const binary = path.join(home, "agy");
 	const cwd = path.join(home, scenario);
-	const settingsPath = path.join(home, ".gemini", "antigravity-cli", "settings.json");
-	const settingsText = opts.settings ? JSON.stringify(opts.settings) : undefined;
+	const profileName = opts.profileName ?? "agy-neon-01";
+	const selected = path.join(home, "accounts", profileName, "antigravity-acp");
+	const settingsPath = path.join(selected, "settings.json");
+	const settingsText = JSON.stringify({ auth: { type: "oauth-personal" }, ...opts.settings });
 	try {
 		await mkdir(cwd);
 		await Bun.write(binary, `#!/bin/sh\nexec "${process.execPath}" "${wireFixture}" "$@"\n`);
 		await chmod(binary, 0o700);
-		if (settingsText !== undefined) await Bun.write(settingsPath, settingsText);
-		const profileFlags: string[] = [];
-		if (opts.profile) {
-			const accountsDir = path.join(home, "accounts");
-			const selected = path.join(accountsDir, "agy-neon-01", "antigravity-acp");
-			for (const name of ["agy-neon-01", "agy-neon-02", "agy-neon-03"]) {
-				const settings = name === "agy-neon-01" ? opts.profileSettings : undefined;
-				await Bun.write(
-					path.join(accountsDir, name, "antigravity-acp", "settings.json"),
-					JSON.stringify(settings ?? { auth: { type: "oauth-personal" } }),
-				);
-			}
-			const fingerprint = createHash("sha256").update("agy-neon-01@fixture.invalid").digest("hex");
-			if (opts.signedIn !== false) await Bun.write(path.join(selected, "antigravity-oauth-token"), "fixture");
-			profileFlags.push("--profile-dir", selected, "--account-sha256", fingerprint);
-		}
-		const settingsMtime = settingsText === undefined ? undefined : (await stat(settingsPath)).mtimeMs;
+		await Bun.write(settingsPath, settingsText);
+		const fingerprint = createHash("sha256").update("agy-neon-01@fixture.invalid").digest("hex");
+		if (opts.signedIn !== false) await Bun.write(path.join(selected, "antigravity-oauth-token"), "fixture");
+		const settingsMtime = (await stat(settingsPath)).mtimeMs;
 		const proc = Bun.spawn(
 			[
 				process.execPath,
 				cliEntry,
 				"antigravity",
-				opts.account ?? (opts.profile ? "profile" : "standalone"),
+				opts.account ?? "profile",
 				'keep "quotes" and $dollars',
 				"--binary",
 				binary,
-				...(opts.model === undefined ? [] : ["--model", opts.model]),
-				...profileFlags,
+				"--model",
+				opts.model ?? "gemini-4-neon",
+				"--profile-dir",
+				selected,
+				"--account-sha256",
+				fingerprint,
 			],
 			{ env, cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" },
 		);
@@ -101,9 +93,7 @@ async function turn(scenario: string, opts?: FixtureOptions) {
 			new Response(proc.stderr).text(),
 		]);
 		const settingsUnchanged =
-			settingsText === undefined ||
-			((await Bun.file(settingsPath).text()) === settingsText &&
-				(await stat(settingsPath)).mtimeMs === settingsMtime);
+			(await Bun.file(settingsPath).text()) === settingsText && (await stat(settingsPath)).mtimeMs === settingsMtime;
 		return { code, stdout, stderr, trace: (await trace.exists()) ? await trace.text() : "", settingsUnchanged };
 	} finally {
 		if (proc.exitCode === null) proc.kill("SIGKILL");
@@ -117,9 +107,10 @@ posixIt(
 		const result = await turn("normal");
 		expect(result.code).toBe(0);
 		expect(result.stdout).toBe('keep "quotes" and $dollars denied');
-		expect(result.stderr).toContain("standalone Google sign-in");
+		expect(result.stderr).toContain("pinned profile Google sign-in");
 		expect(result.trace.trim().split("\n")).toEqual([
 			"spawn",
+			"profile:agy-neon-01",
 			"initialize",
 			"session/new",
 			"session/prompt",
@@ -152,7 +143,7 @@ posixIt(
 		const result = await turn("normal", { model: "unavailable-model" });
 		expect(result.code).toBe(1);
 		expect(result.stderr).toContain("Available model IDs: gemini-4-neon, gemini-4-hydrogen");
-		expect(result.trace.trim().split("\n")).toEqual(["spawn", "initialize", "session/new", "session/close"]);
+		expect(result.trace.trim().split("\n")).toEqual(["spawn", "profile:agy-neon-01", "initialize", "session/new", "session/close"]);
 	},
 	30_000,
 );
@@ -165,6 +156,7 @@ posixIt(
 		expect(result.stderr).toContain("did not confirm the requested model");
 		expect(result.trace.trim().split("\n")).toEqual([
 			"spawn",
+			"profile:agy-neon-01",
 			"initialize",
 			"session/new",
 			"session/set_config_option",
@@ -177,7 +169,7 @@ posixIt(
 posixIt(
 	"prompts only the selected account after the agent confirms its identity and model",
 	async () => {
-		const result = await turn("normal", { profile: true, model: "gemini-4-hydrogen" });
+		const result = await turn("normal", { model: "gemini-4-hydrogen" });
 		expect(result.code).toBe(0);
 		expect(result.stdout).toBe('keep "quotes" and $dollars denied');
 		expect(result.trace.trim().split("\n")).toEqual([
@@ -206,7 +198,7 @@ for (const [scenario, message, prompted] of [
 	posixIt(
 		`does not switch accounts when the selected profile reports ${scenario}`,
 		async () => {
-			const result = await turn(scenario, { profile: true, model: "gemini-4-hydrogen" });
+			const result = await turn(scenario, { model: "gemini-4-hydrogen" });
 			expect(result.code).toBe(1);
 			expect(result.stdout).toBe("");
 			expect(result.stderr).toContain(message);
@@ -222,7 +214,7 @@ for (const [scenario, message, prompted] of [
 posixIt(
 	"rejects an unsigned profile before agy could fall back to a shared sign-in with the same identity",
 	async () => {
-		const result = await turn("normal", { profile: true, model: "gemini-4-neon", signedIn: false });
+		const result = await turn("normal", { signedIn: false });
 		expect(result.code).toBe(1);
 		expect(result.stderr).toContain("sign-in required for the selected profile");
 		expect(result.trace).toBe("");
@@ -240,13 +232,25 @@ posixIt(
 	30_000,
 );
 
+for (const profileName of ["agy-neon-01", "agy-neon-02"] as const) {
+	posixIt(
+		`refuses a receipt from the other profile with the same address when selecting ${profileName}`,
+		async () => {
+			const result = await turn("wrong-profile-same-address", { profileName });
+			expect(result.code).toBe(1);
+			expect(result.stderr).toContain("did not confirm the pinned account");
+			expect(result.trace).toContain(`profile:${profileName}\n`);
+			expect(result.trace).not.toContain("session/prompt");
+		},
+		30_000,
+	);
+}
+
 posixIt(
 	"checks billing on the selected profile before launching agy",
 	async () => {
 		const result = await turn("normal", {
-			profile: true,
-			model: "gemini-4-hydrogen",
-			profileSettings: { auth: { type: "oauth-personal" }, useG1Credits: true },
+			settings: { useG1Credits: true },
 		});
 		expect(result.code).toBe(1);
 		expect(result.stderr).toContain("Turn Use AI Credits off");
@@ -271,8 +275,8 @@ posixIt(
 	async () => {
 		const result = await turn("unsigned");
 		expect(result.code).toBe(1);
-		expect(result.stderr).toContain("agy acp --login");
-		expect(result.trace.trim().split("\n")).toEqual(["spawn", "initialize", "session/new"]);
+		expect(result.stderr).toContain("sign-in required for the selected profile");
+		expect(result.trace.trim().split("\n")).toEqual(["spawn", "profile:agy-neon-01", "initialize", "session/new"]);
 	},
 	30_000,
 );
@@ -282,7 +286,7 @@ posixIt(
 	async () => {
 		const result = await turn("unsupported");
 		expect(result.code).toBe(1);
-		expect(result.trace.trim().split("\n")).toEqual(["spawn", "initialize"]);
+		expect(result.trace.trim().split("\n")).toEqual(["spawn", "profile:agy-neon-01", "initialize"]);
 	},
 	30_000,
 );

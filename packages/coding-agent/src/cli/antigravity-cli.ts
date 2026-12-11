@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readdir, readFile, realpath } from "node:fs/promises";
+import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import * as path from "node:path";
 import { Readable, Writable } from "node:stream";
@@ -11,8 +11,7 @@ import { sanitizeText } from "@veyyon/utils/sanitize-text";
 import { isRecord } from "@veyyon/utils/type-guards";
 import { EXIT_FAILURE, EXIT_INTERRUPTED, EXIT_OK } from "./exit-codes";
 
-// Keep the native sign-in and OS keyring available, not Veyyon's provider keys,
-// proxy overrides, or anything that redirects agy to a different profile.
+// Keep native runtime paths, not Veyyon's provider keys or profile overrides.
 const NATIVE_ENV: Record<string, true | undefined> = {
 	APPDATA: true,
 	COMSPEC: true,
@@ -36,31 +35,26 @@ const NATIVE_ENV: Record<string, true | undefined> = {
 	XDG_RUNTIME_DIR: true,
 };
 
-function nativeEnv(home: string, pinnedProfile: boolean): NodeJS.ProcessEnv {
+function nativeEnv(): NodeJS.ProcessEnv {
+	const home = homedir();
 	const env: NodeJS.ProcessEnv = { HOME: home, USERPROFILE: home, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
 	for (const [name, value] of Object.entries(process.env)) {
 		if (NATIVE_ENV[name.toUpperCase()]) env[name] = value;
 	}
-	if (pinnedProfile) {
-		// agy 1.5 uses a shared OS keyring unless it selects its headless storage.
-		// The ACP profile already owns that sign-in. Do not import its credentials.
-		env.SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 0";
-		env.AGY_ACP_FORCE_FILE_STORAGE = "1";
-	}
+	// agy 1.5 uses a shared OS keyring unless it selects its headless storage.
+	// The ACP profile already owns that sign-in. Do not import its credentials.
+	env.SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 0";
+	env.AGY_ACP_FORCE_FILE_STORAGE = "1";
 	return env;
 }
 
-async function nativeBillingIssue(home: string, profileDir?: string): Promise<string | undefined> {
+async function nativeBillingIssue(profileDir: string): Promise<string | undefined> {
 	let settings: unknown;
 	try {
-		const file = profileDir
-			? path.join(profileDir, "settings.json")
-			: path.join(await realpath(home), ".gemini", "antigravity-cli", "settings.json");
+		const file = path.join(profileDir, "settings.json");
 		if (path.relative(file, await realpath(file))) return "Antigravity settings must not redirect to another file.";
 		settings = JSON.parse((await readFile(file, "utf8")).replace(/^\uFEFF/, ""));
-	} catch (error) {
-		// The default CLI settings may be absent. An explicit profile must opt into personal OAuth.
-		if (!profileDir && isRecord(error) && error.code === "ENOENT") return;
+	} catch {
 		// Raw parse errors can contain fragments of a settings file.
 		return "Cannot read Antigravity billing settings.";
 	}
@@ -71,8 +65,8 @@ async function nativeBillingIssue(home: string, profileDir?: string): Promise<st
 	if (
 		(settings.modelProvider !== undefined && settings.modelProvider !== "") ||
 		settings.gcp !== undefined ||
-		(settings.auth !== undefined && (!isRecord(settings.auth) || settings.auth.type !== "oauth-personal")) ||
-		(profileDir !== undefined && settings.auth === undefined)
+		!isRecord(settings.auth) ||
+		settings.auth.type !== "oauth-personal"
 	) {
 		return "Select a personal Google sign-in in agy. API and business billing are not supported.";
 	}
@@ -83,14 +77,31 @@ export interface AntigravityProfile {
 	accountSha256: string;
 }
 
-async function confirmsPinnedAccount(directory: string, pid: number, expected: string): Promise<boolean> {
+async function nativeReceiptNames(logs: string): Promise<string[]> {
 	try {
-		const logs = path.join(directory, "log");
-		const suffix = `-${pid}.log`;
-		const files = (await readdir(logs)).filter(name => name.startsWith("acp-server-") && name.endsWith(suffix));
+		if (path.relative(logs, await realpath(logs))) throw new Error("Antigravity log directory redirects.");
+		return (await readdir(logs)).filter(name => name.startsWith("acp-server-"));
+	} catch (error) {
+		if (isRecord(error) && error.code === "ENOENT") return [];
+		throw error;
+	}
+}
+
+async function confirmsPinnedAccount(
+	logs: string,
+	before: Set<string>,
+	launchedAt: number,
+	pid: number,
+	expected: string,
+): Promise<boolean> {
+	try {
+		const files = (await nativeReceiptNames(logs)).filter(name => name.endsWith(`-${pid}.log`) && !before.has(name));
 		const file = files[0];
 		if (!file || files.length !== 1) return false;
-		const log = await readFile(path.join(logs, file), "utf8");
+		const filePath = path.join(logs, file);
+		const info = await lstat(filePath);
+		if (!info.isFile() || info.mtimeMs < launchedAt) return false;
+		const log = await readFile(filePath, "utf8");
 		let confirmed = false;
 		for (const [, address] of log.matchAll(/OAuth: authenticated successfully as (\S+)[ \t]*\r?$/gm)) {
 			if (!address || createHash("sha256").update(address.toLowerCase()).digest("hex") !== expected) return false;
@@ -106,8 +117,8 @@ interface AntigravityTurn {
 	binary: string;
 	cwd: string;
 	prompt: string;
-	model?: string;
-	profile?: AntigravityProfile;
+	model: string;
+	profile: AntigravityProfile;
 	signal: AbortSignal;
 	text: (chunk: string) => void;
 	status: (message: string) => void;
@@ -124,44 +135,58 @@ export async function runAntigravityCliTurn({
 	text,
 	status,
 }: AntigravityTurn): Promise<number> {
-	const home = homedir();
-	if (profile && (!path.isAbsolute(profile.directory) || !/^[a-f0-9]{64}$/.test(profile.accountSha256) || !model)) {
+	if (!path.isAbsolute(profile.directory) || !/^[a-f0-9]{64}$/.test(profile.accountSha256) || !model) {
 		status("An Antigravity profile needs an absolute directory, an account fingerprint, and an exact model.");
 		return EXIT_FAILURE;
 	}
-	let profileDir: string | undefined;
-	if (profile) {
-		try {
-			profileDir = await realpath(profile.directory);
-			if (path.relative(profile.directory, profileDir)) {
-				status("The selected Antigravity profile must not redirect to another directory.");
-				return EXIT_FAILURE;
-			}
-		} catch {
-			status("Cannot open the selected Antigravity profile.");
+	let profileDir: string;
+	try {
+		profileDir = await realpath(profile.directory);
+		if (path.relative(profile.directory, profileDir)) {
+			status("The selected Antigravity profile must not redirect to another directory.");
 			return EXIT_FAILURE;
 		}
+	} catch {
+		status("Cannot open the selected Antigravity profile.");
+		return EXIT_FAILURE;
 	}
-	const billingIssue = await nativeBillingIssue(home, profileDir);
+	const billingIssue = await nativeBillingIssue(profileDir);
 	if (billingIssue) {
 		status(billingIssue);
 		return EXIT_FAILURE;
 	}
+	try {
+		// Check only metadata. A missing or redirected file must not fall back to another sign-in.
+		const credentials = await lstat(path.join(profileDir, "antigravity-oauth-token"));
+		if (!credentials.isFile() || !credentials.size) throw new Error("Missing native sign-in.");
+	} catch {
+		status("Antigravity sign-in required for the selected profile. No retry was sent.");
+		return EXIT_FAILURE;
+	}
+	const logs = path.join(profileDir, "log");
+	let receiptsBefore: Set<string>;
+	try {
+		receiptsBefore = new Set(await nativeReceiptNames(logs));
+	} catch {
+		status("Cannot check Antigravity identity receipts in the selected profile.");
+		return EXIT_FAILURE;
+	}
 	if (signal.aborted) return EXIT_INTERRUPTED;
 
-	const args = ["acp", "--sandbox", "--disable-telemetry"];
-	if (profileDir) {
-		args.push(
-			"--gemini-dir",
-			path.dirname(profileDir),
-			"--app-data-dir",
-			path.basename(profileDir),
-			"--include-default-customizations=false",
-		);
-	}
+	const args = [
+		"acp",
+		"--sandbox",
+		"--disable-telemetry",
+		"--gemini-dir",
+		path.dirname(profileDir),
+		"--app-data-dir",
+		path.basename(profileDir),
+		"--include-default-customizations=false",
+	];
+	const launchedAt = Date.now();
 	const child = spawn(binary, args, {
 		cwd,
-		env: nativeEnv(home, profileDir !== undefined),
+		env: nativeEnv(),
 		stdio: ["pipe", "pipe", "ignore"],
 		windowsHide: true,
 		detached: process.platform !== "win32",
@@ -224,13 +249,13 @@ export async function runAntigravityCliTurn({
 			return EXIT_FAILURE;
 		}
 		canCloseSession = init.agentCapabilities?.sessionCapabilities?.close != null;
-		status(`Antigravity ACP · ${profile ? "pinned profile" : "standalone"} Google sign-in · AI credit overages off`);
+		status("Antigravity ACP · pinned profile Google sign-in · AI credit overages off");
 		stage = "session/new";
 		const session = await startup(agent.request("session/new", { cwd, mcpServers: [] }));
 		sessionId = session.sessionId;
 		const modelOption = session.configOptions?.find(option => option.id === "model");
 		let selectedModel = modelOption?.type === "select" ? modelOption.currentValue : undefined;
-		if (model && !signal.aborted) {
+		if (!signal.aborted) {
 			const available =
 				modelOption?.type === "select"
 					? modelOption.options.flatMap(option =>
@@ -258,15 +283,13 @@ export async function runAntigravityCliTurn({
 				selectedModel = confirmed.currentValue;
 			}
 		}
-		if (profile && profileDir) {
-			stage = "account readback";
-			if (
-				child.pid === undefined ||
-				!(await startup(confirmsPinnedAccount(profileDir, child.pid, profile.accountSha256)))
-			) {
-				status("Antigravity did not confirm the pinned account. No prompt was sent.");
-				return EXIT_FAILURE;
-			}
+		stage = "account readback";
+		if (
+			child.pid === undefined ||
+			!(await startup(confirmsPinnedAccount(logs, receiptsBefore, launchedAt, child.pid, profile.accountSha256)))
+		) {
+			status("Antigravity did not confirm the pinned account. No prompt was sent.");
+			return EXIT_FAILURE;
 		}
 		status(
 			`Antigravity session model: ${selectedModel === undefined ? "not reported" : sanitizeText(selectedModel)}`,
@@ -299,11 +322,7 @@ export async function runAntigravityCliTurn({
 		}
 		if (child.pid === undefined) status("Could not start the selected Antigravity executable.");
 		else if (error instanceof RequestError && error.code === -32000) {
-			status(
-				profile
-					? "Antigravity sign-in required for the selected profile. No retry was sent."
-					: "Antigravity sign-in required. Sign in through agy or agy acp --login, then run this command again.",
-			);
+			status("Antigravity sign-in required for the selected profile. No retry was sent.");
 		} else {
 			const code = error instanceof RequestError ? ` (ACP code ${error.code})` : "";
 			status(`Antigravity ${stage} failed${code}. No retry was sent.`);
