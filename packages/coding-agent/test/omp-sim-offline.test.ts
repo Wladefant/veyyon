@@ -1,6 +1,7 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
 import { AuthStorage } from "@veyyon/ai/auth-storage";
+import { createMockModel } from "@veyyon/ai/providers/mock";
 import { emptyUsage, getBundledModel } from "@veyyon/catalog/models";
 import { ModelRegistry } from "@veyyon/coding-agent/config/model-registry";
 import { Settings } from "@veyyon/coding-agent/config/settings";
@@ -119,6 +120,47 @@ describe("resuming a saved offline Neon session", () => {
 			expect(session.messages).toEqual(previousMessages);
 			expect(session.model).toMatchObject({ provider: live.provider, id: live.id });
 		} finally {
+			await session.dispose();
+		}
+	});
+
+	test("a switched Neon session keeps its next turn offline after the previous live fallback expires", async () => {
+		const target = await saveOfflineTranscript();
+		const fallback = getBundledModel("openai", "gpt-4o-mini");
+		authStorage.setRuntimeApiKey(fallback.provider, "test-key");
+		const { session } = await start(SessionManager.create(tempDir.path(), path.dirname(target)));
+		const requests: string[] = [];
+		const mock = createMockModel();
+		session.settings.override("retry.fallbackChains", {
+			[`${live.provider}/*`]: [`${fallback.provider}/${fallback.id}`],
+		});
+		session.agent.streamFn = (model, context, options) => {
+			requests.push(model.id);
+			mock.push(
+				requests.length === 1
+					? { throw: "503 Service Unavailable retry-after-ms=600000" }
+					: { content: ["Test reply."] },
+			);
+			return mock.stream(model, context, options);
+		};
+		let now = Date.now();
+		const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+		try {
+			await session.prompt("Use a live fallback in the previous session.");
+			await session.waitForIdle();
+			expect(requests).toEqual([live.id, fallback.id]);
+			expect(session.model?.id).toBe(fallback.id);
+
+			process.env.VEYYON_OMP_SIM_URL = "http://127.0.0.1:8123";
+			expect(await session.switchSession(target)).toBe(true);
+			expect(session.model?.provider).toBe(offline.provider);
+			now += 600_001;
+			await session.prompt("Continue the offline conversation.");
+			await session.waitForIdle();
+			expect(requests).toEqual([live.id, fallback.id, offline.id]);
+			expect(session.model?.provider).toBe(offline.provider);
+		} finally {
+			clock.mockRestore();
 			await session.dispose();
 		}
 	});
