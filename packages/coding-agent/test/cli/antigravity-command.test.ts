@@ -1,4 +1,5 @@
 import { expect, it } from "bun:test";
+import { createHash } from "node:crypto";
 import { chmod, mkdir, stat } from "node:fs/promises";
 import * as path from "node:path";
 import type { Process } from "@veyyon/natives";
@@ -33,6 +34,8 @@ interface FixtureOptions {
 	account?: string;
 	model?: string;
 	settings?: object;
+	profile?: boolean;
+	profileSettings?: object;
 }
 
 async function fixture(scenario: string, opts: FixtureOptions = {}) {
@@ -51,17 +54,31 @@ async function fixture(scenario: string, opts: FixtureOptions = {}) {
 		await Bun.write(binary, `#!/bin/sh\nexec "${process.execPath}" "${wireFixture}" "$@"\n`);
 		await chmod(binary, 0o700);
 		if (settingsText !== undefined) await Bun.write(settingsPath, settingsText);
+		const profileFlags: string[] = [];
+		if (opts.profile) {
+			const profileDir = (name: string) => path.join(home, "accounts", name, "antigravity-acp");
+			const selected = profileDir("agy-neon-01");
+			for (const name of ["agy-neon-01", "agy-neon-02", "agy-neon-03"]) {
+				const settings = name === "agy-neon-01" ? opts.profileSettings : undefined;
+				await Bun.write(path.join(profileDir(name), "settings.json"), JSON.stringify(
+					settings ?? { auth: { type: "oauth-personal" } },
+				));
+			}
+			const fingerprint = createHash("sha256").update("agy-neon-01@fixture.invalid").digest("hex");
+			profileFlags.push("--profile-dir", selected, "--account-sha256", fingerprint);
+		}
 		const settingsMtime = settingsText === undefined ? undefined : (await stat(settingsPath)).mtimeMs;
 		const proc = Bun.spawn(
 			[
 				process.execPath,
 				cliEntry,
 				"antigravity",
-				opts.account ?? "standalone",
+				opts.account ?? (opts.profile ? "profile" : "standalone"),
 				'keep "quotes" and $dollars',
 				"--binary",
 				binary,
 				...(opts.model === undefined ? [] : ["--model", opts.model]),
+				...profileFlags,
 			],
 			{ env, cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" },
 		);
@@ -150,6 +167,65 @@ posixIt(
 			"session/set_config_option",
 			"session/close",
 		]);
+	},
+	30_000,
+);
+
+posixIt(
+	"prompts only the selected account after the agent confirms its identity and model",
+	async () => {
+		const result = await turn("normal", { profile: true, model: "gemini-4-hydrogen" });
+		expect(result.code).toBe(0);
+		expect(result.stdout).toBe('keep "quotes" and $dollars denied');
+		expect(result.trace.trim().split("\n")).toEqual([
+			"spawn",
+			"profile:agy-neon-01",
+			"initialize",
+			"session/new",
+			"session/set_config_option",
+			"session/prompt",
+			"response",
+			"session/close",
+		]);
+		expect(result.stderr).toContain("Antigravity session model: gemini-4-hydrogen");
+		expect(result.stderr).not.toContain("@fixture.invalid");
+	},
+	30_000,
+);
+
+for (const [scenario, message, prompted] of [
+	["profile-unsigned", "Antigravity sign-in required", false],
+	["profile-quota", "session/prompt failed (ACP code 429)", true],
+	["model-not-applied", "did not confirm the requested model", false],
+	["wrong-identity", "did not confirm the pinned account", false],
+] as const) {
+	posixIt(
+		`does not switch accounts when the selected profile reports ${scenario}`,
+		async () => {
+			const result = await turn(scenario, { profile: true, model: "gemini-4-hydrogen" });
+			expect(result.code).toBe(1);
+			expect(result.stdout).toBe("");
+			expect(result.stderr).toContain(message);
+			expect(result.stderr).not.toContain("@fixture.invalid");
+			expect(result.trace.match(/^spawn$/gm)).toEqual(["spawn"]);
+			expect(result.trace.match(/^profile:.*$/gm)).toEqual(["profile:agy-neon-01"]);
+			expect(result.trace.match(/^session\/prompt$/gm) ?? []).toHaveLength(prompted ? 1 : 0);
+		},
+		30_000,
+	);
+}
+
+posixIt(
+	"checks billing on the selected profile before launching agy",
+	async () => {
+		const result = await turn("normal", {
+			profile: true,
+			model: "gemini-4-hydrogen",
+			profileSettings: { auth: { type: "oauth-personal" }, useG1Credits: true },
+		});
+		expect(result.code).toBe(1);
+		expect(result.stderr).toContain("Turn Use AI Credits off");
+		expect(result.trace).toBe("");
 	},
 	30_000,
 );
