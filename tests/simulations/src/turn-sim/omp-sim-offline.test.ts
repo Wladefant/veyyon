@@ -1,7 +1,12 @@
-import { afterEach, beforeEach, expect, spyOn, test, vi } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { completeSimple } from "@veyyon/ai";
 import { getBundledModel } from "@veyyon/catalog/models";
+import { Settings } from "@veyyon/coding-agent/config/settings";
 import { toAssistantMessageView } from "@veyyon/coding-agent/presentation/transcript-builder";
+import { resolveAgentModel } from "@veyyon/coding-agent/task/agent-settings";
+import { runSubprocess } from "@veyyon/coding-agent/task/executor";
+import type { AgentDefinition } from "@veyyon/coding-agent/task/types";
+import { restoreEnv } from "../../../../packages/utils/test/helpers/restore-global";
 import { createSimulation, type Simulation, type SimulationOptions, simTool } from "./harness";
 
 const PROVIDER = "omp-sim";
@@ -10,15 +15,20 @@ const WIRE_PATH = `/v1beta/models/${MODEL}:streamGenerateContent?alt=sse`;
 const directFetch = globalThis.fetch;
 const requests: { body: unknown; auth: string | null; key: string | null }[] = [];
 const attemptedUrls: string[] = [];
+const proxyVars = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
+const fixtureVars = ["VEYYON_OMP_SIM_LIVE", "VEYYON_OMP_SIM_URL", "NO_PROXY", "no_proxy", ...proxyVars];
+let savedEnv: Record<string, string | undefined>;
+let restoreFetch: (() => void) | undefined;
 let fixture: Bun.Server<undefined> | undefined;
 let trap: Bun.Server<undefined> | undefined;
 let sim: Simulation | undefined;
 let resumed: Simulation | undefined;
 
 beforeEach(() => {
-	vi.stubEnv("VEYYON_OMP_SIM_LIVE", "0");
-	vi.stubEnv("VEYYON_OMP_SIM_URL", "");
-	spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+	savedEnv = Object.fromEntries(fixtureVars.map(key => [key, process.env[key]]));
+	process.env.VEYYON_OMP_SIM_LIVE = "0";
+	process.env.VEYYON_OMP_SIM_URL = "";
+	const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((input, init) => {
 		const url = input instanceof Request ? input.url : String(input);
 		attemptedUrls.push(url);
 		// Fail before making a request if a regression uses any other endpoint.
@@ -27,20 +37,22 @@ beforeEach(() => {
 		}
 		return directFetch(input, init);
 	});
+	restoreFetch = () => fetchSpy.mockRestore();
 });
 
 afterEach(async () => {
 	try {
 		await resumed?.dispose();
 		await sim?.dispose();
+		expect(attemptedUrls.filter(url => new URL(url).hostname !== "127.0.0.1")).toEqual([]);
 	} finally {
 		await fixture?.stop(true);
 		await trap?.stop(true);
 		fixture = trap = undefined;
 		resumed = sim = undefined;
 		requests.length = attemptedUrls.length = 0;
-		vi.restoreAllMocks();
-		vi.unstubAllEnvs();
+		restoreFetch?.();
+		for (const [name, value] of Object.entries(savedEnv)) restoreEnv(name, value);
 	}
 });
 
@@ -63,7 +75,7 @@ function serveFixture(reply: (request: Request, count: number) => Response | Pro
 			return reply(request, requests.length);
 		},
 	});
-	vi.stubEnv("VEYYON_OMP_SIM_URL", fixture.url.origin);
+	process.env.VEYYON_OMP_SIM_URL = fixture.url.origin;
 }
 
 function sse(...chunks: object[]): Response {
@@ -116,6 +128,59 @@ test("Neon reopens stored turns and sends their history back to the fixture", as
 		model: MODEL,
 		content: [{ type: "text", text: "Second answer." }],
 	});
+});
+
+test("a child role selects Neon and returns the fixture's yield to its parent", async () => {
+	const resultData = { source: "offline Neon child" };
+	serveFixture(() =>
+		sse({
+			candidates: [{
+				content: {
+					parts: [{ functionCall: { id: "child-yield", name: "yield", args: { result: { data: resultData } } } }],
+				},
+				finishReason: "STOP",
+			}],
+		}),
+	);
+	const { modelRegistry, sessionManager } = await openSession();
+	const selector = `${PROVIDER}/${MODEL}`;
+	const agent: AgentDefinition = {
+		name: "task",
+		description: "Offline fixture child",
+		systemPrompt: "Return the fixture result using yield.",
+		source: "bundled",
+		tools: ["yield"],
+	};
+	const settings = Settings.isolated({
+		"agent.sharedModel": false,
+		"agent.agents": { task: { model: selector } },
+		"compaction.enabled": false,
+	});
+	const { patterns } = resolveAgentModel({
+		settings,
+		agentName: agent.name,
+		sessionModelPattern: "amazon-bedrock/not-neon",
+		taskDepth: 1,
+	});
+	expect(patterns).toEqual([selector]);
+	const cwd = sessionManager.getCwd();
+	const result = await runSubprocess({
+		cwd,
+		artifactsDir: cwd,
+		index: 0,
+		id: "offline-neon-child",
+		agent,
+		task: "Return the result from the local fixture.",
+		settings,
+		modelRegistry,
+		modelOverride: patterns,
+		enableLsp: false,
+		keepAlive: false,
+	});
+	expect(result).toMatchObject({ exitCode: 0, stderr: "" });
+	expect(result.resolvedModel?.split(":")[0]).toBe(selector);
+	expect(JSON.parse(result.output)).toEqual(resultData);
+	expect(requests).toHaveLength(1);
 });
 
 test.each(["reject_once", "allow_once"] as const)("Neon tool calls honor the ACP decision %s", async decision => {
@@ -190,7 +255,7 @@ test.each(["timeout", "503"] as const)("Neon retries a %s on the same loopback m
 
 test("live mode refuses explicitly before fetching even with a loopback fixture", async () => {
 	serveFixture(() => sse(text("This must not be sent.")));
-	vi.stubEnv("VEYYON_OMP_SIM_LIVE", "1");
+	process.env.VEYYON_OMP_SIM_LIVE = "1";
 	const started = await openSession();
 	await started.session.prompt("Do not send this.");
 	expect(started.session.messages.at(-1)).toMatchObject({
@@ -203,7 +268,7 @@ test("live mode refuses explicitly before fetching even with a loopback fixture"
 test.each(["", "https://generativelanguage.googleapis.com", "http://127.0.0.1:8080@google.com"])(
 	"Neon rejects a missing or non-loopback origin (%s) before fetching",
 	async origin => {
-		vi.stubEnv("VEYYON_OMP_SIM_URL", origin);
+		process.env.VEYYON_OMP_SIM_URL = origin;
 		const message = await completeSimple(neon(), { messages: [] });
 		expect(message).toMatchObject({ stopReason: "error", errorMessage: expect.stringContaining("VEYYON_OMP_SIM_URL") });
 		expect(attemptedUrls).toEqual([]);
@@ -221,11 +286,9 @@ test("Neon ignores live base URLs, credential hooks and proxies, and never follo
 		},
 	});
 	const target = trap.url.href;
-	for (const variable of ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]) {
-		vi.stubEnv(variable, target);
-	}
-	vi.stubEnv("NO_PROXY", "");
-	vi.stubEnv("no_proxy", "");
+	for (const variable of proxyVars) process.env[variable] = target;
+	process.env.NO_PROXY = "";
+	process.env.no_proxy = "";
 	serveFixture(() => Response.redirect(target, 307));
 	const liveHost = "https://generativelanguage.googleapis.com";
 	const message = await completeSimple(
