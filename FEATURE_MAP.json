@@ -454,7 +454,9 @@
         "packages/catalog/src/provider-models/descriptors.ts",
         "packages/catalog/src/provider-models/omp-sim.ts",
         "packages/coding-agent/src/config/model-registry.ts",
-        "packages/coding-agent/src/session/runtime/retry-fallback.ts"
+        "packages/coding-agent/src/session/runtime/retry-fallback.ts",
+        "packages/coding-agent/src/session/runtime/session-switch.ts",
+        "packages/coding-agent/src/session/startup-model.ts"
       ],
       "tests": [
         "packages/coding-agent/test/omp-sim-offline.test.ts",

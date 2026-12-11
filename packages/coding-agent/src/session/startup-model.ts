@@ -11,6 +11,8 @@
 
 import type { ThinkingLevel } from "@veyyon/agent-core";
 import type { Model, ServiceTierByFamily } from "@veyyon/ai";
+import { ompSimLiveRequested } from "@veyyon/ai/omp-sim-config";
+import { OMP_SIM_PROVIDER } from "@veyyon/catalog/provider-models/omp-sim";
 import { getRestorableSessionModels, type SessionContext } from "@veyyon/kernel/session/session-context";
 import type { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { logger } from "@veyyon/utils";
@@ -148,8 +150,30 @@ export function startingServiceTierByFamily(
 	);
 }
 
+/** A saved offline model must not give way to a live model when adopting its history. */
+export function restoreOfflineTranscriptModel(
+	savedModels: readonly string[],
+	registry: ModelRegistry,
+): { model: Model; thinkingLevel: ConfiguredThinkingLevel | undefined } | undefined {
+	const selector = savedModels.find(value => value.startsWith(`${OMP_SIM_PROVIDER}/`));
+	if (selector === undefined) return undefined;
+	if (ompSimLiveRequested()) {
+		throw new Error("Cannot resume offline Neon with VEYYON_OMP_SIM_LIVE=1. Unset it to use the offline fixture.");
+	}
+	const parsed = parseModelString(selector, { allowMaxSuffix: true, allowAutoAlias: true });
+	const model = registry
+		.getAvailable()
+		.find(candidate => candidate.provider === OMP_SIM_PROVIDER && candidate.id === parsed?.id);
+	if (!model) {
+		throw new Error(
+			`Cannot resume offline Neon: ${selector} is unavailable. Set VEYYON_OMP_SIM_URL to http://127.0.0.1:<port> for the offline fixture.`,
+		);
+	}
+	return { model, thinkingLevel: parsed?.thinkingLevel };
+}
+
 export class StartupModelSelection {
-	/** Whether the caller named a model, directly or through `--model` patterns. */
+	/** Whether selection uses a model named by the caller directly or through `--model` patterns. */
 	readonly hasExplicitModel: boolean;
 	/** The deferred spawn chain installed during selection, if one was requested. */
 	modelPatternFallbackKey: string | undefined;
@@ -201,15 +225,17 @@ export class StartupModelSelection {
 	) {
 		const { options, sessionManager, existingSession, hasExistingSession } = inputs;
 		this.#inputs = inputs;
-		this.#deferredPatterns = deferredModelPatterns(options.modelPattern);
-		this.hasExplicitModel = options.model !== undefined || this.#deferredPatterns.length > 0;
+		const savedModels = hasExistingSession
+			? getRestorableSessionModels(existingSession.models, sessionManager.getLastModelChangeRole())
+			: [];
+		const offline = restoreOfflineTranscriptModel(savedModels, inputs.modelRegistry);
+		this.#deferredPatterns = offline ? [] : deferredModelPatterns(options.modelPattern);
+		this.hasExplicitModel = !offline && (options.model !== undefined || this.#deferredPatterns.length > 0);
 		this.#matchPreferences = matchPreferences;
 		this.#defaultModelSpec = defaultModelSpec;
-		this.#model = options.model;
-		this.#sessionModelStrings =
-			!this.hasExplicitModel && hasExistingSession
-				? getRestorableSessionModels(existingSession.models, sessionManager.getLastModelChangeRole())
-				: [];
+		this.#model = offline?.model ?? options.model;
+		this.#restoredThinkingLevel = offline?.thinkingLevel;
+		this.#sessionModelStrings = offline || this.hasExplicitModel ? [] : savedModels;
 	}
 
 	/** The selected model, or undefined when nothing resolved. */

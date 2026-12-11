@@ -24,7 +24,7 @@ import type { Settings } from "../../config/settings";
 import type { ExtensionRunner, SessionBeforeSwitchResult } from "../../extensibility/extensions";
 import { AUTO_THINKING, type ConfiguredThinkingLevel, parseConfiguredThinkingLevel } from "../../thinking";
 import { didSessionMessagesChange } from "../provider-replay-projection";
-import { startingServiceTierByFamily } from "../startup-model";
+import { restoreOfflineTranscriptModel, startingServiceTierByFamily } from "../startup-model";
 import type { AdvisorRoster } from "./advisor-roster";
 import type { CheckpointRuntime, CheckpointSnapshot } from "./checkpoint-runtime";
 import type { NextTurnSnapshot } from "./next-turn-messages";
@@ -453,6 +453,13 @@ export class SessionSwitch {
 		previousSessionContext: SessionContext | undefined,
 	): Promise<void> {
 		const host = this.#host;
+		const sessionContext = this.#session.buildDisplaySessionContext();
+		const savedModels = getRestorableSessionModels(
+			sessionContext.models,
+			this.#session.sessionManager.getLastModelChangeRole(),
+		);
+		const offline = restoreOfflineTranscriptModel(savedModels, host.modelRegistry());
+
 		if (switchingToDifferentSession) {
 			host.providerSessions.freshId = undefined;
 			host.providerSessions.clearInheritedCacheKey("session-switch");
@@ -461,7 +468,6 @@ export class SessionSwitch {
 		host.providerSessions.sync();
 		host.memory.rekey();
 
-		const sessionContext = this.#session.buildDisplaySessionContext();
 		const didReloadConversationChange =
 			previousSessionContext !== undefined &&
 			didSessionMessagesChange(previousSessionContext.messages, sessionContext.messages);
@@ -475,6 +481,7 @@ export class SessionSwitch {
 			await extensionRunner.emit({ type: "session_switch", reason: "resume", previousSessionFile });
 		}
 
+		if (offline) this.#applyTranscriptModel(offline.model, switchingToDifferentSession);
 		this.#session.agent.replaceMessages(sessionContext.messages);
 		host.advisorRoster.resetSessionState();
 		host.todo.syncFromBranch();
@@ -488,7 +495,10 @@ export class SessionSwitch {
 			host.providerSessions.closeAll("session reload");
 		}
 
-		await this.#restoreTranscriptModel(sessionContext, switchingToDifferentSession);
+		if (!offline) {
+			const match = await this.#findRestorableTranscriptModel(savedModels);
+			if (match) this.#applyTranscriptModel(match, switchingToDifferentSession);
+		}
 		const closedTurnContext = this.#closeInterruptedTranscriptTurn();
 		this.#restoreTranscriptThinkingAndTier(closedTurnContext ?? sessionContext);
 
@@ -498,10 +508,7 @@ export class SessionSwitch {
 		}
 	}
 
-	/** Selects the newest model the transcript recorded that is still available, if any. */
-	async #restoreTranscriptModel(sessionContext: SessionContext, switchingToDifferentSession: boolean): Promise<void> {
-		const match = await this.#findRestorableTranscriptModel(sessionContext);
-		if (!match) return;
+	#applyTranscriptModel(match: Model, switchingToDifferentSession: boolean): void {
 		const currentModel = this.#session.model;
 		const shouldResetProviderState =
 			switchingToDifferentSession ||
@@ -522,11 +529,8 @@ export class SessionSwitch {
 	 * background refresh started at launch completes, and a switch inside that window would keep
 	 * the current model.
 	 */
-	async #findRestorableTranscriptModel(sessionContext: SessionContext): Promise<Model | undefined> {
-		const targets = getRestorableSessionModels(
-			sessionContext.models,
-			this.#session.sessionManager.getLastModelChangeRole(),
-		).flatMap(value => {
+	async #findRestorableTranscriptModel(savedModels: readonly string[]): Promise<Model | undefined> {
+		const targets = savedModels.flatMap(value => {
 			const slashIdx = value.indexOf("/");
 			return slashIdx > 0 ? [{ provider: value.slice(0, slashIdx), id: value.slice(slashIdx + 1) }] : [];
 		});
