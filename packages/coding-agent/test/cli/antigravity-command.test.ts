@@ -56,13 +56,14 @@ async function fixture(scenario: string, opts: FixtureOptions = {}) {
 		if (settingsText !== undefined) await Bun.write(settingsPath, settingsText);
 		const profileFlags: string[] = [];
 		if (opts.profile) {
-			const profileDir = (name: string) => path.join(home, "accounts", name, "antigravity-acp");
-			const selected = profileDir("agy-neon-01");
+			const accountsDir = path.join(home, "accounts");
+			const selected = path.join(accountsDir, "agy-neon-01", "antigravity-acp");
 			for (const name of ["agy-neon-01", "agy-neon-02", "agy-neon-03"]) {
 				const settings = name === "agy-neon-01" ? opts.profileSettings : undefined;
-				await Bun.write(path.join(profileDir(name), "settings.json"), JSON.stringify(
-					settings ?? { auth: { type: "oauth-personal" } },
-				));
+				await Bun.write(
+					path.join(accountsDir, name, "antigravity-acp", "settings.json"),
+					JSON.stringify(settings ?? { auth: { type: "oauth-personal" } }),
+				);
 			}
 			const fingerprint = createHash("sha256").update("agy-neon-01@fixture.invalid").digest("hex");
 			profileFlags.push("--profile-dir", selected, "--account-sha256", fingerprint);
