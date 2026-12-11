@@ -67,8 +67,11 @@ run_bwrap() {
 	for name in TERM TERM_PROGRAM TERM_PROGRAM_VERSION TMUX STY ZELLIJ CMUX_WORKSPACE_ID CMUX_SURFACE_ID; do
 		term_args+=(--unsetenv "$name")
 	done
+	local -a network_args=()
+	[[ "${VEYYON_SANDBOX_NO_NETWORK:-0}" == 1 ]] && network_args=(--unshare-net)
 	bwrap \
 		--unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup \
+		"${network_args[@]}" \
 		--die-with-parent --new-session \
 		--ro-bind /usr /usr --ro-bind /etc /etc \
 		--symlink usr/lib /lib --symlink usr/lib64 /lib64 --symlink usr/bin /bin --symlink usr/sbin /sbin \
