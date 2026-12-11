@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, utimesSync } from "node:fs";
 import * as path from "node:path";
 import { createInterface } from "node:readline";
 
@@ -63,10 +63,9 @@ for await (const line of createInterface({ input: process.stdin })) {
 					process.env.SSH_CONNECTION !== "not-a-real-ssh-connection" &&
 					process.env.AGY_ACP_FORCE_FILE_STORAGE === "1";
 				const signedInAs = scenario === "wrong-identity" || !isolated ? "wrong-account" : account;
-				appendFileSync(
-					path.join(logs, `acp-server-fixture-${process.pid}.log`),
-					`INFO OAuth: authenticated successfully as ${signedInAs}@fixture.invalid\n`,
-				);
+				const log = path.join(logs, `acp-server-fixture-${process.pid}.log`);
+				appendFileSync(log, `INFO OAuth: authenticated successfully as ${signedInAs}@fixture.invalid\n`);
+				if (scenario === "stale-identity") utimesSync(log, 0, 0);
 			}
 			reply({ sessionId: id, configOptions: [model] });
 			break;

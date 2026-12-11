@@ -36,6 +36,7 @@ interface FixtureOptions {
 	settings?: object;
 	profile?: boolean;
 	profileSettings?: object;
+	signedIn?: boolean;
 }
 
 async function fixture(scenario: string, opts: FixtureOptions = {}) {
@@ -66,6 +67,7 @@ async function fixture(scenario: string, opts: FixtureOptions = {}) {
 				);
 			}
 			const fingerprint = createHash("sha256").update("agy-neon-01@fixture.invalid").digest("hex");
+			if (opts.signedIn !== false) await Bun.write(path.join(selected, "antigravity-oauth-token"), "fixture");
 			profileFlags.push("--profile-dir", selected, "--account-sha256", fingerprint);
 		}
 		const settingsMtime = settingsText === undefined ? undefined : (await stat(settingsPath)).mtimeMs;
@@ -199,6 +201,7 @@ for (const [scenario, message, prompted] of [
 	["profile-quota", "session/prompt failed (ACP code 429)", true],
 	["model-not-applied", "did not confirm the requested model", false],
 	["wrong-identity", "did not confirm the pinned account", false],
+	["stale-identity", "did not confirm the pinned account", false],
 ] as const) {
 	posixIt(
 		`does not switch accounts when the selected profile reports ${scenario}`,
@@ -215,6 +218,27 @@ for (const [scenario, message, prompted] of [
 		30_000,
 	);
 }
+
+posixIt(
+	"rejects an unsigned profile before agy could fall back to a shared sign-in with the same identity",
+	async () => {
+		const result = await turn("normal", { profile: true, model: "gemini-4-neon", signedIn: false });
+		expect(result.code).toBe(1);
+		expect(result.stderr).toContain("sign-in required for the selected profile");
+		expect(result.trace).toBe("");
+	},
+	30_000,
+);
+
+posixIt(
+	"rejects the unpinned route without launching agy",
+	async () => {
+		const result = await turn("normal", { account: "standalone" });
+		expect(result.code).toBe(2);
+		expect(result.trace).toBe("");
+	},
+	30_000,
+);
 
 posixIt(
 	"checks billing on the selected profile before launching agy",
