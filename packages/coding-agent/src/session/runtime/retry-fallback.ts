@@ -341,6 +341,10 @@ export class RetryFallback {
 		if (!fallback || signal.aborted || fallback.pinned || this.#session.agent.state.isStreaming) return;
 		if (this.#revertPolicy() !== "cooldown-expiry") return;
 
+		const currentModel = this.#session.model;
+		// A transcript switch can leave a live fallback active after adopting offline history.
+		if (!currentModel || currentModel.provider === OMP_SIM_PROVIDER) return;
+
 		const {
 			originalSelector: originalSelectorRaw,
 			originalThinkingLevel,
@@ -351,9 +355,6 @@ export class RetryFallback {
 			this.clear();
 			return;
 		}
-
-		const currentModel = this.#session.model;
-		if (!currentModel) return;
 		const currentSelector = formatRetryFallbackSelector(currentModel, this.#session.thinkingLevel);
 		if (currentSelector === originalSelector.raw) {
 			if (!this.#isSuppressed(originalSelector)) {
@@ -365,7 +366,14 @@ export class RetryFallback {
 
 		const primaryModel = await this.#usableModel(originalSelector);
 		// Credential resolution can yield to an abort, a new turn, or an explicit model switch.
-		if (signal.aborted || this.#activeFallback !== fallback || this.#session.agent.state.isStreaming) return;
+		if (
+			signal.aborted ||
+			this.#activeFallback !== fallback ||
+			this.#session.model !== currentModel ||
+			this.#session.agent.state.isStreaming
+		) {
+			return;
+		}
 		if (!primaryModel) return;
 
 		const currentThinkingLevel = this.#session.configuredThinkingLevel();
