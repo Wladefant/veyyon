@@ -4,7 +4,7 @@
 
 ### Added
 
-- Run the official Antigravity CLI through `veyyon antigravity standalone` without changing Veyyon's models or sign-ins ([Refs #1421](https://github.com/Wladefant/veyyon/issues/1421)).
+- Run the official Antigravity CLI with the default sign-in or a pinned native profile. Veyyon checks the pinned account and model before it sends a prompt ([Refs #1421](https://github.com/Wladefant/veyyon/issues/1421)).
 
 ### Fixed
 

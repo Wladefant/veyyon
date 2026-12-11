@@ -6,7 +6,7 @@
   "features": {
     "standalone-antigravity-acp": {
       "name": "Standalone Antigravity ACP client",
-      "description": "Run a turn with Google's official CLI, using its standalone sign-in and no credit overages.",
+      "description": "Run a turn with Google's official CLI, using its default sign-in or a pinned native profile with no credit overages.",
       "entry_files": [
         "packages/coding-agent/src/commands/antigravity.ts",
         "packages/coding-agent/src/cli/antigravity-cli.ts"
@@ -15,7 +15,7 @@
       "owning_issue": "https://github.com/Wladefant/veyyon/issues/1421",
       "risk": "high",
       "components": ["coding-agent", "ACP"],
-      "cli_command": "veyyon antigravity standalone",
+      "cli_command": "veyyon antigravity",
       "docs": ["docs/handbook/src/reference/acp.md"]
     },
     "extension-relay-cdp-deadlines": {

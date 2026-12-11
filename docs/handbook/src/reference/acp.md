@@ -35,9 +35,19 @@ command in the workspace you want Antigravity to see. Confirm the active account
 before the first run. If it is signed out, sign in through `agy` or `agy acp --login` and
 rerun the Veyyon command. Veyyon never starts a sign-in or reads OAuth files.
 
-`standalone` selects the local Antigravity CLI sign-in. Veyyon profiles do not select
-Google accounts. T3 Code instances and arbitrary profile paths are not supported. The
-standalone CLI does not offer a supported way to verify access to those separate accounts.
+`standalone` uses the default local Antigravity sign-in. To select a different sign-in,
+use `profile` with an existing native Antigravity app-data directory, the SHA-256 of
+the trimmed, lowercase Google account address, and an exact model ID.
+
+```console
+$ veyyon antigravity profile "Explain the parser." --binary /absolute/path/to/agy \
+  --profile-dir /absolute/path/to/profile/antigravity-acp \
+  --account-sha256 <64-lowercase-hex-digits> --model gemini-pro-orchestrator-neon
+```
+
+The directory must contain the native personal OAuth settings. Veyyon checks the
+account reported by this agy process before it sends the prompt. It does not import
+credentials or accept a T3 Code account name.
 
 Use `--model gemini-4-hydrogen` to choose a model for this turn only. Use the ID from
 Antigravity's ACP options, not a Veyyon model name or an effort suffix from `agy models`.
