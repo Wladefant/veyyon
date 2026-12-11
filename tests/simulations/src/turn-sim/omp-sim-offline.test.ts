@@ -118,6 +118,8 @@ test("Neon reopens stored turns and sends their history back to the fixture", as
 	expect(requests).toHaveLength(2);
 	expect(requests[1]?.body).toMatchObject({
 		contents: [
+			// Gemini's wire format carries the session-state prelude as a user message.
+			{ role: "user", parts: [{ text: expect.stringMatching(/^<session-state>\n[\s\S]+\n<\/session-state>$/) }] },
 			{ role: "user", parts: [{ text: "First question." }] },
 			{ role: "model", parts: [{ text: "First answer." }] },
 			{ role: "user", parts: [{ text: "Second question." }] },

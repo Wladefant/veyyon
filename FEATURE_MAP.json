@@ -438,6 +438,31 @@
       "risk": "medium",
       "components": ["coding-agent", "eval"],
       "docs": ["docs/tools/eval.md"]
+    },
+    "omp-sim": {
+      "name": "Neon offline simulator",
+      "description": "Run Veyyon sessions and child roles against a loopback-only model fixture without live credentials or provider fallback.",
+      "entry_files": [
+        "packages/ai/src/omp-sim-config.ts",
+        "packages/ai/src/providers/omp-sim.ts",
+        "packages/ai/src/providers/register-builtins.ts",
+        "packages/ai/src/registry/omp-sim.ts",
+        "packages/ai/src/registry/registry.ts",
+        "packages/ai/src/stream.ts",
+        "packages/catalog/scripts/generate-models.ts",
+        "packages/catalog/src/models.json",
+        "packages/catalog/src/provider-models/descriptors.ts",
+        "packages/catalog/src/provider-models/omp-sim.ts",
+        "packages/coding-agent/src/config/model-registry.ts",
+        "packages/coding-agent/src/session/runtime/retry-fallback.ts"
+      ],
+      "tests": [
+        "packages/coding-agent/test/omp-sim-offline.test.ts",
+        "tests/simulations/src/turn-sim/omp-sim-offline.test.ts"
+      ],
+      "owning_issue": "https://github.com/Wladefant/veyyon/issues/1420",
+      "risk": "medium",
+      "components": ["ai", "catalog", "coding-agent"]
     }
   }
 }
