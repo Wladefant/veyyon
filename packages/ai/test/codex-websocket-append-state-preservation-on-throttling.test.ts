@@ -101,6 +101,7 @@ describe("codex websocket append state preservation on throttling", () => {
 
 	it.each([
 		["rate_limit_exceeded", false],
+		["turn_rate_limit_exceeded", false],
 		["slow_down", true],
 	] as const)(
 		"preserves append continuation when rejected with %s",

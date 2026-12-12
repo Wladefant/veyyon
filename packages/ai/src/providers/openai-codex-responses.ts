@@ -2373,6 +2373,7 @@ function isCodexStalePreviousResponseError(error: unknown): boolean {
 
 const CODEX_APPEND_PRESERVING_REJECTION_CODES: Record<string, true> = {
 	rate_limit_exceeded: true,
+	turn_rate_limit_exceeded: true,
 	slow_down: true,
 };
 
