@@ -176,7 +176,7 @@ describe("InteractiveMode loop auto-submit", () => {
 		vi.useFakeTimers();
 		mode.loopModeEnabled = true;
 		mode.loopPrompt = "captured loop body";
-		const pending = mode.startPendingSubmission({ text: "deferred loop body", customType: "loop" });
+		const pending = mode.startPendingSubmission({ text: "deferred loop body", loopContinuation: true });
 		const controller = new InputController(mode);
 		controller.setupKeyHandlers();
 		controller.setupEditorSubmitHandler();
