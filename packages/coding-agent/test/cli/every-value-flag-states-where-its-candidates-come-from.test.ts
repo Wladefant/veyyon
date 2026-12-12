@@ -44,6 +44,8 @@ const flagKinds: ReadonlyArray<readonly [string, string]> = [
  * Adding a flag here is a decision that tab completion offers nothing for it.
  */
 const FREE_TEXT_FLAGS = [
+	"antigravity --account-sha256",
+	"antigravity --model",
 	"auth-broker --bind",
 	"auth-broker --provider",
 	"auth-broker --via",
@@ -71,6 +73,7 @@ const FREE_TEXT_FLAGS = [
 	"grievances --tool",
 	"gui --endpoint",
 	"knowledge --profile",
+	"launch --account",
 	"launch --alias",
 	"launch --api-key",
 	"launch --max-time",
@@ -120,6 +123,14 @@ describe("every value flag states where its candidates come from", () => {
 
 		expect(kinds.get("launch --compaction-model")).toBe("models");
 		expect(kinds.get("launch --model")).toBe("models");
+	});
+
+	it("completes Antigravity paths without offering Veyyon models or account fingerprints", () => {
+		const kinds = new Map(flagKinds);
+		expect(kinds.get("antigravity --binary")).toBe("file");
+		expect(kinds.get("antigravity --profile-dir")).toBe("dir");
+		expect(kinds.get("antigravity --model")).toBe("value");
+		expect(kinds.get("antigravity --account-sha256")).toBe("value");
 	});
 
 	/** Anti-vacuity: the sweep read the real command table, root flags included. */

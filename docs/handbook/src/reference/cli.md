@@ -49,6 +49,7 @@ Unknown first tokens route to `launch` as a prompt:
 | `launch` | (default) | Interactive or prompted session |
 | `acp` | | Agent Client Protocol server mode |
 | `agents` | | Manage agent definitions |
+| `antigravity` | | Send one turn to the official Antigravity CLI ([ACP client](./acp.md#run-antigravity-from-veyyon)) |
 | `auth-broker` | | Shared auth broker (headless login) |
 | `auth-gateway` | | Auth gateway helper |
 | `bench/throughput` | | Throughput benchmark harness |

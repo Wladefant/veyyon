@@ -549,6 +549,17 @@ jobs:
             [[ "$version" == 'mdbook v0.5.2' ]] || { echo '::error::Unexpected mdBook version inside bwrap'; exit 1; }
             printf 'mdbook-version=%s\n' "$version" >> "$RECEIPT" || exit 1
           fi
+          stock_omp_test=packages/coding-agent/test/stock-omp-host-tool-catalog.test.ts
+          if grep -Fxq "$stock_omp_test" "$SHARD_FILE"; then
+            (
+              set -e
+              asset=.ovh-tools/bin/omp-19.4.11
+              curl -fsSL --max-time 90 https://github.com/can1357/oh-my-pi/releases/download/v19.4.11/omp-linux-x64 -o "$asset"
+              printf '%s  %s\n' '677e13a5741fbb7b5485799f90e2c5493d3aec9cc22ccb98bd8fe81cdac344e7' "$asset" | sha256sum --check
+              chmod 0500 "$asset"
+            )
+            (( $? == 0 )) || exit 1
+          fi
           if [[ "$FLEET_ADAPTER" == "true" ]]; then mkdir -p .ovh-tools/fleet-ci; fi
           if [[ "$FLEET_ADAPTER" == "true" && "${{ matrix.index }}" == "0" ]]; then
             unit_log="$GITHUB_WORKSPACE/.ovh-tools/fleet-ci/reducer-unit.log"
@@ -563,8 +574,10 @@ jobs:
             junit_args=()
             if [[ "$FLEET_ADAPTER" == "true" ]]; then junit_args=(--reporter=junit --reporter-outfile="$sandbox_root/.ovh-tools/fleet-ci/$(basename "$file").xml"); fi
             file_start="${EPOCHREALTIME/./}"
+            no_network=0
+            [[ "$file" != "$stock_omp_test" ]] || no_network=1
             # Bound a stuck file independently of the 12-minute shard wrapper.
-            if timeout --verbose --kill-after=5s 120s bash scripts/test-sandbox/run.sh --rung=bwrap /bin/sh -c 'export PATH="$1:$PATH"; shift; exec "$@"' _ "$runtime_bin" "$runtime_bin/bun" test --preload "$sandbox_root/packages/utils/test/helpers/real-data-tripwire.ts" --preload "$sandbox_root/packages/ai/test/helpers/provider-override-tripwire.ts" "$file" "${junit_args[@]}" 2>&1 | tee "$log"; then
+            if VEYYON_SANDBOX_NO_NETWORK="$no_network" timeout --verbose --kill-after=5s 120s bash scripts/test-sandbox/run.sh --rung=bwrap /bin/sh -c 'export PATH="$1:$PATH"; shift; exec "$@"' _ "$runtime_bin" "$runtime_bin/bun" test --preload "$sandbox_root/packages/utils/test/helpers/real-data-tripwire.ts" --preload "$sandbox_root/packages/ai/test/helpers/provider-override-tripwire.ts" "$file" "${junit_args[@]}" 2>&1 | tee "$log"; then
               pipeline_status=(0 0)
             else
               pipeline_status=("${PIPESTATUS[@]}")

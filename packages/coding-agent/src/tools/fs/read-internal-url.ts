@@ -49,7 +49,7 @@ export async function handleInternalUrl(
 		const hasQueryExtraction = queryParam !== null && queryParam !== "";
 		hasExtraction = hasPathExtraction || hasQueryExtraction;
 	}
-	if (scheme === "artifact" && !urlMeta.searchParams.has("view")) {
+	if (scheme === "artifact" && (!urlMeta.searchParams.has("view") || urlMeta.searchParams.has("byte"))) {
 		return readArtifactFile(ctx, urlMeta, parsedSel, signal);
 	}
 

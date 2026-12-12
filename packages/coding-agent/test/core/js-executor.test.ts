@@ -10,7 +10,7 @@ import { useIsolatedAgentDir } from "../helpers/isolated-agent-dir";
 import type { ToolSession } from "@veyyon/coding-agent/tools";
 import { TempDir } from "@veyyon/utils";
 import { type } from "arktype";
-import { BLOCKED_OUTPUT_RECORD, OVERSIZED_OUTPUT_RECORD, ProducerOutputGuard } from "../../src/secrets/producer-output";
+import { BLOCKED_OUTPUT_RECORD, ProducerOutputGuard } from "../../src/secrets/producer-output";
 useIsolatedAgentDir();
 
 // JS eval cold-starts a Bun worker; under --isolate + high CI concurrency that startup
@@ -559,14 +559,14 @@ describe("executeJs", () => {
 		expect(result.output).toContain("status: ready");
 		expect(result.output).not.toContain(credential);
 	});
-	it("preserves the size diagnosis for aggregate JSON with individually short leaves", async () => {
+	it("summarizes aggregate harmless JSON that exceeds the record cap in executeJs", async () => {
 		const result = await executeJs(
 			`return Array.from({ length: 1000 }, () => "x".repeat(70));`,
 			{ sessionId, session, sessionFile },
 		);
 
 		expect(result.exitCode).toBe(0);
-		expect(getJsonData(result)).toBe("[line over 65,536 chars, not scanned]");
+		expect(getJsonData(result)).toEqual(expect.stringContaining("chars total, rest not shown"));
 	});
 
 	it('rewrites static `import { x } from "pkg"` to dynamic import', async () => {
@@ -786,9 +786,11 @@ describe("ProducerOutputGuard finalization", () => {
 	});
 });
 describe("executeWithKernelBase JSON display safety", () => {
-	it("preserves the size diagnosis for aggregate JSON with individually short leaves", async () => {
+	it("summarizes aggregate harmless JSON that exceeds the record cap", async () => {
 		const result = await runKernelDisplay(Array.from({ length: 1000 }, () => "x".repeat(70)));
-		expect(result.displayOutputs).toEqual([{ type: "json", data: OVERSIZED_OUTPUT_RECORD }]);
+		expect(result.displayOutputs).toEqual([
+			{ type: "json", data: expect.stringContaining("chars total, rest not shown") },
+		]);
 	});
 
 	it("redacts credential-bearing JSON while preserving safe siblings", async () => {

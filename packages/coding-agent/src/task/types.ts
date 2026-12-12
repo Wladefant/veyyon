@@ -427,6 +427,8 @@ export interface AgentDefinition {
 	tools?: string[];
 	spawns?: string[] | "*";
 	model?: string[];
+	/** Exact ACP model ID for a one-turn Antigravity task, outside Veyyon's model registry. */
+	antigravityModel?: string;
 	thinkingLevel?: ConfiguredThinkingLevel;
 	output?: unknown;
 	blocking?: boolean;
@@ -477,6 +479,12 @@ export interface AgentProgress {
 	currentTool?: string;
 	currentToolArgs?: string;
 	currentToolStartMs?: number;
+	/**
+	 * Absolute ms by which the current bounded IRC wait must return, including transport slack. Set only
+	 * while such a wait runs; `Number.MAX_SAFE_INTEGER` marks an unbounded one. A parent `task` watch reads
+	 * it so a child's allowed wait is not cut short by the parent's no-progress window.
+	 */
+	currentToolDeadlineMs?: number;
 	recentTools: Array<{ tool: string; args: string; endMs: number }>;
 	recentOutput: string[];
 	toolCount: number;
@@ -653,6 +661,8 @@ export interface SalvageState {
 export interface TaskToolDetails {
 	projectAgentsDir: string | null;
 	results: SingleResult[];
+	/** Child IDs whose cancellation was requested but whose execution has not settled. */
+	pendingCancellations?: string[];
 	totalDurationMs: number;
 	/** Aggregated usage across all agents. */
 	usage?: Usage;

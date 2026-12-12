@@ -12,12 +12,18 @@
  * test/task/task-schema.test.ts.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { createHash } from "node:crypto";
+import { mkdir } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import * as path from "node:path";
 import { ThinkingLevel } from "@veyyon/agent-core";
 import { type AsyncJob, AsyncJobManager } from "@veyyon/coding-agent/async/job-manager";
 import { Settings } from "@veyyon/coding-agent/config/settings";
 import { AgentLifecycleManager } from "@veyyon/coding-agent/registry/agent-lifecycle";
-import { AgentRegistry } from "@veyyon/coding-agent/registry/agent-registry";
+import { AgentRegistry, mainAgentIdFor } from "@veyyon/coding-agent/registry/agent-registry";
 import { TaskTool } from "@veyyon/coding-agent/task";
+import { parseAgent } from "@veyyon/coding-agent/task/agents";
+import { runAntigravityTask } from "@veyyon/coding-agent/task/antigravity-executor";
 import * as discoveryModule from "@veyyon/coding-agent/task/discovery";
 import * as executorModule from "@veyyon/coding-agent/task/executor";
 import * as isolationRunner from "@veyyon/coding-agent/task/isolation-runner";
@@ -26,6 +32,7 @@ import * as ledger from "@veyyon/coding-agent/task/topic-replenishment";
 import type { AgentDefinition, SingleResult, TaskParams } from "@veyyon/coding-agent/task/types";
 import type { ToolSession } from "@veyyon/coding-agent/tools";
 import { TempDir } from "@veyyon/utils";
+import { useAntigravityFixture } from "../helpers/antigravity-stdio";
 import { useIsolatedAgentDir } from "../helpers/isolated-agent-dir";
 import { firstToolResultText } from "../helpers/tool-result-text";
 import { makeToolSession } from "../helpers/tool-session";
@@ -34,6 +41,7 @@ import { makeToolSession } from "../helpers/tool-session";
 // ACTIVE PROFILE's agent dir, so without this the suite creates them inside the
 // developer's real `~/.veyyon/profiles/<profile>/agent`.
 useIsolatedAgentDir();
+const prepareAntigravityFixture = useAntigravityFixture();
 
 const taskAgent: AgentDefinition = {
 	name: "task",
@@ -50,7 +58,7 @@ const reviewerAgent: AgentDefinition = {
 };
 function createSession(options: { manager?: AsyncJobManager; settings?: Record<string, unknown> }): ToolSession {
 	return makeToolSession({
-		cwd: "/tmp",
+		cwd: tmpdir(),
 		hasUI: false,
 		settings: Settings.isolated(options.settings ?? {}),
 		getSessionFile: () => null,
@@ -148,7 +156,7 @@ describe("task spawn routing", () => {
 		const spy = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("InheritedEffort"));
 		const tool = await TaskTool.create(
 			makeToolSession({
-				cwd: "/tmp",
+				cwd: tmpdir(),
 				getActiveThinkingLevel: () => ThinkingLevel.High,
 				settings: Settings.isolated({ "async.enabled": false }),
 				getSessionFile: () => null,
@@ -225,30 +233,16 @@ describe("task spawn routing", () => {
 	it("reports the resolved spawn identity before execution and again at completion", async () => {
 		using scratch = TempDir.createSync("task-spawn-native-identity-");
 		const ledgerPath = scratch.join("ledger.json");
-		await Bun.write(
-			ledgerPath,
-			JSON.stringify({
-				version: 2,
-				requests: {
-					"ticket-verifier": {
-						state: "review",
-						native_claim: {
-							version: 1,
-							state: "active",
-							worker_id: "VerifierSpawn",
-							run_id: "run-verifier",
-							task_handle: "agent://VerifierSpawn",
-							fence: { state: "review", stage: "review", epoch: 0, head: null },
-						},
-					},
-				},
-			}),
-		);
+		// The bridge has its own integration suite. Check its exact admission request
+		// and ordering without requiring a machine-local workflow backend.
+		const events: string[] = [];
+		const admission = vi.spyOn(ledger, "assertNativeDispatchAdmitted").mockImplementation(async () => {
+			events.push("admit");
+		});
 		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
 			agents: [taskAgent, reviewerAgent],
 			projectAgentsDir: null,
 		});
-		const events: string[] = [];
 		const starts: Array<{ agentId: string; agentName: string; ticketId?: string; runId?: string }> = [];
 		const completions: Array<{ agentId: string; agentName: string; ticketId?: string; runId?: string }> = [];
 		const runSpy = vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
@@ -276,9 +270,7 @@ describe("task spawn routing", () => {
 			}),
 		);
 
-		const previousWorkflowsDir = process.env.VEYYON_WORKFLOWS_DIR;
-		process.env.VEYYON_WORKFLOWS_DIR = scratch.join("no-worker-backend");
-		const spawn = tool.execute("tc-verifier-spawn", {
+		const result = await tool.execute("tc-verifier-spawn", {
 			agent: "reviewer",
 			name: "VerifierSpawn",
 			task: "Review this.",
@@ -287,17 +279,11 @@ describe("task spawn routing", () => {
 			ledgerPath,
 			nativeDispatchBound: true,
 		} as TaskParams);
-		const result = await spawn.finally(() => {
-			if (previousWorkflowsDir === undefined) {
-				delete process.env.VEYYON_WORKFLOWS_DIR;
-			} else {
-				process.env.VEYYON_WORKFLOWS_DIR = previousWorkflowsDir;
-			}
-		});
-
+		expect(admission).toHaveBeenCalledTimes(1);
+		expect(admission).toHaveBeenCalledWith("run-verifier", "agent://VerifierSpawn", ledgerPath, "ticket-verifier");
 		expect(result.details?.results[0]?.agent).toBe("reviewer");
 		expect(runSpy).toHaveBeenCalledTimes(1);
-		expect(events).toEqual(["start", "execute", "complete"]);
+		expect(events).toEqual(["admit", "start", "execute", "complete"]);
 		expect(starts).toEqual([
 			{
 				agentId: "VerifierSpawn",
@@ -331,7 +317,7 @@ describe("task spawn routing", () => {
 		});
 		const tool = await TaskTool.create(
 			makeToolSession({
-				cwd: "/tmp",
+				cwd: tmpdir(),
 				hasUI: false,
 				settings,
 				getSessionFile: () => null,
@@ -365,7 +351,7 @@ describe("task spawn routing", () => {
 		});
 		const tool = await TaskTool.create(
 			makeToolSession({
-				cwd: "/tmp",
+				cwd: tmpdir(),
 				hasUI: false,
 				settings,
 				getSessionFile: () => null,
@@ -427,6 +413,145 @@ describe("task spawn routing", () => {
 		expect(job!.resultText).toContain("history://Spawnling");
 		expect(runSpy).toHaveBeenCalledTimes(1);
 	});
+
+	for (const scenario of [
+		"disabled",
+		"off",
+		"overlay",
+		"overlay-binding",
+		"project",
+		"grants",
+		"unavailable",
+		"wrong-identity",
+		"profile-quota",
+		"selected-model",
+	] as const) {
+		it(`routes an Antigravity task safely: ${scenario}`, async () => {
+			using scratch = TempDir.createSync("task-agy-");
+			const cwd = scratch.join(scenario);
+			const trace = Bun.file(path.join(cwd, "trace.txt"));
+
+			await mkdir(cwd);
+			const binary = await prepareAntigravityFixture(scratch.path());
+			const directory = scratch.join("agy-neon-01", "antigravity-acp");
+			const accountSha256 = createHash("sha256").update("agy-neon-01@fixture.invalid").digest("hex");
+			await Bun.write(
+				path.join(directory, "settings.json"),
+				JSON.stringify({ auth: { type: "oauth-personal" }, useG1Credits: false }),
+			);
+			await Bun.write(path.join(directory, "antigravity-oauth-token"), "fixture");
+			const background = ["selected-model", "unavailable", "wrong-identity", "profile-quota"].includes(scenario);
+			const pin = scenario === "unavailable" ? "unlisted-model" : "gemini-4-hydrogen";
+			const role = parseAgent(
+				"agy-research.md",
+				`---\nname: agy-research\ndescription: One ACP turn\nantigravityModel: ${pin}\ntools: [read]\n---\nReturn findings.`,
+				scenario === "project" ? "project" : "user",
+			);
+			vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+				agents: [taskAgent, role],
+				projectAgentsDir: null,
+			});
+			const antigravityProfiles = { [role.name]: { directory, accountSha256 } };
+			await Bun.write(
+				scratch.join("config.yml"),
+				JSON.stringify({
+					async: { enabled: background },
+					agent: {
+						antigravityBinary: scenario === "off" || scenario === "overlay" ? undefined : binary,
+						antigravityProfiles: scenario === "overlay-binding" ? undefined : antigravityProfiles,
+						agents: { [role.name]: { enabled: scenario !== "disabled" } },
+					},
+				}),
+			);
+			const overlay = scratch.join("overlay.yml");
+			const useOverlay = scenario === "overlay" || scenario === "overlay-binding";
+			if (useOverlay)
+				await Bun.write(overlay, JSON.stringify({ agent: { antigravityBinary: binary, antigravityProfiles } }));
+			const settings = await Settings.loadReadOnly({
+				agentDir: scratch.path(),
+				cwd,
+				configFiles: useOverlay ? [overlay] : undefined,
+			});
+			const manager = background ? createManager() : undefined;
+			const grantRecord = vi.fn(async () => {});
+			const rootId = "agy-task-root";
+			const tool = await TaskTool.create(
+				makeToolSession({
+					cwd,
+					settings,
+					taskDepth: 0,
+					getSessionId: () => rootId,
+					getAgentId: () => mainAgentIdFor(rootId),
+					getSessionFile: () => scratch.join("parent.jsonl"),
+					getSessionSpawns: () => "*",
+					recordSubagentLaunchGrant: grantRecord,
+					asyncJobManager: manager,
+				}),
+			);
+			const result = await tool.execute("tc-agy", {
+				agent: role.name,
+				name: "AgyResearch",
+				task: "Explain the parser.",
+				...(scenario === "grants"
+					? { grants: { mergeRepos: ["example/repo"], dismissRepos: ["example/other"] } }
+					: {}),
+			});
+
+			if (!manager) {
+				const expected =
+					scenario === "disabled"
+						? 'Agent "agy-research" is disabled'
+						: scenario === "grants"
+							? "Antigravity tasks cannot receive repository grants."
+							: scenario === "project" || scenario === "overlay-binding"
+								? "Antigravity tasks require a user role"
+								: "Antigravity tasks are off.";
+				expect(result.isError).toBe(true);
+				expect(firstToolResultText(result)).toContain(expected);
+				expect(await trace.exists()).toBe(false);
+				expect(grantRecord).not.toHaveBeenCalled();
+				return;
+			}
+			const receipt = firstToolResultText(result);
+			expect(receipt).toContain("The result will be delivered when its turn ends.");
+			expect(receipt).not.toContain("`irc`");
+			const job = manager.getJob(result.details!.async!.jobId);
+			expect(job).toBeDefined();
+			await job!.promise;
+			const methods = (await trace.text()).trim().split("\n");
+			if (scenario === "wrong-identity" || scenario === "profile-quota") {
+				expect(job!.status).toBe("failed");
+				expect(job!.errorText).toContain(
+					scenario === "wrong-identity" ? "did not confirm the pinned account" : "ACP code 429",
+				);
+				expect(methods.filter(m => m === "spawn")).toHaveLength(1);
+				expect(methods.filter(m => m.startsWith("profile:"))).toEqual(["profile:agy-neon-01"]);
+				expect(methods.filter(m => m === "session/prompt")).toHaveLength(scenario === "wrong-identity" ? 0 : 1);
+				return;
+			}
+			if (scenario === "unavailable") {
+				expect(job!.status).toBe("failed");
+				expect(job!.errorText).toContain("Requested Antigravity model is unavailable.");
+				expect(methods).toEqual(["spawn", "profile:agy-neon-01", "initialize", "session/new", "session/close"]);
+				return;
+			}
+			expect(job!.status).toBe("completed");
+			expect(job!.resultText).toContain("gemini-4-hydrogen: Return findings.");
+			expect(job!.resultText).toContain("Explain the parser. denied");
+			expect(job!.resultText).not.toContain("is now idle");
+			expect(methods).toEqual([
+				"spawn",
+				"profile:agy-neon-01",
+				"initialize",
+				"session/new",
+				"session/set_config_option",
+				"session/prompt",
+				"response",
+				"session/close",
+			]);
+			expect(AgentRegistry.global().get("AgyResearch")).toBeUndefined();
+		}, 15_000);
+	}
 
 	it("tells the parent an isolated agent cannot be messaged or resumed", async () => {
 		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [taskAgent], projectAgentsDir: null });
@@ -753,7 +878,7 @@ describe("task spawn routing", () => {
 		const settings = Settings.isolated({ "agent.maxConcurrency": 4 });
 		const tool = await TaskTool.create(
 			makeToolSession({
-				cwd: "/tmp",
+				cwd: tmpdir(),
 				hasUI: false,
 				settings,
 				getSessionFile: () => null,
@@ -806,7 +931,7 @@ describe("task spawn routing", () => {
 		const settings = Settings.isolated({ "agent.maxConcurrency": 4 });
 		const tool = await TaskTool.create(
 			makeToolSession({
-				cwd: "/tmp",
+				cwd: tmpdir(),
 				hasUI: false,
 				settings,
 				getSessionFile: () => null,
@@ -840,4 +965,26 @@ describe("task spawn routing", () => {
 		gates.get("Fifth")!.resolve();
 		await Promise.all(jobs.map(job => job.promise));
 	});
+});
+
+it("does not claim a resolved model or readiness for an invalid native profile", async () => {
+	using scratch = TempDir.createSync("invalid-agy-profile-");
+	const phases: string[] = [];
+	const result = await runAntigravityTask({
+		binary: "unreachable",
+		cwd: scratch.path(),
+		artifactsDir: scratch.path(),
+		profile: { directory: scratch.path(), accountSha256: "invalid" },
+		id: "Probe",
+		index: 0,
+		agent: taskAgent,
+		model: "gemini-4-neon",
+		assignment: "Do not send",
+		maxRuntimeMs: 0,
+		onStartupPhase: phase => phases.push(phase),
+	});
+	expect(phases).toEqual(["open-transcript", "resolve-model"]);
+	expect(result.terminalOutcome).toBe("failed");
+	expect(result.resolvedModel).toBeUndefined();
+	expect(result.stderr).toContain("account fingerprint");
 });

@@ -31,10 +31,11 @@ Session aliases resolve against live owner-only terminal records, not offline qu
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `op` | `"send" \| "wait" \| "inbox" \| "list"` | Yes | Operation. |
-| `to` | `string` | `send` | Agent id, `"all"`, `"session:<id>"`, `"session:project=<cwd-leaf>"`, `"session:cwd=<absolute path>"` or `"session:all"`. Whitespace trimmed; self-send rejected. |
+| `op` | `"send" \| "wait" \| "inbox" \| "list" \| "cancel"` | Yes | Operation. |
+| `to` | `string` | `send` / `cancel` | Send to an agent, broadcast, or session notice address. Cancel takes the exact child agent ID. |
 | `message` | `string` | `send` | Message body. Empty-after-trim is rejected. |
 | `replyTo` | `string` | No | `send`: message id being answered. |
+| `messageId` | `string` | `cancel` | Message ID from a direct send. |
 | `await` | `boolean` | No | `send`: after delivery, block until the next message from that peer arrives (round-trip sugar). Invalid with `to: "all"`. |
 | `from` | `string` | No | `wait`: only accept a message from this agent id. |
 | `timeoutMs` | `number` | No | `wait` / `send await:true`: timeout in milliseconds; `0` waits indefinitely. Defaults to `irc.timeoutMs`. |
@@ -46,11 +47,13 @@ Session aliases resolve against live owner-only terminal records, not offline qu
   - `list`: `No other agents.` or `<n> peer(s):` bullets: `id [displayName · kind · status]` plus unread count, parent, and last-activity age; a footer notes that parked agents are revived automatically when messaged.
     A separate list shows the caller's own same-conversation detached children while they queue or start, and after a pre-ready failure or cancellation while the job is retained. These rows show the setup phase, registration, attachment, and whether IRC can route to the child. They do not add recipients to the live roster.
   - `send`: per-recipient delivery receipts (`injected` / `woken` / `revived` / `failed — <error>`); with `await: true`, the reply body or a clean no-reply timeout note.
+    A direct send reports its message ID when it reaches the bus, even if delivery is unconfirmed.
     A local send without `await` names any unconfirmed recipients after three seconds. Their delivery may still finish. Do not resend it.
     A parent can address a detached child by its allocated agent ID before the child joins IRC. If the child is queued, starting, or registered without a session, the send fails immediately, even with `await: true`. The message is not buffered. Check the receipt's `jobId` before trying again.
   - `wait`: the consumed message as `[<msgId>] <from>: <body>` (with a reply-to tag), or `No message within <duration>.`
   - `inbox`: `Inbox empty.` or `<n> message(s):` bullets.
-- `details: IrcDetails`: `{ op, from?, to?, receipts?, waited?, inbox?, peers? }`. `waited` is `null` when a wait timed out; `receipts` carry `{ to, outcome, error? }`.
+  - `cancel`: confirmation after the child syncs the cancellation to its journal, or an error.
+- `details: IrcDetails`: `{ op, from?, to?, messageId?, receipts?, waited?, inbox?, peers? }`. `waited` is `null` when a wait timed out; `receipts` carry `{ to, outcome, error? }`.
   Startup refusals also carry a `code` (`queued_not_yet_on_irc`, `starting_not_yet_on_irc`, `registered_no_live_session`, `recipient_cancelled`, or `recipient_job_failed`), `jobId`, and explicit `accepted: false`, `retained: false`, and `delivered: false` flags. Cancelled and failed jobs are identifiable only while the job manager retains them. Broadcasts do not include unregistered jobs.
   Detached child rows are in `details.startingChildren`. If known, a startup refusal also includes `phase` and a terminal reason.
 
@@ -77,6 +80,7 @@ Session aliases resolve against live owner-only terminal records, not offline qu
 - `send` + `await: true`: round-trip convenience: send, then wait for the next message from that peer. Marks the send `expectsReply`, enabling the busy-recipient auto-reply path when async execution is disabled.
 - `wait`: block for an incoming message, optionally filtered by sender.
 - `inbox`: non-blocking drain or peek.
+- `cancel`: the verified direct parent withdraws one queued message before the child claims it for a turn. This does not wake or stop the child. The child needs a live session. Unknown or foreign IDs, legacy phases without a queue marker, live steering, and native completions cannot be cancelled.
 
 ## Side Effects
 - Session state
@@ -87,6 +91,7 @@ Session aliases resolve against live owner-only terminal records, not offline qu
   - IRC events render as transcript cards in the TUI. The agent dashboard shows per-agent unread counts on the Live roster, and its Comms view streams every message as it is sent.
 - Background work / cancellation
   - A local send without `await` limits its receipt wait to three seconds. Cancelling that wait does not cancel delivery. `wait` and `await: true` can wait for a reply.
+  - To withdraw a queued phase, call `cancel` separately. If cancellation cannot confirm a disk sync, retry the same cancellation by ID.
 - Network
   - No IRC server connection. Woken recipients make their own model-provider calls as part of their turn.
 - Filesystem

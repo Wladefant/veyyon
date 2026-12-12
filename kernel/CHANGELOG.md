@@ -4,6 +4,31 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Treat a missing session journal as empty with no malformed launch receipts, matching the other session readers.
+
+## [1.12.8] - 2026-12-05
+
+### Fixed
+
+- Let existing sessions resume with byte-identical copies of launch grant receipts while still refusing conflicting receipts ([Refs #1389](https://github.com/Wladefant/veyyon/issues/1389)).
+
+## [1.12.7] - 2026-12-04
+
+### Fixed
+
+- Stop reporting a disk error when an IRC message arrives while the recipient's first journal write is waiting for its lock ([Refs #1173](https://github.com/Wladefant/veyyon/issues/1173)).
+- Save session entries that arrive while a subagent launch grant is syncing before acknowledging the grant ([Refs #1402](https://github.com/Wladefant/veyyon/issues/1402)).
+- Avoid rewriting the session journal twice when an append queues recovery before `ensureOnDisk()` ([Refs #1397](https://github.com/Wladefant/veyyon/issues/1397)).
+
+## [1.12.6] - 2026-12-03
+
+### Fixed
+
+- Keep each subagent launch grant receipt in the root journal only once when a staged rewrite retains entries written before the grant ([Refs #1232](https://github.com/Wladefant/veyyon/issues/1232)).
+- Track the highest reserved artifact ID in a sequence file while keeping per-ID markers for compatibility with older writers ([Refs #1057](https://github.com/Wladefant/veyyon/issues/1057)).
+
 ## [1.12.5] - 2026-12-03
 
 ### Fixed

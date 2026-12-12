@@ -4,6 +4,52 @@
 
 ## [Unreleased]
 
+### Added
+
+- Run the official Antigravity CLI with a pinned native profile. Veyyon checks for a fresh account receipt and confirms the model before sending a prompt ([Refs #1421](https://github.com/Wladefant/veyyon/issues/1421)).
+- Opt in to Antigravity task roles that pin one native profile and model and return a background job result ([Refs #1421](https://github.com/Wladefant/veyyon/issues/1421)).
+
+### Fixed
+
+- Allow one provider overflow recovery while routine auto-compaction is paused ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).
+- Identify the task request-budget warning as an automated Veyyon notice ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).
+- Treat a missing session journal as empty with no malformed launch receipts, matching the other session readers.
+
+## [1.12.8] - 2026-12-05
+
+### Fixed
+
+- Let existing sessions resume with byte-identical copies of launch grant receipts while still refusing conflicting receipts ([Refs #1389](https://github.com/Wladefant/veyyon/issues/1389)).
+
+## [1.12.7] - 2026-12-04
+
+### Added
+
+- Let the SDK opt a fresh session into the context-compaction benchmark without changing the default behavior ([#1235](https://github.com/Wladefant/veyyon/issues/1235)).
+- Add an opt-in experiment that restarts provider context with a tool-free recap and emits numeric usage receipts ([#1235](https://github.com/Wladefant/veyyon/issues/1235)).
+
+### Fixed
+
+- Show bounded summaries for harmless oversized JSON in streamed and complete tool output, including standalone JSON strings ([Refs #1386](https://github.com/Wladefant/veyyon/issues/1386)).
+- Let a parent cancel one queued IRC message by ID before its child claims it for a turn, without waking or stopping the child ([Refs #1134](https://github.com/Wladefant/veyyon/issues/1134)).
+- Report a stalled same-process session journal instead of leaving a flush waiting indefinitely ([Refs #1399](https://github.com/Wladefant/veyyon/issues/1399)).
+- Report a clear error without local file paths when ACP cannot verify duplicate stored session IDs during load or fork ([Refs #901](https://github.com/Wladefant/veyyon/issues/901)).
+- Refuse to resume an ACP session when two transcripts in the requested working directory share its ID ([Refs #1405](https://github.com/Wladefant/veyyon/issues/1405)).
+- Show cancellation as pending while an inline child finishes active tool work. Keep its slot until it is safe to start a replacement ([#1410](https://github.com/Wladefant/veyyon/pull/1410)).
+- Stop reporting a disk error when an IRC message arrives while the recipient's first journal write is waiting for its lock ([Refs #1173](https://github.com/Wladefant/veyyon/issues/1173)).
+- Save session entries that arrive while a subagent launch grant is syncing before acknowledging the grant ([Refs #1402](https://github.com/Wladefant/veyyon/issues/1402)).
+- Avoid rewriting the session journal twice when an append queues recovery before `ensureOnDisk()` ([Refs #1397](https://github.com/Wladefant/veyyon/issues/1397)).
+
+## [1.12.6] - 2026-12-03
+
+### Fixed
+
+- Keep just one launch grant receipt per child when Veyyon rewrites the parent session journal ([#1380](https://github.com/Wladefant/veyyon/pull/1380)).
+- Honor IRC wait deadlines up to the parent lane's configured limit. Keep the overall run limit active ([Refs #1330](https://github.com/Wladefant/veyyon/issues/1330)).
+- Keep a parent `task` alive while its child waits on an IRC wait, up to the child's own deadline. The overall run limit still applies ([Refs #1330](https://github.com/Wladefant/veyyon/issues/1330)).
+- Keep each subagent launch grant receipt in the root journal only once when a staged rewrite retains entries written before the grant ([Refs #1232](https://github.com/Wladefant/veyyon/issues/1232)).
+- Track the highest reserved artifact ID in a sequence file while keeping per-ID markers for compatibility with older writers ([Refs #1057](https://github.com/Wladefant/veyyon/issues/1057)).
+
 ## [1.12.5] - 2026-12-03
 
 ### Added

@@ -34,6 +34,11 @@ export const commands: CommandEntry[] = [
 		summary: { description: "Run Veyyon as an ACP (Agent Client Protocol) server over stdio" },
 	},
 	{
+		name: "antigravity",
+		load: () => import("./commands/antigravity").then(m => m.default),
+		summary: { description: "Run a turn with Google's official Antigravity CLI over ACP" },
+	},
+	{
 		name: "auth-broker",
 		load: () => import("./commands/auth-broker").then(m => m.default),
 		summary: { description: "Manage the veyyon auth-broker (credential vault)" },

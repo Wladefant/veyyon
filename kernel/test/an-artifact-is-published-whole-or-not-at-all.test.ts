@@ -38,10 +38,10 @@ describe("artifact publication is whole-or-nothing", () => {
 		for (const dir of dirs.splice(0)) await removeWithRetries(dir);
 	});
 
-	/** Directory entries other than the exact hidden id reservations, which outlive a failed save on purpose. */
+	/** Ignore the expected reservation records, but not any stray staging files. */
 	async function listPublished(dir: string, reservedIds: (string | number)[] = []): Promise<string[]> {
 		const expectedReservations = new Set(reservedIds.map(id => `.artifact-id-${id}`));
-		return (await fs.readdir(dir)).filter(name => !expectedReservations.has(name));
+		return (await fs.readdir(dir)).filter(name => name !== ".artifact-sequence" && !expectedReservations.has(name));
 	}
 
 	/** Model a short write faithfully: partial bytes land, and the count reports short. */
@@ -65,8 +65,8 @@ describe("artifact publication is whole-or-nothing", () => {
 
 		// Neither the artifact nor a leftover staging sibling may survive, or the
 		// directory scan resolves a truncated payload as a finished result.
-		// Exactly the reservation directory survived.
-		expect(await fs.readdir(dir)).toEqual([`.artifact-id-${id}`]);
+		// The reservation survives, but no payload or staging file does.
+		expect((await fs.readdir(dir)).sort()).toEqual([`.artifact-id-${id}`, ".artifact-sequence"].sort());
 		expect(await listPublished(dir, [id])).toEqual([]);
 		expect(await manager.getPath(id)).toBeNull();
 		expect(await manager.exists(id)).toBe(false);
@@ -100,9 +100,42 @@ describe("artifact publication is whole-or-nothing", () => {
 		const resolved = await manager.getPath(id);
 		expect(resolved).not.toBeNull();
 		expect(await Bun.file(resolved as string).text()).toBe(body);
-		// Exactly the artifact and the reservation directory, with no staging sibling left next to it.
-		expect((await fs.readdir(dir)).sort()).toEqual([`.artifact-id-${id}`, path.basename(resolved as string)].sort());
+		expect((await fs.readdir(dir)).sort()).toEqual(
+			[`.artifact-id-${id}`, ".artifact-sequence", path.basename(resolved as string)].sort(),
+		);
 		expect(await listPublished(dir, [id])).toEqual([path.basename(resolved as string)]);
+	});
+
+	it.each([undefined, "invalid", "2"])("reseeds a missing, invalid, or rolled-back sequence (%s)", async sequence => {
+		const dir = await freshDir();
+		const sequencePath = path.join(dir, ".artifact-sequence");
+		await fs.writeFile(path.join(dir, "7.task.log"), "earlier artifact");
+		await fs.mkdir(path.join(dir, ".artifact-id-10"));
+		if (sequence !== undefined) await fs.writeFile(sequencePath, sequence);
+
+		expect(new ArtifactManager(dir).allocateId()).toBe(11);
+		expect(await fs.readFile(sequencePath, "utf8")).toBe("12");
+		expect(await fs.readFile(path.join(dir, "7.task.log"), "utf8")).toBe("earlier artifact");
+		expect((await fs.stat(path.join(dir, ".artifact-id-10"))).isDirectory()).toBe(true);
+	});
+
+	it("keeps the legacy mkdir fence when writers allocate in either order", async () => {
+		const dir = await freshDir();
+		const manager = new ArtifactManager(dir);
+		const pending = await manager.allocatePath("task");
+		const marker = (id: number) => path.join(dir, `.artifact-id-${id}`);
+
+		// A legacy writer already pointed at this number can only claim it with mkdir.
+		await expect(fs.mkdir(marker(Number(pending.id)))).rejects.toMatchObject({ code: "EEXIST" });
+		const legacyId = Number(pending.id) + 1;
+		await fs.mkdir(marker(legacyId));
+		await fs.writeFile(path.join(dir, `${legacyId}.task.log`), "legacy payload");
+
+		const currentId = await manager.save("current payload", "task");
+		expect(currentId).toBe(String(legacyId + 1));
+		expect(await fs.readFile(path.join(dir, `${legacyId}.task.log`), "utf8")).toBe("legacy payload");
+		expect(await fs.readFile(path.join(dir, `${currentId}.task.log`), "utf8")).toBe("current payload");
+		expect(await fs.readFile(path.join(dir, ".artifact-sequence"), "utf8")).toBe(String(legacyId + 2));
 	});
 
 	it("assigns the next id past whatever the directory already holds", async () => {
@@ -114,7 +147,9 @@ describe("artifact publication is whole-or-nothing", () => {
 
 		expect(id).toBe("8");
 		expect((await manager.listFiles()).sort()).toEqual(["7.task.log", "8.task.log"]);
-		expect((await fs.readdir(dir)).sort()).toEqual([`.artifact-id-${id}`, "7.task.log", "8.task.log"].sort());
+		expect((await fs.readdir(dir)).sort()).toEqual(
+			[`.artifact-id-${id}`, ".artifact-sequence", "7.task.log", "8.task.log"].sort(),
+		);
 		expect((await listPublished(dir, [id])).sort()).toEqual(["7.task.log", "8.task.log"]);
 	});
 
@@ -184,7 +219,7 @@ describe("artifact publication is whole-or-nothing", () => {
 
 			expect(await fs.readdir(artifactsDir)).toEqual([]);
 			expect(manager.allocateId()).toBe(0);
-			expect(await fs.readdir(artifactsDir)).toEqual([".artifact-id-0"]);
+			expect((await fs.readdir(artifactsDir)).sort()).toEqual([".artifact-id-0", ".artifact-sequence"]);
 		},
 	);
 
@@ -223,8 +258,7 @@ describe("artifact publication is whole-or-nothing", () => {
 			expect(await fs.readFile(path.join(artifactsDir, "0.task.log"), "utf8")).toBe(
 				"SYNTHETIC RETRY ARTIFACT",
 			);
-			expect((await fs.readdir(artifactsDir)).sort()).toEqual([".artifact-id-0", "0.task.log"]);
+			expect((await fs.readdir(artifactsDir)).sort()).toEqual([".artifact-id-0", ".artifact-sequence", "0.task.log"]);
 		},
 	);
-
 });

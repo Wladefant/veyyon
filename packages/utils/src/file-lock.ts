@@ -41,6 +41,20 @@ const DEFAULT_OPTIONS: FilesystemLockOptions = {
 	retryDelayMs: 100,
 };
 
+function queueWaitBudget({ retries, retryDelayMs }: FilesystemLockOptions): number {
+	return retries * Math.max(retryDelayMs, 1);
+}
+
+export const DEFAULT_FILE_LOCK_QUEUE_WAIT_MS = queueWaitBudget(DEFAULT_OPTIONS);
+
+/** A same-process lock queue made no progress within its wait budget. */
+export class FileLockQueueTimeoutError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "FileLockQueueTimeoutError";
+	}
+}
+
 /** Maximum time an interrupted legacy creator gets to publish its owner record. */
 const OWNER_INFO_GRACE_MS = 1_000;
 const MAX_OWNER_INFO_BYTES = 4_096;
@@ -1622,7 +1636,11 @@ function startFencedRelease(
 	};
 }
 
-function stalledQueueError(filePath: string, turn: ActiveTurn | undefined, budgetMs: number): Error {
+function stalledQueueError(
+	filePath: string,
+	turn: ActiveTurn | undefined,
+	budgetMs: number,
+): FileLockQueueTimeoutError {
 	const lock = escapeTerminalText(filePath);
 	const owner = escapeTerminalText(turn?.context?.owner ?? "(unknown)");
 	const site = escapeTerminalText(turn?.context?.site ?? "(unspecified)");
@@ -1656,14 +1674,18 @@ function stalledQueueError(filePath: string, turn: ActiveTurn | undefined, budge
 				: {}),
 		});
 	}
-	return new Error(message);
+	return new FileLockQueueTimeoutError(message);
 }
 
 /**
  * Wait for `previous` to finish. Fails only when the queue makes no progress for `budgetMs`, so a
  * long burst still drains while a holder that never releases cannot stall its successors forever.
  */
-async function waitForTurn(queue: TurnQueue, previous: Promise<void>, budgetMs: number): Promise<boolean> {
+export async function waitForFileLockQueueTurn(
+	queue: Pick<TurnQueue, "progress">,
+	previous: Promise<void>,
+	budgetMs: number,
+): Promise<boolean> {
 	const ready = previous.then(() => "ready" as const);
 	for (;;) {
 		const { promise: expired, resolve: expire } = Promise.withResolvers<"expired">();
@@ -1704,8 +1726,8 @@ async function acquireLock(filePath: string, options: FileLockOptions = {}): Pro
 		if (turnQueue.tail === tail && inProcessTurns.get(lockPath) === turnQueue) inProcessTurns.delete(lockPath);
 	});
 	try {
-		const budgetMs = options.queueWaitMs ?? opts.retries * Math.max(opts.retryDelayMs, 1);
-		if (!(await waitForTurn(turnQueue, previous, budgetMs))) {
+		const budgetMs = options.queueWaitMs ?? queueWaitBudget(opts);
+		if (!(await waitForFileLockQueueTurn(turnQueue, previous, budgetMs))) {
 			throw stalledQueueError(filePath, turnQueue.active, budgetMs);
 		}
 		const turn: ActiveTurn = {

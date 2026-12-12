@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { readAutoUpdateState } from "@veyyon/coding-agent/cli/auto-update-state";
 import * as updateCli from "@veyyon/coding-agent/cli/update-cli";
 import { removeWithRetries } from "@veyyon/utils";
-import { releaseRedirect, releaseTagUrl } from "./helpers/release-redirect";
+import { LATEST_RELEASE_URL, releaseRedirect, releaseTagUrl } from "./helpers/release-redirect";
 
 /**
  * UPD-11: when the release source is unreachable, veyyon must say so.
@@ -65,7 +65,7 @@ describe("an unreachable release source fails loudly and never answers from stal
 			// The message has to carry the URL: the first question anyone asks is whether
 			// it is the network, the proxy, or the wrong endpoint being queried.
 			await expect(updateCli.getLatestRelease(1000)).rejects.toThrow(
-				/github\.com\/santhreal\/veyyon\/releases\/latest: HTTP 500 Internal Server Error/,
+				`${LATEST_RELEASE_URL}: HTTP 500 Internal Server Error`,
 			);
 		});
 

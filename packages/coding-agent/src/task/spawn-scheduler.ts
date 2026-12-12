@@ -88,6 +88,7 @@ function observeInlineQueue(call: SpawnCall, unfinished: number): InlineQueueObs
 interface MergedInlinePayloads {
 	contentParts: string[];
 	results: SingleResult[];
+	pendingCancellations?: string[];
 	usage?: Usage;
 	outputPaths?: string[];
 	projectAgentsDir: string | null;
@@ -108,6 +109,7 @@ interface ScheduledSpawn {
 	index: number;
 	/** The agent type declares `blocking: true`, so the spawn runs inline and the parent waits on it. */
 	blocking: boolean;
+	antigravity: boolean;
 	progress: AgentProgress;
 }
 
@@ -115,6 +117,7 @@ interface ScheduledSpawn {
 interface StartedJob {
 	agentId: string;
 	jobId: string;
+	antigravity: boolean;
 }
 
 /** The jobs a call started and the spawns that could not be scheduled, each as `<agent id>: <reason>`. */
@@ -186,6 +189,7 @@ function mergeInlinePayloads(
 	payloads: (AgentToolResult<TaskToolDetails> | undefined)[],
 ): MergedInlinePayloads {
 	const results: SingleResult[] = [];
+	let pendingCancellations: string[] | undefined;
 	const contentParts: string[] = [];
 	const outputPaths: string[] = [];
 	const usageTotals = emptyUsage();
@@ -202,12 +206,17 @@ function mergeInlinePayloads(
 			continue;
 		}
 		projectAgentsDir ??= payload.details?.projectAgentsDir ?? null;
+		const pending = payload.details?.pendingCancellations;
+		if (pending?.length) {
+			pendingCancellations ??= [];
+			pendingCancellations.push(...pending);
+		}
 		const spawnResults = payload.details?.results;
 		// The batch summary classifies child outcomes, including cancellation. A refusal
 		// has no child results to classify, so preserve its error flag separately.
 		if (payload.isError === true && !spawnResults?.length) hasError = true;
 		const text = payload.content.find(part => part.type === "text")?.text;
-		if (text) contentParts.push(text);
+		if (text && !pending?.length) contentParts.push(text);
 		if (spawnResults) {
 			hasUsage = appendSpawnResults(results, usageTotals, outputPaths, spawnResults, index) || hasUsage;
 		}
@@ -215,6 +224,7 @@ function mergeInlinePayloads(
 	return {
 		contentParts,
 		results,
+		pendingCancellations,
 		usage: hasUsage ? usageTotals : undefined,
 		outputPaths: outputPaths.length > 0 ? outputPaths : undefined,
 		projectAgentsDir,
@@ -246,6 +256,10 @@ function appendSpawnResults(
 	return hasUsage;
 }
 
+function describePendingCancellation(ids: readonly string[]): string {
+	return `Cancellation pending for ${ids.join(", ")}. Wait for settlement before starting a successor.`;
+}
+
 /** An inline batch's headline and whether it failed. A cancelled child is not a failure: see `AgentBatchSummary.isError`. */
 interface InlineSummary {
 	headline: string | undefined;
@@ -261,7 +275,10 @@ interface InlineSummary {
 function summarizeInline(merged: MergedInlinePayloads): InlineSummary {
 	const summary = summarizeAgentBatch(merged.results);
 	summary.cancelled += merged.cancelledBeforeStart;
-	return { headline: describeAgentBatch(summary), isError: summary.isError || merged.hasError };
+	const pending = merged.pendingCancellations;
+	const settled = describeAgentBatch(summary);
+	const headline = pending ? [describePendingCancellation(pending), settled].filter(Boolean).join(" ") : settled;
+	return { headline, isError: summary.isError || merged.hasError };
 }
 
 /** Copy a finished job's result onto its progress row. Returns whether the spawn failed. */
@@ -293,6 +310,7 @@ function settleInlineProgress(
 		const spawn = inline[position];
 		const result = merged.results.find(r => r.id === spawn.agentId);
 		if (!result) {
+			if (payloads[position]?.details?.pendingCancellations?.length) continue;
 			spawn.progress.status = payloads[position] ? "failed" : "aborted";
 			continue;
 		}
@@ -321,13 +339,15 @@ function followUpHint(agentId: string, aborted: boolean, ircEnabled: boolean, is
 
 /** How the parent follows the jobs a call started. */
 function coordinationHint(started: StartedJob[], ircEnabled: boolean): string {
-	if (started.length === 1) {
+	const native = started.filter(job => !job.antigravity);
+	ircEnabled &&= native.length > 0;
+	if (started.length === 1 || (ircEnabled && native.length === 1)) {
 		return ircEnabled
-			? `DM \`${started[0].agentId}\` via \`irc\` to coordinate while it runs; use \`job\` only to inspect (\`list\`), wait (\`poll\`), or cancel a stuck task.`
+			? `DM \`${native[0].agentId}\` via \`irc\` to coordinate while it runs; use \`job\` only to inspect (\`list\`), wait (\`poll\`), or cancel a stuck task.`
 			: `Use \`job\` to inspect (\`list\`), wait (\`poll\`), or cancel a stuck task.`;
 	}
 	return ircEnabled
-		? `DM these ids via \`irc\` to coordinate while they run; use \`job\` only to inspect (\`list\`), wait (\`poll\`), or cancel a stuck task.`
+		? `DM ${native.length === started.length ? "these ids" : native.map(job => `\`${job.agentId}\``).join(", ")} via \`irc\` to coordinate while they run; use \`job\` only to inspect (\`list\`), wait (\`poll\`), or cancel a stuck task.`
 		: `Use \`job\` to inspect (\`list\`), wait (\`poll\`), or cancel a stuck task by id.`;
 }
 
@@ -373,6 +393,7 @@ class BackgroundBatch {
 		return {
 			projectAgentsDir: inline?.projectAgentsDir ?? null,
 			results: inline ? inline.results.slice() : [],
+			pendingCancellations: inline?.pendingCancellations,
 			totalDurationMs: Date.now() - this.#startedAt,
 			usage: inline?.usage,
 			outputPaths: inline?.outputPaths,
@@ -409,13 +430,14 @@ function reportStartedJobs(
 ): AgentToolResult<TaskToolDetails> {
 	const { started, failures } = start;
 	const hint = coordinationHint(started, ircEnabled);
+	const hasAntigravity = started.some(job => job.antigravity);
 	if (batch.spawns.length === 1) {
 		const { agentId, jobId } = started[0];
 		call.onUpdate?.({
 			content: [{ type: "text", text: `Spawned agent \`${agentId}\`...` }],
 			details: batch.details(),
 		});
-		const text = `Spawned agent \`${agentId}\` (job \`${jobId}\`). The result will be delivered when it yields. ${hint}`;
+		const text = `Spawned agent \`${agentId}\` (job \`${jobId}\`). The result will be delivered when ${hasAntigravity ? "its turn ends" : "it yields"}. ${hint}`;
 		return { content: [{ type: "text", text }], details: batch.details() };
 	}
 	const agentLabel = Array.from(new Set(batch.jobs.map(spawn => spawn.progress.agent))).join(", ");
@@ -427,7 +449,7 @@ function reportStartedJobs(
 		content: [
 			{
 				type: "text",
-				text: `Spawned ${started.length} background agents using ${agentLabel}.${scheduleFailureSummary(failures)} Each result will be delivered when that agent yields.\n${jobListing(started)}\n${hint}`,
+				text: `Spawned ${started.length} background agents using ${agentLabel}.${scheduleFailureSummary(failures)} Each result will be delivered when ${hasAntigravity ? "that job ends" : "that agent yields"}.\n${jobListing(started)}\n${hint}`,
 			},
 		],
 		// A partial spawn is a failure of the call the parent made, even though the survivors still run.
@@ -519,6 +541,7 @@ export class SpawnScheduler {
 			details: {
 				projectAgentsDir: merged.projectAgentsDir,
 				results: merged.results,
+				pendingCancellations: merged.pendingCancellations,
 				totalDurationMs: Date.now() - startTime,
 				usage: merged.usage,
 				outputPaths: merged.outputPaths,
@@ -578,27 +601,58 @@ export class SpawnScheduler {
 					reportQueue(1, 0);
 				}
 			: undefined;
+		const semaphore = this.#semaphore();
 		try {
 			try {
-				await this.#semaphore().acquire(request.signal, request.params.priority, onQueued);
+				await semaphore.acquire(request.signal, request.params.priority, onQueued);
 			} catch (error) {
 				logPermitWait(request.toolCallId, request.index, false, "cancelled", performance.now() - invokedAt);
 				throw error;
 			}
 			const acquiredAt = performance.now();
-			try {
-				logPermitWait(request.toolCallId, request.index, false, "admitted", acquiredAt - invokedAt);
-				if (queued) {
-					queued = false;
-					reportQueue?.(-1, 0);
+			// A receipt can release the top-level caller, but must not end a tool call inside
+			// a child: its ancestor's cancellation fence waits for that tool call to settle.
+			const pending =
+				(this.#session.taskDepth ?? 0) === 0
+					? Promise.withResolvers<AgentToolResult<TaskToolDetails>>()
+					: undefined;
+			let receiptReturned = false;
+			const run = (async () => {
+				try {
+					logPermitWait(request.toolCallId, request.index, false, "admitted", acquiredAt - invokedAt);
+					if (queued) {
+						queued = false;
+						reportQueue?.(-1, 0);
+					}
+					return await runSpawn(this.#session, this.#parentApprovalBypassed, {
+						...request,
+						launchTiming: { invokedAt, acquiredAt },
+						onUpdate: request.onUpdate
+							? update => {
+									if (!receiptReturned) request.onUpdate?.(update);
+								}
+							: undefined,
+						onCancellationPending: id => {
+							if (!pending) return;
+							receiptReturned = true;
+							pending.resolve({
+								content: [{ type: "text", text: describePendingCancellation([id]) }],
+								details: {
+									projectAgentsDir: null,
+									results: [],
+									pendingCancellations: [id],
+									totalDurationMs: performance.now() - invokedAt,
+								},
+							});
+						},
+					});
+				} finally {
+					// The receipt only ends the caller's wait. The run still owns the acquired permit.
+					semaphore.resize(this.#session.settings.get("agent.maxConcurrency"));
+					semaphore.release();
 				}
-				return await runSpawn(this.#session, this.#parentApprovalBypassed, {
-					...request,
-					launchTiming: { invokedAt, acquiredAt },
-				});
-			} finally {
-				this.#release();
-			}
+			})();
+			return await (pending ? Promise.race([run, pending.promise]) : run);
 		} finally {
 			reportQueue?.(queued ? -1 : 0, -1);
 		}
@@ -654,6 +708,7 @@ export class SpawnScheduler {
 				item,
 				index,
 				blocking: agent.blocking === true,
+				antigravity: agent.antigravityModel !== undefined,
 				progress: pendingSpawnProgress(index, agentId, agentName, agent.source, assignment),
 			});
 		}
@@ -702,7 +757,7 @@ export class SpawnScheduler {
 				}
 				const jobId = this.#registerJob(call, spawn, batch, options, params);
 				if (started.length === 0) batch.primaryJobId = jobId;
-				started.push({ agentId: spawn.agentId, jobId });
+				started.push({ agentId: spawn.agentId, jobId, antigravity: spawn.antigravity });
 			} catch (error) {
 				const reason = errorMessage(error);
 				if (bindAttempted && params.ticketId) {
@@ -803,7 +858,9 @@ export class SpawnScheduler {
 					);
 					const finalText = result.content.find(part => part.type === "text")?.text ?? "(no output)";
 					const delivery = {
-						text: `${finalText}${followUpHint(agentId, single?.aborted === true, options.ircEnabled, params.isolated === true && single !== undefined)}`,
+						text: spawn.antigravity
+							? finalText
+							: `${finalText}${followUpHint(agentId, single?.aborted === true, options.ircEnabled, params.isolated === true && single !== undefined)}`,
 						failed,
 					};
 					if (delivery.failed) throw new Error(delivery.text);
@@ -818,9 +875,10 @@ export class SpawnScheduler {
 						progress.durationMs = Math.max(0, Date.now() - startedAt);
 						batch.settle(true);
 						await reportProgress(`Background task ${agentId} failed.`);
-						const hint = AgentRegistry.global().get(agentId)
-							? followUpHint(agentId, false, options.ircEnabled)
-							: "";
+						const hint =
+							!spawn.antigravity && AgentRegistry.global().get(agentId)
+								? followUpHint(agentId, false, options.ircEnabled)
+								: "";
 						throw new Error(`${errorMessage(error)}${hint}`);
 					}
 					throw error;
@@ -895,7 +953,7 @@ export class SpawnScheduler {
 		const failureSummary = scheduleFailureSummary(failures);
 		const spawnedSummary =
 			started.length > 0
-				? `Spawned ${formatCount("background agent", started.length)}.${failureSummary} Each result will be delivered when that agent yields.\n${jobListing(started)}\n${coordinationHint(started, ircEnabled)}`
+				? `Spawned ${formatCount("background agent", started.length)}.${failureSummary} Each result will be delivered when ${started.some(job => job.antigravity) ? "that job ends" : "that agent yields"}.\n${jobListing(started)}\n${coordinationHint(started, ircEnabled)}`
 				: failureSummary.trim();
 		const { headline, isError } = summarizeInline(merged);
 		const text = [headline ?? "", merged.contentParts.join("\n\n"), spawnedSummary]

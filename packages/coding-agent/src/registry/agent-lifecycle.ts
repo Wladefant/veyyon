@@ -459,12 +459,8 @@ export class AgentLifecycleManager {
 				`Unknown agent "${id}" — it was never registered or has been released. If a transcript exists, read history://${id}.`,
 			);
 		}
-		// `aborted` is terminal, and it is checked BEFORE the session because the two
-		// disagree for as long as the kill takes. The abort path flips the status and
-		// then awaits `dispose()` under a five-second deadline, so during that window
-		// the ref reads `aborted` while still holding the session being torn down.
-		// Trusting `ref.session` there hands a wake a dying session instead of refusing,
-		// and a wake arriving one moment after a failure is the likeliest wake there is.
+		if (ref.abortSettling) throw new Error(`Agent "${id}" is still stopping and cannot be woken.`);
+		// Other abort paths can still hold a session while bounded disposal runs.
 		if (ref.status === "aborted") {
 			throw new Error(
 				`Agent "${id}" was terminated and cannot be revived. Its transcript remains readable at history://${id}.`,
@@ -779,6 +775,7 @@ export class AgentLifecycleManager {
 
 	async #terminateOne(id: string, reason: string): Promise<void> {
 		const ref = this.#registry.get(id);
+		if (ref?.abortSettling) throw new Error(`Cancellation is pending for agent "${id}".`);
 		if (ref?.status === "running" && ref.session) {
 			await ref.session.abort({ reason });
 		}

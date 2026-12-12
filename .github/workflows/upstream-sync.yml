@@ -48,7 +48,10 @@ jobs:
           set -euo pipefail
 
           # Fetch only the upstream branch. Do not keep an upstream remote in a reused checkout.
-          git fetch --no-tags --no-recurse-submodules "$UPSTREAM_REPO" "refs/heads/$UPSTREAM_BRANCH"
+          if ! GIT_TERMINAL_PROMPT=0 git fetch --no-tags --no-recurse-submodules "$UPSTREAM_REPO" "refs/heads/$UPSTREAM_BRANCH"; then
+            echo "::warning::upstream_unreachable: Could not fetch $UPSTREAM_REPO ($UPSTREAM_BRANCH); skipping draft sync."
+            exit 0
+          fi
 
           # Compute merge-base and commit counts
           UPSTREAM_HEAD=$(git rev-parse --verify 'FETCH_HEAD^{commit}')

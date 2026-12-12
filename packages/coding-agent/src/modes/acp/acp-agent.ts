@@ -1081,9 +1081,7 @@ export class AcpAgent implements Agent {
 		// released and its transcript closed, then open it from disk like any stored session.
 		await this.#backgrounded.get(sessionId)?.released;
 
-		const storedSession = searchAcrossCwds
-			? await this.#findStoredSessionById(sessionId)
-			: (await listStoredSessions(cwd)).find(session => session.id === sessionId);
+		const storedSession = await this.#findStoredSessionById(sessionId, searchAcrossCwds ? undefined : cwd);
 		if (!storedSession) {
 			throw new Error(`ACP session not found: ${sessionId}`);
 		}
@@ -1792,8 +1790,8 @@ export class AcpAgent implements Agent {
 		});
 	}
 
-	async #findStoredSessionById(sessionId: string): Promise<StoredSessionInfo | undefined> {
-		const sessions = await listStoredSessions();
+	async #findStoredSessionById(sessionId: string, cwd?: string): Promise<StoredSessionInfo | undefined> {
+		const sessions = await listStoredSessions(cwd);
 		let match: StoredSessionInfo | undefined;
 		let canonicalPath: string | undefined;
 		for (const session of sessions) {
@@ -1802,8 +1800,15 @@ export class AcpAgent implements Agent {
 				match = session;
 				continue;
 			}
-			canonicalPath ??= await fs.realpath(match.path);
-			if ((await fs.realpath(session.path)) !== canonicalPath) {
+			let candidatePath: string;
+			try {
+				canonicalPath ??= await fs.realpath(match.path);
+				candidatePath = await fs.realpath(session.path);
+			} catch {
+				// Neither transcript is safe to select if its identity could not be verified.
+				throw new Error("ACP could not verify the stored session ID");
+			}
+			if (candidatePath !== canonicalPath) {
 				throw new Error("ACP session ID is ambiguous");
 			}
 		}

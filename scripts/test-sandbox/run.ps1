@@ -322,7 +322,8 @@ try {
         "biome.json",
         "biome.jsonc",
         "Cargo.toml",
-        "Cargo.lock"
+        "Cargo.lock",
+        "THIRD_PARTY_LICENSES.txt"
     )
     foreach ($fileName in $allowedRootFiles) {
         $srcFile = Join-Path $RepoRoot $fileName
