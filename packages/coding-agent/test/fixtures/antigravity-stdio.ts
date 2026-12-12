@@ -121,6 +121,18 @@ for await (const line of createInterface({ input: process.stdin })) {
 				update(id, "\u009b");
 				update(id, "0m");
 				reply({ stopReason: "end_turn" });
+			} else if (scenario === "long-split-control-string") {
+				update(id, "\u001b]0;");
+				update(id, "x".repeat(64 * 1024));
+				update(id, "\u001b");
+				update(id, "\\");
+				reply({ stopReason: "end_turn" });
+			} else if (scenario === "reply-after-controls") {
+				update(id, "\u001b");
+				update(id, "\nActual");
+				update(id, "\u001b]0;private title\u001b");
+				update(id, "\\ answer");
+				reply({ stopReason: "end_turn" });
 			} else if (scenario === "invalid-utf8") {
 				process.stdout.write(
 					'{"jsonrpc":"2.0","method":"session/update","params":' +

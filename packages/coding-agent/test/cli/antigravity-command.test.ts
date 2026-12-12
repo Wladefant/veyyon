@@ -147,6 +147,7 @@ for (const [scenario, counts, model] of [
 	["split-controls", [2, 0, 0, 0, 0]],
 	["split-designator", [2, 0, 0, 0, 0]],
 	["split-c1-controls", [2, 0, 0, 0, 0]],
+	["long-split-control-string", [4, 0, 0, 0, 0]],
 	["non-text", [0, 2, 0, 1, 0]],
 	["out-of-phase", [0, 0, 1, 0, 0], "gemini-4-hydrogen"],
 	["denied-only", [0, 0, 0, 1, 1]],
@@ -169,6 +170,12 @@ for (const [scenario, counts, model] of [
 		expect(result.trace.match(/^session\/prompt$/gm)).toHaveLength(1);
 	}, 30_000);
 }
+
+it("preserves native reply text after a stray escape and a split string terminator", async () => {
+	const result = await turn("reply-after-controls");
+	expect(result.code).toBe(0);
+	expect(result.stdout).toBe("\nActual answer");
+}, 30_000);
 
 it("keeps a native refusal failed even when it includes assistant text", async () => {
 	const result = await turn("refusal");
