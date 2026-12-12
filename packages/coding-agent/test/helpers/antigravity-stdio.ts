@@ -24,7 +24,10 @@ async function compilePeer(entry: string): Promise<string> {
 
 /** Run the same offline ACP peer on both platforms. Windows needs an executable instead of a shebang. */
 export async function prepareAntigravityFixture(home: string, wireFixture: string): Promise<string> {
-	if (process.platform === "win32") return (executable ??= compilePeer(wireFixture));
+	if (process.platform === "win32") {
+		executable ??= compilePeer(wireFixture);
+		return executable;
+	}
 	const binary = path.join(home, "agy");
 	await Bun.write(binary, `#!/bin/sh\nexec "${process.execPath}" "${wireFixture}" "$@"\n`);
 	await chmod(binary, 0o700);
