@@ -457,6 +457,16 @@ export const AGENTS_SETTINGS = {
 		},
 	},
 
+	// Consumed from the profile layer only. An overlay cannot authorize an executable.
+	"agent.antigravityProfiles": {
+		type: "record",
+		default: {} as Record<string, { directory: string; accountSha256: string }>,
+	},
+	"agent.antigravityBinary": {
+		type: "string",
+		default: undefined,
+	},
+
 	// ────────────────────────────────────────────────────────────────────────
 	// Limits
 	// ────────────────────────────────────────────────────────────────────────
