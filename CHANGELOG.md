@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- Opt into persistent reasoning on supported Codex models with `VEYYON_CODEX_PERSISTENT=1`. Set `VEYYON_CODEX_DIAGNOSTICS=1` to verify the wire version, workspace fingerprint and server-reported model. ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
+
+### Fixed
+
+- Report the effective Codex client version in `models refresh openai-codex --json` and use it for web search. ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
+- Allow one provider overflow recovery while routine auto-compaction is paused ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).
+- Identify the task request-budget warning as an automated Veyyon notice ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).
+- Keep the last successful Codex WebSocket response available for retries after a turn capacity rejection. ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
+- Use the same Codex client version for streaming and discovery and prefer eligible paid accounts for GPT-6.3 Astra. ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
+- Refresh the Codex client version from stable releases, isolate cached listings by version and account set, and read GPT-6.3 Astra subscription metadata. ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
+
 ## [1.12.8] - 2026-12-05
 
 ### Fixed

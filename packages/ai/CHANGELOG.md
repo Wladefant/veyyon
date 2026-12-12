@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Keep the last successful Codex WebSocket response available for retries after a turn capacity rejection. ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
 - Use the same Codex client version for streaming and discovery and prefer eligible paid accounts for GPT-6.3 Astra. ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
 
 ## [1.12.5] - 2026-12-03
