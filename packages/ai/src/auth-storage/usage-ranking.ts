@@ -425,8 +425,8 @@ export class CredentialRanking {
 				allowanceSpent,
 				blocked,
 				blockedUntil,
-				usageMeasured: usage !== null,
-				hasPriorityBoost: strategy.hasPriorityBoost?.(primary) ?? false,
+				usageMeasured: primary !== undefined || secondary !== undefined,
+				hasPriorityBoost: strategy.hasPriorityBoost?.(primary, primary === undefined && secondary !== undefined) ?? false,
 				planPriority: getOpenAICodexPlanPriority(usage, planRequirement),
 				secondaryUsed: normalizeUsageFraction(secondaryTarget),
 				secondaryRequiredDrain: computeWindowRequiredDrain(

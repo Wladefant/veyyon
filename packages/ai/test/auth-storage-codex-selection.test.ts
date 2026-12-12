@@ -247,6 +247,22 @@ describe("AuthStorage codex oauth ranking", () => {
 		}
 	});
 
+	test("excludes disabled workspaces from Codex discovery even after reloading the store", async () => {
+		if (!authStorage || !store) throw new Error("test setup failed");
+		await authStorage.set("openai-codex", [
+			{ type: "oauth", ...createCredential("enabled", "enabled@example.com") },
+			{ type: "oauth", ...createCredential("disabled", "disabled@example.com") },
+		]);
+		const disabled = store
+			.listAuthCredentials("openai-codex")
+			.find(row => row.credential.type === "oauth" && row.credential.accountId === "disabled");
+		if (!disabled) throw new Error("expected two Codex workspaces");
+		expect(authStorage.disableCredentialById(disabled.id, "disabled by user")).toBe(true);
+		await authStorage.reload();
+		const accesses = await authStorage.getOAuthAccesses("openai-codex");
+		expect(accesses.map(access => access.ok && access.accountId)).toEqual(["enabled"]);
+	});
+
 	test("preserves the uncapped-Pro priority signal when only the secondary window is reported", async () => {
 		if (!authStorage) throw new Error("test setup failed");
 		await authStorage.set("openai-codex", [
