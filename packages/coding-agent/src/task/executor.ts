@@ -2685,7 +2685,11 @@ export async function runSubprocess(spawnOptions: ExecutorOptions): Promise<Sing
 	const startTime = Date.now();
 	if (signal?.aborted) return cancelledBeforeStart(spawnOptions);
 	if (agent.antigravityModel !== undefined) {
-		return startupFailedBeforeMonitor(spawnOptions, new Error("Antigravity roles can only run through task."), startTime);
+		return startupFailedBeforeMonitor(
+			spawnOptions,
+			new Error("Antigravity roles can only run through task."),
+			startTime,
+		);
 	}
 	const perfStartedAt = performance.now();
 

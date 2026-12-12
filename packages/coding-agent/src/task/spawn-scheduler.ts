@@ -207,7 +207,10 @@ function mergeInlinePayloads(
 		}
 		projectAgentsDir ??= payload.details?.projectAgentsDir ?? null;
 		const pending = payload.details?.pendingCancellations;
-		if (pending?.length) (pendingCancellations ??= []).push(...pending);
+		if (pending?.length) {
+			pendingCancellations ??= [];
+			pendingCancellations.push(...pending);
+		}
 		const spawnResults = payload.details?.results;
 		// The batch summary classifies child outcomes, including cancellation. A refusal
 		// has no child results to classify, so preserve its error flag separately.
@@ -274,9 +277,7 @@ function summarizeInline(merged: MergedInlinePayloads): InlineSummary {
 	summary.cancelled += merged.cancelledBeforeStart;
 	const pending = merged.pendingCancellations;
 	const settled = describeAgentBatch(summary);
-	const headline = pending
-		? [describePendingCancellation(pending), settled].filter(Boolean).join(" ")
-		: settled;
+	const headline = pending ? [describePendingCancellation(pending), settled].filter(Boolean).join(" ") : settled;
 	return { headline, isError: summary.isError || merged.hasError };
 }
 
@@ -874,9 +875,10 @@ export class SpawnScheduler {
 						progress.durationMs = Math.max(0, Date.now() - startedAt);
 						batch.settle(true);
 						await reportProgress(`Background task ${agentId} failed.`);
-						const hint = !spawn.antigravity && AgentRegistry.global().get(agentId)
-							? followUpHint(agentId, false, options.ircEnabled)
-							: "";
+						const hint =
+							!spawn.antigravity && AgentRegistry.global().get(agentId)
+								? followUpHint(agentId, false, options.ircEnabled)
+								: "";
 						throw new Error(`${errorMessage(error)}${hint}`);
 					}
 					throw error;

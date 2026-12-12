@@ -944,7 +944,16 @@ export function resolveAgentModel(options: {
 	 */
 	sessionModelPattern?: string;
 }): ResolvedAgentModel {
-	const { settings, agentName, agentModel, fallbackModelPattern, taskDepth, spawnId, modelRegistry, sessionModelPattern } = options;
+	const {
+		settings,
+		agentName,
+		agentModel,
+		fallbackModelPattern,
+		taskDepth,
+		spawnId,
+		modelRegistry,
+		sessionModelPattern,
+	} = options;
 
 	reportSupersededAgentRows(settings);
 	reportRejectedAgentModelSettings(settings);
