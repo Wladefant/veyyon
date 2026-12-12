@@ -14,6 +14,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdir } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { ThinkingLevel } from "@veyyon/agent-core";
 import { type AsyncJob, AsyncJobManager } from "@veyyon/coding-agent/async/job-manager";
@@ -55,7 +56,7 @@ const reviewerAgent: AgentDefinition = {
 };
 function createSession(options: { manager?: AsyncJobManager; settings?: Record<string, unknown> }): ToolSession {
 	return makeToolSession({
-		cwd: "/tmp",
+		cwd: tmpdir(),
 		hasUI: false,
 		settings: Settings.isolated(options.settings ?? {}),
 		getSessionFile: () => null,
@@ -153,7 +154,7 @@ describe("task spawn routing", () => {
 		const spy = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("InheritedEffort"));
 		const tool = await TaskTool.create(
 			makeToolSession({
-				cwd: "/tmp",
+				cwd: tmpdir(),
 				getActiveThinkingLevel: () => ThinkingLevel.High,
 				settings: Settings.isolated({ "async.enabled": false }),
 				getSessionFile: () => null,
@@ -336,7 +337,7 @@ describe("task spawn routing", () => {
 		});
 		const tool = await TaskTool.create(
 			makeToolSession({
-				cwd: "/tmp",
+				cwd: tmpdir(),
 				hasUI: false,
 				settings,
 				getSessionFile: () => null,
@@ -370,7 +371,7 @@ describe("task spawn routing", () => {
 		});
 		const tool = await TaskTool.create(
 			makeToolSession({
-				cwd: "/tmp",
+				cwd: tmpdir(),
 				hasUI: false,
 				settings,
 				getSessionFile: () => null,
@@ -897,7 +898,7 @@ describe("task spawn routing", () => {
 		const settings = Settings.isolated({ "agent.maxConcurrency": 4 });
 		const tool = await TaskTool.create(
 			makeToolSession({
-				cwd: "/tmp",
+				cwd: tmpdir(),
 				hasUI: false,
 				settings,
 				getSessionFile: () => null,
@@ -950,7 +951,7 @@ describe("task spawn routing", () => {
 		const settings = Settings.isolated({ "agent.maxConcurrency": 4 });
 		const tool = await TaskTool.create(
 			makeToolSession({
-				cwd: "/tmp",
+				cwd: tmpdir(),
 				hasUI: false,
 				settings,
 				getSessionFile: () => null,

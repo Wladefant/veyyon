@@ -564,6 +564,7 @@ describe("explicit bounded lane successors", () => {
 		tools: { value: ["read"], pinned: true },
 		spawns: { value: ["task"], pinned: true },
 		model: { value: ["openai/gpt-4.1"], pinned: true },
+		antigravityModel: { value: "gemini-4-neon", pinned: true },
 		thinkingLevel: { value: "high", pinned: true },
 		output: { value: { type: "object", properties: { value: { type: "string" } } }, pinned: true },
 		blocking: { value: true, pinned: true },

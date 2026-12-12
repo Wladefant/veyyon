@@ -350,6 +350,13 @@ async function prepareSpawn(
 	let antigravity: PreparedSpawn["antigravity"];
 	let model: SpawnModel | string;
 	if (agent.antigravityModel !== undefined) {
+		if (params.successorOf !== undefined) {
+			return spawnRefusal(
+				"successor-workflow-changed: a native checkpoint cannot continue as an Antigravity task.",
+				projectAgentsDir,
+				0,
+			);
+		}
 		const configured = session.settings.layerValue("profile", ["agent", "antigravityBinary"]);
 		if (typeof configured !== "string" || !isAntigravityExecutablePath(configured)) {
 			return spawnRefusal(
@@ -361,9 +368,9 @@ async function prepareSpawn(
 		if (params.grants !== undefined) {
 			return spawnRefusal("Antigravity tasks cannot receive repository grants.", projectAgentsDir, 0);
 		}
-		if (planMode || params.isolated || params.successorOf !== undefined || params.ownershipLease) {
+		if (planMode || params.isolated || params.ownershipLease) {
 			return spawnRefusal(
-				"Antigravity tasks do not support plan mode, Veyyon isolation, successor checkpoints, or ownership leases.",
+				"Antigravity tasks do not support plan mode, Veyyon isolation, or ownership leases.",
 				projectAgentsDir,
 				0,
 			);

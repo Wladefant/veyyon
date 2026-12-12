@@ -108,7 +108,7 @@ export async function runAntigravityTask(options: AntigravityTask): Promise<Sing
 		);
 		const {
 			content: output,
-			truncated,
+			truncated = false,
 			totalLines,
 		} = truncateTail(rawOutput, {
 			maxBytes: MAX_OUTPUT_BYTES,
