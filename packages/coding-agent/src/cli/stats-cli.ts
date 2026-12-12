@@ -35,6 +35,7 @@ export async function runStatsCommand(cmd: StatsCommandArgs): Promise<void> {
 		formatStatsSummary,
 		getDashboardStats,
 		syncAllSessions,
+		syncStatsSummary,
 		getTotalMessageCount,
 		startServer,
 		closeDb,
@@ -43,6 +44,13 @@ export async function runStatsCommand(cmd: StatsCommandArgs): Promise<void> {
 	// Sync session files first
 	const progress = createSyncProgressReporter(process.stderr, TERMINAL_STYLE);
 	process.stderr.write("Syncing session files...\n");
+	if (cmd.summary && !cmd.json) {
+		const { processed, files, stats } = await syncStatsSummary({ onProgress: progress.onProgress });
+		progress.finish();
+		process.stderr.write(`Synced ${processed} new entries from ${files} files\n\n`);
+		console.log(formatStatsSummary(stats, TERMINAL_STYLE));
+		return;
+	}
 	const { processed, files } = await syncAllSessions({ onProgress: progress.onProgress });
 	progress.finish();
 	const total = await getTotalMessageCount();
@@ -55,12 +63,6 @@ export async function runStatsCommand(cmd: StatsCommandArgs): Promise<void> {
 		console.log(JSON.stringify(stats, null, 2));
 		return;
 	}
-
-	if (cmd.summary) {
-		console.log(formatStatsSummary(await getDashboardStats(), TERMINAL_STYLE));
-		return;
-	}
-
 	// Start the dashboard server
 	const { port } = await startServer(cmd.port);
 	console.log(chalk.green(`Dashboard available at: http://localhost:${port}`));
