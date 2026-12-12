@@ -108,6 +108,16 @@ for await (const line of createInterface({ input: process.stdin })) {
 				update(id, "\t \n");
 				update(id, "\u0000\u001b[0m");
 				reply({ stopReason: "end_turn" });
+			} else if (scenario === "split-controls") {
+				update(id, "\u001b[");
+				update(id, "0m\u001b[");
+				reply({ stopReason: "end_turn" });
+			} else if (scenario === "invalid-json" || scenario === "invalid-update" || scenario === "unknown-response") {
+				if (scenario === "invalid-json") process.stdout.write('{"_meta":"private invalid JSON"\n');
+				else if (scenario === "invalid-update") {
+					sessionUpdate(id, { sessionUpdate: "agent_message_chunk", content: { type: "private invalid update" } });
+				} else send({ id: "private unknown response ID", result: {} });
+				reply({ stopReason: "end_turn" });
 			} else if (scenario === "non-text") {
 				sessionUpdate(id, {
 					sessionUpdate: "agent_thought_chunk",
@@ -125,7 +135,8 @@ for await (const line of createInterface({ input: process.stdin })) {
 			} else if (scenario === "unknown-stop") {
 				reply({ stopReason: "private stop metadata" });
 			} else if (scenario === "adjacent-text") {
-				update(id, "Normal reply");
+				update(id, "Normal reply \uD83D");
+				update(id, "\uDE80");
 				reply({ stopReason: "end_turn" });
 			} else {
 				if (

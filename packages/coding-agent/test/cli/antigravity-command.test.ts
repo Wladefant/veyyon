@@ -144,6 +144,7 @@ it("forwards the exact text to one native session, streams its reply, and denies
 for (const [scenario, counts, model] of [
 	["empty", [0, 0, 0, 0, 0]],
 	["blank", [2, 0, 0, 0, 0]],
+	["split-controls", [2, 0, 0, 0, 0]],
 	["non-text", [0, 2, 0, 1, 0]],
 	["out-of-phase", [0, 0, 1, 0, 0], "gemini-4-hydrogen"],
 	["denied-only", [0, 0, 0, 1, 1]],
@@ -181,9 +182,20 @@ it("keeps an unknown native stop value private and fails the turn", async () => 
 	expect(result.stderr).not.toContain("private stop metadata");
 }, 30_000);
 
+for (const scenario of ["invalid-json", "invalid-update", "unknown-response"]) {
+	it(`rejects a malformed native prompt stream without logging its contents (${scenario})`, async () => {
+		const result = await turn(scenario);
+		expect(result.code).toBe(1);
+		expect(result.stdout).toBe("");
+		expect(result.stderr).toContain("session/prompt failed (invalid ACP frame)");
+		expect(result.stderr).not.toContain("private");
+		expect(result.trace.match(/^session\/prompt$/gm)).toHaveLength(1);
+	}, 30_000);
+}
+
 for (const [scenario, output, outcome] of [
 	["empty", "", "failed"],
-	["adjacent-text", "Normal reply", "completed"],
+	["adjacent-text", "Normal reply \uD83D\uDE80", "completed"],
 ] as const) {
 	it(`reports the native task result when a stop frame follows ${scenario}`, async () => {
 		const { binary, cwd, profile, cleanup } = await nativeFixture(scenario);
