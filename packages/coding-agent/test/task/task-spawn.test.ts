@@ -23,6 +23,7 @@ import { AgentLifecycleManager } from "@veyyon/coding-agent/registry/agent-lifec
 import { AgentRegistry, mainAgentIdFor } from "@veyyon/coding-agent/registry/agent-registry";
 import { TaskTool } from "@veyyon/coding-agent/task";
 import { parseAgent } from "@veyyon/coding-agent/task/agents";
+import { runAntigravityTask } from "@veyyon/coding-agent/task/antigravity-executor";
 import * as discoveryModule from "@veyyon/coding-agent/task/discovery";
 import * as executorModule from "@veyyon/coding-agent/task/executor";
 import * as isolationRunner from "@veyyon/coding-agent/task/isolation-runner";
@@ -964,4 +965,26 @@ describe("task spawn routing", () => {
 		gates.get("Fifth")!.resolve();
 		await Promise.all(jobs.map(job => job.promise));
 	});
+});
+
+it("does not claim a resolved model or readiness for an invalid native profile", async () => {
+	using scratch = TempDir.createSync("invalid-agy-profile-");
+	const phases: string[] = [];
+	const result = await runAntigravityTask({
+		binary: "unreachable",
+		cwd: scratch.path(),
+		artifactsDir: scratch.path(),
+		profile: { directory: scratch.path(), accountSha256: "invalid" },
+		id: "Probe",
+		index: 0,
+		agent: taskAgent,
+		model: "gemini-4-neon",
+		assignment: "Do not send",
+		maxRuntimeMs: 0,
+		onStartupPhase: phase => phases.push(phase),
+	});
+	expect(phases).toEqual(["open-transcript", "resolve-model"]);
+	expect(result.terminalOutcome).toBe("failed");
+	expect(result.resolvedModel).toBeUndefined();
+	expect(result.stderr).toContain("account fingerprint");
 });
