@@ -11,6 +11,7 @@ import {
 	CODEX_BASE_URL,
 	type CodexRoutedBody,
 	codexRoutingHint,
+	codexWorkspaceHash,
 	getCodexAccountId,
 	OPENAI_HEADER_VALUES,
 	OPENAI_HEADERS,
@@ -183,7 +184,7 @@ import {
 } from "./transform-messages";
 
 export interface OpenAICodexResponsesOptions extends StreamOptions {
-	reasoning?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+	reasoning?: CodexRequestOptions["reasoningEffort"];
 	reasoningSummary?: "auto" | "concise" | "detailed" | null;
 	/** `reasoning.context` replay scope; defaults to `all_turns` when unset. The `all_turns` value is gated to gpt-5.4+ Codex models — older ids reject it, so it is suppressed and `context` omitted. */
 	reasoningContext?: CodexReasoningContext;
@@ -2842,8 +2843,19 @@ class CodexStreamProcessor {
 
 		populateResponsesUsageFromResponse(output, usage);
 		output.usage.transport = runtime.transport === "websocket" ? "websocket" : "http";
-		output.usage.model =
-			response && "model" in response && typeof response.model === "string" ? response.model : output.model;
+		const reportedModel =
+			response && "model" in response && typeof response.model === "string" ? response.model : null;
+		if ($flag("VEYYON_CODEX_DIAGNOSTICS")) {
+			process.stderr.write(
+				`${JSON.stringify({
+					event: "codex.response",
+					transport: runtime.transport,
+					model: reportedModel,
+					status: status ?? null,
+				})}\n`,
+			);
+		}
+		output.usage.model = reportedModel ?? output.model;
 		recordCodexTurnUsageDiagnostics(runtime.websocketState, usage, output.usage);
 		if (responseId) {
 			output.responseId = responseId;
@@ -4193,6 +4205,8 @@ class CodexWebSocketConnection {
 			}
 			try {
 				socket.send(requestPayload);
+				if ($flag("VEYYON_CODEX_DIAGNOSTICS"))
+					reportCodexRequest("websocket", new Headers(this.#headers), request.model);
 			} catch (error) {
 				throw new CodexWebSocketTransportError(`websocket send failed: ${errorMessage(error)}`);
 			}
@@ -4661,6 +4675,7 @@ async function openCodexSseEventStream(
 					headers.delete("content-encoding");
 				}
 				lastSentBody = compressedBody ?? attempt.json;
+				if ($flag("VEYYON_CODEX_DIAGNOSTICS")) reportCodexRequest("sse", headers, attempt.body.model);
 				const routingHint = codexRoutingHint(attempt.body);
 				if (routingHint) headers.set(OPENAI_HEADERS.ROUTING_HINT, routingHint);
 				else headers.delete(OPENAI_HEADERS.ROUTING_HINT);
@@ -4716,6 +4731,20 @@ async function openCodexSseEventStream(
 		notifyRawSseEvent(onSseEvent, { event: event.event, data: event.data, raw: event.raw.slice() }),
 	);
 	return { events, response, requestId: response.headers.get("x-request-id") };
+}
+
+/** Report only the wire identity. Never serialize headers or payloads into diagnostics. */
+function reportCodexRequest(transport: "sse" | "websocket", headers: Headers, model: unknown): void {
+	const account = headers.get(OPENAI_HEADERS.ACCOUNT_ID);
+	process.stderr.write(
+		`${JSON.stringify({
+			event: "codex.request",
+			transport,
+			version: headers.get(OPENAI_HEADERS.VERSION),
+			model: typeof model === "string" ? model : null,
+			workspaceHash: codexWorkspaceHash(account),
+		})}\n`,
+	);
 }
 
 function createCodexHeaders(

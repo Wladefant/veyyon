@@ -4,7 +4,9 @@
 
 // The registry itself (163 modules) rather than the barrel (346).
 import { PROVIDER_REGISTRY } from "@veyyon/ai/registry";
+import { codexWorkspaceHash } from "@veyyon/catalog/wire/codex";
 import { Args, Command, Flags } from "@veyyon/utils/cli";
+import { $flag } from "@veyyon/utils/env";
 import chalk from "chalk";
 import { isAuthenticated } from "../config/auth-state";
 import { credentialRemedySentence } from "../config/missing-credentials";
@@ -69,6 +71,15 @@ export default class Token extends Command {
 				}
 				if (flags.list) {
 					for (const acct of accounts) {
+						if (provider === "openai-codex" && $flag("VEYYON_CODEX_DIAGNOSTICS")) {
+							process.stderr.write(
+								`${JSON.stringify({
+									event: "codex.account",
+									position: acct.position + 1,
+									workspaceHash: codexWorkspaceHash(acct.accountId),
+								})}\n`,
+							);
+						}
 						const base =
 							acct.email ??
 							acct.accountId ??

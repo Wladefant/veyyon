@@ -22,7 +22,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { resetCodexAccessProgramListings } from "@veyyon/ai/providers/openai-codex/access-programs";
 import { prewarmOpenAICodexResponses, streamOpenAICodexResponses } from "@veyyon/ai/providers/openai-codex-responses";
 import type { Context, FetchImpl, Model, ProviderSessionState, ServiceTier } from "@veyyon/ai/types";
-import { codexRoutingHint } from "@veyyon/catalog/wire/codex";
+import { CODEX_CLIENT_VERSION, codexRoutingHint } from "@veyyon/catalog/wire/codex";
 import * as piUtils from "@veyyon/utils";
 import { createCodexModel } from "./helpers";
 
@@ -239,6 +239,32 @@ describe("an HTTP Codex turn states the model and tier its body sends", () => {
 });
 
 describe("a websocket Codex turn states its model and tier on the upgrade", () => {
+	it("sends the bare Astra id over WebSocket with the discovery client version and explicit persistent mode", async () => {
+		const sockets = installCodexWebSocket();
+		const host = codexHost();
+		const slug = "gpt-6.3-astra";
+		const model = createCodexModel(slug, {
+			baseUrl: BASE_URL,
+			preferWebsockets: true,
+			supportsPersistentThinking: true,
+			accountAccess: { [ACCOUNT_ID]: { listed: true } },
+		});
+		const result = await streamOpenAICodexResponses(model, turnContext(), {
+			apiKey: codexToken(),
+			fetch: host.fetch,
+			sessionId: "astra-ws",
+			reasoning: "persistent",
+			providerSessionState: new Map<string, ProviderSessionState>(),
+		}).result();
+
+		expect(result.stopReason).toBe("stop");
+		expect(host.sent).toHaveLength(0);
+		expect(sockets).toHaveLength(1);
+		expect(sockets[0]?.headers.version).toBe(CODEX_CLIENT_VERSION);
+		expect(sockets[0]?.headers[ROUTING_HINT]).toBe(`model=${slug}`);
+		expect(sockets[0]?.frames[0]).toMatchObject({ model: slug, reasoning: { effort: "disabled" } });
+	});
+
 	for (const { tier, hint } of TIERS) {
 		it(`opens the socket with ${hint} for service tier ${tier ?? "none"}`, async () => {
 			const sockets = installCodexWebSocket();

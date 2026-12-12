@@ -2,7 +2,13 @@
  * Constants for OpenAI Codex (ChatGPT OAuth) backend
  */
 
+import { createHash } from "node:crypto";
 import { decodeJwtPayload } from "@veyyon/utils/jwt";
+
+/** Correlate a selected account with its outgoing workspace without printing the ID. */
+export function codexWorkspaceHash(accountId: string | null | undefined): string | null {
+	return accountId ? createHash("sha256").update(accountId).digest("hex").slice(0, 16) : null;
+}
 
 export const CODEX_BASE_URL = "https://chatgpt.com/backend-api";
 

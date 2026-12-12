@@ -1057,6 +1057,10 @@ export interface Model<TApi extends Api = Api> {
 	preferWebsockets?: boolean;
 	/** Codex Responses Lite transport: send the lite marker and carry instructions/tools as input items (mirrors codex-rs `use_responses_lite`). */
 	useResponsesLite?: boolean;
+	/** Explicit Codex selector, separate from the ordinary ordered effort ladder. */
+	supportsPersistentThinking?: boolean;
+	/** Numeric clock metadata only. Never copy provider prompts from model_messages. */
+	persistentTurnBudget?: { budgetSeconds: number; refreshIntervalSeconds?: number };
 	/** Preferred model to switch to when context promotion is triggered (model id or provider/id). */
 	contextPromotionTarget?: string;
 	/** Preferred model to use only for compaction (model id or provider/id); the active session model is unchanged. */

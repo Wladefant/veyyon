@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Opt into persistent reasoning on supported Codex models with `VEYYON_CODEX_PERSISTENT=1`. Set `VEYYON_CODEX_DIAGNOSTICS=1` to verify the wire version, workspace fingerprint and server-reported model. ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
+
 ### Fixed
 
 - Use the same Codex client version for streaming and discovery and prefer eligible paid accounts for GPT-6.3 Astra. ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).

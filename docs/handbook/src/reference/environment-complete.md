@@ -233,6 +233,8 @@ A Kimi Code credential is accepted only by the deployment that issued it. Reques
 | Variable                                   | Behavior                                             |
 | ------------------------------------------ | ---------------------------------------------------- |
 | `VEYYON_CODEX_DEBUG`                           | `1`/`true` enables Codex provider debug logging      |
+| `VEYYON_CODEX_PERSISTENT`                      | `1` opts into persistent reasoning for Codex models that advertise it. Explicit reasoning-off requests and unsupported models retain their ordinary behavior. Veyyon keeps existing turn deadlines and hard time limits. It does not renew them from Codex timing metadata. |
+| `VEYYON_CODEX_DIAGNOSTICS`                     | `1` writes JSON lines to stderr during Codex account listing, discovery and turns. Compare workspace hashes and wire versions across stages. The response's `model` is null when the provider omits it. |
 | `VEYYON_CODEX_WEBSOCKET`                       | `1`/`true` enables websocket transport preference    |
 | `VEYYON_OPENAI_STATEFUL`                       | Overrides the stateful-chaining default for the platform OpenAI Responses API (`previous_response_id`, forces `store: true`): on by default against api.openai.com, off elsewhere |
 | `VEYYON_CODEX_WEBSOCKET_IDLE_TIMEOUT_MS`       | Positive integer override (default 300000)           |

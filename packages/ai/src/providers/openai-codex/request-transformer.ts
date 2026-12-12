@@ -27,7 +27,7 @@ const EFFORT_BY_NAME: Record<CodexCallerEffort, Effort> = {
 };
 
 export interface ReasoningConfig {
-	effort: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+	effort: "none" | "disabled" | CodexCallerEffort;
 	summary?: "auto" | "concise" | "detailed";
 	context?: CodexReasoningContext;
 	/** Pro reasoning serving mode (gpt-5.6+ catalog pro aliases). */
@@ -35,8 +35,8 @@ export interface ReasoningConfig {
 }
 
 export interface CodexRequestOptions {
-	/** User-facing effort; maps 1:1 onto the wire tier of the same name. */
-	reasoningEffort?: CodexCallerEffort | "none";
+	/** Persistent is opt-in. The server calls this mode "disabled", distinct from off ("none"). */
+	reasoningEffort?: CodexCallerEffort | "none" | "persistent";
 	reasoningSummary?: ReasoningConfig["summary"] | null;
 	/** Explicit `reasoning.context` override; defaults to `all_turns` when unset. Gated to gpt-5.4+ Codex models (older ids reject it, so it is suppressed and `context` omitted). Note that under Responses Lite (`responsesLite`), the server strictly requires `reasoning.context` to be `all_turns`, which overrides this option and forces `all_turns`. */
 	reasoningContext?: CodexReasoningContext;
@@ -168,8 +168,14 @@ export function resolveCodexResponsesLite(model: CodexReasoningContextModel, req
  */
 function mapCodexWireEffort(
 	model: Model<"openai-codex-responses">,
-	effort: CodexCallerEffort,
+	effort: CodexCallerEffort | "persistent",
 ): ReasoningConfig["effort"] {
+	if (effort === "persistent") {
+		if (!model.reasoning || !model.supportsPersistentThinking) {
+			throw new Error(`Model ${model.provider}/${model.id} does not advertise persistent reasoning`);
+		}
+		return "disabled";
+	}
 	const mapped = mapOpenAIReasoningEffort(model, model.compat, requireSupportedEffort(model, EFFORT_BY_NAME[effort]));
 	switch (mapped) {
 		case "none":

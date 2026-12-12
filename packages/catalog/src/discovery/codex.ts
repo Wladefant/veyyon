@@ -1,7 +1,8 @@
+import { $flag } from "@veyyon/utils/env";
 import type { FetchImpl } from "@veyyon/utils/tls-fetch";
 import { errorMessage } from "@veyyon/utils/type-guards";
 import { normalizeBaseUrl } from "@veyyon/utils/url";
-import { canonicalizeEfforts, type Effort, isEffort } from "../effort";
+import { canonicalizeEfforts, isEffort } from "../effort";
 import { parseKnownModel, semverEqual } from "../identity/classify";
 import {
 	codexContextWindowFloor,
@@ -12,7 +13,13 @@ import {
 } from "../provider-models/codex-subscription";
 import type { CyberAccessProgram, ModelAccountAccess, ModelReasoningOptions, ModelSpec } from "../types";
 import { discoveryFetch, toArray, toBoolean, toFields, toFiniteNumber, toNonEmptyString } from "../utils";
-import { CODEX_BASE_URL, getCodexAccountId, OPENAI_HEADER_VALUES, OPENAI_HEADERS } from "../wire/codex";
+import {
+	CODEX_BASE_URL,
+	codexWorkspaceHash,
+	getCodexAccountId,
+	OPENAI_HEADER_VALUES,
+	OPENAI_HEADERS,
+} from "../wire/codex";
 import { getCodexClientVersion, refreshCodexClientVersion } from "../wire/codex-version";
 import { type DiscoveryFailure, type DiscoveryHooks, readDiscoveryJson } from "./failure";
 
@@ -52,6 +59,7 @@ interface CodexModelEntry {
 	max_context_window?: unknown;
 	default_reasoning_level?: unknown;
 	supported_reasoning_levels?: unknown;
+	model_messages?: unknown;
 	input_modalities?: unknown;
 	visibility?: unknown;
 	priority?: unknown;
@@ -152,6 +160,18 @@ export async function fetchCodexModels(options: CodexModelDiscoveryOptions): Pro
 		if (models === null) {
 			report("payload", "response holds no model list this reader recognizes");
 			continue;
+		}
+		if ($flag("VEYYON_CODEX_DIAGNOSTICS")) {
+			process.stderr.write(
+				`${JSON.stringify({
+					event: "codex.discovery",
+					version: headers.get(OPENAI_HEADERS.VERSION),
+					clientVersion: new URL(requestUrl).searchParams.get("client_version"),
+					workspaceHash: codexWorkspaceHash(listingAccountId),
+					count: models.length,
+					astra: models.some(model => model.id === "gpt-6.3-astra"),
+				})}\n`,
+			);
 		}
 		sawSuccessfulResponse = true;
 		const etag = getResponseEtag(response.headers);
@@ -356,8 +376,16 @@ function normalizeCodexModelEntry(
 	const longContextCost = codexLongContextCost(slug);
 	const costPatch = codexCostPatch(slug);
 	const maxTokens = Math.min(CODEX_DEFAULT_MAX_TOKENS, contextWindow);
-	const reasoning = supportsReasoning(payload.default_reasoning_level, payload.supported_reasoning_levels);
-	const reasoningOptions = reasoning ? declaredReasoningOptions(payload.supported_reasoning_levels) : undefined;
+	const levels = Array.isArray(payload.supported_reasoning_levels)
+		? payload.supported_reasoning_levels.map(level =>
+				toNonEmptyString(typeof level === "string" ? level : toFields(level)?.effort)?.toLowerCase(),
+			)
+		: undefined;
+	const defaultLevel = toNonEmptyString(payload.default_reasoning_level)?.toLowerCase();
+	const reasoning =
+		(!!defaultLevel && defaultLevel !== "none") || !!levels?.some(level => !!level && level !== "none");
+	const persistentTurnBudget = parsePersistentTurnBudget(payload.model_messages);
+	const reasoningOptions = reasoning ? declaredReasoningOptions(levels) : undefined;
 
 	const input = normalizeInputModalities(payload.input_modalities);
 	const preferWebsockets = toBoolean(payload.prefer_websockets) === true;
@@ -387,6 +415,8 @@ function normalizeCodexModelEntry(
 			maxTokens,
 			...(preferWebsockets ? { preferWebsockets: true } : {}),
 			...(useResponsesLite ? { useResponsesLite: true } : {}),
+			...(levels !== undefined && { supportsPersistentThinking: levels.includes("persistent") }),
+			...(persistentTurnBudget && { persistentTurnBudget }),
 			...(supportsConfigurationUpdate !== undefined ? { compat: { supportsConfigurationUpdate } } : {}),
 			...(reasoningOptions !== undefined ? { reasoningOptions } : {}),
 			...(applyPatchToolType === "freeform" || applyPatchToolType === "function" ? { applyPatchToolType } : {}),
@@ -422,24 +452,16 @@ function readAccountAccess(
 	return { [listingAccountId]: { listed: true, ...(cyber !== undefined ? { cyber } : {}) } };
 }
 
-function supportsReasoning(defaultReasoningLevel: unknown, supportedReasoningLevels: unknown): boolean {
-	const defaultLevel = toNonEmptyString(defaultReasoningLevel)?.toLowerCase();
-	if (defaultLevel && defaultLevel !== "none") {
-		return true;
-	}
+function isPositiveU32(value: unknown): value is number {
+	return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 0xffff_ffff;
+}
 
-	if (!Array.isArray(supportedReasoningLevels)) {
-		return false;
-	}
-
-	for (const level of supportedReasoningLevels) {
-		const effort = toNonEmptyString(toFields(level)?.effort)?.toLowerCase();
-		if (effort && effort !== "none") {
-			return true;
-		}
-	}
-
-	return false;
+function parsePersistentTurnBudget(messages: unknown): ModelSpec["persistentTurnBudget"] {
+	const timing = toFields(toFields(messages)?.persistent_turn_budget);
+	const budgetSeconds = timing?.budget_seconds;
+	const refresh = timing?.refresh_interval_seconds;
+	if (!isPositiveU32(budgetSeconds)) return undefined;
+	return { budgetSeconds, ...(isPositiveU32(refresh) && { refreshIntervalSeconds: refresh }) };
 }
 
 /**
@@ -451,18 +473,11 @@ function supportsReasoning(defaultReasoningLevel: unknown, supportedReasoningLev
  * declared surface survives until the tier is learned. A list with no known
  * level declares nothing, and the row falls back to the generator overlay.
  */
-function declaredReasoningOptions(supportedReasoningLevels: unknown): ModelReasoningOptions | undefined {
-	if (!Array.isArray(supportedReasoningLevels)) {
-		return undefined;
-	}
-	const efforts: Effort[] = [];
-	for (const level of supportedReasoningLevels) {
-		const effort = toNonEmptyString(toFields(level)?.effort)?.toLowerCase();
-		if (isEffort(effort)) {
-			efforts.push(effort);
-		}
-	}
-	return efforts.length > 0 ? { efforts: canonicalizeEfforts(efforts) } : undefined;
+function declaredReasoningOptions(
+	levels: readonly (string | undefined)[] | undefined,
+): ModelReasoningOptions | undefined {
+	const efforts = levels?.filter(isEffort);
+	return efforts?.length ? { efforts: canonicalizeEfforts(efforts) } : undefined;
 }
 
 function normalizeInputModalities(inputModalities: unknown): ("text" | "image" | "video")[] {

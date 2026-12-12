@@ -36,9 +36,9 @@ import { ProviderHttpError } from "./error";
 import { isAuthRetryableError } from "./error/auth-classify";
 import { AUTHENTICATED_API_KEY_SENTINEL } from "./provider-env-keys";
 import { resolveProviderInFlightLimit } from "./provider-inflight-limits";
-import { OUTPUT_FALLBACK_BUFFER } from "./providers/anthropic";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
 import type { AnthropicOptions } from "./providers/anthropic";
+import { OUTPUT_FALLBACK_BUFFER } from "./providers/anthropic";
 import { mapAnthropicToolChoice } from "./providers/anthropic-tool-choice";
 import type { CursorOptions } from "./providers/cursor";
 import type { DevinOptions } from "./providers/devin";
@@ -1562,7 +1562,14 @@ function optionsForApi(mapping: OptionsMapping): OptionsForApi<Api> {
 		case "openai-codex-responses":
 			return {
 				...base,
-				reasoning: selection.effort,
+				// Keep persistent out of auto, budget and minimum-effort selection.
+				reasoning:
+					$env.VEYYON_CODEX_PERSISTENT === "1" &&
+					model.supportsPersistentThinking &&
+					!options.disableReasoning &&
+					!options.forceReasoningOff
+						? "persistent"
+						: selection.effort,
 				toolChoice: mapOpenAiToolChoice(options.toolChoice),
 				serviceTier: options.serviceTier,
 				preferWebsockets: options.preferWebsockets,
