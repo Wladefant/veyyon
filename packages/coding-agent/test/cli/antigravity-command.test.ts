@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdir, stat } from "node:fs/promises";
 import * as path from "node:path";
 import { runAntigravityCliTurn } from "@veyyon/coding-agent/cli/antigravity-cli";
+import { runAntigravityTask } from "@veyyon/coding-agent/task/antigravity-executor";
 import { type Process, ProcessStatus } from "@veyyon/natives";
 import { processHandle } from "@veyyon/utils/native-process";
 import { useAntigravityFixture } from "../helpers/antigravity-stdio";
@@ -40,7 +41,7 @@ interface FixtureOptions {
 	profileName?: "agy-neon-01" | "agy-neon-02";
 }
 
-async function fixture(scenario: string, opts: FixtureOptions = {}) {
+async function nativeFixture(scenario: string, opts: FixtureOptions = {}) {
 	const { home, env, cleanup } = hermeticSpawnEnv({
 		GEMINI_API_KEY: "not-a-real-api-key",
 		GOOGLE_APPLICATION_CREDENTIALS: "not-a-real-credential-file",
@@ -59,6 +60,27 @@ async function fixture(scenario: string, opts: FixtureOptions = {}) {
 		const fingerprint = createHash("sha256").update("agy-neon-01@fixture.invalid").digest("hex");
 		if (opts.signedIn !== false) await Bun.write(path.join(selected, "antigravity-oauth-token"), "fixture");
 		const settingsMtime = (await stat(settingsPath)).mtimeMs;
+		return {
+			binary,
+			cwd,
+			env,
+			profile: { directory: selected, accountSha256: fingerprint },
+			trace: Bun.file(path.join(cwd, "trace.txt")),
+			settingsPath,
+			settingsMtime,
+			settingsText,
+			cleanup,
+		};
+	} catch (error) {
+		cleanup();
+		throw error;
+	}
+}
+
+async function fixture(scenario: string, opts: FixtureOptions = {}) {
+	const prepared = await nativeFixture(scenario, opts);
+	const { binary, cwd, env, profile, cleanup } = prepared;
+	try {
 		const proc = Bun.spawn(
 			[
 				process.execPath,
@@ -71,13 +93,13 @@ async function fixture(scenario: string, opts: FixtureOptions = {}) {
 				"--model",
 				opts.model ?? "gemini-4-neon",
 				"--profile-dir",
-				selected,
+				profile.directory,
 				"--account-sha256",
-				fingerprint,
+				profile.accountSha256,
 			],
 			{ env, cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" },
 		);
-		return { proc, trace: Bun.file(path.join(cwd, "trace.txt")), settingsPath, settingsMtime, settingsText, cleanup };
+		return { ...prepared, proc };
 	} catch (error) {
 		cleanup();
 		throw error;
@@ -116,6 +138,114 @@ it("forwards the exact text to one native session, streams its reply, and denies
 		"session/close",
 	]);
 }, 30_000);
+
+// Replay an end_turn with no usable reply and the neighboring cases that must not
+// become success. The wire peer cannot establish why a live provider sent no text.
+for (const [scenario, counts, model] of [
+	["empty", [0, 0, 0, 0, 0]],
+	["blank", [2, 0, 0, 0, 0]],
+	["split-controls", [2, 0, 0, 0, 0]],
+	["split-designator", [2, 0, 0, 0, 0]],
+	["split-c1-controls", [2, 0, 0, 0, 0]],
+	["long-split-control-string", [4, 0, 0, 0, 0]],
+	["non-text", [0, 2, 0, 1, 0]],
+	["out-of-phase", [0, 0, 1, 0, 0], "gemini-4-hydrogen"],
+	["denied-only", [0, 0, 0, 1, 1]],
+] as const) {
+	it(`fails a native CLI turn without usable text (${scenario})`, async () => {
+		const result = await turn(scenario, { model });
+		expect(result.code).toBe(1);
+		expect(result.stdout.trim()).toBe("");
+		expect(result.stderr).toContain("session/prompt");
+		expect(result.stderr).toContain("stop=end_turn");
+		const [text, nonText, outOfPhase, otherSession, denied] = counts;
+		expect(result.stderr).toContain(`text chunks=${text};`);
+		expect(result.stderr).toContain(`non-text updates=${nonText};`);
+		if (scenario === "out-of-phase") expect(result.stderr).toMatch(/out-of-phase updates=[12];/);
+		else expect(result.stderr).toContain(`out-of-phase updates=${outOfPhase};`);
+		expect(result.stderr).toContain(`other-session updates=${otherSession};`);
+		expect(result.stderr).toContain(`denied permissions=${denied})`);
+		expect(result.stderr).not.toContain("private");
+		expect(result.stderr).not.toContain("turn completed");
+		expect(result.trace.match(/^session\/prompt$/gm)).toHaveLength(1);
+	}, 30_000);
+}
+
+it("preserves native reply text after a stray escape and a split string terminator", async () => {
+	const result = await turn("reply-after-controls");
+	expect(result.code).toBe(0);
+	expect(result.stdout).toBe("\nActual answer");
+}, 30_000);
+
+it("keeps a native refusal failed even when it includes assistant text", async () => {
+	const result = await turn("refusal");
+	expect(result.code).toBe(1);
+	expect(result.stdout).toBe("Cannot perform this task.");
+	expect(result.stderr).toContain("refusal");
+	expect(result.stderr).not.toContain("private terminal metadata");
+}, 30_000);
+
+it("keeps an unknown native stop value private and fails the turn", async () => {
+	const result = await turn("unknown-stop");
+	expect(result.code).toBe(1);
+	expect(result.stderr).toContain("session/prompt failed");
+	expect(result.stderr).not.toContain("private stop metadata");
+}, 30_000);
+
+for (const [scenario, stdout] of [
+	["invalid-json"],
+	["invalid-utf8"],
+	["invalid-update"],
+	["unknown-response"],
+	["response-both-outcomes", "Partial reply"],
+	["response-no-outcome"],
+	["response-error-null"],
+	["response-error-fractional-code"],
+	["response-error-nonstring-message"],
+] as const) {
+	it(`rejects a malformed native prompt stream without logging its contents (${scenario})`, async () => {
+		const result = await turn(scenario);
+		expect(result.code).toBe(1);
+		expect(result.stdout).toBe(stdout ?? "");
+		expect(result.stderr).toContain("session/prompt failed (invalid ACP frame)");
+		expect(result.stderr).not.toContain("private");
+		expect(result.trace.match(/^session\/prompt$/gm)).toHaveLength(1);
+	}, 30_000);
+}
+
+for (const [scenario, output, outcome] of [
+	["empty", "", "failed"],
+	["adjacent-text", "Normal reply \uD83D\uDE80", "completed"],
+] as const) {
+	it(`reports the native task result when a stop frame follows ${scenario}`, async () => {
+		const { binary, cwd, profile, cleanup } = await nativeFixture(scenario);
+		try {
+			const result = await runAntigravityTask({
+				binary,
+				profile,
+				cwd,
+				agent: { name: "test-agent", source: "user", systemPrompt: "Use the fixture." },
+				model: "gemini-4-neon",
+				assignment: "Return a short reply.",
+				artifactsDir: cwd,
+				id: "Probe",
+				index: 0,
+				maxRuntimeMs: 5_000,
+			});
+			expect(result.terminalOutcome).toBe(outcome);
+			expect(result.exitCode).toBe(outcome === "failed" ? 1 : 0);
+			expect(result.output).toBe(output);
+			if (outcome === "failed") {
+				expect(result.error).toContain("stop=end_turn");
+				expect(result.error).not.toContain("private terminal metadata");
+			} else {
+				expect(result.error).toBeUndefined();
+			}
+		} finally {
+			cleanup();
+		}
+	}, 30_000);
+}
 
 it("switches the current ACP session model before the prompt without writing global preferences", async () => {
 	const result = await turn("selected-model", {

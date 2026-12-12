@@ -5,9 +5,20 @@ import { homedir } from "node:os";
 import * as path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
-import { client, ndJsonStream, PROTOCOL_VERSION, RequestError } from "@agentclientprotocol/sdk";
+import {
+	type AnyMessage,
+	client,
+	type JsonRpcId,
+	PROTOCOL_VERSION,
+	RequestError,
+	type SessionNotification,
+	type Stream,
+} from "@agentclientprotocol/sdk";
+import { zSessionNotification } from "@agentclientprotocol/sdk/dist/schema/zod.gen.js";
 import { processHandle } from "@veyyon/utils/native-process";
 import { sanitizeText } from "@veyyon/utils/sanitize-text";
+import { readLines } from "@veyyon/utils/stream";
+import { AnsiStripper } from "@veyyon/utils/strip-ansi";
 import { isRecord } from "@veyyon/utils/type-guards";
 import { EXIT_FAILURE, EXIT_INTERRUPTED, EXIT_OK } from "./exit-codes";
 
@@ -118,6 +129,88 @@ export function isAntigravityExecutablePath(binary: string): boolean {
 	return path.isAbsolute(binary) && (process.platform === "win32" ? name.toLowerCase() === "agy.exe" : name === "agy");
 }
 
+class InvalidNativeAcpFrame extends Error {}
+
+/** Reject malformed frames before the SDK can log their contents to the console. */
+function nativeAcpStream(
+	input: WritableStream<Uint8Array>,
+	output: ReadableStream<Uint8Array>,
+	onUpdate: (params: SessionNotification, withinPrompt: boolean) => void,
+): Stream {
+	const pending = new Set<JsonRpcId>();
+	const cancel = new AbortController();
+	const encoder = new TextEncoder();
+	const frames = readFrames();
+	let promptId: JsonRpcId | undefined;
+
+	async function* readFrames(): AsyncGenerator<AnyMessage> {
+		const decoder = new TextDecoder("utf-8", { fatal: true });
+		for await (const bytes of readLines(output, cancel.signal)) {
+			let frame: unknown;
+			try {
+				const line = decoder.decode(bytes);
+				if (!/\S/.test(line)) continue;
+				frame = JSON.parse(line);
+			} catch {
+				throw new InvalidNativeAcpFrame();
+			}
+			if (!isRecord(frame) || frame.jsonrpc !== "2.0") throw new InvalidNativeAcpFrame();
+			const { id, method } = frame;
+			if (id !== undefined && id !== null && typeof id !== "string" && typeof id !== "number") {
+				throw new InvalidNativeAcpFrame();
+			}
+			if (method === "session/update" && id === undefined) {
+				const update = zSessionNotification.safeParse(frame.params);
+				if (!update.success) throw new InvalidNativeAcpFrame();
+				// Deliver updates before the SDK can settle a later prompt response.
+				onUpdate(update.data, promptId !== undefined);
+				continue;
+			}
+			if (typeof method !== "string") {
+				const hasError = "error" in frame;
+				if ("method" in frame || id === undefined || ("result" in frame) === hasError) {
+					throw new InvalidNativeAcpFrame();
+				}
+				const { error } = frame;
+				if (hasError && (!isRecord(error) || !Number.isInteger(error.code) || typeof error.message !== "string")) {
+					throw new InvalidNativeAcpFrame();
+				}
+				if (!pending.delete(id)) throw new InvalidNativeAcpFrame();
+				if (id === promptId) promptId = undefined;
+			}
+			yield frame as AnyMessage;
+		}
+	}
+
+	return {
+		readable: new ReadableStream<AnyMessage>({
+			async pull(controller) {
+				const next = await frames.next();
+				if (next.done) controller.close();
+				else controller.enqueue(next.value);
+			},
+			async cancel() {
+				cancel.abort();
+				await frames.return(undefined);
+			},
+		}),
+		writable: new WritableStream<AnyMessage>({
+			async write(message) {
+				if ("method" in message && "id" in message) {
+					pending.add(message.id);
+					if (message.method === "session/prompt") promptId = message.id;
+				}
+				const writer = input.getWriter();
+				try {
+					await writer.write(encoder.encode(`${JSON.stringify(message)}\n`));
+				} finally {
+					writer.releaseLock();
+				}
+			},
+		}),
+	};
+}
+
 interface AntigravityTurn {
 	binary: string;
 	cwd: string;
@@ -206,8 +299,40 @@ export async function runAntigravityCliTurn({
 	let prompting = false;
 	let canCloseSession = false;
 	let stage = "initialize";
+	let textChunks = 0;
+	let nonTextUpdates = 0;
+	let outOfPhaseUpdates = 0;
+	let otherSessionUpdates = 0;
+	let deniedPermissions = 0;
+	let hasUsableText = false;
+	const stripper = new AnsiStripper();
+	let partialSurrogate = "";
+	const onUpdate = ({ sessionId: updateSession, update }: SessionNotification, withinPrompt: boolean) => {
+		if (!withinPrompt || !prompting) {
+			if (updateSession === sessionId && update.sessionUpdate === "agent_message_chunk") outOfPhaseUpdates++;
+			return;
+		}
+		if (updateSession !== sessionId) {
+			otherSessionUpdates++;
+			return;
+		}
+		if (update.sessionUpdate !== "agent_message_chunk" || update.content.type !== "text") {
+			nonTextUpdates++;
+			return;
+		}
+		textChunks++;
+		const head = partialSurrogate + stripper.push(update.content.text);
+		// A JSON string can end between the two code units of a character.
+		const last = head.charCodeAt(head.length - 1);
+		const splitSurrogate = last >= 0xd800 && last <= 0xdbff;
+		partialSurrogate = splitSurrogate ? head.slice(-1) : "";
+		const chunk = sanitizeText(splitSurrogate ? head.slice(0, -1) : head);
+		hasUsableText ||= /\S/.test(chunk);
+		if (chunk) text(chunk);
+	};
 	const connection = client({ name: "veyyon" })
 		.onRequest("session/request_permission", ({ params }) => {
+			if (prompting && params.sessionId === sessionId) deniedPermissions++;
 			const reject = params.options.find(option => option.kind === "reject_once");
 			return {
 				outcome:
@@ -216,18 +341,13 @@ export async function runAntigravityCliTurn({
 						: { outcome: "cancelled" },
 			};
 		})
-		.onNotification("session/update", ({ params }) => {
-			const update = params.update;
-			if (
-				prompting &&
-				params.sessionId === sessionId &&
-				update.sessionUpdate === "agent_message_chunk" &&
-				update.content.type === "text"
-			) {
-				text(sanitizeText(update.content.text));
-			}
-		})
-		.connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>));
+		.connect(
+			nativeAcpStream(
+				Writable.toWeb(child.stdin),
+				Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>,
+				onUpdate,
+			),
+		);
 	const agent = connection.agent;
 	const interrupted = Promise.withResolvers<never>();
 	let cancelTimer: NodeJS.Timeout | undefined;
@@ -316,9 +436,24 @@ export async function runAntigravityCliTurn({
 			status("Antigravity turn cancelled.");
 			return EXIT_INTERRUPTED;
 		}
-		if (response.stopReason !== "end_turn") {
+		switch (response.stopReason) {
+			case "end_turn":
+				break;
+			case "refusal":
+			case "max_tokens":
+			case "max_turn_requests":
+				status(`Antigravity stopped before completing the turn (${response.stopReason}). No retry was sent.`);
+				return EXIT_FAILURE;
+			default:
+				// The ACP client can return stop values outside its declared type.
+				status("Antigravity session/prompt failed (unknown stop category). No retry was sent.");
+				return EXIT_FAILURE;
+		}
+		if (!hasUsableText) {
 			status(
-				`Antigravity stopped before completing the turn (${sanitizeText(response.stopReason)}). No retry was sent.`,
+				`Antigravity session/prompt returned no usable text (stop=end_turn; text chunks=${textChunks}; ` +
+					`non-text updates=${nonTextUpdates}; out-of-phase updates=${outOfPhaseUpdates}; ` +
+					`other-session updates=${otherSessionUpdates}; denied permissions=${deniedPermissions}). No retry was sent.`,
 			);
 			return EXIT_FAILURE;
 		}
@@ -332,8 +467,10 @@ export async function runAntigravityCliTurn({
 		if (child.pid === undefined) status("Could not start the selected Antigravity executable.");
 		else if (error instanceof RequestError && error.code === -32000) {
 			status("Antigravity sign-in required for the selected profile. No retry was sent.");
+		} else if (error instanceof InvalidNativeAcpFrame) {
+			status(`Antigravity ${stage} failed (invalid ACP frame). No retry was sent.`);
 		} else {
-			const code = error instanceof RequestError ? ` (ACP code ${error.code})` : "";
+			const code = error instanceof RequestError && Number.isSafeInteger(error.code) ? ` (ACP code ${error.code})` : "";
 			status(`Antigravity ${stage} failed${code}. No retry was sent.`);
 		}
 		return EXIT_FAILURE;

@@ -13,11 +13,10 @@ const account = geminiDir && appDataDir ? path.basename(geminiDir) : undefined;
 const id = "test-session";
 const trace = (value: string) => appendFileSync("trace.txt", `${value}\n`);
 const send = (packet: object) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...packet })}\n`);
+const sessionUpdate = (sessionId: string, update: object) =>
+	send({ method: "session/update", params: { sessionId, update } });
 const update = (sessionId: string, text: string) =>
-	send({
-		method: "session/update",
-		params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } },
-	});
+	sessionUpdate(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
 trace("spawn");
 if (account) trace(`profile:${account}`);
 const model = {
@@ -83,6 +82,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 			) {
 				model.currentValue = message.params.value;
 			}
+			if (scenario === "out-of-phase") update(id, "private text from before the prompt");
 			reply({ configOptions: [model] });
 			break;
 		case "session/prompt":
@@ -102,6 +102,86 @@ for await (const line of createInterface({ input: process.stdin })) {
 				send({ id: promptId, error: { code: -32603, message: "sensitive error payload" } });
 			} else if (scenario === "profile-quota" && account === "agy-neon-01") {
 				send({ id: promptId, error: { code: 429, message: "Quota exhausted for agy-neon-01@fixture.invalid" } });
+			} else if (scenario === "empty" || scenario === "out-of-phase") {
+				reply({ stopReason: "end_turn", _meta: { private: "private terminal metadata" } });
+				if (scenario === "out-of-phase") update(id, "private text from after the prompt");
+			} else if (scenario === "blank") {
+				update(id, "\t \n");
+				update(id, "\u0000\u001b[0m");
+				reply({ stopReason: "end_turn" });
+			} else if (scenario === "split-controls") {
+				update(id, "\u001b[");
+				update(id, "0m\u001b[");
+				reply({ stopReason: "end_turn" });
+			} else if (scenario === "split-designator") {
+				update(id, "\u001b(");
+				update(id, "B");
+				reply({ stopReason: "end_turn" });
+			} else if (scenario === "split-c1-controls") {
+				update(id, "\u009b");
+				update(id, "0m");
+				reply({ stopReason: "end_turn" });
+			} else if (scenario === "long-split-control-string") {
+				update(id, "\u001b]0;");
+				update(id, "x".repeat(64 * 1024));
+				update(id, "\u001b");
+				update(id, "\\");
+				reply({ stopReason: "end_turn" });
+			} else if (scenario === "reply-after-controls") {
+				update(id, "\u001b");
+				update(id, "\nActual");
+				update(id, "\u001b]0;private title\u001b");
+				update(id, "\\ answer");
+				reply({ stopReason: "end_turn" });
+			} else if (scenario === "invalid-utf8") {
+				process.stdout.write(
+					'{"jsonrpc":"2.0","method":"session/update","params":' +
+						`{"sessionId":"${id}","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"`,
+				);
+				process.stdout.write(Uint8Array.of(0xff));
+				process.stdout.write('"}}}}\n');
+				reply({ stopReason: "end_turn" });
+			} else if (scenario === "response-both-outcomes") {
+				update(id, "Partial reply");
+				send({
+					id: promptId,
+					result: { stopReason: "end_turn" },
+					error: { code: -32603, message: "private error payload" },
+				});
+			} else if (scenario === "response-no-outcome") {
+				send({ id: promptId, _meta: "private response metadata" });
+			} else if (scenario === "response-error-null") {
+				send({ id: promptId, error: null, _meta: "private response metadata" });
+			} else if (scenario === "response-error-fractional-code") {
+				send({ id: promptId, error: { code: -32603.5, message: "private error payload" } });
+			} else if (scenario === "response-error-nonstring-message") {
+				send({ id: promptId, error: { code: -32603, message: { private: "private error payload" } } });
+			} else if (scenario === "invalid-json" || scenario === "invalid-update" || scenario === "unknown-response") {
+				if (scenario === "invalid-json") process.stdout.write('{"_meta":"private invalid JSON"\n');
+				else if (scenario === "invalid-update") {
+					sessionUpdate(id, { sessionUpdate: "agent_message_chunk", content: { type: "private invalid update" } });
+				} else send({ id: "private unknown response ID", result: {} });
+				reply({ stopReason: "end_turn" });
+			} else if (scenario === "non-text") {
+				sessionUpdate(id, {
+					sessionUpdate: "agent_thought_chunk",
+					content: { type: "text", text: "private reasoning" },
+				});
+				sessionUpdate(id, {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "resource_link", uri: "file:///repo/private", name: "private resource" },
+				});
+				update("unrelated-session", "private foreign reply");
+				reply({ stopReason: "end_turn" });
+			} else if (scenario === "refusal") {
+				update(id, "Cannot perform this task.");
+				reply({ stopReason: "refusal", _meta: { private: "private terminal metadata" } });
+			} else if (scenario === "unknown-stop") {
+				reply({ stopReason: "private stop metadata" });
+			} else if (scenario === "adjacent-text") {
+				update(id, "Normal reply \uD83D");
+				update(id, "\uDE80");
+				reply({ stopReason: "end_turn" });
 			} else {
 				if (
 					["GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GEMINI_HOME"].some(key => process.env[key]) ||
@@ -111,7 +191,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 					break;
 				}
 				update("unrelated-session", "discard this");
-				update(id, message.params.prompt[0].text);
+				if (scenario !== "denied-only") update(id, message.params.prompt[0].text);
 				send({
 					id: "permission",
 					method: "session/request_permission",
@@ -136,7 +216,9 @@ for await (const line of createInterface({ input: process.stdin })) {
 			break;
 		default:
 			if (message.id === "permission") {
-				update(id, message.result?.outcome?.optionId === "deny" ? " denied" : " not denied");
+				if (scenario !== "denied-only") {
+					update(id, message.result?.outcome?.optionId === "deny" ? " denied" : " not denied");
+				}
 				send({ id: promptId, result: { stopReason: "end_turn" } });
 			}
 	}
