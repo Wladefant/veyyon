@@ -1137,7 +1137,7 @@ function pendingCancellationRows(ids: readonly string[], depth: number): TaskRow
 	return ids.map((id, index) =>
 		openRow({ depth, last: index === ids.length - 1 }, [
 			span("Cancellation requested for ", "warning"),
-			span(formatTaskId(id), "warning", true),
+			{ text: formatTaskId(id), tone: "warning", bold: true },
 			span(" (awaiting settlement)", "dim"),
 		]),
 	);

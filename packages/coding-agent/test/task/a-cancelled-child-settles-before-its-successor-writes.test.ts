@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "bun:test";
 import { appendFile, readFile, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import { Agent, type AgentTool } from "@veyyon/agent-core";
+import { Agent, type AgentTool, type AnyAgentTool } from "@veyyon/agent-core";
 import { AuthStorage } from "@veyyon/ai/auth-storage";
 import { createMockModel } from "@veyyon/ai/providers/mock";
 import { ModelRegistry } from "@veyyon/coding-agent/config/model-registry";
@@ -136,22 +136,24 @@ it.each([
 	};
 	vi.spyOn(discovery, "discoverAgents").mockResolvedValue({ agents: [definition], projectAgentsDir: null });
 	vi.spyOn(sdk, "createAgentSession").mockImplementation(async options => {
-		const id = options.agentId!;
+		if (!options?.agentId) throw new Error("Expected a child agent ID");
+		const id = options.agentId;
 		if (id !== "Original" && id !== writerId) {
 			return createSessionResult(createMockSession(async ({ emit }) => {
 				await appendFile(marker, "successor\n");
 				emit(yieldSuccessEvent({ done: true }));
 			}));
 		}
-		const sessionManager = options.sessionManager!;
+		const sessionManager = options.sessionManager;
+		if (!sessionManager) throw new Error("Expected a child session manager");
 		const mock = id === writerId ? writer : outer!;
-		const sessionTools: AgentTool[] = id === writerId ? [...tools] : [
+		const sessionTools: AnyAgentTool[] = id === writerId ? [...tools] : [
 			await TaskTool.create(makeToolSession({
 				...taskSession,
 				taskDepth: 1,
 				maxNestedSpawnDepth: 2,
 				getAgentId: () => id,
-				getSessionFile: () => sessionManager.getSessionFile(),
+				getSessionFile: () => sessionManager.getSessionFile() ?? null,
 			})),
 		];
 		if (section || terminal) {
@@ -275,7 +277,7 @@ it.each([
 		});
 		if (disposal) {
 			expect(retainedAfterSettlement).toBe(false);
-			expect(listed?.details.agents).toContainEqual(
+			expect(listed?.details?.agents).toContainEqual(
 				expect.objectContaining({ id: "Original", activity: "Cancellation pending" }),
 			);
 		}
