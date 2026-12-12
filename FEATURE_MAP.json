@@ -5,11 +5,12 @@
   "description": "Feature map for Veyyon coding-agent capabilities.",
   "features": {
     "standalone-antigravity-acp": {
-      "name": "Standalone Antigravity ACP client",
-      "description": "Run a turn with Google's official CLI, using one pinned native profile with no credit overages.",
+      "name": "Native Antigravity ACP client",
+      "description": "Run a CLI command or task turn with Google's official CLI, using one pinned profile with no credit overages.",
       "entry_files": [
         "packages/coding-agent/src/commands/antigravity.ts",
-        "packages/coding-agent/src/cli/antigravity-cli.ts"
+        "packages/coding-agent/src/cli/antigravity-cli.ts",
+        "packages/coding-agent/src/task/antigravity-executor.ts"
       ],
       "tests": ["packages/coding-agent/test/cli/antigravity-command.test.ts"],
       "owning_issue": "https://github.com/Wladefant/veyyon/issues/1421",

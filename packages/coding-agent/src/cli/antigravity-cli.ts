@@ -206,8 +206,15 @@ export async function runAntigravityCliTurn({
 	let prompting = false;
 	let canCloseSession = false;
 	let stage = "initialize";
+	let textChunks = 0;
+	let nonTextUpdates = 0;
+	let outOfPhaseUpdates = 0;
+	let otherSessionUpdates = 0;
+	let deniedPermissions = 0;
+	let hasUsableText = false;
 	const connection = client({ name: "veyyon" })
 		.onRequest("session/request_permission", ({ params }) => {
+			if (prompting && params.sessionId === sessionId) deniedPermissions++;
 			const reject = params.options.find(option => option.kind === "reject_once");
 			return {
 				outcome:
@@ -218,14 +225,22 @@ export async function runAntigravityCliTurn({
 		})
 		.onNotification("session/update", ({ params }) => {
 			const update = params.update;
-			if (
-				prompting &&
-				params.sessionId === sessionId &&
-				update.sessionUpdate === "agent_message_chunk" &&
-				update.content.type === "text"
-			) {
-				text(sanitizeText(update.content.text));
+			if (!prompting) {
+				if (params.sessionId === sessionId && update.sessionUpdate === "agent_message_chunk") outOfPhaseUpdates++;
+				return;
 			}
+			if (params.sessionId !== sessionId) {
+				otherSessionUpdates++;
+				return;
+			}
+			if (update.sessionUpdate !== "agent_message_chunk" || update.content.type !== "text") {
+				nonTextUpdates++;
+				return;
+			}
+			textChunks++;
+			const chunk = sanitizeText(update.content.text);
+			hasUsableText ||= /\S/.test(chunk);
+			if (chunk) text(chunk);
 		})
 		.connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>));
 	const agent = connection.agent;
@@ -316,9 +331,24 @@ export async function runAntigravityCliTurn({
 			status("Antigravity turn cancelled.");
 			return EXIT_INTERRUPTED;
 		}
-		if (response.stopReason !== "end_turn") {
+		switch (response.stopReason) {
+			case "end_turn":
+				break;
+			case "refusal":
+			case "max_tokens":
+			case "max_turn_requests":
+				status(`Antigravity stopped before completing the turn (${response.stopReason}). No retry was sent.`);
+				return EXIT_FAILURE;
+			default:
+				// The ACP client can return stop values outside its declared type.
+				status("Antigravity session/prompt failed (unknown stop category). No retry was sent.");
+				return EXIT_FAILURE;
+		}
+		if (!hasUsableText) {
 			status(
-				`Antigravity stopped before completing the turn (${sanitizeText(response.stopReason)}). No retry was sent.`,
+				`Antigravity session/prompt returned no usable text (stop=end_turn; text chunks=${textChunks}; ` +
+					`non-text updates=${nonTextUpdates}; out-of-phase updates=${outOfPhaseUpdates}; ` +
+					`other-session updates=${otherSessionUpdates}; denied permissions=${deniedPermissions}). No retry was sent.`,
 			);
 			return EXIT_FAILURE;
 		}
@@ -333,7 +363,7 @@ export async function runAntigravityCliTurn({
 		else if (error instanceof RequestError && error.code === -32000) {
 			status("Antigravity sign-in required for the selected profile. No retry was sent.");
 		} else {
-			const code = error instanceof RequestError ? ` (ACP code ${error.code})` : "";
+			const code = error instanceof RequestError && Number.isSafeInteger(error.code) ? ` (ACP code ${error.code})` : "";
 			status(`Antigravity ${stage} failed${code}. No retry was sent.`);
 		}
 		return EXIT_FAILURE;
