@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Expose persistent reasoning support and turn budgets on Codex model descriptors. ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
+
 ## [1.12.5] - 2026-12-03
 
 ### Added

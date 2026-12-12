@@ -7,6 +7,7 @@
 ### Added
 
 - Opt into persistent reasoning on supported Codex models with `VEYYON_CODEX_PERSISTENT=1`. Set `VEYYON_CODEX_DIAGNOSTICS=1` to verify the wire version, workspace fingerprint and server-reported model. ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
+- Expose persistent reasoning support and turn budgets on Codex model descriptors. ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
 
 ### Fixed
 
@@ -16,6 +17,7 @@
 - Keep the last successful Codex WebSocket response available for retries after a turn capacity rejection. ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
 - Use the same Codex client version for streaming and discovery and prefer eligible paid accounts for GPT-6.3 Astra. ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
 - Refresh the Codex client version from stable releases, isolate cached listings by version and account set, and read GPT-6.3 Astra subscription metadata. ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
+- Treat a missing session journal as empty with no malformed launch receipts, matching the other session readers.
 
 ## [1.12.8] - 2026-12-05
 

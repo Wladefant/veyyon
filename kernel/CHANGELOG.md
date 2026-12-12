@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Treat a missing session journal as empty with no malformed launch receipts, matching the other session readers.
+
 ## [1.12.8] - 2026-12-05
 
 ### Fixed
