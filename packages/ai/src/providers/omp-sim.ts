@@ -27,7 +27,13 @@ export const streamOmpSim: StreamFunction<"google-generative-ai"> = (model, cont
 				url: `${origin}/v1beta/models/${OMP_SIM_MODEL_ID}:streamGenerateContent?alt=sse`,
 				headers: {},
 				// Bypass provider proxies, credential headers and caller-supplied transports.
-				fetch: (input, init) => fetch(input, { ...init, redirect: "error", proxy: false }),
+				fetch: (input, init) => {
+					const direct: RequestInit = { ...init, redirect: "error" };
+					// Bun 1.4 accepts false to bypass HTTP_PROXY. Its RequestInit declaration
+					// only lists proxy URLs. An empty URL still uses the environment proxy.
+					Object.assign(direct, { proxy: false });
+					return fetch(input, direct);
+				},
 			};
 		},
 	});

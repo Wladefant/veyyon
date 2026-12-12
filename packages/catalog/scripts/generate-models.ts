@@ -273,6 +273,8 @@ function applyGlobalModelsDevFallback(
 	const twinByKey = new Map(modelsDevModels.map(model => [`${model.provider}/${model.id}`, model]));
 	return models.map(model => {
 		if (
+			// The local simulator must never inherit the live Gemini label or capabilities.
+			model.provider === OMP_SIM_MODEL.provider ||
 			model.provider === "devin" ||
 			model.provider === "baseten" ||
 			PROVIDERS_PUBLISHING_OWN_MODEL_LIMITS.has(model.provider)

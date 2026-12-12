@@ -13,7 +13,6 @@ export const OMP_SIM_MODEL: ModelSpec<"google-generative-ai"> = {
 	reasoning: false,
 	input: ["text"],
 	cost: ZERO_MODEL_COST,
-	costKnown: true,
 	contextWindow: 131072,
 	maxTokens: 8192,
 };
