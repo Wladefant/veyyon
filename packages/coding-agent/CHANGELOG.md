@@ -26,6 +26,7 @@
 
 ### Fixed
 
+- Show the normal folder icon and strip `~/Projects` in the status line even when home sits inside a temporary directory ([Refs #1393](https://github.com/Wladefant/veyyon/issues/1393)).
 - Show bounded summaries for harmless oversized JSON in streamed and complete tool output, including standalone JSON strings ([Refs #1386](https://github.com/Wladefant/veyyon/issues/1386)).
 - Let a parent cancel one queued IRC message by ID before its child claims it for a turn, without waking or stopping the child ([Refs #1134](https://github.com/Wladefant/veyyon/issues/1134)).
 - Report a stalled same-process session journal instead of leaving a flush waiting indefinitely ([Refs #1399](https://github.com/Wladefant/veyyon/issues/1399)).
