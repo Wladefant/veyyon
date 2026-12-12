@@ -92,7 +92,9 @@ function sse(...chunks: object[]): Response {
 }
 
 function text(value: string, last = true): object {
-	return { candidates: [{ content: { role: "model", parts: [{ text: value }] }, ...(last && { finishReason: "STOP" }) }] };
+	return {
+		candidates: [{ content: { role: "model", parts: [{ text: value }] }, ...(last && { finishReason: "STOP" }) }],
+	};
 }
 
 async function openSession(options: Partial<Omit<SimulationOptions, "script">> = {}): Promise<Simulation> {
@@ -136,12 +138,16 @@ test("a child role selects Neon and returns the fixture's yield to its parent", 
 	const resultData = { source: "offline Neon child" };
 	serveFixture(() =>
 		sse({
-			candidates: [{
-				content: {
-					parts: [{ functionCall: { id: "child-yield", name: "yield", args: { result: { data: resultData } } } }],
+			candidates: [
+				{
+					content: {
+						parts: [
+							{ functionCall: { id: "child-yield", name: "yield", args: { result: { data: resultData } } } },
+						],
+					},
+					finishReason: "STOP",
 				},
-				finishReason: "STOP",
-			}],
+			],
 		}),
 	);
 	const { modelRegistry, sessionManager } = await openSession();
@@ -190,15 +196,21 @@ test.each(["reject_once", "allow_once"] as const)("Neon tool calls honor the ACP
 	const callId = "fixture-tool-call";
 	serveFixture((_request, count) =>
 		count === 1
-			? sse({ candidates: [{ content: { parts: [{ functionCall: { id: callId, name: "bash", args } }] }, finishReason: "STOP" }] })
+			? sse({
+					candidates: [
+						{ content: { parts: [{ functionCall: { id: callId, name: "bash", args } }] }, finishReason: "STOP" },
+					],
+				})
 			: sse(text("Tool turn settled.")),
 	);
 	const executed: string[] = [];
 	const { session } = await openSession({
-		tools: [simTool("bash", async id => {
-			executed.push(id);
-			return { content: [{ type: "text", text: "Fixture executed." }] };
-		})],
+		tools: [
+			simTool("bash", async id => {
+				executed.push(id);
+				return { content: [{ type: "text", text: "Fixture executed." }] };
+			}),
+		],
 	});
 	const approvals: string[] = [];
 	session.setClientBridge({
@@ -272,7 +284,10 @@ test.each(["", "https://generativelanguage.googleapis.com", "http://127.0.0.1:80
 	async origin => {
 		process.env.VEYYON_OMP_SIM_URL = origin;
 		const message = await completeSimple(neon(), { messages: [] });
-		expect(message).toMatchObject({ stopReason: "error", errorMessage: expect.stringContaining("VEYYON_OMP_SIM_URL") });
+		expect(message).toMatchObject({
+			stopReason: "error",
+			errorMessage: expect.stringContaining("VEYYON_OMP_SIM_URL"),
+		});
 		expect(attemptedUrls).toEqual([]);
 	},
 );
@@ -298,8 +313,12 @@ test("Neon ignores live base URLs, credential hooks and proxies, and never follo
 		{ messages: [] },
 		{
 			headers: { Authorization: "Bearer fixture-credential", "x-goog-api-key": "fixture-key" },
-			apiKey: () => { throw new Error("Simulator must not resolve credentials"); },
-			fetch: () => { throw new Error("Simulator must not invoke a caller-supplied transport"); },
+			apiKey: () => {
+				throw new Error("Simulator must not resolve credentials");
+			},
+			fetch: () => {
+				throw new Error("Simulator must not invoke a caller-supplied transport");
+			},
 		},
 	);
 	expect(message.stopReason).toBe("error");
