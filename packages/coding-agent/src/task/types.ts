@@ -427,6 +427,8 @@ export interface AgentDefinition {
 	tools?: string[];
 	spawns?: string[] | "*";
 	model?: string[];
+	/** Exact ACP model ID for a one-turn Antigravity task, outside Veyyon's model registry. */
+	antigravityModel?: string;
 	thinkingLevel?: ConfiguredThinkingLevel;
 	output?: unknown;
 	blocking?: boolean;
