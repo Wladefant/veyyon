@@ -2,7 +2,7 @@ import { expect, it } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdir, stat } from "node:fs/promises";
 import * as path from "node:path";
-import type { Process } from "@veyyon/natives";
+import { type Process, ProcessStatus } from "@veyyon/natives";
 import { processHandle } from "@veyyon/utils/native-process";
 import { prepareAntigravityFixture } from "../helpers/antigravity-stdio";
 import { hermeticSpawnEnv } from "../helpers/hermetic-spawn-env";
@@ -344,14 +344,14 @@ posixIt(
 			const pid = Number((await trace.text()).match(/^helper:(\d+)$/m)?.[1]);
 			expect(pid).toBeGreaterThan(0);
 			helper = processHandle(pid);
-			expect(helper?.status()).toBe("running");
+			expect(helper?.status()).toBe(ProcessStatus.Running);
 			proc.kill("SIGINT");
 			expect(await proc.exited).toBe(130);
 			expect(await helper?.waitForExit({ timeoutMs: 1_000 })).toBe(true);
 			expect((await trace.text()).match(/session\/cancel/g)).toHaveLength(1);
 		} finally {
 			if (proc.exitCode === null) proc.kill("SIGKILL");
-			if (helper?.status() === "running") helper.killTree();
+			if (helper?.status() === ProcessStatus.Running) helper.killTree();
 			cleanup();
 		}
 	},
