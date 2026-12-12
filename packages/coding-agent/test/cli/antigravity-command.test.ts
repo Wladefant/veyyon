@@ -100,92 +100,78 @@ async function turn(scenario: string, opts?: FixtureOptions) {
 	}
 }
 
-it(
-	"forwards the exact text to one native session, streams its reply, and denies permission requests",
-	async () => {
-		const result = await turn("normal");
-		expect(result.code).toBe(0);
-		expect(result.stdout).toBe('keep "quotes" and $dollars denied');
-		expect(result.stderr).toContain("pinned profile Google sign-in");
-		expect(result.trace.trim().split("\n")).toEqual([
-			"spawn",
-			"profile:agy-neon-01",
-			"initialize",
-			"session/new",
-			"session/prompt",
-			"response",
-			"session/close",
-		]);
-	},
-	30_000,
-);
+it("forwards the exact text to one native session, streams its reply, and denies permission requests", async () => {
+	const result = await turn("normal");
+	expect(result.code).toBe(0);
+	expect(result.stdout).toBe('keep "quotes" and $dollars denied');
+	expect(result.stderr).toContain("pinned profile Google sign-in");
+	expect(result.trace.trim().split("\n")).toEqual([
+		"spawn",
+		"profile:agy-neon-01",
+		"initialize",
+		"session/new",
+		"session/prompt",
+		"response",
+		"session/close",
+	]);
+}, 30_000);
 
-it(
-	"switches the current ACP session model before the prompt without writing global preferences",
-	async () => {
-		const result = await turn("selected-model", {
-			model: "gemini-4-hydrogen",
-			settings: { useG1Credits: false, model: "Gemini 4 Neon (High)" },
-		});
-		expect(result.code).toBe(0);
-		expect(result.stdout).toBe('gemini-4-hydrogen: keep "quotes" and $dollars denied');
-		expect(result.stderr).toContain("Antigravity session model: gemini-4-hydrogen");
-		expect(result.trace).toContain("session/set_config_option\nsession/prompt\n");
-		expect(result.settingsUnchanged).toBe(true);
-	},
-	30_000,
-);
+it("switches the current ACP session model before the prompt without writing global preferences", async () => {
+	const result = await turn("selected-model", {
+		model: "gemini-4-hydrogen",
+		settings: { useG1Credits: false, model: "Gemini 4 Neon (High)" },
+	});
+	expect(result.code).toBe(0);
+	expect(result.stdout).toBe('gemini-4-hydrogen: keep "quotes" and $dollars denied');
+	expect(result.stderr).toContain("Antigravity session model: gemini-4-hydrogen");
+	expect(result.trace).toContain("session/set_config_option\nsession/prompt\n");
+	expect(result.settingsUnchanged).toBe(true);
+}, 30_000);
 
-it(
-	"refuses an unavailable model before selection or prompting",
-	async () => {
-		const result = await turn("normal", { model: "unavailable-model" });
-		expect(result.code).toBe(1);
-		expect(result.stderr).toContain("Available model IDs: gemini-4-neon, gemini-4-hydrogen");
-		expect(result.trace.trim().split("\n")).toEqual(["spawn", "profile:agy-neon-01", "initialize", "session/new", "session/close"]);
-	},
-	30_000,
-);
+it("refuses an unavailable model before selection or prompting", async () => {
+	const result = await turn("normal", { model: "unavailable-model" });
+	expect(result.code).toBe(1);
+	expect(result.stderr).toContain("Available model IDs: gemini-4-neon, gemini-4-hydrogen");
+	expect(result.trace.trim().split("\n")).toEqual([
+		"spawn",
+		"profile:agy-neon-01",
+		"initialize",
+		"session/new",
+		"session/close",
+	]);
+}, 30_000);
 
-it(
-	"does not prompt if the agent returns a different model after selection",
-	async () => {
-		const result = await turn("model-not-applied", { model: "gemini-4-hydrogen" });
-		expect(result.code).toBe(1);
-		expect(result.stderr).toContain("did not confirm the requested model");
-		expect(result.trace.trim().split("\n")).toEqual([
-			"spawn",
-			"profile:agy-neon-01",
-			"initialize",
-			"session/new",
-			"session/set_config_option",
-			"session/close",
-		]);
-	},
-	30_000,
-);
+it("does not prompt if the agent returns a different model after selection", async () => {
+	const result = await turn("model-not-applied", { model: "gemini-4-hydrogen" });
+	expect(result.code).toBe(1);
+	expect(result.stderr).toContain("did not confirm the requested model");
+	expect(result.trace.trim().split("\n")).toEqual([
+		"spawn",
+		"profile:agy-neon-01",
+		"initialize",
+		"session/new",
+		"session/set_config_option",
+		"session/close",
+	]);
+}, 30_000);
 
-it(
-	"prompts only the selected account after the agent confirms its identity and model",
-	async () => {
-		const result = await turn("normal", { model: "gemini-4-hydrogen" });
-		expect(result.code).toBe(0);
-		expect(result.stdout).toBe('keep "quotes" and $dollars denied');
-		expect(result.trace.trim().split("\n")).toEqual([
-			"spawn",
-			"profile:agy-neon-01",
-			"initialize",
-			"session/new",
-			"session/set_config_option",
-			"session/prompt",
-			"response",
-			"session/close",
-		]);
-		expect(result.stderr).toContain("Antigravity session model: gemini-4-hydrogen");
-		expect(result.stderr).not.toContain("@fixture.invalid");
-	},
-	30_000,
-);
+it("prompts only the selected account after the agent confirms its identity and model", async () => {
+	const result = await turn("normal", { model: "gemini-4-hydrogen" });
+	expect(result.code).toBe(0);
+	expect(result.stdout).toBe('keep "quotes" and $dollars denied');
+	expect(result.trace.trim().split("\n")).toEqual([
+		"spawn",
+		"profile:agy-neon-01",
+		"initialize",
+		"session/new",
+		"session/set_config_option",
+		"session/prompt",
+		"response",
+		"session/close",
+	]);
+	expect(result.stderr).toContain("Antigravity session model: gemini-4-hydrogen");
+	expect(result.stderr).not.toContain("@fixture.invalid");
+}, 30_000);
 
 for (const [scenario, message, prompted] of [
 	["profile-unsigned", "Antigravity sign-in required", false],
@@ -194,130 +180,90 @@ for (const [scenario, message, prompted] of [
 	["wrong-identity", "did not confirm the pinned account", false],
 	["stale-identity", "did not confirm the pinned account", false],
 ] as const) {
-	it(
-		`does not switch accounts when the selected profile reports ${scenario}`,
-		async () => {
-			const result = await turn(scenario, { model: "gemini-4-hydrogen" });
-			expect(result.code).toBe(1);
-			expect(result.stdout).toBe("");
-			expect(result.stderr).toContain(message);
-			expect(result.stderr).not.toContain("@fixture.invalid");
-			expect(result.trace.match(/^spawn$/gm)).toEqual(["spawn"]);
-			expect(result.trace.match(/^profile:.*$/gm)).toEqual(["profile:agy-neon-01"]);
-			expect(result.trace.match(/^session\/prompt$/gm) ?? []).toHaveLength(prompted ? 1 : 0);
-		},
-		30_000,
-	);
+	it(`does not switch accounts when the selected profile reports ${scenario}`, async () => {
+		const result = await turn(scenario, { model: "gemini-4-hydrogen" });
+		expect(result.code).toBe(1);
+		expect(result.stdout).toBe("");
+		expect(result.stderr).toContain(message);
+		expect(result.stderr).not.toContain("@fixture.invalid");
+		expect(result.trace.match(/^spawn$/gm)).toEqual(["spawn"]);
+		expect(result.trace.match(/^profile:.*$/gm)).toEqual(["profile:agy-neon-01"]);
+		expect(result.trace.match(/^session\/prompt$/gm) ?? []).toHaveLength(prompted ? 1 : 0);
+	}, 30_000);
 }
 
-it(
-	"rejects an unsigned profile before agy could fall back to a shared sign-in with the same identity",
-	async () => {
-		const result = await turn("normal", { signedIn: false });
-		expect(result.code).toBe(1);
-		expect(result.stderr).toContain("sign-in required for the selected profile");
-		expect(result.trace).toBe("");
-	},
-	30_000,
-);
+it("rejects an unsigned profile before agy could fall back to a shared sign-in with the same identity", async () => {
+	const result = await turn("normal", { signedIn: false });
+	expect(result.code).toBe(1);
+	expect(result.stderr).toContain("sign-in required for the selected profile");
+	expect(result.trace).toBe("");
+}, 30_000);
 
-it(
-	"rejects the unpinned route without launching agy",
-	async () => {
-		const result = await turn("normal", { account: "standalone" });
-		expect(result.code).toBe(2);
-		expect(result.trace).toBe("");
-	},
-	30_000,
-);
+it("rejects the unpinned route without launching agy", async () => {
+	const result = await turn("normal", { account: "standalone" });
+	expect(result.code).toBe(2);
+	expect(result.trace).toBe("");
+}, 30_000);
 
 for (const profileName of ["agy-neon-01", "agy-neon-02"] as const) {
-	it(
-		`refuses a receipt from the other profile with the same address when selecting ${profileName}`,
-		async () => {
-			const result = await turn("wrong-profile-same-address", { profileName });
-			expect(result.code).toBe(1);
-			expect(result.stderr).toContain("did not confirm the pinned account");
-			expect(result.trace).toContain(`profile:${profileName}\n`);
-			expect(result.trace).not.toContain("session/prompt");
-		},
-		30_000,
-	);
+	it(`refuses a receipt from the other profile with the same address when selecting ${profileName}`, async () => {
+		const result = await turn("wrong-profile-same-address", { profileName });
+		expect(result.code).toBe(1);
+		expect(result.stderr).toContain("did not confirm the pinned account");
+		expect(result.trace).toContain(`profile:${profileName}\n`);
+		expect(result.trace).not.toContain("session/prompt");
+	}, 30_000);
 }
 
-it(
-	"checks billing on the selected profile before launching agy",
-	async () => {
-		const result = await turn("normal", {
-			settings: { useG1Credits: true },
-		});
+it("checks billing on the selected profile before launching agy", async () => {
+	const result = await turn("normal", {
+		settings: { useG1Credits: true },
+	});
+	expect(result.code).toBe(1);
+	expect(result.stderr).toContain("Turn Use AI Credits off");
+	expect(result.trace).toBe("");
+}, 30_000);
+
+it("refuses a named T3 account without launching agy or substituting standalone", async () => {
+	const result = await turn("normal", { account: "t3:account-a" });
+	expect(result.code).toBe(2);
+	expect(result.stderr).toContain("T3 Code account");
+	expect(result.trace).toBe("");
+}, 30_000);
+
+it("stops an unsigned native session without starting login or sending the prompt", async () => {
+	const result = await turn("unsigned");
+	expect(result.code).toBe(1);
+	expect(result.stderr).toContain("sign-in required for the selected profile");
+	expect(result.trace.trim().split("\n")).toEqual(["spawn", "profile:agy-neon-01", "initialize", "session/new"]);
+}, 30_000);
+
+it("stops on an unsupported version before opening a session", async () => {
+	const result = await turn("unsupported");
+	expect(result.code).toBe(1);
+	expect(result.trace.trim().split("\n")).toEqual(["spawn", "profile:agy-neon-01", "initialize"]);
+}, 30_000);
+
+it("reports a failed turn without printing raw agent errors or retrying", async () => {
+	const result = await turn("error");
+	expect(result.code).toBe(1);
+	expect(result.stderr).toContain("session/prompt failed");
+	expect(result.stderr).not.toContain("sensitive error payload");
+	expect(result.trace.match(/session\/prompt/g)).toHaveLength(1);
+}, 30_000);
+
+it("blocks AI credits and paid provider configuration before launching agy", async () => {
+	for (const settings of [
+		{ useG1Credits: true },
+		{ useG1Credits: undefined },
+		{ useG1Credits: "false" },
+		{ modelProvider: "gemini" },
+	]) {
+		const result = await turn("normal", { settings });
 		expect(result.code).toBe(1);
-		expect(result.stderr).toContain("Turn Use AI Credits off");
 		expect(result.trace).toBe("");
-	},
-	30_000,
-);
-
-it(
-	"refuses a named T3 account without launching agy or substituting standalone",
-	async () => {
-		const result = await turn("normal", { account: "t3:account-a" });
-		expect(result.code).toBe(2);
-		expect(result.stderr).toContain("T3 Code account");
-		expect(result.trace).toBe("");
-	},
-	30_000,
-);
-
-it(
-	"stops an unsigned native session without starting login or sending the prompt",
-	async () => {
-		const result = await turn("unsigned");
-		expect(result.code).toBe(1);
-		expect(result.stderr).toContain("sign-in required for the selected profile");
-		expect(result.trace.trim().split("\n")).toEqual(["spawn", "profile:agy-neon-01", "initialize", "session/new"]);
-	},
-	30_000,
-);
-
-it(
-	"stops on an unsupported version before opening a session",
-	async () => {
-		const result = await turn("unsupported");
-		expect(result.code).toBe(1);
-		expect(result.trace.trim().split("\n")).toEqual(["spawn", "profile:agy-neon-01", "initialize"]);
-	},
-	30_000,
-);
-
-it(
-	"reports a failed turn without printing raw agent errors or retrying",
-	async () => {
-		const result = await turn("error");
-		expect(result.code).toBe(1);
-		expect(result.stderr).toContain("session/prompt failed");
-		expect(result.stderr).not.toContain("sensitive error payload");
-		expect(result.trace.match(/session\/prompt/g)).toHaveLength(1);
-	},
-	30_000,
-);
-
-it(
-	"blocks AI credits and paid provider configuration before launching agy",
-	async () => {
-		for (const settings of [
-			{ useG1Credits: true },
-			{ useG1Credits: undefined },
-			{ useG1Credits: "false" },
-			{ modelProvider: "gemini" },
-		]) {
-			const result = await turn("normal", { settings });
-			expect(result.code).toBe(1);
-			expect(result.trace).toBe("");
-		}
-	},
-	30_000,
-);
+	}
+}, 30_000);
 
 posixIt(
 	"cancels the existing ACP turn on Ctrl+C and returns the interrupted exit status",

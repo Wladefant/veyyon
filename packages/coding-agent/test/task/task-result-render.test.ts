@@ -346,7 +346,10 @@ describe("task live progress rendering", () => {
 				results,
 				pendingCancellations: ["StillWriting"],
 				totalDurationMs: 1,
-				progress: [{ ...makeProgress([]), id: "StillWriting" }, { ...makeProgress([]), id: "Background" }],
+				progress: [
+					{ ...makeProgress([]), id: "StillWriting" },
+					{ ...makeProgress([]), id: "Background" },
+				],
 			};
 			const view = taskToolView.renderResult({ content: [], details }, { partial: false, expanded: true });
 			expect(view).toMatchObject({ state: "warning", header: { status: "warning" } });

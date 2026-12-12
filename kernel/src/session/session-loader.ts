@@ -103,7 +103,9 @@ function splitTitleSlot(content: string): {
 	slot: SessionTitleUpdate | undefined;
 	slotLineBytes: number | undefined;
 } {
-	const slot = titleUpdateFromSlot(parseTitleSlotFromContent(content.charCodeAt(0) === 0xfeff ? content.slice(1) : content));
+	const slot = titleUpdateFromSlot(
+		parseTitleSlotFromContent(content.charCodeAt(0) === 0xfeff ? content.slice(1) : content),
+	);
 	if (!slot) return { body: content, slot: undefined, slotLineBytes: undefined };
 	const newlineIndex = content.indexOf("\n");
 	return {
@@ -736,7 +738,13 @@ export async function loadEntriesFromFileStream(
 		handle = await fs.promises.open(filePath, "r");
 	} catch (err) {
 		if (isEnoent(err)) {
-			return { entries: [], titleSlot: undefined, layout: undefined, receiptLines: [], invalidReceiptEncoding: false };
+			return {
+				entries: [],
+				titleSlot: undefined,
+				layout: undefined,
+				receiptLines: [],
+				invalidReceiptEncoding: false,
+			};
 		}
 		throw err;
 	}

@@ -14,8 +14,14 @@ export default class Antigravity extends Command {
 	static flags = {
 		binary: Flags.string({ description: "Absolute path to the Google-installed agy executable", required: true }),
 		model: Flags.string({ description: "Exact Antigravity ACP model ID for this turn only", required: true }),
-		"profile-dir": Flags.string({ description: "Absolute path to an existing native Antigravity app-data directory", required: true }),
-		"account-sha256": Flags.string({ description: "SHA-256 of the trimmed, lowercase Google account address", required: true }),
+		"profile-dir": Flags.string({
+			description: "Absolute path to an existing native Antigravity app-data directory",
+			required: true,
+		}),
+		"account-sha256": Flags.string({
+			description: "SHA-256 of the trimmed, lowercase Google account address",
+			required: true,
+		}),
 	};
 
 	static examples = [
@@ -42,7 +48,13 @@ export default class Antigravity extends Command {
 		const model = flags.model?.trim();
 		const directory = flags["profile-dir"];
 		const accountSha256 = flags["account-sha256"];
-		if (!directory || !path.isAbsolute(directory) || !accountSha256 || !/^[a-f0-9]{64}$/.test(accountSha256) || !model) {
+		if (
+			!directory ||
+			!path.isAbsolute(directory) ||
+			!accountSha256 ||
+			!/^[a-f0-9]{64}$/.test(accountSha256) ||
+			!model
+		) {
 			throw new CliUsageError(
 				"Select profile with an absolute --profile-dir, a lowercase --account-sha256, and --model.",
 			);
