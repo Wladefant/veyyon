@@ -348,7 +348,7 @@ describe("task live progress rendering", () => {
 				totalDurationMs: 1,
 				progress: [{ ...makeProgress([]), id: "StillWriting" }, { ...makeProgress([]), id: "Background" }],
 			};
-			const view = taskToolView.renderResult({ content: [], details }, { partial: false });
+			const view = taskToolView.renderResult({ content: [], details }, { partial: false, expanded: true });
 			expect(view).toMatchObject({ state: "warning", header: { status: "warning" } });
 			const text = renderResultText(details, true, uiTheme);
 			expect(text).toContain("Cancellation pending");

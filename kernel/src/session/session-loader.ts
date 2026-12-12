@@ -735,7 +735,9 @@ export async function loadEntriesFromFileStream(
 	try {
 		handle = await fs.promises.open(filePath, "r");
 	} catch (err) {
-		if (isEnoent(err)) return { entries: [], titleSlot: undefined, layout: undefined, receiptLines: [] };
+		if (isEnoent(err)) {
+			return { entries: [], titleSlot: undefined, layout: undefined, receiptLines: [], invalidReceiptEncoding: false };
+		}
 		throw err;
 	}
 	let cooling: LoadCooling | undefined;
