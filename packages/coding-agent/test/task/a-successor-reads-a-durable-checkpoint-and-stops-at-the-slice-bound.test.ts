@@ -21,6 +21,7 @@ import * as successorCheckpoint from "@veyyon/coding-agent/task/successor-checkp
 import type { AgentDefinition, SingleResult, TaskParams } from "@veyyon/coding-agent/task/types";
 import { TempDir } from "@veyyon/utils";
 import * as atomicWriter from "@veyyon/utils/atomic-write";
+import { firstToolResultText } from "../helpers/tool-result-text";
 import { makeToolSession, type ToolSessionOverrides } from "../helpers/tool-session";
 
 const assignment = "Continue the same slice.";
@@ -145,7 +146,7 @@ describe("explicit bounded lane successors", () => {
 			expect(refused.isError).toBe(true);
 			expect(JSON.stringify(refused.content)).toContain("successor-checkpoint-unavailable");
 			expect(JSON.stringify(refused.content)).toContain("spawn a fresh lane");
-			expect(JSON.stringify(refused.content)).toContain(`history://${predecessor}`);
+			expect(firstToolResultText(refused)).toContain(`history://${predecessor}`);
 		}
 		expect(executed).toHaveLength(0);
 	});
@@ -564,6 +565,7 @@ describe("explicit bounded lane successors", () => {
 		tools: { value: ["read"], pinned: true },
 		spawns: { value: ["task"], pinned: true },
 		model: { value: ["openai/gpt-4.1"], pinned: true },
+		antigravityModel: { value: "gemini-4-neon", pinned: true },
 		thinkingLevel: { value: "high", pinned: true },
 		output: { value: { type: "object", properties: { value: { type: "string" } } }, pinned: true },
 		blocking: { value: true, pinned: true },

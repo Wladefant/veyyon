@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import { Args, Command, Flags } from "@veyyon/utils/cli";
 import { CliUsageError } from "@veyyon/utils/cli-usage-error";
-import { runAntigravityCliTurn } from "../cli/antigravity-cli";
+import { isAntigravityExecutablePath, runAntigravityCliTurn } from "../cli/antigravity-cli";
 
 export default class Antigravity extends Command {
 	static description = "Run a turn with Google's official Antigravity CLI over ACP";
@@ -35,11 +35,7 @@ export default class Antigravity extends Command {
 		}
 		const binary = flags.binary ?? "";
 		const prompt = args.prompt ?? "";
-		const name = path.basename(binary);
-		if (
-			!path.isAbsolute(binary) ||
-			(process.platform === "win32" ? name.toLowerCase() !== "agy.exe" : name !== "agy")
-		) {
+		if (!isAntigravityExecutablePath(binary)) {
 			throw new CliUsageError(
 				"--binary must be an absolute path to the official agy executable (agy.exe on Windows).",
 			);

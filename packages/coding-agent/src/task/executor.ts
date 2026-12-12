@@ -1284,7 +1284,7 @@ function salvageCutoffRun(
  * agent:// URL integration. A failed write is non-fatal: the path stays set and the measurement is
  * absent.
  */
-async function writeOutputArtifact(
+export async function writeOutputArtifact(
 	artifactsDir: string | undefined,
 	id: string,
 	rawOutput: string,
@@ -2684,6 +2684,13 @@ export async function runSubprocess(spawnOptions: ExecutorOptions): Promise<Sing
 	const { agent, id, worktree, modelOverride, signal } = spawnOptions;
 	const startTime = Date.now();
 	if (signal?.aborted) return cancelledBeforeStart(spawnOptions);
+	if (agent.antigravityModel !== undefined) {
+		return startupFailedBeforeMonitor(
+			spawnOptions,
+			new Error("Antigravity roles can only run through task."),
+			startTime,
+		);
+	}
 	const perfStartedAt = performance.now();
 
 	// An agent ALWAYS gets a durable session file — never an in-memory session that would silently lose

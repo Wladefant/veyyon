@@ -60,6 +60,57 @@ Veyyon prints the reply on stdout and the route and result status on stderr.
 [Google's ACP guide](https://antigravity.google/docs/cli/acp/) ·
 [AI credit settings](https://antigravity.google/docs/cli/credits/)
 
+### Opt in to an Antigravity task role
+
+An Antigravity task role runs one turn through `agy acp`. It returns through the
+normal `task` job result, but you cannot send it a follow-up or revive it.
+Veyyon does not give it Veyyon tools, MCP servers, or repository grants. Native
+Antigravity permissions still apply, just as in standalone mode.
+
+1. Copy the exact model ID from your authorized Antigravity ACP session's model
+   options. The name shown in the model picker is not the ID.
+2. Save this template as `~/.veyyon/subagents/agy-research.md`. Replace the
+   `antigravityModel` value with your exact model ID.
+
+   ```markdown
+   ---
+   name: agy-research
+   description: Run one research turn in Antigravity.
+   antigravityModel: "<exact ACP model ID>"
+   # Illustrative Neon example: antigravityModel: gemini-4-neon
+   # Illustrative Hydrogen example: antigravityModel: gemini-4-hydrogen
+   ---
+   Return findings and supporting evidence. Do not change files.
+   ```
+
+3. Opt in from the active profile's `config.yml`. Use the absolute path to the
+   Google-installed `agy` (`agy.exe` on Windows). A `--config` overlay cannot
+   supply this path or the role's native profile. Use the same profile directory
+   and account fingerprint you verified with the standalone command.
+
+   ```yaml
+   agent:
+     antigravityBinary: /absolute/path/to/agy
+     antigravityProfiles:
+       agy-research:
+         directory: /absolute/path/to/profile/antigravity-acp
+         accountSha256: "<lowercase SHA-256 of your Google account address>"
+     agents:
+       agy-research:
+         enabled: true
+   ```
+
+4. Ask Veyyon to delegate a task to `agy-research`.
+
+Only user roles can use these bindings. To delegate to a different account,
+create a second role with its own profile binding. If authentication fails or
+the selected account runs out of quota, the job ends without switching accounts.
+
+No Antigravity role ships enabled. The pin does not appear in `/model` and does
+not change the parent's model. If `agy` does not confirm the requested model,
+Veyyon does not send the prompt. Plan mode, Veyyon isolation, successor
+checkpoints, ownership leases, and repository grants are not supported.
+
 ## Client configuration
 
 Zed:
