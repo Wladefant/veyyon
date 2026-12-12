@@ -231,30 +231,16 @@ describe("task spawn routing", () => {
 	it("reports the resolved spawn identity before execution and again at completion", async () => {
 		using scratch = TempDir.createSync("task-spawn-native-identity-");
 		const ledgerPath = scratch.join("ledger.json");
-		await Bun.write(
-			ledgerPath,
-			JSON.stringify({
-				version: 2,
-				requests: {
-					"ticket-verifier": {
-						state: "review",
-						native_claim: {
-							version: 1,
-							state: "active",
-							worker_id: "VerifierSpawn",
-							run_id: "run-verifier",
-							task_handle: "agent://VerifierSpawn",
-							fence: { state: "review", stage: "review", epoch: 0, head: null },
-						},
-					},
-				},
-			}),
-		);
+		// The bridge has its own integration suite. Check its exact admission request
+		// and ordering without requiring a machine-local workflow backend.
+		const events: string[] = [];
+		const admission = vi.spyOn(ledger, "assertNativeDispatchAdmitted").mockImplementation(async () => {
+			events.push("admit");
+		});
 		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
 			agents: [taskAgent, reviewerAgent],
 			projectAgentsDir: null,
 		});
-		const events: string[] = [];
 		const starts: Array<{ agentId: string; agentName: string; ticketId?: string; runId?: string }> = [];
 		const completions: Array<{ agentId: string; agentName: string; ticketId?: string; runId?: string }> = [];
 		const runSpy = vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
@@ -282,9 +268,7 @@ describe("task spawn routing", () => {
 			}),
 		);
 
-		const previousWorkflowsDir = process.env.VEYYON_WORKFLOWS_DIR;
-		process.env.VEYYON_WORKFLOWS_DIR = scratch.join("no-worker-backend");
-		const spawn = tool.execute("tc-verifier-spawn", {
+		const result = await tool.execute("tc-verifier-spawn", {
 			agent: "reviewer",
 			name: "VerifierSpawn",
 			task: "Review this.",
@@ -293,17 +277,11 @@ describe("task spawn routing", () => {
 			ledgerPath,
 			nativeDispatchBound: true,
 		} as TaskParams);
-		const result = await spawn.finally(() => {
-			if (previousWorkflowsDir === undefined) {
-				delete process.env.VEYYON_WORKFLOWS_DIR;
-			} else {
-				process.env.VEYYON_WORKFLOWS_DIR = previousWorkflowsDir;
-			}
-		});
-
+		expect(admission).toHaveBeenCalledTimes(1);
+		expect(admission).toHaveBeenCalledWith("run-verifier", "agent://VerifierSpawn", ledgerPath, "ticket-verifier");
 		expect(result.details?.results[0]?.agent).toBe("reviewer");
 		expect(runSpy).toHaveBeenCalledTimes(1);
-		expect(events).toEqual(["start", "execute", "complete"]);
+		expect(events).toEqual(["admit", "start", "execute", "complete"]);
 		expect(starts).toEqual([
 			{
 				agentId: "VerifierSpawn",
