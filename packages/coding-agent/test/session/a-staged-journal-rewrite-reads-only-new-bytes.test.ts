@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { SubagentLaunchGrant } from "@veyyon/kernel/session/session-entries";
 import { STREAM_LOAD_THRESHOLD_BYTES } from "@veyyon/kernel/session/session-loader";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import {
@@ -114,7 +115,7 @@ function foreignMessageRow(id: string, content: string): string {
 }
 
 function receiptPair(rootSessionId: string, dir: string, kind: "bom" | "invalid UTF-8" | "identical") {
-	const receipt = {
+	const receipt: SubagentLaunchGrant = {
 		type: "subagent_launch_grant",
 		version: 1,
 		rootSessionId,
@@ -124,11 +125,12 @@ function receiptPair(rootSessionId: string, dir: string, kind: "bom" | "invalid 
 		grants: { mergeRepos: [], dismissRepos: [] },
 	};
 	const line = Buffer.from(JSON.stringify(receipt)).toString("latin1");
-	const repeated = kind === "bom"
-		? Buffer.from("\ufeff").toString("latin1") + line
-		: kind === "invalid UTF-8"
-			? line.replace(Buffer.from("\ufffd").toString("latin1"), "\xff")
-			: line;
+	const repeated =
+		kind === "bom"
+			? Buffer.from("\ufeff").toString("latin1") + line
+			: kind === "invalid UTF-8"
+				? line.replace(Buffer.from("\ufffd").toString("latin1"), "\xff")
+				: line;
 	return { receipt, line, repeated };
 }
 
@@ -688,7 +690,8 @@ describe("staged journal rewrite reads only new bytes", () => {
 					await reopened.appendSubagentLaunchGrant(later);
 					expect(reopened.getSubagentLaunchGrants()).toEqual([first, second, later]);
 				} else {
-					const problem = kind === "conflicting" ? "two receipts share an identity" : "the receipt version is not 1";
+					const problem =
+						kind === "conflicting" ? "two receipts share an identity" : "the receipt version is not 1";
 					const error = `Subagent launch grants are unverified: ${problem}`;
 					expect(() => reopened!.getSubagentLaunchGrants()).toThrow(error);
 					await expect(reopened.appendSubagentLaunchGrant(later)).rejects.toThrow(error);
@@ -726,9 +729,10 @@ describe("staged journal rewrite reads only new bytes", () => {
 				const fullWrite = spyOn(storage, "writeTextAtomic");
 				const tailWrite = spyOn(storage, "rewriteTailAtomic");
 				for (const publish of ["tail", "full"] as const) {
-					const write = publish === "tail"
-						? reopened.setCwd(path.join(dir, "moved"), { validate: false })
-						: reopened.rewriteEntries();
+					const write =
+						publish === "tail"
+							? reopened.setCwd(path.join(dir, "moved"), { validate: false })
+							: reopened.rewriteEntries();
 					if (identical) {
 						await write;
 						expect(publish === "tail" ? tailWrite : fullWrite).toHaveBeenCalledTimes(1);

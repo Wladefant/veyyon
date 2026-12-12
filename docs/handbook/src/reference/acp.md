@@ -21,6 +21,45 @@ reported at `session/new` rather than at startup: the request fails with
 Implementation: `packages/coding-agent/src/modes/acp/`. The RPC surface in
 [The RPC surface](./rpc.md) is a separate protocol; a client uses one or the other.
 
+## Run Antigravity from Veyyon
+
+`veyyon antigravity` is an ACP **client**. It starts the official Google CLI as `agy acp`
+and sends one prompt. It does not expose a Gemini model to Veyyon's own agent loop.
+
+Pass the absolute path to the Google-installed executable (`agy.exe` on Windows). Run the
+command in the workspace you want Antigravity to see. Select an existing native
+Antigravity profile and pass its account fingerprint and model ID.
+
+```console
+$ veyyon antigravity profile "Explain the parser." --binary /absolute/path/to/agy \
+  --profile-dir /absolute/path/to/profile/antigravity-acp \
+  --account-sha256 <64-lowercase-hex-digits> --model gemini-pro-orchestrator-neon
+```
+
+The directory must contain the native personal OAuth settings and a local native sign-in.
+Veyyon checks for a fresh receipt from the launched process in that profile's log directory.
+It checks the account fingerprint before sending the prompt. It does not import credentials,
+use the default sign-in, or accept a T3 Code account name.
+
+Use `--model gemini-4-hydrogen` to choose a model for this turn only. Use the ID from
+Antigravity's ACP options, not a Veyyon model name or an effort suffix from `agy models`.
+Veyyon prints the model that agy confirms for the session. If the model is unavailable
+or agy cannot confirm the switch, the command ends before it sends the prompt. This
+does not change the default model in Veyyon or Antigravity.
+
+The command uses Antigravity plan limits, not the Google AI Ultra third-party pilot.
+Turn **Use AI Credits** off in `agy` with `/config`. The selected profile must explicitly set `useG1Credits` to `false`. The command refuses known API billing
+or credit overage settings and does not inherit API-key or alternate-profile variables.
+It does not retry failures or switch accounts.
+
+Antigravity keeps its own tools, permissions and conversation history. Veyyon requests the
+Antigravity terminal sandbox and denies permission requests it receives; it cannot override
+native rules that already grant a tool access. Use a trusted workspace. Press Ctrl+C to cancel.
+Veyyon prints the reply on stdout and the route and result status on stderr.
+
+[Google's ACP guide](https://antigravity.google/docs/cli/acp/) ·
+[AI credit settings](https://antigravity.google/docs/cli/credits/)
+
 ## Client configuration
 
 Zed:

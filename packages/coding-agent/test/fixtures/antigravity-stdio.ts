@@ -1,0 +1,142 @@
+import { appendFileSync, mkdirSync, utimesSync } from "node:fs";
+import * as path from "node:path";
+import { createInterface } from "node:readline";
+
+// A wire peer, never a provider. The CLI launches this fixture instead of contacting Google.
+const scenario = path.basename(process.cwd());
+const geminiArg = process.argv.indexOf("--gemini-dir");
+const appDataArg = process.argv.indexOf("--app-data-dir");
+const geminiDir = geminiArg < 0 ? undefined : process.argv[geminiArg + 1];
+const appDataDir = appDataArg < 0 ? undefined : process.argv[appDataArg + 1];
+const profile = geminiDir && appDataDir ? path.join(geminiDir, appDataDir) : undefined;
+const account = geminiDir && appDataDir ? path.basename(geminiDir) : undefined;
+const id = "test-session";
+const trace = (value: string) => appendFileSync("trace.txt", `${value}\n`);
+const send = (packet: object) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...packet })}\n`);
+const update = (sessionId: string, text: string) =>
+	send({
+		method: "session/update",
+		params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } },
+	});
+trace("spawn");
+if (account) trace(`profile:${account}`);
+const model = {
+	id: "model",
+	name: "Model",
+	category: "model",
+	type: "select",
+	currentValue: "gemini-4-neon",
+	options: [
+		{
+			group: "gemini",
+			name: "Gemini",
+			options: [
+				{ value: "gemini-4-neon", name: "Gemini 4 Neon" },
+				{ value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+			],
+		},
+	],
+};
+let promptId: number | string | undefined;
+for await (const line of createInterface({ input: process.stdin })) {
+	const message = JSON.parse(line);
+	const reply = (result: object) => send({ id: message.id, result });
+	trace(message.method ?? "response");
+	switch (message.method) {
+		case "initialize":
+			reply({
+				protocolVersion: scenario === "unsupported" ? 99 : 1,
+				agentInfo: { name: "Antigravity ACP Server", version: "fixture" },
+				agentCapabilities: { sessionCapabilities: { close: {} } },
+			});
+			break;
+		case "session/new":
+			if (scenario === "unsigned" || (scenario === "profile-unsigned" && account === "agy-neon-01")) {
+				send({ id: message.id, error: { code: -32000, message: "Authentication required" } });
+				break;
+			}
+			if (profile) {
+				const alternate = account === "agy-neon-01" ? "agy-neon-02" : "agy-neon-01";
+				const receiptProfile =
+					scenario === "wrong-profile-same-address"
+						? path.join(path.dirname(path.dirname(profile)), alternate, path.basename(profile))
+						: profile;
+				const logs = path.join(receiptProfile, "log");
+				mkdirSync(logs, { recursive: true });
+				const isolated =
+					process.env.SSH_CONNECTION &&
+					process.env.SSH_CONNECTION !== "not-a-real-ssh-connection" &&
+					process.env.AGY_ACP_FORCE_FILE_STORAGE === "1";
+				const signedInAs = scenario === "wrong-identity" || !isolated ? "wrong-account" : "agy-neon-01";
+				const log = path.join(logs, `acp-server-fixture-${process.pid}.log`);
+				appendFileSync(log, `INFO OAuth: authenticated successfully as ${signedInAs}@fixture.invalid\n`);
+				if (scenario === "stale-identity") utimesSync(log, 0, 0);
+			}
+			reply({ sessionId: id, configOptions: [model] });
+			break;
+		case "session/set_config_option":
+			if (
+				scenario !== "model-not-applied" &&
+				message.params.sessionId === id &&
+				message.params.configId === "model"
+			) {
+				model.currentValue = message.params.value;
+			}
+			reply({ configOptions: [model] });
+			break;
+		case "session/prompt":
+			promptId = message.id;
+			if (scenario === "selected-model") update(id, `${model.currentValue}: `);
+			if (scenario === "cancel" || scenario === "cancel-forced") {
+				if (scenario === "cancel-forced") {
+					const helper = Bun.spawn([process.execPath, "-e", "await Bun.sleep(20000)"], {
+						stdin: "ignore",
+						stdout: "inherit",
+						stderr: "ignore",
+					});
+					trace(`helper:${helper.pid}`);
+				}
+				update(id, "ready to cancel");
+			} else if (scenario === "error") {
+				send({ id: promptId, error: { code: -32603, message: "sensitive error payload" } });
+			} else if (scenario === "profile-quota" && account === "agy-neon-01") {
+				send({ id: promptId, error: { code: 429, message: "Quota exhausted for agy-neon-01@fixture.invalid" } });
+			} else {
+				if (
+					["GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GEMINI_HOME"].some(key => process.env[key]) ||
+					process.env.SSH_CONNECTION === "not-a-real-ssh-connection"
+				) {
+					send({ id: promptId, error: { code: -32603, message: "ambient override inherited" } });
+					break;
+				}
+				update("unrelated-session", "discard this");
+				update(id, message.params.prompt[0].text);
+				send({
+					id: "permission",
+					method: "session/request_permission",
+					params: {
+						sessionId: id,
+						toolCall: { toolCallId: "tool-1" },
+						options: [
+							{ kind: "allow_once", name: "Allow", optionId: "allow" },
+							{ kind: "reject_once", name: "Deny", optionId: "deny" },
+						],
+					},
+				});
+			}
+			break;
+		case "session/cancel":
+			if (scenario !== "cancel-forced" && message.params.sessionId === id) {
+				send({ id: promptId, result: { stopReason: "cancelled" } });
+			}
+			break;
+		case "session/close":
+			reply({});
+			break;
+		default:
+			if (message.id === "permission") {
+				update(id, message.result?.outcome?.optionId === "deny" ? " denied" : " not denied");
+				send({ id: promptId, result: { stopReason: "end_turn" } });
+			}
+	}
+}
