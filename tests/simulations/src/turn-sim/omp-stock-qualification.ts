@@ -25,6 +25,19 @@ export type OmpFixture = (
 	request: Request,
 ) => { status?: 200 | 401; body: object } | { chunks: readonly object[] };
 
+function isFixtureRequest(value: unknown): value is Parameters<OmpFixture>[0] {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		"model" in value &&
+		typeof value.model === "string" &&
+		"messages" in value &&
+		Array.isArray(value.messages) &&
+		(!("tools" in value) || Array.isArray(value.tools)) &&
+		(!("stream" in value) || typeof value.stream === "boolean")
+	);
+}
+
 interface Reply {
 	model: string;
 	usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
@@ -67,7 +80,9 @@ export async function qualifyOmpTurn(
 				if (request.method !== "POST" || new URL(request.url).pathname !== "/v1/chat/completions") {
 					return new Response(null, { status: 404 });
 				}
-				const reply = respond(await request.json(), request);
+				const body = await request.json();
+				if (!isFixtureRequest(body)) return new Response(null, { status: 400 });
+				const reply = respond(body, request);
 				// Only generated JSON or SSE, with no redirects or custom headers.
 				if ("chunks" in reply) {
 					const data = reply.chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join("");

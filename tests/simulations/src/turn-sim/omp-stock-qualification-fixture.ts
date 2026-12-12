@@ -25,13 +25,15 @@ if (!/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/v1$/.test(baseUrl) || models.length !
 	throw new Error("Gateway fixture got an unexpected endpoint or model");
 }
 console.log(JSON.stringify({ ready: true, version: "19.4.11" }));
-const response = await fetch(`${baseUrl}/chat/completions`, {
+const direct: RequestInit = {
 	method: "POST",
 	redirect: "error",
-	proxy: false,
 	headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
 	body: JSON.stringify({ ...request.body, model }),
-});
+};
+// Bun accepts false to bypass HTTP_PROXY but omits it from RequestInit.
+Object.assign(direct, { proxy: false });
+const response = await fetch(`${baseUrl}/chat/completions`, direct);
 console.log(
 	JSON.stringify({
 		id: request.id,
