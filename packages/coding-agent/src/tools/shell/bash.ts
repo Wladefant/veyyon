@@ -797,6 +797,7 @@ export class BashTool
 
 		resolvedEnv?: Record<string, string>;
 		onUpdate?: AgentToolUpdateCallback<BashToolDetails>;
+		reportWatchdogDeadline?: AgentToolContext["reportWatchdogDeadline"];
 		forwardUpdates: boolean;
 	}): ManagedBashJobHandle {
 		const manager = this.session.asyncJobManager;
@@ -833,6 +834,7 @@ export class BashTool
 						sessionKey: `${this.session.getSessionId?.() ?? ""}:async:${jobId}`,
 						timeout: options.timeoutMs ?? 0,
 						signal: runSignal,
+						reportWatchdogDeadline: options.reportWatchdogDeadline,
 						env: options.resolvedEnv,
 						redactOutput: this.session.obfuscateProviderText,
 						artifactPath,
@@ -1024,7 +1026,14 @@ export class BashTool
 		// instead of failing every bash call until a slot frees up.
 		const manager = this.session.asyncJobManager;
 		if (!pty && !bridgeTerminalAvailable && manager && !manager.atCapacity) {
-			return this.#runManagedForeground(call, manager, input.backgroundAfter, signal, onUpdate);
+			return this.#runManagedForeground(
+				call,
+				manager,
+				input.backgroundAfter,
+				signal,
+				onUpdate,
+				ctx?.reportWatchdogDeadline,
+			);
 		}
 		if (clientBridge?.capabilities.terminal && clientBridge.createTerminal && !pty) {
 			const wallTimeStart = performance.now();
@@ -1303,6 +1312,7 @@ export class BashTool
 		backgroundAfterSec: number | undefined,
 		signal: AbortSignal | undefined,
 		onUpdate: AgentToolUpdateCallback<BashToolDetails> | undefined,
+		reportWatchdogDeadline: AgentToolContext["reportWatchdogDeadline"],
 	): Promise<AgentToolResult<BashToolDetails>> {
 		const { timeoutMs, timeoutSec } = call;
 		// A per-call `backgroundAfter` is the model's own deadline. It overrides the
@@ -1323,7 +1333,12 @@ export class BashTool
 		// short-timeout command straight to a background job the moment
 		// auto-background became the default.
 		const startBackgrounded = autoBackgroundActive && configuredThresholdMs === 0;
-		const job = this.#startManagedBashJob({ ...call, onUpdate, forwardUpdates: !startBackgrounded });
+		const job = this.#startManagedBashJob({
+			...call,
+			onUpdate,
+			forwardUpdates: !startBackgrounded,
+			reportWatchdogDeadline: startBackgrounded ? undefined : reportWatchdogDeadline,
+		});
 		const backgroundOptions = { requestedTimeoutSec: call.requestedTimeoutSec, notices: call.notices };
 		if (startBackgrounded) {
 			return buildBackgroundStartResult(job.jobId, "", timeoutSec, {
@@ -1452,7 +1467,13 @@ export class BashTool
 		if (pty && !interactiveUi) {
 			notices.push("pty requested but unavailable in this environment; ran without a terminal");
 		}
-		const { result, wallTimeMs } = await this.#spawnLocal(call, interactiveUi, signal, onUpdate);
+		const { result, wallTimeMs } = await this.#spawnLocal(
+			call,
+			interactiveUi,
+			signal,
+			onUpdate,
+			ctx?.reportWatchdogDeadline,
+		);
 		// A SIGTERM'd command might be the CPU budget's kill, not a crash: when
 		// the watcher fired one, say so on the result.
 		if (("signal" in result ? result.signal : undefined) === 15) {
@@ -1499,6 +1520,7 @@ export class BashTool
 		interactiveUi: ExtensionTerminalCapability | undefined,
 		signal: AbortSignal | undefined,
 		onUpdate: AgentToolUpdateCallback<BashToolDetails> | undefined,
+		reportWatchdogDeadline: AgentToolContext["reportWatchdogDeadline"],
 	): Promise<{ result: BashResult | BashInteractiveResult; wallTimeMs: number }> {
 		// Track output for streaming updates (tail only)
 		const tailBuffer = new TailBuffer(DEFAULT_MAX_BYTES);
@@ -1524,6 +1546,7 @@ export class BashTool
 					sessionKey: this.session.getSessionId?.() ?? undefined,
 					timeout: timeoutMs ?? 0,
 					signal,
+					reportWatchdogDeadline,
 					env: resolvedEnv,
 					redactOutput: this.session.obfuscateProviderText,
 					artifactPath,

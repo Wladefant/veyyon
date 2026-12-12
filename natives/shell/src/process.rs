@@ -1722,6 +1722,7 @@ impl TerminationTargets {
 struct SpawnedProcess {
 	process: Option<Process>,
 	pgid:    Option<i32>,
+	background: bool,
 }
 
 /// Per-run record of the OS processes a single shell command launched,
@@ -1789,9 +1790,9 @@ impl SpawnRegistry {
 	/// crosses the next-sweep watermark, so long-running loops of short
 	/// external commands cannot exhaust the process' FD/handle limit by
 	/// retaining one owned handle per historical spawn.
-	pub fn record(&self, pgid: Option<i32>, process: Option<Process>) {
+	pub fn record(&self, pgid: Option<i32>, process: Option<Process>, background: bool) {
 		let mut state = self.state.lock();
-		state.spawned.push(SpawnedProcess { process, pgid });
+		state.spawned.push(SpawnedProcess { process, pgid, background });
 		if state.spawned.len() >= state.next_sweep_at.max(Self::PRUNE_THRESHOLD) {
 			prune_exited(&mut state.spawned);
 			// Schedule the next sweep `PRUNE_THRESHOLD` further records away.
@@ -1802,6 +1803,13 @@ impl SpawnRegistry {
 			// even if the live set stays large.
 			state.next_sweep_at = state.spawned.len() + Self::PRUNE_THRESHOLD;
 		}
+	}
+
+	/// Only a pinned foreground child can protect the active command from a stall.
+	pub fn has_live_foreground_process(&self) -> bool {
+		self.state.lock().spawned.iter().any(|entry| {
+			!entry.background && entry.process.as_ref().is_some_and(|process| process.status() == ProcessStatus::Running)
+		})
 	}
 
 	/// Build the kill set from the processes recorded so far. Re-read on every
@@ -2120,7 +2128,7 @@ mod tests {
 
 		let registry = SpawnRegistry::new();
 		let pinned = Process::from_pid(long_pid).expect("pin child at record time");
-		registry.record(None, Some(pinned));
+		registry.record(None, Some(pinned), false);
 
 		let live_targets = registry.build_targets();
 		assert!(
@@ -2217,7 +2225,7 @@ mod tests {
 				}
 				thread::sleep(Duration::from_millis(5));
 			}
-			registry.record(None, pinned);
+			registry.record(None, pinned, false);
 		}
 
 		let retained = registry.state.lock().spawned.len();
@@ -2255,7 +2263,7 @@ mod tests {
 		// (pinning ourselves) so the pruner has nothing to remove.
 		let fill = SpawnRegistry::PRUNE_THRESHOLD + 10;
 		for _ in 0..fill {
-			registry.record(None, Process::from_pid(self_pid));
+			registry.record(None, Process::from_pid(self_pid), false);
 		}
 		let after_fill = registry.state.lock().spawned.len();
 		assert_eq!(after_fill, fill, "live-only entries must not be pruned during warm-up");
@@ -2268,7 +2276,7 @@ mod tests {
 		// every one of these records.
 		let extra = 20;
 		for _ in 0..extra {
-			registry.record(None, Process::from_pid(self_pid));
+			registry.record(None, Process::from_pid(self_pid), false);
 		}
 		let after_extra = registry.state.lock().spawned.len();
 		assert_eq!(

@@ -258,6 +258,8 @@ export interface CreateAgentSessionOptions {
 	 * top-level "Main" session, which has no parent.
 	 */
 	parentAgentId?: string;
+	/** Let the initial task prompt own IRC received before it starts. Set only for a fresh child run. */
+	holdIrcUntilFirstPrompt?: boolean;
 	/** Inherited eval executor session id for agents sharing parent eval state. */
 	parentEvalSessionId?: string;
 

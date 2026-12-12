@@ -343,6 +343,7 @@ export interface AgentSessionConfig {
 	 * nobody above it owns the process.
 	 */
 	isSpawned?: boolean;
+	holdIrcUntilFirstPrompt?: boolean;
 	/** Task recursion depth (for subagent sessions). Default: 0 */
 	taskDepth?: number;
 	/** Parent task ID prefix for nested artifact naming (e.g., "Extensions") */
