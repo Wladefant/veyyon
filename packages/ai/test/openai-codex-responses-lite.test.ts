@@ -16,6 +16,7 @@ import {
 import { isOpenAIResponsesProgressEvent } from "@veyyon/ai/providers/openai-shared";
 import type { CodexCompactionRequestContext, FetchImpl, ProviderSessionState } from "@veyyon/ai/types";
 import { buildModel } from "@veyyon/catalog/build";
+import { fetchCodexModels } from "@veyyon/catalog/discovery/codex";
 import { CODEX_CLIENT_VERSION } from "@veyyon/catalog/wire/codex";
 import * as piUtils from "@veyyon/utils";
 import { isRecord } from "@veyyon/utils";
@@ -92,7 +93,14 @@ function createCodexFetchMock(sse: string, onRequest: (captured: CapturedCodexRe
 		if (url.endsWith("/responses")) {
 			onRequest({
 				headers: init?.headers instanceof Headers ? init.headers : new Headers(init?.headers),
-				body: typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {},
+				body: requireRecord(
+					JSON.parse(
+						init?.body instanceof Uint8Array
+							? new TextDecoder().decode(Bun.zstdDecompressSync(init.body))
+							: String(init?.body),
+					),
+					"Codex request",
+				),
 			});
 			return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
 		}
@@ -699,6 +707,61 @@ describe("openai-codex Responses Lite and client metadata wire format", () => {
 				],
 			},
 		]);
+	});
+
+	// The CLI can be current while Veyyon's own client version hides Astra. Exercise discovery
+	// through to the outgoing turn. This checks the wire, not a live account's rollout.
+	it("discovers and sends GPT-6.3 Astra with the same supported client version", async () => {
+		const slug = "gpt-6.3-astra";
+		let version: string | null = null;
+		const listing = await fetchCodexModels({
+			accessToken: createCodexTestToken(),
+			fetchFn: async (input, init) => {
+				version = new URL(input instanceof Request ? input.url : input).searchParams.get("client_version");
+				expect(new Headers(init?.headers).get("version")).toBe(version);
+				// https://help.openai.com/en/articles/20001354-choosing-a-model-in-chatgpt
+				const supported = version && piUtils.compareSemver(version, "0.177.1") >= 0;
+				return Response.json({
+					models: supported
+						? [
+								{
+									slug,
+									use_responses_lite: true,
+									supports_reasoning_effort_updates: true,
+									context_window: 272000,
+									max_context_window: 872000,
+									supported_reasoning_levels: [
+										"low",
+										"medium",
+										"high",
+										"xhigh",
+										"max",
+										"ultra",
+										"persistent",
+									].map(effort => ({ effort })),
+								},
+							]
+						: [],
+				});
+			},
+		});
+		const spec = listing?.models.find(row => row.id === slug);
+		if (!spec) throw new Error(`Astra absent for Codex client ${version}`);
+		const model = buildModel(spec);
+		expect(model.compat.supportsConfigurationUpdate).toBe(true);
+		expect(model.thinking?.efforts?.map(String)).toEqual(["low", "medium", "high", "xhigh", "max"]);
+		let captured: CapturedCodexRequest | undefined;
+		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+			apiKey: createCodexTestToken(),
+			fetch: createCodexFetchMock(createCodexSse(COMPLETED_CODEX_EVENTS), request => {
+				captured = request;
+			}),
+		}).result();
+		expect(result.stopReason).toBe("stop");
+		expect(captured?.headers.get("version")).toBe(version);
+		expect(captured?.headers.get("x-openai-internal-codex-responses-lite")).toBe("true");
+		expect(captured?.headers.get("x-codex-routing-hint")).toBe(`model=${slug}`);
+		expect(captured?.body.model).toBe(slug);
 	});
 
 	it("sends the lite header when the model defaults to Responses Lite", async () => {

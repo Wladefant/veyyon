@@ -23,7 +23,6 @@ import {
 } from "@veyyon/catalog/provider-models";
 import { modelKind } from "@veyyon/catalog/types";
 import { collapseBuiltModelVariants, resolveVariantAlias } from "@veyyon/catalog/variant-collapse";
-import { CODEX_CLIENT_VERSION } from "@veyyon/catalog/wire/codex";
 import {
 	DAY_MS,
 	errorMessage,
@@ -1703,7 +1702,6 @@ export class ModelRegistry {
 					const accountFingerprint = resolveCodexAccountFingerprint(this.authStorage, accessToken);
 					return openaiCodexModelManagerOptions({
 						resolveAccounts: () => resolveCodexDiscoveryAccounts(this.authStorage, accessToken),
-						clientVersion: CODEX_CLIENT_VERSION,
 						fetch: this.#fetch,
 						accountFingerprint,
 					});

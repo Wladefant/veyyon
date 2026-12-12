@@ -13,6 +13,7 @@ const OPENAI_CODEX_PRO_PLAN_TOKENS: Record<string, true> = {
 };
 const OPENAI_CODEX_PAID_PLAN_TOKENS: Record<string, true> = {
 	plus: true,
+	promax: true,
 	business: true,
 	team: true,
 	enterprise: true,
@@ -44,6 +45,7 @@ export function resolveOpenAICodexPlanRequirement(
 	const separator = modelId.lastIndexOf("/");
 	const bareModelId = (separator === -1 ? modelId : modelId.slice(separator + 1)).toLowerCase();
 	if (bareModelId.includes("-spark")) return "pro";
+	if (bareModelId === "gpt-6.3-astra" || bareModelId === "gpt-6.3-astra-wm") return "paid";
 	if (bareModelId === "gpt-5.6" || GPT_56_PAID_CODEX_MODEL_PATTERN.test(bareModelId)) return "paid";
 	return "none";
 }

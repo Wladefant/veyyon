@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Use the same Codex client version for streaming and discovery and prefer eligible paid accounts for GPT-6.3 Astra. ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
+
 ## [1.12.5] - 2026-12-03
 
 - GitHub Copilot GPT-6.2 Sol Responses requests default to detailed reasoning summaries when no summary level is configured.

@@ -12,16 +12,13 @@ import {
 } from "../provider-models/codex-subscription";
 import type { CyberAccessProgram, ModelAccountAccess, ModelReasoningOptions, ModelSpec } from "../types";
 import { discoveryFetch, toArray, toBoolean, toFields, toFiniteNumber, toNonEmptyString } from "../utils";
-import {
-	CODEX_BASE_URL,
-	CODEX_CLIENT_VERSION,
-	getCodexAccountId,
-	OPENAI_HEADER_VALUES,
-	OPENAI_HEADERS,
-} from "../wire/codex";
+import { CODEX_BASE_URL, getCodexAccountId, OPENAI_HEADER_VALUES, OPENAI_HEADERS } from "../wire/codex";
+import { getCodexClientVersion, refreshCodexClientVersion } from "../wire/codex-version";
 import { type DiscoveryFailure, type DiscoveryHooks, readDiscoveryJson } from "./failure";
 
-const DEFAULT_MODEL_LIST_PATHS = ["/codex/models", "/models"] as const;
+// On the official host /models is the ChatGPT web roster, not a Codex fallback.
+const OFFICIAL_PATHS = ["/codex/models"];
+const CUSTOM_PATHS = ["/codex/models", "/models"];
 /**
  * Codex assumes a GPT-5-class pair, not the Claude-class one three sibling discovery modules assume. Prefixed
  * with the provider because these were declared as bare `DEFAULT_CONTEXT_WINDOW` / `DEFAULT_MAX_TOKENS`, the same
@@ -60,6 +57,7 @@ interface CodexModelEntry {
 	priority?: unknown;
 	prefer_websockets?: unknown;
 	use_responses_lite?: unknown;
+	supports_reasoning_effort_updates?: unknown;
 	apply_patch_tool_type?: unknown;
 	available_access_programs?: unknown;
 }
@@ -84,7 +82,7 @@ export interface CodexModelDiscoveryOptions {
 	baseUrl?: string;
 	/** Optional client version attached as `client_version` query parameter. */
 	clientVersion?: string;
-	/** Optional endpoint path candidates. Defaults to `/codex/models`, then `/models`. */
+	/** Optional endpoint path candidates. Defaults to `/codex/models`, then `/models` on custom hosts only. */
 	paths?: readonly string[];
 	/** Additional headers merged on top of required Codex headers. */
 	headers?: Record<string, string>;
@@ -121,13 +119,16 @@ export interface CodexModelDiscoveryResult {
 export async function fetchCodexModels(options: CodexModelDiscoveryOptions): Promise<CodexModelDiscoveryResult | null> {
 	const fetchFn = discoveryFetch(options.fetchFn);
 	const baseUrl = normalizeBaseUrl(options.baseUrl, CODEX_BASE_URL);
-	const paths = normalizePaths(options.paths);
-	const clientVersion = normalizeClientVersion(options.clientVersion) ?? CODEX_CLIENT_VERSION;
+	const official = baseUrl === CODEX_BASE_URL;
+	const paths = normalizePaths(options.paths, official ? OFFICIAL_PATHS : CUSTOM_PATHS);
+	const clientVersion = normalizeClientVersion(options.clientVersion) ?? getCodexClientVersion();
+	if (official && !options.clientVersion && !options.signal?.aborted) refreshCodexClientVersion();
 	const headers = buildCodexHeaders(options, clientVersion);
 	const listingAccountId = codexListingAccountId(options.accessToken, options.accountId);
 
 	let sawSuccessfulResponse = false;
 	for (const path of paths) {
+		if (options.signal?.aborted) return null;
 		const requestUrl = buildModelsUrl(baseUrl, path, clientVersion);
 		const report = (stage: DiscoveryFailure["stage"], detail: string): void =>
 			options.onFailure?.({ stage, url: requestUrl, detail });
@@ -235,15 +236,15 @@ export async function fetchCodexAccountModels(
 	return models;
 }
 
-function normalizePaths(paths: readonly string[] | undefined): string[] {
+function normalizePaths(paths: readonly string[] | undefined, defaults: string[]): string[] {
 	if (!paths || paths.length === 0) {
-		return DEFAULT_MODEL_LIST_PATHS.slice();
+		return defaults;
 	}
 	const normalized = paths
 		.map(path => path.trim())
 		.filter(path => path.length > 0)
 		.map(path => (path.startsWith("/") ? path : `/${path}`));
-	return normalized.length > 0 ? normalized : DEFAULT_MODEL_LIST_PATHS.slice();
+	return normalized.length > 0 ? normalized : defaults;
 }
 
 function buildModelsUrl(baseUrl: string, path: string, clientVersion: string | undefined): string {
@@ -360,6 +361,7 @@ function normalizeCodexModelEntry(
 
 	const input = normalizeInputModalities(payload.input_modalities);
 	const preferWebsockets = toBoolean(payload.prefer_websockets) === true;
+	const supportsConfigurationUpdate = toBoolean(payload.supports_reasoning_effort_updates);
 	const useResponsesLite = toBoolean(payload.use_responses_lite) === true;
 	const applyPatchToolType = toNonEmptyString(payload.apply_patch_tool_type)?.toLowerCase();
 	const priority = toFiniteNumber(payload.priority) ?? Number.MAX_SAFE_INTEGER;
@@ -385,6 +387,7 @@ function normalizeCodexModelEntry(
 			maxTokens,
 			...(preferWebsockets ? { preferWebsockets: true } : {}),
 			...(useResponsesLite ? { useResponsesLite: true } : {}),
+			...(supportsConfigurationUpdate !== undefined ? { compat: { supportsConfigurationUpdate } } : {}),
 			...(reasoningOptions !== undefined ? { reasoningOptions } : {}),
 			...(applyPatchToolType === "freeform" || applyPatchToolType === "function" ? { applyPatchToolType } : {}),
 			...(priority !== Number.MAX_SAFE_INTEGER ? { priority } : {}),

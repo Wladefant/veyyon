@@ -6,7 +6,7 @@
  * honors. This module is that missing half, as data keyed by the served id, so
  * the discovery mapper and the generation pass read the same numbers. Ported
  * from oh-my-pi's `providers/openai-codex.kdl` (6d2bae2c41, 85f2a364ef,
- * df8d87207d, 682680e186, 93e95c7dfc).
+ * df8d87207d, 682680e186, 93e95c7dfc, 94bc2f293a).
  *
  * Not covered: the table is a snapshot. A SKU the endpoint adds later arrives
  * with the discovered window, the default tier multipliers and no price patch
@@ -50,6 +50,7 @@ const CURATED_MAX_CONTEXT_WINDOW: Readonly<Record<string, number>> = {
 	"gpt-6-sol": 872_000,
 	"gpt-daybreak-blue-latest": 872_000,
 	"gpt-6-astra": 922_000,
+	"gpt-6.3-astra": 922_000,
 	"gpt-6.1-sol": 922_000,
 };
 
@@ -60,6 +61,7 @@ const CURATED_MAX_CONTEXT_WINDOW: Readonly<Record<string, number>> = {
  * reads as API-equivalent spend.
  */
 const COST_PATCH: Readonly<Record<string, CodexCost>> = {
+	"gpt-6.3-astra": { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 0 },
 	"gpt-6-astra": { input: 10, output: 50, cacheRead: 1, cacheWrite: 0 },
 	"gpt-6-sol": { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 0 },
 	"gpt-6.1-sol": { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 0 },

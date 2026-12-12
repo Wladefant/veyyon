@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Report the effective Codex client version in `models refresh openai-codex --json` and use it for web search. ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
 - Allow one provider overflow recovery while routine auto-compaction is paused ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).
 - Identify the task request-budget warning as an automated Veyyon notice ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).
 

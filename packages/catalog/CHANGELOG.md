@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Refresh the Codex client version from stable releases, isolate cached listings by version and account set, and read GPT-6.3 Astra subscription metadata. ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
+
 ## [1.12.2] - 2026-11-21
 
 ### Added

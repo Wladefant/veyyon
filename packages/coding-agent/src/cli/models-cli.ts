@@ -13,6 +13,7 @@
  */
 import type { Api, Effort, Model } from "@veyyon/ai";
 import { getSupportedEfforts } from "@veyyon/catalog/model-thinking";
+import { getCodexClientVersion } from "@veyyon/catalog/wire/codex-version";
 import { formatNumber, getProjectDir } from "@veyyon/utils";
 import chalk from "chalk";
 import { ModelRegistry } from "../config/model-registry";
@@ -80,6 +81,7 @@ interface ModelJson {
 }
 
 interface ModelsJson {
+	codexClientVersion?: string;
 	models: ModelJson[];
 }
 
@@ -207,6 +209,7 @@ function renderProviderModels(
 			);
 		}
 		const output: ModelsJson = { models: filtered.slice().sort(byProviderThenId).map(toModelJson) };
+		if (needle === "openai-codex" && action === "refresh") output.codexClientVersion = getCodexClientVersion();
 		writeLine(JSON.stringify(output));
 		return;
 	}

@@ -59,6 +59,21 @@ function collector(): { failures: DiscoveryFailure[]; onFailure: (failure: Disco
 }
 
 describe("Codex discovery", () => {
+	it("never caches the ChatGPT web roster after official Codex discovery fails", async () => {
+		const { failures, onFailure } = collector();
+		let attempts = 0;
+		const result = await fetchCodexModels({
+			accessToken: "test",
+			fetchFn: respondWith(() =>
+				++attempts === 1 ? new Response(null, { status: 503 }) : Response.json({ models: [{ slug: "web-only" }] }),
+			),
+			onFailure,
+		});
+		expect(result).toBeNull();
+		expect(attempts).toBe(1);
+		expect(failures[0]?.url).toContain("/codex/models");
+	});
+
 	/**
 	 * Both routes answer 401, and BOTH are reported: "the token is rejected everywhere" is a different
 	 * problem from "the first route moved", and a reader that reported only the last attempt could not

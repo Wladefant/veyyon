@@ -9,13 +9,13 @@ import { calculateCost, discardAttemptUsage, emptyUsage, scaleUsageCost } from "
 import { toFields, toStringValue } from "@veyyon/catalog/utils";
 import {
 	CODEX_BASE_URL,
-	CODEX_CLIENT_VERSION,
 	type CodexRoutedBody,
 	codexRoutingHint,
 	getCodexAccountId,
 	OPENAI_HEADER_VALUES,
 	OPENAI_HEADERS,
 } from "@veyyon/catalog/wire/codex";
+import { getCodexClientVersion } from "@veyyon/catalog/wire/codex-version";
 import { isTimeoutError, untilAborted } from "@veyyon/utils/abortable";
 import { getInstallId } from "@veyyon/utils/dirs";
 import { $env, $flag } from "@veyyon/utils/env";
@@ -797,7 +797,7 @@ export function createOpenAICodexDirectRequest(options: {
 		options.model.headers,
 		getCodexAccountId(options.accessToken),
 		options.accessToken,
-		CODEX_CLIENT_VERSION,
+		getCodexClientVersion(),
 		normalizeOpenAIPromptCacheKey(options.sessionId),
 		"sse",
 		undefined,
@@ -1446,7 +1446,7 @@ function createCodexRequestContext(
 	const baseUrl = model.baseUrl || CODEX_BASE_URL;
 	const url = resolveCodexResponsesUrl(baseUrl);
 	const transportSessionId = normalizeOpenAIPromptCacheKey(options?.sessionId);
-	const codexClientVersion = CODEX_CLIENT_VERSION;
+	const codexClientVersion = getCodexClientVersion();
 
 	const requestHeaders = { ...(model.headers ?? {}), ...(options?.headers ?? {}) };
 	const rawRequestDump: RawHttpRequestDump = {
@@ -3425,7 +3425,7 @@ const streamOpenAICodexResponsesOnce = (
 						baseUrl: model.baseUrl || CODEX_BASE_URL,
 						url: "",
 						requestHeaders: {},
-						codexClientVersion: CODEX_CLIENT_VERSION,
+						codexClientVersion: getCodexClientVersion(),
 						turnState: {},
 						responsesLite: options?.responsesLite === true,
 						transformedBody: { model: model.id },
@@ -3532,7 +3532,7 @@ export async function prewarmOpenAICodexResponses(
 		providerSessionState,
 	);
 	const turnState = getOrCreateCodexTurnState(metadataSession, sessionKey);
-	const codexClientVersion = CODEX_CLIENT_VERSION;
+	const codexClientVersion = getCodexClientVersion();
 	const requestIdentity = createCodexCompatibilityIdentity(metadataSession);
 	const headers = logger.time(
 		"prewarmCodex:createHeaders",

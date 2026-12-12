@@ -3,10 +3,10 @@ import {
 	cursorModelManagerOptions,
 	devinModelManagerOptions,
 	gitLabDuoWorkflowModelManagerOptions,
-	openaiCodexCacheProviderId,
 	openaiCodexModelManagerOptions,
 	zaiModelManagerOptions,
 } from "../src/provider-models/special";
+import { CODEX_CLIENT_VERSION } from "../src/wire/codex";
 
 // These builders gate the dynamic-discovery closure on a present credential:
 // no credential -> a bare static provider config; credential -> a wired
@@ -90,13 +90,14 @@ describe("openaiCodexModelManagerOptions", () => {
 		expect(await options.fetchDynamicModels?.()).toBeNull();
 	});
 
-	it("namespaces cache under union-v2 and isolates distinct account fingerprints", () => {
-		expect(openaiCodexModelManagerOptions().cacheProviderId).toBe("openai-codex:union-v2");
-		const a = openaiCodexModelManagerOptions({ accountFingerprint: "a" });
-		const b = openaiCodexModelManagerOptions({ accountFingerprint: "a\u0000b" });
-		expect(a.cacheProviderId).toBe("openai-codex:union-v2:a");
-		expect(b.cacheProviderId).toBe("openai-codex:union-v2:a\u0000b");
-		expect(a.cacheProviderId).not.toBe(b.cacheProviderId);
+	it("isolates each version of a Codex account set, including the default version", () => {
+		const key = (accountFingerprint?: string, clientVersion?: string) =>
+			openaiCodexModelManagerOptions({ accountFingerprint, clientVersion }).cacheProviderId;
+		expect(key()).toBe(`openai-codex:union-v2:${CODEX_CLIENT_VERSION}`);
+		expect(key("a")).toBe(`openai-codex:union-v2:${CODEX_CLIENT_VERSION}:a`);
+		expect(key("a")).toBe(key("a", CODEX_CLIENT_VERSION));
+		expect(key("a")).not.toBe(key("a", "0.169.0"));
+		expect(key("a")).not.toBe(key("a\u0000b"));
 	});
 	// WHY: each account is listed the models its tier may use, so discovery lists every signed-in account,
 	// and the cached list belongs to the account set that produced it. A row shared by every account set
@@ -125,7 +126,6 @@ describe("openaiCodexModelManagerOptions", () => {
 		const fallback = await openaiCodexModelManagerOptions({
 			accessToken: "token-blue",
 			accountId: "acc_blue",
-
 		}).fetchDynamicModels?.();
 
 		expect(every?.map(model => [model.id, model.accountAccess])).toEqual([
@@ -135,7 +135,6 @@ describe("openaiCodexModelManagerOptions", () => {
 		expect(fallback?.map(model => model.id)).toEqual(["model-of-acc_blue"]);
 		expect(requested.toSorted()).toEqual(["acc_blue", "acc_blue", "acc_red"]);
 	});
-
 });
 
 describe("cursorModelManagerOptions", () => {

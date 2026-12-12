@@ -6,6 +6,7 @@ import type { DevinModelDiscoveryOptions } from "../discovery/devin";
 import type { ModelManagerOptions } from "../model-manager";
 import { GITLAB_SAAS_URL, TYPESAFE_DEFAULT_BASE_URL } from "../provider-endpoints";
 import type { FetchImpl, ModelSpec } from "../types";
+import { getCodexClientVersion } from "../wire/codex-version";
 
 export function buildGitLabDuoWorkflowFallbackModel(
 	id = "claude_sonnet_4_6_vertex",
@@ -41,8 +42,13 @@ export interface OpenAICodexAccount {
 	accountId?: string;
 }
 
-export function openAICodexModelCacheProviderId(accountFingerprint?: string): string {
-	return accountFingerprint ? `openai-codex:union-v2:${accountFingerprint}` : "openai-codex:union-v2";
+/** A fresh listing from an older client can omit every model released since. */
+export function openAICodexModelCacheProviderId(
+	accountFingerprint?: string,
+	clientVersion = getCodexClientVersion(),
+): string {
+	const key = `openai-codex:union-v2:${clientVersion}`;
+	return accountFingerprint ? `${key}:${accountFingerprint}` : key;
 }
 
 export interface OpenAICodexModelManagerConfig {
@@ -88,7 +94,7 @@ export function openaiCodexModelManagerOptions(
 		config;
 	return {
 		providerId: "openai-codex",
-		cacheProviderId: cacheProviderId ?? openAICodexModelCacheProviderId(accountFingerprint),
+		cacheProviderId: cacheProviderId ?? openAICodexModelCacheProviderId(accountFingerprint, clientVersion),
 		dynamicModelsAuthoritative: true,
 		...(resolveAccounts || accessToken
 			? {

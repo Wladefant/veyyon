@@ -12,6 +12,13 @@ import {
 } from "@veyyon/catalog/provider-models/codex-subscription";
 
 describe("Codex subscription fields", () => {
+	it.each(["gpt-6.3-astra", "gpt-6.3-astra-wm"])("applies the subscription card to %s", id => {
+		expect(codexCostPatch(id)).toEqual({ input: 8, output: 40, cacheRead: 0.4, cacheWrite: 0 });
+		expect(codexServiceTierCost(id)).toEqual({ flex: 0.5, priority: 2 });
+		expect(resolveCodexMaxContextWindow(id, 872_000)).toBe(922_000);
+		expect(resolveCodexMaxContextWindow(id, 1_000_000)).toBe(1_000_000);
+	});
+
 	it("floors only the gpt-5.6 luna/sol/terra SKUs to 1M", () => {
 		expect(codexContextWindowFloor("gpt-5.6-sol")).toBe(1_000_000);
 		expect(codexContextWindowFloor("gpt-5.5")).toBeUndefined();

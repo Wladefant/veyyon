@@ -28,9 +28,7 @@ const STALE_BLOCK_GUARD_MS = 5 * 60_000 + 1;
 function ageCredentialBlockRows(dbPath: string, ageMs = STALE_BLOCK_GUARD_MS + 60_000): void {
 	const db = new Database(dbPath);
 	try {
-		db.prepare("UPDATE auth_credential_blocks SET updated_at = ?").run(
-			Math.floor((Date.now() - ageMs) / 1000),
-		);
+		db.prepare("UPDATE auth_credential_blocks SET updated_at = ?").run(Math.floor((Date.now() - ageMs) / 1000));
 	} finally {
 		db.close();
 	}
@@ -1768,6 +1766,8 @@ describe("AuthStorage codex oauth ranking", () => {
 		["gpt-5.6-sol", "free", "plus"],
 		["gpt-5.6-luna", "go", "business"],
 		["gpt-5.6-sol-pro", "free", "team"],
+		["gpt-6.3-astra", "free", "promax"],
+		["openai-codex/gpt-6.3-astra-wm", "free", "plus"],
 	])("%s routes away from a less-used %s account to an eligible %s account", async (modelId, freePlan, paidPlan) => {
 		if (!authStorage) throw new Error("test setup failed");
 
