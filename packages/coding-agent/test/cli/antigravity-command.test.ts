@@ -2,7 +2,7 @@ import { expect, it } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdir, stat } from "node:fs/promises";
 import * as path from "node:path";
-import type { Process } from "@veyyon/natives";
+import { type Process, ProcessStatus } from "@veyyon/natives";
 import { processHandle } from "@veyyon/utils/native-process";
 import { prepareAntigravityFixture } from "../helpers/antigravity-stdio";
 import { hermeticSpawnEnv } from "../helpers/hermetic-spawn-env";
@@ -50,7 +50,7 @@ async function fixture(scenario: string, opts: FixtureOptions = {}) {
 	const profileName = opts.profileName ?? "agy-neon-01";
 	const selected = path.join(home, "accounts", profileName, "antigravity-acp");
 	const settingsPath = path.join(selected, "settings.json");
-	const settingsText = JSON.stringify({ auth: { type: "oauth-personal" }, ...opts.settings });
+	const settingsText = JSON.stringify({ auth: { type: "oauth-personal" }, useG1Credits: false, ...opts.settings });
 	try {
 		await mkdir(cwd);
 		const binary = await prepareAntigravityFixture(home, wireFixture);
@@ -305,7 +305,12 @@ it(
 it(
 	"blocks AI credits and paid provider configuration before launching agy",
 	async () => {
-		for (const settings of [{ useG1Credits: true }, { modelProvider: "gemini" }]) {
+		for (const settings of [
+			{ useG1Credits: true },
+			{ useG1Credits: undefined },
+			{ useG1Credits: "false" },
+			{ modelProvider: "gemini" },
+		]) {
 			const result = await turn("normal", { settings });
 			expect(result.code).toBe(1);
 			expect(result.trace).toBe("");
@@ -344,14 +349,14 @@ posixIt(
 			const pid = Number((await trace.text()).match(/^helper:(\d+)$/m)?.[1]);
 			expect(pid).toBeGreaterThan(0);
 			helper = processHandle(pid);
-			expect(helper?.status()).toBe("running");
+			expect(helper?.status()).toBe(ProcessStatus.Running);
 			proc.kill("SIGINT");
 			expect(await proc.exited).toBe(130);
 			expect(await helper?.waitForExit({ timeoutMs: 1_000 })).toBe(true);
 			expect((await trace.text()).match(/session\/cancel/g)).toHaveLength(1);
 		} finally {
 			if (proc.exitCode === null) proc.kill("SIGKILL");
-			if (helper?.status() === "running") helper.killTree();
+			if (helper?.status() === ProcessStatus.Running) helper.killTree();
 			cleanup();
 		}
 	},
