@@ -73,6 +73,7 @@ const FREE_TEXT_FLAGS = [
 	"grievances --tool",
 	"gui --endpoint",
 	"knowledge --profile",
+	"launch --account",
 	"launch --alias",
 	"launch --api-key",
 	"launch --max-time",

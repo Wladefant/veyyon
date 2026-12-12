@@ -1,9 +1,10 @@
 import { expect, it } from "bun:test";
 import { createHash } from "node:crypto";
-import { chmod, mkdir, stat } from "node:fs/promises";
+import { mkdir, stat } from "node:fs/promises";
 import * as path from "node:path";
 import type { Process } from "@veyyon/natives";
 import { processHandle } from "@veyyon/utils/native-process";
+import { prepareAntigravityFixture } from "../helpers/antigravity-stdio";
 import { hermeticSpawnEnv } from "../helpers/hermetic-spawn-env";
 
 const cliEntry = path.resolve(import.meta.dirname, "../../src/cli.ts");
@@ -26,7 +27,7 @@ it("exposes a separate opt-in Antigravity command", async () => {
 	}
 }, 30_000);
 
-// The fake executable uses a POSIX shebang; the signed Windows executable is exercised separately.
+// Windows does not send SIGINT to a child through proc.kill().
 const posixIt = it.skipIf(process.platform === "win32");
 const wireFixture = path.resolve(import.meta.dirname, "../fixtures/antigravity-stdio.ts");
 
@@ -45,7 +46,6 @@ async function fixture(scenario: string, opts: FixtureOptions = {}) {
 		GEMINI_HOME: "/would-redirect-native-profile",
 		SSH_CONNECTION: "not-a-real-ssh-connection",
 	});
-	const binary = path.join(home, "agy");
 	const cwd = path.join(home, scenario);
 	const profileName = opts.profileName ?? "agy-neon-01";
 	const selected = path.join(home, "accounts", profileName, "antigravity-acp");
@@ -53,8 +53,7 @@ async function fixture(scenario: string, opts: FixtureOptions = {}) {
 	const settingsText = JSON.stringify({ auth: { type: "oauth-personal" }, ...opts.settings });
 	try {
 		await mkdir(cwd);
-		await Bun.write(binary, `#!/bin/sh\nexec "${process.execPath}" "${wireFixture}" "$@"\n`);
-		await chmod(binary, 0o700);
+		const binary = await prepareAntigravityFixture(home, wireFixture);
 		await Bun.write(settingsPath, settingsText);
 		const fingerprint = createHash("sha256").update("agy-neon-01@fixture.invalid").digest("hex");
 		if (opts.signedIn !== false) await Bun.write(path.join(selected, "antigravity-oauth-token"), "fixture");
@@ -101,7 +100,7 @@ async function turn(scenario: string, opts?: FixtureOptions) {
 	}
 }
 
-posixIt(
+it(
 	"forwards the exact text to one native session, streams its reply, and denies permission requests",
 	async () => {
 		const result = await turn("normal");
@@ -121,7 +120,7 @@ posixIt(
 	30_000,
 );
 
-posixIt(
+it(
 	"switches the current ACP session model before the prompt without writing global preferences",
 	async () => {
 		const result = await turn("selected-model", {
@@ -137,7 +136,7 @@ posixIt(
 	30_000,
 );
 
-posixIt(
+it(
 	"refuses an unavailable model before selection or prompting",
 	async () => {
 		const result = await turn("normal", { model: "unavailable-model" });
@@ -148,7 +147,7 @@ posixIt(
 	30_000,
 );
 
-posixIt(
+it(
 	"does not prompt if the agent returns a different model after selection",
 	async () => {
 		const result = await turn("model-not-applied", { model: "gemini-4-hydrogen" });
@@ -166,7 +165,7 @@ posixIt(
 	30_000,
 );
 
-posixIt(
+it(
 	"prompts only the selected account after the agent confirms its identity and model",
 	async () => {
 		const result = await turn("normal", { model: "gemini-4-hydrogen" });
@@ -195,7 +194,7 @@ for (const [scenario, message, prompted] of [
 	["wrong-identity", "did not confirm the pinned account", false],
 	["stale-identity", "did not confirm the pinned account", false],
 ] as const) {
-	posixIt(
+	it(
 		`does not switch accounts when the selected profile reports ${scenario}`,
 		async () => {
 			const result = await turn(scenario, { model: "gemini-4-hydrogen" });
@@ -211,7 +210,7 @@ for (const [scenario, message, prompted] of [
 	);
 }
 
-posixIt(
+it(
 	"rejects an unsigned profile before agy could fall back to a shared sign-in with the same identity",
 	async () => {
 		const result = await turn("normal", { signedIn: false });
@@ -222,7 +221,7 @@ posixIt(
 	30_000,
 );
 
-posixIt(
+it(
 	"rejects the unpinned route without launching agy",
 	async () => {
 		const result = await turn("normal", { account: "standalone" });
@@ -233,7 +232,7 @@ posixIt(
 );
 
 for (const profileName of ["agy-neon-01", "agy-neon-02"] as const) {
-	posixIt(
+	it(
 		`refuses a receipt from the other profile with the same address when selecting ${profileName}`,
 		async () => {
 			const result = await turn("wrong-profile-same-address", { profileName });
@@ -246,7 +245,7 @@ for (const profileName of ["agy-neon-01", "agy-neon-02"] as const) {
 	);
 }
 
-posixIt(
+it(
 	"checks billing on the selected profile before launching agy",
 	async () => {
 		const result = await turn("normal", {
@@ -259,7 +258,7 @@ posixIt(
 	30_000,
 );
 
-posixIt(
+it(
 	"refuses a named T3 account without launching agy or substituting standalone",
 	async () => {
 		const result = await turn("normal", { account: "t3:account-a" });
@@ -270,7 +269,7 @@ posixIt(
 	30_000,
 );
 
-posixIt(
+it(
 	"stops an unsigned native session without starting login or sending the prompt",
 	async () => {
 		const result = await turn("unsigned");
@@ -281,7 +280,7 @@ posixIt(
 	30_000,
 );
 
-posixIt(
+it(
 	"stops on an unsupported version before opening a session",
 	async () => {
 		const result = await turn("unsupported");
@@ -291,7 +290,7 @@ posixIt(
 	30_000,
 );
 
-posixIt(
+it(
 	"reports a failed turn without printing raw agent errors or retrying",
 	async () => {
 		const result = await turn("error");
@@ -303,7 +302,7 @@ posixIt(
 	30_000,
 );
 
-posixIt(
+it(
 	"blocks AI credits and paid provider configuration before launching agy",
 	async () => {
 		for (const settings of [{ useG1Credits: true }, { modelProvider: "gemini" }]) {
