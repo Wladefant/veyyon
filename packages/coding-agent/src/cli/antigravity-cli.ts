@@ -113,6 +113,11 @@ async function confirmsPinnedAccount(
 	}
 }
 
+export function isAntigravityExecutablePath(binary: string): boolean {
+	const name = path.basename(binary);
+	return path.isAbsolute(binary) && (process.platform === "win32" ? name.toLowerCase() === "agy.exe" : name === "agy");
+}
+
 interface AntigravityTurn {
 	binary: string;
 	cwd: string;
@@ -122,6 +127,7 @@ interface AntigravityTurn {
 	signal: AbortSignal;
 	text: (chunk: string) => void;
 	status: (message: string) => void;
+	onReady?: (confirmedModel: string | undefined) => void;
 }
 
 /** Send a whole turn to agy, without starting a Veyyon agent or model client. */
@@ -134,6 +140,7 @@ export async function runAntigravityCliTurn({
 	signal,
 	text,
 	status,
+	onReady,
 }: AntigravityTurn): Promise<number> {
 	if (!path.isAbsolute(profile.directory) || !/^[a-f0-9]{64}$/.test(profile.accountSha256) || !model) {
 		status("An Antigravity profile needs an absolute directory, an account fingerprint, and an exact model.");
@@ -295,6 +302,8 @@ export async function runAntigravityCliTurn({
 			`Antigravity session model: ${selectedModel === undefined ? "not reported" : sanitizeText(selectedModel)}`,
 		);
 		clearTimeout(startupTimer);
+		if (signal.aborted) return EXIT_INTERRUPTED;
+		onReady?.(selectedModel);
 		if (signal.aborted) return EXIT_INTERRUPTED;
 		stage = "session/prompt";
 		prompting = true;

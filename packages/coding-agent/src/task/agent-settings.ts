@@ -380,7 +380,7 @@ export function resolveSessionMaxNestedSpawnDepth(settings: Settings, override?:
  * finds the agent and is then refused as not enabled.
  */
 export function agentEnabledByDefault(agent: AgentDefinition): boolean {
-	return currentAgentName(agent.name) === DEFAULT_ENABLED_BUNDLED_AGENT;
+	return agent.antigravityModel === undefined && currentAgentName(agent.name) === DEFAULT_ENABLED_BUNDLED_AGENT;
 }
 
 /**
@@ -422,6 +422,8 @@ export interface ResolveEnabledAgentsOptions {
 	settings: Settings;
 	agents: readonly AgentDefinition[];
 	parentSpawns?: string | boolean | null;
+	/** Only task can run one-turn Antigravity roles. */
+	includeAntigravity?: boolean;
 	/** Turn-scoped user grants may expose an otherwise disabled agent to this one invocation. */
 	isGranted?: (agentName: string) => boolean;
 }
@@ -440,7 +442,9 @@ export function resolveEnabledAgents(options: ResolveEnabledAgentsOptions): Enab
 	}
 
 	const enabled = options.agents.filter(
-		agent => isAgentEnabled(options.settings, agent) || options.isGranted?.(agent.name) === true,
+		agent =>
+			(agent.antigravityModel === undefined || options.includeAntigravity) &&
+			(isAgentEnabled(options.settings, agent) || options.isGranted?.(agent.name) === true),
 	);
 	let agents: AgentDefinition[];
 	if (spawnPolicy.allowedAgents === null) {

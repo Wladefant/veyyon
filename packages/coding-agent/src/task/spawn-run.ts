@@ -12,6 +12,7 @@ import { directoryExists, errorMessage, getSessionsDir, isRecord, logger, prompt
 import { formatBytes, formatDuration } from "@veyyon/utils/format";
 import { ORPHAN_AGENT_TRANSCRIPT_PREFIX, sessionFileName } from "@veyyon/utils/session-file";
 import type { ToolSession } from "..";
+import { type AntigravityProfile, isAntigravityExecutablePath } from "../cli/antigravity-cli";
 import type { LocalProtocolOptions } from "../internal-urls";
 import { mcpManagerInstance } from "../mcp/manager-instance";
 import { DEFAULT_PLAN_FILE_URL } from "../plan-mode/plan-file-url";
@@ -30,6 +31,7 @@ import {
 	resolveAgentModel,
 	resolveAgentThinkingLevel,
 } from "./agent-settings";
+import { runAntigravityTask } from "./antigravity-executor";
 import { inheritContextFiles } from "./context-inheritance";
 import { discoverAgents, getAgent } from "./discovery";
 import { type ExecutorOptions, runSubprocess } from "./executor";
@@ -100,6 +102,7 @@ interface PreparedSpawn {
 	/** The agent as it runs: `agent` under plan mode's prompt and tools while plan mode is on. */
 	runAgent: AgentDefinition;
 	model: SpawnModel;
+	antigravity?: { binary: string; model: string; profile: AntigravityProfile };
 	/** Set exactly when the spawn runs isolated. */
 	isolation: SpawnIsolation | null;
 	sessionFile: ExecutorOptions["sessionFile"];
@@ -344,7 +347,53 @@ async function prepareSpawn(
 
 	const planMode = session.getPlanModeState?.()?.enabled === true;
 	const runAgent = planMode ? planModeAgent(agent) : agent;
-	const model = resolveSpawnModel(session, agentName, runAgent);
+	let antigravity: PreparedSpawn["antigravity"];
+	let model: SpawnModel | string;
+	if (agent.antigravityModel !== undefined) {
+		const configured = session.settings.layerValue("profile", ["agent", "antigravityBinary"]);
+		if (typeof configured !== "string" || !isAntigravityExecutablePath(configured)) {
+			return spawnRefusal(
+				"Antigravity tasks are off. Set agent.antigravityBinary in the profile to the absolute path of the Google-installed agy executable.",
+				projectAgentsDir,
+				0,
+			);
+		}
+		if (params.grants !== undefined) {
+			return spawnRefusal("Antigravity tasks cannot receive repository grants.", projectAgentsDir, 0);
+		}
+		if (planMode || params.isolated || params.successorOf !== undefined || params.ownershipLease) {
+			return spawnRefusal(
+				"Antigravity tasks do not support plan mode, Veyyon isolation, successor checkpoints, or ownership leases.",
+				projectAgentsDir,
+				0,
+			);
+		}
+		// Only a user role can use a profile binding. Project agents can shadow user
+		// names, so checking the name alone would let a project choose an account.
+		const profile = session.settings.layerValue("profile", ["agent", "antigravityProfiles", agent.name]);
+		if (
+			agent.source !== "user" ||
+			!isRecord(profile) ||
+			typeof profile.directory !== "string" ||
+			!path.isAbsolute(profile.directory) ||
+			typeof profile.accountSha256 !== "string" ||
+			!/^[a-f0-9]{64}$/.test(profile.accountSha256)
+		) {
+			return spawnRefusal(
+				"Antigravity tasks require a user role with an explicit directory and accountSha256 in the profile's agent.antigravityProfiles.",
+				projectAgentsDir,
+				0,
+			);
+		}
+		antigravity = {
+			binary: configured,
+			model: agent.antigravityModel,
+			profile: { directory: profile.directory, accountSha256: profile.accountSha256 },
+		};
+		model = { modelOverride: agent.antigravityModel };
+	} else {
+		model = resolveSpawnModel(session, agentName, runAgent);
+	}
 	if (typeof model === "string") return spawnRefusal(model, projectAgentsDir, Date.now() - startTime);
 
 	let isolation: SpawnIsolation | null = null;
@@ -373,14 +422,19 @@ async function prepareSpawn(
 	// An agent spawned while the session executes an approved plan shares the main agent's plan context.
 	// Plan mode itself hands its agents `plan-mode/agent` instead, and a session with no plan file at its
 	// reference path hands nothing.
-	const planReference = planMode
-		? undefined
-		: await loadOverallPlanReference(session.getPlanReferencePath?.() ?? DEFAULT_PLAN_FILE_URL, localProtocolOptions);
+	const planReference =
+		planMode || antigravity !== undefined
+			? undefined
+			: await loadOverallPlanReference(
+					session.getPlanReferencePath?.() ?? DEFAULT_PLAN_FILE_URL,
+					localProtocolOptions,
+				);
 	return {
 		agentName,
 		agent,
 		runAgent,
 		model,
+		antigravity,
 		isolation,
 		sessionFile,
 		artifacts: spawnArtifacts(sessionFile),
@@ -575,6 +629,27 @@ export function allocateAgentId(outputManager: AgentOutputManager, name: string 
 	return outputManager.allocate(name?.trim() || generateTaskName());
 }
 
+async function admitSpawn(
+	session: ToolSession,
+	params: TaskParams,
+	lifecycleState: SpawnLifecycleState,
+): Promise<void> {
+	const { agentId, agentName } = lifecycleState;
+	// Detached jobs bind in the scheduler. All ticket-backed jobs still need admission before execution.
+	if (params.ticketId) {
+		if (!params.runId?.trim() || !params.ledgerPath?.trim()) {
+			throw new Error("Native dispatch requires a run ID and ledger path");
+		}
+		const taskHandle = `agent://${agentId}`;
+		if (!params.nativeDispatchBound) {
+			lifecycleState.taskHandle = taskHandle;
+			await recordNativeDispatch(params.runId, taskHandle, params.ledgerPath, params.ticketId);
+		}
+		await assertNativeDispatchAdmitted(params.runId, taskHandle, params.ledgerPath, params.ticketId);
+	}
+	session.onSubagentStart?.({ agentId, agentName, ticketId: params.ticketId, runId: params.runId });
+}
+
 /** Run a prepared spawn's agent to completion and settle its result. */
 async function runPreparedSpawn(
 	session: ToolSession,
@@ -608,13 +683,35 @@ async function runPreparedSpawn(
 	};
 	emitProgress();
 
-	const buildCommitMessage = makeIsolationCommitMessage(session);
 	let spawnCwd: string;
 	try {
 		spawnCwd = await resolveSpawnCwd(params.cwd, session.cwd);
 	} catch (err) {
 		return spawnRefusal(errorMessage(err), projectAgentsDir, Date.now() - startTime);
 	}
+	if (spawn.antigravity) {
+		await admitSpawn(session, params, lifecycleState);
+		const result = await runAntigravityTask({
+			...spawn.antigravity,
+			cwd: spawnCwd,
+			agent: spawn.agent,
+			assignment,
+			context: session.settings.get("agent.batch") ? params.context?.trim() : undefined,
+			outputSchema: spawn.agent.output ?? session.outputSchema,
+			artifactsDir: spawn.artifacts.dir,
+			id: agentId,
+			index: request.index,
+			signal: request.signal,
+			maxRuntimeMs: session.settings.get("agent.maxRuntimeMs"),
+			onStartupPhase: request.onStartupPhase,
+		});
+		const record = recordSpawn(session, result, spawn.artifacts.dir, null, params);
+		lifecycleState.settled = true;
+		await session.onSubagentComplete?.(record, { detached: request.detached });
+		return buildResultPayload(result, projectAgentsDir, Date.now() - startTime, "");
+	}
+	const buildCommitMessage = makeIsolationCommitMessage(session);
+
 	let ownershipLease: OwnershipLease | undefined;
 	if (params.ownershipLease) {
 		try {
@@ -774,25 +871,7 @@ async function runPreparedSpawn(
 			Date.now() - startTime,
 		);
 	}
-	// Bind before execution. Detached workers bind before their job is accepted. Every ticket-backed spawn
-	// must then be admitted by the bridge before a worker starts, including one bound by the scheduler.
-	if (params.ticketId) {
-		if (!params.runId?.trim() || !params.ledgerPath?.trim()) {
-			throw new Error("Native dispatch requires a run ID and ledger path");
-		}
-		if (!params.nativeDispatchBound) {
-			lifecycleState.taskHandle = `agent://${agentId}`;
-			await recordNativeDispatch(params.runId, lifecycleState.taskHandle, params.ledgerPath, params.ticketId);
-		}
-		await assertNativeDispatchAdmitted(params.runId, `agent://${agentId}`, params.ledgerPath, params.ticketId);
-	}
-	const lifecycle = {
-		agentId,
-		agentName: spawn.agentName,
-		ticketId: params.ticketId,
-		runId: params.runId,
-	};
-	session.onSubagentStart?.(lifecycle);
+	await admitSpawn(session, params, lifecycleState);
 	let result: SingleResult;
 	let mergeSummary = "";
 	if (isolation) {
