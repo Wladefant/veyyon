@@ -26,6 +26,8 @@ function createCodexTestModel(): Model<"openai-codex-responses"> {
 		baseUrl: "https://chatgpt.com/backend-api",
 		reasoning: true,
 		preferWebsockets: true,
+		// Supply discovery metadata so the fetch spy measures SSE fallback alone.
+		accountAccess: { acc_test: { listed: true } },
 		input: ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 128000,
