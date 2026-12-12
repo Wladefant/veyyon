@@ -113,6 +113,37 @@ for await (const line of createInterface({ input: process.stdin })) {
 				update(id, "\u001b[");
 				update(id, "0m\u001b[");
 				reply({ stopReason: "end_turn" });
+			} else if (scenario === "split-designator") {
+				update(id, "\u001b(");
+				update(id, "B");
+				reply({ stopReason: "end_turn" });
+			} else if (scenario === "split-c1-controls") {
+				update(id, "\u009b");
+				update(id, "0m");
+				reply({ stopReason: "end_turn" });
+			} else if (scenario === "invalid-utf8") {
+				process.stdout.write(
+					'{"jsonrpc":"2.0","method":"session/update","params":' +
+						`{"sessionId":"${id}","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"`,
+				);
+				process.stdout.write(Uint8Array.of(0xff));
+				process.stdout.write('"}}}}\n');
+				reply({ stopReason: "end_turn" });
+			} else if (scenario === "response-both-outcomes") {
+				update(id, "Partial reply");
+				send({
+					id: promptId,
+					result: { stopReason: "end_turn" },
+					error: { code: -32603, message: "private error payload" },
+				});
+			} else if (scenario === "response-no-outcome") {
+				send({ id: promptId, _meta: "private response metadata" });
+			} else if (scenario === "response-error-null") {
+				send({ id: promptId, error: null, _meta: "private response metadata" });
+			} else if (scenario === "response-error-fractional-code") {
+				send({ id: promptId, error: { code: -32603.5, message: "private error payload" } });
+			} else if (scenario === "response-error-nonstring-message") {
+				send({ id: promptId, error: { code: -32603, message: { private: "private error payload" } } });
 			} else if (scenario === "invalid-json" || scenario === "invalid-update" || scenario === "unknown-response") {
 				if (scenario === "invalid-json") process.stdout.write('{"_meta":"private invalid JSON"\n');
 				else if (scenario === "invalid-update") {

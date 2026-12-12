@@ -58,9 +58,10 @@ native rules that already grant a tool access. Use a trusted workspace. Press Ct
 Veyyon prints the reply on stdout and the route and result status on stderr.
 The command and task roles fail if the turn ends without usable assistant text.
 If ACP ends the turn without usable text, Veyyon reports the stop category and
-counts the updates and permission denials it observed. Veyyon rejects malformed
-ACP frames instead of printing their contents. It does not report reasoning,
-tool contents, or raw stop metadata.
+counts the updates and permission denials it observed. Terminal controls do not
+count as reply text, even when split across updates. Veyyon rejects malformed ACP
+frames, including invalid UTF-8 and responses without exactly one result or error.
+It does not print the malformed frame, reasoning, tool contents, or raw stop metadata.
 
 [Google's ACP guide](https://antigravity.google/docs/cli/acp/) ·
 [AI credit settings](https://antigravity.google/docs/cli/credits/)
