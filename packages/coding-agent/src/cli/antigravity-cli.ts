@@ -16,8 +16,9 @@ import {
 } from "@agentclientprotocol/sdk";
 import { zSessionNotification } from "@agentclientprotocol/sdk/dist/schema/zod.gen.js";
 import { processHandle } from "@veyyon/utils/native-process";
-import { sanitizeText, splitTrailingPartialEscape } from "@veyyon/utils/sanitize-text";
+import { sanitizeText } from "@veyyon/utils/sanitize-text";
 import { readLines } from "@veyyon/utils/stream";
+import { AnsiStripper } from "@veyyon/utils/strip-ansi";
 import { isRecord } from "@veyyon/utils/type-guards";
 import { EXIT_FAILURE, EXIT_INTERRUPTED, EXIT_OK } from "./exit-codes";
 
@@ -143,12 +144,12 @@ function nativeAcpStream(
 	let promptId: JsonRpcId | undefined;
 
 	async function* readFrames(): AsyncGenerator<AnyMessage> {
-		const decoder = new TextDecoder();
+		const decoder = new TextDecoder("utf-8", { fatal: true });
 		for await (const bytes of readLines(output, cancel.signal)) {
-			const line = decoder.decode(bytes);
-			if (!/\S/.test(line)) continue;
 			let frame: unknown;
 			try {
+				const line = decoder.decode(bytes);
+				if (!/\S/.test(line)) continue;
 				frame = JSON.parse(line);
 			} catch {
 				throw new InvalidNativeAcpFrame();
@@ -166,7 +167,15 @@ function nativeAcpStream(
 				continue;
 			}
 			if (typeof method !== "string") {
-				if ("method" in frame || id === undefined || !pending.delete(id)) throw new InvalidNativeAcpFrame();
+				const hasError = "error" in frame;
+				if ("method" in frame || id === undefined || ("result" in frame) === hasError) {
+					throw new InvalidNativeAcpFrame();
+				}
+				const { error } = frame;
+				if (hasError && (!isRecord(error) || !Number.isInteger(error.code) || typeof error.message !== "string")) {
+					throw new InvalidNativeAcpFrame();
+				}
+				if (!pending.delete(id)) throw new InvalidNativeAcpFrame();
 				if (id === promptId) promptId = undefined;
 			}
 			yield frame as AnyMessage;
@@ -296,7 +305,8 @@ export async function runAntigravityCliTurn({
 	let otherSessionUpdates = 0;
 	let deniedPermissions = 0;
 	let hasUsableText = false;
-	let partialText = "";
+	const stripper = new AnsiStripper();
+	let partialSurrogate = "";
 	const onUpdate = ({ sessionId: updateSession, update }: SessionNotification, withinPrompt: boolean) => {
 		if (!withinPrompt || !prompting) {
 			if (updateSession === sessionId && update.sessionUpdate === "agent_message_chunk") outOfPhaseUpdates++;
@@ -311,11 +321,11 @@ export async function runAntigravityCliTurn({
 			return;
 		}
 		textChunks++;
-		const { head, partial } = splitTrailingPartialEscape(partialText + update.content.text);
+		const head = partialSurrogate + stripper.push(update.content.text);
 		// A JSON string can end between the two code units of a character.
 		const last = head.charCodeAt(head.length - 1);
-		const splitSurrogate = !partial && last >= 0xd800 && last <= 0xdbff;
-		partialText = splitSurrogate ? head.slice(-1) : partial;
+		const splitSurrogate = last >= 0xd800 && last <= 0xdbff;
+		partialSurrogate = splitSurrogate ? head.slice(-1) : "";
 		const chunk = sanitizeText(splitSurrogate ? head.slice(0, -1) : head);
 		hasUsableText ||= /\S/.test(chunk);
 		if (chunk) text(chunk);
