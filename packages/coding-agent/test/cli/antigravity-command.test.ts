@@ -4,7 +4,7 @@ import { mkdir, stat } from "node:fs/promises";
 import * as path from "node:path";
 import { type Process, ProcessStatus } from "@veyyon/natives";
 import { processHandle } from "@veyyon/utils/native-process";
-import { prepareAntigravityFixture } from "../helpers/antigravity-stdio";
+import { useAntigravityFixture } from "../helpers/antigravity-stdio";
 import { hermeticSpawnEnv } from "../helpers/hermetic-spawn-env";
 
 const cliEntry = path.resolve(import.meta.dirname, "../../src/cli.ts");
@@ -29,7 +29,7 @@ it("exposes a separate opt-in Antigravity command", async () => {
 
 // Windows does not send SIGINT to a child through proc.kill().
 const posixIt = it.skipIf(process.platform === "win32");
-const wireFixture = path.resolve(import.meta.dirname, "../fixtures/antigravity-stdio.ts");
+const prepareAntigravityFixture = useAntigravityFixture();
 
 interface FixtureOptions {
 	account?: string;
@@ -53,7 +53,7 @@ async function fixture(scenario: string, opts: FixtureOptions = {}) {
 	const settingsText = JSON.stringify({ auth: { type: "oauth-personal" }, useG1Credits: false, ...opts.settings });
 	try {
 		await mkdir(cwd);
-		const binary = await prepareAntigravityFixture(home, wireFixture);
+		const binary = await prepareAntigravityFixture(home);
 		await Bun.write(settingsPath, settingsText);
 		const fingerprint = createHash("sha256").update("agy-neon-01@fixture.invalid").digest("hex");
 		if (opts.signedIn !== false) await Bun.write(path.join(selected, "antigravity-oauth-token"), "fixture");
