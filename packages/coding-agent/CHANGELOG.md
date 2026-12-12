@@ -11,6 +11,7 @@
 
 - Allow one provider overflow recovery while routine auto-compaction is paused ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).
 - Identify the task request-budget warning as an automated Veyyon notice ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).
+- Fail native Antigravity turns with no usable reply and report the ACP outcome without printing private protocol details ([Refs #1429](https://github.com/Wladefant/veyyon/issues/1429)).
 
 ## [1.12.8] - 2026-12-05
 

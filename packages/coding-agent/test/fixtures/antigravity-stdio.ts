@@ -104,6 +104,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 				send({ id: promptId, error: { code: 429, message: "Quota exhausted for agy-neon-01@fixture.invalid" } });
 			} else if (scenario === "empty" || scenario === "out-of-phase") {
 				reply({ stopReason: "end_turn", _meta: { private: "private terminal metadata" } });
+				if (scenario === "out-of-phase") update(id, "private text from after the prompt");
 			} else if (scenario === "blank") {
 				update(id, "\t \n");
 				update(id, "\u0000\u001b[0m");

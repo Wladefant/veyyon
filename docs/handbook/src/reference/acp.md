@@ -57,8 +57,10 @@ Antigravity terminal sandbox and denies permission requests it receives; it cann
 native rules that already grant a tool access. Use a trusted workspace. Press Ctrl+C to cancel.
 Veyyon prints the reply on stdout and the route and result status on stderr.
 The command and task roles fail if the turn ends without usable assistant text.
-The error reports the ACP stage and counts of observed updates and denied permissions.
-It does not include reasoning, tool contents, or raw stop metadata.
+If ACP ends the turn without usable text, Veyyon reports the stop category and
+counts the updates and permission denials it observed. Veyyon rejects malformed
+ACP frames instead of printing their contents. It does not report reasoning,
+tool contents, or raw stop metadata.
 
 [Google's ACP guide](https://antigravity.google/docs/cli/acp/) ·
 [AI credit settings](https://antigravity.google/docs/cli/credits/)

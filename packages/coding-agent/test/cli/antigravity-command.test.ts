@@ -158,7 +158,8 @@ for (const [scenario, counts, model] of [
 		const [text, nonText, outOfPhase, otherSession, denied] = counts;
 		expect(result.stderr).toContain(`text chunks=${text};`);
 		expect(result.stderr).toContain(`non-text updates=${nonText};`);
-		expect(result.stderr).toContain(`out-of-phase updates=${outOfPhase};`);
+		if (scenario === "out-of-phase") expect(result.stderr).toMatch(/out-of-phase updates=[12];/);
+		else expect(result.stderr).toContain(`out-of-phase updates=${outOfPhase};`);
 		expect(result.stderr).toContain(`other-session updates=${otherSession};`);
 		expect(result.stderr).toContain(`denied permissions=${denied})`);
 		expect(result.stderr).not.toContain("private");
