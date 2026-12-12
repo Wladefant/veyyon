@@ -59,7 +59,7 @@ async function nativeBillingIssue(profileDir: string): Promise<string | undefine
 		return "Cannot read Antigravity billing settings.";
 	}
 	if (!isRecord(settings)) return "Invalid Antigravity CLI settings.";
-	if (settings.useG1Credits !== undefined && settings.useG1Credits !== false) {
+	if (settings.useG1Credits !== false) {
 		return "Turn Use AI Credits off in agy's /config before sending a prompt.";
 	}
 	if (

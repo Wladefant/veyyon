@@ -50,7 +50,7 @@ async function fixture(scenario: string, opts: FixtureOptions = {}) {
 	const profileName = opts.profileName ?? "agy-neon-01";
 	const selected = path.join(home, "accounts", profileName, "antigravity-acp");
 	const settingsPath = path.join(selected, "settings.json");
-	const settingsText = JSON.stringify({ auth: { type: "oauth-personal" }, ...opts.settings });
+	const settingsText = JSON.stringify({ auth: { type: "oauth-personal" }, useG1Credits: false, ...opts.settings });
 	try {
 		await mkdir(cwd);
 		const binary = await prepareAntigravityFixture(home, wireFixture);
@@ -305,7 +305,12 @@ it(
 it(
 	"blocks AI credits and paid provider configuration before launching agy",
 	async () => {
-		for (const settings of [{ useG1Credits: true }, { modelProvider: "gemini" }]) {
+		for (const settings of [
+			{ useG1Credits: true },
+			{ useG1Credits: undefined },
+			{ useG1Credits: "false" },
+			{ modelProvider: "gemini" },
+		]) {
 			const result = await turn("normal", { settings });
 			expect(result.code).toBe(1);
 			expect(result.trace).toBe("");

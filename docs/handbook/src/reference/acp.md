@@ -48,7 +48,7 @@ or agy cannot confirm the switch, the command ends before it sends the prompt. T
 does not change the default model in Veyyon or Antigravity.
 
 The command uses Antigravity plan limits, not the Google AI Ultra third-party pilot.
-Turn **Use AI Credits** off in `agy` with `/config`. The command refuses known API billing
+Turn **Use AI Credits** off in `agy` with `/config`. The selected profile must explicitly set `useG1Credits` to `false`. The command refuses known API billing
 or credit overage settings and does not inherit API-key or alternate-profile variables.
 It does not retry failures or switch accounts.
 
