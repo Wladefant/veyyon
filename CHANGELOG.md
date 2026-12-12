@@ -13,6 +13,7 @@
 
 - Allow one provider overflow recovery while routine auto-compaction is paused ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).
 - Identify the task request-budget warning as an automated Veyyon notice ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).
+- Keep resumed Neon sessions offline and refuse to open them when the simulator is unavailable ([#1426](https://github.com/Wladefant/veyyon/pull/1426)).
 - Treat a missing session journal as empty with no malformed launch receipts, matching the other session readers.
 
 ## [1.12.8] - 2026-12-05
