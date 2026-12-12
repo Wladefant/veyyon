@@ -31,7 +31,7 @@ import * as ledger from "@veyyon/coding-agent/task/topic-replenishment";
 import type { AgentDefinition, SingleResult, TaskParams } from "@veyyon/coding-agent/task/types";
 import type { ToolSession } from "@veyyon/coding-agent/tools";
 import { TempDir } from "@veyyon/utils";
-import { prepareAntigravityFixture } from "../helpers/antigravity-stdio";
+import { useAntigravityFixture } from "../helpers/antigravity-stdio";
 import { useIsolatedAgentDir } from "../helpers/isolated-agent-dir";
 import { firstToolResultText } from "../helpers/tool-result-text";
 import { makeToolSession } from "../helpers/tool-session";
@@ -40,6 +40,7 @@ import { makeToolSession } from "../helpers/tool-session";
 // ACTIVE PROFILE's agent dir, so without this the suite creates them inside the
 // developer's real `~/.veyyon/profiles/<profile>/agent`.
 useIsolatedAgentDir();
+const prepareAntigravityFixture = useAntigravityFixture();
 
 const taskAgent: AgentDefinition = {
 	name: "task",
@@ -428,9 +429,9 @@ describe("task spawn routing", () => {
 			using scratch = TempDir.createSync("task-agy-");
 			const cwd = scratch.join(scenario);
 			const trace = Bun.file(path.join(cwd, "trace.txt"));
-			const wireFixture = path.resolve(import.meta.dirname, "../fixtures/antigravity-stdio.ts");
+
 			await mkdir(cwd);
-			const binary = await prepareAntigravityFixture(scratch.path(), wireFixture);
+			const binary = await prepareAntigravityFixture(scratch.path());
 			const directory = scratch.join("agy-neon-01", "antigravity-acp");
 			const accountSha256 = createHash("sha256").update("agy-neon-01@fixture.invalid").digest("hex");
 			await Bun.write(
