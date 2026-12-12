@@ -2,6 +2,7 @@ import { expect, it } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdir, stat } from "node:fs/promises";
 import * as path from "node:path";
+import { runAntigravityCliTurn } from "@veyyon/coding-agent/cli/antigravity-cli";
 import { type Process, ProcessStatus } from "@veyyon/natives";
 import { processHandle } from "@veyyon/utils/native-process";
 import { useAntigravityFixture } from "../helpers/antigravity-stdio";
@@ -308,3 +309,22 @@ posixIt(
 	},
 	30_000,
 );
+
+it("rejects a malformed fingerprint before reading the native profile or starting a child", async () => {
+	const statuses: string[] = [];
+	const code = await runAntigravityCliTurn({
+		binary: "unreachable",
+		cwd: import.meta.dirname,
+		profile: { directory: import.meta.dirname, accountSha256: "invalid" },
+		model: "gemini-4-neon",
+		prompt: "Do not send",
+		signal: new AbortController().signal,
+		text: () => {
+			throw new Error("Unexpected native reply");
+		},
+		status: status => statuses.push(status),
+	});
+	expect(code).toBe(1);
+	expect(statuses).toHaveLength(1);
+	expect(statuses[0]).toContain("account fingerprint");
+});
