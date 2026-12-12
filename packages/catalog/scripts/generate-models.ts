@@ -15,7 +15,7 @@ import { discoverAuthStorage } from "@veyyon/ai/auth-broker/discover";
 import type { AuthStorage, OAuthAccess } from "@veyyon/ai/auth-storage";
 import type { OAuthProvider } from "@veyyon/ai/oauth/types";
 import { getGitLabDuoModels } from "@veyyon/ai/providers/gitlab-duo";
-import { $env, getSharedAuthDir } from "@veyyon/utils";
+import { $env, getSharedAuthDir, getSharedAuthStoreDirIfEnabled } from "@veyyon/utils";
 import { fetchAntigravityDiscoveryModels } from "../src/discovery/antigravity";
 import { buildGitLabDuoWorkflowFallbackModel } from "../src/discovery/gitlab-duo-workflow";
 import { isOpenAIOSeriesModelId } from "../src/identity/family";
@@ -612,7 +612,8 @@ export async function fetchCodexDiscoveryModels(
 ): Promise<ModelSpec<"openai-codex-responses">[]> {
 	const accounts: OpenAICodexAccount[] = [];
 	try {
-		const authStorage = authStorageOverride ?? (await discoverAuthStorage());
+		const authStorage =
+			authStorageOverride ?? (await discoverAuthStorage({ storeAgentDir: getSharedAuthStoreDirIfEnabled() }));
 		try {
 			const accesses = await authStorage.getOAuthAccesses("openai-codex");
 			for (const access of accesses) {
@@ -660,7 +661,9 @@ async function generateModels() {
 	const modelsDevModels = await loadModelsDevData();
 	const catalogProviderDescriptors = PROVIDER_DESCRIPTORS.filter(
 		(descriptor): descriptor is CatalogProviderDescriptor =>
-			isCatalogDescriptor(descriptor) && !DISCOVERY_ONLY_PROVIDERS.has(descriptor.providerId),
+			isCatalogDescriptor(descriptor) &&
+			!DISCOVERY_ONLY_PROVIDERS.has(descriptor.providerId) &&
+			(!providerFilter || providerFilter.has(descriptor.providerId)),
 	);
 	const catalogProviderModelBatches = await Promise.all(
 		catalogProviderDescriptors.map(async descriptor => ({
@@ -769,12 +772,14 @@ async function generateModels() {
 		{ label: "Codex", providerId: "openai-codex", authoritative: true, fetch: fetchCodexDiscoveryModels },
 	] as const;
 	const specialDiscoveries = await Promise.all(
-		specialDiscoverySources.map(async source => ({
-			label: source.label,
-			providerId: source.providerId,
-			authoritative: source.authoritative,
-			models: await source.fetch(),
-		})),
+		specialDiscoverySources
+			.filter(source => !providerFilter || providerFilter.has(source.providerId))
+			.map(async source => ({
+				label: source.label,
+				providerId: source.providerId,
+				authoritative: source.authoritative,
+				models: await source.fetch(),
+			})),
 	);
 	const authoritativeSpecialDiscoveryProviders = new Set<string>();
 	for (const discovery of specialDiscoveries) {
@@ -887,7 +892,10 @@ async function generateModels() {
 			if (!generated) {
 				throw new Error(`Cannot generate unknown or empty provider: ${provider}`);
 			}
-			outputProviders[provider] = generated;
+			// A targeted Codex refresh sees only the operator's enabled workspaces. Keep
+			// offline entries for other plans. Live discovery remains authoritative.
+			outputProviders[provider] =
+				provider === "openai-codex" ? { ...previousSnapshot[provider], ...generated } : generated;
 		}
 	}
 

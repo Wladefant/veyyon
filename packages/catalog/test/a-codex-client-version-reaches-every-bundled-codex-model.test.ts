@@ -28,12 +28,17 @@ import { fetchCodexModels } from "@veyyon/catalog/discovery/codex";
 import { getBundledModels } from "@veyyon/catalog/models";
 import { CODEX_CLIENT_VERSION } from "@veyyon/catalog/wire/codex";
 
-/** The client version at which the live registry began listing each model. */
+/** A client version observed to list each model, not necessarily its exact minimum. */
 const REGISTRY_GATES: Readonly<Record<string, string>> = {
 	"gpt-6-astra": "0.153.0",
 	"gpt-6-sol": "0.155.1",
 	"gpt-6-luna": "0.155.1",
 	"gpt-6.1-sol": "0.159.0",
+	// Observed together on the official Codex OAuth listing on 2026-12-12.
+	"gpt-6.1-terra": "0.177.3",
+	"gpt-6.2-astra": "0.177.3",
+	"gpt-6.2-sol": "0.177.3",
+	"gpt-6.3-astra": "0.177.3",
 };
 
 function parseVersion(version: string): [number, number, number] {

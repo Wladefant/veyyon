@@ -9,7 +9,7 @@ import { Effort } from "@veyyon/catalog/effort";
 import { writeModelCache } from "@veyyon/catalog/model-cache";
 import { resolveProviderModels } from "@veyyon/catalog/model-manager";
 import { openaiCodexModelManagerOptions } from "@veyyon/catalog/provider-models/special";
-import type { ModelSpec } from "@veyyon/catalog/types";
+import { type ModelSpec, modelKind } from "@veyyon/catalog/types";
 
 /** An access token whose payload names `accountId`, as a ChatGPT login's does. */
 function codexToken(accountId: string): string {
@@ -102,6 +102,52 @@ describe("Codex model discovery", () => {
 		const legacy = result?.models.find(model => model.id === "gpt-5.5");
 		expect(legacy?.useResponsesLite).toBeUndefined();
 	});
+	it("bypasses a warm pre-Astra version and honors a later omission despite bundled and cached Astra", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-version-cache-"));
+		const calls: Array<[string | null, string | null]> = [];
+		let offered = true;
+		const options = (clientVersion: string) => ({
+			...openaiCodexModelManagerOptions({
+				accountFingerprint: "same-workspace",
+				clientVersion,
+				accessToken: "test-token",
+				fetch: async (input, init) => {
+					const url = new URL(input instanceof Request ? input.url : input);
+					const version = url.searchParams.get("client_version");
+					calls.push([version, new Headers(init?.headers).get("version")]);
+					const models = [{ slug: "gpt-6-astra" }];
+					if (offered && version === "0.177.3") models.push({ slug: "gpt-6.3-astra" });
+					return Response.json({ models });
+				},
+			}),
+			cacheDbPath: path.join(dir, "models.db"),
+			modelsDev: { fetch: async () => [], map: () => [] },
+		});
+		const ids = async (version: string, strategy: "online" | "online-if-uncached" = "online-if-uncached") => {
+			const result = await resolveProviderModels(options(version), strategy);
+			expect(result.stale).toBe(false);
+			return result.models
+				.filter(model => modelKind(model) === "chat")
+				.map(model => model.id)
+				.sort();
+		};
+		try {
+			expect(await ids("0.169.0")).toEqual(["gpt-6-astra"]);
+			expect(await ids("0.169.0")).toEqual(["gpt-6-astra"]);
+			expect(await ids("0.177.3")).toEqual(["gpt-6-astra", "gpt-6.3-astra"]);
+			offered = false;
+			expect(await ids("0.177.3", "online")).toEqual(["gpt-6-astra"]);
+			expect(await ids("0.177.3")).toEqual(["gpt-6-astra"]);
+			expect(calls).toEqual([
+				["0.169.0", "0.169.0"],
+				["0.177.3", "0.177.3"],
+				["0.177.3", "0.177.3"],
+			]);
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("uses the discovered account catalog as authoritative", async () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-catalog-codex-authoritative-"));
 		const staticOnlyModel: ModelSpec<"openai-codex-responses"> = {
@@ -283,7 +329,9 @@ describe("Codex model discovery", () => {
 		});
 
 		it("keeps the previous authoritative catalog when any account listing fails", async () => {
+			const failures: string[] = [];
 			const merged = await fetchCodexAccountModels({
+				onFailure: failure => failures.push(failure.detail),
 				accounts: [account("acc_down"), account("acc_red")],
 				baseUrl: "https://codex.example/backend-api",
 				fetchFn: tiersFetch([]),
@@ -295,170 +343,7 @@ describe("Codex model discovery", () => {
 			});
 
 			expect(merged).toBeNull();
-			expect(none).toBeNull();
-		});
-	});
-
-	// WHY: a model row records, per ChatGPT account, whether the account is listed the model and the
-	// programs it is offered, and a request signed by that account selects from its entry with no listing
-	// of its own. The endpoint answers for the `chatgpt-account-id` header when one is sent, so an entry
-	// keyed by the token's account instead would serve one account's Daybreak program to another. Not
-	// caught: a listing whose header and token disagree in production, which no caller is known to send.
-	it("keys a listing's entries by the account it was made for: the account header when sent, else the token's", async () => {
-		const headerAccounts: Array<string | null> = [];
-		const fetchFn: typeof fetch = Object.assign(
-			async (_input: string | URL | Request, init?: RequestInit) => {
-				headerAccounts.push(new Headers(init?.headers).get("chatgpt-account-id"));
-				return new Response(
-					JSON.stringify({
-						models: [
-							{
-								slug: "gpt-5.6-sol",
-								supported_in_api: true,
-								available_access_programs: { cyber: ["standard", "daybreak_blue"] },
-							},
-							{ slug: "gpt-6-astra", supported_in_api: true },
-						],
-					}),
-				);
-			},
-			{ preconnect() {} },
-		);
-		const discover = (accountId?: string) =>
-			fetchCodexModels({
-				accessToken: codexToken("acc_token"),
-				baseUrl: "https://codex.example/backend-api",
-				fetchFn,
-				...(accountId !== undefined ? { accountId } : {}),
-			});
-
-		const byHeader = await discover("acc_header");
-		const byToken = await discover();
-
-		expect(headerAccounts).toEqual(["acc_header", null]);
-		expect(byHeader?.models.map(model => [model.id, model.accountAccess])).toEqual([
-			["gpt-5.6-sol", { acc_header: { listed: true, cyber: ["standard", "daybreak_blue"] } }],
-			["gpt-6-astra", { acc_header: { listed: true } }],
-		]);
-		expect(byToken?.models.map(model => [model.id, model.accountAccess])).toEqual([
-			["gpt-5.6-sol", { acc_token: { listed: true, cyber: ["standard", "daybreak_blue"] } }],
-			["gpt-6-astra", { acc_token: { listed: true } }],
-		]);
-	});
-
-	// WHY: each ChatGPT account is listed the models its tier may use: a Daybreak Blue account is listed
-	// models a standard or Red account is not, and each tier is offered its own programs for a shared
-	// model. Listing one account hid every model only another tier is listed, and recorded no fact about
-	// the other accounts. The class closed: discovery lists every account, the catalog is the union, and
-	// every model states for every account whose listing answered whether it is listed and what it is
-	// offered. Not caught: an account whose listing fails, which has no entry on any model and is left
-	// to the request-time listing.
-	describe("listing every signed-in account", () => {
-		const LISTINGS: Record<string, unknown[]> = {
-			acc_standard: [
-				{ slug: "gpt-5.6-sol", priority: 1, available_access_programs: { cyber: ["standard"] } },
-				{ slug: "gpt-6-astra", priority: 2 },
-			],
-			acc_blue: [
-				{
-					slug: "gpt-5.6-sol",
-					priority: 1,
-					available_access_programs: { cyber: ["standard", "daybreak_blue"] },
-				},
-				{ slug: "gpt-6-astra", priority: 2 },
-				{
-					slug: "gpt-5.6-blue-latest",
-					display_name: "Blue Latest",
-					priority: 3,
-					available_access_programs: { cyber: ["daybreak_blue"] },
-				},
-			],
-			acc_red: [
-				{
-					slug: "gpt-5.6-sol",
-					priority: 1,
-					available_access_programs: { cyber: ["standard", "daybreak_red"] },
-				},
-				{ slug: "gpt-6-astra", priority: 2 },
-			],
-		};
-
-		function tiersFetch(requested: Array<string | null>): typeof fetch {
-			return Object.assign(
-				async (_input: string | URL | Request, init?: RequestInit) => {
-					const accountId = new Headers(init?.headers).get("chatgpt-account-id");
-					requested.push(accountId);
-					const models = accountId === null ? undefined : LISTINGS[accountId];
-					if (models === undefined) return new Response("unavailable", { status: 503 });
-					return new Response(
-						JSON.stringify({ models: models.map(model => ({ supported_in_api: true, ...(model as object) })) }),
-					);
-				},
-				{ preconnect() {} },
-			);
-		}
-
-		const account = (accountId: string) => ({ accessToken: codexToken(accountId), accountId });
-
-		it("merges every account's listing and records each account's entry on every model", async () => {
-			const requested: Array<string | null> = [];
-			const models = await fetchCodexAccountModels({
-				accounts: [account("acc_standard"), account("acc_blue"), account("acc_red")],
-				baseUrl: "https://codex.example/backend-api",
-				fetchFn: tiersFetch(requested),
-			});
-
-			expect(requested.toSorted()).toEqual(["acc_blue", "acc_red", "acc_standard"]);
-			expect(models?.map(model => [model.id, model.accountAccess])).toEqual([
-				[
-					"gpt-5.6-sol",
-					{
-						acc_standard: { listed: true, cyber: ["standard"] },
-						acc_blue: { listed: true, cyber: ["standard", "daybreak_blue"] },
-						acc_red: { listed: true, cyber: ["standard", "daybreak_red"] },
-					},
-				],
-				["gpt-6-astra", { acc_standard: { listed: true }, acc_blue: { listed: true }, acc_red: { listed: true } }],
-				[
-					"gpt-5.6-blue-latest",
-					{
-						acc_standard: { listed: false },
-						acc_blue: { listed: true, cyber: ["daybreak_blue"] },
-						acc_red: { listed: false },
-					},
-				],
-			]);
-			expect(models?.find(model => model.id === "gpt-5.6-blue-latest")?.name).toBe("Blue Latest");
-		});
-
-		it("lists an account given twice once", async () => {
-			const requested: Array<string | null> = [];
-			const models = await fetchCodexAccountModels({
-				accounts: [account("acc_blue"), account("acc_standard"), account("acc_blue")],
-				baseUrl: "https://codex.example/backend-api",
-				fetchFn: tiersFetch(requested),
-			});
-
-			expect(requested.toSorted()).toEqual(["acc_blue", "acc_standard"]);
-			expect(Object.keys(models?.[0]?.accountAccess ?? {}).toSorted()).toEqual(["acc_blue", "acc_standard"]);
-		});
-
-		it("gives an account whose listing fails no entry, and answers null when no listing answers", async () => {
-			const merged = await fetchCodexAccountModels({
-				accounts: [account("acc_down"), account("acc_red")],
-				baseUrl: "https://codex.example/backend-api",
-				fetchFn: tiersFetch([]),
-			});
-			const none = await fetchCodexAccountModels({
-				accounts: [account("acc_down")],
-				baseUrl: "https://codex.example/backend-api",
-				fetchFn: tiersFetch([]),
-			});
-
-			expect(merged?.map(model => [model.id, model.accountAccess])).toEqual([
-				["gpt-5.6-sol", { acc_red: { listed: true, cyber: ["standard", "daybreak_red"] } }],
-				["gpt-6-astra", { acc_red: { listed: true } }],
-			]);
+			expect(failures).toContainEqual(expect.stringContaining("HTTP 503"));
 			expect(none).toBeNull();
 		});
 	});
