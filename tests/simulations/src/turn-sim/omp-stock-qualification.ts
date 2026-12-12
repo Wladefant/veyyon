@@ -28,13 +28,15 @@ export type OmpFixture = (
 interface Reply {
 	model: string;
 	usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
-	choices: [{
-		finish_reason: "tool_calls" | "stop";
-		message: {
-			content: string | null;
-			tool_calls?: { id: string; function: { name: string; arguments: string } }[];
-		};
-	}];
+	choices: [
+		{
+			finish_reason: "tool_calls" | "stop";
+			message: {
+				content: string | null;
+				tool_calls?: { id: string; function: { name: string; arguments: string } }[];
+			};
+		},
+	];
 }
 
 /** Test-only: one stateless Chat Completions exchange with a disposable omp profile. */
@@ -44,7 +46,8 @@ export async function qualifyOmpTurn(
 	turn: Turn,
 	respond: OmpFixture,
 ): Promise<Reply> {
-	if (profile.env.PI_CONFIG_DIR !== PROFILE) throw new Error("An explicit PI_CONFIG_DIR for qualification is required");
+	if (profile.env.PI_CONFIG_DIR !== PROFILE)
+		throw new Error("An explicit PI_CONFIG_DIR for qualification is required");
 	if (Object.keys(profile.env).some(key => key !== "PI_CONFIG_DIR")) {
 		throw new Error("omp qualification rejects inherited environment overrides");
 	}
@@ -77,16 +80,19 @@ export async function qualifyOmpTurn(
 		await mkdir(config, { recursive: true });
 		await Promise.all([
 			writeFile(join(config, "config.yml"), "retry:\n  modelFallback: false\n"),
-			writeFile(join(config, "models.yml"), JSON.stringify({
-				providers: {
-					[OMP_QUALIFICATION_PROVIDER]: {
-						baseUrl: `http://127.0.0.1:${fixture.port}/v1`,
-						api: "openai-completions",
-						apiKey: "omp-qualification-fixture",
-						models: [{ id: OMP_QUALIFICATION_MODEL }],
+			writeFile(
+				join(config, "models.yml"),
+				JSON.stringify({
+					providers: {
+						[OMP_QUALIFICATION_PROVIDER]: {
+							baseUrl: `http://127.0.0.1:${fixture.port}/v1`,
+							api: "openai-completions",
+							apiKey: "omp-qualification-fixture",
+							models: [{ id: OMP_QUALIFICATION_MODEL }],
+						},
 					},
-				},
-			})),
+				}),
+			),
 		]);
 		// Do not pass through the caller's environment, config paths, or auth store.
 		const env = {
@@ -111,11 +117,13 @@ export async function qualifyOmpTurn(
 			stderr: "pipe",
 			timeout: 15_000,
 		});
-		processHandle.stdin.write(`${JSON.stringify({
-			id: 1,
-			path: "/v1/chat/completions",
-			body: { model: SELECTOR, stream: false, messages: turn.messages, tools: turn.tools },
-		})}\n`);
+		processHandle.stdin.write(
+			`${JSON.stringify({
+				id: 1,
+				path: "/v1/chat/completions",
+				body: { model: SELECTOR, stream: false, messages: turn.messages, tools: turn.tools },
+			})}\n`,
+		);
 		await processHandle.stdin.end();
 		const [exit, output, errorOutput] = await Promise.all([
 			processHandle.exited,
@@ -123,7 +131,9 @@ export async function qualifyOmpTurn(
 			processHandle.stderr.text(),
 		]);
 		if (exit !== 0) {
-			throw new Error(`omp gateway did not exit cleanly (exit ${exit}; stdout=${output.length}; stderr=${errorOutput.length})`);
+			throw new Error(
+				`omp gateway did not exit cleanly (exit ${exit}; stdout=${output.length}; stderr=${errorOutput.length})`,
+			);
 		}
 		const lines = output.trimEnd().split("\n");
 		if (lines.length !== 2) throw new Error("Expected a ready frame and one omp reply");
@@ -132,7 +142,9 @@ export async function qualifyOmpTurn(
 			throw new Error("Unexpected omp version, handshake or reply ID");
 		}
 		if (result.status !== 200) {
-			throw new Error(`omp gateway returned ${Number.isInteger(result.status) ? result.status : "an invalid status"}`);
+			throw new Error(
+				`omp gateway returned ${Number.isInteger(result.status) ? result.status : "an invalid status"}`,
+			);
 		}
 		const reply: Reply | undefined = result.body;
 		if (reply?.model !== OMP_QUALIFICATION_MODEL && reply?.model !== SELECTOR) {

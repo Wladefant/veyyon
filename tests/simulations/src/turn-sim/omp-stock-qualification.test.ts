@@ -4,9 +4,9 @@ import { convertOpenAICompletionsMessages } from "@veyyon/ai/providers/openai-co
 import { buildModel } from "@veyyon/catalog/build";
 import { createSimulation, lastAssistantText, simTool, toolResultTexts } from "./harness";
 import {
-	type OmpFixture,
 	OMP_QUALIFICATION_MODEL,
 	OMP_QUALIFICATION_PROVIDER,
+	type OmpFixture,
 	type OmpQualificationProfile,
 	qualifyOmpTurn,
 } from "./omp-stock-qualification";
@@ -31,11 +31,13 @@ function reply(model = OMP_QUALIFICATION_MODEL, useTool = false) {
 						message: {
 							role: "assistant",
 							content: null,
-							tool_calls: [{
-								id: "call_ticket",
-								type: "function",
-								function: { name: "lookup_ticket", arguments: '{"number":7}' },
-							}],
+							tool_calls: [
+								{
+									id: "call_ticket",
+									type: "function",
+									function: { name: "lookup_ticket", arguments: '{"number":7}' },
+								},
+							],
 						},
 					}
 				: { finish_reason: "stop", message: { role: "assistant", content: "Ticket 7 is open." } },
@@ -50,18 +52,36 @@ test.each([
 	["two identities", { ...profile, identities: [...profile.identities, "decoy"] }, "one synthetic identity"],
 	["missing fallback setting", { ...profile, retry: {} }, "modelFallback must be false"],
 	["enabled model fallback", { ...profile, retry: { modelFallback: true } }, "modelFallback must be false"],
-	["inherited API key", { ...profile, env: { ...profile.env, OPENAI_API_KEY: "synthetic-decoy" } }, "inherited environment"],
-	["inherited config path", { ...profile, env: { ...profile.env, PI_CODING_AGENT_DIR: ".omp" } }, "inherited environment"],
-] satisfies [string, OmpQualificationProfile, string][])("rejects %s before starting the process", async (_, candidate, reason) => {
-	await expect(qualifyOmpTurn(["/must-not-start"], candidate, prompt, () => ({ body: reply() }))).rejects.toThrow(reason);
-});
+	[
+		"inherited API key",
+		{ ...profile, env: { ...profile.env, OPENAI_API_KEY: "synthetic-decoy" } },
+		"inherited environment",
+	],
+	[
+		"inherited config path",
+		{ ...profile, env: { ...profile.env, PI_CODING_AGENT_DIR: ".omp" } },
+		"inherited environment",
+	],
+] satisfies [string, OmpQualificationProfile, string][])(
+	"rejects %s before starting the process",
+	async (_, candidate, reason) => {
+		await expect(qualifyOmpTurn(["/must-not-start"], candidate, prompt, () => ({ body: reply() }))).rejects.toThrow(
+			reason,
+		);
+	},
+);
 
 test("a 401 fails the turn after one request with the synthetic identity", async () => {
 	const requests: [string, string | null][] = [];
-	await expect(qualifyOmpTurn(command, profile, prompt, (body, request) => {
-		requests.push([body.model, request.headers.get("authorization")]);
-		return { status: 401, body: { error: { message: "Synthetic credential rejected", type: "invalid_request_error" } } };
-	})).rejects.toThrow("omp gateway returned 502");
+	await expect(
+		qualifyOmpTurn(command, profile, prompt, (body, request) => {
+			requests.push([body.model, request.headers.get("authorization")]);
+			return {
+				status: 401,
+				body: { error: { message: "Synthetic credential rejected", type: "invalid_request_error" } },
+			};
+		}),
+	).rejects.toThrow("omp gateway returned 502");
 	expect(requests).toEqual([[OMP_QUALIFICATION_MODEL, "Bearer omp-qualification-fixture"]]);
 });
 
@@ -72,9 +92,9 @@ test("rejects a reply from any model other than the pinned synthetic model", asy
 });
 
 test("rejects a tool call when the host did not declare that tool", async () => {
-	await expect(qualifyOmpTurn(command, profile, prompt, () => ({ body: reply(OMP_QUALIFICATION_MODEL, true) }))).rejects.toThrow(
-		"tool not declared by the host",
-	);
+	await expect(
+		qualifyOmpTurn(command, profile, prompt, () => ({ body: reply(OMP_QUALIFICATION_MODEL, true) })),
+	).rejects.toThrow("tool not declared by the host");
 });
 
 test("one Veyyon prompt owns the tool, both requests, the transcript and usage", async () => {
@@ -103,24 +123,31 @@ test("one Veyyon prompt owns the tool, both requests, the transcript and usage",
 			"providers.streamFirstEventTimeoutSeconds": 20,
 			"providers.streamIdleTimeoutSeconds": 20,
 		},
-		tools: [simTool("lookup_ticket", async (_id, args) => {
-			proposed.resolve();
-			await approved.promise;
-			expect(args.number).toBe(7);
-			toolRuns += 1;
-			return { content: [{ type: "text", text: "open" }] };
-		})],
+		tools: [
+			simTool("lookup_ticket", async (_id, args) => {
+				proposed.resolve();
+				await approved.promise;
+				expect(args.number).toBe(7);
+				toolRuns += 1;
+				return { content: [{ type: "text", text: "open" }] };
+			}),
+		],
 		async script(turn) {
-			const result = await qualifyOmpTurn(command, profile, {
-				messages: convertOpenAICompletionsMessages(model, turn.context),
-				tools: turn.context.tools?.map(tool => ({
-					type: "function",
-					function: { name: tool.name, description: tool.description, parameters: tool.parameters },
-				})),
-			}, body => {
-				seen.push(body);
-				return { body: reply(OMP_QUALIFICATION_MODEL, seen.length === 1) };
-			});
+			const result = await qualifyOmpTurn(
+				command,
+				profile,
+				{
+					messages: convertOpenAICompletionsMessages(model, turn.context),
+					tools: turn.context.tools?.map(tool => ({
+						type: "function",
+						function: { name: tool.name, description: tool.description, parameters: tool.parameters },
+					})),
+				},
+				body => {
+					seen.push(body);
+					return { body: reply(OMP_QUALIFICATION_MODEL, seen.length === 1) };
+				},
+			);
 			const [{ message, finish_reason: reason }] = result.choices;
 			for (const call of message.tool_calls ?? []) {
 				turn.toolCall(call.function.name, JSON.parse(call.function.arguments), call.id);
@@ -139,14 +166,19 @@ test("one Veyyon prompt owns the tool, both requests, the transcript and usage",
 			approved.resolve();
 			await pending;
 		}
-		const offeredTool = expect.objectContaining({ type: "function", function: expect.objectContaining({ name: "lookup_ticket" }) });
+		const offeredTool = expect.objectContaining({
+			type: "function",
+			function: expect.objectContaining({ name: "lookup_ticket" }),
+		});
 		expect(seen.map(request => request.tools)).toEqual([[offeredTool], [offeredTool]]);
 		expect(seen[1]?.messages).toContainEqual(expect.objectContaining({ role: "tool", content: "open" }));
 		expect(toolRuns).toBe(1);
 		expect(toolResultTexts(sim.session)).toEqual(["open"]);
 		expect(lastAssistantText(sim.session)).toBe("Ticket 7 is open.");
 		expect(sim.session.getSessionStats().tokens).toMatchObject({ input: 14, output: 4, total: 18 });
-		expect(sim.modelRegistry.getAvailable().some(candidate => candidate.provider === OMP_QUALIFICATION_PROVIDER)).toBe(false);
+		expect(
+			sim.modelRegistry.getAvailable().some(candidate => candidate.provider === OMP_QUALIFICATION_PROVIDER),
+		).toBe(false);
 	} finally {
 		await sim.dispose();
 	}

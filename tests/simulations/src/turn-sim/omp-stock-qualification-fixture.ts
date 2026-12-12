@@ -32,4 +32,10 @@ const response = await fetch(`${baseUrl}/chat/completions`, {
 	headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
 	body: JSON.stringify({ ...request.body, model }),
 });
-console.log(JSON.stringify({ id: request.id, status: response.status === 401 ? 502 : response.status, body: await response.json() }));
+console.log(
+	JSON.stringify({
+		id: request.id,
+		status: response.status === 401 ? 502 : response.status,
+		body: await response.json(),
+	}),
+);
