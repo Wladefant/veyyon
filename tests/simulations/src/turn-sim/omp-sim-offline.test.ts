@@ -28,15 +28,19 @@ beforeEach(() => {
 	savedEnv = Object.fromEntries(fixtureVars.map(key => [key, process.env[key]]));
 	process.env.VEYYON_OMP_SIM_LIVE = "0";
 	process.env.VEYYON_OMP_SIM_URL = "";
-	const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((input, init) => {
-		const url = input instanceof Request ? input.url : String(input);
-		attemptedUrls.push(url);
-		// Fail before making a request if a regression uses any other endpoint.
-		if (!fixture || url !== new URL(WIRE_PATH, fixture.url).href) {
-			throw new Error(`Unexpected simulator fetch: ${url}`);
-		}
-		return directFetch(input, init);
-	});
+	const guardedFetch: typeof fetch = Object.assign(
+		(input: string | URL | Request, init?: RequestInit) => {
+			const url = input instanceof Request ? input.url : String(input);
+			attemptedUrls.push(url);
+			// Fail before making a request if a regression uses any other endpoint.
+			if (!fixture || url !== new URL(WIRE_PATH, fixture.url).href) {
+				throw new Error(`Unexpected simulator fetch: ${url}`);
+			}
+			return directFetch(input, init);
+		},
+		{ preconnect() {} },
+	);
+	const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(guardedFetch);
 	restoreFetch = () => fetchSpy.mockRestore();
 });
 
