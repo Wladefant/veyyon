@@ -91,4 +91,47 @@ describe("a profile-scoped mcp.json is discovered and connected", () => {
 			await manager.disconnectAll();
 		}
 	}, 20_000);
+
+	it("replaces a pending automatic reconnect with the reloaded profile's live status", async () => {
+		const manager = new MCPManager(projectDir);
+		const events: McpConnectionStatusEvent[] = [];
+		const stop = manager.addConnectionStatusListener(event => events.push(event));
+		const delayed = path.join(import.meta.dirname, "fixtures", "many-tools-mcp.ts");
+		const profile = { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] };
+		await fs.writeFile(path.join(agentDir, "mcp.json"), JSON.stringify({ mcpServers: { [SERVER_NAME]: profile } }));
+		try {
+			const ready = Promise.withResolvers<void>();
+			await manager.connectServers(
+				{ [SERVER_NAME]: { type: "stdio", command: process.execPath, args: [delayed, "--delay", "1000"] } },
+				{},
+				event => {
+					if (event.type === "connected") ready.resolve();
+				},
+			);
+			await ready.promise;
+			const spawned = Promise.withResolvers<void>();
+			manager.setSpawnAdoption(() => spawned.resolve());
+			manager.getConnection(SERVER_NAME)?.transport.onClose?.();
+			await spawned.promise;
+			expect(events).toEqual([{ type: "reconnecting", serverName: SERVER_NAME }]);
+			// Join the automatic attempt so the assertion also covers its late completion.
+			const superseded = manager.reconnectServer(SERVER_NAME);
+			await manager.disconnectAll();
+			const refreshed = Promise.withResolvers<void>();
+			manager.setOnToolsChanged(tools => {
+				if (tools.some(tool => tool.mcpToolName === TOOL_NAME)) refreshed.resolve();
+			});
+			await manager.discoverAndConnect();
+			expect(await superseded).toBeNull();
+			await refreshed.promise;
+			expect(manager.getConnectionStatus(SERVER_NAME)).toBe("connected");
+			expect(events.slice(1)).toEqual([
+				{ type: "connecting", serverNames: [SERVER_NAME] },
+				{ type: "connected", serverName: SERVER_NAME },
+			]);
+		} finally {
+			stop();
+			await manager.disconnectAll();
+		}
+	}, 20_000);
 });
