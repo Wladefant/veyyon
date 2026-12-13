@@ -172,6 +172,10 @@ body, labeled **After** with the commit SHA. For layout degradation, show each a
 state at every affected width. A pre-change **Before** capture is optional. Settings
 still require both **Off** and **On** at the PR head.
 
+Give the designated publisher the exact head, state, width and recorder output for each
+image. Follow the [publication rules](https://github.com/Wladefant/veyyon/blob/main/AGENTS.md#publishing-recorder-images)
+before attaching anything. A successful upload alone does not prove the image renders inline.
+
 ```sh
 proof/record.sh proof/scenes/<name>.sh          # After only
 proof/record.sh --before proof/scenes/<name>.sh # optionally add Before

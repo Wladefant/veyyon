@@ -157,20 +157,58 @@ Proof frames are **embedded inline** in the pull request description as Markdown
 (`![After](https://github.com/user-attachments/assets/...)`), never pasted as monospace text
 blocks, never left as bare attachments, and never linked to a path in the repository.
 
-GitHub exposes no API for comment attachments. `gh image`, the `drogers0/gh-image` extension,
-reproduces the web upload flow and prints the canonical `user-attachments` Markdown reference for
-each file. It is unofficial and it is the only supported route here:
+### Publishing recorder images
+
+Only the designated publisher may use [`gh pr edit --attach`](https://cli.github.com/manual/gh_pr_edit)
+through the reviewed `gh_app.py` wrapper. Keep captures local until this rule, the shared
+wrapper safeguards and PR-body render support in `gh_image_check.py` are reviewed, landed
+and in use. A checker that inspects only comment images cannot qualify the PR body.
+Never use browser cookies, a personal login, a different App, wider permissions or an
+unwrapped command. Stop before uploading if any prerequisite fails.
+
+1. Coordinate with the author and all other editors, including automation. Require exclusive
+   PR-body edit ownership from the initial read through reconciled readback. Without it, do not
+   upload: even without a body flag, `gh` reads and rewrites the entire description.
+2. Read the live repository identity and visibility, PR number, head SHA and body through the
+   approved reader. Confirm authorization for that destination and visibility. This rule grants
+   no permission to publish publicly. Inspect each synthetic recorder image for credentials,
+   private data and host identifiers. Bind its resolved path under `proof/captures/x11/` and
+   SHA-256 to the approved head, state, width and unique label. Keep the file immutable through upload.
+3. Verify the wrapper pins the repository's writer App installation, `pull_requests:write` and
+   a reviewed CLI build with [installation token support](https://github.com/cli/cli/pull/14805)
+   (for example, v2.107.0). Require upload body and debug logging off. v2.102.0 rejects installation
+   tokens despite listing the flag. Neither a version check nor a dry run proves GitHub accepts
+   the App. Only a separately authorized first PNG on the requested PR may establish eligibility.
+4. Confirm the approved checker can inspect the exact PR body in an existing safe headless tab.
+   Use a unique label per frame including the full head SHA, state and width. Skip a verified
+   match. Stop on conflicting labels or any local reference that could match the file: `gh`
+   can rewrite it in place and keep the old label. If unsure, do not upload.
+5. Dry-run the command below. It does not validate the file. Immediately before dispatch,
+   recheck the resolved path, digest, head and body against the approved snapshot. Stop on
+   any drift. Omit `--dry-run` only after all checks pass. Attach one image without passing
+   a body flag. Verify it before proceeding to another frame.
 
 ```sh
-gh extension install drogers0/gh-image      # once per machine
-gh image check-token                        # prints the account, or fails closed
-gh image proof/captures/x11/<scene>.png
-# ![After](https://github.com/user-attachments/assets/...)
+python ~/.veyyon/workflows/gh_app.py --repo Wladefant/veyyon --dry-run -- \
+  gh pr edit "$pr" --repo Wladefant/veyyon --attach "$frame#$label"
 ```
 
-The token comes from a browser session, so `check-token` runs before the upload rather than after a
-half-written body. Pass `GH_SESSION_TOKEN` in the environment instead of `--token`, which is visible
-in the process list.
+After **every attempt**, even on timeout or nonzero exit, read the live head and body again.
+Uploads cannot be undone and a failed command can still update the PR. A missing label does
+not prove that no asset was uploaded. If an orphaned upload is possible, record the result as
+unknown and do not retry. Confirm the head is unchanged, the original text
+is intact and each new label appears once with a canonical `https://github.com/user-attachments/assets/`
+image URL. Check every embedded link, including partial successes:
+
+```sh
+python ~/.veyyon/workflows/gh_image_check.py check --repo Wladefant/veyyon --pr "$pr"
+```
+
+Then use the checker's reviewed PR-body render mode on the refreshed PR. Match each expected
+label and URL to a complete body image with positive natural width and a passing rendered URL
+check. Neither a comment nor a literal URL check proves this. Missing results, zero images,
+a rejected App or an ambiguous write block publication. Never retry blindly: preserve successful
+references and resume only with confirmed unuploaded frames after fresh preflight.
 
 A change that alters how a surface degrades carries labeled After evidence for
 **every state and every width it reaches** — each composer

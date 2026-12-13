@@ -71,4 +71,6 @@ None of the following is evidence and none satisfies PR visual requirements:
 - **tmux captures** (`capture-pane`)
 - **Mock-ups, hand-built frames, or mislabeled captures**
 
-Embed proof inline in the PR body. Follow the [upload preflight and publication rules](../AGENTS.md#ui-change-evidence).
+The designated publisher embeds recorder images inline in the PR body. Follow the
+[App preflight, readback and render checks](../AGENTS.md#publishing-recorder-images).
+Keep captures local until the route and destination are authorized.
