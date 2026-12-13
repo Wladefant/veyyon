@@ -101,6 +101,11 @@ async function transcriptTimes(sessionFile: string): Promise<{ createdAt: number
 	}
 }
 
+function claimedLineageId(scope: string | undefined, sessionFile: string): string {
+	const identity = `${scope ?? ""}\0${path.resolve(sessionFile)}`;
+	return `claimed:${createHash("sha256").update(identity).digest("hex")}`;
+}
+
 async function registerPersistedAgentsFromDir(
 	registry: AgentRegistry,
 	dir: string,
@@ -114,6 +119,7 @@ async function registerPersistedAgentsFromDir(
 	} catch {
 		return 0;
 	}
+	const retiredId = claimedParent?.displayName;
 	let registered = 0;
 	for (const entry of entries) {
 		if (!entry.isFile() || !isSessionFileName(entry.name) || entry.name.includes(SESSION_BACKUP_EXTENSION)) continue;
@@ -163,14 +169,21 @@ async function registerPersistedAgentsFromDir(
 		}
 		const id = entry.name.slice(0, -6);
 		const existing = registry.get(id);
+		if (
+			retiredId &&
+			existing?.parentId === retiredId &&
+			existing.scope === scope &&
+			existing.sessionFile === sessionFile
+		) {
+			// A warm child retains its session, adoption and outcome across the predecessor's release.
+			existing.parentId = parentId;
+		}
 		const wrote = existing?.sessionFile === sessionFile ? undefined : await transcriptTimes(sessionFile);
 		const claimed = wrote && hasSuccessorClaim(sessionFile, id);
 		// Task names are unique only within their parent directory. Never reserve another root's live name.
-		const lineageId = claimed
-			? `claimed:${createHash("sha256").update(`${scope ?? ""}\0${path.resolve(sessionFile)}`).digest("hex")}`
-			: id;
-		let anchor: RegisterInput | undefined;
-		if (wrote && !registry.get(lineageId)) {
+		const lineageId = claimed ? claimedLineageId(scope, sessionFile) : id;
+		let anchor: RegisterInput | undefined = claimed ? registry.get(lineageId) : undefined;
+		if (wrote && !anchor && (claimed || !registry.get(id))) {
 			const child: RegisterInput = {
 				id: lineageId,
 				displayName: id,

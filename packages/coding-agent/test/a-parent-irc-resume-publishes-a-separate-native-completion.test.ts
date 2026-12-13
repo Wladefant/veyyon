@@ -823,7 +823,7 @@ describe("native retained child resume", () => {
 		}
 	});
 
-	it("keeps a claimed parent's cold child reachable for completion and conversation teardown", async () => {
+	it.each(["warm", "cold"])("preserves %s nested completion and teardown after a claim", async state => {
 		AgentLifecycleManager.resetGlobalForTests();
 		AgentRegistry.resetGlobalForTests();
 		IrcBus.resetGlobalForTests();
@@ -835,14 +835,24 @@ describe("native retained child resume", () => {
 		const dir = file.slice(0, -6);
 		await fs.mkdir(path.join(dir, "claimed"), { recursive: true });
 		await fs.writeFile(path.join(dir, "claimed.jsonl"), "");
-		await fs.writeFile(`${checkpointPath(dir, "claimed")}.claim`, "");
 		await fs.writeFile(path.join(dir, "claimed", "child.jsonl"), "");
 		await fs.writeFile(path.join(dir, "sibling.jsonl"), "");
 		const lifecycle = AgentLifecycleManager.global();
 		const host = { sessionId: () => "tree", forgetToolDecisions: () => {} };
 		const release = new ConversationRelease(host, "root", "tree");
 		try {
-			for (const wake of [false, true]) {
+			if (state === "warm") {
+				await registerPersistedAgents(registry, file, "tree");
+				lifecycle.adopt("child", { idleTtlMs: 0, revive: async () => child.instance });
+				await lifecycle.ensureLive("child");
+			}
+			const original = registry.get("child");
+			await fs.writeFile(`${checkpointPath(dir, "claimed")}.claim`, "");
+			if (original) {
+				registry.setStatus("claimed", "aborted");
+				await lifecycle.release("claimed");
+			}
+			for (const wake of state === "warm" ? [true, false] : [false, true]) {
 				await registerPersistedAgents(registry, file, "tree");
 				expect(await registerPersistedAgents(registry, file, "tree")).toBe(0);
 				const ancestors = registry.actorContext("child").ancestorIds;
@@ -855,8 +865,13 @@ describe("native retained child resume", () => {
 				const receipt = await IrcBus.global().send({ from: "root", to: anchor, body: "Wake" });
 				expect(receipt.outcome).toBe("failed");
 				if (wake) {
-					lifecycle.adopt("child", { idleTtlMs: 0, revive: async () => child.instance });
-					await lifecycle.ensureLive("child");
+					if (original) {
+						expect(registry.get("child")).toBe(original);
+						expect(original.session).toBe(child.instance);
+					} else {
+						lifecycle.adopt("child", { idleTtlMs: 0, revive: async () => child.instance });
+						await lifecycle.ensureLive("child");
+					}
 					const outbox = new IrcContinuationOutbox(child.store);
 					outbox.begin("nested", {
 						role: "custom",
