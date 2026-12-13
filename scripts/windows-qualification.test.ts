@@ -27,6 +27,9 @@ describe.skipIf(process.platform !== "linux")("Windows qualification on the OVH 
 	let source: string;
 	let controller: string;
 	let outside: string;
+	let interior: string;
+	let topic: string;
+	let later: string;
 	function git(...args: string[]) {
 		return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 	}
@@ -58,17 +61,36 @@ describe.skipIf(process.platform !== "linux")("Windows qualification on the OVH 
 		git("config", "user.email", "fixture@example.invalid");
 		git("commit", "-qm", "source", "--allow-empty");
 		source = git("rev-parse", "HEAD");
+		git("checkout", "-qb", "topic");
+		git("commit", "-qm", "interior", "--allow-empty");
+		interior = git("rev-parse", "HEAD");
+		git("commit", "-qm", "topic", "--allow-empty");
+		topic = git("rev-parse", "HEAD");
+		git("checkout", "-q", "main");
+		git("merge", "--no-ff", "-qm", "merge topic", "topic");
 		mkdirSync(join(cwd, ".github/actions/build-native"), { recursive: true });
 		writeFileSync(join(cwd, ".github/actions/build-native/action.yml"), "controller");
 		git("add", ".github");
 		git("commit", "-qm", "controller");
 		controller = git("rev-parse", "HEAD");
-		git("update-ref", "refs/remotes/origin/main", controller);
-		git("commit", "-qm", "outside", "--allow-empty");
-		outside = git("rev-parse", "HEAD");
+		git("commit", "-qm", "after dispatch", "--allow-empty");
+		later = git("rev-parse", "HEAD");
+		git("update-ref", "refs/remotes/origin/main", later);
+		outside = git("commit-tree", "HEAD^{tree}", "-m", "unrelated");
 		git("checkout", "-q", "--detach", controller);
 	});
 	afterEach(() => rmSync(cwd, { force: true, recursive: true }));
+
+	test("merged topic commits and main revisions after dispatch are not eligible snapshots", () => {
+		for (const sha of [interior, topic, later]) {
+			expect(run("admit", { EXPECTED_SHA: sha })).toBe(1);
+		}
+		for (const sha of [interior, topic]) {
+			expect(run("admit", { GITHUB_WORKFLOW_SHA: sha, GITHUB_SHA: sha })).toBe(1);
+			expect(git("rev-parse", "HEAD")).toBe(controller);
+		}
+		expect(run("admit", { EXPECTED_SHA: controller })).toBe(0);
+	});
 
 	test("only a main controller can select a full merged source SHA", () => {
 		for (const sha of [outside, source.slice(0, 10), "main", "0".repeat(40)]) {
