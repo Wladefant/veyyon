@@ -545,6 +545,12 @@ git -C "${WIDE}" -c commit.gpgsign=false commit -q -m "seed the normalizer"
 # regression in the screen. The name also picks the fixture, since a serial loop
 # and a swarm are different surfaces -- one title, no arm rows, no reviewer.
 SCENE_NAME="$(basename "${2:-}" .sh)"
+if [ "${SCENE_NAME}" = "mcp-reconnect" ]; then
+	cat > /sandbox/home/.veyyon/profiles/default/agent/mcp.json <<'JSON'
+{"mcpServers":{"orchard":{"type":"stdio","command":"bash","args":["/repo/proof/docker/mcp-reconnect.sh"]}}}
+JSON
+fi
+
 case "${SCENE_NAME}" in
 autoresearch-serial-*) SEED_KIND=serial ;;
 autoresearch-* | autoswarm-run-*) SEED_KIND=swarm ;;
