@@ -5,11 +5,16 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 
 const addon = "veyyon_natives.win32-x64-baseline.node";
 const native = `natives/bridge/bindings/native/${addon}`;
 const binary = "packages/coding-agent/binaries/veyyon-windows-x64.exe";
 const workflow = join(import.meta.dirname, "../.github/workflows/windows-qualification.yml");
+const config = Bun.YAML.parse(readFileSync(workflow, "utf8")) as {
+	on: Record<string, unknown>;
+	jobs: { qualify: { if: string; steps: { id?: string; run?: string }[] } };
+};
 
 function pe(dll: boolean) {
 	const data = Buffer.alloc(512);
@@ -33,10 +38,9 @@ describe.skipIf(process.platform !== "linux")("Windows qualification on the OVH 
 	function git(...args: string[]) {
 		return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 	}
-	function run(id: string, overrides: Record<string, string> = {}) {
-		const config = Bun.YAML.parse(readFileSync(workflow, "utf8")) as {
-			jobs: { qualify: { steps: { id?: string; run?: string }[] } };
-		};
+	function run(id: string, overrides: Record<string, string> = {}, body = `/qualify-windows ${source}`) {
+		const event = join(cwd, "event.json");
+		writeFileSync(event, JSON.stringify({ comment: { body } }));
 		const script = config.jobs.qualify.steps.find(step => step.id === id)?.run;
 		if (!script) throw new Error(`Missing qualification step: ${id}`);
 		return spawnSync("bash", ["-e", "-o", "pipefail", "-c", script], {
@@ -49,7 +53,9 @@ describe.skipIf(process.platform !== "linux")("Windows qualification on the OVH 
 				GITHUB_WORKFLOW_SHA: controller,
 				GITHUB_RUN_ID: "123",
 				GITHUB_RUN_ATTEMPT: "2",
-				EXPECTED_SHA: source,
+				GITHUB_EVENT_PATH: event,
+				GITHUB_OUTPUT: join(cwd, "output"),
+				EXPECTED_SHA: id === "stage" ? source : undefined,
 				...overrides,
 			},
 		}).status;
@@ -81,20 +87,63 @@ describe.skipIf(process.platform !== "linux")("Windows qualification on the OVH 
 	});
 	afterEach(() => rmSync(cwd, { force: true, recursive: true }));
 
+	test("only the writer App's new issue command can allocate the qualification job", () => {
+		expect(config.on).toEqual({ issue_comment: { types: ["created"] } });
+		const comment = {
+			user: { id: 351231343 },
+			performed_via_github_app: { id: 5571441 },
+			body: `/qualify-windows ${source}`,
+		};
+		const event = { action: "created", issue: { number: 1431 }, sender: comment.user, comment };
+		const github = { repository: "Wladefant/veyyon", ref: "refs/heads/main", event_name: "issue_comment", event };
+		const admitted = (context: object) =>
+			Boolean(
+				runInNewContext(config.jobs.qualify.if, {
+					github: context,
+					startsWith: (text: string, prefix: string) => text.toLowerCase().startsWith(prefix.toLowerCase()),
+				}, { timeout: 1000 }),
+			);
+		expect(admitted(github)).toBe(true);
+		for (const change of [{ repository: "other/veyyon" }, { ref: "refs/heads/topic" }, { event_name: "workflow_dispatch" }]) {
+			expect(admitted({ ...github, ...change })).toBe(false);
+		}
+		for (const change of [
+			{ action: "edited" },
+			{ issue: { number: 1432 } },
+			{ issue: { number: 1431, pull_request: {} } },
+			{ sender: { id: 7 } },
+			{ comment: { ...comment, user: { id: 7 } } },
+			{ comment: { ...comment, performed_via_github_app: null } },
+			{ comment: { ...comment, performed_via_github_app: { id: 7 } } },
+			{ comment: { ...comment, body: "unrelated" } },
+		]) {
+			expect(admitted({ ...github, event: { ...event, ...change } })).toBe(false);
+		}
+	});
+
+	test("only an exact single command supplies the build SHA", () => {
+		const command = `/qualify-windows ${source}`;
+		for (const body of [command.toUpperCase(), ` ${command}`, `${command}\\n`, `${command}; echo bad`, `${command}\\n${command}`]) {
+			expect(run("admit", {}, body)).toBe(1);
+		}
+		expect(run("admit")).toBe(0);
+		expect(readFileSync(join(cwd, "output"), "utf8")).toBe(`sha=${source}\\n`);
+	});
+
 	test("merged topic commits and main revisions after dispatch are not eligible snapshots", () => {
 		for (const sha of [interior, topic, later]) {
-			expect(run("admit", { EXPECTED_SHA: sha })).toBe(1);
+			expect(run("admit", {}, `/qualify-windows ${sha}`)).toBe(1);
 		}
 		for (const sha of [interior, topic]) {
 			expect(run("admit", { GITHUB_WORKFLOW_SHA: sha, GITHUB_SHA: sha })).toBe(1);
 			expect(git("rev-parse", "HEAD")).toBe(controller);
 		}
-		expect(run("admit", { EXPECTED_SHA: controller })).toBe(0);
+		expect(run("admit", {}, `/qualify-windows ${controller}`)).toBe(0);
 	});
 
 	test("only a main controller can select a full merged source SHA", () => {
 		for (const sha of [outside, source.slice(0, 10), "main", "0".repeat(40)]) {
-			expect(run("admit", { EXPECTED_SHA: sha })).toBe(1);
+			expect(run("admit", {}, `/qualify-windows ${sha}`)).toBe(1);
 		}
 		expect(run("admit", { GITHUB_REF: "refs/heads/Main" })).toBe(1);
 		expect(run("admit", { GITHUB_WORKFLOW_SHA: source })).toBe(1);

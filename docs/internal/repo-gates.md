@@ -12,8 +12,13 @@ below describes their source configuration; it does not mean those legacy workfl
 
 ## Windows qualification without a release
 
-Dispatch `windows-qualification.yml` from `main` with `sha` set to a full lowercase
-commit ID on the dispatch revision's first-parent history. Merged topic commits
+Only the designated writer App can request a build. On issue #1431 it must create
+a new comment containing exactly `/qualify-windows <sha>` with a full lowercase
+commit ID and no trailing newline. Edits and copied commands from others do not qualify.
+GitHub loads the `issue_comment` controller from the default branch. The job checks
+the repository, main ref, issue, sender, author and App before runner allocation.
+This restricts this workflow, not other workflows' access to the runner.
+The SHA must be on the controller's first-parent history. Merged topic commits
 are not main snapshots. The OVH runner cross-builds the Windows x64
 CLI and its baseline MSVC addon. It uploads one two-day artifact, not a release.
 Check `identity.txt` against the requested source, workflow commit, run ID and attempt,
