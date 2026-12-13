@@ -18,7 +18,6 @@ import { zSessionNotification } from "@agentclientprotocol/sdk/dist/schema/zod.g
 import { processHandle } from "@veyyon/utils/native-process";
 import { sanitizeText } from "@veyyon/utils/sanitize-text";
 import { readLines } from "@veyyon/utils/stream";
-import { AnsiStripper } from "@veyyon/utils/strip-ansi";
 import { isRecord } from "@veyyon/utils/type-guards";
 import { EXIT_FAILURE, EXIT_INTERRUPTED, EXIT_OK } from "./exit-codes";
 
@@ -130,6 +129,61 @@ export function isAntigravityExecutablePath(binary: string): boolean {
 }
 
 class InvalidNativeAcpFrame extends Error {}
+
+/** Strip terminal controls without buffering or emitting an unfinished control string. */
+class NativeReplyControls {
+	#state: "text" | "escape" | "intermediate" | "csi" | "string" | "string-escape" = "text";
+
+	push(chunk: string): string {
+		let start = 0;
+		let clean = "";
+		for (let index = 0; index < chunk.length; index++) {
+			const code = chunk.charCodeAt(index);
+			switch (this.#state) {
+				case "string":
+				case "string-escape":
+					if (code === 0x07 || code === 0x9c || (this.#state === "string-escape" && code === 0x5c)) {
+						this.#state = "text";
+					} else {
+						this.#state = code === 0x1b ? "string-escape" : "string";
+					}
+					break;
+				case "csi":
+					if (code >= 0x20 && code <= 0x3f) break;
+					this.#state = "text";
+					if (code < 0x40 || code > 0x7e) index--;
+					break;
+				case "escape":
+				case "intermediate":
+					if (code >= 0x20 && code <= 0x2f) {
+						this.#state = "intermediate";
+					} else if (this.#state === "escape" && code === 0x5b) {
+						this.#state = "csi";
+					} else if (
+						this.#state === "escape" &&
+						(code === 0x5d || code === 0x50 || code === 0x58 || code === 0x5e || code === 0x5f)
+					) {
+						this.#state = "string";
+					} else {
+						this.#state = "text";
+						// A byte that cannot finish an escape still belongs to the reply.
+						if (code < 0x30 || code > 0x7e) index--;
+					}
+					break;
+				case "text":
+					if (code === 0x1b) this.#state = "escape";
+					else if (code === 0x9b) this.#state = "csi";
+					else if (code === 0x90 || code === 0x98 || code === 0x9d || code === 0x9e || code === 0x9f)
+						this.#state = "string";
+					else continue;
+					clean += chunk.slice(start, index);
+					break;
+			}
+			start = index + 1;
+		}
+		return clean + chunk.slice(start);
+	}
+}
 
 /** Reject malformed frames before the SDK can log their contents to the console. */
 function nativeAcpStream(
@@ -305,7 +359,7 @@ export async function runAntigravityCliTurn({
 	let otherSessionUpdates = 0;
 	let deniedPermissions = 0;
 	let hasUsableText = false;
-	const stripper = new AnsiStripper();
+	const stripper = new NativeReplyControls();
 	let partialSurrogate = "";
 	const onUpdate = ({ sessionId: updateSession, update }: SessionNotification, withinPrompt: boolean) => {
 		if (!withinPrompt || !prompting) {
