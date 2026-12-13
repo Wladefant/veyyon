@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ModelRegistry } from "@veyyon/coding-agent/config/model-registry";
@@ -13,12 +14,13 @@ import type { AgentDefinition, TaskParams } from "@veyyon/coding-agent/task/type
 import type { ToolSession } from "@veyyon/coding-agent/tools";
 import { requireBundledModel } from "../../../agent/test/helpers";
 import { createMockSession, createSessionResult, yieldSuccessEvent } from "../helpers/agent-session";
-import { useIsolatedAgentDir } from "../helpers/isolated-agent-dir";
+import { useIsolatedAgentDir, useIsolatedWorktreesDir } from "../helpers/isolated-agent-dir";
 import { useTempDirs } from "../helpers/temp-dirs";
 import { firstToolResultText } from "../helpers/tool-result-text";
 import { makeToolSession } from "../helpers/tool-session";
 
 useIsolatedAgentDir();
+useIsolatedWorktreesDir();
 
 const makeTempDir = useTempDirs();
 const taskAgent: AgentDefinition = {
@@ -42,7 +44,7 @@ function createParentSession(cwd: string): ToolSession {
 	return makeToolSession({
 		cwd,
 		hasUI: false,
-		settings: Settings.isolated({ "async.enabled": false, "agent.batch": true }),
+		settings: Settings.isolated({ "async.enabled": false, "agent.batch": true, "agent.isolation.mode": "rcopy" }),
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 	});
@@ -61,7 +63,7 @@ describe("task spawn executor cwd routing", () => {
 		AgentRegistry.resetGlobalForTests();
 	});
 
-	it("creates each spawned session in its routed cwd, including nested relative and inherited paths", async () => {
+	function observeChildren(onSession?: (cwd: string) => void) {
 		const createdCwds: string[] = [];
 		const childPrompts: string[] = [];
 		const sdkSpy = vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
@@ -70,6 +72,7 @@ describe("task spawn executor cwd routing", () => {
 			}
 			const cwd = options.sessionManager.getCwd();
 			createdCwds.push(cwd);
+			onSession?.(cwd);
 			return createSessionResult(
 				createMockSession(({ emit }) => {
 					emit(yieldSuccessEvent({ ok: true }, `yield-${createdCwds.length}`));
@@ -85,6 +88,41 @@ describe("task spawn executor cwd routing", () => {
 				enableLsp: false,
 			});
 		});
+		return { createdCwds, childPrompts, sdkSpy };
+	}
+
+	it("does not point an isolated child at a different repository requested as its cwd", async () => {
+		const { createdCwds, childPrompts } = observeChildren(cwd => {
+			expect(fs.readFileSync(path.join(cwd, "source.txt"), "utf8")).toBe("parent");
+		});
+		const parent = makeTempDir("task-parent-");
+		const requested = makeTempDir("task-requested-");
+		for (const cwd of [parent, requested]) {
+			const git = (...args: string[]) => execFileSync("git", args, { cwd, windowsHide: true });
+			git("init", "-q");
+			git("remote", "add", "origin", `https://github.com/example-owner/${cwd === parent ? "parent" : "other"}.git`);
+			fs.writeFileSync(path.join(cwd, "source.txt"), cwd === parent ? "parent" : "other");
+			git("add", "source.txt");
+			git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "seed");
+		}
+		const tool = await TaskTool.create(createParentSession(parent));
+		const result = await tool.execute("tc-isolated-cwd", {
+			context: "Inspect the isolated checkout.",
+			tasks: [{ agent: "task", name: "IsolatedCwd", task: "Read source.txt.", cwd: requested, isolated: true }],
+		} as TaskParams);
+		expect(result.details?.results[0]?.exitCode).toBe(0);
+		expect(createdCwds).toHaveLength(1);
+		expect(createdCwds[0]).not.toBe(requested);
+		expect(createdCwds[0]).not.toBe(parent);
+		expect(childPrompts[0]).toContain("Read source.txt.");
+		expect(childPrompts[0]).not.toContain("example-owner/other");
+		expect(childPrompts[0]).not.toContain("gh_app.py --repo");
+		expect(childPrompts[0]).not.toContain("github_ci_read.py get");
+		expect(childPrompts[0]).not.toContain("git worktree add");
+	});
+
+	it("creates each spawned session in its routed cwd, including nested relative and inherited paths", async () => {
+		const { createdCwds, childPrompts, sdkSpy } = observeChildren();
 
 		const parentCwd = makeTempDir("@pi-task-spawn-parent-");
 		const explicitCwd = makeTempDir("@pi-task-spawn-explicit-");
@@ -104,7 +142,7 @@ describe("task spawn executor cwd routing", () => {
 				{
 					agent: "task",
 					name: "ExplicitCwd",
-					task: "Work in the explicit directory.",
+					task: "Use the assigned worktree root /approved/tasks and base topic.",
 					cwd: explicitCwd,
 				},
 			],
@@ -155,12 +193,12 @@ describe("task spawn executor cwd routing", () => {
 		expect(sdkSpy.mock.calls).toHaveLength(3);
 		expect(createdCwds).toEqual([explicitCwd, nestedCwd, explicitCwd]);
 		expect(childPrompts).toHaveLength(3);
+		expect(childPrompts[0]).toContain("Use the assigned worktree root /approved/tasks and base topic.");
 		for (const task of childPrompts) {
-			expect(task).toContain('"repository": "Wladefant/heylolo-api"');
 			expect(task).toContain("github_ci_read.py get repos/Wladefant/heylolo-api/");
 			expect(task).toContain("gh_app.py --repo Wladefant/heylolo-api");
-			expect(task).toContain("git ls-remote --exit-code origin HEAD");
-			expect(task).toContain("worktree add");
+			expect(task).not.toContain("git worktree add");
+			expect(task).not.toContain(".wt-task-");
 		}
 		expect(
 			sdkSpy.mock.calls.map(([options]) => {

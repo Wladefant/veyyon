@@ -26,11 +26,12 @@ A separate peer with fresh overlapping activity still requires coordination. Thi
 {{/if}}
 {{#if repositoryContext}}
 # Runtime repository context
-The origin below comes from the selected child working directory.
+The selected working directory fetches from `{{repositoryContext}}`. Where available, use these GitHub App command templates:
 
-{{repositoryContext}}
+- Read: `python ~/.veyyon/workflows/github_ci_read.py get repos/{{repositoryContext}}/<endpoint>`
+- Write: `python ~/.veyyon/workflows/gh_app.py --repo {{repositoryContext}} -- gh <command>`
 
-Use the GitHub App commands for this repository where available. If the assignment asks you to create a worktree, run the creation command from `worktree.cwd`, then switch to `worktree.path`. If the assignment names a different path or base, use that path or base. These commands do not grant permission to write or override host and project policy.
+These examples grant no write permission. Follow the assignment and host policy for the worktree root, path and base. Do not infer a worktree root from the checkout location.
 
 {{/if}}
 Complete the assignment below, thoroughly:
