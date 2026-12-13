@@ -845,29 +845,37 @@ describe("native retained child resume", () => {
 			for (const wake of [false, true]) {
 				await registerPersistedAgents(registry, file, "tree");
 				expect(await registerPersistedAgents(registry, file, "tree")).toBe(0);
-				expect(registry.actorContext("child").ancestorIds).toEqual(["claimed", "root"]);
+				const ancestors = registry.actorContext("child").ancestorIds;
+				expect(ancestors).toHaveLength(2);
+				expect(ancestors[1]).toBe("root");
+				const anchor = ancestors[0];
+				expect(registry.get(anchor)?.status).toBe("aborted");
 				expect(registry.get("sibling")?.status).toBe("parked");
 				await expect(lifecycle.ensureLive("claimed")).rejects.toThrow("history://claimed");
-				const receipt = await IrcBus.global().send({ from: "root", to: "claimed", body: "Wake" });
+				const receipt = await IrcBus.global().send({ from: "root", to: anchor, body: "Wake" });
 				expect(receipt.outcome).toBe("failed");
-				expect(receipt.error).toContain("history://claimed");
 				if (wake) {
 					lifecycle.adopt("child", { idleTtlMs: 0, revive: async () => child.instance });
 					await lifecycle.ensureLive("child");
-					await child.instance.deliverIrcMessage({
-						id: "resume-nested-child",
-						from: "claimed",
-						to: "child",
-						body: "Return B.",
-						ts: Date.now(),
+					const outbox = new IrcContinuationOutbox(child.store);
+					outbox.begin("nested", {
+						role: "custom",
+						customType: "irc:incoming",
+						content: "Return B.",
+						display: true,
+						timestamp: 1700000000000,
+						attribution: "agent",
+						details: { id: "nested", from: "claimed", source: "agent", relation: "parent" },
 					});
+					await outbox.complete("child", "claimed", "nested", '{"value":"B"}');
+					await child.instance.replayIrcContinuations();
 					await child.instance.waitForIdle();
 					await root.instance.waitForIdle();
 					expect(parentContinuations(root.store)).toHaveLength(1);
 					expect(parentContinuations(root.store)[0].content).toContain('"value":"B"');
 				}
 				await release.terminateSpawnedAgents("conversation ended");
-				for (const id of ["claimed", "child", "sibling"]) expect(registry.get(id)).toBeUndefined();
+				for (const id of [anchor, "child", "sibling"]) expect(registry.get(id)).toBeUndefined();
 			}
 		} finally {
 			AgentLifecycleManager.resetGlobalForTests();

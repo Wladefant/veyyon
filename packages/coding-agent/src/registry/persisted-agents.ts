@@ -12,6 +12,7 @@
  * It is a registry concern, so it lives with the registry and any surface can
  * call it.
  */
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { logger } from "@veyyon/utils";
@@ -161,12 +162,17 @@ async function registerPersistedAgentsFromDir(
 			continue;
 		}
 		const id = entry.name.slice(0, -6);
-		const wrote = registry.get(id) ? undefined : await transcriptTimes(sessionFile);
+		const existing = registry.get(id);
+		const wrote = existing?.sessionFile === sessionFile ? undefined : await transcriptTimes(sessionFile);
+		const claimed = wrote && hasSuccessorClaim(sessionFile, id);
+		// Task names are unique only within their parent directory. Never reserve another root's live name.
+		const lineageId = claimed
+			? `claimed:${createHash("sha256").update(`${scope ?? ""}\0${path.resolve(sessionFile)}`).digest("hex")}`
+			: id;
 		let anchor: RegisterInput | undefined;
-		if (wrote && !registry.get(id)) {
-			const claimed = hasSuccessorClaim(sessionFile, id);
+		if (wrote && !registry.get(lineageId)) {
 			const child: RegisterInput = {
-				id,
+				id: lineageId,
 				displayName: id,
 				kind: "sub",
 				parentId: parentId ?? MAIN_AGENT_ID,
@@ -184,7 +190,7 @@ async function registerPersistedAgentsFromDir(
 				registered += 1;
 			}
 		}
-		registered += await registerPersistedAgentsFromDir(registry, path.join(dir, id), id, scope, anchor);
+		registered += await registerPersistedAgentsFromDir(registry, path.join(dir, id), lineageId, scope, anchor);
 	}
 	return registered;
 }
