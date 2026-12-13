@@ -10,6 +10,15 @@ The current draft/ready behavior, resource-admission hold, exact source/base sel
 verification recipe are documented in [OVH CI](ovh-ci.md). The historical hosted-workflow layout
 below describes their source configuration; it does not mean those legacy workflows are enabled.
 
+## Windows qualification without a release
+
+Dispatch `windows-qualification.yml` from `main` with `sha` set to a full lowercase
+commit ID reachable from `origin/main`. The OVH runner cross-builds the Windows x64
+CLI and its baseline MSVC addon. It uploads one two-day artifact, not a release.
+Check `identity.txt` against the requested source, workflow commit, run ID and attempt,
+then run `sha256sum -c SHA256SUMS` in the extracted directory before Windows testing.
+The cross-build does not exercise the executable on Windows.
+
 ## Historical hosted workflow layout
 
 `checks.yml` is the fast gate on every push to `main` and every PR. It runs on GitHub-hosted runners
