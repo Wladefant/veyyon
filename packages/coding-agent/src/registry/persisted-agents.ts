@@ -5,7 +5,7 @@
  * back to a session tomorrow, and every spawned agent it created is gone from it
  * while its transcript is still on disk. This walks the session directory tree
  * and registers unclaimed children as `parked`. A successor claim keeps its
- * predecessor out of the roster without removing its transcript or descendants.
+ * predecessor out of the parked roster without removing its transcript or descendants.
  *
  * It lived inside one of the four agent overlays, which is why the roster and the
  * registry disagreed about what existed depending on which screen you opened.
@@ -21,7 +21,7 @@ import {
 	isSessionFileName,
 	SESSION_BACKUP_EXTENSION,
 } from "@veyyon/utils/session-file";
-import { type AgentRegistry, MAIN_AGENT_ID } from "./agent-registry";
+import { type AgentRegistry, MAIN_AGENT_ID, type RegisterInput } from "./agent-registry";
 import { hasSuccessorClaim } from "./successor-claim";
 
 /**
@@ -105,6 +105,7 @@ async function registerPersistedAgentsFromDir(
 	dir: string,
 	parentId: string | undefined,
 	scope: string | undefined,
+	claimedParent?: RegisterInput,
 ): Promise<number> {
 	let entries: fs.Dirent[];
 	try {
@@ -115,6 +116,14 @@ async function registerPersistedAgentsFromDir(
 	let registered = 0;
 	for (const entry of entries) {
 		if (!entry.isFile() || !isSessionFileName(entry.name) || entry.name.includes(SESSION_BACKUP_EXTENSION)) continue;
+		// Keep the original depth and route to the root for teardown and completion, but never wake a claimed parent.
+		if (claimedParent) {
+			if (!registry.get(claimedParent.id)) {
+				registry.register(claimedParent);
+				registered += 1;
+			}
+			claimedParent = undefined;
+		}
 		const sessionFile = path.join(dir, entry.name);
 		// The advisor transcript is observability-only: register it as a non-peer
 		// `advisor` kind under its owning session so its read-only transcript can be
@@ -153,23 +162,29 @@ async function registerPersistedAgentsFromDir(
 		}
 		const id = entry.name.slice(0, -6);
 		const wrote = registry.get(id) ? undefined : await transcriptTimes(sessionFile);
-		if (wrote && !registry.get(id) && !hasSuccessorClaim(sessionFile, id)) {
-			registry.register({
+		let anchor: RegisterInput | undefined;
+		if (wrote && !registry.get(id)) {
+			const claimed = hasSuccessorClaim(sessionFile, id);
+			const child: RegisterInput = {
 				id,
 				displayName: id,
 				kind: "sub",
 				parentId: parentId ?? MAIN_AGENT_ID,
 				session: null,
 				sessionFile,
-				status: "parked",
+				status: claimed ? "aborted" : "parked",
 				scope,
 				createdAt: wrote.createdAt,
 				coldRestoredFromDisk: true,
 				lastActivity: wrote.lastActivity,
-			});
-			registered += 1;
+			};
+			if (claimed) anchor = child;
+			else {
+				registry.register(child);
+				registered += 1;
+			}
 		}
-		registered += await registerPersistedAgentsFromDir(registry, path.join(dir, id), id, scope);
+		registered += await registerPersistedAgentsFromDir(registry, path.join(dir, id), id, scope, anchor);
 	}
 	return registered;
 }

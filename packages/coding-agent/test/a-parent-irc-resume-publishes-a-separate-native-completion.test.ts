@@ -804,6 +804,9 @@ describe("native retained child resume", () => {
 				expect(registry.actorContext("child").ancestorIds).toEqual(["claimed", "root"]);
 				expect(registry.get("sibling")?.status).toBe("parked");
 				await expect(lifecycle.ensureLive("claimed")).rejects.toThrow("history://claimed");
+				const receipt = await IrcBus.global().send({ from: "root", to: "claimed", body: "Wake" });
+				expect(receipt.outcome).toBe("failed");
+				expect(receipt.error).toContain("history://claimed");
 				if (wake) {
 					lifecycle.adopt("child", { idleTtlMs: 0, revive: async () => child.instance });
 					await lifecycle.ensureLive("child");
