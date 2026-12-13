@@ -170,8 +170,8 @@ function stripDisplayRoot(pwd: string, roots: readonly string[] | undefined): st
  * directory both come from the environment, and a list built at import time answers for the
  * environment the process started in rather than the one it is rendering.
  */
-function scratchRoots(): readonly string[] {
-	const roots = new Set<string>([os.tmpdir(), path.join(os.homedir(), "tmp")]);
+function scratchRoots(home: string): readonly string[] {
+	const roots = new Set<string>([os.tmpdir(), path.join(home, "tmp")]);
 	if (process.platform === "win32") {
 		const { TEMP, TMP, SystemRoot } = process.env;
 		if (TEMP) roots.add(TEMP);
@@ -202,12 +202,16 @@ export interface ProjectDirClass {
 let scratchClassCache: { pwd: string; key: string; result: ProjectDirClass } | null = null;
 
 export function classifyProjectDir(pwd: string): ProjectDirClass {
-	const roots = scratchRoots();
-	const key = roots.join("\u0000");
+	const home = os.homedir();
+	const roots = scratchRoots(home);
+	const key = `${home}\u0000${roots.join("\u0000")}`;
 	if (scratchClassCache?.pwd === pwd && scratchClassCache.key === key) return scratchClassCache.result;
 	let result: ProjectDirClass = { scratch: false, relative: null };
 	for (const root of roots) {
 		if (pathIsWithin(root, pwd)) {
+			// A temporary root that contains home does not make projects in home scratch.
+			// Keep checking so a root inside home, such as ~/tmp, can still match.
+			if (home && pathIsWithin(root, home) && pathIsWithin(home, pwd)) continue;
 			result = { scratch: true, relative: relativePathWithinRoot(root, pwd) };
 			break;
 		}
