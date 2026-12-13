@@ -173,7 +173,7 @@ unwrapped command. Stop before uploading if any prerequisite fails.
    approved reader. Confirm authorization for that destination and visibility. This rule grants
    no permission to publish publicly. Inspect each synthetic recorder image for credentials,
    private data and host identifiers. Bind its resolved path under `proof/captures/x11/` and
-   SHA-256 to the approved head, state and width. Keep that file immutable through upload.
+   SHA-256 to the approved head, state, width and unique label. Keep the file immutable through upload.
 3. Verify the wrapper pins the repository's writer App installation, `pull_requests:write` and
    a reviewed CLI build with [installation token support](https://github.com/cli/cli/pull/14805)
    (for example, v2.107.0). Require upload body and debug logging off. v2.102.0 rejects installation
@@ -195,7 +195,8 @@ python ~/.veyyon/workflows/gh_app.py --repo Wladefant/veyyon --dry-run -- \
 
 After **every attempt**, even on timeout or nonzero exit, read the live head and body again.
 Uploads cannot be undone and a failed command can still update the PR. A missing label does
-not prove that no asset was uploaded. Confirm the head is unchanged, the original text
+not prove that no asset was uploaded. If an orphaned upload is possible, record the result as
+unknown and do not retry. Confirm the head is unchanged, the original text
 is intact and each new label appears once with a canonical `https://github.com/user-attachments/assets/`
 image URL. Check every embedded link, including partial successes:
 
