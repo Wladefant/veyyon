@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       sha:
-        description: Full lowercase commit SHA on main
+        description: Full lowercase SHA of a first-parent main snapshot at or before dispatch
         required: true
         type: string
 
@@ -31,11 +31,12 @@ jobs:
           set -euo pipefail
           [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
           [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::Use a full lowercase SHA'; exit 1; }
-          for sha in "$GITHUB_WORKFLOW_SHA" "$EXPECTED_SHA"; do
-            [[ "$(git cat-file -t "$sha")" == commit ]] && git merge-base --is-ancestor "$sha" refs/remotes/origin/main || {
-              echo '::error::Both revisions must be commits on main'; exit 1;
-            }
-          done
+          git rev-list --first-parent refs/remotes/origin/main |
+            awk -v controller="$GITHUB_WORKFLOW_SHA" -v source="$EXPECTED_SHA" '
+              ("x" $0) == ("x" controller) { trusted = 1 }
+              trusted && ("x" $0) == ("x" source) { admitted = 1 }
+              END { exit !admitted }
+            ' || { echo '::error::Expected a main snapshot at or before the controller'; exit 1; }
           git checkout --detach "$EXPECTED_SHA"
           [[ "$(git rev-parse HEAD)" == "$EXPECTED_SHA" ]]
           mkdir .controller
