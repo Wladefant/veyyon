@@ -823,7 +823,7 @@ describe("native retained child resume", () => {
 		}
 	});
 
-	it.each(["warm", "cold"])("preserves %s nested completion and teardown after a claim", async state => {
+	it.each(["outer-first", "inner-first", "cold"])("preserves nested completion and teardown: %s", async state => {
 		AgentLifecycleManager.resetGlobalForTests();
 		AgentRegistry.resetGlobalForTests();
 		IrcBus.resetGlobalForTests();
@@ -833,37 +833,56 @@ describe("native retained child resume", () => {
 		registry.register({ id: "root", displayName: "Root", kind: "main", scope: "tree", session: root.instance });
 		const file = root.store.getSessionFile()!;
 		const dir = file.slice(0, -6);
-		await fs.mkdir(path.join(dir, "claimed"), { recursive: true });
-		await fs.writeFile(path.join(dir, "claimed.jsonl"), "");
-		await fs.writeFile(path.join(dir, "claimed", "child.jsonl"), "");
+		const outer = path.join(dir, "outer");
+		await fs.mkdir(path.join(outer, "claimed"), { recursive: true });
+		const history = '{"type":"message","message":"retained"}\n';
+		await fs.writeFile(path.join(dir, "outer.jsonl"), history);
+		await fs.writeFile(path.join(outer, "claimed.jsonl"), history);
+		await fs.writeFile(path.join(outer, "claimed", "child.jsonl"), history);
 		await fs.writeFile(path.join(dir, "sibling.jsonl"), "");
 		const lifecycle = AgentLifecycleManager.global();
 		const host = { sessionId: () => "tree", forgetToolDecisions: () => {} };
 		const release = new ConversationRelease(host, "root", "tree");
 		try {
-			if (state === "warm") {
+			if (state !== "cold") {
 				await registerPersistedAgents(registry, file, "tree");
 				lifecycle.adopt("child", { idleTtlMs: 0, revive: async () => child.instance });
 				await lifecycle.ensureLive("child");
 			}
 			const original = registry.get("child");
-			await fs.writeFile(`${checkpointPath(dir, "claimed")}.claim`, "");
-			if (original) {
-				registry.setStatus("claimed", "aborted");
-				await lifecycle.release("claimed");
+			const order = state === "inner-first" ? ["claimed", "outer"] : ["outer", "claimed"];
+			for (const id of order) {
+				const directory = id === "outer" ? dir : outer;
+				await fs.writeFile(`${checkpointPath(directory, id)}.claim`, "");
+				if (original) {
+					registry.setStatus(id, "aborted");
+					await lifecycle.release(id);
+					await registerPersistedAgents(registry, file, "tree");
+					expect(registry.actorContext("child").ancestorIds).toHaveLength(3);
+				}
+				await expect(lifecycle.ensureLive(id)).rejects.toThrow(`history://${id}`);
 			}
-			for (const wake of state === "warm" ? [true, false] : [false, true]) {
+			const other = await session("other", []);
+			registry.register({ id: "other", displayName: "Other", kind: "main", scope: "other", session: other.instance });
+			const otherFile = other.store.getSessionFile()!;
+			const otherDir = otherFile.slice(0, -6);
+			await fs.mkdir(path.join(otherDir, "outer"), { recursive: true });
+			await fs.writeFile(path.join(otherDir, "outer.jsonl"), history);
+			await fs.writeFile(path.join(otherDir, "outer", "claimed.jsonl"), history);
+			await registerPersistedAgents(registry, otherFile, "other");
+			for (const wake of original ? [true, false] : [false, true]) {
 				await registerPersistedAgents(registry, file, "tree");
 				expect(await registerPersistedAgents(registry, file, "tree")).toBe(0);
 				const ancestors = registry.actorContext("child").ancestorIds;
-				expect(ancestors).toHaveLength(2);
-				expect(ancestors[1]).toBe("root");
-				const anchor = ancestors[0];
-				expect(registry.get(anchor)?.status).toBe("aborted");
+				expect(ancestors).toHaveLength(3);
+				expect(ancestors[2]).toBe("root");
+				for (const anchor of ancestors.slice(0, 2)) {
+					expect(registry.get(anchor)?.status).toBe("aborted");
+					await expect(lifecycle.ensureLive(anchor)).rejects.toThrow("cannot be revived");
+					const receipt = await IrcBus.global().send({ from: "root", to: anchor, body: "Wake" });
+					expect(receipt.outcome).toBe("failed");
+				}
 				expect(registry.get("sibling")?.status).toBe("parked");
-				await expect(lifecycle.ensureLive("claimed")).rejects.toThrow("history://claimed");
-				const receipt = await IrcBus.global().send({ from: "root", to: anchor, body: "Wake" });
-				expect(receipt.outcome).toBe("failed");
 				if (wake) {
 					if (original) {
 						expect(registry.get("child")).toBe(original);
@@ -890,7 +909,13 @@ describe("native retained child resume", () => {
 					expect(parentContinuations(root.store)[0].content).toContain('"value":"B"');
 				}
 				await release.terminateSpawnedAgents("conversation ended");
-				for (const id of [anchor, "child", "sibling"]) expect(registry.get(id)).toBeUndefined();
+				expect(registry.descendantsOf("other")).toEqual(["outer", "claimed"]);
+				expect(registry.get("child")).toBeUndefined();
+				expect(registry.get("sibling")).toBeUndefined();
+				for (const anchor of ancestors.slice(0, 2)) expect(registry.get(anchor)).toBeUndefined();
+				expect(await fs.readFile(path.join(dir, "outer.jsonl"), "utf8")).toBe(history);
+				expect(await fs.readFile(path.join(outer, "claimed.jsonl"), "utf8")).toBe(history);
+				expect(await fs.readFile(path.join(outer, "claimed", "child.jsonl"), "utf8")).toBe(history);
 			}
 		} finally {
 			AgentLifecycleManager.resetGlobalForTests();
