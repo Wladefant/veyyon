@@ -1,23 +1,24 @@
 name: Windows qualification
 
 on:
-  workflow_dispatch:
-    inputs:
-      sha:
-        description: Full lowercase SHA of a first-parent main snapshot at or before dispatch
-        required: true
-        type: string
+  issue_comment:
+    types: [created]
 
 permissions:
   contents: read
 
 jobs:
   qualify:
-    if: github.repository == 'Wladefant/veyyon' && github.ref == 'refs/heads/main'
+    if: >-
+      github.event_name == 'issue_comment' && github.event.action == 'created' &&
+      github.repository == 'Wladefant/veyyon' && github.ref == 'refs/heads/main' &&
+      github.event.issue.number == 1431 && !github.event.issue.pull_request &&
+      github.event.sender.id == 351231343 && github.event.comment.user.id == 351231343 &&
+      github.event.comment.performed_via_github_app != null &&
+      github.event.comment.performed_via_github_app.id == 5571441 &&
+      startsWith(github.event.comment.body, '/qualify-windows ')
     runs-on: [self-hosted, Linux, X64, ovh, veyyon]
     timeout-minutes: 120
-    env:
-      EXPECTED_SHA: ${{ inputs.sha }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -30,7 +31,16 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
-          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::Use a full lowercase SHA'; exit 1; }
+          EXPECTED_SHA=$(python3 - "$GITHUB_EVENT_PATH" <<'PY'
+          import json, re, sys
+          with open(sys.argv[1], encoding='utf-8') as event:
+              body = json.load(event)['comment']['body']
+          command = re.fullmatch(r'/qualify-windows ([0-9a-f]{40})', body)
+          if not command:
+              sys.exit('Expected one qualification command with a full lowercase SHA')
+          print(command[1])
+          PY
+          )
           git rev-list --first-parent refs/remotes/origin/main |
             awk -v controller="$GITHUB_WORKFLOW_SHA" -v source="$EXPECTED_SHA" '
               ("x" $0) == ("x" controller) { trusted = 1 }
@@ -41,9 +51,10 @@ jobs:
           [[ "$(git rev-parse HEAD)" == "$EXPECTED_SHA" ]]
           mkdir .controller
           git show "$GITHUB_WORKFLOW_SHA:.github/actions/build-native/action.yml" > .controller/action.yml
+          printf 'sha=%s\n' "$EXPECTED_SHA" >> "$GITHUB_OUTPUT"
       - uses: ./.controller
         with:
-          hash: ${{ inputs.sha }}
+          hash: ${{ steps.admit.outputs.sha }}
           platform: win32
           arch: x64
           variant: baseline
@@ -54,12 +65,14 @@ jobs:
         shell: bash
         env:
           RELEASE_TARGETS: win32-x64
-          VEYYON_BUILD_SHA: ${{ inputs.sha }}
+          VEYYON_BUILD_SHA: ${{ steps.admit.outputs.sha }}
           VEYYON_BUILD_TAG: qualification
         run: bun run ci:release:build-binaries
       - name: Verify and stage Windows x64 pair
         id: stage
         shell: bash
+        env:
+          EXPECTED_SHA: ${{ steps.admit.outputs.sha }}
         run: |
           set -euo pipefail
           [[ "$(git rev-parse HEAD)" == "$EXPECTED_SHA" ]]
@@ -89,7 +102,7 @@ jobs:
           sha256sum -c SHA256SUMS
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: windows-qualification-${{ inputs.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: windows-qualification-${{ steps.admit.outputs.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/qualification/
           if-no-files-found: error
           retention-days: 2
