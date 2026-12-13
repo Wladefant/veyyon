@@ -4,14 +4,15 @@
  * The registry only knows agents this PROCESS started. Restart veyyon, or come
  * back to a session tomorrow, and every spawned agent it created is gone from it
  * while its transcript is still on disk. This walks the session directory tree
- * and registers each one as `parked`: revivable, readable, and visible in the
- * live roster instead of silently absent.
+ * and registers unclaimed children as `parked`. A successor claim keeps its
+ * predecessor out of the parked roster without removing its transcript or descendants.
  *
  * It lived inside one of the four agent overlays, which is why the roster and the
  * registry disagreed about what existed depending on which screen you opened.
  * It is a registry concern, so it lives with the registry and any surface can
  * call it.
  */
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { logger } from "@veyyon/utils";
@@ -21,7 +22,8 @@ import {
 	isSessionFileName,
 	SESSION_BACKUP_EXTENSION,
 } from "@veyyon/utils/session-file";
-import { type AgentRegistry, MAIN_AGENT_ID } from "./agent-registry";
+import { type AgentRegistry, MAIN_AGENT_ID, type RegisterInput } from "./agent-registry";
+import { hasSuccessorClaim } from "./successor-claim";
 
 /**
  * Register every persisted spawned agent under `sessionFile`'s own directory, and
@@ -99,11 +101,17 @@ async function transcriptTimes(sessionFile: string): Promise<{ createdAt: number
 	}
 }
 
+function claimedLineageId(scope: string | undefined, sessionFile: string): string {
+	const identity = `${scope ?? ""}\0${path.resolve(sessionFile)}`;
+	return `claimed:${createHash("sha256").update(identity).digest("hex")}`;
+}
+
 async function registerPersistedAgentsFromDir(
 	registry: AgentRegistry,
 	dir: string,
 	parentId: string | undefined,
 	scope: string | undefined,
+	claimedParent?: RegisterInput,
 ): Promise<number> {
 	let entries: fs.Dirent[];
 	try {
@@ -111,9 +119,18 @@ async function registerPersistedAgentsFromDir(
 	} catch {
 		return 0;
 	}
+	const retiredId = claimedParent?.displayName;
 	let registered = 0;
 	for (const entry of entries) {
 		if (!entry.isFile() || !isSessionFileName(entry.name) || entry.name.includes(SESSION_BACKUP_EXTENSION)) continue;
+		// Keep the original depth and route to the root for teardown and completion, but never wake a claimed parent.
+		if (claimedParent) {
+			if (!registry.get(claimedParent.id)) {
+				registry.register(claimedParent);
+				registered += 1;
+			}
+			claimedParent = undefined;
+		}
 		const sessionFile = path.join(dir, entry.name);
 		// The advisor transcript is observability-only: register it as a non-peer
 		// `advisor` kind under its owning session so its read-only transcript can be
@@ -151,24 +168,42 @@ async function registerPersistedAgentsFromDir(
 			continue;
 		}
 		const id = entry.name.slice(0, -6);
-		if (!registry.get(id)) {
-			const wrote = await transcriptTimes(sessionFile);
-			registry.register({
-				id,
+		const wrote = registry.get(id)?.sessionFile === sessionFile ? undefined : await transcriptTimes(sessionFile);
+		const claimed = wrote && hasSuccessorClaim(sessionFile, id);
+		// Task names are unique only within their parent directory. Never reserve another root's live name.
+		const lineageId = claimed ? claimedLineageId(scope, sessionFile) : id;
+		const existing = registry.get(lineageId);
+		if (
+			retiredId &&
+			existing?.parentId === retiredId &&
+			existing.scope === scope &&
+			existing.sessionFile === sessionFile
+		) {
+			// Repair each edge in place, including a nested parent claimed on an earlier scan.
+			existing.parentId = parentId;
+		}
+		let anchor: RegisterInput | undefined = claimed ? existing : undefined;
+		if (wrote && !existing) {
+			const child: RegisterInput = {
+				id: lineageId,
 				displayName: id,
 				kind: "sub",
 				parentId: parentId ?? MAIN_AGENT_ID,
 				session: null,
 				sessionFile,
-				status: "parked",
+				status: claimed ? "aborted" : "parked",
 				scope,
 				createdAt: wrote.createdAt,
 				coldRestoredFromDisk: true,
 				lastActivity: wrote.lastActivity,
-			});
-			registered += 1;
+			};
+			if (claimed) anchor = child;
+			else {
+				registry.register(child);
+				registered += 1;
+			}
 		}
-		registered += await registerPersistedAgentsFromDir(registry, path.join(dir, id), id, scope);
+		registered += await registerPersistedAgentsFromDir(registry, path.join(dir, id), lineageId, scope, anchor);
 	}
 	return registered;
 }

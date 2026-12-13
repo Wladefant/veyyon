@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
-import path from "node:path";
 import { type } from "@veyyon/ai/utils/schema/arktype";
 import { atomicWriteJson } from "@veyyon/utils/atomic-write";
 import { isEexist } from "@veyyon/utils/fs-error";
+import { checkpointPath } from "../registry/successor-claim";
 import type { AgentDefinition, SingleResult } from "./types";
 
 const checkpointSchema = type({
@@ -49,11 +49,6 @@ export function successorWorkflow(input: {
 			}),
 		)
 		.digest("hex");
-}
-
-/** Hash the ID rather than treating a caller-supplied predecessor ID as a filesystem path. */
-function checkpointPath(directory: string, id: string): string {
-	return path.join(directory, `${createHash("sha256").update(id).digest("hex")}.checkpoint.json`);
 }
 
 /**

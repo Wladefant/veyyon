@@ -25,6 +25,7 @@ import {
 	MAIN_AGENT_ID,
 	type RegistryEvent,
 } from "./agent-registry";
+import { assertUnclaimed, hasSuccessorClaim } from "./successor-claim";
 
 export type AgentReviver = () => Promise<AgentSession>;
 
@@ -467,6 +468,7 @@ export class AgentLifecycleManager {
 			);
 		}
 		if (ref.session) return ref.session;
+		assertUnclaimed(ref.sessionFile, id);
 		const inflight = this.#revivals.get(id);
 		if (inflight) return inflight;
 		const revival = this.#resolveAndRevive(id, ref);
@@ -912,7 +914,12 @@ export class AgentLifecycleManager {
 	async #revive(id: string, revive: AgentReviver, expectedRef: AgentRef): Promise<AgentSession> {
 		const session = await revive();
 		const current = this.#registry.get(id);
-		if (!current || (current !== expectedRef && current.session !== session) || current.status === "aborted") {
+		if (
+			!current ||
+			(current !== expectedRef && current.session !== session) ||
+			current.status === "aborted" ||
+			hasSuccessorClaim(expectedRef.sessionFile, id)
+		) {
 			try {
 				await session.dispose();
 			} catch (error) {

@@ -4,6 +4,23 @@
   "repository": "Wladefant/veyyon",
   "description": "Feature map for Veyyon coding-agent capabilities.",
   "features": {
+    "successor-cold-revival": {
+      "name": "Successor claim and cold revival",
+      "description": "Keep claimed predecessors out of the parked roster and refuse their activation while preserving history.",
+      "entry_files": [
+        "packages/coding-agent/src/registry/persisted-agents.ts",
+        "packages/coding-agent/src/registry/agent-lifecycle.ts",
+        "packages/coding-agent/src/registry/successor-claim.ts",
+        "packages/coding-agent/src/task/native-transcript.ts",
+        "packages/coding-agent/src/task/successor-checkpoint.ts"
+      ],
+      "tests": [
+        "packages/coding-agent/test/a-parent-irc-resume-publishes-a-separate-native-completion.test.ts",
+        "packages/coding-agent/test/task/a-successor-reads-a-durable-checkpoint-and-stops-at-the-slice-bound.test.ts"
+      ],
+      "owning_issue": "https://github.com/Wladefant/veyyon/issues/706",
+      "risk": "high"
+    },
     "standalone-antigravity-acp": {
       "name": "Standalone Antigravity ACP client",
       "description": "Run a turn with Google's official CLI, using one pinned native profile with no credit overages.",
