@@ -97,8 +97,9 @@ describe("AutoLearnController", () => {
 		a.add("Replay malformed input after changing parsers.");
 		a.host.reply = JSON.stringify({ lesson, evidence: "Replay malformed input" });
 		expect(await a.command()).toContain(lesson);
-		await a.command("reject");
-		await a.command("accept");
+		expect(a.prompts[0]).toContain("Replay malformed input after changing parsers.");
+		expect(await a.command("reject")).toContain("discarded");
+		expect(await a.command("accept")).toContain("No pending");
 		await a.command();
 		expect(a.prompts).toHaveLength(1);
 		expect(await fs.stat(a.file).catch(() => null)).toBeNull();
@@ -130,9 +131,14 @@ describe("AutoLearnController", () => {
 		await reopened.stop();
 		expect(reopened.prompts).toEqual([]);
 		now++;
+		reopened.host.reply = JSON.stringify({ lesson, evidence: "Second evidence" });
 		await reopened.stop();
 		expect(reopened.prompts).toHaveLength(1);
 		expect(reopened.prompts[0]).not.toContain("First evidence");
+		expect(reopened.notices).toHaveLength(1);
+		expect(reopened.notices[0]).toContain(lesson);
+		expect(await fs.stat(reopened.file).catch(() => null)).toBeNull();
+		await reopened.command("reject");
 		now += 5 * 86_400_000;
 		await reopened.stop();
 		expect(reopened.prompts).toHaveLength(1);

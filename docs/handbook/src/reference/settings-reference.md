@@ -149,6 +149,7 @@ veyyon config get compaction.threshold
 | Key | Setting | Type | Default | What it does |
 |---|---|---|---|---|
 | `images.describeForTextModels` | Describe Images for Text Models | boolean | `true` | When an image is attached to a model without vision support, save it under local:// and inject a description from a vision-capable model instead of dropping it. |
+| `images.compactAfterTurns` | Compact Old Screenshots After | number | `0` | Opt in to compacting older user screenshots in saved sessions. Add [keep-originals] to a prompt to retain earlier screenshots. Set to 0 to keep originals by default. |
 
 ## Interaction
 
@@ -750,8 +751,8 @@ veyyon config get compaction.threshold
 
 | Key | Setting | Type | Default | What it does |
 |---|---|---|---|---|
-| `autolearn.enabled` | Enable Auto-Learn | boolean | `false` | After the agent stops, nudge it to capture lessons to memory and create/enhance isolated managed skills. |
-| `autolearn.autoContinue` | Auto-run capture at stop | boolean | `false` | When on, auto-run one capture turn at stop (uses extra tokens). Off = passive reminder on your next turn. |
+| `autolearn.enabled` | Enable Auto-Learn | boolean | `false` | Enable learning tools and /learn review in new sessions. |
+| `autolearn.autoContinue` | Review new chat activity | boolean | `false` | Ask the current model for a lesson after substantive turns. Saving requires approval. |
 
 ## Global
 
@@ -790,11 +791,14 @@ These keys are not in `/settings`. Some are state veyyon writes for itself (a sc
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
+| `agent.antigravityBinary` | string | _(unset)_ |  |
+| `agent.antigravityProfiles` | record | `{}` |  |
 | `agent.helpers` | record | `{}` |  |
 | `agent.modelByDepth` | record | `{}` | Retired: use `agent.agents` instead. |
 | `async.maxJobs` | number | `100` |  |
 | `auth.broker.token` | string | _(unset)_ |  |
 | `auth.broker.url` | string | _(unset)_ |  |
+| `autolearn.intervalHours` | number | `24` |  |
 | `autolearn.minToolCalls` | number | `5` |  |
 | `bashInterceptor.patterns` | array | `[{"pattern":"^\\s*(cat\|head\|tail\|less\|more)\\s+","tool":"read","message":"Use the `read` tool instead of cat/head/tail. It provides better context and handles binary files."},{"pattern":"^\\s*(grep\|rg\|ripgrep\|ag\|ack)\\s+","tool":"search","message":"Use `search` with `type: \"text\"` instead of shell grep/rg."},{"pattern":"^\\s*(find\|fd\|locate)\\s+.*(-name\|-iname\|-type\|--type\|-glob)","tool":"search","message":"Use `search` with `type: \"files\"` instead of shell find/fd."},{"pattern":"^\\s*sed\\s+(-i\|--in-place)","tool":"edit","message":"Use the `edit` tool instead of sed -i. It provides diff preview and fuzzy matching."},{"pattern":"^\\s*perl\\s+.*-[pn]?i","tool":"edit","message":"Use the `edit` tool instead of perl -i. It provides diff preview and fuzzy matching."},{"pattern":"^\\s*awk\\s+.*-i\\s+inplace","tool":"edit","message":"Use the `edit` tool instead of awk -i inplace. It provides diff preview and fuzzy matching."},{"pattern":"^\\s*(echo\|printf\|cat\\s*\<\<)\\s+(?:(?:[^\"'>]\|\"[^\"]*\"\|'[^']*')\|(?\<!\\\|)>{1,2}\\\|?\\s*(?:\"/dev/(?:null\|tty\|stdout\|stderr)\"\|'/dev/(?:null\|tty\|stdout\|stderr)'\|/dev/(?:null\|tty\|stdout\|stderr))(?:[\\s;&\|]\|$))*(?\<!\\\|)>{1,2}\\\|?\\s*(?!(?:\"/dev/(?:null\|tty\|stdout\|stderr)\"\|'/dev/(?:null\|tty\|stdout\|stderr)'\|/dev/(?:null\|tty\|stdout\|stderr))(?:[\\s;&\|]\|$))[$\\w./~\"'-]","tool":"write","message":"Use the `write` tool instead of echo/cat redirection. It handles encoding and provides confirmation."},{"pattern":"^\\s*nohup\\s+\|(?\<!&)\\&\\s*$","tool":"launch","message":"Use the `launch` tool instead of nohup or background shell syntax so the process stays observable and managed."},{"pattern":"^\\s*(?:(?:bun\|npm\|pnpm\|yarn)\\s+(?:run\\s+)?(?:dev\|start)(?:\\s\|$)\|(?:vite\|next\\s+dev\|nuxt\\s+dev\|nodemon\|lldb\|gdb\|tail\\s+-f)(?:\\s\|$)\|docker\\s+compose\\s+up(?!.*(?:\\s-d(?:\\s\|$)\|--detach))(?:\\s\|$))","tool":"launch","message":"Use the `launch` tool for services, watchers, and debuggers so other veyyon instances can observe and control them."},{"pattern":"^\\s*(?:(?:bun\|npm\|pnpm\|yarn)\\s+(?:run\\s+)?\\S+\|cargo\\s+watch\|watchexec\|pytest\|vitest\|jest\|tsc)(?:.\|\\n)*(?:--watch\|-w)(?:\\s\|$)","tool":"launch","message":"Use the `launch` tool for watch mode so its output, input, and lifecycle stay managed."}]` |  |
 | `branchSummary.reserveTokens` | number | `16384` |  |
@@ -917,4 +921,4 @@ These keys are not in `/settings`. Some are state veyyon writes for itself (a sc
 | `tui.maxInlineImageRows` | number | `20` |  |
 | `tui.maxInlineImages` | number | `8` |  |
 
-365 settings in /settings, 126 configuration-file keys, 491 in all.
+366 settings in /settings, 129 configuration-file keys, 495 in all.

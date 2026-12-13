@@ -4,4 +4,4 @@ Compare the user's corrections and preferences with the actions and outcomes. Id
 
 Return JSON only: {"lesson":"When …, do … because …","evidence":"short exact quote from one message"}. The lesson must stand alone, at most 500 characters. Quote 8–160 characters supporting it. If nothing qualifies return null.
 
-{{{activity}}}
+{{activity}}
