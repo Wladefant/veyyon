@@ -127,9 +127,24 @@ for await (const line of createInterface({ input: process.stdin })) {
 				update(id, "\u001b");
 				update(id, "\\");
 				reply({ stopReason: "end_turn" });
+			} else if (scenario === "bell-inside-control-strings") {
+				for (const [esc, c1] of [
+					["\u001bP", "\u0090"],
+					["\u001bX", "\u0098"],
+					["\u001b^", "\u009e"],
+					["\u001b_", "\u009f"],
+				]) {
+					for (const chunk of [esc, "\u0007", "payload", "\u001b", "\\", c1, "\u0007payload\u009c"]) {
+						update(id, chunk);
+					}
+				}
+				reply({ stopReason: "end_turn" });
 			} else if (scenario === "reply-after-controls") {
 				update(id, "\u001b");
-				update(id, "\nActual");
+				update(id, "\n");
+				update(id, "\u009dprivate title");
+				update(id, "\u0007");
+				update(id, "Actual");
 				update(id, "\u001b]0;private title\u001b");
 				update(id, "\\ answer");
 				reply({ stopReason: "end_turn" });

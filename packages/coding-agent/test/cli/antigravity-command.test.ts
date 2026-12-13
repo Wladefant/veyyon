@@ -148,6 +148,7 @@ for (const [scenario, counts, model] of [
 	["split-designator", [2, 0, 0, 0, 0]],
 	["split-c1-controls", [2, 0, 0, 0, 0]],
 	["long-split-control-string", [4, 0, 0, 0, 0]],
+	["bell-inside-control-strings", [28, 0, 0, 0, 0]],
 	["non-text", [0, 2, 0, 1, 0]],
 	["out-of-phase", [0, 0, 1, 0, 0], "gemini-4-hydrogen"],
 	["denied-only", [0, 0, 0, 1, 1]],

@@ -133,6 +133,7 @@ class InvalidNativeAcpFrame extends Error {}
 /** Strip terminal controls without buffering or emitting an unfinished control string. */
 class NativeReplyControls {
 	#state: "text" | "escape" | "intermediate" | "csi" | "string" | "string-escape" = "text";
+	#stringAcceptsBel = false;
 
 	push(chunk: string): string {
 		let start = 0;
@@ -142,7 +143,11 @@ class NativeReplyControls {
 			switch (this.#state) {
 				case "string":
 				case "string-escape":
-					if (code === 0x07 || code === 0x9c || (this.#state === "string-escape" && code === 0x5c)) {
+					if (
+						code === 0x9c ||
+						(this.#state === "string-escape" && code === 0x5c) ||
+						(this.#stringAcceptsBel && code === 0x07)
+					) {
 						this.#state = "text";
 					} else {
 						this.#state = code === 0x1b ? "string-escape" : "string";
@@ -164,6 +169,7 @@ class NativeReplyControls {
 						(code === 0x5d || code === 0x50 || code === 0x58 || code === 0x5e || code === 0x5f)
 					) {
 						this.#state = "string";
+						this.#stringAcceptsBel = code === 0x5d;
 					} else {
 						this.#state = "text";
 						// A byte that cannot finish an escape still belongs to the reply.
@@ -173,9 +179,10 @@ class NativeReplyControls {
 				case "text":
 					if (code === 0x1b) this.#state = "escape";
 					else if (code === 0x9b) this.#state = "csi";
-					else if (code === 0x90 || code === 0x98 || code === 0x9d || code === 0x9e || code === 0x9f)
+					else if (code === 0x90 || code === 0x98 || code === 0x9d || code === 0x9e || code === 0x9f) {
 						this.#state = "string";
-					else continue;
+						this.#stringAcceptsBel = code === 0x9d;
+					} else continue;
 					clean += chunk.slice(start, index);
 					break;
 			}

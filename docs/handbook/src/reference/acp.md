@@ -60,8 +60,9 @@ The command and task roles fail if the turn ends without usable assistant text.
 If ACP ends the turn without usable text, Veyyon reports the stop category and
 counts the updates and permission denials it observed. Terminal controls do not
 count as reply text, even when split across updates. Control strings are discarded
-until their terminator or the end of the turn, regardless of length. Veyyon rejects
-malformed ACP frames, including invalid UTF-8 and responses without exactly one result or error.
+until their terminator or the end of the turn, regardless of length. BEL ends
+only an OSC string. Veyyon rejects malformed ACP frames, including invalid UTF-8
+and responses without exactly one result or error.
 It does not print the malformed frame, reasoning, tool contents, or raw stop metadata.
 
 [Google's ACP guide](https://antigravity.google/docs/cli/acp/) ·
