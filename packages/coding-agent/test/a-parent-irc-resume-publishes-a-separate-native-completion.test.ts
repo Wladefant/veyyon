@@ -780,6 +780,49 @@ describe("native retained child resume", () => {
 		expect(child.mock.calls).toHaveLength(2);
 	});
 
+	it.each([true, false])("isolates nested lineage across roots (claimed first: %s)", async claimedFirst => {
+		AgentLifecycleManager.resetGlobalForTests();
+		AgentRegistry.resetGlobalForTests();
+		const registry = AgentRegistry.global();
+		const lifecycle = AgentLifecycleManager.global();
+		const claimed = await session("one", []);
+		const other = await session("two", []);
+		const worker = await session("worker", []);
+		const first = claimed.store.getSessionFile()!;
+		const second = other.store.getSessionFile()!;
+		const dir = first.slice(0, -6);
+		const unrelated = second.slice(0, -6);
+		registry.register({ id: "one", displayName: "One", kind: "main", scope: "one", session: claimed.instance });
+		registry.register({ id: "two", displayName: "Two", kind: "main", scope: "two", session: other.instance });
+		await fs.mkdir(path.join(dir, "worker"), { recursive: true });
+		await fs.writeFile(path.join(dir, "worker.jsonl"), "");
+		await fs.writeFile(`${checkpointPath(dir, "worker")}.claim`, "");
+		await fs.writeFile(path.join(dir, "worker", "worker.child.jsonl"), "");
+		await fs.mkdir(unrelated, { recursive: true });
+		await fs.writeFile(path.join(unrelated, "worker.jsonl"), "");
+		const host = { sessionId: () => "one", forgetToolDecisions: () => {} };
+		try {
+			for (const scanClaimed of [claimedFirst, !claimedFirst]) {
+				if (scanClaimed) await registerPersistedAgents(registry, first, "one");
+				else await registerPersistedAgents(registry, second, "two");
+			}
+			expect(registry.get("worker")?.sessionFile).toBe(path.join(unrelated, "worker.jsonl"));
+			expect(registry.canAddress("two", "worker")).toBe(true);
+			expect(registry.canAddress("one", "worker")).toBe(false);
+			expect(registry.descendantsOf("one")).toContain("worker.child");
+			expect(registry.descendantsOf("two")).toEqual(["worker"]);
+			lifecycle.adopt("worker", { idleTtlMs: 0, revive: async () => worker.instance });
+			expect(await lifecycle.ensureLive("worker")).toBe(worker.instance);
+			await new ConversationRelease(host, "one", "one").terminateSpawnedAgents("first conversation ended");
+			expect(registry.get("worker.child")).toBeUndefined();
+			expect(registry.get("worker")?.session).toBe(worker.instance);
+			await new ConversationRelease(host, "two", "two").terminateSpawnedAgents("second conversation ended");
+			expect(registry.get("worker")).toBeUndefined();
+		} finally {
+			AgentLifecycleManager.resetGlobalForTests();
+		}
+	});
+
 	it("keeps a claimed parent's cold child reachable for completion and conversation teardown", async () => {
 		AgentLifecycleManager.resetGlobalForTests();
 		AgentRegistry.resetGlobalForTests();
