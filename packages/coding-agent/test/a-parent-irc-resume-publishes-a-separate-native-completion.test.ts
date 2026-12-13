@@ -796,7 +796,8 @@ describe("native retained child resume", () => {
 		await fs.writeFile(path.join(dir, "claimed", "child.jsonl"), "");
 		await fs.writeFile(path.join(dir, "sibling.jsonl"), "");
 		const lifecycle = AgentLifecycleManager.global();
-		const release = new ConversationRelease({ sessionId: () => "tree", forgetToolDecisions: () => {} }, "root", "tree");
+		const host = { sessionId: () => "tree", forgetToolDecisions: () => {} };
+		const release = new ConversationRelease(host, "root", "tree");
 		try {
 			for (const wake of [false, true]) {
 				await registerPersistedAgents(registry, file, "tree");
