@@ -24,6 +24,7 @@ import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID, mainAgentIdFor } from "../registry/agent-registry";
 import type { AgentSpawnRecord } from "../tools";
 import { TOOL } from "../tools/core/builtin-names";
+import { githubOriginRepository } from "../utils/git";
 import {
 	agentModelSourceLabel,
 	filterEnabledAgents,
@@ -130,12 +131,14 @@ export function renderAgentUserPrompt(
 	parentAgentId?: string,
 	checkpoint?: SuccessorCheckpoint,
 	ownershipLease?: OwnershipLease,
+	repositoryContext?: string,
 ): string {
 	return prompt.render(agentPrompts["agent/user-prompt"].text, {
 		assignment: assignment.trim(),
 		parentAgentId,
 		checkpoint: checkpoint ? JSON.stringify(checkpoint) : undefined,
 		ownershipLease: ownershipLease ? JSON.stringify(ownershipLease) : undefined,
+		repositoryContext,
 	});
 }
 
@@ -738,13 +741,17 @@ async function runPreparedSpawn(
 		}
 	}
 
+	// Isolation mounts the parent repository later, not necessarily the requested cwd.
+	const repositoryContext = spawn.isolation ? undefined : await githubOriginRepository(spawnCwd, request.signal);
+	const parentAgentId = session.getAgentId?.() ?? MAIN_AGENT_ID;
+
 	const options: ExecutorOptions = {
 		...parentRunOptions(session, parentApprovalBypassed),
 		// After `spawnCwd`: whether the child inherits the parent's layers depends on where it runs.
 		...inheritSpawnLayers(session, spawnCwd, spawn.agentName, spawn.agent.autoloadSkills),
 		cwd: spawnCwd,
 		agent: spawn.runAgent,
-		task: renderAgentUserPrompt(assignment, session.getAgentId?.() ?? MAIN_AGENT_ID, undefined, ownershipLease),
+		task: renderAgentUserPrompt(assignment, parentAgentId, undefined, ownershipLease, repositoryContext),
 		assignment,
 		context: session.settings.get("agent.batch") ? params.context?.trim() || undefined : undefined,
 		planReference: spawn.planReference,
@@ -869,7 +876,7 @@ async function runPreparedSpawn(
 			registry.setStatus(params.successorOf, "aborted");
 			await AgentLifecycleManager.global().release(params.successorOf);
 		}
-		options.task = renderAgentUserPrompt(assignment, options.parentAgentId, checkpoint, ownershipLease);
+		options.task = renderAgentUserPrompt(assignment, parentAgentId, checkpoint, ownershipLease, repositoryContext);
 	}
 	if (ownershipLease && Date.parse(ownershipLease.expiresAt) <= Date.now()) {
 		return spawnRefusal(

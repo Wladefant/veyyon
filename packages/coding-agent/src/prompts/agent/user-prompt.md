@@ -24,6 +24,16 @@ This exception covers only the recorded paths in the recorded worktree before ex
 A separate peer with fresh overlapping activity still requires coordination. This lease changes no filesystem permissions and grants no human, production, secret or safety approval.
 
 {{/if}}
+{{#if repositoryContext}}
+# Runtime repository context
+The selected working directory fetches from `{{repositoryContext}}`. Where available, use these GitHub App command templates:
+
+- Read: `python ~/.veyyon/workflows/github_ci_read.py get repos/{{repositoryContext}}/<endpoint>`
+- Write: `python ~/.veyyon/workflows/gh_app.py --repo {{repositoryContext}} -- gh <command>`
+
+These examples grant no write permission. Follow the assignment and host policy for the worktree root, path and base. Do not infer a worktree root from the checkout location.
+
+{{/if}}
 Complete the assignment below, thoroughly:
 
 {{assignment}}
