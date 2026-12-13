@@ -642,7 +642,8 @@ class SessionStartup {
 		const ref = this.#registration;
 		if (!ref || this.#agentRegistry.get(ref.id) !== ref || ref.status === "parked") return;
 		if (this.#session && AgentLifecycleManager.global().isParking(this.#session)) return;
-		this.#agentRegistry.unregister(ref.id);
+		// The inline run owns its registry ref until abort settlement.
+		if (!ref.abortSettling) this.#agentRegistry.unregister(ref.id);
 		if (this.#isSpawned) this.#scopedAsyncJobManager?.markOwnerDisposed(ref.id);
 	}
 
@@ -1561,6 +1562,9 @@ class SessionStartup {
 		const sessionManager = this.#sessionManager;
 		const { model, effectiveThinkingLevel } = this.#modelSelection;
 		const toolRegistry = this.#toolRegistry;
+		if (options.compactionExperiment && this.#hasExistingSession) {
+			throw new Error("The compaction experiment requires a fresh session.");
+		}
 		this.#preferWebsockets = openaiWebsocketPreference(settings.get("providers.openaiWebsockets"));
 		this.#serviceTierByFamily = startingServiceTierByFamily(
 			this.#hasServiceTierEntry,
@@ -1588,6 +1592,7 @@ class SessionStartup {
 			sessionId: this.#providerSessionId,
 			promptCacheKey: this.#providerPromptCache.key,
 			deadline: options.deadline,
+			compactionExperiment: options.compactionExperiment,
 			transformContext: hooks.transformContext,
 			transformProviderContext: hooks.transformProviderContext,
 			steeringMode: settings.get("steeringMode"),

@@ -66,7 +66,7 @@ export const BUDGET_STOP_GRACE_REQUESTS = 5;
 
 /** Steering notice injected when an agent crosses its soft request budget. */
 export function buildBudgetNotice(requests: number, budget: number): string {
-	return `[budget notice] You have used ${requests} requests in this run (soft budget: ${budget}). Wrap up now: finish the current step and yield your final report. At ${Math.ceil(budget * 1.5)} requests the run is force-stopped and you will be asked to yield whatever you have.`;
+	return `[Veyyon harness budget notice] This is an automated notice, not an operator message. You have used ${requests} requests in this run (soft budget: ${budget}). Wrap up now: finish the current step and yield your final report. At ${Math.ceil(budget * 1.5)} requests the run is force-stopped and you will be asked to yield whatever you have.`;
 }
 
 const isAgentEvent = (event: AgentSessionEvent): event is AgentEvent =>
@@ -160,6 +160,8 @@ const isDelegatableWait = (toolName: string, args: Record<string, unknown> | und
 };
 
 const WAIT_HINT_AFTER_MS = 300_001;
+/** Stored for an unbounded wait: finite, so it survives serialization in progress snapshots. */
+const UNBOUNDED_WAIT_DEADLINE_MS = Number.MAX_SAFE_INTEGER;
 
 /**
  * Tokens for progress display: input + output + cacheWrite per turn.
@@ -228,6 +230,8 @@ export interface RunMonitorArgs {
 	completeImpl?: SideCompleteImpl;
 	modelOverride?: string | string[];
 	signal?: AbortSignal;
+	/** Initial native inline calls can return a receipt without ending the run. */
+	trackCallerCancellation?: boolean;
 	onProgress?: (progress: AgentProgress) => void;
 	eventBus?: EventBus;
 	parentToolCallId?: string;
@@ -239,6 +243,8 @@ export interface RunMonitorArgs {
 	softRequestBudgetNotice: boolean;
 	/** Wall-clock cap in ms; 0 disables the timer. */
 	maxRuntimeMs: number;
+	/** Parent IRC timeout caps child watchdog extensions; 0 permits an unbounded wait. */
+	parentIrcTimeoutMs?: number;
 }
 
 /**
@@ -312,6 +318,7 @@ export interface AgentRunMonitor {
 	readonly accumulatedUsage: Usage;
 	hasUsage(): boolean;
 	yieldCalled(): boolean;
+	terminalYieldCalled(): boolean;
 	runtimeLimitExceeded(): boolean;
 	budgetStopRequested(): boolean;
 	waitForBudgetStop(): Promise<void>;
@@ -322,10 +329,12 @@ export interface AgentRunMonitor {
 	beginSessionInitialization(): void;
 	abortActiveSession(): Promise<void>;
 	waitForActiveSessionAbort(): Promise<void>;
+	drainingCallerCancellation(): boolean;
+	waitForActiveSessionIdle(): Promise<void>;
 	resolveSignalAbortReason(): string;
 	resolveAbortReasonText(): string;
 	setActiveSession(session: AgentSession | null): void;
-	takeActiveSession(): AgentSession | null;
+	getActiveSession(): AgentSession | null;
 	attach(session: AgentSession): () => void;
 	captureSalvage(session: AgentSession): void;
 	lastAssistantSalvageText(): string | undefined;
@@ -416,7 +425,22 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 	let lastProgressEventAt = Date.now();
 	let watchdogTimer: NodeJS.Timeout | undefined;
 	let stallRecoveries = 0;
-	const activeWatchdogTools = new Map<string, string>();
+	const parentIrcTimeoutMs = args.parentIrcTimeoutMs;
+	// IRC waits carry their own deadline; other tools retain their phase budget.
+	const activeWatchdogTools = new Map<string, "task" | "other" | number>();
+	// Running tool names by call id, read when a stall is requested so the reason names the stuck tool.
+	const activeToolNames = new Map<string, string>();
+	let stalledToolNames: string[] = [];
+	// The parent reads `progress.currentToolDeadlineMs`: the earliest bounded IRC deadline still running.
+	const syncCurrentToolDeadline = (): void => {
+		let earliest: number | undefined;
+		for (const tool of activeWatchdogTools.values()) {
+			if (typeof tool === "number") earliest = earliest === undefined ? tool : Math.min(earliest, tool);
+		}
+		progress.currentToolDeadlineMs = earliest === undefined ? undefined : Math.min(earliest, UNBOUNDED_WAIT_DEADLINE_MS);
+	};
+	// Per `task` call, each running child's own bounded-wait deadline (undefined when it is not in one).
+	const childWaits = new Map<string, Map<string, number | undefined>>();
 	const queuedTaskCalls = new Set<string>();
 	let allToolsQueuedSince: number | undefined;
 	let yieldCallPending = false;
@@ -431,6 +455,8 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 	let lastAssistantSalvageText: string | undefined;
 	let activeSessionAbortPromise: Promise<void> | undefined;
 	let abortCleanupSettled = false;
+	let drainingCallerCancellation = false;
+	let terminalYieldCalled = false;
 
 	// Expand the child's own shorthand at the RETURN boundary before its raw
 	// assistant text becomes the parent's tool result. See `expandAgentReturn`
@@ -466,7 +492,17 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 		if (activeSessionAbortPromise) await activeSessionAbortPromise;
 	};
 
+	const markAbortSettling = (settling: boolean): void => {
+		const ref = AgentRegistry.global().get(id);
+		if (ref) ref.abortSettling = settling;
+	};
 	const requestAbort = (reason: AbortReason) => {
+		if (resolved) return;
+		if (reason === "signal" && args.trackCallerCancellation) {
+			drainingCallerCancellation = true;
+			markAbortSettling(true);
+			activeSession?.fenceTurnsForCancellation();
+		}
 		if (reason === "timeout") {
 			runtimeLimitExceeded = true;
 		}
@@ -479,18 +515,45 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 			}
 			return;
 		}
-		if (resolved) return;
 		abortSent = true;
 		abortReason = reason;
+		if (reason === "stalled") stalledToolNames = [...new Set(activeToolNames.values())];
 		abortController.abort();
 		void abortActiveSession();
+	};
+	/** Keeps each running child's reported wait under its `task` call; a child absent from the latest update drops out. */
+	const recordChildWaits = (toolCallId: string, children: AgentProgress[] | undefined): void => {
+		if (children === undefined) return;
+		const waits = new Map<string, number | undefined>();
+		for (const child of children) {
+			if (child.status === "pending" || child.status === "running") waits.set(child.id, child.currentToolDeadlineMs);
+		}
+		if (waits.size === 0) childWaits.delete(toolCallId);
+		else childWaits.set(toolCallId, waits);
+	};
+	/**
+	 * The earliest deadline the children's reported waits allow. Only when every active tool is a `task`
+	 * and every running child reports a wait; any other tool, or a child without one, keeps the window.
+	 */
+	const downstreamWaitDeadline = (): number | undefined => {
+		let earliest: number | undefined;
+		for (const [toolCallId, tool] of activeWatchdogTools) {
+			if (tool !== "task") return undefined;
+			const waits = childWaits.get(toolCallId);
+			if (!waits || waits.size === 0) return undefined;
+			for (const deadline of waits.values()) {
+				if (deadline === undefined) return undefined;
+				earliest = earliest === undefined ? deadline : Math.min(earliest, deadline);
+			}
+		}
+		return earliest;
 	};
 	const armPhaseWatchdog = (): void => {
 		clearTimeout(watchdogTimer);
 		watchdogTimer = undefined;
 		if (resolved || abortSignal.aborted) return;
 		const queuedSince = allToolsQueuedSince;
-		const deadline =
+		let deadline =
 			queuedSince !== undefined
 				? queuedSince + SPAWN_QUEUE_DEADLINE_MS
 				: lastProgressEventAt +
@@ -498,6 +561,27 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 						model: activeSession?.model,
 						settings: args.settings,
 					});
+		if (watchdogPhase === "waiting-child") {
+			const downstream = downstreamWaitDeadline();
+			if (downstream !== undefined) {
+				if (downstream >= UNBOUNDED_WAIT_DEADLINE_MS) return;
+				// The child's own watchdog fires at its deadline. The parent waits one slack beyond it so the child ends first.
+				deadline = Math.max(deadline, downstream + WATCHDOG_TRANSPORT_SLACK_MS);
+			}
+		}
+		if (watchdogPhase === "tool-running") {
+			let earliestIrcDeadline = Infinity;
+			for (const tool of activeWatchdogTools.values()) {
+				if (typeof tool !== "number") {
+					// A parallel non-IRC tool must still be watched.
+					earliestIrcDeadline = 0;
+					break;
+				}
+				earliestIrcDeadline = Math.min(earliestIrcDeadline, tool);
+			}
+			if (earliestIrcDeadline === Infinity) return;
+			deadline = Math.max(deadline, earliestIrcDeadline);
+		}
 		watchdogTimer = setTimeout(
 			() => {
 				if (resolved || abortSignal.aborted) return;
@@ -507,7 +591,7 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 				}
 				requestAbort(queuedSince !== undefined ? "spawn-queue-timeout" : "stalled");
 			},
-			Math.max(0, deadline - Date.now()),
+			Math.min(2 ** 31 - 1, Math.max(0, deadline - Date.now())),
 		);
 	};
 	armPhaseWatchdog();
@@ -536,14 +620,10 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 	};
 
 	// Handle abort signal
-	if (signal) {
-		signal.addEventListener(
-			"abort",
-			() => {
-				if (!resolved) requestAbort("signal");
-			},
-			{ once: true, signal: listenerSignal },
-		);
+	if (signal?.aborted) {
+		requestAbort("signal");
+	} else {
+		signal?.addEventListener("abort", () => requestAbort("signal"), { once: true, signal: listenerSignal });
 	}
 
 	// Wall-clock hard limit. Defense-in-depth for the case where a provider stream
@@ -569,7 +649,7 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 		const armRuntimeLimit = (delayMs: number) => {
 			runtimeTimeoutId = setTimeout(
 				() => {
-					if (resolved) return;
+					if (resolved || drainingCallerCancellation) return;
 					const now = Date.now();
 					const openSince = registry.pendingApprovalSince(id);
 					// Closed waits plus the one still open, if the child is blocked right
@@ -616,7 +696,10 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 		if (budgetStopRequested) {
 			return `Soft request budget exceeded (${progress.requests} requests; budget ${softRequestBudget})`;
 		}
-		if (abortReason === "stalled") return `Agent stalled after ${stallRecoveries + 1} no-progress interval(s)`;
+		if (abortReason === "stalled") {
+			const stuck = stalledToolNames.length > 0 ? ` while running ${stalledToolNames.join(", ")}` : "";
+			return `Agent stalled after ${stallRecoveries + 1} no-progress interval(s)${stuck}`;
+		}
 		if (abortReason === "spawn-queue-timeout") return "Timed out waiting for an inline spawn slot";
 		return resolveSignalAbortReason();
 	};
@@ -890,7 +973,10 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 		const data = handler.extractData?.(toolEvent);
 		if (data !== undefined) recordExtractedToolData(event.toolName, data);
 		if (event.toolName === YIELD_TOOL_NAME) yieldCallPending = false;
-		if (handler.shouldTerminate?.(toolEvent)) requestAbort("terminate");
+		if (handler.shouldTerminate?.(toolEvent)) {
+			if (event.toolName === YIELD_TOOL_NAME && data !== undefined) terminalYieldCalled = true;
+			requestAbort("terminate");
+		}
 	};
 
 	/**
@@ -1108,10 +1194,36 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 		let queueUpdate: boolean | undefined;
 		if (event.type === "tool_execution_start" || event.type === "tool_execution_end") {
 			queuedTaskCalls.delete(event.toolCallId);
-			if (event.type === "tool_execution_start") activeWatchdogTools.set(event.toolCallId, event.toolName);
-			else activeWatchdogTools.delete(event.toolCallId);
+			if (event.type === "tool_execution_start") {
+				let watch: "task" | "other" | number = event.toolName === "task" ? "task" : "other";
+				if (
+					event.toolName === "irc" &&
+					parentIrcTimeoutMs !== undefined &&
+					Number.isFinite(parentIrcTimeoutMs) &&
+					parentIrcTimeoutMs >= 0
+				) {
+					const startArgs = toolStartArgs(event);
+					if (isDelegatableWait("irc", startArgs)) {
+						const requestedMs = startArgs?.timeoutMs ?? args.settings?.get("irc.timeoutMs");
+						if (typeof requestedMs === "number" && Number.isFinite(requestedMs) && requestedMs >= 0) {
+							const waitMs = Math.min(requestedMs || Infinity, parentIrcTimeoutMs || Infinity);
+							watch = Date.now() + waitMs + WATCHDOG_TRANSPORT_SLACK_MS;
+						}
+					}
+				}
+				activeWatchdogTools.set(event.toolCallId, watch);
+				activeToolNames.set(event.toolCallId, event.toolName);
+				syncCurrentToolDeadline();
+			} else {
+				activeWatchdogTools.delete(event.toolCallId);
+				activeToolNames.delete(event.toolCallId);
+				childWaits.delete(event.toolCallId);
+				syncCurrentToolDeadline();
+			}
 		} else if (event.type === "tool_execution_update" && event.toolName === "task") {
-			queueUpdate = inflightTaskDetails(event.partialResult)?.waitingForSpawnSlot;
+			const taskDetails = inflightTaskDetails(event.partialResult);
+			queueUpdate = taskDetails?.waitingForSpawnSlot;
+			recordChildWaits(event.toolCallId, taskDetails?.progress);
 			if (queueUpdate === true && activeWatchdogTools.get(event.toolCallId) === "task") {
 				queuedTaskCalls.add(event.toolCallId);
 			} else if (queueUpdate === false) {
@@ -1174,6 +1286,8 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 		)
 			return false;
 		activeWatchdogTools.clear();
+		activeToolNames.clear();
+		syncCurrentToolDeadline();
 		queuedTaskCalls.clear();
 		allToolsQueuedSince = undefined;
 		stallRecoveries += 1;
@@ -1255,6 +1369,7 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 		accumulatedUsage,
 		hasUsage: () => hasUsage,
 		yieldCalled: () => yieldCalled,
+		terminalYieldCalled: () => terminalYieldCalled,
 		runtimeLimitExceeded: () => runtimeLimitExceeded,
 		hasExplicitAbortReason: () =>
 			abortReason === "signal" ||
@@ -1278,21 +1393,29 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 		requestAbort,
 		abortActiveSession,
 		waitForActiveSessionAbort,
+		drainingCallerCancellation: () => drainingCallerCancellation,
+		waitForActiveSessionIdle: async () => {
+			try {
+				await activeSession?.waitForIdle();
+			} catch (error) {
+				abortCleanupSettled = false;
+				logger.debug("Cancelled agent session did not confirm idle", { error: errorMessage(error) });
+			}
+		},
 		resolveSignalAbortReason,
 		resolveAbortReasonText,
 		setActiveSession: session => {
 			if (session !== activeSession) clearWaitHints();
 			activeSession = session;
-			if (session && !resolved && !abortSignal.aborted) {
+			if (session && drainingCallerCancellation) {
+				markAbortSettling(true);
+				session.fenceTurnsForCancellation();
+				void abortActiveSession();
+			} else if (session && !resolved && !abortSignal.aborted) {
 				armPhaseWatchdog();
 			}
 		},
-		takeActiveSession: () => {
-			clearWaitHints();
-			const session = activeSession;
-			activeSession = null;
-			return session;
-		},
+		getActiveSession: () => activeSession,
 		attach,
 		captureSalvage,
 		beginSessionInitialization,
@@ -1307,6 +1430,8 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 			clearTimeout(watchdogTimer);
 			watchdogTimer = undefined;
 			resolved = true;
+			activeSession = null;
+			if (drainingCallerCancellation) markAbortSettling(false);
 			clearWaitHints();
 			listenerController.abort();
 			if (runtimeTimeoutId !== undefined) {

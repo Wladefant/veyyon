@@ -71,6 +71,7 @@ import {
 } from "./session-entries";
 import { SessionEntryIndex } from "./session-entry-index";
 import {
+	hasInvalidLaunchGrantEncoding,
 	hasDuplicateJsonMemberNames,
 	parseSubagentLaunchGrantLine,
 	serializeSubagentLaunchGrant,
@@ -105,6 +106,7 @@ import { prepareEntryForPersistence } from "./session-persistence";
 import {
 	FileSessionStorage,
 	fileObjectIdentity,
+	JournalLockBusyError,
 	type JournalSnapshot,
 	MemorySessionStorage,
 	type PinnedSessionReader,
@@ -449,6 +451,7 @@ export interface SessionManagerStateSnapshot {
 	header: SessionHeader;
 	entries: SessionEntry[];
 	receiptLines: string[];
+	invalidReceiptEncoding: boolean;
 	grants: SubagentLaunchGrant[];
 	grantsAmbiguous: string | undefined;
 	publishedFileState?: { size: number; identity?: string; lines?: PublishedLines; ownedIds?: Set<string> } | null;
@@ -571,6 +574,8 @@ export class SessionManager {
 	#diskFailureLogged = false;
 	/** Bumped on every sync rewrite / chain reset so stale queued tasks become no-ops. */
 	#diskEpoch = 0;
+	/** Most recently queued atomic rewrite, until its disk work starts. */
+	#queuedAtomicRewrite: DiskQueueOptions | undefined;
 	/**
 	 * UTF-8 bytes of the file the most recent {@link #fileLines} or {@link #tailLines} pass produced. The body is
 	 * never held whole, so this is how a publish knows the file's size without
@@ -586,7 +591,9 @@ export class SessionManager {
 	 * freshly-published file.
 	 */
 	#atomicRewriteFenceEpoch: number | null = null;
-	/** Set by synchronous appends that land while an atomic replacement is active. */
+	/** The grant queue owns this fence independently of the atomic rewrite queue. */
+	#grantAppendFenceEpoch: number | null = null;
+	/** Set by synchronous appends that land while publication is fenced. */
 	#atomicRewriteDirty = false;
 
 	/**
@@ -621,10 +628,17 @@ export class SessionManager {
 	 * without reading the file: a different inode means someone republished the
 	 * path, whether or not the body they wrote is the same length as ours.
 	 */
-	#publishedFileState: { size: number; identity?: string; lines?: PublishedLines; ownedIds?: Set<string> } | null =
-		null;
-	/** Raw receipt lines this journal holds, in file order: ours and any preserved as read. Published in the head. */
+	#publishedFileState: {
+		size: number;
+		identity?: string;
+		lines?: PublishedLines;
+		ownedIds?: Set<string>;
+		/** Start of the first receipt appended after an entry. Loaded layouts exclude such receipts. */
+		firstNonHeadReceiptOffset?: number;
+	} | null = null;
+	/** Receipt lines in file order, published in the journal head. */
 	#receiptLines: string[] = [];
+	#invalidReceiptEncoding = false;
 	/** The receipts in {@link #receiptLines} that validate for this root. */
 	#grants: SubagentLaunchGrant[] = [];
 	/** Why {@link #grants} cannot be trusted (malformed, stale, or duplicate receipt), or undefined. */
@@ -1022,6 +1036,9 @@ export class SessionManager {
 		}
 		if (keep === 0) return undefined;
 		const keepBytes = keep < entryOffsets.length ? entryOffsets[keep]! : state.size;
+		// The new head already includes every receipt. Do not copy one again with the entries.
+		const receiptOffset = state.firstNonHeadReceiptOffset;
+		if (receiptOffset !== undefined && receiptOffset < keepBytes) return undefined;
 		return { lines, keep, keepBytes };
 	}
 
@@ -1036,6 +1053,7 @@ export class SessionManager {
 		sourceSnapshot: JournalSnapshot | null | undefined,
 		canPublishSource?: (sourcePath?: string) => boolean,
 	): Promise<number> {
+		this.#assertCanPublishReceiptLines();
 		const options = {
 			commitGuard: (sourcePath?: string) => this.#diskEpoch === epoch && (canPublishSource?.(sourcePath) ?? true),
 			sourceSnapshot,
@@ -1183,40 +1201,30 @@ export class SessionManager {
 			if (!stats.isFile() || fileObjectIdentity(stats) !== snapshot.identity || stats.size < snapshot.size) {
 				throw new Error(`Session journal was replaced or truncated during refresh: ${file}`);
 			}
-			let firstLine = true;
 			await forEachFileLine(
 				handle,
 				0,
 				(bytes, start, end) => {
-					if (firstLine) {
-						firstLine = false;
-						if (
-							end - start >= 3 &&
-							bytes[start] === 0xef &&
-							bytes[start + 1] === 0xbb &&
-							bytes[start + 2] === 0xbf
-						) {
-							start += 3;
-						}
-					}
 					if (start === end) return;
 					// Decode only the prefix of ordinary entries we already hold.
 					const leadingId = LEADING_ENTRY_ID.exec(bytes.toString("utf8", start, Math.min(start + 64, end)))?.[1];
 					if (leadingId !== undefined && this.#isOwnId(leadingId)) return;
 					const raw = bytes.toString("utf8", start, end);
+					const bom = raw.charCodeAt(0) === 0xfeff;
 					let entry: { id?: unknown; type?: unknown; customType?: unknown } | null;
 					try {
-						entry = JSON.parse(raw);
+						entry = JSON.parse(bom ? raw.slice(1) : raw);
 					} catch {
 						return;
 					}
 					if (entry?.type === SUBAGENT_LAUNCH_GRANT_ENTRY_TYPE) {
-						// Match exact bytes with multiplicity: a duplicate must remain visible
-						// to the receipt validator on reopen, not disappear as an owned line.
+						if (hasInvalidLaunchGrantEncoding(raw, bytes, start, end)) this.#refuseReceiptRewrite();
+						// Match with multiplicity without altering the receipt text.
 						ownReceipts ??= this.#ownReceiptCounts();
 						this.#retainForeignReceipt(raw, ownReceipts, foreign);
 						return;
 					}
+					if (bom) return;
 					const id = entry?.id;
 					if (typeof id !== "string" || !id || this.#isOwnId(id) || aborted?.has(id)) return;
 					if (entry?.type === "session" || entry?.type === SESSION_TITLE_SLOT_ENTRY_TYPE) return;
@@ -1251,6 +1259,7 @@ export class SessionManager {
 			throw new Error("Cannot verify current session journal");
 		}
 		let text: string | undefined;
+		const fileStorage = this.#storage instanceof FileSessionStorage ? this.#storage : undefined;
 		try {
 			if (repairingFailedFork) {
 				if (!this.#storage.readTextSyncStrict) throw new Error("Cannot verify current session journal");
@@ -1259,14 +1268,27 @@ export class SessionManager {
 				text = this.#storage.readTextSync?.(this.#sessionFile);
 			}
 		} catch {
-			if (repairingFailedFork) throw new Error("Cannot verify current session journal");
+			if (repairingFailedFork || fileStorage) throw new Error("Cannot verify current session journal");
 			return;
 		}
 		if (text === undefined) {
 			if (repairingFailedFork) throw new Error("Cannot verify current session journal");
 			return;
 		}
-		this.#adoptForeignLines(text, repairingFailedFork);
+		this.#adoptForeignLines(
+			text,
+			repairingFailedFork,
+			fileStorage && !repairingFailedFork ? () => fileStorage.readTextSyncStrict(this.#sessionFile!) === text : undefined,
+		);
+	}
+
+	#assertCanPublishReceiptLines(): void {
+		if (this.#invalidReceiptEncoding) this.#refuseReceiptRewrite();
+	}
+
+	#refuseReceiptRewrite(): never {
+		this.#grantsAmbiguous = "a receipt has invalid encoding";
+		throw new Error("Cannot rewrite session journal with invalid launch grant encoding");
 	}
 
 	#ownReceiptCounts(): Map<string, number> {
@@ -1298,7 +1320,7 @@ export class SessionManager {
 	 * share the parent buffer while `indexOf`/`slice` over a string that size
 	 * materializes copies.
 	 */
-	#adoptForeignLines(text: string, requireCompleteHistory = false): void {
+	#adoptForeignLines(text: string, requireCompleteHistory = false, verifyEncoding?: () => boolean): void {
 		// A partial final record can belong to another active writer. Do not
 		// replace the original journal while a failed-fork repair cannot prove
 		// which foreign bytes it would discard. Ordinary rewrites stay best-effort.
@@ -1355,9 +1377,10 @@ export class SessionManager {
 				}
 				continue;
 			}
-			let parsed: { type?: unknown; id?: unknown; customType?: unknown } | undefined;
+			let parsed: { type?: unknown; id?: unknown; customType?: unknown } | null;
+			const bom = raw.charCodeAt(0) === 0xfeff;
 			try {
-				parsed = JSON.parse(raw) as { type?: unknown; id?: unknown; customType?: unknown };
+				parsed = JSON.parse(bom && !requireCompleteHistory ? raw.slice(1) : raw);
 			} catch {
 				if (requireCompleteHistory) {
 					throw new Error("Cannot preserve malformed session journal during failed-fork repair");
@@ -1370,6 +1393,7 @@ export class SessionManager {
 			if (requireCompleteHistory && (!parsed || typeof parsed !== "object" || Array.isArray(parsed))) {
 				throw new Error("Cannot preserve unrecognized session journal entry during failed-fork repair");
 			}
+			if (!parsed) continue;
 			// The title slot is a fixed-width line this manager rewrites every time,
 			// and a header belongs to whoever owns the file's identity.
 			if (parsed.type === "session") {
@@ -1409,12 +1433,24 @@ export class SessionManager {
 				throw new Error("Cannot preserve journal entry before source header during failed-fork repair");
 			}
 			if (parsed.type === SUBAGENT_LAUNCH_GRANT_ENTRY_TYPE) {
+				if (bom) this.#refuseReceiptRewrite();
+				if (verifyEncoding && raw.includes("\ufffd")) {
+					let verified = false;
+					try {
+						verified = verifyEncoding();
+					} catch {
+						// A lossy text read cannot prove that U+FFFD was in the source.
+					}
+					if (!verified) this.#refuseReceiptRewrite();
+					verifyEncoding = undefined;
+				}
 				// Our receipts are published from memory in the head. Any other receipt is another writer's:
 				// carried as-is, never adopted, and refused outright by a strict repair.
 				ownReceipts ??= this.#ownReceiptCounts();
 				this.#retainForeignReceipt(raw, ownReceipts, foreign, requireCompleteHistory);
 				continue;
 			}
+			if (bom) continue;
 			const id = typeof parsed.id === "string" ? parsed.id : undefined;
 			if (requireCompleteHistory && !id) {
 				throw new Error("Cannot preserve unrecognized session journal entry during failed-fork repair");
@@ -1518,12 +1554,15 @@ export class SessionManager {
 	 * yielding carries only the foreign lines the last atomic publish learned
 	 * about, which is all a synchronous path can do there.
 	 */
-	#rewriteSynchronously(): void {
+	#rewriteSynchronously(deferOnContention = false): void {
 		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
 		const sessionFile = this.#sessionFile;
 		const repairingFailedFork = this.#abortedForkLifecycleLinesByFile.has(sessionFile);
 		const runRewrite = (): void => {
 			try {
+				this.#assertCanPublishReceiptLines();
+				const fileStorage = this.#storage instanceof FileSessionStorage ? this.#storage : undefined;
+				const sourceSnapshot = fileStorage?.snapshotJournal(sessionFile);
 				// Strict failed-fork repair must recheck the original object at publication,
 				// including its EPERM backup. This is not cross-process append-at-rename CAS.
 				let originalState: SessionStorageStat | undefined;
@@ -1535,6 +1574,10 @@ export class SessionManager {
 					}
 				}
 				this.#refreshForeignLinesSync();
+				const refreshed = fileStorage?.snapshotJournal(sessionFile);
+				if (sourceSnapshot?.identity !== refreshed?.identity || sourceSnapshot?.size !== refreshed?.size) {
+					throw new Error("Session journal changed during synchronous refresh");
+				}
 				const sourceUnchanged = (sourcePath = sessionFile): boolean => {
 					if (!originalState) return true;
 					try {
@@ -1559,11 +1602,10 @@ export class SessionManager {
 				this.#diskTail = Promise.resolve();
 				this.#closeWriterEventually();
 				this.#firstUpdatedEntry = Number.POSITIVE_INFINITY;
-				this.#storage.writeTextSync(
-					sessionFile,
-					body,
-					repairingFailedFork ? { commitGuard: sourceUnchanged } : undefined,
-				);
+				this.#storage.writeTextSync(sessionFile, body, {
+					sourceSnapshot,
+					commitGuard: repairingFailedFork ? sourceUnchanged : undefined,
+				});
 				this.#notePublishedFile();
 				// The file matches memory again, so the fault episode is over and a later one
 				// is a new thing to report.
@@ -1580,6 +1622,10 @@ export class SessionManager {
 			try {
 				this.#storage.withJournalLockSync(sessionFile, runRewrite);
 			} catch (err) {
+				if (deferOnContention && err instanceof JournalLockBusyError) {
+					this.#publishInBackground();
+					return;
+				}
 				this.#noteDiskFailure(err);
 			}
 		} else {
@@ -1599,27 +1645,31 @@ export class SessionManager {
 	 * a superseding synchronous rewrite from being overwritten by the stale body
 	 * serialized before it ran.
 	 */
-	async #rewriteAtomically(updatedFrom = 0): Promise<void> {
+	async #rewriteAtomically(updatedFrom: number | "if-needed" = 0): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
-		this.#firstUpdatedEntry = Math.min(this.#firstUpdatedEntry, updatedFrom);
+		if (updatedFrom !== "if-needed") {
+			this.#firstUpdatedEntry = Math.min(this.#firstUpdatedEntry, updatedFrom);
+		}
 
 		const startEpoch = this.#diskEpoch;
-		await this.#scheduleDiskWork(
-			async () => {
-				if (await this.#runFencedAtomicRewrite(startEpoch)) {
-					// Same as the synchronous publish: the episode ends when the file is whole.
-					this.#clearDiskError();
-					this.#materializeBreadcrumb();
-					this.#hasTitleSlot = true;
-					this.#coolUnreachablePayloads();
-				}
-			},
-			// A whole-file publish is how a fault heals, so a fault latched while this waited its turn
-			// is no reason to skip it. Skipping also stranded the fence `#publishInBackground` takes:
-			// every later append was absorbed for a publish that never ran, and `flush()` resolved
-			// with those entries in memory only.
-			{ epoch: startEpoch, ignorePriorError: true },
-		);
+		// A full publish can heal a fault that latches while it waits on the chain.
+		const options = { epoch: startEpoch, ignorePriorError: true };
+		this.#queuedAtomicRewrite = options;
+		await this.#scheduleDiskWork(async () => {
+			if (this.#queuedAtomicRewrite === options) this.#queuedAtomicRewrite = undefined;
+			if (updatedFrom === "if-needed") {
+				// A publish ahead of this request may already have made the journal current.
+				if (this.#fileIsCurrent && !this.#rewriteRequired) return;
+				this.#firstUpdatedEntry = 0;
+			}
+			if (await this.#runFencedAtomicRewrite(startEpoch)) {
+				// Same as the synchronous publish: the episode ends when the file is whole.
+				this.#clearDiskError();
+				this.#materializeBreadcrumb();
+				this.#hasTitleSlot = true;
+				this.#coolUnreachablePayloads();
+			}
+		}, options);
 	}
 
 	/**
@@ -1634,6 +1684,11 @@ export class SessionManager {
 		this.#rewriteRequired = true;
 		this.#atomicRewriteDirty = true;
 		this.#atomicRewriteFenceEpoch = this.#diskEpoch;
+		if (this.#queuedAtomicRewrite?.epoch === this.#diskEpoch) {
+			// The queued publish has not serialized its body yet. Make it a full rewrite.
+			this.#firstUpdatedEntry = 0;
+			return;
+		}
 		this.#rewriteAtomically().catch(() => undefined);
 	}
 
@@ -1787,6 +1842,10 @@ export class SessionManager {
 		}
 	}
 
+	#hasAppendFence(): boolean {
+		return this.#atomicRewriteFenceEpoch === this.#diskEpoch || this.#grantAppendFenceEpoch === this.#diskEpoch;
+	}
+
 	#appendToSessionFile(entry: SessionEntry): void {
 		if (!this.#persist || !this.#sessionFile) return;
 		// A latched fault does not refuse this entry: it makes the entry the reason to
@@ -1809,7 +1868,7 @@ export class SessionManager {
 		// the pending atomic publish is guaranteed to abandon via its
 		// `commitGuard`, so appends can (and must) take the hot path so they
 		// don't strand in memory while `close()` returns without a rewrite.
-		if (this.#atomicRewriteFenceEpoch !== null && this.#atomicRewriteFenceEpoch === this.#diskEpoch) {
+		if (this.#hasAppendFence()) {
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = true;
 			this.#atomicRewriteDirty = true;
@@ -1831,7 +1890,8 @@ export class SessionManager {
 		// Cold/divergent: not on disk yet, or in-memory entries diverged from the
 		// file → rewrite the whole file synchronously and keep going.
 		if (!this.#fileIsCurrent || this.#rewriteRequired) {
-			this.#rewriteSynchronously();
+			// A lock held in this process can advance only after this append returns.
+			this.#rewriteSynchronously(true);
 			return;
 		}
 
@@ -1987,7 +2047,7 @@ export class SessionManager {
 			!this.#fileIsCurrent ||
 			this.#rewriteRequired ||
 			this.#firstUpdatedEntry !== Number.POSITIVE_INFINITY ||
-			this.#atomicRewriteFenceEpoch !== null ||
+			this.#hasAppendFence() ||
 			this.#foreignLines.length > 0 ||
 			!this.#fileIsExactlyAsPublished()
 		) {
@@ -2117,12 +2177,10 @@ export class SessionManager {
 			return;
 		}
 
-		// The entry is in `#entries` already, so a whole-file publish that runs after this point writes
-		// it, and its title slot, with the rest. A publish in progress may have serialized its body
-		// before the entry arrived: marking it dirty makes it publish again, as an append landing
-		// inside the rewrite does. The task below then finds the file replaced since it was scheduled
-		// and writes nothing, since appending the line a publish wrote records the change twice.
-		if (this.#atomicRewriteFenceEpoch !== null && this.#atomicRewriteFenceEpoch === this.#diskEpoch) {
+		// A publish may already own the title line. A rewrite replaces the published state;
+		// a grant append can add the line to the same state while draining its suffix.
+		const fenced = this.#hasAppendFence();
+		if (fenced) {
 			this.#atomicRewriteDirty = true;
 		}
 		const epoch = this.#diskEpoch;
@@ -2133,12 +2191,12 @@ export class SessionManager {
 				const sessionFile = this.#sessionFile;
 				if (!sessionFile || this.#publishedFileState !== published) return;
 				try {
-					const appended = this.#appendWriter().append(line);
-					// A synchronous append that ran since the entry joined `#entries` is ahead of it in
-					// the file, so the file order differs from the log's there and a rewrite plan ends
-					// its kept run at that entry.
-					this.#notePublishedAppend(entry, line);
-					await appended;
+					if (!fenced || !(published?.ownedIds?.has(entry.id) || published?.lines?.appended.includes(entry))) {
+						const appended = this.#appendWriter().append(line);
+						// An immediate append may have reached disk ahead of this queued entry.
+						this.#notePublishedAppend(entry, line);
+						await appended;
+					}
 					await this.#storage.updateSessionTitle(sessionFile, update);
 					if (this.#diskEpoch === epoch) this.#fileIsCurrent = true;
 				} catch {
@@ -2237,19 +2295,21 @@ export class SessionManager {
 	/** Forget every receipt: a fork, branch or new session starts with none of its source's. */
 	#clearSubagentLaunchGrants(): void {
 		this.#receiptLines = [];
+		this.#invalidReceiptEncoding = false;
 		this.#grants = [];
 		this.#grantsAmbiguous = undefined;
 	}
 
 	/**
-	 * Adopt the receipt lines a load read, keeping each line verbatim for the next publish. Receipts are
-	 * trusted only when every one validates, names this root, and has identities no other receipt holds.
-	 * Otherwise the session fails closed: reads and new receipts are refused until the journal is repaired.
+	 * Count exact copies of a verified receipt once. If decoding was lossy, the decoded
+	 * text is not evidence of equality and must never be published back to disk.
 	 */
-	#adoptSubagentLaunchGrants(lines: readonly string[], rootSessionId: string): void {
+	#adoptSubagentLaunchGrants({ receiptLines: lines, invalidReceiptEncoding }: LoadedSessionFile, rootSessionId: string): void {
 		const grants: SubagentLaunchGrant[] = [];
-		let problem: string | undefined;
+		const verifiedLines = new Set<string>();
+		let problem = invalidReceiptEncoding ? "a receipt has invalid encoding" : undefined;
 		for (const line of lines) {
+			if (verifiedLines.has(line)) continue;
 			const checked = parseSubagentLaunchGrantLine(line);
 			if (!checked.ok) {
 				problem ??= checked.problem;
@@ -2277,8 +2337,10 @@ export class SessionManager {
 				continue;
 			}
 			grants.push(grant);
+			verifiedLines.add(line);
 		}
 		this.#receiptLines = [...lines];
+		this.#invalidReceiptEncoding = invalidReceiptEncoding;
 		this.#grants = grants;
 		this.#grantsAmbiguous = problem;
 		if (problem === undefined) return;
@@ -2469,6 +2531,7 @@ export class SessionManager {
 			header: this.#header,
 			entries: this.#entries.slice(),
 			receiptLines: this.#receiptLines.slice(),
+			invalidReceiptEncoding: this.#invalidReceiptEncoding,
 			grants: this.#grants.slice(),
 			grantsAmbiguous: this.#grantsAmbiguous,
 			publishedFileState: this.#publishedFileState
@@ -2515,6 +2578,7 @@ export class SessionManager {
 		this.#draftOnlySessionCleanupArmed = snapshot.draftOnlySessionCleanupArmed;
 		this.#applyEntries(snapshot.header, snapshot.entries.slice());
 		this.#receiptLines = snapshot.receiptLines.slice();
+		this.#invalidReceiptEncoding = snapshot.invalidReceiptEncoding;
 		this.#grants = snapshot.grants.slice();
 		this.#grantsAmbiguous = snapshot.grantsAmbiguous;
 		if (snapshot.publishedFileState !== undefined) {
@@ -2622,7 +2686,7 @@ export class SessionManager {
 
 		if (cold !== undefined) this.#cold = cold.payloads;
 		this.#applyEntries(header, fileEntries.slice(1) as SessionEntry[], cold?.usage);
-		this.#adoptSubagentLaunchGrants(loaded.receiptLines, header.id);
+		this.#adoptSubagentLaunchGrants(loaded, header.id);
 		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
 		this.#hasTitleSlot = titleSlot !== undefined;
 		this.#fileIsCurrent = true;
@@ -3549,7 +3613,7 @@ export class SessionManager {
 		this.#forceFileCreation = true;
 		this.#retryPersistenceAfterFailure();
 		if (this.#fileIsCurrent && !this.#rewriteRequired) return;
-		await this.#rewriteAtomically();
+		await this.#rewriteAtomically("if-needed");
 	}
 
 	/** Flush pending writes. Call before switching sessions or on shutdown. */
@@ -3571,7 +3635,7 @@ export class SessionManager {
 		const dirty = this.#rewriteRequired && (!this.#deferredLegacyRewrite || !this.#fileIsCurrent);
 		// The active publish already owns entries that arrived under its append fence.
 		// Queue the flush behind it instead of asking for another full publish per child report.
-		const appendFence = this.#atomicRewriteFenceEpoch === this.#diskEpoch && this.#atomicRewriteDirty;
+		const appendFence = this.#hasAppendFence() && this.#atomicRewriteDirty;
 		if (retry || pendingMigration || (dirty && !appendFence)) {
 			await this.#rewriteAtomically();
 			this.#deferredLegacyRewrite = false;
@@ -3739,7 +3803,7 @@ export class SessionManager {
 		if (this.#index.leafId() !== capturedLeafId) return [];
 		if (loaded.cold !== undefined) this.#cold = loaded.cold.payloads;
 		this.#applyEntries(header, entries, loaded.cold?.usage);
-		this.#adoptSubagentLaunchGrants(loaded.receiptLines, header.id);
+		this.#adoptSubagentLaunchGrants(loaded, header.id);
 		this.#lifecycleStarted = lifecycleStarted;
 		this.#lifecycleEnded = lifecycleEnded;
 		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
@@ -4429,18 +4493,13 @@ export class SessionManager {
 		// Appending avoids relocating every entry when the receipt list, stored at the file head, grows.
 		// Fence synchronous appends until the receipt and every entry accumulated behind it are durable.
 		let appendAttempted = false;
-		this.#atomicRewriteFenceEpoch = epoch;
+		this.#grantAppendFenceEpoch = epoch;
 		try {
 			await this.#scheduleDiskWork(async () => {
 				await this.#closeWriterHandle();
 				const append = async () => {
 					const published = this.#publishedFileState;
-					if (
-						!published ||
-						!this.#fileIsCurrent ||
-						this.#rewriteRequired ||
-						!this.#fileIsExactlyAsPublished()
-					) {
+					if (!published || !this.#fileIsCurrent || this.#rewriteRequired || !this.#fileIsExactlyAsPublished()) {
 						throw new Error("Cannot append a launch grant to a changed session journal");
 					}
 					if (this.#diskEpoch !== epoch || this.#sessionFile !== sessionFile || this.#sessionId !== rootId) {
@@ -4454,24 +4513,30 @@ export class SessionManager {
 					appendAttempted = true;
 					for (const line of appendedLines) {
 						await writer.append(line);
+						if (entryCount > 0) published.firstNonHeadReceiptOffset ??= published.size;
 						published.size += Buffer.byteLength(line, "utf8");
 					}
-					for (; entryCount < this.#entries.length; entryCount++) {
-						const entry = this.#entries[entryCount]!;
-						const line = this.#lineFor(entry);
-						await writer.append(line);
-						this.#notePublishedAppend(entry, line);
-					}
-					await writer.sync();
+					// Drain entries that arrive during sync under the same journal lock.
+					do {
+						for (; entryCount < this.#entries.length; entryCount++) {
+							const entry = this.#entries[entryCount]!;
+							const line = this.#lineFor(entry);
+							await writer.append(line);
+							this.#notePublishedAppend(entry, line);
+						}
+						await writer.sync();
+						if (this.#diskEpoch !== epoch || this.#sessionFile !== sessionFile || this.#sessionId !== rootId) {
+							throw new Error("Root session changed before launch grant publication completed");
+						}
+					} while (entryCount < this.#entries.length);
+					this.#atomicRewriteDirty = false;
+					this.#rewriteRequired = this.#firstUpdatedEntry !== Number.POSITIVE_INFINITY;
+					this.#fileIsCurrent = !this.#rewriteRequired;
+					// Later appends can queue behind the journal lock instead of joining this drain.
+					this.#grantAppendFenceEpoch = null;
 				};
 				if (this.#storage.withJournalLock) await this.#storage.withJournalLock(sessionFile, append);
 				else await append();
-				if (this.#diskEpoch !== epoch || this.#sessionFile !== sessionFile || this.#sessionId !== rootId) {
-					throw new Error("Root session changed before launch grant publication completed");
-				}
-				this.#atomicRewriteDirty = false;
-				this.#rewriteRequired = this.#firstUpdatedEntry !== Number.POSITIVE_INFINITY;
-				this.#fileIsCurrent = !this.#rewriteRequired;
 			});
 			if (
 				this.#diskEpoch !== epoch ||
@@ -4492,7 +4557,7 @@ export class SessionManager {
 			this.#fileIsCurrent = false;
 			throw error;
 		} finally {
-			if (this.#atomicRewriteFenceEpoch === epoch) this.#atomicRewriteFenceEpoch = null;
+			if (this.#grantAppendFenceEpoch === epoch) this.#grantAppendFenceEpoch = null;
 		}
 	}
 

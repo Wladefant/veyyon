@@ -53,7 +53,7 @@ export interface JobSnapshot {
 	meta?: OutputMeta;
 }
 
-type CancelStatus = "cancelled" | "not_found" | "already_completed";
+type CancelStatus = "cancelled" | "not_found" | "already_completed" | "cancellation_pending";
 
 interface CancelOutcome {
 	id: string;
@@ -339,6 +339,9 @@ export class JobTool implements AgentTool<typeof jobSchema.value, JobToolDetails
 		if (ownerId && !isDescendant(registry, id, ownerId)) {
 			return { id, status: "not_found", message: `Background job not found: ${id}` };
 		}
+		if (ref.abortSettling) {
+			return { id, status: "cancellation_pending", message: `Cancellation pending for agent ${id}.` };
+		}
 		if (ref.status === "aborted") {
 			return { id, status: "already_completed", message: `Agent ${id} is already aborted.` };
 		}
@@ -395,12 +398,13 @@ export class JobTool implements AgentTool<typeof jobSchema.value, JobToolDetails
 		// followed: the send is refused by scope. Listing an unreachable stranger
 		// is worse than listing nothing.
 		for (const ref of registry.listInScope(registry.scopeOf(selfId))) {
-			if (ref.kind !== "sub" || ref.status !== "running") continue;
+			if (ref.kind !== "sub" || (ref.status !== "running" && !ref.abortSettling)) continue;
 			if (ref.id === selfId || covered.has(ref.id)) continue;
+			const activity = ref.abortSettling ? "Cancellation pending" : ref.activity;
 			out.push({
 				id: ref.id,
 				...(ref.parentId ? { parentId: ref.parentId } : {}),
-				...(ref.activity ? { activity: ref.activity } : {}),
+				...(activity ? { activity } : {}),
 				ageMs: Math.max(0, now - ref.createdAt),
 			});
 		}
@@ -486,7 +490,10 @@ export class JobTool implements AgentTool<typeof jobSchema.value, JobToolDetails
 		const lines: string[] = [];
 
 		if (cancelOutcomes.length > 0) {
-			lines.push(`## Cancelled (${cancelOutcomes.length})\n`);
+			const heading = cancelOutcomes.some(outcome => outcome.status === "cancellation_pending")
+				? "Cancel requests"
+				: "Cancelled";
+			lines.push(`## ${heading} (${cancelOutcomes.length})\n`);
 			for (const o of cancelOutcomes) lines.push(`- ${o.message}`);
 			lines.push("");
 		}

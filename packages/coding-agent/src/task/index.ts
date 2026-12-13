@@ -466,6 +466,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		return resolveEnabledAgents({
 			settings: this.session.settings,
 			agents,
+			includeAntigravity: true,
 			parentSpawns: this.session.getSessionSpawns() ?? "*",
 			isGranted: includeTurnGrants ? name => this.session.agentGrantedThisTurn?.(name) === true : undefined,
 		});
@@ -535,7 +536,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				"Async task execution is enabled, but no AsyncJobManager is available. Disable async execution to run synchronously, or provide an AsyncJobManager.",
 			);
 		}
-		const asyncItems = manager ? detachable.map(spawn => spawn.item) : [];
+		const asyncItems = manager
+			? detachable.filter(spawn => spawn.agent.antigravityModel === undefined).map(spawn => spawn.item)
+			: [];
 		const ircEnabled = isIrcEnabled(
 			this.session.settings,
 			this.session.taskDepth ?? 0,
@@ -550,7 +553,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			onUpdate,
 			grantRootSessionId,
 		};
-		if (!manager || asyncItems.length === 0) {
+		if (!manager || detachable.length === 0) {
 			// Synchronous execution was explicitly selected, or every item's
 			// agent type declares `blocking: true`. The spawn semaphore still
 			// bounds fan-out across parallel task calls.

@@ -79,6 +79,7 @@ import {
 } from "@veyyon/utils";
 import { untilAborted } from "@veyyon/utils/abortable";
 import { scopedTimeoutSignal } from "@veyyon/utils/scoped-timeout";
+import { CompactionExperimentError } from "./compaction/errors";
 import { type AgentPauseGate, agentPauseGate } from "./pause";
 import { type AgentRunCoverage, type AgentRunSummary, ToolCallBlockedError } from "./run-collector";
 import {
@@ -977,12 +978,13 @@ async function runTurn(run: LoopRun, state: LoopState): Promise<boolean> {
 
 	const toolResults = await settleTurnToolCalls(run, state, message);
 	await emitTurnEnd(run.stream, run.context, message, toolResults, run.config, run.signal, {
-		willContinue: state.hasMoreToolCalls && !isDeadlineExceeded(run.config.deadline),
+		willContinue: state.hasMoreToolCalls && !run.signal?.aborted && !isDeadlineExceeded(run.config.deadline),
 	});
-	if (state.endsRun) {
+	if (state.endsRun || run.signal?.reason === TERMINAL_TOOL_RESULT_ABORT_REASON) {
 		endAgentStream(run.stream, run.newMessages, run.telemetry, run.stepCounter.count);
 		return true;
 	}
+	if (run.signal?.aborted) return endAbortedRun(run);
 	if (endIfDeadlinePassed(run)) return true;
 	state.pendingMessages = await nextTurnMessages(run, state.hasMoreToolCalls);
 	return false;
@@ -1001,20 +1003,25 @@ async function parkWhilePaused(run: LoopRun): Promise<boolean> {
 		return false;
 	} catch (err) {
 		if (!isAbortError(err) && !run.signal?.aborted) throw err;
-		const message = emitAbortedAssistantMessage(
-			null,
-			false,
-			EMPTY_STRING_SET,
-			run.context,
-			run.config,
-			run.stream,
-			run.signal,
-		);
-		run.newMessages.push(message);
-		await emitTurnEnd(run.stream, run.context, message, [], run.config, run.signal, { willContinue: false });
-		endAgentStream(run.stream, run.newMessages, run.telemetry, run.stepCounter.count);
-		return true;
+		return endAbortedRun(run);
 	}
+}
+
+/** Close an aborted boundary without sending another model request. */
+async function endAbortedRun(run: LoopRun): Promise<true> {
+	const message = emitAbortedAssistantMessage(
+		null,
+		false,
+		EMPTY_STRING_SET,
+		run.context,
+		run.config,
+		run.stream,
+		run.signal,
+	);
+	run.newMessages.push(message);
+	await emitTurnEnd(run.stream, run.context, message, [], run.config, run.signal, { willContinue: false });
+	endAgentStream(run.stream, run.newMessages, run.telemetry, run.stepCounter.count);
+	return true;
 }
 
 /**
@@ -1197,12 +1204,7 @@ async function settleTurnToolCalls(
 ): Promise<ToolResultMessage[]> {
 	const toolCalls = unansweredToolCalls(message, run.context.messages);
 	const toolResults: ToolResultMessage[] = [];
-	let hasMoreToolCalls = await dispatchTurnToolCalls(run, state, message, toolCalls, toolResults);
-	// A tool hook may mark its completed result as terminal (e.g. agent yield).
-	// Stop before the next provider call without changing external/user abort semantics.
-	if (run.signal?.reason === TERMINAL_TOOL_RESULT_ABORT_REASON) {
-		hasMoreToolCalls = false;
-	}
+	const hasMoreToolCalls = await dispatchTurnToolCalls(run, state, message, toolCalls, toolResults);
 	state.hasMoreToolCalls = continuesPausedTurn(state, message, toolCalls.length, hasMoreToolCalls);
 	return toolResults;
 }
@@ -1411,10 +1413,8 @@ async function buildProviderTurn(
 	toolChoice: ToolChoice | undefined,
 ): Promise<ProviderTurn> {
 	const { context, config } = run;
-	// Apply context transform if configured (AgentMessage[] → AgentMessage[])
-	const messages = config.transformContext
-		? await config.transformContext(context.messages, run.signal)
-		: context.messages;
+	const source = config.compactionExperiment?.project(context.messages) ?? context.messages;
+	const messages = config.transformContext ? await config.transformContext(source, run.signal) : source;
 	// Convert to LLM-compatible messages (AgentMessage[] → Message[])
 	const normalizedMessages = normalizeMessagesForProvider(await config.convertToLlm(messages), model);
 	const ownedDialect = resolveConfiguredDialect(config.dialect, model);
@@ -1591,19 +1591,30 @@ async function streamAssistantResponse(run: LoopRun, state: LoopState): Promise<
 	// fallback — must apply on the next call instead of the run silently finishing on the stale model captured at run
 	// start.
 	const model = config.getModel?.() ?? config.model;
-	const turn = await buildProviderTurn(
-		run,
-		model,
-		state.hostToolChoice ?? state.forcedToolChoice ?? config.toolChoice,
-	);
+	const experiment = config.compactionExperiment;
+	experiment?.admit(model);
+	let turn = await buildProviderTurn(run, model, state.hostToolChoice ?? state.forcedToolChoice ?? config.toolChoice);
 	// Wrap the user-supplied onResponse so we always observe response headers for telemetry
 	// (`ChatUsageEvent.headers`, gateway auto-detection) without stealing them from the configured hook.
 	let responseHeaders: Readonly<Record<string, string>> | undefined;
 	const userOnResponse = config.onResponse;
-	const options = await resolveTurnOptions(run, state, model, turn, (response, modelInfo) => {
+	let options = await resolveTurnOptions(run, state, model, turn, (response, modelInfo) => {
 		responseHeaders = response.headers;
 		return userOnResponse?.(response, modelInfo);
 	});
+	if (experiment?.active) {
+		if (turn.inband) experiment.fail(new CompactionExperimentError("The experiment requires native tool calling."));
+		const prepared = await experiment.prepare(
+			turn.llmContext,
+			run.context.messages,
+			model,
+			options,
+			run.streamFn ?? streamSimple,
+			async () => (await buildProviderTurn(run, model, turn.toolChoice)).llmContext,
+		);
+		options = prepared.options;
+		turn = { ...turn, llmContext: prepared.context };
+	}
 
 	const stepNumber = run.stepCounter.count;
 	run.stepCounter.count += 1;
@@ -1631,6 +1642,7 @@ async function streamAssistantResponse(run: LoopRun, state: LoopState): Promise<
 			responseHeaders,
 			baseUrl: model.baseUrl,
 		});
+		experiment?.observe(message);
 	};
 
 	try {

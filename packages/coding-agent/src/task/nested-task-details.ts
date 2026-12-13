@@ -13,14 +13,10 @@
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import type { TaskToolDetails } from "./types";
 
-/** Whether a tool result's details are a task snapshot, which is the one shape worth accumulating. */
+/** Whether a tool result's details are a task snapshot, including cancellation receipts. */
 function isTaskToolDetails(value: unknown): value is TaskToolDetails {
-	return (
-		Boolean(value) &&
-		typeof value === "object" &&
-		"results" in (value as TaskToolDetails) &&
-		Array.isArray((value as TaskToolDetails).results)
-	);
+	if (!value || typeof value !== "object" || !("results" in value) || !Array.isArray(value.results)) return false;
+	return !("pendingCancellations" in value) || Array.isArray(value.pendingCancellations);
 }
 
 subprocessToolRegistry.register<TaskToolDetails>("task", {

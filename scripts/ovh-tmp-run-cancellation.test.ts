@@ -11,7 +11,9 @@ test("OVH workflow enforces tmp cancellation and bounded job deadlines", () => {
 		encoding: "utf8",
 		timeout: 30_000,
 	});
-	expect(output).toContain("PASS only superseded tmp runs cancel on the same source ref");
+	expect(output).toContain("PASS PR updates cancel only earlier runs in their own merge-ref group");
+	expect(output).toContain("PASS same-ref tmp manual dispatches keep cancelling superseded runs");
+	expect(output).toContain("PASS regular manual dispatches keep their groups without cancelling runs");
 	expect(output).toContain("PASS automatic PR prepare has ten minutes and manual prepare has fifteen");
 	expect(output).toContain("PASS automatic PR shards keep five minutes and manual shards keep fifteen");
 	expect(output).toMatch(/OVH_WORKFLOW_VALIDATION cases=\d+ pass=\d+ fail=0 assertions=\d+/);

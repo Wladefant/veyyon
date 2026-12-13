@@ -21,6 +21,12 @@ describe("buildBudgetNotice", () => {
 		return Number(match[1]);
 	}
 
+	it("identifies the notice as coming from Veyyon rather than the operator", () => {
+		const notice = buildBudgetNotice(250, 250);
+		expect(notice).toStartWith("[Veyyon harness budget notice]");
+		expect(notice).toContain("This is an automated notice, not an operator message.");
+	});
+
 	it("reports the current request count and the soft budget verbatim", () => {
 		const notice = buildBudgetNotice(205, 200);
 		expect(notice).toContain("You have used 205 requests");

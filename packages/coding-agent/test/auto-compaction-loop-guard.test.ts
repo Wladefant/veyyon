@@ -705,8 +705,8 @@ describe("CompactionRuntime auto-compaction loop guard (#685)", () => {
 		expect(runtime.isAutoCompactionSuppressed()).toBe(true);
 	});
 
-	it("guard suppresses all automatic compaction reasons while armed", async () => {
-		const { runtime, state } = createCompactionRuntimeHarness(105000, 128000);
+	it("allows one provider overflow recovery while routine maintenance is paused", async () => {
+		const { runtime, session, state } = createCompactionRuntimeHarness(105000, 128000);
 
 		state.breakdown = {
 			contextWindow: 128000,
@@ -724,12 +724,23 @@ describe("CompactionRuntime auto-compaction loop guard (#685)", () => {
 		await runtime.runAutoCompaction("threshold", false);
 		expect(runtime.isAutoCompactionSuppressed()).toBe(true);
 
-		// "overflow" reason must also be suppressed while guard is armed
-		state.emittedEvents.length = 0;
-		const overflowOutcome = await runtime.runAutoCompaction("overflow", false);
-		expect(overflowOutcome).toBe(COMPACTION_CHECK_NONE);
+		// Add enough completed history for another summary without reopening the guard.
+		session.sessionManager.appendMessage({
+			...assistantWithToolCall("test", "unused"),
+			content: [{ type: "text", text: "more history\n".repeat(6000) }],
+			stopReason: "stop",
+		});
+		session.sessionManager.appendMessage(userText("continue"));
 
-		// "incomplete" reason must also be suppressed while guard is armed
+		const before = state.pruneCallCount;
+		const overflowOutcome = await runtime.runAutoCompaction("overflow", true);
+		expect(state.pruneCallCount).toBe(before + 1);
+		expect(overflowOutcome.continuationScheduled).toBe(true);
+
+		// If the retry is also rejected, do not summarize unchanged context or start another retry.
+		expect(await runtime.runAutoCompaction("overflow", true)).toBe(COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION);
+		expect(state.pruneCallCount).toBe(before + 1);
+		// An incomplete response is not evidence that the provider rejected the prompt.
 		const incompleteOutcome = await runtime.runAutoCompaction("incomplete", false);
 		expect(incompleteOutcome).toBe(COMPACTION_CHECK_NONE);
 	});

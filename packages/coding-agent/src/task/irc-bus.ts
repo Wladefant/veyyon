@@ -53,6 +53,9 @@ export interface IrcDeliveryReceipt {
 	error?: string;
 }
 
+/** The live journal owns this queued input even though the handoff could not confirm delivery. */
+export class IrcQueuedDeliveryError extends Error {}
+
 /** The delivery path taken inside the bus. */
 export type IrcDeliveryRoute = "refused" | "waiter" | "injected" | "wake" | "revival" | "buffered" | "unavailable";
 
@@ -290,6 +293,18 @@ export class IrcBus {
 		);
 	}
 
+	/** Route directly to the live journal owner. Never revive or wake the recipient. */
+	async cancelQueuedPhase(from: string, to: string, messageId: string): Promise<void> {
+		if (this.#registry.relationTo(to, from) !== "parent") {
+			throw new Error("Only the verified direct parent can cancel a queued IRC phase.");
+		}
+		const child = this.#registry.get(to);
+		if (!child?.session || child.status === "parked" || child.status === "aborted") {
+			throw new Error("The child has no live IRC session owner.");
+		}
+		await child.session.cancelQueuedIrcPhase(to, from, messageId);
+	}
+
 	/**
 	 * Fire-and-forget delivery. Never blocks on the recipient generating
 	 * anything: the receipt reports how the message reached the recipient
@@ -316,7 +331,12 @@ export class IrcBus {
 	 */
 	async send(
 		msg: Omit<IrcMessage, "id" | "ts" | "actor" | "completion">,
-		opts?: { expectsReply?: boolean; suppressRelay?: boolean; completion?: IrcMessage["completion"] },
+		opts?: {
+			expectsReply?: boolean;
+			suppressRelay?: boolean;
+			completion?: IrcMessage["completion"];
+			onMessageId?: (id: string) => void;
+		},
 	): Promise<IrcDeliveryReceipt> {
 		// One wrapper around the whole delivery, so the log gets every leg exactly
 		// once. `#send` returns from seven places -- three refusals, the waiter
@@ -336,6 +356,7 @@ export class IrcBus {
 			},
 			...(opts?.completion ? { completion: opts.completion } : {}),
 		};
+		opts?.onMessageId?.(message.id);
 		let attempt: IrcDeliveryAttempt;
 		try {
 			attempt = await this.#send(message, opts);
@@ -679,17 +700,16 @@ export class IrcBus {
 				revived,
 			};
 		} catch (error) {
-			// Live hand-off failed (e.g. recipient disposed mid-shutdown): buffer
-			// the message so a later `wait`/`inbox` from the recipient can still
-			// pick it up. The receipt stays "failed" — the recipient has not
-			// seen it.
-			if (!message.completion) this.#enqueue(message);
+			// A queued phase belongs to the journal. A mailbox copy could bypass
+			// its start and cancellation claims even if the send lost its receipt.
+			const journalOwnsPhase = error instanceof IrcQueuedDeliveryError;
+			if (!message.completion && !journalOwnsPhase) this.#enqueue(message);
 			return {
 				to: message.to,
 				outcome: "failed",
 				error: errorMessage(error),
 				recipientClass: ref.kind,
-				route: "buffered",
+				route: journalOwnsPhase ? "unavailable" : "buffered",
 				revived,
 			};
 		}

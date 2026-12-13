@@ -144,6 +144,7 @@ import {
 	type IrcMessage,
 	type IrcPersistedDeliveryFacts,
 	type IrcPersistedDeliveryTelemetry,
+	IrcQueuedDeliveryError,
 	projectIrcDeliveryTelemetry,
 } from "../task/irc-bus";
 import { reserveNativeLane } from "../task/native-lane-capacity";
@@ -746,6 +747,7 @@ export class AgentSession {
 	readonly #tiers: ServiceTiers;
 	#isDisposed = false;
 	#wakeAbortController = new AbortController();
+	#turnsFencedForCancellation = false;
 	/** Subscribers, the extension forwarding every session event passes through, and the held `agent_end`. */
 	readonly #events: SessionEvents;
 	readonly #persistence: MessagePersistence;
@@ -905,7 +907,7 @@ export class AgentSession {
 	 *  Runs whenever the session settles; the guard makes it a no-op when the
 	 *  queue was consumed normally or a new turn already started. */
 	#drainStrandedQueuedMessages(): void {
-		if (this.#abortInProgress || this.#isDisposed) return;
+		if (this.#abortInProgress || this.#isDisposed || this.#turnsFencedForCancellation) return;
 		// A concern steered into a resumed streaming run after a user interrupt can
 		// strand at the turn tail (steered past the loop's final boundary poll). While
 		// that interrupt's suppression is still in effect, reclaim such advisor steers
@@ -961,6 +963,7 @@ export class AgentSession {
 	 *  because #canAutoContinueForFollowUp suppresses follow-up auto-resume while a user interrupt is
 	 *  in effect, even though the wake left a provider-valid tail. */
 	#wakeForIrc(records: CustomMessage[], recovering = false): Promise<void> {
+		if (this.#isDisposed || this.#turnsFencedForCancellation) return Promise.resolve();
 		if (!this.#ircContinuations) {
 			this.#ircContinuations = new IrcContinuationOutbox(this.sessionManager);
 		}
@@ -1009,8 +1012,9 @@ export class AgentSession {
 					: undefined;
 		if (typeof phaseId === "string" && selfId) {
 			if (this.#ircActivePhase === phaseId) return Promise.resolve();
-			if (!recovering && outbox.hasPhase(phaseId)) return Promise.resolve();
-			outbox.begin(phaseId, parentRecord);
+			if (!outbox.begin(phaseId, parentRecord) && (!recovering || !outbox.startRetained(phaseId))) {
+				return Promise.resolve();
+			}
 			this.#ircActivePhase = phaseId;
 		}
 		if (typeof completionId === "string" && parentRecord) this.#irc.inbox.takeCompletion(parentRecord);
@@ -1317,8 +1321,9 @@ export class AgentSession {
 		this.#continuations = new TurnContinuations(this.#postPrompt, {
 			agent: this.agent,
 			promptGeneration: () => this.#promptGeneration,
-			unavailable: () => this.#isDisposed || this.isCompacting || this.isGeneratingHandoff,
-			disposed: () => this.#isDisposed,
+			unavailable: () =>
+				this.#isDisposed || this.#turnsFencedForCancellation || this.isCompacting || this.isGeneratingHandoff,
+			disposed: () => this.#isDisposed || this.#turnsFencedForCancellation,
 			beginTurn: () => this.#inFlight.begin(),
 			endTurn: () => this.#endInFlight(),
 			restoreFallbackPrimary: signal => this.#retry.maybeRestoreFallbackPrimary(signal),
@@ -4063,6 +4068,7 @@ export class AgentSession {
 	async prompt(text: string, options?: PromptOptions): Promise<boolean> {
 		await this.#promptRefresh;
 		await this.#startupHydration;
+		if (this.#turnsFencedForCancellation) throw new Error("Session cancellation requested.");
 		const sessionId = this.sessionManager.getSessionId();
 		const sessionFile = this.sessionManager.getSessionFile();
 		const restoredOwnership =
@@ -4120,6 +4126,7 @@ export class AgentSession {
 			throw new UnsupportedModelInputError(this.model?.id ?? "unknown", "video");
 		}
 
+		if (this.#turnsFencedForCancellation) throw new Error("Session cancellation requested.");
 		const expandedText = await this.#commands.resolve(text, {
 			expandPromptTemplates: options?.expandPromptTemplates ?? true,
 			synthetic: options?.synthetic === true,
@@ -4144,6 +4151,7 @@ export class AgentSession {
 			this.#planMode.noteUserTurn();
 		}
 
+		if (this.#turnsFencedForCancellation) throw new Error("Session cancellation requested.");
 		// If streaming, queue via steer() or followUp() based on option
 		if (this.isStreaming) {
 			if (!options?.streamingBehavior) {
@@ -4243,6 +4251,7 @@ export class AgentSession {
 			acceptTerminalEmptyStop?: boolean;
 		},
 	): Promise<void> {
+		if (this.#turnsFencedForCancellation) throw new Error("Session cancellation requested.");
 		if (this.#abortInProgress) throw new AgentBusyError();
 		const signal = this.#wakeAbortController.signal;
 		this.#inFlight.begin();
@@ -4721,6 +4730,14 @@ export class AgentSession {
 		this.#replanTitle.systemPrompt = prompt;
 	}
 
+	/** Stop admitting turns on an initial native child that is being cancelled for good. */
+	fenceTurnsForCancellation(): void {
+		if (this.#turnsFencedForCancellation) return;
+		this.#turnsFencedForCancellation = true;
+		this.#promptGeneration++;
+		this.#wakeAbortController.abort();
+	}
+
 	/**
 	 * Abort current operation and wait for agent to become idle.
 	 *
@@ -4797,7 +4814,7 @@ export class AgentSession {
 			// Prompt setup can outlive an abort. Clear its count before advancing
 			// the signal, even when abort cleanup failed.
 			this.#endInFlight(true);
-			if (!this.#isDisposed) this.#wakeAbortController = new AbortController();
+			if (!this.#isDisposed && !this.#turnsFencedForCancellation) this.#wakeAbortController = new AbortController();
 			this.#abortInProgress = false;
 			this.#drainStrandedQueuedMessages();
 		}
@@ -5481,6 +5498,34 @@ export class AgentSession {
 		return this.#irc.inbox.takeIncoming(agentId, opts);
 	}
 
+	/** Withdraw one queued phase without waking the child or handing off its journal. */
+	async cancelQueuedIrcPhase(agentId: string, parentId: string, messageId: string): Promise<void> {
+		if (this.#isDisposed || this.#config.agentId !== agentId) {
+			throw new Error("The child has no live IRC session owner.");
+		}
+		if (!this.#ircContinuations) this.#ircContinuations = new IrcContinuationOutbox(this.sessionManager);
+		this.#ircContinuations.cancelQueued(messageId, parentId);
+		try {
+			await this.sessionManager.ensureOnDisk();
+			await this.sessionManager.sync();
+		} catch (error) {
+			throw new Error(`Could not confirm durable IRC cancellation: ${errorMessage(error)}`);
+		}
+	}
+
+	async #deliverQueuedIrcPhase(outbox: IrcContinuationOutbox, id: string, record: CustomMessage): Promise<void> {
+		outbox.begin(id, record, true);
+		try {
+			await this.sessionManager.ensureOnDisk();
+			await this.sessionManager.sync();
+			if (!this.#isDisposed && !this.#ircActivePhase && !this.isStreaming) {
+				await this.replayIrcContinuations();
+			}
+		} catch (error) {
+			throw new IrcQueuedDeliveryError(errorMessage(error), { cause: error });
+		}
+	}
+
 	/**
 	 * Deliver an IRC message through the session's verified frame, durable inbox, and phase owner.
 	 */
@@ -5488,6 +5533,7 @@ export class AgentSession {
 		if (this.#isDisposed) {
 			throw new Error("Recipient session is disposed.");
 		}
+		if (this.#turnsFencedForCancellation) throw new Error("Recipient session cancellation requested.");
 		if (!this.#ircContinuations) {
 			this.#ircContinuations = new IrcContinuationOutbox(this.sessionManager);
 		}
@@ -5642,13 +5688,8 @@ export class AgentSession {
 						}
 					}
 				} else {
-					outbox.begin(msg.id, record);
-					await this.sessionManager.ensureOnDisk();
-					await this.sessionManager.sync();
+					await this.#deliverQueuedIrcPhase(outbox, msg.id, record);
 					if (this.#isDisposed) return "injected";
-					if (!this.#ircActivePhase && !this.isStreaming) {
-						await this.replayIrcContinuations();
-					}
 				}
 			} else {
 				this.#irc.inbox.queueInterrupt(record);
@@ -5663,10 +5704,7 @@ export class AgentSession {
 			const outbox = this.#ircContinuations;
 			if (!this.isStreaming && (this.#ircActivePhase || outbox.unfinished().length > 0)) {
 				// Idle continuations retain separate phases; live input must reach the next model step.
-				outbox.begin(msg.id, record);
-				await this.sessionManager.ensureOnDisk();
-				await this.sessionManager.sync();
-				if (!this.#ircActivePhase) await this.replayIrcContinuations();
+				await this.#deliverQueuedIrcPhase(outbox, msg.id, record);
 				return "injected";
 			}
 		}

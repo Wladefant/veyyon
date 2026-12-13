@@ -24,7 +24,7 @@ function createGoogleModel<
 		id,
 		name: id,
 		api,
-		provider: api === "google-vertex" ? "google-vertex" : "google",
+		provider,
 		baseUrl: "https://example.com",
 		reasoning: false,
 		input: ["text", "image"],
@@ -151,6 +151,7 @@ describe("Google GenerateContent function response matching", () => {
 	});
 	it("preserves tool-call IDs for Antigravity gpt-oss-120b on both functionCall and matching functionResponse", () => {
 		const model = createGoogleModel("gpt-oss-120b", "google-gemini-cli", "google-antigravity");
+		expect(model.provider).toBe("google-antigravity");
 		const { functionCall, functionResponse } = functionCallAndResponse(
 			model,
 			contextWithToolResult("actual_tool_name"),
