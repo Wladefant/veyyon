@@ -28,17 +28,13 @@ everyone; please read this before opening a PR.
 ## UI changes
 
 If your change affects anything visible (the TUI, the onboarding flow, the
-website, a rendered output), attach a labeled **Before** and **After** pair to
-the PR description. Put the current `main` behavior first, then your change, so
-a reviewer can see the difference without checking out the branch. Both frames
-show the same surface, size, and state apart from the intended change, and both
-come from the capture configuration in
-[`docs/handbook/src/foundations/verification.md`](docs/handbook/src/foundations/verification.md),
-which owns the recorder, the terminal baseline, and which artifact class proves
-which change: two PNG frames for a static change, two animated clips for motion
-or timing, two PNG frames off and on for a setting. A still never proves an
-animation. The pair belongs in the PR description and is committed nowhere.
-Text-only and internal changes do not need one.
+website, a rendered output), embed **After** evidence in the PR description.
+Label it with the exact PR head SHA. Use a PNG for a static change, an animated
+clip for motion or timing, and both **Off** and **On** PNGs for a setting.
+Never commit captures. A pre-change **Before** capture is optional. If comparing,
+label both captures and match the surface, size, configuration and state apart
+from the intended change. Follow the [verification handbook](docs/handbook/src/foundations/verification.md).
+Text-only and internal changes do not need visual evidence.
 
 ## What happens to your PR
 

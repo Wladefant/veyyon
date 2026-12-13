@@ -113,8 +113,10 @@ other way is not evidence and satisfies no gate here.
 Record all PR visual proof through the unified harness (`proof/record.sh`, see [`proof/AGENTS.md`](proof/AGENTS.md)):
 
 ```sh
-# UI change: record After and Before pair (or use --pair)
+# UI change: record After
 proof/record.sh proof/scenes/<name>.sh          # writes After to proof/captures/x11/
+
+# Optional comparison: add Before
 proof/record.sh --before proof/scenes/<name>.sh # writes Before to proof/captures/x11/before/
 
 # Or record both arms in one command:
@@ -124,9 +126,8 @@ proof/record.sh --pair proof/scenes/<name>.sh
 proof/record.sh proof/scenes/<name>.sh
 proof/record.sh --settings '<setting>: <val>' proof/scenes/<name>.sh
 
-# Degradation change: one pair per terminal width (about 12 pixels per column)
+# Degradation change: After at each terminal width (about 12 pixels per column)
 for px in 960 1200 1440; do
-	proof/record.sh --width ${px} --before proof/scenes/<name>.sh
 	proof/record.sh --width ${px} proof/scenes/<name>.sh
 done
 ```
@@ -139,17 +140,18 @@ None of these is evidence, and none satisfies any gate or PR visual requirement:
 
 - **Off-screen ANSI PNG rasters** (`scripts/demos/render-proof.ts`). This is strictly a local debugging aid for checking ANSI contrast/fills on synthetic fixtures; it never proves reachable UI, live state, correct sizing, or window clipping. It must never be presented as satisfying visual proof requirements.
 - **tmux captures** (`capture-pane`). It renders on a black ground, stripping styles and background fills.
-- **Mock-ups, hand-built frames, or unpaired images**.
+- **Mock-ups, hand-built frames, or mislabeled captures**.
 
 Two things stand beside a capture and replace neither: string/ANSI assertions that pin exact bytes,
 colours and widths, and the operator's own screenshots, which are ground truth.
 
 ## UI change evidence
 
-A pull request that changes visible UI carries a labeled **Before** and **After** pair in its body
-before it can merge. Both frames show the same surface, dimensions, terminal configuration and state
-apart from the intended change, and both come from the capture config above. A static change proves
-with a PNG pair, an animation with a GIF/WebP pair; a still never proves an animation.
+A pull request that changes visible UI must show **After** evidence from the exact PR head
+before merge. Label it with the commit SHA. Use a PNG for a static change and a GIF/WebP
+clip for animation or timing. A still never proves motion. Settings require both **Off**
+and **On** at that head. A pre-change **Before** capture is optional. If included, label it
+and match the After surface, dimensions, terminal configuration and state except for the change.
 
 Proof frames are **embedded inline** in the pull request description as Markdown images
 (`![After](https://github.com/user-attachments/assets/...)`), never pasted as monospace text
@@ -162,20 +164,19 @@ each file. It is unofficial and it is the only supported route here:
 ```sh
 gh extension install drogers0/gh-image      # once per machine
 gh image check-token                        # prints the account, or fails closed
-gh image proof/captures/x11/before/<scene>.png proof/captures/x11/<scene>.png
-# ![before](https://github.com/user-attachments/assets/...)
-# ![after](https://github.com/user-attachments/assets/...)
+gh image proof/captures/x11/<scene>.png
+# ![After](https://github.com/user-attachments/assets/...)
 ```
 
 The token comes from a browser session, so `check-token` runs before the upload rather than after a
 half-written body. Pass `GH_SESSION_TOKEN` in the environment instead of `--token`, which is visible
 in the process list.
 
-One pair covers a change that alters one surface in one state. A change that alters how a surface
-degrades carries a labeled pair for **every state and every width it reaches** — each composer
+A change that alters how a surface degrades carries labeled After evidence for
+**every state and every width it reaches** — each composer
 state, each mode combination, and each terminal width where the layout changes what it drops or
-shortens. Two frames of the widest terminal prove nothing about the narrow one, which is where a
-shed segment is decided. Name each pair for the state and the width it shows.
+shortens. The widest terminal proves nothing about the narrow one, which is where a
+shed segment is decided. Name each capture for the state and the width it shows.
 
 Proof frames are committed nowhere: not `assets/`, not a README, not the handbook, not the website.
 The regeneration command belongs in the handbook page that owns the surface.

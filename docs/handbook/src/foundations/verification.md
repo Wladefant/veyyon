@@ -21,17 +21,15 @@ evidence. There are no other capture paths and no fallbacks.
 The artifact class follows the change class, and a mismatch is a failed proof.
 
 ```text
-static surface changed     two PNG frames, before and after
-animation or timing changed  two animated clips, before and after
+static surface changed       one After PNG
+animation or timing changed  one animated After clip
 setting added or changed   two PNG frames, off and on
 ```
 
 A still never proves an animation: a frame cannot show a cadence, a transition, or a
-spinner. An animated clip never substitutes for a frame pair either, because a reader
-comparing two clips cannot hold both states side by side. The recorder publishes
+spinner. An animated clip never substitutes for a required PNG. The recorder publishes
 animation as WebP at 33 ms per frame; a GIF is the same clip in an older container and
-proves the same thing. Both arms of a pair are the same class, produced by one driver
-run, and attached to the pull request body.
+proves the same thing. Use the same artifact class for both sides of any comparison.
 
 The recorder rejects a clip whose cadence is not the one it captured. Three
 criteria come from `--expect-ms`:
@@ -167,23 +165,23 @@ OUT_DIR=proof/captures/x11/on SCENE_SETTINGS='argot.enabled: true' \
 ```
 
 
-### Before-and-after pairs for a UI change
+### After evidence and optional Before comparisons
 
-A change to a visible surface proves with two frames of the same scene, one on the
-tree without the change and one on the tree with it.
+Record the changed surface at the exact PR head. Embed the result inline in the PR
+body, labeled **After** with the commit SHA. For layout degradation, show each affected
+state at every affected width. A pre-change **Before** capture is optional. Settings
+still require both **Off** and **On** at the PR head.
 
 ```sh
-proof/docker/record-x11.sh proof/scenes/<name>.sh        # the after arm
-proof/docker/record-x11-before.sh proof/scenes/<name>.sh # the before arm
+proof/record.sh proof/scenes/<name>.sh          # After only
+proof/record.sh --before proof/scenes/<name>.sh # optionally add Before
+proof/record.sh --pair proof/scenes/<name>.sh   # alternatively, capture both together
 ```
 
-The unified workspace search settings surface uses:
+For example, to compare the unified workspace search settings surface:
 
 ```sh
-OUT_DIR=proof/captures/x11/after \
-  proof/docker/record-x11.sh proof/scenes/settings-search.sh
-
-proof/docker/record-x11-before.sh proof/scenes/settings-search.sh
+proof/record.sh --pair proof/scenes/settings-search.sh
 ```
 
 The after arm writes to `proof/captures/x11/`. The before arm writes to
@@ -196,7 +194,7 @@ means pointing that hold at the commit before it.
 A desktop scene records the GPUI window through `proof/docker/record-native.sh`,
 which resolves the executable from the workspace's cargo target directory and
 configures the software Vulkan driver. Source cannot be held back into a compiled
-binary, so its before arm takes the base build in `PROOF_NATIVE_BEFORE_BINARY` and
+binary, so its optional before arm takes the base build in `PROOF_NATIVE_BEFORE_BINARY` and
 refuses a build byte-identical to the after one. A change entirely inside that
 executable holds no source at all:
 
@@ -247,10 +245,9 @@ that reproduces the state the change replaced. That keeps the protocol current a
 narrows the difference between the arms to the change itself; state in the scene
 header which code path the arm removes.
 
-Both arms record the same scene at the same width and are sampled at the same second
-of the same script, so the only difference between them is the change. Attach the
-labeled Before and After pair to the pull request body. It is never committed: not to
-`assets/`, not to a README, not to a handbook page, not to the website.
+If comparing, label both arms and record the same scene, state, dimensions and terminal
+configuration. Sample at the same second of the same script so only the intended change
+differs. Never commit proof to `assets/`, a README, a handbook page or the website.
 
 A pair whose two arms differ for an unrelated reason is a failed proof. An arm that
 does not show the surface at all is a failed proof: a lane block is not evidence
