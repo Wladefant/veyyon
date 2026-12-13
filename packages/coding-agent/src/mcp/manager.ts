@@ -1548,6 +1548,15 @@ export class MCPManager {
 	 * Returns tools and any connection errors.
 	 */
 	async discoverAndConnect(options?: MCPDiscoverOptions): Promise<MCPLoadResult> {
+		// Startup has its own status sink. A reload after disconnectAll must replace
+		// the live snapshot: the superseded reconnect can no longer settle it.
+		const epoch = this.#epoch;
+		const liveReload = epoch > 0 && !options?.onStatus && this.#connectionStatusListeners.size > 0;
+		const onStatus = liveReload
+			? (event: McpConnectionStatusEvent) => {
+					if (epoch === this.#epoch) this.#emitConnectionStatus(event);
+				}
+			: options?.onStatus;
 		let loadedConfigs: LoadMCPConfigsResult;
 		try {
 			loadedConfigs = await loadAllMCPConfigs(this.cwd, {
@@ -1557,7 +1566,8 @@ export class MCPManager {
 			});
 		} catch (error) {
 			const message = errorMessage(error);
-			options?.onStatus?.({ type: "failed", serverName: MCP_CONFIG_STATUS_LABEL, error: message });
+			if (liveReload) onStatus?.({ type: "connecting", serverNames: [] });
+			onStatus?.({ type: "failed", serverName: MCP_CONFIG_STATUS_LABEL, error: message });
 			throw error;
 		}
 		const { exaApiKeys, warnings } = loadedConfigs;
@@ -1566,7 +1576,8 @@ export class MCPManager {
 			loadedConfigs.sources,
 			options?.runtimeConfig,
 		);
-		const result = await this.connectServers(configs, sources, options?.onStatus);
+		if (liveReload && Object.keys(configs).length === 0) onStatus?.({ type: "connecting", serverNames: [] });
+		const result = await this.connectServers(configs, sources, onStatus);
 		result.exaApiKeys = exaApiKeys;
 		// AFTER `connectServers`, not before: its `connecting` event resets the
 		// subscriber's failed-server map, so a warning emitted first is wiped
@@ -1579,7 +1590,7 @@ export class MCPManager {
 		// failure already uses.
 		for (const warning of warnings) {
 			this.#lastErrors.set(MCP_CONFIG_STATUS_LABEL, warning);
-			options?.onStatus?.({ type: "failed", serverName: MCP_CONFIG_STATUS_LABEL, error: warning });
+			onStatus?.({ type: "failed", serverName: MCP_CONFIG_STATUS_LABEL, error: warning });
 		}
 		return result;
 	}
@@ -2377,7 +2388,9 @@ export class MCPManager {
 		const attempt = this.#doReconnect(name, config);
 		this.#pendingReconnections.set(name, attempt);
 		this.#emitConnectionStatus({ type: "reconnecting", serverName: name });
-		return attempt.finally(() => this.#pendingReconnections.delete(name));
+		return attempt.finally(() => {
+			if (this.#pendingReconnections.get(name) === attempt) this.#pendingReconnections.delete(name);
+		});
 	}
 
 	/**
