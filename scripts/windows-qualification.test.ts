@@ -123,11 +123,11 @@ describe.skipIf(process.platform !== "linux")("Windows qualification on the OVH 
 
 	test("only an exact single command supplies the build SHA", () => {
 		const command = `/qualify-windows ${source}`;
-		for (const body of [command.toUpperCase(), ` ${command}`, `${command}\\n`, `${command}; echo bad`, `${command}\\n${command}`]) {
+		for (const body of [command.toUpperCase(), ` ${command}`, `${command}\n`, `${command}; echo bad`, `${command}\n${command}`]) {
 			expect(run("admit", {}, body)).toBe(1);
 		}
 		expect(run("admit")).toBe(0);
-		expect(readFileSync(join(cwd, "output"), "utf8")).toBe(`sha=${source}\\n`);
+		expect(readFileSync(join(cwd, "output"), "utf8")).toBe(`sha=${source}\n`);
 	});
 
 	test("merged topic commits and main revisions after dispatch are not eligible snapshots", () => {
