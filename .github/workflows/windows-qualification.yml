@@ -1,0 +1,94 @@
+name: Windows qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full lowercase commit SHA on main
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    if: github.repository == 'Wladefant/veyyon' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Linux, X64, ovh, veyyon]
+    timeout-minutes: 120
+    env:
+      EXPECTED_SHA: ${{ inputs.sha }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Admit controller and source before running checked-out code
+        id: admit
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::Use a full lowercase SHA'; exit 1; }
+          for sha in "$GITHUB_WORKFLOW_SHA" "$EXPECTED_SHA"; do
+            [[ "$(git cat-file -t "$sha")" == commit ]] && git merge-base --is-ancestor "$sha" refs/remotes/origin/main || {
+              echo '::error::Both revisions must be commits on main'; exit 1;
+            }
+          done
+          git checkout --detach "$EXPECTED_SHA"
+          [[ "$(git rev-parse HEAD)" == "$EXPECTED_SHA" ]]
+          mkdir .controller
+          git show "$GITHUB_WORKFLOW_SHA:.github/actions/build-native/action.yml" > .controller/action.yml
+      - uses: ./.controller
+        with:
+          hash: ${{ inputs.sha }}
+          platform: win32
+          arch: x64
+          variant: baseline
+          target: x86_64-pc-windows-msvc
+          linux_preprovisioned: "true"
+          upload_artifact: "false"
+      - name: Cross-build the CLI with the baseline addon
+        shell: bash
+        env:
+          RELEASE_TARGETS: win32-x64
+          VEYYON_BUILD_SHA: ${{ inputs.sha }}
+          VEYYON_BUILD_TAG: qualification
+        run: bun run ci:release:build-binaries
+      - name: Verify and stage Windows x64 pair
+        id: stage
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$EXPECTED_SHA" ]]
+          binary=packages/coding-agent/binaries/veyyon-windows-x64.exe
+          addon=natives/bridge/bindings/native/veyyon_natives.win32-x64-baseline.node
+          python3 - "$binary" "$addon" <<'PY'
+          import os, sys
+          for path, dll in zip(sys.argv[1:], (False, True)):
+              if os.path.islink(path) or not os.path.isfile(path):
+                  sys.exit(f'Missing regular file: {path}')
+              with open(path, 'rb') as f:
+                  dos = f.read(64)
+                  f.seek(int.from_bytes(dos[60:64], 'little'))
+                  pe = f.read(26)
+              if (dos[:2] != b'MZ' or len(pe) != 26 or pe[:6] != b'PE\0\0\x64\x86'
+                      or pe[24:] != b'\x0b\x02' or not pe[22] & 2 or bool(pe[23] & 32) != dll):
+                  sys.exit(f'Unexpected Windows x64 image: {path}')
+          PY
+          dir="$RUNNER_TEMP/qualification"
+          mkdir "$dir"
+          cp "$binary" "$dir/veyyon.exe"
+          cp "$addon" "$dir/"
+          cd "$dir"
+          printf 'source=%s\ncontroller=%s\nrun_id=%s\nattempt=%s\n' \
+            "$EXPECTED_SHA" "$GITHUB_WORKFLOW_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" | tee identity.txt
+          sha256sum veyyon.exe "${addon##*/}" | tee SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: windows-qualification-${{ inputs.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/qualification/
+          if-no-files-found: error
+          retention-days: 2

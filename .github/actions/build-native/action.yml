@@ -34,6 +34,10 @@ inputs:
       description: Whether Swatinem/rust-cache should write a cache entry
       required: false
       default: "false"
+   upload_artifact:
+      description: Upload the standalone addon unless the caller packages it with its executable.
+      required: false
+      default: "true"
    linux_preprovisioned:
       description: Use host build tools and job-local LLVM instead of installing Linux packages.
       required: false
@@ -325,6 +329,7 @@ runs:
            TARGET_VARIANTS: ${{ inputs.variant }}
         run: bun run ci:build:native
       - name: Upload native addon(s)
+        if: inputs.upload_artifact == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
            name: veyyon-natives-${{ inputs.platform }}-${{ inputs.arch }}${{ inputs.variant && format('-{0}', inputs.variant) || '' }}-h${{ inputs.hash }}
