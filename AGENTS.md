@@ -157,20 +157,44 @@ Proof frames are **embedded inline** in the pull request description as Markdown
 (`![After](https://github.com/user-attachments/assets/...)`), never pasted as monospace text
 blocks, never left as bare attachments, and never linked to a path in the repository.
 
-GitHub exposes no API for comment attachments. `gh image`, the `drogers0/gh-image` extension,
-reproduces the web upload flow and prints the canonical `user-attachments` Markdown reference for
-each file. It is unofficial and it is the only supported route here:
+### Publishing recorder images
+
+Only the designated publisher may use [`gh pr edit --attach`](https://cli.github.com/manual/gh_pr_edit)
+through the reviewed `gh_app.py` wrapper. This route stays blocked until both this rule and the
+shared wrapper change have landed. Never use browser cookies, a personal login, a different App,
+wider permissions or an unwrapped command. If any check fails, keep the captures local.
+
+1. Read the live repository identity and visibility, PR number, head SHA and body through the
+   approved reader. Confirm authorization for that destination and visibility. This rule grants
+   no permission to publish publicly. Inspect each synthetic recorder image for credentials,
+   private data and host identifiers. Match it to the capture, head, state and width.
+2. Verify the wrapper pins the repository's writer App installation, `pull_requests:write` and
+   a reviewed CLI build with [installation token support](https://github.com/cli/cli/pull/14805)
+   (for example, v2.107.0). Require upload body and debug logging off. v2.102.0 rejects installation
+   tokens despite listing the flag. Neither a version check nor a dry run proves GitHub accepts
+   the App. Only a separately authorized first PNG on the requested PR may establish eligibility.
+3. Use a unique label per frame including the full head SHA, state and width. Skip a verified
+   match already in the body. Stop on a conflicting label or changed head or body. Check the
+   command without writing, then omit `--dry-run` only after the checks above. Append one image
+   at a time without replacing the body. Do not send further frames until the first is verified.
 
 ```sh
-gh extension install drogers0/gh-image      # once per machine
-gh image check-token                        # prints the account, or fails closed
-gh image proof/captures/x11/<scene>.png
-# ![After](https://github.com/user-attachments/assets/...)
+python ~/.veyyon/workflows/gh_app.py --repo Wladefant/veyyon --dry-run -- \
+  gh pr edit "$pr" --repo Wladefant/veyyon --attach "$frame#$label"
 ```
 
-The token comes from a browser session, so `check-token` runs before the upload rather than after a
-half-written body. Pass `GH_SESSION_TOKEN` in the environment instead of `--token`, which is visible
-in the process list.
+After **every attempt**, even on timeout or nonzero exit, read the live head and body again.
+Uploads cannot be undone and a failed command can still update the PR. Confirm the original text
+is intact and each new label appears once with a canonical `https://github.com/user-attachments/assets/`
+image URL. Check every embedded image, including partial successes, in the approved rendered view:
+
+```sh
+python ~/.veyyon/workflows/gh_image_check.py check --repo Wladefant/veyyon --pr "$pr" --rendered
+```
+
+Require a passing result for every expected image, including its rendered dimensions. Missing
+results, zero images, a rejected App or an ambiguous write block publication. Never retry blindly:
+preserve successful references and resume only with confirmed unuploaded frames after fresh preflight.
 
 A change that alters how a surface degrades carries labeled After evidence for
 **every state and every width it reaches** — each composer
