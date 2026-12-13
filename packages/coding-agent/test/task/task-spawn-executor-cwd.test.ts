@@ -44,7 +44,7 @@ function createParentSession(cwd: string): ToolSession {
 	return makeToolSession({
 		cwd,
 		hasUI: false,
-		settings: Settings.isolated({ "async.enabled": false, "agent.batch": true }),
+		settings: Settings.isolated({ "async.enabled": false, "agent.batch": true, "agent.isolation.mode": "rcopy" }),
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 	});
@@ -105,9 +105,7 @@ describe("task spawn executor cwd routing", () => {
 			git("add", "source.txt");
 			git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "seed");
 		}
-		const session = createParentSession(parent);
-		session.settings.set("agent.isolation.mode", "rcopy");
-		const tool = await TaskTool.create(session);
+		const tool = await TaskTool.create(createParentSession(parent));
 		const result = await tool.execute("tc-isolated-cwd", {
 			context: "Inspect the isolated checkout.",
 			tasks: [{ agent: "task", name: "IsolatedCwd", task: "Read source.txt.", cwd: requested, isolated: true }],
@@ -197,7 +195,6 @@ describe("task spawn executor cwd routing", () => {
 		expect(childPrompts).toHaveLength(3);
 		expect(childPrompts[0]).toContain("Use the assigned worktree root /approved/tasks and base topic.");
 		for (const task of childPrompts) {
-			expect(task).toContain('"repository": "Wladefant/heylolo-api"');
 			expect(task).toContain("github_ci_read.py get repos/Wladefant/heylolo-api/");
 			expect(task).toContain("gh_app.py --repo Wladefant/heylolo-api");
 			expect(task).not.toContain("git worktree add");

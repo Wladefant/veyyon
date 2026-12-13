@@ -18,13 +18,13 @@ function originFixture() {
 it("selects the first origin fetch URL even when more URLs are configured", async () => {
 	const { cwd, git } = originFixture();
 	git("remote", "set-url", "--add", "origin", "https://github.com/example-owner/second.git");
-	expect((await githubOriginRepository(cwd))?.repository).toBe("example-owner/first");
+	expect(await githubOriginRepository(cwd)).toBe("example-owner/first");
 });
 
 it("uses the GitHub repository selected by a fetch URL rewrite", async () => {
 	const { cwd, git } = originFixture();
 	git("config", "url.git@github.com:mirror-owner/.insteadOf", "https://github.com/example-owner/");
-	expect((await githubOriginRepository(cwd))?.repository).toBe("mirror-owner/first");
+	expect(await githubOriginRepository(cwd)).toBe("mirror-owner/first");
 });
 
 it("omits GitHub context when Git rewrites origin to another host", async () => {

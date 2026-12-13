@@ -11,7 +11,7 @@
 
 - Allow one provider overflow recovery while routine auto-compaction is paused ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).
 - Identify the task request-budget warning as an automated Veyyon notice ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).
-- Give child tasks GitHub App and worktree commands for the repository Git fetches from their working directory ([Refs #883](https://github.com/Wladefant/veyyon/issues/883)).
+- Give non-isolated child tasks GitHub App command examples for the repository Git fetches from their working directory ([Refs #883](https://github.com/Wladefant/veyyon/issues/883)).
 
 ## [1.12.8] - 2026-12-05
 
