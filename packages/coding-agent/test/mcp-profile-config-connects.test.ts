@@ -24,7 +24,7 @@ import { clearCache as clearFsCache } from "@veyyon/coding-agent/discovery/capab
 import { loadAllMCPConfigs } from "@veyyon/coding-agent/mcp/config";
 import { MCPManager } from "@veyyon/coding-agent/mcp/manager";
 import type { McpConnectionStatusEvent } from "@veyyon/coding-agent/mcp/startup-events";
-import { removeWithRetries, setAgentDir } from "@veyyon/utils";
+import { removeWithRetries, setAgentDir, withTimeout } from "@veyyon/utils";
 import { captureDirOverrides, restoreDirOverrides } from "@veyyon/utils/dirs";
 import { TOOL_NAME } from "./fixtures/instructions-mcp";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
@@ -96,23 +96,21 @@ describe("a profile-scoped mcp.json is discovered and connected", () => {
 		const manager = new MCPManager(projectDir);
 		const events: McpConnectionStatusEvent[] = [];
 		const stop = manager.addConnectionStatusListener(event => events.push(event));
-		const delayed = path.join(import.meta.dirname, "fixtures", "many-tools-mcp.ts");
+		const release = Promise.withResolvers<void>();
 		const profile = { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] };
 		await fs.writeFile(path.join(agentDir, "mcp.json"), JSON.stringify({ mcpServers: { [SERVER_NAME]: profile } }));
 		try {
-			const ready = Promise.withResolvers<void>();
-			await manager.connectServers(
-				{ [SERVER_NAME]: { type: "stdio", command: process.execPath, args: [delayed, "--delay", "1000"] } },
-				{},
-				event => {
-					if (event.type === "connected") ready.resolve();
-				},
-			);
-			await ready.promise;
-			const spawned = Promise.withResolvers<void>();
-			manager.setSpawnAdoption(() => spawned.resolve());
-			manager.getConnection(SERVER_NAME)?.transport.onClose?.();
-			await spawned.promise;
+			await manager.discoverAndConnect();
+			const original = await manager.waitForConnection(SERVER_NAME);
+			// Hold only the automatic replacement, not the new profile's handshake.
+			const started = Promise.withResolvers<void>();
+			manager.setSpawnGate(() => {
+				started.resolve();
+				return release.promise;
+			});
+			original.transport.onClose?.();
+			await withTimeout(started.promise, 5000, "automatic reconnect did not start");
+			manager.setSpawnGate(undefined);
 			expect(events).toEqual([{ type: "reconnecting", serverName: SERVER_NAME }]);
 			// Join the automatic attempt so the assertion also covers its late completion.
 			const superseded = manager.reconnectServer(SERVER_NAME);
@@ -122,14 +120,16 @@ describe("a profile-scoped mcp.json is discovered and connected", () => {
 				if (tools.some(tool => tool.mcpToolName === TOOL_NAME)) refreshed.resolve();
 			});
 			await manager.discoverAndConnect();
+			await withTimeout(refreshed.promise, 5000, "reload did not restore the profile's tools");
+			release.resolve();
 			expect(await superseded).toBeNull();
-			await refreshed.promise;
 			expect(manager.getConnectionStatus(SERVER_NAME)).toBe("connected");
 			expect(events.slice(1)).toEqual([
 				{ type: "connecting", serverNames: [SERVER_NAME] },
 				{ type: "connected", serverName: SERVER_NAME },
 			]);
 		} finally {
+			release.resolve();
 			stop();
 			await manager.disconnectAll();
 		}
