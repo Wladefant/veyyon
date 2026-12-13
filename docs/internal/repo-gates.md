@@ -10,6 +10,21 @@ The current draft/ready behavior, resource-admission hold, exact source/base sel
 verification recipe are documented in [OVH CI](ovh-ci.md). The historical hosted-workflow layout
 below describes their source configuration; it does not mean those legacy workflows are enabled.
 
+## Windows qualification without a release
+
+Only the designated writer App can request a build. On issue #1431 it must create
+a new comment containing exactly `/qualify-windows <sha>` with a full lowercase
+commit ID and no trailing newline. Edits and copied commands from others do not qualify.
+GitHub loads the `issue_comment` controller from the default branch. The job checks
+the repository, main ref, issue, sender, author and App before runner allocation.
+This restricts this workflow, not other workflows' access to the runner.
+The SHA must be on the controller's first-parent history. Merged topic commits
+are not main snapshots. The OVH runner cross-builds the Windows x64
+CLI and its baseline MSVC addon. It uploads one two-day artifact, not a release.
+Check `identity.txt` against the requested source, workflow commit, run ID and attempt,
+then run `sha256sum -c SHA256SUMS` in the extracted directory before Windows testing.
+The cross-build does not exercise the executable on Windows.
+
 ## Historical hosted workflow layout
 
 `checks.yml` is the fast gate on every push to `main` and every PR. It runs on GitHub-hosted runners

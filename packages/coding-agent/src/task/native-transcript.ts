@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { errorMessage, logger } from "@veyyon/utils";
+import { assertUnclaimed } from "../registry/successor-claim";
 import type { AgentSession } from "../session/agent-session";
 
 /** Transfer the transcript owner to the live session only after startup succeeds. */
@@ -34,5 +35,6 @@ export async function readNativeReviveInit(manager: SessionManager, id: string) 
 	} catch {
 		throw new Error(`Cannot revive ${id}: persisted working directory is unavailable`);
 	}
+	assertUnclaimed(manager.getSessionFile(), id);
 	return init;
 }

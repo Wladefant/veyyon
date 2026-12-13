@@ -113,8 +113,10 @@ other way is not evidence and satisfies no gate here.
 Record all PR visual proof through the unified harness (`proof/record.sh`, see [`proof/AGENTS.md`](proof/AGENTS.md)):
 
 ```sh
-# UI change: record After and Before pair (or use --pair)
+# UI change: record After
 proof/record.sh proof/scenes/<name>.sh          # writes After to proof/captures/x11/
+
+# Optional comparison: add Before
 proof/record.sh --before proof/scenes/<name>.sh # writes Before to proof/captures/x11/before/
 
 # Or record both arms in one command:
@@ -124,9 +126,8 @@ proof/record.sh --pair proof/scenes/<name>.sh
 proof/record.sh proof/scenes/<name>.sh
 proof/record.sh --settings '<setting>: <val>' proof/scenes/<name>.sh
 
-# Degradation change: one pair per terminal width (about 12 pixels per column)
+# Degradation change: After at each terminal width (about 12 pixels per column)
 for px in 960 1200 1440; do
-	proof/record.sh --width ${px} --before proof/scenes/<name>.sh
 	proof/record.sh --width ${px} proof/scenes/<name>.sh
 done
 ```
@@ -139,43 +140,81 @@ None of these is evidence, and none satisfies any gate or PR visual requirement:
 
 - **Off-screen ANSI PNG rasters** (`scripts/demos/render-proof.ts`). This is strictly a local debugging aid for checking ANSI contrast/fills on synthetic fixtures; it never proves reachable UI, live state, correct sizing, or window clipping. It must never be presented as satisfying visual proof requirements.
 - **tmux captures** (`capture-pane`). It renders on a black ground, stripping styles and background fills.
-- **Mock-ups, hand-built frames, or unpaired images**.
+- **Mock-ups, hand-built frames, or mislabeled captures**.
 
 Two things stand beside a capture and replace neither: string/ANSI assertions that pin exact bytes,
 colours and widths, and the operator's own screenshots, which are ground truth.
 
 ## UI change evidence
 
-A pull request that changes visible UI carries a labeled **Before** and **After** pair in its body
-before it can merge. Both frames show the same surface, dimensions, terminal configuration and state
-apart from the intended change, and both come from the capture config above. A static change proves
-with a PNG pair, an animation with a GIF/WebP pair; a still never proves an animation.
+A pull request that changes visible UI must show **After** evidence from the exact PR head
+before merge. Label it with the commit SHA. Use a PNG for a static change and a GIF/WebP
+clip for animation or timing. A still never proves motion. Settings require both **Off**
+and **On** at that head. A pre-change **Before** capture is optional. If included, label it
+and match the After surface, dimensions, terminal configuration and state except for the change.
 
 Proof frames are **embedded inline** in the pull request description as Markdown images
 (`![After](https://github.com/user-attachments/assets/...)`), never pasted as monospace text
 blocks, never left as bare attachments, and never linked to a path in the repository.
 
-GitHub exposes no API for comment attachments. `gh image`, the `drogers0/gh-image` extension,
-reproduces the web upload flow and prints the canonical `user-attachments` Markdown reference for
-each file. It is unofficial and it is the only supported route here:
+### Publishing recorder images
+
+Only the designated publisher may use [`gh pr edit --attach`](https://cli.github.com/manual/gh_pr_edit)
+through the reviewed `gh_app.py` wrapper. Keep captures local until this rule, the shared
+wrapper safeguards and PR-body render support in `gh_image_check.py` are reviewed, landed
+and in use. A checker that inspects only comment images cannot qualify the PR body.
+Never use browser cookies, a personal login, a different App, wider permissions or an
+unwrapped command. Stop before uploading if any prerequisite fails.
+
+1. Coordinate with the author and all other editors, including automation. Require exclusive
+   PR-body edit ownership from the initial read through reconciled readback. Without it, do not
+   upload: even without a body flag, `gh` reads and rewrites the entire description.
+2. Read the live repository identity and visibility, PR number, head SHA and body through the
+   approved reader. Confirm authorization for that destination and visibility. This rule grants
+   no permission to publish publicly. Inspect each synthetic recorder image for credentials,
+   private data and host identifiers. Bind its resolved path under `proof/captures/x11/` and
+   SHA-256 to the approved head, state, width and unique label. Keep the file immutable through upload.
+3. Verify the wrapper pins the repository's writer App installation, `pull_requests:write` and
+   a reviewed CLI build with [installation token support](https://github.com/cli/cli/pull/14805)
+   (for example, v2.107.0). Require upload body and debug logging off. v2.102.0 rejects installation
+   tokens despite listing the flag. Neither a version check nor a dry run proves GitHub accepts
+   the App. Only a separately authorized first PNG on the requested PR may establish eligibility.
+4. Confirm the approved checker can inspect the exact PR body in an existing safe headless tab.
+   Use a unique label per frame including the full head SHA, state and width. Skip a verified
+   match. Stop on conflicting labels or any local reference that could match the file: `gh`
+   can rewrite it in place and keep the old label. If unsure, do not upload.
+5. Dry-run the command below. It does not validate the file. Immediately before dispatch,
+   recheck the resolved path, digest, head and body against the approved snapshot. Stop on
+   any drift. Omit `--dry-run` only after all checks pass. Attach one image without passing
+   a body flag. Verify it before proceeding to another frame.
 
 ```sh
-gh extension install drogers0/gh-image      # once per machine
-gh image check-token                        # prints the account, or fails closed
-gh image proof/captures/x11/before/<scene>.png proof/captures/x11/<scene>.png
-# ![before](https://github.com/user-attachments/assets/...)
-# ![after](https://github.com/user-attachments/assets/...)
+python ~/.veyyon/workflows/gh_app.py --repo Wladefant/veyyon --dry-run -- \
+  gh pr edit "$pr" --repo Wladefant/veyyon --attach "$frame#$label"
 ```
 
-The token comes from a browser session, so `check-token` runs before the upload rather than after a
-half-written body. Pass `GH_SESSION_TOKEN` in the environment instead of `--token`, which is visible
-in the process list.
+After **every attempt**, even on timeout or nonzero exit, read the live head and body again.
+Uploads cannot be undone and a failed command can still update the PR. A missing label does
+not prove that no asset was uploaded. If an orphaned upload is possible, record the result as
+unknown and do not retry. Confirm the head is unchanged, the original text
+is intact and each new label appears once with a canonical `https://github.com/user-attachments/assets/`
+image URL. Check every embedded link, including partial successes:
 
-One pair covers a change that alters one surface in one state. A change that alters how a surface
-degrades carries a labeled pair for **every state and every width it reaches** — each composer
+```sh
+python ~/.veyyon/workflows/gh_image_check.py check --repo Wladefant/veyyon --pr "$pr"
+```
+
+Then use the checker's reviewed PR-body render mode on the refreshed PR. Match each expected
+label and URL to a complete body image with positive natural width and a passing rendered URL
+check. Neither a comment nor a literal URL check proves this. Missing results, zero images,
+a rejected App or an ambiguous write block publication. Never retry blindly: preserve successful
+references and resume only with confirmed unuploaded frames after fresh preflight.
+
+A change that alters how a surface degrades carries labeled After evidence for
+**every state and every width it reaches** — each composer
 state, each mode combination, and each terminal width where the layout changes what it drops or
-shortens. Two frames of the widest terminal prove nothing about the narrow one, which is where a
-shed segment is decided. Name each pair for the state and the width it shows.
+shortens. The widest terminal proves nothing about the narrow one, which is where a
+shed segment is decided. Name each capture for the state and the width it shows.
 
 Proof frames are committed nowhere: not `assets/`, not a README, not the handbook, not the website.
 The regeneration command belongs in the handbook page that owns the surface.

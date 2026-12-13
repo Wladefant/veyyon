@@ -13,12 +13,15 @@ import { AsyncJobManager } from "@veyyon/coding-agent/async/job-manager";
 import { Settings } from "@veyyon/coding-agent/config/settings";
 import { AgentLifecycleManager } from "@veyyon/coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@veyyon/coding-agent/registry/agent-registry";
+import { registerPersistedAgents } from "@veyyon/coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@veyyon/coding-agent/session/agent-session";
 import { TaskTool } from "@veyyon/coding-agent/task";
 import * as discovery from "@veyyon/coding-agent/task/discovery";
 import * as executor from "@veyyon/coding-agent/task/executor";
+import { readNativeReviveInit } from "@veyyon/coding-agent/task/native-transcript";
 import * as successorCheckpoint from "@veyyon/coding-agent/task/successor-checkpoint";
 import type { AgentDefinition, SingleResult, TaskParams } from "@veyyon/coding-agent/task/types";
+import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { TempDir } from "@veyyon/utils";
 import * as atomicWriter from "@veyyon/utils/atomic-write";
 import { firstToolResultText } from "../helpers/tool-result-text";
@@ -95,6 +98,117 @@ describe("explicit bounded lane successors", () => {
 	async function dispatch(name: string, successorOf?: string) {
 		return (await tool()).execute(name, { agent: "task", name, task: assignment, successorOf } as TaskParams);
 	}
+
+	async function persistedChild(id: string) {
+		const file = dir.join("parent", `${id}.jsonl`);
+		const manager = await SessionManager.open(file, undefined, undefined, {
+			initialCwd: dir.path(),
+			exclusiveOwner: true,
+			requireNew: true,
+			suppressBreadcrumb: true,
+		});
+		manager.appendSessionInit({
+			systemPrompt: "Work",
+			task: assignment,
+			tools: ["yield"],
+			spawns: "*",
+			maxNestedSpawnDepth: 1,
+		});
+		manager.appendMessage({ role: "user", content: "retained history", timestamp: Date.now() });
+		await manager.ensureOnDisk();
+		await manager.close();
+		return file;
+	}
+
+	it("excludes the claimed child from rescans and restart but still wakes a parked sibling", async () => {
+		await dispatch("Original");
+		const id = executed[0].id;
+		const sibling = `${id}Other`;
+		const file = await persistedChild(id);
+		await persistedChild(sibling);
+		const bytes = await fs.readFile(file);
+		await dispatch("Replacement", id);
+		expect(executed).toHaveLength(2);
+		const claim = dir.join("parent", `${createHash("sha256").update(id).digest("hex")}.checkpoint.json.claim`);
+		const claimBytes = await fs.readFile(claim);
+		for (const restart of [false, true]) {
+			if (restart) {
+				AgentLifecycleManager.resetGlobalForTests();
+				AgentRegistry.resetGlobalForTests();
+			}
+			const registry = AgentRegistry.global();
+			expect(await registerPersistedAgents(registry, dir.join("parent.jsonl"))).toBe(1);
+			expect(await registerPersistedAgents(registry, dir.join("parent.jsonl"))).toBe(0);
+			expect(registry.get(id)).toBeUndefined();
+			expect(registry.get(sibling)?.status).toBe("parked");
+			const lifecycle = AgentLifecycleManager.global();
+			const session = { dispose: async () => {} } as AgentSession;
+			lifecycle.adopt(sibling, { idleTtlMs: 0, revive: async () => session });
+			expect(await lifecycle.ensureLive(sibling)).toBe(session);
+			await lifecycle.release(sibling);
+		}
+		expect(await fs.readFile(file)).toEqual(bytes);
+		expect(await fs.readFile(claim)).toEqual(claimBytes);
+		await fs.mkdir(dir.join("other"));
+		await fs.copyFile(file, dir.join("other", `${id}.jsonl`));
+		expect(await registerPersistedAgents(AgentRegistry.global(), dir.join("other.jsonl"))).toBe(1);
+		expect(AgentRegistry.global().get(id)?.sessionFile).toBe(dir.join("other", `${id}.jsonl`));
+	});
+
+	it("disposes an in-flight wake if a claim was exclusively created but not yet filled", async () => {
+		await dispatch("Original");
+		const id = executed[0].id;
+		await persistedChild(id);
+		const registry = AgentRegistry.global();
+		await registerPersistedAgents(registry, dir.join("parent.jsonl"));
+		const lifecycle = AgentLifecycleManager.global();
+		let disposed = false;
+		lifecycle.adopt(id, {
+			idleTtlMs: 0,
+			revive: async () => {
+				const name = `${createHash("sha256").update(id).digest("hex")}.checkpoint.json.claim`;
+				await fs.writeFile(dir.join("parent", name), "", { flag: "wx" });
+				return {
+					dispose: async () => {
+						disposed = true;
+					},
+				} as AgentSession;
+			},
+		});
+		await expect(lifecycle.ensureLive(id)).rejects.toThrow(`history://${id}`);
+		expect(disposed).toBe(true);
+		expect(registry.get(id)?.session).toBeNull();
+	});
+
+	it("blocks a stale parked reference and an already prepared native wake after a claim", async () => {
+		await dispatch("Original");
+		const id = executed[0].id;
+		const file = await persistedChild(id);
+		await registerPersistedAgents(AgentRegistry.global(), dir.join("parent.jsonl"));
+		const lifecycle = AgentLifecycleManager.global();
+		let wakes = 0;
+		lifecycle.adopt(id, {
+			idleTtlMs: 0,
+			revive: async () => {
+				wakes++;
+				return {} as AgentSession;
+			},
+		});
+		const checkpoint = (await fs.readdir(dir.join("parent"))).find(name => name.endsWith(".checkpoint.json"))!;
+		const { workflow } = JSON.parse(await fs.readFile(dir.join("parent", checkpoint), "utf8"));
+		await successorCheckpoint.claimSuccessorCheckpoint(dir.join("parent"), id, "Replacement", workflow);
+		await expect(lifecycle.ensureLive(id)).rejects.toThrow(`history://${id}`);
+		expect(wakes).toBe(0);
+		const manager = await SessionManager.open(file, undefined, undefined, {
+			exclusiveOwner: true,
+			suppressBreadcrumb: true,
+		});
+		try {
+			await expect(readNativeReviveInit(manager, id)).rejects.toThrow(`history://${id}`);
+		} finally {
+			await manager.close();
+		}
+	});
 
 	it("reads the predecessor checkpoint after all process-local state is lost", async () => {
 		await dispatch("Original");

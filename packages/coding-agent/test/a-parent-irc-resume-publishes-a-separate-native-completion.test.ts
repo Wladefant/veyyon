@@ -18,9 +18,13 @@ import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import { AgentProtocolHandler } from "../src/internal-urls/agent-protocol";
 import { parseInternalUrl } from "../src/internal-urls/parse";
+import { AgentLifecycleManager } from "../src/registry/agent-lifecycle";
 import { AgentRegistry } from "../src/registry/agent-registry";
+import { registerPersistedAgents } from "../src/registry/persisted-agents";
+import { checkpointPath } from "../src/registry/successor-claim";
 import { AgentSession } from "../src/session/agent-session";
 import { convertToLlm } from "../src/session/messages";
+import { ConversationRelease } from "../src/session/runtime/conversation-release";
 import { IrcContinuationOutbox } from "../src/session/runtime/irc-inbox";
 import { IrcBus } from "../src/task/irc-bus";
 import { reserveNativeLane } from "../src/task/native-lane-capacity";
@@ -774,6 +778,155 @@ describe("native retained child resume", () => {
 		);
 		expect(await fs.readFile(path.join(child.store.getArtifactsDir()!, "worker.md"), "utf8")).toBe('{"value":"A"}');
 		expect(child.mock.calls).toHaveLength(2);
+	});
+
+	it.each([true, false])("isolates nested lineage across roots (claimed first: %s)", async claimedFirst => {
+		AgentLifecycleManager.resetGlobalForTests();
+		AgentRegistry.resetGlobalForTests();
+		const registry = AgentRegistry.global();
+		const lifecycle = AgentLifecycleManager.global();
+		const claimed = await session("one", []);
+		const other = await session("two", []);
+		const worker = await session("worker", []);
+		const first = claimed.store.getSessionFile()!;
+		const second = other.store.getSessionFile()!;
+		const dir = first.slice(0, -6);
+		const unrelated = second.slice(0, -6);
+		registry.register({ id: "one", displayName: "One", kind: "main", scope: "one", session: claimed.instance });
+		registry.register({ id: "two", displayName: "Two", kind: "main", scope: "two", session: other.instance });
+		await fs.mkdir(path.join(dir, "worker"), { recursive: true });
+		await fs.writeFile(path.join(dir, "worker.jsonl"), "");
+		await fs.writeFile(`${checkpointPath(dir, "worker")}.claim`, "");
+		await fs.writeFile(path.join(dir, "worker", "worker.child.jsonl"), "");
+		await fs.mkdir(unrelated, { recursive: true });
+		await fs.writeFile(path.join(unrelated, "worker.jsonl"), "");
+		const host = { sessionId: () => "one", forgetToolDecisions: () => {} };
+		try {
+			for (const scanClaimed of [claimedFirst, !claimedFirst]) {
+				if (scanClaimed) await registerPersistedAgents(registry, first, "one");
+				else await registerPersistedAgents(registry, second, "two");
+			}
+			expect(registry.get("worker")?.sessionFile).toBe(path.join(unrelated, "worker.jsonl"));
+			expect(registry.canAddress("two", "worker")).toBe(true);
+			expect(registry.canAddress("one", "worker")).toBe(false);
+			expect(registry.descendantsOf("one")).toContain("worker.child");
+			expect(registry.descendantsOf("two")).toEqual(["worker"]);
+			lifecycle.adopt("worker", { idleTtlMs: 0, revive: async () => worker.instance });
+			expect(await lifecycle.ensureLive("worker")).toBe(worker.instance);
+			await new ConversationRelease(host, "one", "one").terminateSpawnedAgents("first conversation ended");
+			expect(registry.get("worker.child")).toBeUndefined();
+			expect(registry.get("worker")?.session).toBe(worker.instance);
+			await new ConversationRelease(host, "two", "two").terminateSpawnedAgents("second conversation ended");
+			expect(registry.get("worker")).toBeUndefined();
+		} finally {
+			AgentLifecycleManager.resetGlobalForTests();
+		}
+	});
+
+	it.each(["outer-first", "inner-first", "cold"])("preserves nested completion and teardown: %s", async state => {
+		AgentLifecycleManager.resetGlobalForTests();
+		AgentRegistry.resetGlobalForTests();
+		IrcBus.resetGlobalForTests();
+		const root = await session("root", [{ content: ["Received B"], stopReason: "stop" }]);
+		const child = await session("child", [yielded("B")]);
+		const registry = AgentRegistry.global();
+		registry.register({ id: "root", displayName: "Root", kind: "main", scope: "tree", session: root.instance });
+		const file = root.store.getSessionFile()!;
+		const dir = file.slice(0, -6);
+		const outer = path.join(dir, "outer");
+		await fs.mkdir(path.join(outer, "claimed"), { recursive: true });
+		const history = '{"type":"message","message":"retained"}\n';
+		await fs.writeFile(path.join(dir, "outer.jsonl"), history);
+		await fs.writeFile(path.join(outer, "claimed.jsonl"), history);
+		await fs.writeFile(path.join(outer, "claimed", "child.jsonl"), history);
+		await fs.writeFile(path.join(dir, "sibling.jsonl"), "");
+		const lifecycle = AgentLifecycleManager.global();
+		const host = { sessionId: () => "tree", forgetToolDecisions: () => {} };
+		const release = new ConversationRelease(host, "root", "tree");
+		try {
+			if (state !== "cold") {
+				await registerPersistedAgents(registry, file, "tree");
+				lifecycle.adopt("child", { idleTtlMs: 0, revive: async () => child.instance });
+				await lifecycle.ensureLive("child");
+			}
+			const original = registry.get("child");
+			const order = state === "inner-first" ? ["claimed", "outer"] : ["outer", "claimed"];
+			for (const id of order) {
+				const directory = id === "outer" ? dir : outer;
+				await fs.writeFile(`${checkpointPath(directory, id)}.claim`, "");
+				if (original) {
+					registry.setStatus(id, "aborted");
+					await lifecycle.release(id);
+					await registerPersistedAgents(registry, file, "tree");
+					expect(registry.actorContext("child").ancestorIds).toHaveLength(3);
+				}
+				await expect(lifecycle.ensureLive(id)).rejects.toThrow(`history://${id}`);
+			}
+			const other = await session("other", []);
+			const otherFile = other.store.getSessionFile()!;
+			registry.register({
+				id: "other",
+				displayName: "Other",
+				kind: "main",
+				scope: "other",
+				session: other.instance,
+				sessionFile: otherFile,
+			});
+			const otherDir = otherFile.slice(0, -6);
+			await fs.mkdir(path.join(otherDir, "outer"), { recursive: true });
+			await fs.writeFile(path.join(otherDir, "outer.jsonl"), history);
+			await fs.writeFile(path.join(otherDir, "outer", "claimed.jsonl"), history);
+			await registerPersistedAgents(registry, otherFile, "other");
+			for (const wake of original ? [true, false] : [false, true]) {
+				await registerPersistedAgents(registry, file, "tree");
+				expect(await registerPersistedAgents(registry, file, "tree")).toBe(0);
+				const ancestors = registry.actorContext("child").ancestorIds;
+				expect(ancestors).toHaveLength(3);
+				expect(ancestors[2]).toBe("root");
+				for (const anchor of ancestors.slice(0, 2)) {
+					expect(registry.get(anchor)?.status).toBe("aborted");
+					await expect(lifecycle.ensureLive(anchor)).rejects.toThrow("cannot be revived");
+					const receipt = await IrcBus.global().send({ from: "root", to: anchor, body: "Wake" });
+					expect(receipt.outcome).toBe("failed");
+				}
+				expect(registry.get("sibling")?.status).toBe("parked");
+				if (wake) {
+					if (original) {
+						expect(registry.get("child")).toBe(original);
+						expect(original.session).toBe(child.instance);
+					} else {
+						lifecycle.adopt("child", { idleTtlMs: 0, revive: async () => child.instance });
+						await lifecycle.ensureLive("child");
+					}
+					const outbox = new IrcContinuationOutbox(child.store);
+					outbox.begin("nested", {
+						role: "custom",
+						customType: "irc:incoming",
+						content: "Return B.",
+						display: true,
+						timestamp: 1700000000000,
+						attribution: "agent",
+						details: { id: "nested", from: "claimed", source: "agent", relation: "parent" },
+					});
+					await outbox.complete("child", "claimed", "nested", '{"value":"B"}');
+					await child.instance.replayIrcContinuations();
+					await child.instance.waitForIdle();
+					await root.instance.waitForIdle();
+					expect(parentContinuations(root.store)).toHaveLength(1);
+					expect(parentContinuations(root.store)[0].content).toContain('"value":"B"');
+				}
+				await release.terminateSpawnedAgents("conversation ended");
+				expect(registry.descendantsOf("other")).toEqual(["outer", "claimed"]);
+				expect(registry.get("child")).toBeUndefined();
+				expect(registry.get("sibling")).toBeUndefined();
+				for (const anchor of ancestors.slice(0, 2)) expect(registry.get(anchor)).toBeUndefined();
+				expect(await fs.readFile(path.join(dir, "outer.jsonl"), "utf8")).toBe(history);
+				expect(await fs.readFile(path.join(outer, "claimed.jsonl"), "utf8")).toBe(history);
+				expect(await fs.readFile(path.join(outer, "claimed", "child.jsonl"), "utf8")).toBe(history);
+			}
+		} finally {
+			AgentLifecycleManager.resetGlobalForTests();
+		}
 	});
 
 	it("routes to the verified root ancestor when the direct parent is unavailable", async () => {
