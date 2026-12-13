@@ -43,6 +43,7 @@ click_text_in_row "Scout:" "Scout"
 sleep 3
 
 if [ "${SCENE_ARM:-after}" = "after" ]; then
+	# needle-source: Viewing agent Scout -- SessionFocusController.focusAgent interpolates the Scout id from hud-click-model.ts
 	expect_screen "Viewing agent Scout" 20
 else
 	visible_text | grep -Fq "Viewing agent" && abandon_take focus "the before arm focused an agent on click"
