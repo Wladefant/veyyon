@@ -32,6 +32,6 @@ export const autolearnPrompts = definePromptRows({
 	},
 	"autolearn/nudge-autocontinue": {
 		text: autolearnNudgeAutocontinue,
-		purpose: "an automated capture turn that must not be read as a user reply",
+		purpose: "review new chat evidence without continuing the conversation or running tools",
 	},
 } satisfies Record<string, PromptEntry>);

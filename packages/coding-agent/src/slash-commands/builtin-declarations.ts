@@ -781,6 +781,18 @@ export const BUILTIN_SLASH_COMMAND_DECLARATIONS = [
 	},
 
 	{
+		name: "learn",
+		textMode: true,
+		description: "Review new chat activity for a reusable lesson",
+		acpDescription: "Review new chat activity for a reusable lesson",
+		acpInputHint: "[accept|reject]",
+		subcommands: [
+			{ name: "accept", description: "Save the proposed lesson to memory" },
+			{ name: "reject", description: "Discard the proposed lesson" },
+		],
+	},
+
+	{
 		name: "memory",
 		textMode: true,
 		description: "Inspect and operate memory maintenance",

@@ -8,6 +8,7 @@
  */
 import { parseCompactArgs } from "@veyyon/kernel/session/compact-modes";
 import { formatShakeSummary, type ShakeMode } from "@veyyon/kernel/session/shake-types";
+import { AutoLearnController } from "../autolearn/controller";
 import { buildMemoryPayloadForDisplay, resolveMemoryBackend } from "../memory/backend";
 import type { HandoffResult } from "../session/agent-session-types";
 import { displayedContextUsage } from "../session/non-message-tokens";
@@ -65,6 +66,12 @@ export const CONTEXT_HANDLERS = {
 		handleTui: (_command, runtime) => {
 			runtime.ctx.handleContextCommand();
 			runtime.ctx.editor.setText("");
+		},
+	},
+	learn: {
+		handle: async (command, runtime) => {
+			await runtime.output(await AutoLearnController.command(runtime.session, command.args.trim()));
+			return commandConsumed();
 		},
 	},
 	compact: {

@@ -56,6 +56,13 @@ function decide(request: ChatRequest): Reply {
 	const messages = request.messages ?? [];
 	const lastUser = [...messages].reverse().find(message => message.role === "user");
 	const side = lastUser ? text(lastUser.content) : "";
+	if (side.includes("review, not a user reply") && side.includes("Replay malformed input")) {
+		return { text: JSON.stringify({
+			lesson: "When a parser changes, replay malformed input because valid examples miss truncation.",
+			evidence: "Replay malformed input",
+		}) };
+	}
+	if (side.includes("Replay malformed input")) return { text: "The malformed input exposed truncation." };
 	if (side.includes("<btw>")) {
 		if (side.includes("empties the bucket")) {
 			return { text: "Requests empty it, one token each; an empty bucket waits for the window to close." };

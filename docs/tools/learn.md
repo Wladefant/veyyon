@@ -2,6 +2,12 @@
 
 > Capture a reusable lesson into long-term memory and optionally create or update a managed skill.
 
+## Review a chat with `/learn`
+
+Enable `autolearn.enabled`, choose a supported memory backend and start a top-level session with `learn` active. Run `/learn` after a turn to review new user and assistant text with the current model. The review cannot run tools. It proposes one reusable lesson with supporting evidence or reports that it found none. `/learn accept` sends only the displayed lesson to the configured backend through `learn`. `/learn reject` discards it. A pending proposal lives only in this open chat. Reviewing does not create skills or change policy.
+
+Automatic reviews are off by default. Set `autolearn.autoContinue: true` to check at the end of a successful turn with at least `autolearn.minToolCalls` tool calls (default 5), outside plan and goal modes. `autolearn.intervalHours` is a positive number (default 24). Each chat keeps its own review cursor and last automatic attempt under the profile agent directory. No timer runs, missed days do not accumulate, and disabling automatic reviews leaves `/learn` available. Manual review skips the cooldown but does not review unchanged text twice.
+
 ## Source
 - Entry: `packages/coding-agent/src/tools/agent/learn.ts`
 - Model-facing prompt: `packages/coding-agent/src/prompts/tools/learn.md`

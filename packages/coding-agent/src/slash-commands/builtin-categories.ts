@@ -64,6 +64,7 @@ export const BUILTIN_SLASH_COMMAND_CATEGORIES: Readonly<Record<string, string>> 
 	todo: "context",
 	context: "context",
 	memory: "context",
+	learn: "context",
 	compact: "context",
 	shake: "context",
 	handoff: "context",

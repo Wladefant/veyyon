@@ -678,10 +678,7 @@ export const CONTEXT_SETTINGS = {
 		},
 	},
 
-	// Auto-Learn (experimental): post-stop nudge to capture lessons to memory
-	// and mint/enhance isolated managed skills under the active profile's
-	// agent/managed-skills directory.
-	// Master flag is default-off → zero footprint; sub-flags gate behaviour.
+	// Review uses the active learn tool, registered at session startup.
 	"autolearn.enabled": {
 		type: "boolean",
 		default: false,
@@ -689,8 +686,7 @@ export const CONTEXT_SETTINGS = {
 			tab: "experimental",
 			group: "Auto-Learn",
 			label: "Enable Auto-Learn",
-			description:
-				"After the agent stops, nudge it to capture lessons to memory and create/enhance isolated managed skills",
+			description: "Enable learning tools and /learn review in new sessions",
 		},
 	},
 	"autolearn.autoContinue": {
@@ -699,14 +695,14 @@ export const CONTEXT_SETTINGS = {
 		ui: {
 			tab: "experimental",
 			group: "Auto-Learn",
-			label: "Auto-run capture at stop",
-			description:
-				"When on, auto-run one capture turn at stop (uses extra tokens). Off = passive reminder on your next turn.",
+			label: "Review new chat activity",
+			description: "Ask the current model for a lesson after substantive turns. Saving requires approval.",
 			condition: "autolearnActive",
 		},
 	},
 	// Config-file-only knob (numbers without `options` are hidden from the UI).
 	"autolearn.minToolCalls": { type: "number", default: 5 },
+	"autolearn.intervalHours": { type: "number", default: 24 },
 
 	// Mnemopi local SQLite memory backend.
 	"mnemopi.dbPath": {

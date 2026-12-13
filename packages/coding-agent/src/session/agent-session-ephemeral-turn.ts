@@ -46,6 +46,8 @@ export interface EphemeralTurnHost {
 export interface EphemeralTurnArgs {
 	promptText: string;
 	history?: readonly Message[];
+	/** Review only the supplied prompt, with no live history or display-time secret expansion. */
+	isolatedReview?: boolean;
 	/** Session-local key for serialized side turns; rotate after cancellation or failure. */
 	conversationKey?: string;
 	onTextDelta?: (delta: string) => void;
@@ -144,7 +146,9 @@ export async function runEphemeralTurn(host: EphemeralTurnHost, args: EphemeralT
 	// agent's pinned key when it has one (fork, tan, shared session), so mirror
 	// that rather than the session id or this side turn cold-misses the prefix.
 	const ephemeralPromptCacheKey = agent.promptCacheKey ?? cacheSessionId;
-	const snapshot = buildEphemeralSnapshot(host.messages, agent.state.streamMessage, args.promptText, args.history);
+	const snapshot = args.isolatedReview
+		? buildEphemeralSnapshot([], undefined, args.promptText)
+		: buildEphemeralSnapshot(host.messages, agent.state.streamMessage, args.promptText, args.history);
 	const llmMessages = await host.convertMessagesToLlm(snapshot, args.signal);
 	const context = await agent.buildSideRequestContext(llmMessages, undefined, model);
 	const options = await host.prepareSimpleStreamOptions(
@@ -200,6 +204,11 @@ export async function runEphemeralTurn(host: EphemeralTurnHost, args: EphemeralT
 			// 'H.content.filter')`. Normalize to `[]` so the recap surfaces an empty reply
 			// instead of turning a malformed side-channel response into a session-mute crash.
 			const rawContent = Array.isArray(event.message.content) ? event.message.content : [];
+			if (args.isolatedReview) {
+				assistantMessage = { ...event.message, content: rawContent };
+				providerReplyText = assistantText(assistantMessage, "");
+				break;
+			}
 			// RENDER PATH, and async: this reply is shown to the operator (btw,
 			// omfg, the idle recap) and is never handed to a tool. Being inside an
 			// await it can do better than degrade, so it waits for the vault re-read
@@ -225,7 +234,7 @@ export async function runEphemeralTurn(host: EphemeralTurnHost, args: EphemeralT
 	if (!assistantMessage) {
 		throw new Error("Ephemeral turn ended without a final message");
 	}
-	const replyText = secrets.expandForDisplay(providerReplyText);
+	const replyText = args.isolatedReview ? providerReplyText : secrets.expandForDisplay(providerReplyText);
 	if (args.onTextDelta && replyText.length > emittedReplyText.length) {
 		args.onTextDelta(replyText.slice(emittedReplyText.length));
 	}
