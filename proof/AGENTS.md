@@ -1,7 +1,7 @@
 # Pull Request Visual Evidence Harness (`proof/`)
 
 ## Purpose
-This directory owns the containerized X11 capture pipeline for generating **Before and After visual evidence pairs** required for Pull Requests.
+Use the containerized X11 recorder for PR evidence. Label **After** with the exact PR head SHA. **Before** is optional. If comparing, label both captures and match the scene, state, dimensions, terminal configuration and sampling time.
 
 > **Note for Product Demos:** If you are recording the product landing-page demo (`assets/demo-hd.webp`), see [`demo/AGENTS.md`](../demo/AGENTS.md). `proof/` is exclusively for PR visual proof and regression scenes.
 
@@ -12,21 +12,21 @@ The artifact class MUST match the change class (a mismatch is a failed proof):
 
 | Change Class | Required Artifact | Capture Flag |
 | :--- | :--- | :--- |
-| **Static UI change** | Two PNG frames (**Before** and **After**) | `proof/record.sh --still <mark> <scene>` |
-| **Animation / timing** | Two animated clips (**Before** and **After** WebP/MP4) | `proof/record.sh --pair <scene>` |
+| **Static UI change** | One **After** PNG | `proof/record.sh --still <mark> <scene>` |
+| **Animation / timing** | One animated **After** clip (WebP/GIF) | `proof/record.sh <scene>` |
 | **Settings change** | Two PNG frames (**Off** and **On** differential) | `proof/record.sh --settings '<setting>: <val>' <scene>` |
-| **Responsive degradation** | One Before/After pair for every terminal width (960px, 1200px, 1440px) | `proof/record.sh --width <px> <scene>` |
+| **Responsive degradation** | **After** for each affected state and width (960px, 1200px, 1440px) | `proof/record.sh --width <px> <scene>` |
 
 ---
 
 ## Canonical Commands
 
-### 1. Recording After & Before Pair
+### 1. Recording After and optionally comparing with Before
 ```sh
 # Record After arm (writes to proof/captures/x11/)
 proof/record.sh proof/scenes/<name>.sh
 
-# Record Before arm (writes to proof/captures/x11/before/)
+# Optional: add Before (writes to proof/captures/x11/before/)
 proof/record.sh --before proof/scenes/<name>.sh
 
 # Or record both arms in one command:
@@ -45,7 +45,6 @@ proof/record.sh --settings '<domain>.<key>: true' proof/scenes/<name>.sh
 ### 3. Responsive Layout / Degradation Sweeps
 ```sh
 for px in 960 1200 1440; do
-    proof/record.sh --width ${px} --before proof/scenes/<name>.sh
     proof/record.sh --width ${px} proof/scenes/<name>.sh
 done
 ```
@@ -70,6 +69,6 @@ Every proof run uses the single, standardized configuration (sourced automatical
 None of the following is evidence and none satisfies PR visual requirements:
 - **Off-screen ANSI PNG rasters** (`scripts/demos/render-proof.ts`)
 - **tmux captures** (`capture-pane`)
-- **Mock-ups, hand-built frames, or unpaired images**
+- **Mock-ups, hand-built frames, or mislabeled captures**
 
-Always embed proof frames inline into the PR body via GitHub upload references (`gh image proof/captures/x11/before/<scene>.png proof/captures/x11/<scene>.png`).
+Embed proof inline in the PR body. Follow the [upload preflight and publication rules](../AGENTS.md#ui-change-evidence).

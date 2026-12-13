@@ -11,8 +11,8 @@
 #   proof/record.sh --width 960 <scene>      # Record at specific terminal width
 #
 # Artifact rules:
-#   - Static UI change:   two PNG frames, before and after (--still or static scene)
-#   - Animation / timing: two animated clips (WebP/MP4), before and after
+#   - Static UI change:   After PNG (--still or static scene); Before optional
+#   - Animation / timing: animated After clip; Before optional
 #   - Settings change:    two PNG frames, off and on (--settings)
 set -euo pipefail
 
@@ -50,6 +50,7 @@ while [[ $# -gt 0 ]]; do
 			;;
 		-h|--help)
 			echo "Usage: proof/record.sh [--before|--pair] [--still <name>] [--settings '<k>: <v>'] [--width <px>] <scene.sh>"
+			echo "Default: After only. Optional: --before for Before only, --pair for Before then After."
 			exit 0
 			;;
 		*)
