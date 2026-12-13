@@ -663,7 +663,7 @@ export async function githubOriginRepository(
 	cwd: string,
 	signal?: AbortSignal,
 ): Promise<{ repository: string; root: string } | undefined> {
-	const remote = await queryGitOrNull(cwd, ["config", "--local", "--get", "remote.origin.url"], signal);
+	const remote = await queryGitOrNull(cwd, ["remote", "get-url", "origin"], signal);
 	if (remote?.exitCode !== 0) return undefined;
 	const match = /^(?:https:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([A-Za-z0-9-]+)\/([A-Za-z0-9_.-]+)$/i.exec(
 		remote.stdout.trim().replace(/\.git$/i, ""),
