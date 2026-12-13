@@ -114,6 +114,19 @@ The scale has no `space-*` tokens in the code; these are cell counts you write d
 constants the code does own are `COMPOSER_INSET_COLS` (2) and `COMPOSER_BOTTOM_MARGIN_ROWS` (1), both in
 `composer-chrome.ts`. Prefer 1 or 2 cells in dense tool UIs. One-off paddings are bugs.
 
+### Layout-first
+
+Use spacing, grouping, and alignment to show hierarchy before adding text. Remove only labels that
+repeat information the reader can still recover. Keep necessary names, keyboard commands, focus,
+provider state, permissions, errors, and recovery instructions. Do not rely on color alone.
+
+**Example:** In a group labeled `Pending`, omit a second `Status: Pending` label on each row if
+readers can still tell that each row is pending. Preserve that state when a row is read on its own.
+
+This example is guidance, not a shipped sidebar change. The
+[sidebar pilot](https://github.com/Wladefant/veyyon/issues/1177) still needs implementation and
+before-and-after proof on the real surface.
+
 ### Separator grammar
 
 Modal footer chips use the middle dot `·` with two spaces on each side (`  ·  `). The dot is dim; the
