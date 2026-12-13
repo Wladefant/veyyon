@@ -149,6 +149,35 @@ describe("explicit bounded lane successors", () => {
 		}
 		expect(await fs.readFile(file)).toEqual(bytes);
 		expect(await fs.readFile(claim)).toEqual(claimBytes);
+		await fs.mkdir(dir.join("other"));
+		await fs.copyFile(file, dir.join("other", `${id}.jsonl`));
+		expect(await registerPersistedAgents(AgentRegistry.global(), dir.join("other.jsonl"))).toBe(1);
+		expect(AgentRegistry.global().get(id)?.sessionFile).toBe(dir.join("other", `${id}.jsonl`));
+	});
+
+	it("disposes an in-flight wake if a claim was exclusively created but not yet filled", async () => {
+		await dispatch("Original");
+		const id = executed[0].id;
+		await persistedChild(id);
+		const registry = AgentRegistry.global();
+		await registerPersistedAgents(registry, dir.join("parent.jsonl"));
+		const lifecycle = AgentLifecycleManager.global();
+		let disposed = false;
+		lifecycle.adopt(id, {
+			idleTtlMs: 0,
+			revive: async () => {
+				const name = `${createHash("sha256").update(id).digest("hex")}.checkpoint.json.claim`;
+				await fs.writeFile(dir.join("parent", name), "", { flag: "wx" });
+				return {
+					dispose: async () => {
+						disposed = true;
+					},
+				} as AgentSession;
+			},
+		});
+		await expect(lifecycle.ensureLive(id)).rejects.toThrow(`history://${id}`);
+		expect(disposed).toBe(true);
+		expect(registry.get(id)?.session).toBeNull();
 	});
 
 	it("blocks a stale parked reference and an already prepared native wake after a claim", async () => {

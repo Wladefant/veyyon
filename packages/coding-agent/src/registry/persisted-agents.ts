@@ -4,8 +4,8 @@
  * The registry only knows agents this PROCESS started. Restart veyyon, or come
  * back to a session tomorrow, and every spawned agent it created is gone from it
  * while its transcript is still on disk. This walks the session directory tree
- * and registers each one as `parked`: revivable, readable, and visible in the
- * live roster instead of silently absent.
+ * and registers unclaimed children as `parked`. A successor claim keeps its
+ * predecessor out of the roster without removing its transcript or descendants.
  *
  * It lived inside one of the four agent overlays, which is why the roster and the
  * registry disagreed about what existed depending on which screen you opened.
@@ -22,6 +22,7 @@ import {
 	SESSION_BACKUP_EXTENSION,
 } from "@veyyon/utils/session-file";
 import { type AgentRegistry, MAIN_AGENT_ID } from "./agent-registry";
+import { hasSuccessorClaim } from "./successor-claim";
 
 /**
  * Register every persisted spawned agent under `sessionFile`'s own directory, and
@@ -151,8 +152,8 @@ async function registerPersistedAgentsFromDir(
 			continue;
 		}
 		const id = entry.name.slice(0, -6);
-		if (!registry.get(id)) {
-			const wrote = await transcriptTimes(sessionFile);
+		const wrote = registry.get(id) ? undefined : await transcriptTimes(sessionFile);
+		if (wrote && !registry.get(id) && !hasSuccessorClaim(sessionFile, id)) {
 			registry.register({
 				id,
 				displayName: id,
