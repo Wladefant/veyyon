@@ -863,8 +863,15 @@ describe("native retained child resume", () => {
 				await expect(lifecycle.ensureLive(id)).rejects.toThrow(`history://${id}`);
 			}
 			const other = await session("other", []);
-			registry.register({ id: "other", displayName: "Other", kind: "main", scope: "other", session: other.instance });
 			const otherFile = other.store.getSessionFile()!;
+			registry.register({
+				id: "other",
+				displayName: "Other",
+				kind: "main",
+				scope: "other",
+				session: other.instance,
+				sessionFile: otherFile,
+			});
 			const otherDir = otherFile.slice(0, -6);
 			await fs.mkdir(path.join(otherDir, "outer"), { recursive: true });
 			await fs.writeFile(path.join(otherDir, "outer.jsonl"), history);
