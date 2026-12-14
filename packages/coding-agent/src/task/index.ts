@@ -514,6 +514,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		const params = rawParams as TaskParams;
 		const grantRootSessionId = this.session.getSessionId?.() ?? undefined;
+		// Latch plan mode synchronously at execute entry (when Gate A admitted the call) so a queued
+		// or background spawn cannot lose its read-only restriction if plan mode exits before launch.
+		const admittedInPlanMode = this.session.getPlanModeState?.()?.enabled === true;
 		const batchEnabled = this.#isBatchEnabled();
 		const validationError = validateShapeParams(batchEnabled, params) ?? validateSpawnParams(params, batchEnabled);
 		if (validationError) {
@@ -574,6 +577,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			signal,
 			onUpdate,
 			grantRootSessionId,
+			admittedInPlanMode,
 		};
 		if (!manager || detachable.length === 0) {
 			// Synchronous execution was explicitly selected, or every item's

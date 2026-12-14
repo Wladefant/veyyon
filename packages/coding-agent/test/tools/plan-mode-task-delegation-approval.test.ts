@@ -15,8 +15,12 @@ import * as path from "node:path";
 import type { AuthStorage } from "@veyyon/ai";
 import { getBundledModel } from "@veyyon/catalog/models";
 import { Settings } from "@veyyon/coding-agent/config/settings";
+import { planModePrompts } from "@veyyon/coding-agent/prompts/plan-mode/rows";
 import { createAgentSession } from "@veyyon/coding-agent/sdk";
 import type { AgentSession } from "@veyyon/coding-agent/session/agent-session";
+import { type AgentLifecyclePayload, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@veyyon/coding-agent/task";
+import type { Semaphore } from "@veyyon/coding-agent/task/parallel";
+import { resetTreeSpawnSemaphoresForTests, treeSpawnSemaphore } from "@veyyon/coding-agent/task/spawn-semaphore";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { isolatedAuthStorage } from "../helpers/isolated-auth-storage";
 import { useIsolatedGlobalSettings } from "../helpers/isolated-global-settings";
@@ -168,4 +172,127 @@ describe("plan mode task delegation approval", () => {
 			}),
 		).rejects.toThrow(/Plan autonomy: non-mutating tools only/);
 	});
+
+	it("preserves plan-mode read-only restriction when plan mode exits while a queued task waits for a permit", async () => {
+		const root = makeTempDir();
+		const cwd = path.join(root, "cwd");
+		fs.mkdirSync(cwd, { recursive: true });
+		const toctouAuthStorage = await isolatedAuthStorage(root);
+		toctouAuthStorage.setRuntimeApiKey("openai", "sk-test");
+		const settings = Settings.isolated({
+			"async.enabled": false,
+			"advisor.enabled": false,
+			"bash.autoBackground.enabled": false,
+			"bashInterceptor.enabled": false,
+			"agent.maxConcurrency": 1,
+			"agent.agents": {
+				// `deep` is a full mutating agent with `spawns: "*"` when plan mode is off.
+				deep: { enabled: true, model: "openai/gpt-4o-mini" },
+			},
+		});
+		const sessionManager = SessionManager.create(cwd, root);
+		let toctouSession: AgentSession | undefined;
+		let permitHeld = false;
+		let semaphore: Semaphore | undefined;
+		try {
+			const created = await createAgentSession({
+				cwd,
+				agentDir: root,
+				sessionManager,
+				authStorage: toctouAuthStorage,
+				settings,
+				model: getBundledModel("openai", "gpt-4o-mini"),
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				workspaceTree: { rootPath: cwd, rendered: ".\n", truncated: false, totalLines: 1, agentsMdFiles: [] },
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				toolNames: ["task", "bash"],
+			});
+			toctouSession = created.session;
+			toctouSession.settings.override("tools.approvalMode", "auto");
+			toctouSession.settings.override("tools.approval", {});
+			toctouSession.setPlanModeState({
+				enabled: true,
+				planFilePath: "local://PLAN.md",
+				workflow: "parallel",
+				reentry: false,
+			});
+
+			const taskTool = toctouSession.getToolByName("task");
+			expect(taskTool).toBeDefined();
+
+			semaphore = treeSpawnSemaphore(toctouSession.sessionId, 1);
+			expect(semaphore).toBeDefined();
+			await semaphore!.acquire();
+			permitHeld = true;
+
+			const queued = Promise.withResolvers<void>();
+			const childAbort = new AbortController();
+			let childSessionFile: string | undefined;
+			const unsubscribe = created.eventBus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, raw => {
+				const payload = raw as AgentLifecyclePayload;
+				if (payload.parentToolCallId !== "plan-mode-toctou-task" || payload.status !== "started") return;
+				childSessionFile = payload.sessionFile;
+				// Abort right after `startChildSession` emits `started` (and synchronously appends
+				// `session_init` for read-only plan-mode agents) so no LLM request is ever made.
+				childAbort.abort();
+			});
+
+			try {
+				const taskPromise = taskTool!.execute(
+					"plan-mode-toctou-task",
+					{
+						agent: "deep",
+						task: "Inspect approval modes without mutating files",
+					},
+					childAbort.signal,
+					update => {
+						const details = update.details as { waitingForSpawnSlot?: boolean } | undefined;
+						if (details?.waitingForSpawnSlot === true) queued.resolve();
+					},
+				);
+
+				// Wait until Gate A has admitted the task under plan mode and the scheduler has queued
+				// it on the concurrency semaphore.
+				await queued.promise;
+
+				// Exit plan mode BEFORE releasing the concurrency permit.
+				toctouSession.setPlanModeState(undefined);
+				semaphore!.release();
+				permitHeld = false;
+
+				await taskPromise;
+			} finally {
+				unsubscribe();
+			}
+
+			expect(childSessionFile).toBeDefined();
+			const entries = fs
+				.readFileSync(childSessionFile!, "utf8")
+				.trim()
+				.split("\n")
+				.map(
+					line => JSON.parse(line) as { type?: string; tools?: string[]; spawns?: string; systemPrompt?: string },
+				);
+			const initEntry = entries.find(entry => entry.type === "session_init");
+			expect(initEntry).toBeDefined();
+			expect(initEntry!.tools).toContain("read");
+			expect(initEntry!.tools).not.toContain("bash");
+			expect(initEntry!.tools).not.toContain("edit");
+			expect(initEntry!.tools).not.toContain("write");
+			expect(initEntry!.tools).not.toContain("task");
+			expect(initEntry!.spawns).toBe("");
+			expect(initEntry!.systemPrompt).toContain(planModePrompts["plan-mode/agent"].text.trim());
+		} finally {
+			if (permitHeld) semaphore?.release();
+			await toctouSession?.dispose();
+			toctouAuthStorage.close();
+			resetTreeSpawnSemaphoresForTests();
+		}
+	}, 30_000);
 });

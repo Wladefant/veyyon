@@ -71,6 +71,8 @@ export interface SpawnRequest {
 	preAllocatedId?: string;
 	/** Root identity captured at dispatch, not when the queue admits the child. */
 	grantRootSessionId?: string;
+	/** Whether plan mode was active when Gate A admitted the call, latched before permit wait. */
+	admittedInPlanMode?: boolean;
 	/** Position in the original call, so progress rows and merged results keep the call's order. */
 	index: number;
 	/** The spawn runs as a background job, so the parent's turn is not waiting on it. */
@@ -334,6 +336,7 @@ async function prepareSpawn(
 	params: TaskParams,
 	projectAgentsDir: string | null,
 	startTime: number,
+	admittedInPlanMode = false,
 ): Promise<PreparedSpawn | AgentToolResult<TaskToolDetails>> {
 	const agentName = params.agent ?? "";
 	const isolationMode = session.settings.get("agent.isolation.mode");
@@ -348,7 +351,7 @@ async function prepareSpawn(
 	const disabled = disabledAgentRefusal(session, agents, agent, agentName);
 	if (disabled) return spawnRefusal(disabled, projectAgentsDir, 0);
 
-	const planMode = session.getPlanModeState?.()?.enabled === true;
+	const planMode = admittedInPlanMode || session.getPlanModeState?.()?.enabled === true;
 	const runAgent = planMode ? planModeAgent(agent) : agent;
 	let antigravity: PreparedSpawn["antigravity"];
 	let model: SpawnModel | string;
@@ -987,7 +990,14 @@ export async function runSpawn(
 				return spawnRefusal(reason, projectAgentsDir, 0);
 			}
 		}
-		spawn = await prepareSpawn(session, agents, request.params, projectAgentsDir, startTime);
+		spawn = await prepareSpawn(
+			session,
+			agents,
+			request.params,
+			projectAgentsDir,
+			startTime,
+			request.admittedInPlanMode === true,
+		);
 		if ("content" in spawn) {
 			const reason = spawn.content.find(part => part.type === "text")?.text ?? "Spawn refused";
 			await notifyStartFailed(reason);
