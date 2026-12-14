@@ -471,3 +471,37 @@ function approvalDetailLines(tool: ApprovalSubject, args: unknown): string[] {
 	if (Array.isArray(details)) return details.filter(detail => detail.length > 0);
 	return [];
 }
+
+/**
+ * Tool calls that Gate A admitted while `planModeActive` was true, keyed by `toolCallId`
+ * (ref-counted so colliding synthetic IDs cannot clear each other prematurely).
+ *
+ * `ExtensionToolWrapper.execute` evaluates Gate A before awaiting interactive approval and
+ * `vetToolCall` extension hooks. If plan mode exits during those awaits, the tool's `execute`
+ * still needs to see the Gate A admission snapshot so it preserves plan-mode restrictions
+ * (for example, `TaskTool` keeping spawned children read-only).
+ */
+const PLAN_MODE_ADMITTED_CALLS = new Map<string, number>();
+
+export async function withPlanModeAdmission<T>(
+	toolCallId: string,
+	admitted: boolean,
+	fn: () => Promise<T>,
+): Promise<T> {
+	if (!admitted) return fn();
+	PLAN_MODE_ADMITTED_CALLS.set(toolCallId, (PLAN_MODE_ADMITTED_CALLS.get(toolCallId) ?? 0) + 1);
+	try {
+		return await fn();
+	} finally {
+		const remaining = (PLAN_MODE_ADMITTED_CALLS.get(toolCallId) ?? 1) - 1;
+		if (remaining <= 0) {
+			PLAN_MODE_ADMITTED_CALLS.delete(toolCallId);
+		} else {
+			PLAN_MODE_ADMITTED_CALLS.set(toolCallId, remaining);
+		}
+	}
+}
+
+export function wasAdmittedInPlanMode(toolCallId: string): boolean {
+	return (PLAN_MODE_ADMITTED_CALLS.get(toolCallId) ?? 0) > 0;
+}
