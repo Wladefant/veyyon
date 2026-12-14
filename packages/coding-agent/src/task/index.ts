@@ -23,7 +23,7 @@ import type { ToolSession } from "..";
 import { toolsPrompts } from "../prompts/tools/rows";
 import type { Theme } from "../theme/theme";
 import { isIrcEnabled } from "../tools/agent/irc-enabled";
-import { truncateForPrompt } from "../tools/core/approval";
+import { truncateForPrompt, wasAdmittedInPlanMode } from "../tools/core/approval";
 import {
 	agentsEnabled,
 	type EnabledAgentCatalog,
@@ -514,9 +514,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		const params = rawParams as TaskParams;
 		const grantRootSessionId = this.session.getSessionId?.() ?? undefined;
-		// Latch plan mode synchronously at execute entry (when Gate A admitted the call) so a queued
-		// or background spawn cannot lose its read-only restriction if plan mode exits before launch.
-		const admittedInPlanMode = this.session.getPlanModeState?.()?.enabled === true;
+		// Latch plan mode from Gate A's admission snapshot (or live state for direct calls) so
+		// exiting plan mode during `vetToolCall` or while queued cannot drop read-only restrictions.
+		const admittedInPlanMode =
+			wasAdmittedInPlanMode(toolCallId) || this.session.getPlanModeState?.()?.enabled === true;
 		const batchEnabled = this.#isBatchEnabled();
 		const validationError = validateShapeParams(batchEnabled, params) ?? validateSpawnParams(params, batchEnabled);
 		if (validationError) {

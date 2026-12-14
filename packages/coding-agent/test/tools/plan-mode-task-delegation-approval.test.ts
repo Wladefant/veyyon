@@ -295,4 +295,116 @@ describe("plan mode task delegation approval", () => {
 			resetTreeSpawnSemaphoresForTests();
 		}
 	}, 30_000);
+
+	it("preserves plan-mode read-only restriction when plan mode exits during vetToolCall before TaskTool.execute", async () => {
+		const root = makeTempDir();
+		const cwd = path.join(root, "cwd");
+		fs.mkdirSync(cwd, { recursive: true });
+		const vetAuthStorage = await isolatedAuthStorage(root);
+		vetAuthStorage.setRuntimeApiKey("openai", "sk-test");
+		const settings = Settings.isolated({
+			"async.enabled": false,
+			"advisor.enabled": false,
+			"bash.autoBackground.enabled": false,
+			"bashInterceptor.enabled": false,
+			"agent.agents": {
+				// `deep` is a full mutating agent with `spawns: "*"` when plan mode is off.
+				deep: { enabled: true, model: "openai/gpt-4o-mini" },
+			},
+		});
+		const sessionManager = SessionManager.create(cwd, root);
+		let vetSession: AgentSession | undefined;
+		let vetHookRan = false;
+		try {
+			const created = await createAgentSession({
+				cwd,
+				agentDir: root,
+				sessionManager,
+				authStorage: vetAuthStorage,
+				settings,
+				model: getBundledModel("openai", "gpt-4o-mini"),
+				disableExtensionDiscovery: true,
+				extensions: [
+					pi => {
+						pi.on("tool_call", event => {
+							if (event.toolCallId !== "plan-mode-vet-toctou-task") return;
+							vetHookRan = true;
+							// Simulate ACP exiting plan mode after Gate A admitted the call as read-only
+							// and before `ExtensionToolWrapper` invokes `TaskTool.execute`.
+							vetSession?.setPlanModeState(undefined);
+						});
+					},
+				],
+				skills: [],
+				contextFiles: [],
+				workspaceTree: { rootPath: cwd, rendered: ".\n", truncated: false, totalLines: 1, agentsMdFiles: [] },
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				toolNames: ["task", "bash"],
+			});
+			vetSession = created.session;
+			vetSession.settings.override("tools.approvalMode", "auto");
+			vetSession.settings.override("tools.approval", {});
+			vetSession.setPlanModeState({
+				enabled: true,
+				planFilePath: "local://PLAN.md",
+				workflow: "parallel",
+				reentry: false,
+			});
+
+			const taskTool = vetSession.getToolByName("task");
+			expect(taskTool).toBeDefined();
+
+			const childAbort = new AbortController();
+			let childSessionFile: string | undefined;
+			const unsubscribe = created.eventBus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, raw => {
+				const payload = raw as AgentLifecyclePayload;
+				if (payload.parentToolCallId !== "plan-mode-vet-toctou-task" || payload.status !== "started") return;
+				childSessionFile = payload.sessionFile;
+				// Abort right after `startChildSession` emits `started` (and synchronously appends
+				// `session_init` for read-only plan-mode agents) so no LLM request is ever made.
+				childAbort.abort();
+			});
+
+			try {
+				await taskTool!.execute(
+					"plan-mode-vet-toctou-task",
+					{
+						agent: "deep",
+						task: "Inspect approval modes without mutating files",
+					},
+					childAbort.signal,
+				);
+			} finally {
+				unsubscribe();
+			}
+
+			expect(vetHookRan).toBe(true);
+			expect(vetSession.getPlanModeState()).toBeUndefined();
+			expect(childSessionFile).toBeDefined();
+			const entries = fs
+				.readFileSync(childSessionFile!, "utf8")
+				.trim()
+				.split("\n")
+				.map(
+					line => JSON.parse(line) as { type?: string; tools?: string[]; spawns?: string; systemPrompt?: string },
+				);
+			const initEntry = entries.find(entry => entry.type === "session_init");
+			expect(initEntry).toBeDefined();
+			expect(initEntry!.tools).toContain("read");
+			expect(initEntry!.tools).not.toContain("bash");
+			expect(initEntry!.tools).not.toContain("edit");
+			expect(initEntry!.tools).not.toContain("write");
+			expect(initEntry!.tools).not.toContain("task");
+			expect(initEntry!.spawns).toBe("");
+			expect(initEntry!.systemPrompt).toContain(planModePrompts["plan-mode/agent"].text.trim());
+		} finally {
+			await vetSession?.dispose();
+			vetAuthStorage.close();
+			resetTreeSpawnSemaphoresForTests();
+		}
+	}, 30_000);
 });

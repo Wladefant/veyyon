@@ -14,6 +14,7 @@ import {
 	formatApprovalCard,
 	requiresApproval,
 	resolveEffectiveApprovalMode,
+	withPlanModeAdmission,
 } from "../../tools/core/approval";
 import { patternGrantKey, type SessionToolApprovals } from "../../tools/core/approval-modes";
 import { cwdEscapingTargets, formatCwdBoundaryReason } from "../../tools/core/cwd-boundary";
@@ -682,20 +683,18 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			this.#sessionPolicy,
 		);
 		// 1. Check approval policy (before extension handlers).
-		const gate = resolveApprovalGate(this.tool, params, (context ?? policyFrame) as AgentToolContext);
+		const gateContext = (context ?? policyFrame) as AgentToolContext;
+		// Snapshot planModeActive at Gate A before awaiting approval prompts or `vetToolCall` hooks
+		// so a mid-flight plan-mode exit cannot drop the read-only constraints Gate A relied on.
+		const admittedInPlanMode = gateContext?.planModeActive === true;
+		const gate = resolveApprovalGate(this.tool, params, gateContext);
 		const sessionApprovals = policyFrame.sessionApprovals ?? context?.sessionApprovals;
 		const standing = gate.required ? sessionApprovals?.get(this.tool.name) : undefined;
 		if (standing === "deny") {
 			throw new Error(`Tool call denied for this session: ${this.tool.name}`);
 		}
 		if (gate.required && !standingGrantAllows(gate, this.tool.name, sessionApprovals)) {
-			await new ApprovalRequest(
-				this.tool,
-				this.runner,
-				toolCallId,
-				gate,
-				(context ?? policyFrame) as AgentToolContext,
-			).obtain(params);
+			await new ApprovalRequest(this.tool, this.runner, toolCallId, gate, gateContext).obtain(params);
 		}
 
 		// 2. Emit tool_call event - extensions can block execution
@@ -705,14 +704,16 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		let executed: ExecutedCall<TParameters, TDetails>;
 		try {
 			executed = {
-				result: await TOOL_EXECUTION_ENTRIES[this.#entry].invoke(
-					this.tool,
-					toolCallId,
-					params,
-					signal,
-					onUpdate,
-					context,
-					this.#sessionPolicy,
+				result: await withPlanModeAdmission(toolCallId, admittedInPlanMode, () =>
+					TOOL_EXECUTION_ENTRIES[this.#entry].invoke(
+						this.tool,
+						toolCallId,
+						params,
+						signal,
+						onUpdate,
+						context,
+						this.#sessionPolicy,
+					),
 				),
 				error: undefined,
 			};
