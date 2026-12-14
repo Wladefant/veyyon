@@ -11,7 +11,7 @@ import type { AgentTool } from "@veyyon/agent-core";
 import type { ClientBridge, ClientBridgePermissionOutcome } from "@veyyon/kernel/session/client-bridge";
 import { getStringProperty, isRecord } from "@veyyon/utils";
 import type { Settings } from "../../config/settings";
-import { resolveEffectiveApprovalMode } from "../../tools/core/approval";
+import { normalizeApprovalPolicy, resolveEffectiveApprovalMode } from "../../tools/core/approval";
 import type { ApprovalMode, SessionToolApprovals } from "../../tools/core/approval-modes";
 import { TOOL } from "../../tools/core/builtin-names";
 import { ToolAbortError, ToolError } from "../../tools/core/tool-errors";
@@ -135,19 +135,15 @@ export class SessionApprovals {
 	 * Wrap a tool in a permission proxy when an ACP client that implements `requestPermission` is
 	 * connected and the tool is in `PERMISSION_REQUIRED_TOOLS`; any other tool is returned unchanged.
 	 *
-	 * An explicit yolo opt-in (`autoApprove`, the `/yolo` bypass, or a configured
-	 * `tools.approvalMode: yolo`) skips the proxy unless the tool's own policy requires a prompt or a
-	 * deny. The schema default is `auto`, so a default-config ACP session keeps the client prompt.
+	 * Whether the client prompt is bypassed is evaluated dynamically on every call so mid-session
+	 * approval-mode changes (`/permissions`, `/yolo`, or ACP `approval_mode`) take effect on the
+	 * next tool invocation rather than freezing wrap-time state. The schema default is `auto`, so a
+	 * default-config ACP session keeps the client prompt until explicitly overridden.
 	 */
 	wrapForClient<T extends AgentTool>(tool: T): T {
 		const bridge = this.#host.clientBridge();
 		if (!bridge?.capabilities.requestPermission || !bridge.requestPermission) return tool;
 		if (!PERMISSION_REQUIRED_TOOLS.has(tool.name)) return tool;
-		if (this.#isExplicitAutoApprove()) {
-			const userPolicies = this.#host.settings.get("tools.approval") as Record<string, unknown>;
-			const toolPolicy = userPolicies[tool.name];
-			if (!toolPolicy || toolPolicy === "allow") return tool;
-		}
 		const decisions = this.#clientDecisions;
 		const host = this.#host;
 		return new Proxy(tool, {
@@ -160,6 +156,9 @@ export class SessionApprovals {
 					onUpdate: never,
 					ctx: never,
 				) => {
+					if (this.#shouldBypassClientGate(target.name)) {
+						return await target.execute(toolCallId, args as never, signal, onUpdate, ctx);
+					}
 					const permissionIntent = getPermissionIntent(target.name, args);
 					if (!permissionIntent) {
 						return await target.execute(toolCallId, args as never, signal, onUpdate, ctx);
@@ -225,6 +224,21 @@ export class SessionApprovals {
 				};
 			},
 		}) as T;
+	}
+
+	#shouldBypassClientGate(toolName: string): boolean {
+		const rawPolicies = this.#host.settings.get("tools.approval");
+		const userPolicies = isRecord(rawPolicies) ? rawPolicies : {};
+		const toolPolicy = Object.hasOwn(userPolicies, toolName)
+			? normalizeApprovalPolicy(userPolicies[toolName])
+			: undefined;
+		if (this.isBypassed()) {
+			return toolPolicy !== "deny";
+		}
+		if (this.#isExplicitAutoApprove()) {
+			return !toolPolicy || toolPolicy === "allow";
+		}
+		return false;
 	}
 
 	#isExplicitAutoApprove(): boolean {
