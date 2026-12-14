@@ -21,6 +21,7 @@ import type { AgentSession } from "@veyyon/coding-agent/session/agent-session";
 import { type AgentLifecyclePayload, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@veyyon/coding-agent/task";
 import type { Semaphore } from "@veyyon/coding-agent/task/parallel";
 import { resetTreeSpawnSemaphoresForTests, treeSpawnSemaphore } from "@veyyon/coding-agent/task/spawn-semaphore";
+import { wasAdmittedInPlanMode, withPlanModeAdmission } from "@veyyon/coding-agent/tools/core/approval";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { isolatedAuthStorage } from "../helpers/isolated-auth-storage";
 import { useIsolatedGlobalSettings } from "../helpers/isolated-global-settings";
@@ -407,4 +408,39 @@ describe("plan mode task delegation approval", () => {
 			resetTreeSpawnSemaphoresForTests();
 		}
 	}, 30_000);
+
+	it("isolates plan-mode admission across concurrent overlapping invocations with the same toolCallId", async () => {
+		const sharedToolCallId = "colliding-tool-call-id";
+		const planEntered = Promise.withResolvers<void>();
+		const nonPlanChecked = Promise.withResolvers<void>();
+		const planObservations: boolean[] = [];
+		const nonPlanObservations: boolean[] = [];
+
+		expect(wasAdmittedInPlanMode()).toBe(false);
+
+		const planCall = withPlanModeAdmission(true, async () => {
+			expect(sharedToolCallId).toBe("colliding-tool-call-id");
+			planObservations.push(wasAdmittedInPlanMode());
+			planEntered.resolve();
+			await nonPlanChecked.promise;
+			planObservations.push(wasAdmittedInPlanMode());
+		});
+
+		const nonPlanCall = (async () => {
+			await planEntered.promise;
+			return withPlanModeAdmission(false, async () => {
+				expect(sharedToolCallId).toBe("colliding-tool-call-id");
+				nonPlanObservations.push(wasAdmittedInPlanMode());
+				await Promise.resolve();
+				nonPlanObservations.push(wasAdmittedInPlanMode());
+				nonPlanChecked.resolve();
+			});
+		})();
+
+		await Promise.all([planCall, nonPlanCall]);
+
+		expect(planObservations).toEqual([true, true]);
+		expect(nonPlanObservations).toEqual([false, false]);
+		expect(wasAdmittedInPlanMode()).toBe(false);
+	});
 });

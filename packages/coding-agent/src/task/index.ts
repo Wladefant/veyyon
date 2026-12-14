@@ -516,8 +516,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const grantRootSessionId = this.session.getSessionId?.() ?? undefined;
 		// Latch plan mode from Gate A's admission snapshot (or live state for direct calls) so
 		// exiting plan mode during `vetToolCall` or while queued cannot drop read-only restrictions.
-		const admittedInPlanMode =
-			wasAdmittedInPlanMode(toolCallId) || this.session.getPlanModeState?.()?.enabled === true;
+		const admittedInPlanMode = wasAdmittedInPlanMode() || this.session.getPlanModeState?.()?.enabled === true;
 		const batchEnabled = this.#isBatchEnabled();
 		const validationError = validateShapeParams(batchEnabled, params) ?? validateSpawnParams(params, batchEnabled);
 		if (validationError) {

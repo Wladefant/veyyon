@@ -7,6 +7,7 @@
  * - format the generic approval prompt body.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { AgentTool, ToolApprovalDecision, ToolTier } from "@veyyon/agent-core";
 import { truncate } from "@veyyon/utils/format";
 import { isRecord } from "@veyyon/utils/type-guards";
@@ -473,35 +474,22 @@ function approvalDetailLines(tool: ApprovalSubject, args: unknown): string[] {
 }
 
 /**
- * Tool calls that Gate A admitted while `planModeActive` was true, keyed by `toolCallId`
- * (ref-counted so colliding synthetic IDs cannot clear each other prematurely).
+ * Async-scoped Gate A plan-mode admission flag.
  *
  * `ExtensionToolWrapper.execute` evaluates Gate A before awaiting interactive approval and
  * `vetToolCall` extension hooks. If plan mode exits during those awaits, the tool's `execute`
  * still needs to see the Gate A admission snapshot so it preserves plan-mode restrictions
  * (for example, `TaskTool` keeping spawned children read-only).
+ *
+ * Using `AsyncLocalStorage` scopes the snapshot to each invocation's async context so concurrent
+ * sessions or overlapping calls sharing the same `toolCallId` cannot leak admission state.
  */
-const PLAN_MODE_ADMITTED_CALLS = new Map<string, number>();
+const planModeAdmissionStorage = new AsyncLocalStorage<boolean>();
 
-export async function withPlanModeAdmission<T>(
-	toolCallId: string,
-	admitted: boolean,
-	fn: () => Promise<T>,
-): Promise<T> {
-	if (!admitted) return fn();
-	PLAN_MODE_ADMITTED_CALLS.set(toolCallId, (PLAN_MODE_ADMITTED_CALLS.get(toolCallId) ?? 0) + 1);
-	try {
-		return await fn();
-	} finally {
-		const remaining = (PLAN_MODE_ADMITTED_CALLS.get(toolCallId) ?? 1) - 1;
-		if (remaining <= 0) {
-			PLAN_MODE_ADMITTED_CALLS.delete(toolCallId);
-		} else {
-			PLAN_MODE_ADMITTED_CALLS.set(toolCallId, remaining);
-		}
-	}
+export function withPlanModeAdmission<T>(admitted: boolean, fn: () => T): T {
+	return planModeAdmissionStorage.run(admitted, fn);
 }
 
-export function wasAdmittedInPlanMode(toolCallId: string): boolean {
-	return (PLAN_MODE_ADMITTED_CALLS.get(toolCallId) ?? 0) > 0;
+export function wasAdmittedInPlanMode(): boolean {
+	return planModeAdmissionStorage.getStore() === true;
 }
