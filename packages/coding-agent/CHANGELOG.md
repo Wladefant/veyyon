@@ -4,6 +4,7 @@
 
 ### Added
 
+- Expose an `approval_mode` ACP session config option (`ask`, `ask-command`, `auto`, `yolo`) that applies a session-scoped runtime override to `tools.approvalMode` without persisting to disk ([Refs #1439](https://github.com/Wladefant/veyyon/issues/1439)).
 - Run the official Antigravity CLI with a pinned native profile. Veyyon checks for a fresh account receipt and confirms the model before sending a prompt ([Refs #1421](https://github.com/Wladefant/veyyon/issues/1421)).
 - Opt in to Antigravity task roles that pin one native profile and model and return a background job result ([Refs #1421](https://github.com/Wladefant/veyyon/issues/1421)).
 
@@ -11,6 +12,7 @@
 
 - Stop reporting an approval prompt nobody answered as "denied by user", and take the prompt down when its turn stops ([Refs superboard#7713](https://github.com/Wladefant/superboard/issues/7713)).
 - Recheck independent work after a pending Telegram decision read instead of stopping on an unchanged todo list ([Refs #1433](https://github.com/Wladefant/veyyon/issues/1433)).
+- Evaluate ACP client permission gate bypass dynamically per tool call so mid-session changes to `tools.approvalMode` or `/yolo` take effect immediately ([Refs #1439](https://github.com/Wladefant/veyyon/issues/1439)).
 - Allow one provider overflow recovery while routine auto-compaction is paused ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).
 - Identify the task request-budget warning as an automated Veyyon notice ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).
 - Fail native Antigravity turns with no usable reply and report the ACP outcome without printing private protocol details ([Refs #1429](https://github.com/Wladefant/veyyon/issues/1429)).

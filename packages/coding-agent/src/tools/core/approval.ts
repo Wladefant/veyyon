@@ -118,7 +118,7 @@ const DEFAULT_PROMPT_TRUNCATE_CHARS = 2000;
  * is safe to guess. The value is named loudly at startup by
  * {@link validateApprovalPolicySettings}, so this is a fail-closed default, not a silent one.
  */
-function normalizePolicy(value: unknown): ApprovalPolicy | undefined {
+export function normalizeApprovalPolicy(value: unknown): ApprovalPolicy | undefined {
 	if (value === undefined) return undefined;
 	if (typeof value === "string") {
 		const lowered = value.trim().toLowerCase();
@@ -262,7 +262,7 @@ function resolveApprovalInner(
 ): ResolvedApproval {
 	const level = normalizeApprovalMode(mode);
 	const decision = getToolDecision(tool, args);
-	const userPolicy = Object.hasOwn(userConfig, tool.name) ? normalizePolicy(userConfig[tool.name]) : undefined;
+	const userPolicy = Object.hasOwn(userConfig, tool.name) ? normalizeApprovalPolicy(userConfig[tool.name]) : undefined;
 	if (decision.deny) {
 		return {
 			policy: "deny",

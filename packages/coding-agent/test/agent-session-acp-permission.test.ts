@@ -794,3 +794,95 @@ it("setActiveToolsByName normalizes and deduplicates canonical tool names", asyn
 
 	expect(session.getActiveToolNames()).toEqual(["search"]);
 });
+
+// ---------------------------------------------------------------------------
+// 5. Dynamic Gate B bypass evaluation across mid-session approval changes
+// ---------------------------------------------------------------------------
+
+it("mid-session override to yolo skips bridge.requestPermission and override back to ask re-engages it", async () => {
+	const bashTool = makeFakeTool("bash");
+	const bridge = makeBridge({ outcome: "selected", optionId: "allow_once", kind: "allow_once" });
+	const permissionSpy = spyOn(bridge, "requestPermission");
+	session = await createSession([bashTool], bridge);
+
+	await session.setActiveToolsByName(["bash"]);
+	const wrappedBash = session.agent.state.tools.find(t => t.name === "bash");
+	expect(wrappedBash).toBeDefined();
+
+	// Initially default `auto`: Gate B prompts the ACP client.
+	await wrappedBash!.execute("call-1", { command: "echo one" }, undefined, undefined as never, undefined as never);
+	expect(permissionSpy).toHaveBeenCalledTimes(1);
+	expect(bashTool.executeCalls).toBe(1);
+
+	// Mid-session override to `yolo` without re-wrapping tools: Gate B must bypass immediately.
+	session.settings.override("tools.approvalMode", "yolo");
+	await wrappedBash!.execute("call-2", { command: "echo two" }, undefined, undefined as never, undefined as never);
+	expect(permissionSpy).toHaveBeenCalledTimes(1);
+	expect(bashTool.executeCalls).toBe(2);
+
+	// Mid-session override back to `ask` without re-wrapping tools: Gate B must re-engage immediately.
+	session.settings.override("tools.approvalMode", "ask");
+	await wrappedBash!.execute("call-3", { command: "echo three" }, undefined, undefined as never, undefined as never);
+	expect(permissionSpy).toHaveBeenCalledTimes(2);
+	expect(bashTool.executeCalls).toBe(3);
+});
+
+it("starting in yolo and lowering approvalMode mid-session engages bridge.requestPermission", async () => {
+	const bashTool = makeFakeTool("bash");
+	const bridge = makeBridge({ outcome: "selected", optionId: "allow_once", kind: "allow_once" });
+	const permissionSpy = spyOn(bridge, "requestPermission");
+	session = await createSession([bashTool], bridge, { "tools.approvalMode": "yolo" });
+
+	await session.setActiveToolsByName(["bash"]);
+	const wrappedBash = session.agent.state.tools.find(t => t.name === "bash");
+	expect(wrappedBash).toBeDefined();
+
+	// Started in `yolo`: Gate B is bypassed.
+	await wrappedBash!.execute("call-1", { command: "echo one" }, undefined, undefined as never, undefined as never);
+	expect(permissionSpy).toHaveBeenCalledTimes(0);
+	expect(bashTool.executeCalls).toBe(1);
+
+	// Lowered to `ask` mid-session: Gate B must now prompt even though the tool was wrapped under yolo.
+	session.settings.override("tools.approvalMode", "ask");
+	await wrappedBash!.execute("call-2", { command: "echo two" }, undefined, undefined as never, undefined as never);
+	expect(permissionSpy).toHaveBeenCalledTimes(1);
+	expect(bashTool.executeCalls).toBe(2);
+});
+
+it("setApprovalBypass(true/false) toggles Gate B even when tools.approval.bash is prompt, but never on deny", async () => {
+	const bashTool = makeFakeTool("bash");
+	const bridge = makeBridge({ outcome: "selected", optionId: "allow_once", kind: "allow_once" });
+	const permissionSpy = spyOn(bridge, "requestPermission");
+	session = await createSession([bashTool], bridge, {
+		"tools.approvalMode": "yolo",
+		"tools.approval": { bash: "prompt" },
+	});
+
+	await session.setActiveToolsByName(["bash"]);
+	const wrappedBash = session.agent.state.tools.find(t => t.name === "bash");
+	expect(wrappedBash).toBeDefined();
+
+	// Under yolo rung alone, tools.approval.bash: prompt still triggers Gate B.
+	await wrappedBash!.execute("call-1", { command: "echo one" }, undefined, undefined as never, undefined as never);
+	expect(permissionSpy).toHaveBeenCalledTimes(1);
+	expect(bashTool.executeCalls).toBe(1);
+
+	// Full /yolo session bypass lifts per-tool `prompt` on Gate B immediately.
+	session.setApprovalBypass(true);
+	await wrappedBash!.execute("call-2", { command: "echo two" }, undefined, undefined as never, undefined as never);
+	expect(permissionSpy).toHaveBeenCalledTimes(1);
+	expect(bashTool.executeCalls).toBe(2);
+
+	// Disabling bypass re-engages Gate B immediately.
+	session.setApprovalBypass(false);
+	await wrappedBash!.execute("call-3", { command: "echo three" }, undefined, undefined as never, undefined as never);
+	expect(permissionSpy).toHaveBeenCalledTimes(2);
+	expect(bashTool.executeCalls).toBe(3);
+
+	// Explicit deny is never bypassed, even with setApprovalBypass(true).
+	session.settings.override("tools.approval", { bash: "deny" });
+	session.setApprovalBypass(true);
+	await wrappedBash!.execute("call-4", { command: "echo four" }, undefined, undefined as never, undefined as never);
+	expect(permissionSpy).toHaveBeenCalledTimes(3);
+	expect(bashTool.executeCalls).toBe(4);
+});
