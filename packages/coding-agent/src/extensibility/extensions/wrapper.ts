@@ -704,7 +704,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		let executed: ExecutedCall<TParameters, TDetails>;
 		try {
 			executed = {
-				result: await withPlanModeAdmission(toolCallId, admittedInPlanMode, () =>
+				result: await withPlanModeAdmission(admittedInPlanMode, () =>
 					TOOL_EXECUTION_ENTRIES[this.#entry].invoke(
 						this.tool,
 						toolCallId,
