@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Label secret requests in session trees without exposing submitted values ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+
 ## [1.12.5] - 2026-12-03
 
 ### Changed

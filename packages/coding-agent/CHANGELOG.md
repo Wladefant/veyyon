@@ -9,6 +9,8 @@
 
 ### Fixed
 
+- Show MCP reconnect progress and clear stale status when reloading servers ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- Restore clickable agent HUD rows, cancel queued loop submissions on Escape and refresh secrets only for settings with a selector row ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Allow one provider overflow recovery while routine auto-compaction is paused ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).
 - Identify the task request-budget warning as an automated Veyyon notice ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).
 - Give non-isolated child tasks GitHub App command examples for the repository Git fetches from their working directory ([Refs #883](https://github.com/Wladefant/veyyon/issues/883)).
