@@ -105,6 +105,9 @@ export function enabledEvalLanguages(backends: EvalBackendsAllowance): EvalLangu
 	return EVAL_LANGUAGE_ORDER.filter(lang => allowed[lang]);
 }
 
+// Give the backend time to acknowledge the idle abort before the monitor intervenes.
+const EVAL_TIMEOUT_CLEANUP_MS = 30_000;
+
 export const evalCellCommonFields = lazy(() => ({
 	"title?": type("string").describe('short label shown in transcript (e.g. "imports", "load config")'),
 	"timeout?": type("number").describe(describeTimeoutParam("eval", { zeroDisablesNoun: "cell timeout" })),
@@ -494,7 +497,7 @@ export class EvalTool implements AgentTool<typeof evalSchema.value, EvalToolDeta
 		params: typeof evalSchema.value.infer,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<EvalToolDetails, typeof evalSchema.value>,
-		_ctx?: AgentToolContext,
+		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<EvalToolDetails>> {
 		if (this.#proxyExecutor) {
 			return this.#proxyExecutor(params, signal);
@@ -674,7 +677,16 @@ export class EvalTool implements AgentTool<typeof evalSchema.value, EvalToolDeta
 					cell.timeoutMs === 0
 						? undefined
 						: clampTimeout("eval", cell.timeoutMs / 1000, session.settings.get("tools.maxTimeout")) * 1000;
-				const idle = idleTimeoutMs === undefined ? undefined : new IdleTimeout(idleTimeoutMs);
+				const reportDeadline = ctx?.reportWatchdogDeadline;
+				const idle =
+					idleTimeoutMs === undefined
+						? undefined
+						: new IdleTimeout(
+								idleTimeoutMs,
+								reportDeadline
+									? deadline => reportDeadline(deadline === undefined ? undefined : deadline + EVAL_TIMEOUT_CLEANUP_MS)
+									: undefined,
+							);
 				const combinedSignal =
 					signal && idle
 						? AbortSignal.any([signal, idle.signal, sessionAbortController.signal])

@@ -208,7 +208,18 @@ impl Shell {
 		&self,
 		options: ShellRunOptions,
 		on_chunk: Option<Sender<String>>,
+		cancel_token: CancelToken,
+	) -> Result<ShellRunResult> {
+		self.run_with_spawn_registry(options, on_chunk, cancel_token, Arc::new(process::SpawnRegistry::new())).await
+	}
+
+	/// Run with the per-call process registry owned by the native bridge.
+	pub async fn run_with_spawn_registry(
+		&self,
+		options: ShellRunOptions,
+		on_chunk: Option<Sender<String>>,
 		mut cancel_token: CancelToken,
+		spawn_registry: Arc<process::SpawnRegistry>,
 	) -> Result<ShellRunResult> {
 		let run_config = ShellRunConfig {
 			command:       options.command,
@@ -224,6 +235,7 @@ impl Shell {
 			run_config,
 			on_chunk,
 			&mut cancel_token,
+			spawn_registry,
 			#[cfg(windows)]
 			self.windows_runs.clone(),
 		)
@@ -332,10 +344,10 @@ async fn run_shell_session(
 	run_config: ShellRunConfig,
 	on_chunk: Option<Sender<String>>,
 	ct: &mut CancelToken,
+	spawn_registry: Arc<process::SpawnRegistry>,
 	#[cfg(windows)] windows_runs: Arc<WindowsSessionRuns>,
 ) -> Result<ShellRunResult> {
 	let tokio_cancel = CancellationToken::new();
-	let spawn_registry = Arc::new(process::SpawnRegistry::new());
 	let spawn_budget = spawn_budget_for(&run_config);
 	let process_cancel_bridge = tokio::spawn({
 		let tokio_cancel = tokio_cancel.clone();
@@ -2045,16 +2057,16 @@ impl SpawnObserver for process::SpawnRegistry {
 	}
 
 	#[cfg(windows)]
-	fn spawn_windows(&self, command: tokio::process::Command) -> io::Result<tokio::process::Child> {
-		spawn_owned_windows(self, None, command)
+	fn spawn_windows(&self, command: tokio::process::Command, background: bool) -> io::Result<tokio::process::Child> {
+		spawn_owned_windows(self, None, command, background)
 	}
 
-	fn on_spawn(&self, pid: i32, pgid: Option<i32>) {
+	fn on_spawn(&self, pid: i32, pgid: Option<i32>, background: bool) {
 		cpu_budget::lower_spawn_priority(pid);
 		#[cfg(windows)]
-		let _ = pgid; // Already pinned on the blocking pool, before resume.
+		let _ = (pgid, background); // Already pinned on the blocking pool, before resume.
 		#[cfg(not(windows))]
-		self.record(pgid, process::Process::from_pid(pid));
+		self.record(pgid, process::Process::from_pid(pid), background);
 	}
 }
 
@@ -2075,16 +2087,16 @@ impl SpawnObserver for RunSpawnObserver {
 	}
 
 	#[cfg(windows)]
-	fn spawn_windows(&self, command: tokio::process::Command) -> io::Result<tokio::process::Child> {
-		spawn_owned_windows(&self.registry, self.budget.as_deref(), command)
+	fn spawn_windows(&self, command: tokio::process::Command, background: bool) -> io::Result<tokio::process::Child> {
+		spawn_owned_windows(&self.registry, self.budget.as_deref(), command, background)
 	}
 
-	fn on_spawn(&self, pid: i32, pgid: Option<i32>) {
+	fn on_spawn(&self, pid: i32, pgid: Option<i32>, background: bool) {
 		#[cfg(not(windows))]
 		if let Some(budget) = &self.budget {
 			budget.adopt(pid);
 		}
-		SpawnObserver::on_spawn(&*self.registry, pid, pgid);
+		SpawnObserver::on_spawn(&*self.registry, pid, pgid, background);
 	}
 }
 
@@ -2093,6 +2105,7 @@ fn spawn_owned_windows(
 	registry: &process::SpawnRegistry,
 	budget: Option<&BudgetGroup>,
 	command: tokio::process::Command,
+	background: bool,
 ) -> io::Result<tokio::process::Child> {
 	registry.windows_job.spawn(command, |pid| {
 		if let Ok(pid) = i32::try_from(pid) {
@@ -2100,7 +2113,7 @@ fn spawn_owned_windows(
 				budget.adopt(pid);
 			}
 			// The Child keeps this PID pinned while we open our own handle.
-			registry.record(None, process::Process::from_pid(pid));
+			registry.record(None, process::Process::from_pid(pid), background);
 		}
 	})
 }

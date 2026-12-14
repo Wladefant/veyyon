@@ -24,6 +24,7 @@ use veyyon_shell::{
 		CancelToken as CoreCancelToken,
 	},
 	execute_shell as core_execute_shell, minimizer,
+	process::SpawnRegistry,
 };
 
 use crate::{napi_error::to_napi, task};
@@ -112,6 +113,8 @@ pub struct ShellRunOptions<'env> {
 	/// this run spawns is adopted into it, so the kernel quota in its
 	/// `cpu.max` bounds the whole command tree. Unset means uncapped.
 	pub cpu_budget_id: Option<String>,
+	/// Call identity for the read-only liveness probe.
+	pub watchdog_id:   Option<u32>,
 }
 
 /// Options for executing a shell command via brush-core.
@@ -227,23 +230,42 @@ const POST_COMPLETION_DRAIN_DEADLINE: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 struct ActiveRunRegistry {
-	runs:    parking_lot::Mutex<HashMap<u64, CoreAbortToken>>,
+	runs:    parking_lot::Mutex<HashMap<u64, ActiveRun>>,
 	next_id: AtomicU64,
 }
 
+struct ActiveRun {
+	abort_token: CoreAbortToken,
+	watchdog:    Option<(u32, Arc<SpawnRegistry>)>,
+}
+
 impl ActiveRunRegistry {
-	fn register(self: &Arc<Self>, cancel_token: &mut CoreCancelToken) -> ActiveRunGuard {
+	fn register(
+		self: &Arc<Self>,
+		cancel_token: &mut CoreCancelToken,
+		watchdog_id: Option<u32>,
+	) -> ActiveRunGuard {
 		let abort_token = cancel_token.emplace_abort_token();
 		let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-		self.runs.lock().insert(id, abort_token);
-		ActiveRunGuard { registry: Arc::clone(self), id }
+		let processes = Arc::new(SpawnRegistry::new());
+		let watchdog = watchdog_id.map(|id| (id, processes.clone()));
+		self.runs.lock().insert(id, ActiveRun { abort_token, watchdog });
+		ActiveRunGuard { registry: Arc::clone(self), id, processes }
 	}
 
 	fn abort_all(&self, reason: CoreAbortReason) {
-		let tokens: Vec<CoreAbortToken> = self.runs.lock().values().cloned().collect();
+		let tokens: Vec<_> = self.runs.lock().values().map(|run| run.abort_token.clone()).collect();
 		for token in tokens {
 			token.abort(reason);
 		}
+	}
+
+	fn has_live_process(&self, watchdog_id: u32) -> bool {
+		let processes = self.runs.lock().values().find_map(|run| {
+			let (id, processes) = run.watchdog.as_ref()?;
+			(*id == watchdog_id).then(|| processes.clone())
+		});
+		processes.is_some_and(|processes| processes.has_live_foreground_process())
 	}
 
 	#[cfg(test)]
@@ -255,6 +277,15 @@ impl ActiveRunRegistry {
 struct ActiveRunGuard {
 	registry: Arc<ActiveRunRegistry>,
 	id:       u64,
+	processes: Arc<SpawnRegistry>,
+}
+
+impl ActiveRunGuard {
+	fn stop_reporting_liveness(&self) {
+		if let Some(run) = self.registry.runs.lock().get_mut(&self.id) {
+			run.watchdog = None;
+		}
+	}
 }
 
 impl Drop for ActiveRunGuard {
@@ -279,12 +310,12 @@ impl Shell {
 		chunk_tx: Option<flume::Sender<String>>,
 		drain: Option<ChunkDrain>,
 	) -> Result<ShellRunResult> {
-		let _run_guard = run_guard;
 		let result = inner
-			.run(run_options, chunk_tx, core_cancel.clone())
+			.run_with_spawn_registry(run_options, chunk_tx, core_cancel.clone(), run_guard.processes.clone())
 			.await
 			.map(Into::into)
 			.map_err(to_napi);
+		run_guard.stop_reporting_liveness();
 		await_chunk_drain(drain, &core_cancel, result).await
 	}
 }
@@ -317,7 +348,7 @@ impl Shell {
 	) -> Result<PromiseRaw<'env, ShellRunResult>> {
 		let cancel_token = task::CancelToken::new(options.timeout_ms, options.signal);
 		let mut core_cancel = cancel_token.into_core();
-		let run_guard = self.active_runs.register(&mut core_cancel);
+		let run_guard = self.active_runs.register(&mut core_cancel, options.watchdog_id);
 		let inner = Arc::clone(&self.inner);
 		let run_options = CoreShellRunOptions {
 			command:       options.command,
@@ -330,6 +361,12 @@ impl Shell {
 			let (chunk_tx, drain) = bridge_chunks(on_chunk);
 			Self::run_with_bridge(inner, run_guard, run_options, core_cancel, chunk_tx, drain).await
 		})
+	}
+
+	/// Whether this active call still owns a live, pinned foreground child.
+	#[napi]
+	pub fn has_live_run_process(&self, watchdog_id: u32) -> bool {
+		self.active_runs.has_live_process(watchdog_id)
 	}
 
 	/// Abort all running commands for this shell session.
@@ -1131,7 +1168,7 @@ mod tests {
 	async fn shell_abort_without_signal_settles_stalled_drain_during_active_core() {
 		let shell = Shell::new(None);
 		let mut core_cancel = CancelToken::default();
-		let run_guard = shell.active_runs.register(&mut core_cancel);
+		let run_guard = shell.active_runs.register(&mut core_cancel, None);
 		let (tx, rx) = flume::bounded::<String>(4);
 		let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
 		let started_tx = std::sync::Arc::new(parking_lot::Mutex::new(Some(started_tx)));
@@ -1187,7 +1224,7 @@ mod tests {
 	async fn shell_abort_without_signal_settles_stalled_drain_after_core_completion() {
 		let shell = Shell::new(None);
 		let mut core_cancel = CancelToken::default();
-		let run_guard = shell.active_runs.register(&mut core_cancel);
+		let run_guard = shell.active_runs.register(&mut core_cancel, None);
 		let (tx, rx) = flume::bounded::<String>(4);
 		let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
 		let started_tx = std::sync::Arc::new(parking_lot::Mutex::new(Some(started_tx)));
@@ -1256,7 +1293,7 @@ mod tests {
 	async fn drain_stalled_forward_after_success_with_default_none_options_retains_result() {
 		let shell = Shell::new(None);
 		let mut core_cancel = CancelToken::default();
-		let run_guard = shell.active_runs.register(&mut core_cancel);
+		let run_guard = shell.active_runs.register(&mut core_cancel, None);
 		let (tx, rx) = flume::bounded::<String>(4);
 		let callback_resource = std::sync::Arc::new(());
 		let callback_weak = std::sync::Arc::downgrade(&callback_resource);

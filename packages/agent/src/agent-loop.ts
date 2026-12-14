@@ -1462,6 +1462,10 @@ async function buildProviderTurn(
 	};
 }
 
+function codexFirstEventBudgetMs(options: Pick<SimpleStreamOptions, "streamFirstEventTimeoutMs">): number {
+	return options.streamFirstEventTimeoutMs || getOpenAIStreamFirstEventTimeoutMs() || 300_000;
+}
+
 /**
  * The options one provider call goes out with. Each per-call value is resolved once per call, so a mid-run reasoning
  * change, priority scope, credential rotation or session move reaches the next call instead of the run finishing on
@@ -1482,10 +1486,7 @@ async function resolveTurnOptions(
 	const serviceTier = config.getServiceTier ? config.getServiceTier(model) : config.serviceTier;
 	const inbandSignal = turn.inband?.abort.signal;
 	const providerSignal = signal && inbandSignal ? AbortSignal.any([signal, inbandSignal]) : (signal ?? inbandSignal);
-	const credentialBudgetMs =
-		model.api === "openai-codex-responses"
-			? config.streamFirstEventTimeoutMs || getOpenAIStreamFirstEventTimeoutMs() || 300_000
-			: undefined;
+	const credentialBudgetMs = model.api === "openai-codex-responses" ? codexFirstEventBudgetMs(config) : undefined;
 	const credentialDeadline =
 		credentialBudgetMs === undefined ? undefined : scopedTimeoutSignal(credentialBudgetMs, providerSignal);
 	let requestApiKey: SimpleStreamOptions["apiKey"];
@@ -1570,7 +1571,26 @@ async function openTurnResponse(
 		}
 		state.activeTelegramTraces = [];
 	}
-	const response = await (run.streamFn ?? streamSimple)(model, turn.llmContext, options);
+	const streamFn = run.streamFn ?? streamSimple;
+	let response: AssistantMessageEventStream;
+	if (model.api === "openai-codex-responses") {
+		const budgetMs = codexFirstEventBudgetMs(options);
+		const opening = scopedTimeoutSignal(budgetMs, options.signal);
+		try {
+			response = await untilAborted(opening.signal, async () =>
+				streamFn(model, turn.llmContext, { ...options, signal: opening.signal }),
+			);
+		} catch (error) {
+			if (opening.signal.aborted && !options.signal?.aborted) {
+				throw new AIError.StreamTimeoutError(`OpenAI Codex timed out after ${budgetMs} ms opening the stream`);
+			}
+			throw error;
+		} finally {
+			opening.cancel();
+		}
+	} else {
+		response = await streamFn(model, turn.llmContext, options);
+	}
 	const inband = turn.inband;
 	if (!inband) return response;
 	// When the model starts fabricating tool results, the abort callback cancels the provider, unless
@@ -2756,13 +2776,28 @@ class ToolBatch {
 			// measures the tool body alone and `queuedMs` (start − dispatch) captures the scheduling wait.
 			if (this.#instrumentation !== "off") record.startedAt = Date.now();
 			record.entered = true;
-			const raw = await tool.execute(
-				toolCall.id,
-				args.execution,
-				record.signal,
-				partialResult => this.#pushUpdate(record, args.display, partialResult),
-				toolContext,
-			);
+			let watchdogDeadline: number | undefined;
+			let executing = true;
+			const reportWatchdogDeadline = (deadlineMs: number | undefined) => {
+				if (!executing || this.#stream.done || (deadlineMs !== undefined && record.signal.aborted)) return false;
+				if (deadlineMs === watchdogDeadline) return true;
+				watchdogDeadline = deadlineMs;
+				this.#stream.push({ type: "tool_execution_watchdog", toolCallId: toolCall.id, deadlineMs });
+				return true;
+			};
+			let raw: unknown;
+			try {
+				raw = await tool.execute(
+					toolCall.id,
+					args.execution,
+					record.signal,
+					partialResult => this.#pushUpdate(record, args.display, partialResult),
+					{ ...toolContext, reportWatchdogDeadline },
+				);
+			} finally {
+				reportWatchdogDeadline(undefined);
+				executing = false;
+			}
 			outcome.completed = true;
 			const coerced = coerceToolResult(raw);
 			outcome.result = coerced.result;
