@@ -87,8 +87,9 @@ export const AUTONOMY_LABEL: Record<AutonomyLevel, string> = {
 };
 
 /**
- * Concise description for each rung, shared by ACP `approval_mode` config
- * options and other surfaces that explain what a rung allows and stops for.
+ * Concise description for each rung, shared by `tools.approvalMode` settings UI
+ * options, ACP `approval_mode` config options, and other surfaces that explain
+ * what a rung allows and stops for.
  */
 export const AUTONOMY_DESCRIPTION: Record<AutonomyLevel, string> = {
 	plan: "Read-only planning: reads run, writes ask only inside an active plan-mode session, execution is blocked.",
