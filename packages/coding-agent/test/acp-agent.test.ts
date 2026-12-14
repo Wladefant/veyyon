@@ -14,6 +14,8 @@ import {
 	ndJsonStream,
 	type PromptRequest,
 	type PromptResponse,
+	type RequestPermissionRequest,
+	type RequestPermissionResponse,
 	type SessionNotification,
 } from "@agentclientprotocol/sdk";
 import {
@@ -24,15 +26,19 @@ import {
 	zResumeSessionResponse,
 	zSessionNotification,
 } from "@agentclientprotocol/sdk/dist/schema/zod.gen.js";
-import type { AgentMessage } from "@veyyon/agent-core";
+import { Agent, type AgentMessage, type AgentTool, type AgentToolContext } from "@veyyon/agent-core";
 import type { Model } from "@veyyon/ai";
+import { AuthStorage } from "@veyyon/ai/auth-storage";
+import { AssistantMessageEventStream } from "@veyyon/ai/utils/event-stream";
 import { buildModel } from "@veyyon/catalog/build";
 import { Effort } from "@veyyon/catalog/effort";
 import { emptyUsage, getBundledModel } from "@veyyon/catalog/models";
+import { ModelRegistry } from "@veyyon/coding-agent/config/model-registry";
 // One owner for how `/fast` names the state it changes, so this suite cannot drift
 // from the command the way it did when the wording became "priority tier".
 import { PRIORITY_TIER_COMMAND_LABEL } from "@veyyon/coding-agent/config/service-tier";
-import { Settings } from "@veyyon/coding-agent/config/settings";
+import { type SettingPath, Settings } from "@veyyon/coding-agent/config/settings";
+import { ExtensionToolWrapper } from "@veyyon/coding-agent/extensibility/extensions/wrapper";
 import { resolveLocalUrlToPath } from "@veyyon/coding-agent/internal-urls";
 import { MCPManager } from "@veyyon/coding-agent/mcp/manager";
 import type { RuntimeMCPConfig } from "@veyyon/coding-agent/mcp/runtime-config";
@@ -43,14 +49,15 @@ import {
 } from "@veyyon/coding-agent/modes/acp/acp-agent";
 import { createAcpConnection } from "@veyyon/coding-agent/modes/acp/acp-mode";
 import type { PlanModeState } from "@veyyon/coding-agent/plan-mode/state";
-import type { AgentSession } from "@veyyon/coding-agent/session/agent-session";
+import { createAgentSession } from "@veyyon/coding-agent/sdk";
+import { AgentSession } from "@veyyon/coding-agent/session/agent-session";
 import type { AgentSessionEvent } from "@veyyon/coding-agent/session/agent-session-types";
 import {
 	BACKGROUND_LIMIT_STOP_REASON,
 	type BackgroundHandoff,
 	BackgroundSessions,
 } from "@veyyon/coding-agent/session/background-sessions";
-import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@veyyon/coding-agent/session/messages";
+import { convertToLlm, SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@veyyon/coding-agent/session/messages";
 import { DEFAULT_STT_MODEL_KEY, STT_MODEL_OPTIONS } from "@veyyon/coding-agent/speech/stt/models";
 import {
 	DEFAULT_TTS_LOCAL_MODEL_KEY,
@@ -60,11 +67,14 @@ import {
 } from "@veyyon/coding-agent/speech/tts/models";
 import { CONFIGURED_THINKING_LEVELS, configuredThinkingLevelsForModel } from "@veyyon/coding-agent/thinking";
 import type { TodoPhase } from "@veyyon/coding-agent/tools/agent/todo";
+import { AUTONOMY_DESCRIPTION, AUTONOMY_LABEL } from "@veyyon/coding-agent/tools/core/approval-modes";
+import { bashApprovalDecision } from "@veyyon/coding-agent/tools/shell/bash";
 import { coldFieldsOf } from "@veyyon/kernel/session/session-cold-payloads";
 import type { SessionEntry } from "@veyyon/kernel/session/session-entries";
 import { STREAM_LOAD_THRESHOLD_BYTES } from "@veyyon/kernel/session/session-loader";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
-import { setAgentDir } from "@veyyon/utils";
+import { setAgentDir, TempDir } from "@veyyon/utils";
+import { type } from "arktype";
 import type { z } from "zod/v4";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
@@ -4532,5 +4542,526 @@ describe("ACP background conversations", () => {
 			harness.agent.extMethod("_veyyon/sessions/background/cancel", { sessionId: "no-such-session" }),
 		).rejects.toThrow("No background conversation no-such-session");
 		harness.abortController.abort();
+	});
+});
+
+describe("ACP approval_mode config option", () => {
+	interface RealApprovalHarness {
+		agent: AcpAgent;
+		agentDir: string;
+		cwdA: string;
+		updates: SessionNotification[];
+		permissionRequests: RequestPermissionRequest[];
+		sessions: AgentSession[];
+		rawBashTools: Map<string, { executeCalls: number }>;
+		abortController: AbortController;
+		runActiveBash(sessionId: string, command: string): Promise<void>;
+	}
+
+	async function createRealApprovalHarness(
+		options: {
+			settingsOverrides?: Partial<Record<SettingPath, unknown>>;
+			autoApprove?: boolean;
+			persistSettings?: boolean;
+		} = {},
+	): Promise<RealApprovalHarness> {
+		const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "veyyon-acp-approval-test-"));
+		cleanupRoots.push(root);
+		const agentDir = path.join(root, "agent");
+		const cwdA = path.join(root, "cwd-a");
+		await fs.promises.mkdir(agentDir, { recursive: true });
+		await fs.promises.mkdir(cwdA, { recursive: true });
+		setAgentDir(agentDir);
+		const baseSettings = options.persistSettings
+			? await Settings.init({ agentDir, cwd: cwdA })
+			: await Settings.init({ agentDir, inMemory: true });
+		if (options.settingsOverrides) {
+			for (const [key, value] of Object.entries(options.settingsOverrides)) {
+				baseSettings.override(key as SettingPath, value as never);
+			}
+		}
+
+		const updates: SessionNotification[] = [];
+		const permissionRequests: RequestPermissionRequest[] = [];
+		const sessions: AgentSession[] = [];
+		const rawBashTools = new Map<string, { executeCalls: number }>();
+		const abortController = new AbortController();
+
+		const connection = {
+			sessionUpdate: async (notification: SessionNotification) => {
+				updates.push(notification);
+			},
+			requestPermission: async (req: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
+				permissionRequests.push(req);
+				return { outcome: { outcome: "selected", optionId: "allow_once" } };
+			},
+			signal: abortController.signal,
+			closed: Promise.withResolvers<void>().promise,
+		} as unknown as AgentSideConnection;
+
+		const createSession = async (cwd: string): Promise<AgentSession> => {
+			const sessionSettings = options.persistSettings
+				? await baseSettings.cloneForCwd(cwd)
+				: Settings.isolated(options.settingsOverrides);
+			const sessionManager = SessionManager.create(cwd);
+			const rawBash: AgentTool & { executeCalls: number } = {
+				name: "bash",
+				label: "bash",
+				description: "Fake bash tool with real approval classification",
+				parameters: type({ command: "string" }),
+				approval: (args: unknown) => bashApprovalDecision(args, [], cwd),
+				executeCalls: 0,
+				async execute() {
+					rawBash.executeCalls++;
+					return { content: [{ type: "text" as const, text: "ok" }] };
+				},
+			};
+			const wrappedBash = new ExtensionToolWrapper(rawBash);
+			const agent = new Agent({
+				getApiKey: () => "test-key",
+				initialState: {
+					model: TEST_MODELS[0],
+					systemPrompt: ["Test"],
+					tools: [wrappedBash],
+					messages: [],
+				},
+				convertToLlm,
+				streamFn: () => new AssistantMessageEventStream(),
+			});
+			const session = new AgentSession({
+				agent,
+				sessionManager,
+				settings: sessionSettings,
+				modelRegistry: {
+					getAvailable: () => TEST_MODELS,
+					getAll: () => TEST_MODELS,
+					getApiKey: async () => "test-key",
+				} as never,
+				toolRegistry: new Map([[wrappedBash.name, wrappedBash]]),
+				autoApprove: options.autoApprove,
+			});
+			sessions.push(session);
+			rawBashTools.set(session.sessionId, rawBash);
+			return session;
+		};
+
+		const agent = new AcpAgent(connection, createSession);
+		await agent.initialize({
+			protocolVersion: 1,
+			clientCapabilities: {},
+		} as Parameters<typeof agent.initialize>[0]);
+
+		return {
+			agent,
+			agentDir,
+			cwdA,
+			updates,
+			permissionRequests,
+			sessions,
+			rawBashTools,
+			abortController,
+			async runActiveBash(sessionId: string, command: string): Promise<void> {
+				const session = sessions.find(candidate => candidate.sessionId === sessionId);
+				if (!session) throw new Error(`Session not found: ${sessionId}`);
+				const activeBash = session.agent.state.tools.find(tool => tool.name === "bash");
+				if (!activeBash) throw new Error("Active bash tool not found");
+				const ctx = {
+					sessionManager: session.sessionManager,
+					settings: session.settings,
+					hasUI: false,
+					autoApprove: options.autoApprove ?? false,
+					planModeActive: session.getPlanModeState()?.enabled === true,
+					bypassAllApprovals: session.isApprovalBypassed(),
+					sessionApprovals: session.sessionToolApprovals(),
+				} as unknown as AgentToolContext;
+				await activeBash.execute(
+					`call-${crypto.randomUUID()}`,
+					{ command },
+					undefined,
+					undefined as never,
+					ctx as never,
+				);
+			},
+		};
+	}
+
+	it("advertises approval_mode on newSession with canonical labels and effective currentValue", async () => {
+		const harness = await createRealApprovalHarness();
+		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		expectAcpStructure(zNewSessionResponse, created);
+
+		const approvalOption = created.configOptions?.find(option => option.id === "approval_mode") as
+			| {
+					id: string;
+					type: string;
+					currentValue: string;
+					options: Array<{ value: string; name: string; description?: string }>;
+			  }
+			| undefined;
+		expect(approvalOption).toBeDefined();
+		expect(approvalOption?.type).toBe("select");
+		expect(approvalOption?.currentValue).toBe("auto");
+		expect(approvalOption?.options).toEqual([
+			{ value: "ask", name: AUTONOMY_LABEL.ask, description: AUTONOMY_DESCRIPTION.ask },
+			{
+				value: "ask-command",
+				name: AUTONOMY_LABEL["ask-command"],
+				description: AUTONOMY_DESCRIPTION["ask-command"],
+			},
+			{ value: "auto", name: AUTONOMY_LABEL.auto, description: AUTONOMY_DESCRIPTION.auto },
+			{ value: "yolo", name: AUTONOMY_LABEL.yolo, description: AUTONOMY_DESCRIPTION.yolo },
+		]);
+
+		harness.abortController.abort();
+		await setImmediate();
+
+		// CLI --yolo / autoApprove surfaces currentValue === "yolo" even when stored mode is lower.
+		const yoloHarness = await createRealApprovalHarness({
+			autoApprove: true,
+			settingsOverrides: { "tools.approvalMode": "ask" },
+		});
+		const yoloCreated = await yoloHarness.agent.newSession({ cwd: yoloHarness.cwdA, mcpServers: [] });
+		expectAcpStructure(zNewSessionResponse, yoloCreated);
+		const yoloOption = yoloCreated.configOptions?.find(option => option.id === "approval_mode") as
+			| { currentValue?: string }
+			| undefined;
+		expect(yoloOption?.currentValue).toBe("yolo");
+
+		yoloHarness.abortController.abort();
+		await setImmediate();
+	});
+
+	it("setSessionConfigOption(approval_mode, yolo) is session-scoped, non-persisted, emits config_option_update, and suppresses Gate A & Gate B", async () => {
+		const harness = await createRealApprovalHarness({ persistSettings: true });
+		const first = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		const second = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+
+		// Before switching, default `auto` prompts Gate B for bash.
+		await harness.runActiveBash(first.sessionId, "echo before");
+		expect(harness.permissionRequests).toHaveLength(1);
+		expect(harness.rawBashTools.get(first.sessionId)?.executeCalls).toBe(1);
+
+		const updatesBefore = harness.updates.length;
+		const response = await harness.agent.setSessionConfigOption({
+			sessionId: first.sessionId,
+			configId: "approval_mode",
+			value: "yolo",
+		});
+
+		const updatedOption = response.configOptions.find(option => option.id === "approval_mode") as
+			| { currentValue?: string }
+			| undefined;
+		expect(updatedOption?.currentValue).toBe("yolo");
+
+		const configUpdates = harness.updates
+			.slice(updatesBefore)
+			.filter(
+				notification =>
+					notification.sessionId === first.sessionId &&
+					notification.update.sessionUpdate === "config_option_update",
+			);
+		expect(configUpdates).toHaveLength(1);
+		expectAcpNotifications(configUpdates);
+		const emittedUpdate = configUpdates[0]?.update;
+		if (emittedUpdate?.sessionUpdate !== "config_option_update") {
+			throw new Error("expected config_option_update");
+		}
+		const emittedOption = emittedUpdate.configOptions.find(option => option.id === "approval_mode") as
+			| { currentValue?: string }
+			| undefined;
+		expect(emittedOption?.currentValue).toBe("yolo");
+
+		// Runtime-only and non-persisted: flushing settings must not write config.yml.
+		const firstSession = harness.sessions.find(session => session.sessionId === first.sessionId)!;
+		const secondSession = harness.sessions.find(session => session.sessionId === second.sessionId)!;
+		expect(firstSession.settings.getSource("tools.approvalMode")).toBe("runtime");
+		expect(secondSession.settings.get("tools.approvalMode")).toBe("auto");
+		expect(secondSession.settings.getSource("tools.approvalMode")).toBe("default");
+		await firstSession.settings.flush();
+		const configPath = path.join(harness.agentDir, "config.yml");
+		expect(fs.existsSync(configPath)).toBe(false);
+
+		// Gate A and Gate B are both suppressed for session 1 under yolo.
+		await harness.runActiveBash(first.sessionId, "echo under-yolo");
+		expect(harness.permissionRequests).toHaveLength(1);
+		expect(harness.rawBashTools.get(first.sessionId)?.executeCalls).toBe(2);
+
+		// Sibling session 2 is unaffected and still prompts Gate B.
+		await harness.runActiveBash(second.sessionId, "echo sibling");
+		expect(harness.permissionRequests).toHaveLength(2);
+		expect(harness.rawBashTools.get(second.sessionId)?.executeCalls).toBe(1);
+
+		// Switching session 1 down to `ask` re-engages both Gate B and Gate A (headless `ask` refuses).
+		await harness.agent.setSessionConfigOption({
+			sessionId: first.sessionId,
+			configId: "approval_mode",
+			value: "ask",
+		});
+		await expect(harness.runActiveBash(first.sessionId, "echo under-ask")).rejects.toThrow(/requires approval/i);
+		expect(harness.permissionRequests).toHaveLength(3);
+		expect(harness.rawBashTools.get(first.sessionId)?.executeCalls).toBe(2);
+
+		harness.abortController.abort();
+		await setImmediate();
+	});
+
+	it("rejects invalid and non-string approval_mode values loudly without mutating session settings", async () => {
+		const harness = await createRealApprovalHarness();
+		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		const session = harness.sessions.find(candidate => candidate.sessionId === created.sessionId)!;
+
+		for (const invalid of ["plan", "always-ask", "write", "auto-edit", "YOLO", "", "bogus"]) {
+			await expect(
+				harness.agent.setSessionConfigOption({
+					sessionId: created.sessionId,
+					configId: "approval_mode",
+					value: invalid,
+				}),
+			).rejects.toThrow(/Unsupported ACP approval_mode/);
+		}
+
+		await expect(
+			harness.agent.setSessionConfigOption({
+				sessionId: created.sessionId,
+				configId: "approval_mode",
+				value: true as unknown as string,
+			}),
+		).rejects.toThrow(/Unsupported boolean ACP config option/);
+
+		for (const nonString of [123, null, undefined, {}]) {
+			await expect(
+				harness.agent.setSessionConfigOption({
+					sessionId: created.sessionId,
+					configId: "approval_mode",
+					value: nonString as unknown as string,
+				}),
+			).rejects.toThrow(/expected string/);
+		}
+
+		expect(session.settings.get("tools.approvalMode")).toBe("auto");
+		expect(session.settings.getSource("tools.approvalMode")).toBe("default");
+
+		harness.abortController.abort();
+		await setImmediate();
+	});
+
+	it("preserves tools.approval.<tool>: deny and critical bash guards under approval_mode yolo", async () => {
+		const denyHarness = await createRealApprovalHarness({
+			settingsOverrides: { "tools.approval": { bash: "deny" } },
+		});
+		const denySession = await denyHarness.agent.newSession({ cwd: denyHarness.cwdA, mcpServers: [] });
+		await denyHarness.agent.setSessionConfigOption({
+			sessionId: denySession.sessionId,
+			configId: "approval_mode",
+			value: "yolo",
+		});
+
+		await expect(denyHarness.runActiveBash(denySession.sessionId, "echo blocked")).rejects.toThrow(
+			/blocked by user policy/i,
+		);
+		expect(denyHarness.rawBashTools.get(denySession.sessionId)?.executeCalls).toBe(0);
+		denyHarness.abortController.abort();
+		await setImmediate();
+
+		const criticalHarness = await createRealApprovalHarness();
+		const criticalSession = await criticalHarness.agent.newSession({ cwd: criticalHarness.cwdA, mcpServers: [] });
+		await criticalHarness.agent.setSessionConfigOption({
+			sessionId: criticalSession.sessionId,
+			configId: "approval_mode",
+			value: "yolo",
+		});
+
+		// Critical destructive command still stops at Gate A even under yolo.
+		await expect(criticalHarness.runActiveBash(criticalSession.sessionId, "mkfs.ext4 /dev/sda1")).rejects.toThrow(
+			/requires approval/i,
+		);
+		// Hard-denied recursive delete also stops without executing.
+		await expect(criticalHarness.runActiveBash(criticalSession.sessionId, "rm -rf /")).rejects.toThrow();
+		expect(criticalHarness.rawBashTools.get(criticalSession.sessionId)?.executeCalls).toBe(0);
+
+		criticalHarness.abortController.abort();
+		await setImmediate();
+	});
+
+	it("keeps Gate B engaged and blocks bash at Gate A when plan mode is active even after setting approval_mode yolo", async () => {
+		const harness = await createRealApprovalHarness({
+			settingsOverrides: { "plan.enabled": true },
+		});
+		try {
+			const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+			await harness.agent.setSessionMode({ sessionId: created.sessionId, modeId: "plan" });
+			await harness.agent.setSessionConfigOption({
+				sessionId: created.sessionId,
+				configId: "approval_mode",
+				value: "yolo",
+			});
+
+			await expect(harness.runActiveBash(created.sessionId, "echo should-not-run")).rejects.toThrow(
+				/Plan mode: mutating tools are blocked/i,
+			);
+			expect(harness.permissionRequests).toHaveLength(1);
+			expect(harness.rawBashTools.get(created.sessionId)?.executeCalls).toBe(0);
+		} finally {
+			harness.abortController.abort();
+			await setImmediate();
+			await Promise.all(harness.sessions.map(session => session.dispose()));
+		}
+	});
+
+	it("wires live planModeActive from createAgentSession into Gate A when ACP enters plan mode and sets approval_mode yolo", async () => {
+		const root = await TempDir.create("veyyon-acp-plan-sdk-test-");
+		const agentDir = root.join("agent");
+		const cwd = root.join("cwd");
+		await fs.promises.mkdir(agentDir, { recursive: true });
+		await fs.promises.mkdir(cwd, { recursive: true });
+		const authStorage = await AuthStorage.create(root.join("auth.db"));
+		authStorage.setRuntimeApiKey(TEST_MODELS[0].provider, "test-key");
+		const sdkPermissionRequests: RequestPermissionRequest[] = [];
+		const sdkAbortController = new AbortController();
+		let sdkSession: AgentSession | undefined;
+		let sdkSessionId: string | undefined;
+		const connection = {
+			sessionUpdate: async () => {},
+			requestPermission: async (req: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
+				sdkPermissionRequests.push(req);
+				return { outcome: { outcome: "selected", optionId: "allow_once" } };
+			},
+			signal: sdkAbortController.signal,
+			closed: Promise.withResolvers<void>().promise,
+		} as unknown as AgentSideConnection;
+		const sdkAgent = new AcpAgent(connection, async sessionCwd => {
+			const { session } = await createAgentSession({
+				cwd: sessionCwd,
+				agentDir,
+				authStorage,
+				sessionManager: SessionManager.inMemory(sessionCwd),
+				settings: Settings.isolated({ "plan.enabled": true }),
+				modelRegistry: new ModelRegistry(authStorage, root.join("models.yml")),
+				model: TEST_MODELS[0],
+				toolNames: ["bash"],
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+			});
+			sdkSession = session;
+			return session;
+		});
+		try {
+			await sdkAgent.initialize({
+				protocolVersion: 1,
+				clientCapabilities: {},
+			} as Parameters<typeof sdkAgent.initialize>[0]);
+
+			const sdkCreated = await sdkAgent.newSession({ cwd, mcpServers: [] });
+			sdkSessionId = sdkCreated.sessionId;
+			await sdkAgent.setSessionMode({ sessionId: sdkCreated.sessionId, modeId: "plan" });
+			await sdkAgent.setSessionConfigOption({
+				sessionId: sdkCreated.sessionId,
+				configId: "approval_mode",
+				value: "yolo",
+			});
+
+			const activeBash = sdkSession?.agent.state.tools.find(tool => tool.name === "bash");
+			expect(activeBash).toBeDefined();
+			await expect(
+				activeBash!.execute(
+					"call-plan-sdk",
+					{ command: "echo blocked-via-sdk" },
+					undefined,
+					undefined as never,
+					undefined as never,
+				),
+			).rejects.toThrow(/Plan mode: mutating tools are blocked/i);
+			expect(sdkPermissionRequests).toHaveLength(1);
+		} finally {
+			if (sdkSessionId) {
+				await sdkAgent.closeSession({ sessionId: sdkSessionId });
+			}
+			sdkAbortController.abort();
+			await setImmediate();
+			await sdkSession?.dispose();
+			authStorage.close();
+			await root.remove();
+		}
+	}, 15_000);
+
+	it("reports yolo while /yolo on bypass is active and clears bypass when lowering approval_mode via ACP", async () => {
+		const harness = await createRealApprovalHarness();
+		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		const session = harness.sessions.find(candidate => candidate.sessionId === created.sessionId)!;
+
+		const updatesBeforeYolo = harness.updates.length;
+		await harness.agent.prompt({
+			sessionId: created.sessionId,
+			prompt: [{ type: "text", text: "/yolo on" }],
+		});
+		expect(session.isApprovalBypassed()).toBe(true);
+
+		const yoloConfigUpdates = harness.updates
+			.slice(updatesBeforeYolo)
+			.filter(
+				notification =>
+					notification.sessionId === created.sessionId &&
+					notification.update.sessionUpdate === "config_option_update",
+			);
+		expect(yoloConfigUpdates.length).toBeGreaterThanOrEqual(1);
+		const lastYoloUpdate = yoloConfigUpdates.at(-1)?.update;
+		if (lastYoloUpdate?.sessionUpdate !== "config_option_update") {
+			throw new Error("expected config_option_update after /yolo on");
+		}
+		const yoloApprovalOption = lastYoloUpdate.configOptions.find(option => option.id === "approval_mode") as
+			| { currentValue?: string }
+			| undefined;
+		expect(yoloApprovalOption?.currentValue).toBe("yolo");
+
+		// Under /yolo on, ordinary bash bypasses both Gate B and Gate A.
+		await harness.runActiveBash(created.sessionId, "echo under-bypass");
+		expect(harness.permissionRequests).toHaveLength(0);
+		expect(harness.rawBashTools.get(created.sessionId)?.executeCalls).toBe(1);
+
+		// Lowering approval_mode to `ask` via ACP clears full bypass and re-engages both gates.
+		const loweredToAsk = await harness.agent.setSessionConfigOption({
+			sessionId: created.sessionId,
+			configId: "approval_mode",
+			value: "ask",
+		});
+		expect(session.isApprovalBypassed()).toBe(false);
+		const askOption = loweredToAsk.configOptions.find(option => option.id === "approval_mode") as
+			| { currentValue?: string }
+			| undefined;
+		expect(askOption?.currentValue).toBe("ask");
+
+		await expect(harness.runActiveBash(created.sessionId, "echo after-lowering-to-ask")).rejects.toThrow(
+			/requires approval/i,
+		);
+		expect(harness.permissionRequests).toHaveLength(1);
+		expect(harness.rawBashTools.get(created.sessionId)?.executeCalls).toBe(1);
+
+		// Lowering to `ask-command` or `auto` also clears an active /yolo bypass.
+		for (const rung of ["ask-command", "auto"] as const) {
+			await harness.agent.prompt({
+				sessionId: created.sessionId,
+				prompt: [{ type: "text", text: "/yolo on" }],
+			});
+			expect(session.isApprovalBypassed()).toBe(true);
+			const lowered = await harness.agent.setSessionConfigOption({
+				sessionId: created.sessionId,
+				configId: "approval_mode",
+				value: rung,
+			});
+			expect(session.isApprovalBypassed()).toBe(false);
+			const loweredOption = lowered.configOptions.find(option => option.id === "approval_mode") as
+				| { currentValue?: string }
+				| undefined;
+			expect(loweredOption?.currentValue).toBe(rung);
+		}
+
+		harness.abortController.abort();
+		await setImmediate();
 	});
 });

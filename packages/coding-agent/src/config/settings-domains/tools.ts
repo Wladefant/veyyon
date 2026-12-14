@@ -1,5 +1,5 @@
 /** Tools domain slice of SETTINGS_SCHEMA — composed in ../settings-schema.ts. */
-import { DEFAULT_APPROVAL_MODE } from "../../tools/core/approval-modes";
+import { AUTONOMY_DESCRIPTION, DEFAULT_APPROVAL_MODE } from "../../tools/core/approval-modes";
 import { DEFAULT_INLINE_FLOOR_FRACTION } from "./shared";
 
 export const TOOLS_SETTINGS = {
@@ -70,31 +70,27 @@ export const TOOLS_SETTINGS = {
 				{
 					value: "ask",
 					label: "Ask everything",
-					description: "Every tool call prompts for approval, reads included.",
+					description: AUTONOMY_DESCRIPTION.ask,
 				},
 				{
 					value: "ask-command",
 					label: "Ask commands only",
-					description:
-						"Reads and workspace edits run unasked; anything that executes (bash, eval, browser, task, ssh) asks.",
+					description: AUTONOMY_DESCRIPTION["ask-command"],
 				},
 				{
 					value: "auto",
 					label: "Auto",
-					description:
-						"Every tier runs unasked, with the guards on: per-tool policies, the working-directory boundary, credential use, and a tool's own critical calls still ask.",
+					description: AUTONOMY_DESCRIPTION.auto,
 				},
 				{
 					value: "yolo",
 					label: "Yolo",
-					description:
-						"No prompts. Only blatantly destructive commands (rm -rf / and its expansions) and an explicit deny policy still stop a call.",
+					description: AUTONOMY_DESCRIPTION.yolo,
 				},
 				{
 					value: "plan",
 					label: "Plan",
-					description:
-						"Read-only planning: reads run, writes ask only inside an active plan-mode session, execution is blocked.",
+					description: AUTONOMY_DESCRIPTION.plan,
 				},
 			],
 		},
