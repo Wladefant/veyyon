@@ -2533,6 +2533,9 @@ function buildApprovalModeOptions(): Array<{ value: AcpApprovalMode; name: strin
 }
 
 function getCurrentApprovalModeValue(session: AgentSession): AcpApprovalMode {
+	if (session.isApprovalBypassed?.()) {
+		return "yolo";
+	}
 	const effective = session.effectiveApprovalMode?.();
 	if (effective !== undefined && normalizeApprovalMode(effective) === "yolo") {
 		return "yolo";
@@ -2548,6 +2551,9 @@ function isAcpApprovalMode(value: unknown): value is AcpApprovalMode {
 function setApprovalModeById(session: AgentSession, value: string): void {
 	if (!isAcpApprovalMode(value)) {
 		throw new Error(`Unsupported ACP approval_mode: ${value}. Expected one of: ${ACP_APPROVAL_MODES.join(", ")}`);
+	}
+	if (value !== "yolo") {
+		session.setApprovalBypass?.(false);
 	}
 	session.settings.override("tools.approvalMode", value);
 }

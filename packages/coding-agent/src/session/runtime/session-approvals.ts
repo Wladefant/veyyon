@@ -227,6 +227,9 @@ export class SessionApprovals {
 	}
 
 	#shouldBypassClientGate(toolName: string): boolean {
+		if (this.#host.planModeActive()) {
+			return false;
+		}
 		const rawPolicies = this.#host.settings.get("tools.approval");
 		const userPolicies = isRecord(rawPolicies) ? rawPolicies : {};
 		const toolPolicy = Object.hasOwn(userPolicies, toolName)
