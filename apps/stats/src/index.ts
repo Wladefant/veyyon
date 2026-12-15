@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 import { parseArgs } from "node:util";
-import { getDashboardStats, getTotalMessageCount, syncAllSessions } from "./aggregator";
+import { getDashboardStats, getTotalMessageCount, syncAllSessions, syncStatsSummary } from "./aggregator";
 import { closeDb } from "./db";
 import { startServer } from "./server";
 import { createSyncProgressReporter, formatStatsSummary } from "./summary";
@@ -14,6 +14,7 @@ export {
 	type SyncProgress,
 	smokeTestSyncWorker,
 	syncAllSessions,
+	syncStatsSummary,
 } from "./aggregator";
 export { closeDb } from "./db";
 export { startServer } from "./server";
@@ -72,6 +73,13 @@ Examples:
 	try {
 		const progress = createSyncProgressReporter(process.stderr);
 		process.stderr.write("Syncing session files...\n");
+		if (values.sync && !values.json) {
+			const { processed, files, stats } = await syncStatsSummary({ onProgress: progress.onProgress });
+			progress.finish();
+			process.stderr.write(`Synced ${processed} new entries from ${files} files\n\n`);
+			console.log(formatStatsSummary(stats));
+			return;
+		}
 		const { processed, files } = await syncAllSessions({ onProgress: progress.onProgress });
 		progress.finish();
 		const total = await getTotalMessageCount();
@@ -83,12 +91,6 @@ Examples:
 			console.log(JSON.stringify(stats, null, 2));
 			return;
 		}
-
-		if (values.sync) {
-			console.log(formatStatsSummary(await getDashboardStats()));
-			return;
-		}
-
 		// Start server
 		const port = parseInt(values.port || "3847", 10);
 		const { port: actualPort, stop } = await startServer(port);
