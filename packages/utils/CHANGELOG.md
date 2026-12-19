@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Reduced memory use and repeated work when comparing edits and suggesting mistyped settings or commands ([#1441](https://github.com/Wladefant/veyyon/issues/1441)).
+
 ## [1.12.5] - 2026-12-03
 
 ### Changed

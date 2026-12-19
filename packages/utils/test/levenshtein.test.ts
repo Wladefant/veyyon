@@ -262,3 +262,51 @@ describe("damerauLevenshteinDistance", () => {
 		expect(damerauLevenshteinDistance("browser", "borwser")).toBe(damerauLevenshteinDistance("borwser", "browser"));
 	});
 });
+
+// Independent full table for both the unrestricted score and the threshold used by suggestions.
+function referenceWithSwaps(a: string, b: string): number {
+	const rows = Array.from({ length: a.length + 1 }, (_, i) => Array.from({ length: b.length + 1 }, (_, j) => i + j));
+	for (let i = 1; i <= a.length; i++) {
+		for (let j = 1; j <= b.length; j++) {
+			const swap = i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1];
+			rows[i][j] = Math.min(
+				rows[i - 1][j] + 1,
+				rows[i][j - 1] + 1,
+				rows[i - 1][j - 1] + Number(a[i - 1] !== b[j - 1]),
+				swap ? rows[i - 2][j - 2] + 1 : Infinity,
+			);
+		}
+	}
+	return rows[a.length][b.length];
+}
+
+it("preserves the full-table ranking across budget boundaries, reused rows and mixed tiers", () => {
+	for (const typed of ["a", "abca", "abcdabc", "abcdabcd", "abcdabcdabc", "abcdabcdabcd", "\ud800z\udfffabcde"]) {
+		const candidates = [`${typed}tool`, typed.toUpperCase(), "other", typed, "other", "", "zzzzzzzzzzzz"];
+		for (let i = 0; i < typed.length; i++) {
+			const prefix = typed.slice(0, i);
+			const tail = typed.slice(i);
+			for (let k = 1; k <= 4; k++) {
+				candidates.push(prefix + tail.slice(k), prefix + "x".repeat(k) + tail);
+				candidates.push(prefix + "y".repeat(k - 1) + tail.slice(1, 2) + tail[0] + tail.slice(2));
+			}
+		}
+		const scored = Array.from(new Set(candidates), name => {
+			const lower = name.toLowerCase();
+			const distance = referenceWithSwaps(typed, lower);
+			expect(damerauLevenshteinDistance(typed, lower)).toBe(distance);
+			return { name, lower, distance };
+		});
+		const budget = Math.max(1, Math.min(3, Math.floor(typed.length / 4)));
+		const expected = [
+			...scored.filter(entry => entry.lower === typed),
+			...scored.filter(entry => entry.lower !== typed && entry.lower.includes(typed)),
+			...scored
+				.filter(entry => !entry.lower.includes(typed) && entry.distance <= budget)
+				.sort((a, b) => a.distance - b.distance || a.name.localeCompare(b.name)),
+		].map(entry => entry.name);
+		for (const limit of [0, 1, 5, 1000]) {
+			expect(nearestNames(typed, candidates.values(), limit)).toEqual(expected.slice(0, limit));
+		}
+	}
+});
