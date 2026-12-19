@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Stats sync skips unrelated history when reading new session entries and uses less memory during full imports.
+
 ## [1.12.5] - 2026-12-03
 
 ### Fixed

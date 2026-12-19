@@ -21,9 +21,7 @@ import {
 	errorMessage,
 	getSessionsDir,
 	isEnoent,
-	type JsonlByteSkip,
 	logger,
-	parseJsonlBytes,
 	readLines,
 	tryParseJson,
 	visitJsonlBytes,
@@ -316,36 +314,35 @@ function decodeSessionEntry(text: string): SessionLogEntry | undefined {
 	return parsed !== null && typeof parsed === "object" ? parsed : undefined;
 }
 
-/**
- * A complete line that did not parse, so its message is missing from every statistic.
- *
- * A trailing PARTIAL line is not one of these: the session file is appended to while the
- * dashboard reads it, so a cut-off last line is the ordinary case and is picked up on the next
- * pass at the same offset. Only a line that ended in a newline and still failed is data loss.
- */
-type SkippedLine = JsonlByteSkip;
+// Amortize positional reads during a full import. A short tail only allocates its own length.
+const SESSION_READ_BYTES = 16 * 1024 * 1024;
 
-/**
- * Walk the session entries in a byte buffer whose tail may be a partial line.
- *
- * The byte-level walk itself lives in `@veyyon/utils` as `visitJsonlBytes`; this is the session-shaped
- * wrapper over it. It used to be a fourth hand-written JSONL loop here, which is how it came to drop a
- * malformed line with no report while the two string-based readers in utils both had one.
- */
-function visitSessionEntriesLenient(
-	bytes: Uint8Array,
-	visit: (entry: SessionLogEntry) => void,
-	onSkip?: (skip: SkippedLine) => void,
-): number {
-	return visitJsonlBytes<SessionLogEntry>(bytes, visit, { decode: decodeSessionEntry, onSkip });
-}
-
-function parseSessionEntriesLenient(
-	bytes: Uint8Array,
-	onSkip?: (skip: SkippedLine) => void,
-): { entries: SessionLogEntry[]; read: number } {
-	const { items, read } = parseJsonlBytes<SessionLogEntry>(bytes, { decode: decodeSessionEntry, onSkip });
-	return { entries: items, read };
+// Read one open file up to its original size. Never combine a tail with the tier
+// history of a replacement file. Only a single long line can grow the buffer.
+async function* sessionChunks(file: fs.FileHandle, start: number, end: number) {
+	if (start >= end) return;
+	let buffer = Buffer.allocUnsafe(Math.min(SESSION_READ_BYTES, end - start));
+	let filled = 0;
+	let offset = start;
+	while (offset < end) {
+		const length = Math.min(buffer.length - filled, end - offset - filled);
+		const { bytesRead } = await file.read(buffer, filled, length, offset + filled);
+		if (bytesRead === 0) throw new Error("Session truncated during stats sync");
+		filled += bytesRead;
+		const bytes = buffer.subarray(0, filled);
+		// Only the true end of the range may contain a valid unterminated record.
+		const cut = offset + filled === end ? filled : bytes.lastIndexOf(10) + 1;
+		if (cut > 0) {
+			yield { bytes: bytes.subarray(0, cut), offset };
+			offset += cut;
+			buffer.copyWithin(0, cut, filled);
+			filled -= cut;
+		} else if (filled === buffer.length) {
+			const larger = Buffer.allocUnsafe(Math.min(end - offset, filled * 2));
+			larger.set(bytes);
+			buffer = larger;
+		}
+	}
 }
 
 /** Longest list of skipped-line offsets reported, so one corrupt file cannot flood the log. */
@@ -359,22 +356,38 @@ const REPORTED_SKIPS_MAX = 20;
  * like a complete session, so nobody has a reason to doubt it. The count is the part that matters;
  * the offsets are there so the line can actually be found.
  */
-function reportSkippedLines(sessionPath: string, skips: SkippedLine[], start: number): void {
-	if (skips.length === 0) return;
+function reportSkippedLines(sessionPath: string, skipped: number, offsets: number[]): void {
+	if (skipped === 0) return;
 	logger.warn("Session file has unparseable lines; their messages are missing from every statistic", {
 		path: sessionPath,
-		skipped: skips.length,
-		offsets: skips.slice(0, REPORTED_SKIPS_MAX).map(skip => start + skip.offset),
-		truncatedOffsets: skips.length > REPORTED_SKIPS_MAX,
+		skipped,
+		offsets,
+		truncatedOffsets: skipped > offsets.length,
 	});
 }
 
-function scanLastServiceTier(bytes: Uint8Array): ServiceTierByFamily | undefined {
-	let currentServiceTier: ServiceTierByFamily | undefined;
-	visitSessionEntriesLenient(bytes, entry => {
-		if (isServiceTierChange(entry)) currentServiceTier = coerceServiceTierByFamily(entry.serviceTier);
-	});
-	return currentServiceTier;
+// An ASCII JSON string can spell this value literally or with Unicode escapes.
+// This is only a negative filter. Always decode candidates, including apparent
+// matches inside nested objects, duplicate keys and damaged lines.
+function mayChangeTier(bytes: Buffer): boolean {
+	return bytes.includes("service_tier_change") || bytes.includes("\\u");
+}
+
+async function scanLastServiceTier(file: fs.FileHandle, end: number): Promise<ServiceTierByFamily | undefined> {
+	let tier: ServiceTierByFamily | undefined;
+	for await (const { bytes } of sessionChunks(file, 0, end)) {
+		if (!mayChangeTier(bytes)) continue;
+		let start = 0;
+		while (start < bytes.length) {
+			const lf = bytes.indexOf(10, start);
+			const line = bytes.subarray(start, lf === -1 ? bytes.length : lf);
+			start += line.length + 1;
+			if (!mayChangeTier(line)) continue;
+			const entry = decodeJsonlLine(line, { decode: decodeSessionEntry });
+			if (entry && isServiceTierChange(entry)) tier = coerceServiceTierByFamily(entry.serviceTier);
+		}
+	}
+	return tier;
 }
 
 export interface ParseSessionResult {
@@ -394,52 +407,71 @@ interface SessionParseContext {
 	serviceTier: ServiceTierByFamily | undefined;
 }
 
-/**
- * Parse a session file and extract all assistant message stats.
- * Uses incremental reading with offset tracking.
- *
- * Service-tier carry-over: `currentServiceTier` is a session-scoped piece of
- * state derived from `service_tier_change` entries that affects whether
- * subsequent OpenAI assistant replies count as premium requests. Incremental
- * syncs that resume past the most-recent tier change would otherwise lose
- * that state and silently record `premiumRequests = 0` for priority traffic
- * (the coding-agent stopped folding the tier into `usage.premiumRequests`
- * after 13f59162e — the parser is now the sole source of truth). When
- * `fromOffset > 0` we therefore scan the bytes preceding `fromOffset`
- * for the latest service-tier value before parsing the unprocessed tail.
- * The scan only keeps the current tier and does not materialize prefix
- * entries, preserving offset-based memory behavior for large sessions.
- */
+/** Project the new records first. Only replies before the first tier change can inherit a prior tier. */
 export async function parseSessionFile(sessionPath: string, fromOffset = 0): Promise<ParseSessionResult> {
-	let bytes: Uint8Array;
-	try {
-		bytes = await Bun.file(sessionPath).bytes();
-	} catch (err) {
-		if (isEnoent(err))
-			return { stats: [], userStats: [], userLinks: [], toolCalls: [], toolResults: [], newOffset: fromOffset };
-		throw err;
-	}
-
-	const start = clampLow(fromOffset, 0, bytes.length);
-	const skipped: SkippedLine[] = [];
-	const { entries, read } = parseSessionEntriesLenient(bytes.subarray(start), skip => skipped.push(skip));
-	reportSkippedLines(sessionPath, skipped, start);
-	const context: SessionParseContext = {
-		sessionFile: sessionPath,
-		folder: extractFolderFromPath(sessionPath),
-		agentType: classifyAgentType(sessionPath),
-		serviceTier: start > 0 ? scanLastServiceTier(bytes.subarray(0, start)) : undefined,
-	};
 	const result: ParseSessionResult = {
 		stats: [],
 		userStats: [],
 		userLinks: [],
 		toolCalls: [],
 		toolResults: [],
-		newOffset: start + read,
+		newOffset: fromOffset,
 	};
-	for (const entry of entries) addEntryStats(entry, context, result);
-	return result;
+	let file: fs.FileHandle;
+	try {
+		file = await fs.open(sessionPath, "r");
+	} catch (err) {
+		if (isEnoent(err)) return result;
+		throw err;
+	}
+	try {
+		const info = await file.stat();
+		if (!info.isFile()) throw new Error("Expected a regular session file");
+		const { size } = info;
+		const start = clampLow(fromOffset, 0, size);
+		const context: SessionParseContext = {
+			sessionFile: sessionPath,
+			folder: extractFolderFromPath(sessionPath),
+			agentType: classifyAgentType(sessionPath),
+			serviceTier: undefined,
+		};
+		let inheritedCount: number | undefined;
+		let skipped = 0;
+		const offsets: number[] = [];
+		result.newOffset = start;
+		const byteStart = Math.trunc(start);
+		for await (const { bytes, offset } of sessionChunks(file, byteStart, size)) {
+			result.newOffset += visitJsonlBytes<SessionLogEntry>(
+				new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+				entry => {
+					// A reset to undefined is still an explicit boundary.
+					if (isServiceTierChange(entry)) inheritedCount ??= result.stats.length;
+					addEntryStats(entry, context, result);
+				},
+				{
+					decode: decodeSessionEntry,
+					onSkip: skip => {
+						skipped++;
+						if (offsets.length < REPORTED_SKIPS_MAX) offsets.push(start + (offset - byteStart) + skip.offset);
+					},
+				},
+			);
+		}
+		reportSkippedLines(sessionPath, skipped, offsets);
+		const count = inheritedCount ?? result.stats.length;
+		if (start > 0 && count > 0) {
+			const tier = await scanLastServiceTier(file, byteStart);
+			if (tier) {
+				for (let i = 0; i < count; i++) {
+					const row = result.stats[i]!;
+					row.usage = rowUsage(row.usage, { provider: row.provider, api: row.api, id: row.model }, tier);
+				}
+			}
+		}
+		return result;
+	} finally {
+		await file.close();
+	}
 }
 
 /** Add the rows one session entry produces to `result`; a service-tier change updates `context` instead. */
