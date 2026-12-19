@@ -1,87 +1,64 @@
 import { clampLow } from "./math";
 
-/** Pattern character to its slot in the match-mask table, plus one; 0 for a character the pattern lacks. Cleared after each call. */
-const patternSlot = new Int32Array(0x10000);
-/** Match masks followed by the vertical delta words, reused across calls and grown on demand. */
-let scratch = new Int32Array(1024);
+// One 32-row block at a time. Only the code units in that block need clearing.
+const matchMask = new Int32Array(0x10000);
 
 /**
- * Levenshtein edit distance over UTF-16 code units.
- *
- * Bit-parallel (Myers 1999, Hyyrö's block form): the shorter string is the pattern, held as
- * 32-row words, and each character of the longer string advances every word in one step, so the
- * cost is O(n * ceil(m / 32)) rather than the O(n * m) of the cell-by-cell table.
- *
- * Code-unit granularity means an astral character (emoji, surrogate pair)
- * counts as two units; for typo detection and fuzzy text matching this is the
- * right speed/precision trade — hot paths (edit-tool fuzzy match) call this in
- * tight loops.
+ * Exact Levenshtein distance over UTF-16 code units (an astral character counts twice).
+ * Myers' bit-parallel recurrence processes 32 pattern positions per word. Scan the text
+ * once per word, carrying one signed delta per column between words. This avoids
+ * retaining a table proportional to pattern length times alphabet size.
  */
 export function levenshteinDistance(a: string, b: string): number {
 	if (a === b) return 0;
-	let pattern = a;
-	let text = b;
-	if (pattern.length > text.length) {
-		pattern = b;
-		text = a;
+	let start = 0;
+	let endA = a.length;
+	let endB = b.length;
+	while (start < endA && start < endB && a.charCodeAt(start) === b.charCodeAt(start)) start++;
+	while (endA > start && endB > start && a.charCodeAt(endA - 1) === b.charCodeAt(endB - 1)) {
+		endA--;
+		endB--;
 	}
-	const m = pattern.length;
-	const n = text.length;
-	if (m === 0) return n;
+	if (start === endA || start === endB) return Math.abs(endA - endB);
 
-	let alphabet = 0;
-	for (let i = 0; i < m; i++) {
-		const code = pattern.charCodeAt(i);
-		if (patternSlot[code] === 0) patternSlot[code] = ++alphabet;
-	}
-	const words = (m + 31) >>> 5;
-	const masks = alphabet * words;
-	const needed = masks + 2 * words;
-	if (scratch.length < needed) scratch = new Int32Array(Math.max(needed, scratch.length * 2));
-	const table = scratch;
-	table.fill(0, 0, masks);
-	for (let i = 0; i < m; i++) {
-		table[(patternSlot[pattern.charCodeAt(i)] - 1) * words + (i >>> 5)] |= 1 << (i & 31);
-	}
-	// Vertical deltas of each word: +1 rows in `pv`, -1 rows in `mv`. Column 0 is 0..m, all +1.
-	const pvAt = masks;
-	const mvAt = masks + words;
-	table.fill(-1, pvAt, mvAt);
-	table.fill(0, mvAt, mvAt + words);
-	const lastHigh = 1 << ((m - 1) & 31);
+	// Fit the shorter side into one word where possible. Otherwise put it on
+	// the column axis to bound temporary storage by the shorter unmatched span.
+	const single = Math.min(endA, endB) - start <= 32;
+	const patternIsA = single ? endA <= endB : endA >= endB;
+	const pattern = patternIsA ? a : b;
+	const text = patternIsA ? b : a;
+	const m = (patternIsA ? endA : endB) - start;
+	const n = (patternIsA ? endB : endA) - start;
+	const deltas = single ? undefined : new Int8Array(n);
 
-	let score = m;
-	for (let j = 0; j < n; j++) {
-		const slot = patternSlot[text.charCodeAt(j)] - 1;
-		const eqAt = slot * words;
-		// Row 0 is 0..n, so the horizontal delta entering the first word is always +1.
-		let hin = 1;
-		for (let w = 0; w < words; w++) {
-			const pv = table[pvAt + w];
-			const mv = table[mvAt + w];
-			let eq = slot < 0 ? 0 : table[eqAt + w];
-			const xv = eq | mv;
-			if (hin < 0) eq |= 1;
+	let score = 0;
+	for (let base = 0; base < m; base += 32) {
+		const stop = Math.min(m, base + 32);
+		for (let i = base; i < stop; i++) matchMask[pattern.charCodeAt(start + i)] |= 1 << (i - base);
+		// Column zero costs one deletion per row. Only the last real row
+		// contributes a horizontal delta, even in a partial final word.
+		score = stop;
+		const top = stop - base - 1;
+		let pv = -1;
+		let mv = 0;
+		for (let j = 0; j < n; j++) {
+			const hin = base === 0 || !deltas ? 1 : deltas[j];
+			const mask = matchMask[text.charCodeAt(start + j)];
+			const xv = mask | mv;
+			const eq = mask | (hin >>> 31);
 			const xh = (((eq & pv) + pv) ^ pv) | eq;
 			let ph = mv | ~(xh | pv);
 			let mh = pv & xh;
-			// The row whose horizontal delta leaves the word: its top bit, or row m-1 in the last word.
-			// Bits above row m-1 hold no pattern row; every operation here carries only upward, so
-			// they never reach it.
-			const high = w === words - 1 ? lastHigh : -0x80000000;
-			const hout = (ph & high) !== 0 ? 1 : (mh & high) !== 0 ? -1 : 0;
-			ph <<= 1;
-			mh <<= 1;
-			if (hin < 0) mh |= 1;
-			else if (hin > 0) ph |= 1;
-			table[pvAt + w] = mh | ~(xv | ph);
-			table[mvAt + w] = ph & xv;
-			hin = hout;
+			const hout = ((ph >>> top) & 1) - ((mh >>> top) & 1);
+			if (deltas) deltas[j] = hout;
+			score += hout;
+			ph = (ph << 1) | Number(hin > 0);
+			mh = (mh << 1) | (hin >>> 31);
+			pv = mh | ~(xv | ph);
+			mv = ph & xv;
 		}
-		score += hin;
+		for (let i = base; i < stop; i++) matchMask[pattern.charCodeAt(start + i)] = 0;
 	}
-
-	for (let i = 0; i < m; i++) patternSlot[pattern.charCodeAt(i)] = 0;
 	return score;
 }
 
@@ -98,25 +75,64 @@ export function levenshteinDistance(a: string, b: string): number {
  * The two metrics are both kept on purpose. {@link levenshteinDistance} is the
  * edit tool's fuzzy-match hot path, where the number feeds an acceptance
  * threshold rather than a message, and it runs bit-parallel in O(n * ceil(m / 32)).
- * This one allocates a full matrix, because the adjacent-transposition rule
- * needs to look two rows back. Do not merge them: one is a matching decision,
- * the other is a suggestion.
+ * The adjacent-transposition rule needs just the two previous rows.
  */
 export function damerauLevenshteinDistance(a: string, b: string): number {
-	const rows: number[][] = Array.from({ length: a.length + 1 }, () => new Array<number>(b.length + 1).fill(0));
-	for (let i = 0; i <= a.length; i++) rows[i]![0] = i;
-	for (let j = 0; j <= b.length; j++) rows[0]![j] = j;
+	if (a === b) return 0;
+	if (a.length < b.length) return damerauLevenshteinDistance(b, a);
+	if (b.length === 0) return a.length;
+	return scoreWithSwaps(a, b, a.length, new Uint32Array(3 * (b.length + 1)));
+}
+
+/**
+ * For a bounded search, no path within budget leaves |i - j| <= budget.
+ * Store that diagonal strip with a sentinel on each side. Its origin moves
+ * right once per row, so column j in the previous row is one slot to the right.
+ * For an exact score the rows span b and their origin stays at zero.
+ */
+function scoreWithSwaps(a: string, b: string, budget: number, rows: Uint32Array): number {
+	const width = rows.length / 3;
+	const shift = budget < Math.max(a.length, b.length) ? 1 : 0;
+	const origin = shift ? budget + 1 : 0;
+	const miss = budget + 1;
+	let older = 2 * width;
+	let prev = 0;
+	let curr = width;
+	if (shift) rows.fill(miss);
+	for (let j = 0; j <= Math.min(b.length, budget); j++) rows[origin + j] = j;
 	for (let i = 1; i <= a.length; i++) {
-		for (let j = 1; j <= b.length; j++) {
-			const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-			let best = Math.min(rows[i - 1]![j]! + 1, rows[i]![j - 1]! + 1, rows[i - 1]![j - 1]! + cost);
-			if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
-				best = Math.min(best, rows[i - 2]![j - 2]! + 1);
+		const offset = origin - i * shift;
+		if (i <= budget) rows[curr + offset] = i;
+		let best = i;
+		const end = Math.min(b.length, i + budget);
+		for (let j = Math.max(1, i - budget); j <= end; j++) {
+			const k = offset + j;
+			const above = prev + k + shift;
+			let cost = Math.min(
+				rows[above] + 1,
+				rows[curr + k - 1] + 1,
+				rows[above - 1] + Number(a.charCodeAt(i - 1) !== b.charCodeAt(j - 1)),
+			);
+			if (
+				i > 1 &&
+				j > 1 &&
+				a.charCodeAt(i - 1) === b.charCodeAt(j - 2) &&
+				a.charCodeAt(i - 2) === b.charCodeAt(j - 1)
+			) {
+				cost = Math.min(cost, rows[older + k - 2 + 2 * shift] + 1);
 			}
-			rows[i]![j] = best;
+			rows[curr + k] = cost;
+			best = Math.min(best, cost);
 		}
+		// A swap can skip a row, but a swap within budget also puts its
+		// intermediate substitution within budget on this row.
+		if (best > budget) return miss;
+		const spare = older;
+		older = prev;
+		prev = curr;
+		curr = spare;
 	}
-	return rows[a.length]![b.length]!;
+	return rows[prev + origin + b.length - a.length * shift];
 }
 
 /**
@@ -148,27 +164,37 @@ export function nearestNames(typed: string, candidates: Iterable<string>, limit 
 	const needle = typed.trim().toLowerCase();
 	if (needle.length === 0) return [];
 
-	const all = Array.from(candidates);
-	const out: string[] = [];
-	const seen = new Set<string>();
-	const take = (names: readonly string[]): void => {
-		for (const name of names) {
-			if (out.length >= limit) return;
-			if (seen.has(name)) continue;
-			seen.add(name);
-			out.push(name);
-		}
-	};
-
-	take(all.filter(name => name.toLowerCase() === needle));
-	take(all.filter(name => name.toLowerCase().includes(needle)));
 	const budget = clampLow(Math.floor(needle.length / 4), 1, 3);
-	take(
-		all
-			.map(name => ({ name, distance: damerauLevenshteinDistance(needle, name.toLowerCase()) }))
-			.filter(entry => entry.distance <= budget)
-			.sort((a, b) => a.distance - b.distance || a.name.localeCompare(b.name))
-			.map(entry => entry.name),
-	);
+	const rows = new Uint32Array(3 * (2 * budget + 3));
+	// Exact matches go straight into the result. Append the lower tiers only after the scan.
+	const out: string[] = [];
+	const contained: string[] = [];
+	const near: { name: string; distance: number }[] = [];
+	const seen = new Set<string>();
+	for (const name of candidates) {
+		if (out.length >= limit || seen.has(name)) continue;
+		const lower = name.toLowerCase();
+		if (lower === needle) out.push(name);
+		else if (lower.includes(needle)) {
+			if (out.length + contained.length >= limit) continue;
+			contained.push(name);
+		} else {
+			if (out.length + contained.length >= limit || Math.abs(lower.length - needle.length) > budget) continue;
+			const distance = scoreWithSwaps(needle, lower, budget, rows);
+			if (distance > budget) continue;
+			near.push({ name, distance });
+		}
+		seen.add(name);
+	}
+	for (const name of contained) {
+		if (out.length >= limit) return out;
+		out.push(name);
+	}
+	if (out.length >= limit) return out;
+	near.sort((a, b) => a.distance - b.distance || a.name.localeCompare(b.name));
+	for (const entry of near) {
+		if (out.length >= limit) break;
+		out.push(entry.name);
+	}
 	return out;
 }
