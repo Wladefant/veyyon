@@ -4,7 +4,7 @@
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@veyyon/agent-core";
 import type { ImageContent, Static, TextContent, TSchema } from "@veyyon/ai";
 import { applyToolProxy } from "@veyyon/kernel/registry/tool-proxy";
-import { errorMessage, isCancellation, toError } from "@veyyon/utils";
+import { AbortError, errorMessage, isCancellation, toError } from "@veyyon/utils";
 import type { ToolViewRenderer } from "@veyyon/view";
 import type { Settings } from "../../config/settings";
 import { AgentRegistry } from "../../registry/agent-registry";
@@ -329,6 +329,7 @@ class ApprovalRequest<TParameters extends TSchema, TDetails> {
 	readonly #toolCallId: string;
 	readonly #gate: ApprovalGate;
 	readonly #approvals: SessionToolApprovals | undefined;
+	readonly #signal: AbortSignal | undefined;
 	readonly #sessionId: string;
 	readonly #reported: boolean;
 
@@ -338,7 +339,9 @@ class ApprovalRequest<TParameters extends TSchema, TDetails> {
 		toolCallId: string,
 		gate: ApprovalGate,
 		context: AgentToolContext | undefined,
+		signal: AbortSignal | undefined,
 	) {
+		this.#signal = signal;
 		this.#tool = tool;
 		this.#runner = runner;
 		this.#toolCallId = toolCallId;
@@ -380,10 +383,8 @@ class ApprovalRequest<TParameters extends TSchema, TDetails> {
 		// host presents one at a time and queues the rest. The standing grant was
 		// read once, above, BEFORE this call queued, so an answer of "Approve for
 		// session" given at the first card could never dismiss the cards already
-		// waiting behind it. Those cards are also built without a signal, so
-		// neither an abort nor the end of the turn drops them: they surface
-		// whenever the surface frees up, which is how an operator who answered
-		// once gets asked again for the same tool after the work is finished.
+		// waiting behind it: they surface whenever the surface frees up, which is
+		// how an operator who answered once gets asked again for the same tool.
 		//
 		// Waiting on the in-flight prompt instead of queueing a second card is
 		// what closes that window. The answer is re-read after the wait, so a
@@ -400,6 +401,14 @@ class ApprovalRequest<TParameters extends TSchema, TDetails> {
 		}
 
 		const choice = await this.#ask(uiContext, params, requester, release);
+		if (choice === undefined) {
+			// No row was picked, so nobody refused this call: the turn stopped, or
+			// the prompt closed (Escape, or a host that went away). It still does
+			// not run, but the history must not record a denial nobody gave.
+			await this.#throwIfStopped();
+			await this.#resolve(false, "approval prompt closed without an answer");
+			throw new Error(`Tool call not approved: ${this.#tool.name} (the approval prompt closed without an answer)`);
+		}
 		const approved =
 			choice === APPROVAL_CHOICE.approveOnce ||
 			choice === APPROVAL_CHOICE.approveSession ||
@@ -408,6 +417,13 @@ class ApprovalRequest<TParameters extends TSchema, TDetails> {
 		if (!approved) {
 			throw new Error(`Tool call denied by user: ${this.#tool.name}`);
 		}
+	}
+
+	/** End the call as a cancellation when the turn it belongs to was stopped. */
+	async #throwIfStopped(): Promise<void> {
+		if (!this.#signal?.aborted) return;
+		await this.#resolve(false, "approval aborted");
+		throw new AbortError(this.#signal);
 	}
 
 	async #resolve(approved: boolean, reason?: string): Promise<void> {
@@ -465,6 +481,7 @@ class ApprovalRequest<TParameters extends TSchema, TDetails> {
 			pending = IN_FLIGHT_APPROVALS.get(inFlightKey)
 		) {
 			await pending;
+			await this.#throwIfStopped();
 			if (this.#approvals?.get(this.#tool.name) === "deny") {
 				await this.#resolve(false, "denied for this session");
 				throw new Error(`Tool call denied for this session: ${this.#tool.name}`);
@@ -506,7 +523,7 @@ class ApprovalRequest<TParameters extends TSchema, TDetails> {
 			choice = await uiContext.select(
 				formatApprovalCard(this.#tool, params, this.#gate.reason, requester),
 				approvalSelectOptions(this.#gate.pattern),
-				APPROVAL_DIALOG_OPTIONS,
+				{ ...APPROVAL_DIALOG_OPTIONS, signal: this.#signal },
 			);
 		} catch (err) {
 			await this.#resolve(false, err instanceof Error ? err.message : "approval aborted");
@@ -695,6 +712,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				toolCallId,
 				gate,
 				(context ?? policyFrame) as AgentToolContext,
+				signal,
 			).obtain(params);
 		}
 

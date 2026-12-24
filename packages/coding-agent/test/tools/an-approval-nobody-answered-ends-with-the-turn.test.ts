@@ -252,6 +252,18 @@ describe("an approval nobody answered", () => {
 		expect(isCancellation(outcomes[0]?.error)).toBe(false);
 	});
 
+	it("does not blame the operator when the host closes the card unanswered", async () => {
+		// The recorded case: a host shutting down answers its open cards with
+		// nothing while the turn's signal is still live.
+		const controller = new AbortController();
+		const { outcomes } = await callsUnder(1, controller.signal, surface => surface.answerWith(undefined));
+
+		expect(outcomes[0]?.ran).toBeUndefined();
+		expect((outcomes[0]?.error as Error | undefined)?.message).toBe(
+			"Tool call not approved: bash (the approval prompt closed without an answer)",
+		);
+	});
+
 	it("hands the turn's signal to the surface that draws it", async () => {
 		// Not option forwarding for its own sake: the signal IS how a host
 		// withdraws the card, and a host cannot be asked to withdraw what it was

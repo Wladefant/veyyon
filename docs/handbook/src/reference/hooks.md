@@ -131,7 +131,7 @@ tool_call handlers
 
 ### 1) Approval
 
-The approval policy (`tools.approvalMode`, `tools.approval.<tool>`) is checked before any handler runs. A denied call throws `Tool call denied by user: <tool>` and reaches no handler.
+The approval policy (`tools.approvalMode`, `tools.approval.<tool>`) is checked before any handler runs. A denied call throws `Tool call denied by user: <tool>`; a prompt that closes without an answer throws `Tool call not approved: <tool>`. Neither reaches a handler.
 
 ### 2) Pre-execution: `tool_call`
 
