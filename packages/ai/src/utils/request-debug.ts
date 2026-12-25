@@ -1,8 +1,7 @@
-import { isLogRedactionActive } from "@veyyon/utils/logger";
-
 import { Buffer } from "node:buffer";
 import * as fs from "node:fs/promises";
 import * as logger from "@veyyon/utils/logger";
+import { isLogRedactionActive } from "@veyyon/utils/logger";
 import { errorMessage } from "@veyyon/utils/type-guards";
 import type { FetchImpl } from "../types";
 
@@ -764,23 +763,46 @@ function formatResponseHeaderBlock(statusLine: string, headers?: RequestDebugHea
  * which is what a debugging session actually needs: whether the header was sent at all, and
  * whether the key looks truncated.
  *
- * Matching is by exact lowercased name plus a few substrings, so a provider-specific spelling
- * (`x-goog-api-key`, `openai-api-key`, `x-veyyon-auth-token`) is covered without an entry.
+ * Matching covers exact lowercased names, credential substrings (`authorization`,
+ * `authenticate`, `api-key`, `apikey`, `auth-token`, `authtoken`, `access-token`,
+ * `accesstoken`, `security-token`, `securitytoken`, `secret`, `credential`, `cookie`),
+ * and separator-delimited `auth`, `oauth`, `key`, or `token` segments, so provider-specific
+ * spellings (`cf-aig-authorization`, `x-amz-security-token`, `x-goog-api-key`,
+ * `private-token`, `x-subscription-key`, `x-auth`) are covered without matching unrelated
+ * words like `x-author` or `x-max-tokens`.
  */
 const REDACTED_HEADER_NAMES: Record<string, true> = {
 	authorization: true,
 	"proxy-authorization": true,
+	"cf-aig-authorization": true,
+	"x-amz-security-token": true,
 	cookie: true,
 	"set-cookie": true,
 	"www-authenticate": true,
 	"proxy-authenticate": true,
 };
-const REDACTED_HEADER_SUBSTRINGS: readonly string[] = ["api-key", "apikey", "auth-token", "access-token", "secret"];
+const REDACTED_HEADER_SUBSTRINGS: readonly string[] = [
+	"authorization",
+	"authenticate",
+	"api-key",
+	"apikey",
+	"auth-token",
+	"authtoken",
+	"access-token",
+	"accesstoken",
+	"security-token",
+	"securitytoken",
+	"secret",
+	"credential",
+	"cookie",
+];
+const REDACTED_HEADER_SEGMENT_PATTERN = /(?:^|[-_])(?:auth|oauth|key|token)(?:$|[-_])/;
 
 export function isCredentialHeaderName(name: string): boolean {
 	const lower = name.toLowerCase();
 	if (REDACTED_HEADER_NAMES[lower]) return true;
-	return REDACTED_HEADER_SUBSTRINGS.some(fragment => lower.includes(fragment));
+	if (REDACTED_HEADER_SUBSTRINGS.some(fragment => lower.includes(fragment))) return true;
+	return REDACTED_HEADER_SEGMENT_PATTERN.test(lower);
 }
 
 /**
@@ -797,7 +819,14 @@ export const CREDENTIAL_HEADER_SPELLINGS: readonly string[] = [
 	"openai-apikey",
 	"x-veyyon-auth-token",
 	"x-access-token",
+	"x-aws-ec2-metadata-token",
+	"private-token",
+	"x-csrf-token",
+	"x-auth",
+	"x-oauth-token",
+	"x-subscription-key",
 	"x-client-secret",
+	"x-credential",
 ];
 
 /**

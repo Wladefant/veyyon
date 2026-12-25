@@ -6,7 +6,11 @@ import { clearCustomApis, registerCustomApi } from "@veyyon/ai/api-registry";
 import { stream } from "@veyyon/ai/stream";
 import type { AssistantMessage, FetchImpl, Model, ModelSpec } from "@veyyon/ai/types";
 import { AssistantMessageEventStream } from "@veyyon/ai/utils/event-stream";
-import { wrapFetchForRequestDebug } from "@veyyon/ai/utils/request-debug";
+import {
+	createRequestDebugSession,
+	isCredentialHeaderName,
+	wrapFetchForRequestDebug,
+} from "@veyyon/ai/utils/request-debug";
 import { buildModel } from "@veyyon/catalog/build";
 import { emptyUsage } from "@veyyon/catalog/models";
 import { removeWithRetries } from "../../utils/src/temp";
@@ -250,5 +254,69 @@ describe("VEYYON_REQ_DEBUG request/response recording", () => {
 		const log = splitResponseLog(await fs.readFile(responsePath));
 		expect(log.headers).toContain("x-debug: yes");
 		expect(new TextDecoder().decode(log.body)).toBe("ok");
+	});
+
+	it("redacts broadened credential headers without hiding non-secret metadata headers", async () => {
+		const secret = "s3cr3t-value";
+		const redactedHeaders = [
+			"cf-aig-authorization",
+			"x-amz-security-token",
+			"x-aws-ec2-metadata-token",
+			"x-custom-authorization",
+			"x-auth",
+			"x-oauth-token",
+			"private-token",
+			"x-csrf-token",
+			"x-subscription-key",
+			"x-client-secret",
+			"x-credential",
+			"x-cookie",
+			"X-Amz-Security-Token",
+			"CF-AIG-Authorization",
+		];
+		const preservedHeaders = [
+			"content-type",
+			"x-request-id",
+			"anthropic-version",
+			"openai-beta",
+			"x-amz-date",
+			"x-amz-content-sha256",
+			"x-author",
+			"x-max-tokens",
+			"x-tokenizer-version",
+		];
+		for (const name of redactedHeaders) expect(isCredentialHeaderName(name)).toBe(true);
+		for (const name of preservedHeaders) expect(isCredentialHeaderName(name)).toBe(false);
+
+		const headers: Record<string, string> = {};
+		for (const name of redactedHeaders) headers[name] = secret;
+		for (const name of preservedHeaders) headers[name] = `value-for-${name}`;
+
+		const session = await createRequestDebugSession({
+			protocol: "websocket",
+			method: "POST",
+			url: "wss://provider.test/v1/responses",
+			headers,
+		});
+		const log = await session.openResponseLog("WebSocket 101 Switching Protocols", {
+			"Set-Cookie": ["a=cookie-1", "b=cookie-2"],
+			"x-request-id": "resp-3",
+		});
+		await log.close();
+
+		const requestText = await fs.readFile(session.requestPath, "utf8");
+		const responseText = await fs.readFile(session.responsePath, "utf8");
+		expect(requestText).not.toContain(secret);
+		expect(responseText).not.toContain("cookie-1");
+		expect(responseText).not.toContain("cookie-2");
+
+		const parsed = JSON.parse(requestText) as { headers: Record<string, string> };
+		const expectedRedacted = `<redacted ${secret.length} chars>`;
+		for (const name of redactedHeaders) expect(parsed.headers[name]).toBe(expectedRedacted);
+		for (const name of preservedHeaders) expect(parsed.headers[name]).toBe(`value-for-${name}`);
+
+		const split = splitResponseLog(await fs.readFile(session.responsePath));
+		expect(split.headers).toContain("Set-Cookie: <redacted 10 chars>");
+		expect(split.headers).toContain("x-request-id: resp-3");
 	});
 });

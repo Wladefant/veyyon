@@ -52,6 +52,43 @@ describe("buildHttp400DumpPayload", () => {
 		expect(payload.headers?.["x-api-key"]).toBe("[redacted]");
 		expect(payload.headers?.["content-type"]).toBe("application/json");
 	});
+
+	it("redacts gateway, AWS, and general auth/token/key headers while preserving non-secret headers", () => {
+		const payload = buildHttp400DumpPayload(
+			{
+				...dump,
+				headers: {
+					"cf-aig-authorization": "Bearer cf-secret",
+					"x-amz-security-token": "aws-session-secret",
+					"private-token": "gl-secret",
+					"x-subscription-key": "sub-secret",
+					"x-auth": "auth-secret",
+					"x-credential": "cred-secret",
+					"content-type": "application/json",
+					"x-request-id": "req-123",
+					"anthropic-version": "2023-06-01",
+					"x-author": "jane",
+					"x-max-tokens": "1024",
+				},
+			},
+			new HttpError(400, "x"),
+			"x",
+		);
+
+		expect(payload.headers).toEqual({
+			"cf-aig-authorization": "[redacted]",
+			"x-amz-security-token": "[redacted]",
+			"private-token": "[redacted]",
+			"x-subscription-key": "[redacted]",
+			"x-auth": "[redacted]",
+			"x-credential": "[redacted]",
+			"content-type": "application/json",
+			"x-request-id": "req-123",
+			"anthropic-version": "2023-06-01",
+			"x-author": "jane",
+			"x-max-tokens": "1024",
+		});
+	});
 });
 
 describe("materializeDumpBody", () => {
