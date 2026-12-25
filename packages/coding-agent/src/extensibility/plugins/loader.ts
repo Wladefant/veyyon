@@ -15,8 +15,8 @@ import { errorMessage, getPluginsDir, getPluginsLockfile, isEnoent, logger, repo
 import { getConfigDirPaths } from "../../config";
 import {
 	gateProjectPluginRegistry,
-	parseClaudePluginsRegistry,
 	type ProjectPluginGate,
+	parseClaudePluginsRegistry,
 	registerPluginCacheInvalidator,
 } from "../../discovery/helpers";
 import { installLegacyPiSpecifierShim } from "./legacy-pi-compat";
@@ -131,12 +131,17 @@ async function collectPluginsAtRoot(
 		runtimeConfig = normalizePluginRuntimeConfig({});
 	}
 
-	// Union: dependencies (npm/marketplace installs) ∪ runtime-config plugins
-	// (links + already-recorded installs). Set preserves first-seen order,
-	// putting deps before link-only entries for deterministic output.
-	const names = new Set<string>(depsKeys);
-	for (const name of Object.keys(runtimeConfig.plugins ?? {})) {
-		names.add(name);
+	// Uninstall can leave both runtime state and a hoisted package behind.
+	// Only a link in node_modules establishes an install without a dependency.
+	const names = new Set(depsKeys);
+	for (const name of Object.keys(runtimeConfig.plugins)) {
+		if (names.has(name)) continue;
+		const entry = path.join(nodeModulesPath, name);
+		try {
+			if ((await fs.promises.lstat(entry)).isSymbolicLink()) names.add(name);
+		} catch (err) {
+			if (!isEnoent(err)) reportUnreadablePluginFile(entry, err, `the linked plugin "${name}"`);
+		}
 	}
 
 	const plugins: ScopedInstalledPlugin[] = [];
@@ -216,7 +221,7 @@ export interface GetEnabledPluginsOptions {
  * Get list of enabled plugins with their resolved configurations.
  *
  * Enumerates two plugin sources in order: the user root (`options.pluginsRoot`, else `getPluginsDir(home)`), which
- * contributes the union of its `package.json#dependencies` and `veyyon-plugins.lock.json#plugins`; and, when a project
+ * contributes declared dependencies and links recorded in `veyyon-plugins.lock.json`; and, when a project
  * registry (`.veyyon/plugins/installed_plugins.json`) resolves from `cwd` and the project trust gate allows it, the
  * plugins that registry names by `installPath`. Project scope reads nothing else from its directory: the trust decision
  * covers both the registry bytes and every named payload. Project entries shadow user entries with the same
