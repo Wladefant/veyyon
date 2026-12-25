@@ -432,17 +432,15 @@ async function handleInstall(
 	}
 }
 
-function handleUninstall(
-	manager: PluginManager,
-	packages: string[],
-	flags: { json?: boolean; scope?: "user" | "project" },
-): Promise<void> {
+function handleUninstall(manager: PluginManager, packages: string[], flags: PluginCommandArgs["flags"]): Promise<void> {
 	return applyToEachPlugin(
 		packages,
 		flags,
 		PLUGIN_LIFECYCLE_VERBS.uninstall,
-		(marketplace, name) => marketplace.uninstallPlugin(name, flags.scope),
-		name => manager.uninstall(name),
+		(marketplace, name) => marketplace.uninstallPlugin(name, flags.scope, { dryRun: flags.dryRun }),
+		async name => {
+			if (!flags.dryRun) await manager.uninstall(name);
+		},
 	);
 }
 
@@ -867,7 +865,7 @@ export const PLUGIN_LIFECYCLE_VERBS = {
  */
 async function applyToEachPlugin(
 	names: string[],
-	flags: { json?: boolean },
+	flags: { json?: boolean; dryRun?: boolean },
 	verb: PluginVerb,
 	onMarketplace: (marketplace: MarketplaceManager, name: string) => Promise<unknown>,
 	onNpm: (name: string) => Promise<unknown>,
@@ -884,7 +882,13 @@ async function applyToEachPlugin(
 		try {
 			if (installed.has(name)) await onMarketplace(marketplace, name);
 			else await onNpm(name);
-			if (flags.json) {
+			if (verb.action === "uninstall" && flags.dryRun) {
+				console.log(
+					flags.json
+						? JSON.stringify({ dryRun: true, action: verb.action, name })
+						: chalk.dim(`[dry-run] Would uninstall ${name}`),
+				);
+			} else if (flags.json) {
 				console.log(JSON.stringify({ [verb.jsonKey]: name }));
 			} else {
 				console.log(chalk.green(`${theme.status.success} ${verb.done} ${name}`));

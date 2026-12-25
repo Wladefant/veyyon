@@ -412,7 +412,11 @@ export class MarketplaceManager {
 		return installedEntry;
 	}
 
-	async uninstallPlugin(pluginId: string, scope?: "user" | "project"): Promise<void> {
+	async uninstallPlugin(
+		pluginId: string,
+		scope?: "user" | "project",
+		options: { dryRun?: boolean } = {},
+	): Promise<void> {
 		const parsed = parsePluginId(pluginId);
 		if (!parsed) {
 			throw new Error(`Invalid plugin ID format: "${pluginId}". Expected "name@marketplace".`);
@@ -420,6 +424,7 @@ export class MarketplaceManager {
 
 		const location = await this.#findInstalled(pluginId);
 		const targetScope = scopeFor(pluginId, location, scope, "remove");
+		if (options.dryRun) return;
 
 		const targetEntries = targetScope === "project" ? location.projectEntries! : location.userEntries!;
 		const targetReg = targetScope === "project" ? location.projectReg : location.userReg;
