@@ -13,7 +13,7 @@ import {
 	obfuscateProviderContext,
 	SecretObfuscator,
 } from "@veyyon/coding-agent/secrets/obfuscator";
-import { compileSecretRegex } from "@veyyon/coding-agent/secrets/regex";
+import { advanceRegexAfterEmptyMatch, compileSecretRegex } from "@veyyon/coding-agent/secrets/regex";
 import { type } from "arktype";
 
 describe("compileSecretRegex", () => {
@@ -37,7 +37,79 @@ describe("compileSecretRegex", () => {
 	});
 });
 
+describe("advanceRegexAfterEmptyMatch", () => {
+	it("advances by full code point across astral emoji, BMP text, and end of string", () => {
+		const text = "🔐a🚀é";
+		const regex = /(?:)/gu;
+		const positions: number[] = [];
+
+		while (regex.lastIndex <= text.length) {
+			positions.push(regex.lastIndex);
+			advanceRegexAfterEmptyMatch(regex, text);
+		}
+
+		expect(positions).toEqual([0, 2, 3, 5, 6]);
+		expect(regex.lastIndex).toBe(text.length + 1);
+	});
+
+	it("advances by one code unit across lone surrogates without skipping the next character", () => {
+		const text = "\uD800a\uDC00b";
+		const regex = /(?:)/g;
+		const positions: number[] = [];
+
+		while (regex.lastIndex <= text.length) {
+			positions.push(regex.lastIndex);
+			advanceRegexAfterEmptyMatch(regex, text);
+		}
+
+		expect(positions).toEqual([0, 1, 2, 3, 4]);
+		expect(regex.lastIndex).toBe(text.length + 1);
+	});
+
+	it("keeps zero-width global scanning on code point boundaries alongside secrets", () => {
+		const text = "🔐tok_alpha123🚀";
+		const zeroWidth = /(?=)/gu;
+		const visitedSlices: string[] = [];
+
+		for (let match = zeroWidth.exec(text); match !== null; match = zeroWidth.exec(text)) {
+			if (match[0].length === 0) {
+				const codePoint = text.codePointAt(zeroWidth.lastIndex);
+				if (codePoint !== undefined) visitedSlices.push(String.fromCodePoint(codePoint));
+				advanceRegexAfterEmptyMatch(zeroWidth, text);
+			}
+		}
+
+		expect(visitedSlices).toEqual([...text]);
+
+		const combined = /(?:tok_[a-z0-9]+|(?=🔐))/gu;
+		const matches: string[] = [];
+		for (let match = combined.exec(text); match !== null; match = combined.exec(text)) {
+			if (match[0].length === 0) {
+				advanceRegexAfterEmptyMatch(combined, text);
+				continue;
+			}
+			matches.push(match[0]);
+		}
+
+		expect(matches).toEqual(["tok_alpha123"]);
+	});
+});
+
 describe("SecretObfuscator regex behavior", () => {
+	it("obfuscates and restores secrets adjacent to astral emoji with Unicode regex flags", () => {
+		const obfuscator = new SecretObfuscator([
+			{ type: "regex", origin: "config", content: "tok_[a-z0-9]+", flags: "u" },
+		]);
+		const original = "🔐tok_alpha123🚀 and 🗝️tok_beta4567";
+		const obfuscated = obfuscator.obfuscate(original);
+		expect(obfuscated).not.toContain("tok_alpha123");
+		expect(obfuscated).not.toContain("tok_beta4567");
+		expect(obfuscated).toContain("🔐");
+		expect(obfuscated).toContain("🚀");
+		expect(obfuscated).toContain("🗝️");
+		expect(obfuscator.deobfuscate(obfuscated)).toBe(original);
+	});
+
 	it("obfuscates and deobfuscates regex matches with flags", () => {
 		const obfuscator = new SecretObfuscator([
 			{ type: "regex", origin: "config", content: "api[_-]?key\\s*=\\s*\\w+", flags: "i" },
