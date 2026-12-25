@@ -268,18 +268,26 @@ fn resolve_drive_relative(base: &Path, rel: &Path) -> Option<PathBuf> {
 				Prefix::Disk(d) | Prefix::VerbatimDisk(d) if d.eq_ignore_ascii_case(&drive)
 			)
 	);
-	let mut out = if same_drive {
+	let out = if same_drive {
 		base.to_path_buf()
 	} else {
 		let mut root = OsString::from(prefix.as_os_str());
 		root.push("\\");
 		PathBuf::from(root)
 	};
+	let mut out_os = out.into_os_string();
 	let rest = components.as_path();
 	if !rest.as_os_str().is_empty() {
-		out.push(rest);
+		// Append lexically instead of calling `PathBuf::push`, which re-parses
+		// `rest` for Windows drive prefixes (e.g. `C:D:\Windows` or `C:C:..`)
+		// and would discard `out` completely.
+		let bytes = out_os.as_encoded_bytes();
+		if !bytes.ends_with(b"\\") && !bytes.ends_with(b"/") {
+			out_os.push("\\");
+		}
+		out_os.push(rest.as_os_str());
 	}
-	Some(out)
+	Some(PathBuf::from(out_os))
 }
 
 /// The descriptor a path names, when it is one of the spellings a shell reads
@@ -1272,6 +1280,34 @@ mod tests {
 			});
 			scoped_cwd(Path::new("."), || {
 				assert_eq!(resolve("C:a"), Path::new(r"C:\a"));
+			});
+		}
+
+		#[test]
+		fn nested_drive_prefix_operands_append_lexically() {
+			let cwd = Path::new(r"C:\Temp\probe");
+			scoped_cwd(cwd, || {
+				assert_eq!(resolve("C:C:").as_os_str(), OsStr::new(r"C:\Temp\probe\C:"));
+				assert_eq!(resolve("C:C:.").as_os_str(), OsStr::new(r"C:\Temp\probe\C:."));
+				assert_eq!(resolve("C:C:..").as_os_str(), OsStr::new(r"C:\Temp\probe\C:.."));
+				assert_eq!(resolve("C:D:foo").as_os_str(), OsStr::new(r"C:\Temp\probe\D:foo"));
+				assert_eq!(
+					resolve(r"C:D:\Windows").as_os_str(),
+					OsStr::new(r"C:\Temp\probe\D:\Windows")
+				);
+			});
+			scoped_cwd(Path::new(r"D:\work"), || {
+				assert_eq!(resolve("C:C:").as_os_str(), OsStr::new(r"C:\C:"));
+				assert_eq!(resolve("C:C:.").as_os_str(), OsStr::new(r"C:\C:."));
+				assert_eq!(resolve("C:C:..").as_os_str(), OsStr::new(r"C:\C:.."));
+				assert_eq!(resolve("C:D:foo").as_os_str(), OsStr::new(r"C:\D:foo"));
+				assert_eq!(resolve(r"C:D:\Windows").as_os_str(), OsStr::new(r"C:\D:\Windows"));
+			});
+			scoped_cwd(Path::new(r"C:\"), || {
+				assert_eq!(resolve("C:C:..").as_os_str(), OsStr::new(r"C:\C:.."));
+			});
+			scoped_cwd(Path::new("C:/Temp/"), || {
+				assert_eq!(resolve("C:D:foo").as_os_str(), OsStr::new("C:/Temp/D:foo"));
 			});
 		}
 

@@ -1370,6 +1370,81 @@ mod tests {
 		assert!(sentinel.is_file(), "sentinel must remain");
 		assert!(parent_sentinel.is_file(), "parent sentinel must remain");
 
+		// Nested drive-prefix operands must stay anchored lexically inside the
+		// scope cwd (or on the outer drive root) instead of escaping via
+		// `PathBuf::push` re-parsing the tail.
+		let other_drive = if drive.eq_ignore_ascii_case("D:") {
+			"C:"
+		} else {
+			"D:"
+		};
+		for (operand, expected_suffix) in [
+			(format!("{drive}{drive}"), format!(r"\{drive}")),
+			(format!("{drive}{drive}."), format!(r"\{drive}.")),
+			(format!("{drive}{drive}.."), format!(r"\{drive}..")),
+			(format!("{drive}{other_drive}foo"), format!(r"\{other_drive}foo")),
+			(format!(r"{drive}{other_drive}\Windows"), format!(r"\{other_drive}\Windows")),
+		] {
+			let expected = format!("{}{expected_suffix}", cwd.display());
+			let resolved = {
+				let io = ScopeIo {
+					stdin:                 Box::new(io::empty()),
+					fds:                   Vec::new(),
+					stdin_is_search_input: false,
+					stdout:                Box::new(io::sink()),
+					stdout_is_terminal:    false,
+					stderr:                Box::new(io::sink()),
+					cwd:                   cwd.clone(),
+					env:                   HashMap::new(),
+					cancel:                Arc::new(AtomicBool::new(false)),
+				};
+				scope(io, || veyyon_uutils_ctx::resolve(&operand))
+			};
+			assert_eq!(
+				resolved.as_os_str(),
+				std::ffi::OsStr::new(&expected),
+				"unexpected lexical resolution for {operand:?}",
+			);
+			let (code, err) = run_rm(&cwd, &["-r", operand.as_str()]);
+			assert_eq!(code, 1, "expected nested prefix {operand:?} to fail, stderr: {err}");
+			assert!(cwd.is_dir(), "cwd must survive rm -r {operand:?}");
+			assert!(sentinel.is_file(), "sentinel must survive rm -r {operand:?}");
+			assert!(parent_sentinel.is_file(), "parent sentinel must survive rm -r {operand:?}");
+		}
+
+		// Also cover the literal `C:C:`, `C:C:.`, `C:C:..`, `C:D:foo`, and
+		// `C:D:\Windows` forms against a `C:\Temp\probe` scope cwd.
+		for (operand, expected) in [
+			("C:C:", r"C:\Temp\probe\C:"),
+			("C:C:.", r"C:\Temp\probe\C:."),
+			("C:C:..", r"C:\Temp\probe\C:.."),
+			("C:D:foo", r"C:\Temp\probe\D:foo"),
+			(r"C:D:\Windows", r"C:\Temp\probe\D:\Windows"),
+		] {
+			let io = ScopeIo {
+				stdin:                 Box::new(io::empty()),
+				fds:                   Vec::new(),
+				stdin_is_search_input: false,
+				stdout:                Box::new(io::sink()),
+				stdout_is_terminal:    false,
+				stderr:                Box::new(io::sink()),
+				cwd:                   std::path::PathBuf::from(r"C:\Temp\probe"),
+				env:                   HashMap::new(),
+				cancel:                Arc::new(AtomicBool::new(false)),
+			};
+			let resolved = scope(io, || veyyon_uutils_ctx::resolve(operand));
+			assert_eq!(
+				resolved.as_os_str(),
+				std::ffi::OsStr::new(expected),
+				"unexpected lexical resolution for {operand:?}",
+			);
+			let (code, err) = run_rm(&cwd, &["-r", operand]);
+			assert_eq!(code, 1, "expected nested prefix {operand:?} to fail, stderr: {err}");
+			assert!(cwd.is_dir(), "cwd must survive rm -r {operand:?}");
+			assert!(sentinel.is_file(), "sentinel must survive rm -r {operand:?}");
+			assert!(parent_sentinel.is_file(), "parent sentinel must survive rm -r {operand:?}");
+		}
+
 		std::fs::remove_dir_all(&parent).ok();
 	}
 }
