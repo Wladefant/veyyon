@@ -580,7 +580,7 @@ describe("the AES-256-GCM frame seal", () => {
 			dependencies?: Record<string, string>;
 		};
 
-		expect(manifest.dependencies ?? {}).toEqual({ "@veyyon/model": "catalog:", "@veyyon/view": "catalog:" });
+		expect(manifest.dependencies ?? {}).toEqual({ "@veyyon/model": "workspace:*", "@veyyon/view": "workspace:*" });
 	});
 });
 

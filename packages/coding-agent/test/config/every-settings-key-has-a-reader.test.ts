@@ -14,10 +14,13 @@
  * it teaches the next person to silence it:
  *
  *   1. By literal, `settings.get("tools.approvalMode")`.
- *   2. By GROUP, `settings.getGroup("shellMinimizer")`, which returns the whole domain as
+ *   2. By LAYER PATH, `settings.layerValue("profile", ["agent", "antigravityBinary"])`,
+ *      where a security-sensitive key is read from a specific layer using a segment array
+ *      rather than a merged dotted literal.
+ *   3. By GROUP, `settings.getGroup("shellMinimizer")`, which returns the whole domain as
  *      an object whose fields are then used by their short names. Twelve groups are read
  *      this way and the individual keys never appear anywhere as strings.
- *   3. By TEMPLATE, `settings.get(\`magicKeywords.${keyword}\`)`, where the key is
+ *   4. By TEMPLATE, `settings.get(\`magicKeywords.${keyword}\`)`, where the key is
  *      assembled at runtime and no literal exists to find.
  *
  * And the reader need not be in this package: `auth.broker.url` and `auth.broker.token`
@@ -128,6 +131,30 @@ const SOURCE = FILES.map(entry => entry.text).join("\n");
 const KEYS = Object.keys(SETTINGS_SCHEMA);
 const GROUPS_READ = new Set(Array.from(SOURCE.matchAll(/getGroup\("([a-zA-Z0-9._]+)"\)/g), match => match[1]));
 
+/**
+ * Every dotted key read directly from a specific layer via `layerValue("profile", ["a", "b", ...])`.
+ * Only the leading contiguous string-literal segments are joined so dynamic trailing segments
+ * (such as `["agent", "antigravityProfiles", agent.name]`) resolve to the declared setting key
+ * (`"agent.antigravityProfiles"`) while variable-only calls contribute nothing.
+ */
+function layerValueKeys(source: string): Set<string> {
+	const out = new Set<string>();
+	for (const match of source.matchAll(/layerValue\(\s*["'][^"']+["']\s*,\s*\[([^\]]+)\]/g)) {
+		const rawArgs = match[1];
+		if (!rawArgs) continue;
+		const segments: string[] = [];
+		for (const part of rawArgs.split(",")) {
+			const literal = /^\s*(["'])([A-Za-z0-9_-]+)\1\s*$/.exec(part);
+			if (!literal?.[2]) break;
+			segments.push(literal[2]);
+		}
+		if (segments.length > 0) out.add(segments.join("."));
+	}
+	return out;
+}
+
+const LAYER_VALUE_KEYS = layerValueKeys(SOURCE);
+
 /** The characters a key is written in, which the quoted-text index below reads. */
 const KEY_TEXT = /^[A-Za-z0-9._-]+$/;
 /** The characters a group field is written in, which the field indexes below read. */
@@ -167,8 +194,9 @@ const BOUND_FIELDS = new Set(Array.from(SOURCE.matchAll(/[{,]\s*(\w+)(?=\s*[,}=:
  * and `authBrokerToken` are wired exactly this way, and were invisible to the walk until the
  * key list started coming from the schema.
  */
-function readerOf(key: string): "literal" | "group" | "assembled" | "binding" | "desktop" | null {
+function readerOf(key: string): "literal" | "layer" | "group" | "assembled" | "binding" | "desktop" | null {
 	if (QUOTED.has(key)) return "literal";
+	if (LAYER_VALUE_KEYS.has(key)) return "layer";
 	if (key in GLOBAL_SETTING_BINDINGS) return "binding";
 	if (key in ASSEMBLED_AT_RUNTIME) return "assembled";
 	if (key in READ_BY_THE_DESKTOP) return "desktop";
@@ -354,6 +382,19 @@ describe("the walk this lock depends on", () => {
 	it("distinguishes a wired key from an invented one", () => {
 		expect(readerOf("tools.approval")).not.toBeNull();
 		expect(readerOf("a.setting.that.does.not.exist")).toBeNull();
+	});
+
+	/**
+	 * Layer-specific reads pass segment arrays (`layerValue("profile", ["agent", "antigravityBinary"])`)
+	 * rather than dotted string literals. The lock extracts only leading literal segments so deleting
+	 * the call still fails the gate, while dynamic trailing keys stay supported.
+	 */
+	it("recognizes settings read through layerValue segment arrays", () => {
+		expect(LAYER_VALUE_KEYS.has("agent.antigravityBinary")).toBe(true);
+		expect(LAYER_VALUE_KEYS.has("agent.antigravityProfiles")).toBe(true);
+		expect(readerOf("agent.antigravityBinary")).toBe("layer");
+		expect(readerOf("agent.antigravityProfiles")).toBe("layer");
+		expect(LAYER_VALUE_KEYS.has("agent.doesNotExist")).toBe(false);
 	});
 
 	/**
