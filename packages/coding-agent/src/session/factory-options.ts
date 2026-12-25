@@ -38,7 +38,6 @@ import type { MnemopiSessionState } from "../memory/mnemopi/state";
 import type { AgentRegistry } from "../registry/agent-registry";
 import type { SecretIntakeHostConfiguration } from "../secrets/intake-host";
 import type { ProtectedCredentialResource } from "../secrets/protected-resources";
-
 import type { ClaimedTicket, TopicReplenishmentEngine } from "../task/topic-replenishment";
 import type { ConfiguredThinkingLevel } from "../thinking";
 import type { EventBus } from "../utils/event-bus";
@@ -262,13 +261,10 @@ export interface CreateAgentSessionOptions {
 	holdIrcUntilFirstPrompt?: boolean;
 	/** Inherited eval executor session id for agents sharing parent eval state. */
 	parentEvalSessionId?: string;
-
 	/** Session manager. Default: session stored under the configured agentDir sessions root */
 	sessionManager?: SessionManager;
-
 	/** Override local:// protocol options for agent local:// sharing. Default: uses the session's own artifacts dir and session ID. */
 	localProtocolOptions?: LocalProtocolOptions;
-
 	/** Settings instance. Default: Settings.init({ cwd, agentDir }) */
 	settings?: Settings;
 	/**
@@ -276,7 +272,6 @@ export interface CreateAgentSessionOptions {
 	 * through this field; accept it so their SDK calls keep the configured settings.
 	 */
 	settingsManager?: Settings | Promise<Settings>;
-
 	/** Whether UI is available (enables interactive tools like ask). Default: false */
 	hasUI?: boolean;
 
@@ -300,10 +295,8 @@ export interface CreateAgentSessionOptions {
 	 * requests, follows it), which is the right granularity for launch timing.
 	 */
 	onFirstChatDispatch?: () => void;
-
 	/** Whether to auto-approve all tool calls (--auto-approve CLI flag). Default: false */
 	autoApprove?: boolean;
-
 	/**
 	 * Start with the full permission bypass on (the `--dangerously-skip-permissions`
 	 * flag). Stronger than `autoApprove`: removes every prompt including per-tool
