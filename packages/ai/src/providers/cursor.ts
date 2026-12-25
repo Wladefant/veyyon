@@ -1019,7 +1019,7 @@ export const streamCursor: StreamFunction<"cursor-agent"> = (
 	options?: CursorOptions,
 ): AssistantMessageEventStream => {
 	const stream = new AssistantMessageEventStream();
-	void new CursorTurn(model, context, options, stream).run();
+	void new CursorTurn(model, withPromptLast(context), options, stream).run();
 	return stream;
 };
 
@@ -3043,6 +3043,20 @@ function findLastUserMessageIndex(messages: Message[]): number {
 }
 
 /**
+ * Puts the turn's user prompt last. Hosts append context after the prompt
+ * (developer messages from `context` hooks), and Cursor sends the last message
+ * as the run's user message: trailing context would stand in for the prompt,
+ * and the prompt would ride in history. The context moves ahead of the prompt.
+ */
+function withPromptLast(context: Context): Context {
+	const { messages } = context;
+	let index = messages.length - 1;
+	while (index >= 0 && messages[index].role === "developer") index--;
+	if (index === messages.length - 1 || messages[index]?.role !== "user") return context;
+	return { ...context, messages: [...messages.slice(0, index), ...messages.slice(index + 1), messages[index]] };
+}
+
+/**
  * Build the `rootPromptMessagesJson` head: one placeholder system message, and nothing else.
  *
  * The caller's prompt is NOT put here. This server fetches these blobs and then rebuilds the
@@ -3327,7 +3341,9 @@ export async function buildGrpcRequest(
 	systemPromptBlobIds: ReadonlySet<string>;
 }> {
 	// Cursor's run request has no tool-choice field, so a required call rides the turn as text.
-	const context = carryRequiredToolCall(requestContext, options?.toolChoice, "open");
+	// Move trailing developer context ahead of the user prompt first so both the active
+	// `userMessageAction` and any required-tool instruction stay bound to the user prompt.
+	const context = carryRequiredToolCall(withPromptLast(requestContext), options?.toolChoice, "open");
 	const blobStore = state.blobStore;
 
 	const systemPromptJsons = buildCursorSystemPromptJsons();
