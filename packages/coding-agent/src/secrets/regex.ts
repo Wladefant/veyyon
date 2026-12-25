@@ -421,6 +421,22 @@ function validatePatternSafety(pattern: string, flags: string): void {
 	}
 }
 
+/**
+ * Advance a global regex past an empty match without splitting a surrogate pair.
+ *
+ * `lastIndex++` steps by one UTF-16 code unit, which can land inside an astral character's
+ * surrogate pair when scanning text with emoji or other supplementary code points. Advancing by
+ * the full code point width keeps `lastIndex` on a code point boundary.
+ */
+export function advanceRegexAfterEmptyMatch(regex: RegExp, text: string): void {
+	if (regex.lastIndex < text.length) {
+		const codePoint = text.codePointAt(regex.lastIndex);
+		regex.lastIndex += codePoint !== undefined && codePoint > 0xffff ? 2 : 1;
+		return;
+	}
+	regex.lastIndex++;
+}
+
 /** Compile a secret regex entry with global scanning enabled and unsafe semantics refused. */
 export function compileSecretRegex(pattern: string, flags?: string): RegExp {
 	const literal = splitRegexLiteral(pattern);

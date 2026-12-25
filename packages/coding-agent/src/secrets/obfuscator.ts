@@ -25,7 +25,7 @@ import {
 	placeholderSecretName,
 } from "./placeholder";
 import { canObfuscatePlainValue, MIN_OBFUSCATABLE_LENGTH, type SecretRejection, secretCharacterLength } from "./policy";
-import { compileSecretRegex } from "./regex";
+import { advanceRegexAfterEmptyMatch, compileSecretRegex } from "./regex";
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Types
@@ -303,7 +303,9 @@ function buildPrefixTable(literal: string): Int32Array {
  * `#rootLatin1`; every other transition is one `Map` lookup by code unit.
  */
 class LiteralMatcher<T> {
-	readonly #nodes: Array<LiteralMatcherNode<T>> = [{ children: new Map(), depth: 0, fail: 0, outputLink: 0, outputs: [] }];
+	readonly #nodes: Array<LiteralMatcherNode<T>> = [
+		{ children: new Map(), depth: 0, fail: 0, outputLink: 0, outputs: [] },
+	];
 	readonly #rootLatin1 = new Int32Array(256);
 	readonly #longEntries: Array<{ literal: string; value: T; prefix: Int32Array }> = [];
 
@@ -333,7 +335,13 @@ class LiteralMatcher<T> {
 			let next = this.#nodes[nodeIndex].children.get(code);
 			if (next === undefined) {
 				next = this.#nodes.length;
-				this.#nodes.push({ children: new Map(), depth: this.#nodes[nodeIndex].depth + 1, fail: 0, outputLink: 0, outputs: [] });
+				this.#nodes.push({
+					children: new Map(),
+					depth: this.#nodes[nodeIndex].depth + 1,
+					fail: 0,
+					outputLink: 0,
+					outputs: [],
+				});
 				this.#nodes[nodeIndex].children.set(code, next);
 			}
 			nodeIndex = next;
@@ -462,7 +470,6 @@ class LiteralMatcher<T> {
 		}
 		return longest;
 	}
-
 }
 
 function assertBoundedSecretString(value: string): void {
@@ -1382,7 +1389,7 @@ export class SecretObfuscator {
 				const matchValue = match[0];
 				if (matchValue.length === 0) {
 					this.#reportOvermatch(entry, 0);
-					entry.regex.lastIndex++;
+					advanceRegexAfterEmptyMatch(entry.regex, state.text);
 					continue;
 				}
 				const matchEnd = match.index + matchValue.length;
