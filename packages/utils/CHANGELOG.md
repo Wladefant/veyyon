@@ -6,6 +6,7 @@
 
 ### Added
 
+- Support `exitOnly`, `deadlineMs`, and `waitMessage` registration options on `postmortem.register()` so long-running exit-only teardown can hold signal shutdown open past the default 10-second cleanup deadline ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Add host-boundary OpenTelemetry tracing (`traceHttpRequest`, `traceHostAction`, `traceAsyncOperation`), W3C `traceparent`/`tracestate` propagation, and single-shot sanitized `request.complete` wide events in `@veyyon/utils/request-telemetry` ([Refs #979](https://github.com/Wladefant/veyyon/issues/979)).
 
 ### Changed
