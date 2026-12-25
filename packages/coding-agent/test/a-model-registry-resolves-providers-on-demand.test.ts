@@ -47,40 +47,45 @@ describe("a model registry resolves providers on demand", () => {
 			copilot: "github-copilot:models-v2:2fbcvq4blgsl0",
 			gitlab: "gitlab-duo-agent:m0mmx94chno3",
 			openCode: "t2cb2b50op0d",
+			openrouter: "openrouter:pseudo-api:2f80d2a34da9e32a:key:341242ff3617e8d5",
 		},
 		{
 			apiKey: "",
 			copilot: "github-copilot:models-v2:1w95264bf79ma",
 			gitlab: "gitlab-duo-agent",
 			openCode: "37p50ys9v9fy9",
+			openrouter: "openrouter:pseudo-api:2f80d2a34da9e32a:keyless",
 		},
-	])("retains persisted cache namespaces for credential '$apiKey'", ({ apiKey, copilot, gitlab, openCode }) => {
-		const config = {
-			baseUrl: "https://cache.example.test/v1/",
-			apiKey,
-			namespaceId: "team",
-			projectId: "project",
-			cwd: "/repo",
-		};
-		const cacheIds = Object.fromEntries(
-			PROVIDER_DESCRIPTORS.filter(descriptor => descriptor.resolveCacheProviderId).map(descriptor => [
-				descriptor.providerId,
-				descriptor.resolveCacheProviderId?.(config),
-			]),
-		);
-		// Literal persisted keys are independent of the shared factory/resolver
-		// implementation. A newly scoped provider requires an explicit fixture.
-		expect(cacheIds).toEqual({
-			cursor: "cursor:max-mode-v3",
-			"github-copilot": copilot,
-			"gitlab-duo-agent": gitlab,
-			litellm: "litellm:rich-v4:3camfxhbrhi2i",
-			"opencode-go": `opencode-go:models-v1:${openCode}`,
-			"opencode-zen": `opencode-zen:models-v1:${openCode}`,
-			openrouter: "openrouter:pseudo-api",
-			vllm: "vllm:3camfxhbrhi2i",
-		});
-	});
+	])(
+		"retains persisted cache namespaces for credential '$apiKey'",
+		({ apiKey, copilot, gitlab, openCode, openrouter }) => {
+			const config = {
+				baseUrl: "https://cache.example.test/v1/",
+				apiKey,
+				namespaceId: "team",
+				projectId: "project",
+				cwd: "/repo",
+			};
+			const cacheIds = Object.fromEntries(
+				PROVIDER_DESCRIPTORS.filter(descriptor => descriptor.resolveCacheProviderId).map(descriptor => [
+					descriptor.providerId,
+					descriptor.resolveCacheProviderId?.(config),
+				]),
+			);
+			// Literal persisted keys are independent of the shared factory/resolver
+			// implementation. A newly scoped provider requires an explicit fixture.
+			expect(cacheIds).toEqual({
+				cursor: "cursor:max-mode-v3",
+				"github-copilot": copilot,
+				"gitlab-duo-agent": gitlab,
+				litellm: "litellm:rich-v4:3camfxhbrhi2i",
+				"opencode-go": `opencode-go:models-v1:${openCode}`,
+				"opencode-zen": `opencode-zen:models-v1:${openCode}`,
+				openrouter,
+				vllm: "vllm:3camfxhbrhi2i",
+			});
+		},
+	);
 
 	it.each([
 		{ label: "default endpoint", baseUrl: undefined, apiKey: undefined },

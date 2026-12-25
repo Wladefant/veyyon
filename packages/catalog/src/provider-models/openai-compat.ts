@@ -1,7 +1,8 @@
+import { createHash } from "node:crypto";
 import { getInstallId } from "@veyyon/utils/dirs";
 import { withScopedTimeoutSignal } from "@veyyon/utils/scoped-timeout";
 import { errorMessage } from "@veyyon/utils/type-guards";
-import { trimTrailingSlashes } from "@veyyon/utils/url";
+import { normalizeBaseUrl, trimTrailingSlashes } from "@veyyon/utils/url";
 import type { DiscoveryHooks } from "../discovery/failure";
 import type {
 	FetchOpenAICompatibleModelsOptions,
@@ -2730,24 +2731,40 @@ export interface OpenRouterModelManagerConfig {
 	fetch?: FetchImpl;
 }
 
+const OPENROUTER_DEFAULT_BASE_URL = "https://openrouter.ai/api/v1";
 const OPENROUTER_CACHE_PROVIDER_ID = "openrouter:pseudo-api";
 
-export function resolveOpenrouterCacheProviderId(_config?: OpenRouterModelManagerConfig): string {
-	return OPENROUTER_CACHE_PROVIDER_ID;
+function normalizeOpenrouterBaseUrl(baseUrl?: string): string {
+	const normalized = normalizeBaseUrl(baseUrl, OPENROUTER_DEFAULT_BASE_URL);
+	if (!normalized) return OPENROUTER_DEFAULT_BASE_URL;
+	try {
+		return normalizeBaseUrl(new URL(normalized).toString(), OPENROUTER_DEFAULT_BASE_URL);
+	} catch {
+		return normalized;
+	}
+}
+
+export function resolveOpenrouterCacheProviderId(config?: OpenRouterModelManagerConfig): string {
+	const baseUrl = normalizeOpenrouterBaseUrl(config?.baseUrl);
+	const apiKey = config?.apiKey?.trim();
+	const endpointHash = createHash("sha256").update(baseUrl).digest("hex").slice(0, 16);
+	const credentialScope = apiKey ? `key:${createHash("sha256").update(apiKey).digest("hex").slice(0, 16)}` : "keyless";
+	return `${OPENROUTER_CACHE_PROVIDER_ID}:${endpointHash}:${credentialScope}`;
 }
 
 export function openrouterModelManagerOptions(
 	config?: OpenRouterModelManagerConfig,
 ): ModelManagerOptions<"openrouter"> {
-	const apiKey = config?.apiKey;
-	const baseUrl = config?.baseUrl ?? "https://openrouter.ai/api/v1";
+	const apiKey = config?.apiKey?.trim() || undefined;
+	const baseUrl = normalizeOpenrouterBaseUrl(config?.baseUrl);
 	const references = createBundledReferenceMap<"openrouter">("openrouter");
 	return {
 		providerId: "openrouter",
-		// Older builds cached OpenRouter discovery rows as `api: "openai-completions"`.
-		// Namespace the refreshed pseudo-API cache separately so those rows cannot
-		// override bundled `api: "openrouter"` models during online-if-uncached startup.
-		cacheProviderId: OPENROUTER_CACHE_PROVIDER_ID,
+		// Older builds cached OpenRouter discovery rows as `api: "openai-completions"`,
+		// and a shared namespace let a keyless or wider-key roster serve
+		// workspace-guardrailed models to a restricted key. Partition the cache by
+		// normalized base URL and a non-reversible API key hash (distinct from keyless).
+		cacheProviderId: resolveOpenrouterCacheProviderId(config),
 		fetchDynamicModels: hooks =>
 			fetchOpenAICompatibleModels({
 				onFailure: hooks?.onFailure,
