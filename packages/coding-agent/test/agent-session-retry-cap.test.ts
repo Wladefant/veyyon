@@ -1169,6 +1169,193 @@ describe("AgentSession retry delay cap", () => {
 		expect(last.content).toContainEqual({ type: "text", text: "recovered after empty reasonless abort" });
 	});
 
+	it("stops retrying after two consecutive generic aborts even when maxRetries is higher", async () => {
+		const model = requireBundledModel("anthropic", "claude-sonnet-4-5");
+
+		const mock = createMockModel({
+			responses: [
+				{ stopReason: "aborted", errorMessage: "Request was aborted" },
+				{ stopReason: "aborted", errorMessage: "Request was aborted" },
+				{ stopReason: "aborted", errorMessage: "Request was aborted" },
+				{ content: ["unused success"] },
+			],
+		});
+		const agent = new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: {
+				model,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
+			},
+			streamFn: mock.stream,
+		});
+
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.baseDelayMs": 5,
+			"retry.maxDelayMs": 5_000,
+			"retry.maxRetries": 5,
+			"retry.modelFallback": true,
+		});
+		settings.setDefaultModel(`${model.provider}/${model.id}`);
+
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+		});
+
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		const retryStartEvents: AutoRetryStartEvent[] = [];
+		const retryEndEvents: AutoRetryEndEvent[] = [];
+		const fallbackEvents: Array<Extract<AgentSessionEvent, { type: "retry_fallback_applied" }>> = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") retryStartEvents.push(event);
+			if (event.type === "auto_retry_end") retryEndEvents.push(event);
+			if (event.type === "retry_fallback_applied") fallbackEvents.push(event);
+		});
+
+		await session.prompt("Trigger consecutive generic aborts");
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(3);
+		expect(retryStartEvents).toHaveLength(2);
+		expect(retryEndEvents).toHaveLength(1);
+		expect(retryEndEvents[0]).toMatchObject({
+			success: false,
+			attempt: 2,
+			finalError: "Request was aborted",
+		});
+		expect(fallbackEvents).toHaveLength(0);
+		const last = lastAssistant(session);
+		expect(last.stopReason).toBe("aborted");
+		expect(last.errorMessage).toBe("Request was aborted");
+		expect(session.isRetrying).toBe(false);
+	});
+
+	it("resets the consecutive generic abort streak on an intervening non-abort retryable error", async () => {
+		const model = requireBundledModel("anthropic", "claude-sonnet-4-5");
+
+		const mock = createMockModel({
+			responses: [
+				{ stopReason: "aborted", errorMessage: "Request was aborted" },
+				{ stopReason: "aborted", errorMessage: "Request was aborted" },
+				{ throw: "503 service unavailable: overloaded_error" },
+				{ stopReason: "aborted", errorMessage: "Request was aborted" },
+				{ stopReason: "aborted", errorMessage: "Request was aborted" },
+				{ content: ["recovered after reset streak"] },
+			],
+		});
+		const agent = new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: {
+				model,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
+			},
+			streamFn: mock.stream,
+		});
+
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.baseDelayMs": 5,
+			"retry.maxDelayMs": 5_000,
+			"retry.maxRetries": 5,
+		});
+		settings.setDefaultModel(`${model.provider}/${model.id}`);
+
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+		});
+
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		const retryStartEvents: AutoRetryStartEvent[] = [];
+		const retryEndEvents: AutoRetryEndEvent[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") retryStartEvents.push(event);
+			if (event.type === "auto_retry_end") retryEndEvents.push(event);
+		});
+
+		await session.prompt("Trigger generic aborts separated by a 503");
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(6);
+		expect(retryStartEvents).toHaveLength(5);
+		expect(retryEndEvents).toHaveLength(1);
+		expect(retryEndEvents[0]).toMatchObject({ success: true, attempt: 5 });
+		const last = lastAssistant(session);
+		expect(last.stopReason).toBe("stop");
+		expect(last.content).toContainEqual({ type: "text", text: "recovered after reset streak" });
+	});
+
+	it("resets the consecutive generic abort streak after recovery", async () => {
+		const model = requireBundledModel("anthropic", "claude-sonnet-4-5");
+
+		const mock = createMockModel({
+			responses: [
+				{ stopReason: "aborted", errorMessage: "Request was aborted" },
+				{ stopReason: "aborted", errorMessage: "Request was aborted" },
+				{ content: ["first recovery"] },
+				{ stopReason: "aborted", errorMessage: "Request was aborted" },
+				{ stopReason: "aborted", errorMessage: "Request was aborted" },
+				{ content: ["second recovery"] },
+			],
+		});
+		const agent = new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: {
+				model,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
+			},
+			streamFn: mock.stream,
+		});
+
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.baseDelayMs": 5,
+			"retry.maxDelayMs": 5_000,
+			"retry.maxRetries": 5,
+		});
+		settings.setDefaultModel(`${model.provider}/${model.id}`);
+
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+		});
+
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		const retryStartEvents: AutoRetryStartEvent[] = [];
+		const retryEndEvents: AutoRetryEndEvent[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") retryStartEvents.push(event);
+			if (event.type === "auto_retry_end") retryEndEvents.push(event);
+		});
+
+		await session.prompt("First prompt with generic aborts");
+		await session.waitForIdle();
+		await session.prompt("Second prompt with generic aborts");
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(6);
+		expect(retryStartEvents).toHaveLength(4);
+		expect(retryEndEvents).toHaveLength(2);
+		expect(retryEndEvents[0]).toMatchObject({ success: true, attempt: 2 });
+		expect(retryEndEvents[1]).toMatchObject({ success: true, attempt: 2 });
+		const last = lastAssistant(session);
+		expect(last.stopReason).toBe("stop");
+		expect(last.content).toContainEqual({ type: "text", text: "second recovery" });
+	});
+
 	it("does not retry reasonless aborted turns that have partial content", async () => {
 		const model = requireBundledModel("anthropic", "claude-sonnet-4-5");
 

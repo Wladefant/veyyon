@@ -49,6 +49,7 @@ import { RetryFallback, type RetryFallbackSession } from "./retry-fallback";
 // Match the exact close that the WebSocket transport emits.
 const WEBSOCKET_CLOSE = /^websocket closed \((\d+)\)$/;
 const PRIMARY_OUTAGE_WINDOW_MS = 60_000;
+const GENERIC_ABORT_MAX_RETRIES = 2;
 const DNS_LOOKUP_FAILURE = /\bENOTFOUND[\s"']+([a-z0-9.-]+)/i;
 const CLOUD_CODE_DNS_HOSTS = [CLOUD_CODE_ENDPOINT, ...ANTIGRAVITY_ENDPOINTS].map(
 	endpoint => new URL(endpoint).hostname,
@@ -137,6 +138,7 @@ export class RetryRuntime {
 	readonly #host: RetryHost;
 	#abortController: AbortController | undefined = undefined;
 	#attempt = 0;
+	#genericAbortStreak = 0;
 	#primaryOutageDeadline: number | undefined;
 	#retriedCodexClose = false;
 	readonly #retriedDnsSelectors = new Set<string>();
@@ -186,6 +188,7 @@ export class RetryRuntime {
 		// the scheduled continue, which does not pass through here, so the cap still terminates a
 		// provider that dies every attempt.
 		this.#batchContinues = 0;
+		this.#genericAbortStreak = 0;
 		this.#retriedCodexClose = false;
 		this.#primaryOutageDeadline = undefined;
 		this.#retriedDnsSelectors.clear();
@@ -533,6 +536,7 @@ export class RetryRuntime {
 			logger.error("Retry recovery failed", { error: failure, originalError: message.errorMessage });
 			const attempt = this.#attempt;
 			this.#attempt = 0;
+			this.#genericAbortStreak = 0;
 			this.#pendingRecoveredErrors = [];
 			await this.#host.emitSessionEvent({
 				type: "auto_retry_end",
@@ -556,7 +560,9 @@ export class RetryRuntime {
 		if (!retrySettings.enabled && !options?.fireworksFastFallback) return false;
 
 		const generation = this.#host.promptGeneration();
+		if (this.#attempt === 0) this.#genericAbortStreak = 0;
 		this.#attempt++;
+		this.#genericAbortStreak = isGenericAbortSentinel(message) ? this.#genericAbortStreak + 1 : 0;
 
 		// Create the retry gate on the first attempt so waitForRetry() can await it.
 		this.#ensureGate();
@@ -576,7 +582,7 @@ export class RetryRuntime {
 			// (every rotation sets switchedCredential and skips it), so without
 			// this last resort a provider-wide usage cap never fails over to the
 			// configured chain.
-			budgetExhausted: this.#attempt > policy.maxRetries,
+			budgetExhausted: this.#attempt > policy.maxRetries || this.#genericAbortStreak > GENERIC_ABORT_MAX_RETRIES,
 			classifierRefusal: isProviderRefusalMessage(message),
 			modelNotInPlan: AIError.is(id, AIError.Flag.ModelNotInPlan),
 			options: discardDraft ? { ...options, allowModelFallback: false } : options,
@@ -623,6 +629,7 @@ export class RetryRuntime {
 				await this.#endWithFailure(message, retriesSpent, message.errorMessage);
 			} else {
 				this.#attempt = 0;
+				this.#genericAbortStreak = 0;
 				this.resolve(message.stopReason);
 			}
 			return false;
@@ -655,6 +662,7 @@ export class RetryRuntime {
 			// Aborted during sleep - emit end event so UI can clean up
 			const cancelledAttempt = this.#attempt;
 			this.#attempt = 0;
+			this.#genericAbortStreak = 0;
 			await this.#host.emitSessionEvent({
 				type: "auto_retry_end",
 				success: false,
@@ -865,6 +873,7 @@ export class RetryRuntime {
 			// The fallback model gets a fresh retry budget — leaving the spent
 			// counter in place would exhaust it again on its first error.
 			this.#attempt = 1;
+			this.#genericAbortStreak = 0;
 		}
 		if (
 			attempt.options?.knownEndpointDns &&
@@ -876,6 +885,7 @@ export class RetryRuntime {
 		}
 		if (attempt.classifierRefusal && !switchedModel) {
 			this.#attempt = 0;
+			this.#genericAbortStreak = 0;
 			this.resolve(message.stopReason);
 			return true;
 		}
@@ -892,6 +902,7 @@ export class RetryRuntime {
 		const switchOnly = attempt.options?.fireworksFastFallback || attempt.options?.hardErrorFallback;
 		if (switchOnly && !switchedModel && !this.#isRetryableError(message)) {
 			this.#attempt = 0;
+			this.#genericAbortStreak = 0;
 			this.resolve(message.stopReason);
 			return true;
 		}
@@ -918,6 +929,7 @@ export class RetryRuntime {
 	async #endWithFailure(message: AssistantMessage, attempt: number, finalError: string | undefined): Promise<true> {
 		await this.#host.persistLifecycleErrorMessage(message);
 		this.#attempt = 0;
+		this.#genericAbortStreak = 0;
 		await this.#host.emitSessionEvent({ type: "auto_retry_end", success: false, attempt, finalError });
 		this.#pendingRecoveredErrors = [];
 		this.resolve(message.stopReason); // Resolve so waitForRetry() completes
@@ -1009,6 +1021,7 @@ export class RetryRuntime {
 		const attempt = this.#attempt;
 		const gate = this.#gate;
 		this.#attempt = 0;
+		this.#genericAbortStreak = 0;
 		const localError = errorMessage(error);
 		this.#pendingRecoveredErrors = [];
 		try {
@@ -1049,6 +1062,7 @@ export class RetryRuntime {
 
 		// Reset retry budget for a fresh attempt
 		this.#attempt = 0;
+		this.#genericAbortStreak = 0;
 		this.#primaryOutageDeadline = undefined;
 		this.#retriedCodexClose = false;
 		this.#retriedDnsSelectors.clear();
@@ -1096,7 +1110,10 @@ export class RetryRuntime {
 		const batchContinues = this.#batchContinues;
 		const landed = message.stopReason !== "error" && !isEmptyAssistantStop(message);
 		if (landed) {
-			if (message.stopReason !== "aborted") this.#fallback.closePrimaryProbe();
+			if (message.stopReason !== "aborted") {
+				this.#fallback.closePrimaryProbe();
+				this.#genericAbortStreak = 0;
+			}
 			// A turn that reached the provider and came back with something is the evidence the
 			// transport recovered; the next transport death gets the full budget. An EMPTY turn is
 			// not that evidence: clearing the counter on one would leave the end event below nothing
@@ -1173,6 +1190,7 @@ export class RetryRuntime {
 		});
 		this.#pendingRecoveredErrors = [];
 		this.#attempt = 0;
+		this.#genericAbortStreak = 0;
 		// The cap ends the cycle for a continuation's announced wait too: the end
 		// above closed it, and leaving the counter set would let the next landed
 		// turn emit a second end reporting a recovery that never happened.
