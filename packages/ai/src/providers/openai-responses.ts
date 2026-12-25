@@ -108,6 +108,7 @@ import {
 	getOpenRouterResponsesSessionId,
 	isCompiledGrammarTooLargeStrictError,
 	isOpenAIResponsesProgressEvent,
+	isOpenAIResponsesRefusedEncryptedReasoningError,
 	isOpenRouterAnthropicModel,
 	isStrictToolsDisabledForScope,
 	isToolChoiceRejectedForScope,
@@ -116,6 +117,7 @@ import {
 	type OpenAIStrictToolsState,
 	type OpenAIToolChoiceState,
 	rejectToolChoiceForScope,
+	replaysEncryptedReasoning,
 	resolveOpenAICompatPolicy,
 	resolveOpenAIOutputTokenParam,
 	resolveOpenAIRequestSetup,
@@ -491,6 +493,12 @@ class ResponsesReasoningEffortFallbacks {
 	}
 }
 
+/** Shared mutable state across outer empty-completion retries for one caller turn. */
+interface OpenAIResponsesAttemptState {
+	/** Set once the server refused replayed encrypted reasoning; later attempts build without it. */
+	dropEncryptedReasoning: boolean;
+}
+
 /** What one attempt sends. */
 interface OpenAIResponsesAttempt {
 	/** Full-transcript params; the chain baseline records these when the attempt succeeds. */
@@ -541,6 +549,8 @@ class OpenAIResponsesStreamRun {
 	#sentPreviousResponseId: string | undefined;
 	/** Set once a rejection dropped strict tools; every later rebuild of this call keeps them off. */
 	#strictToolsDisabled = false;
+	#encryptedReasoningRetryAvailable = true;
+	readonly #attemptState: OpenAIResponsesAttemptState;
 	readonly #preparedRequests = new WeakMap<
 		OpenAIResponsesSamplingParams,
 		{ wireParams: OpenAIResponsesSamplingParams; wireBodyJson?: string }
@@ -551,7 +561,9 @@ class OpenAIResponsesStreamRun {
 		readonly context: Context,
 		readonly options: OpenAIResponsesOptions | undefined,
 		readonly stream: AssistantMessageEventStream,
+		attemptState: OpenAIResponsesAttemptState,
 	) {
+		this.#attemptState = attemptState;
 		this.#output = createInitialResponsesAssistantMessage(model.api, model.provider, model.id);
 		this.#abortTracker = createAbortSourceTracker(options?.signal);
 		const onSseEvent = options?.onSseEvent;
@@ -598,7 +610,16 @@ class OpenAIResponsesStreamRun {
 		const sessionState = getOpenAIResponsesProviderSessionState(model, options?.providerSessionState);
 		const strictToolsScope = getOpenAIStrictToolsScope(model, baseUrl);
 		const toolChoiceState = sessionState ?? createOpenAIToolChoiceState();
-		const built = buildParams(model, context, options, sessionState, strictToolsScope, false, toolChoiceState);
+		const built = buildParams(
+			model,
+			context,
+			options,
+			sessionState,
+			strictToolsScope,
+			false,
+			toolChoiceState,
+			this.#attemptState.dropEncryptedReasoning,
+		);
 		const resolvedBaseUrl = trimTrailingSlashes(baseUrl ?? "https://api.openai.com/v1");
 		const effortFallbacks = new ResponsesReasoningEffortFallbacks(model, resolvedBaseUrl, sessionState);
 		if (isOpenAIResponsesStatefulEnabled(options, baseUrl) && routingSessionId && sessionState) {
@@ -648,13 +669,15 @@ class OpenAIResponsesStreamRun {
 
 	/**
 	 * POST the request, retrying on the rung a rejection allows: a reasoning-effort fallback, then
+	 * dropping rejected `tool_choice`, then stripping refused encrypted reasoning blobs, then
 	 * dropping strict tools, then a full-transcript replay when the chain baseline was rejected.
 	 * Each rung runs at most once per cause, so the loop ends.
 	 */
 	async #open(
 		plan: OpenAIResponsesRequestPlan,
+		initialAttempt: OpenAIResponsesAttempt = plan.firstAttempt,
 	): Promise<{ handle: OpenAIStreamHandle<ResponseStreamEvent>; attempt: OpenAIResponsesAttempt }> {
-		let attempt = plan.firstAttempt;
+		let attempt = initialAttempt;
 		// Copilot retry policy rejects a latched abort before invoking its
 		// callback, so preserve the payload-inspection contract outside it.
 		if (this.#abortTracker.requestSignal.aborted) {
@@ -670,6 +693,46 @@ class OpenAIResponsesStreamRun {
 				attempt = this.#retryAttempt(plan, attempt, error);
 			}
 		}
+	}
+
+	/**
+	 * The server refused a replayed encrypted reasoning blob (key rotation,
+	 * another credential): resending fails the same way, so rebuild the full
+	 * transcript once without any earlier blob. Text, tool calls and results stay.
+	 */
+	#retryWithoutEncryptedReasoning(
+		plan: OpenAIResponsesRequestPlan,
+		attempt: OpenAIResponsesAttempt,
+		error: unknown,
+	): OpenAIResponsesAttempt | undefined {
+		if (
+			!this.#encryptedReasoningRetryAvailable ||
+			this.#abortTracker.requestSignal.aborted ||
+			!isOpenAIResponsesRefusedEncryptedReasoningError(error) ||
+			!replaysEncryptedReasoning(attempt.params.input)
+		) {
+			return undefined;
+		}
+		this.#encryptedReasoningRetryAvailable = false;
+		this.#attemptState.dropEncryptedReasoning = true;
+		if (this.#chainState) resetOpenAIResponsesChainState(this.#chainState);
+		const built = buildParams(
+			this.model,
+			this.context,
+			this.options,
+			plan.sessionState,
+			plan.strictToolsScope,
+			this.#strictToolsDisabled,
+			plan.toolChoiceState,
+			true,
+		);
+		plan.effortFallbacks.apply(built.params);
+		logger.debug("OpenAI responses replayed encrypted reasoning refused; retrying without it", {
+			provider: this.model.provider,
+			model: this.model.id,
+			error: errorMessage(error),
+		});
+		return this.#chainAttempt(built.params, built.strictToolsApplied);
 	}
 
 	/** The attempt that answers `error`; rethrows it when no rung of the ladder does. */
@@ -705,10 +768,13 @@ class OpenAIResponsesStreamRun {
 				plan.strictToolsScope,
 				this.#strictToolsDisabled,
 				plan.toolChoiceState,
+				this.#attemptState.dropEncryptedReasoning,
 			);
 			plan.effortFallbacks.apply(built.params);
 			return this.#chainAttempt(built.params, built.strictToolsApplied);
 		}
+		const encryptedReasoningRetry = this.#retryWithoutEncryptedReasoning(plan, attempt, error);
+		if (encryptedReasoningRetry) return encryptedReasoningRetry;
 		const compiledGrammarTooLarge =
 			isOpenRouterAnthropicModel(model) && isCompiledGrammarTooLargeStrictError(error, captured);
 		if (
@@ -727,6 +793,7 @@ class OpenAIResponsesStreamRun {
 				plan.strictToolsScope,
 				true,
 				plan.toolChoiceState,
+				this.#attemptState.dropEncryptedReasoning,
 			);
 			return this.#chainAttempt(built.params, built.strictToolsApplied);
 		}
@@ -763,6 +830,7 @@ class OpenAIResponsesStreamRun {
 			plan.strictToolsScope,
 			this.#strictToolsDisabled,
 			plan.toolChoiceState,
+			this.#attemptState.dropEncryptedReasoning,
 		);
 		// Only ZDR forces `store: false` (the org never persists responses). A
 		// non-ZDR stale baseline is transient, so keep storing: the full-context
@@ -905,15 +973,27 @@ class OpenAIResponsesStreamRun {
 				return { ...res, attempt };
 			} catch (error) {
 				const failure = abortTracker.getLocalAbortReason() ?? error;
-				if (
-					sawReplayUnsafe ||
-					abortTracker.requestSignal.aborted ||
-					abortTracker.wasCallerAbort() ||
-					retryAttempt >= OPENAI_RESPONSES_MAX_TRANSIENT_STREAM_RETRIES ||
-					!isRetryableOpenAIResponsesStreamFailure(failure)
-				) {
+				const replaySafe =
+					!sawReplayUnsafe && !abortTracker.requestSignal.aborted && !abortTracker.wasCallerAbort();
+				// An in-stream refusal of replayed encrypted reasoning, before any output.
+				const encryptedReasoningRetryAttempt = replaySafe
+					? this.#retryWithoutEncryptedReasoning(plan, attempt, failure)
+					: undefined;
+				const canRetryTransient =
+					replaySafe &&
+					retryAttempt < OPENAI_RESPONSES_MAX_TRANSIENT_STREAM_RETRIES &&
+					isRetryableOpenAIResponsesStreamFailure(failure);
+				if (!encryptedReasoningRetryAttempt && !canRetryTransient) {
 					forwardEvents();
 					throw failure;
+				}
+				this.#resetOutputForRetry();
+				if (encryptedReasoningRetryAttempt) {
+					if (abortTracker.wasCallerAbort()) throw new AIError.RequestAbortError();
+					const reopened = await this.#open(plan, encryptedReasoningRetryAttempt);
+					handle = reopened.handle;
+					attempt = reopened.attempt;
+					continue;
 				}
 				retryAttempt++;
 				logger.debug("OpenAI responses stream ended before replay-unsafe output; retrying", {
@@ -922,14 +1002,13 @@ class OpenAIResponsesStreamRun {
 					attempt: retryAttempt,
 					error: errorMessage(failure),
 				});
-				this.#resetOutputForRetry();
 				if (options?.providerRetryWait) {
 					await options.providerRetryWait(OPENAI_RESPONSES_TRANSIENT_STREAM_RETRY_DELAY_MS, options.signal);
 				} else {
 					await scheduler.wait(OPENAI_RESPONSES_TRANSIENT_STREAM_RETRY_DELAY_MS, { signal: options?.signal });
 				}
 				if (abortTracker.wasCallerAbort()) throw new AIError.RequestAbortError();
-				const reopened = await this.#open(plan);
+				const reopened = await this.#open(plan, attempt);
 				handle = reopened.handle;
 				attempt = reopened.attempt;
 			}
@@ -995,7 +1074,10 @@ class OpenAIResponsesStreamRun {
 				kind: "runtime",
 			});
 		}
-		output.providerPayload = createOpenAIResponsesHistoryPayload(model.provider, nativeOutputItems);
+		const historyPayload = createOpenAIResponsesHistoryPayload(model.provider, nativeOutputItems);
+		// Persisted with the turn so later requests, even after a restart, omit the refused blobs.
+		if (this.#attemptState.dropEncryptedReasoning) historyPayload.encryptedReasoningFloor = true;
+		output.providerPayload = historyPayload;
 		return { reason: output.stopReason, nativeOutputItems };
 	}
 
@@ -1070,10 +1152,11 @@ class OpenAIResponsesStreamRun {
 const streamOpenAIResponsesOnce = (
 	model: Model<"openai-responses">,
 	context: Context,
-	options?: OpenAIResponsesOptions,
+	options: OpenAIResponsesOptions | undefined,
+	attemptState: OpenAIResponsesAttemptState,
 ): AssistantMessageEventStream => {
 	const stream = new AssistantMessageEventStream();
-	void new OpenAIResponsesStreamRun(model, context, options, stream).run();
+	void new OpenAIResponsesStreamRun(model, context, options, stream, attemptState).run();
 	return stream;
 };
 
@@ -1083,8 +1166,12 @@ const streamOpenAIResponsesOnce = (
  * would otherwise stall the agent loop. Shared with the OpenAI-completions and
  * Anthropic providers via `withEmptyCompletionRetry`.
  */
-export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (model, context, options) =>
-	withEmptyCompletionRetry(model, context, options, streamOpenAIResponsesOnce);
+export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (model, context, options) => {
+	const attemptState: OpenAIResponsesAttemptState = { dropEncryptedReasoning: false };
+	return withEmptyCompletionRetry(model, context, options, (m, c, o) =>
+		streamOpenAIResponsesOnce(m, c, o, attemptState),
+	);
+};
 
 export function buildParams(
 	model: Model<"openai-responses">,
@@ -1094,6 +1181,7 @@ export function buildParams(
 	strictToolsScope?: OpenAIStrictToolsScope,
 	disableStrictToolsOverride = false,
 	toolChoiceState: OpenAIToolChoiceState | undefined = providerSessionState,
+	dropEncryptedReasoning = false,
 ): { params: OpenAIResponsesSamplingParams; strictToolsApplied: boolean } {
 	const policy = resolveOpenAICompatPolicy(model, {
 		endpoint: "responses",
@@ -1140,6 +1228,7 @@ export function buildParams(
 			policy.reasoning.requiresReasoningContentForToolCalls &&
 			(!policy.reasoning.filterReasoningHistory || policy.reasoning.allowsSyntheticReasoningContentForToolCalls),
 		repairOrphanOutputs: true,
+		dropEncryptedReasoning,
 	});
 
 	const cacheRetention = resolveCacheRetention(options?.cacheRetention);

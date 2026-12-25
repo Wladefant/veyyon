@@ -1798,6 +1798,47 @@ export interface BuildResponsesInputOptions<TApi extends Api> {
 	requiresReasoningReplayForAllTurns?: boolean;
 	/** As {@link requiresReasoningReplayForAllTurns}, but only for turns that contain a tool call. */
 	requiresReasoningReplayForToolCalls?: boolean;
+	/**
+	 * Replay no earlier turn's encrypted reasoning: the request retrying a
+	 * refused replay ({@link isOpenAIResponsesRefusedEncryptedReasoningError}).
+	 * Without it, only turns before the latest
+	 * {@link OpenAIResponsesHistoryPayload.encryptedReasoningFloor} lose theirs.
+	 */
+	dropEncryptedReasoning?: boolean;
+}
+
+/** A reasoning item carrying an opaque server-issued `encrypted_content` blob. */
+function isEncryptedReasoningItem(item: object | undefined): boolean {
+	return (
+		item !== undefined &&
+		"type" in item &&
+		item.type === "reasoning" &&
+		"encrypted_content" in item &&
+		typeof item.encrypted_content === "string"
+	);
+}
+
+/** Whether a built request replays any encrypted reasoning blob. */
+export function replaysEncryptedReasoning(input: ResponseInput | string | undefined): boolean {
+	return Array.isArray(input) && input.some(isEncryptedReasoningItem);
+}
+
+/**
+ * The server refused a replayed `encrypted_content` blob it no longer honors:
+ * issued under another key or credential (Meta: "reasoning `encrypted_content`
+ * was not issued to this caller", also behind gateways that prefix their own
+ * wording), expired, undecryptable, or unverifiable (OpenAI
+ * `invalid_encrypted_content`). Resending the same history fails the same way;
+ * one without the blobs does not.
+ */
+export function isOpenAIResponsesRefusedEncryptedReasoningError(error: unknown): boolean {
+	if (!error || typeof error !== "object") return false;
+	if ("code" in error && error.code === "invalid_encrypted_content") return true;
+	if (!("message" in error) || typeof error.message !== "string") return false;
+	if (/\binvalid_encrypted_content\b/i.test(error.message)) return true;
+	return /encrypted[ _]content\b.*?\b(?:was not issued to this caller|has expired|could not be verified|could not be decrypted|cannot be decrypted|failed to decrypt)/i.test(
+		error.message,
+	);
 }
 
 /**
@@ -1888,9 +1929,23 @@ class ResponsesInputBuilder<TApi extends Api> {
 				this.#messages.push({ role: systemRole, content: systemPrompt });
 			}
 		}
+		const transformedMessages = transformMessages(context.messages, model, normalizeResponsesToolCallIdForTransform);
+		// Turns before this index replay no encrypted reasoning: the server refused
+		// it once, and the turn that recovered (it carries the floor marker) was
+		// requested without it. Later turns' blobs were issued after the refusal.
+		let encryptedReasoningFloor = this.#options.dropEncryptedReasoning ? transformedMessages.length : 0;
+		for (let index = transformedMessages.length - 1; index > encryptedReasoningFloor; index--) {
+			const candidate = transformedMessages[index];
+			const payload = candidate.role === "assistant" ? candidate.providerPayload : undefined;
+			if (payload?.type === "openaiResponsesHistory" && payload.encryptedReasoningFloor === true) {
+				encryptedReasoningFloor = index;
+				break;
+			}
+		}
 		let msgIndex = 0;
-		for (const msg of transformMessages(context.messages, model, normalizeResponsesToolCallIdForTransform)) {
-			if (this.#append(msg, msgIndex)) msgIndex++;
+		for (let position = 0; position < transformedMessages.length; position++) {
+			const msg = transformedMessages[position];
+			if (this.#append(msg, msgIndex, position < encryptedReasoningFloor)) msgIndex++;
 		}
 		// Pair every call with its output, then relocate an assistant message wedged inside a
 		// tool-call batch (#11473, extends #8789). Hoist runs last so it also moves messages the repair injected.
@@ -1898,13 +1953,13 @@ class ResponsesInputBuilder<TApi extends Api> {
 	}
 
 	/** Appends one transcript message. Returns true when it takes a position in the `msg_<index>` id sequence. */
-	#append(msg: Message, msgIndex: number): boolean {
+	#append(msg: Message, msgIndex: number, dropEncryptedReasoning: boolean): boolean {
 		switch (msg.role) {
 			case "user":
 			case "developer":
-				return this.#appendInputMessage(msg);
+				return this.#appendInputMessage(msg, dropEncryptedReasoning);
 			case "assistant":
-				return this.#appendAssistantMessage(msg, msgIndex);
+				return this.#appendAssistantMessage(msg, msgIndex, dropEncryptedReasoning);
 			case "toolResult":
 				appendResponsesToolResultMessages(
 					this.#messages,
@@ -1920,7 +1975,7 @@ class ResponsesInputBuilder<TApi extends Api> {
 		}
 	}
 
-	#appendInputMessage(msg: UserMessage | DeveloperMessage): boolean {
+	#appendInputMessage(msg: UserMessage | DeveloperMessage, dropEncryptedReasoning: boolean): boolean {
 		const { model, nativeHistory, supportsDeveloperRole, developerStringContent } = this.#options;
 		const historyItems = nativeHistory
 			? getOpenAIResponsesHistoryItems(msg.providerPayload, model.provider)
@@ -1930,9 +1985,12 @@ class ResponsesInputBuilder<TApi extends Api> {
 			(nativeHistory?.replay ||
 				historyItems.some(item => item?.type === "compaction" || item?.type === "compaction_summary"))
 		) {
-			const sanitizedItems = sanitizeOpenAIResponsesHistoryItemsForReplay(this.#withoutReasoning(historyItems), {
-				supportsImageDetailOriginal: this.#supportsImageDetailOriginal,
-			});
+			const sanitizedItems = sanitizeOpenAIResponsesHistoryItemsForReplay(
+				this.#withoutReasoning(historyItems, dropEncryptedReasoning),
+				{
+					supportsImageDetailOriginal: this.#supportsImageDetailOriginal,
+				},
+			);
 			const replayItems = adaptResponsesReplayItemsForModel(
 				sanitizedItems,
 				this.#supportsCustomToolCalls,
@@ -1984,7 +2042,7 @@ class ResponsesInputBuilder<TApi extends Api> {
 		return true;
 	}
 
-	#appendAssistantMessage(msg: AssistantMessage, msgIndex: number): boolean {
+	#appendAssistantMessage(msg: AssistantMessage, msgIndex: number, dropEncryptedReasoning: boolean): boolean {
 		const { model, nativeHistory, preserveAssistantMessageIds } = this.#options;
 		// Providers replay stale native items even when the current request has
 		// disabled native replay (cold session state, filter policy). Consult
@@ -1997,7 +2055,7 @@ class ResponsesInputBuilder<TApi extends Api> {
 		let suppressHiddenEmptyFallback = false;
 		if (providerPayload) {
 			const sanitizedItems = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(
-				this.#withoutReasoning(providerPayload.items),
+				this.#withoutReasoning(providerPayload.items, dropEncryptedReasoning),
 				{ supportsImageDetailOriginal: this.#supportsImageDetailOriginal },
 			);
 			if (!sanitizedItems) {
@@ -2028,7 +2086,8 @@ class ResponsesInputBuilder<TApi extends Api> {
 			model,
 			msgIndex,
 			this.#knownCallIds,
-			!suppressHiddenEmptyFallback && this.#includeThinkingSignatures,
+			// A thinking signature embeds the turn's reasoning item, blob included.
+			!suppressHiddenEmptyFallback && !dropEncryptedReasoning && this.#includeThinkingSignatures,
 			this.#customCallIds,
 			preserveAssistantMessageIds,
 			this.#supportsCustomToolCalls,
@@ -2044,8 +2103,14 @@ class ResponsesInputBuilder<TApi extends Api> {
 		return true;
 	}
 
-	#withoutReasoning(items: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
-		return this.#options.nativeHistory?.filterReasoning ? items.filter(item => item?.type !== "reasoning") : items;
+	#withoutReasoning(
+		items: Array<Record<string, unknown>>,
+		dropEncryptedReasoning: boolean,
+	): Array<Record<string, unknown>> {
+		if (this.#options.nativeHistory?.filterReasoning) {
+			return items.filter(item => item?.type !== "reasoning");
+		}
+		return dropEncryptedReasoning ? items.filter(item => !isEncryptedReasoningItem(item)) : items;
 	}
 
 	#appendReplayItems(items: ResponseInput): void {
