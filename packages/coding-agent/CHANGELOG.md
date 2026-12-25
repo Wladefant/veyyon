@@ -20,6 +20,7 @@
 - Give non-isolated child tasks GitHub App command examples for the repository Git fetches from their working directory ([Refs #883](https://github.com/Wladefant/veyyon/issues/883)).
 - Keep a predecessor with a successor claim out of the parked roster and prevent it from waking without removing its history ([Refs #706](https://github.com/Wladefant/veyyon/issues/706)).
 - Keep lane watchdogs tied to each active tool's owned deadline or pinned foreground process, and hold startup IRC until the child's first prompt is accepted without emitting a false auto-reply notice ([#1415](https://github.com/Wladefant/veyyon/pull/1415)).
+- Keep ignored artifact allocation reservations out of the history directory cache budget, and avoid indexing unrelated tool results for a user-only bounded transcript prefix ([Refs #1121](https://github.com/Wladefant/veyyon/issues/1121)).
 
 ## [1.12.8] - 2026-12-05
 
