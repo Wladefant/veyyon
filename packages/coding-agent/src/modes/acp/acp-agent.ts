@@ -1,6 +1,5 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isDeepStrictEqual } from "node:util";
 import {
 	type Agent,
 	type AgentSideConnection,
@@ -41,10 +40,9 @@ import {
 	type SetSessionModeResponse,
 	type Usage,
 } from "@agentclientprotocol/sdk";
-import type { AgentMessage, AgentToolResult } from "@veyyon/agent-core";
+import type { AgentToolResult } from "@veyyon/agent-core";
 import { BlobStore, resolveImageDataSync } from "@veyyon/kernel/session/blob-store";
-import { readColdMessage } from "@veyyon/kernel/session/session-cold-payloads";
-import { readTranscriptMessagesForReplay } from "@veyyon/kernel/session/session-context";
+import { readBranchMessagesForReplay } from "@veyyon/kernel/session/session-context";
 import type { SessionEntry, UsageStatistics } from "@veyyon/kernel/session/session-entries";
 import type { SessionInfo as StoredSessionInfo } from "@veyyon/kernel/session/session-listing";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
@@ -114,6 +112,7 @@ import {
 	extractAssistantMessageText,
 	mapAgentSessionEventToAcpSessionUpdates,
 	normalizeReplayToolArguments,
+	toolEndNeedsStartArgs,
 } from "./acp-event-mapper";
 import { ACP_TERMINAL_AUTH_FLAG } from "./terminal-auth";
 
@@ -609,9 +608,28 @@ export class AcpAgent implements Agent {
 
 	async loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
 		assertAbsoluteCwd(params.cwd);
-		const record = await this.#loadManagedSession(params.sessionId, params.cwd, params.mcpServers, true);
-		for (const id of await record.session.refreshExternalTurn()) record.pendingExternalEntryIds.add(id);
-		await this.#replaySessionHistory(record);
+		const { record, openedFromDisk } = await this.#loadManagedSession(
+			params.sessionId,
+			params.cwd,
+			params.mcpServers,
+			true,
+		);
+		try {
+			for (const id of await record.session.refreshExternalTurn()) record.pendingExternalEntryIds.add(id);
+			await this.#replaySessionHistory(record);
+		} catch (error) {
+			if (openedFromDisk) {
+				try {
+					await this.#closeManagedSession(record.session.sessionId, record);
+				} catch (cleanupError) {
+					logger.warn("Failed to close freshly loaded ACP session after load error", {
+						sessionId: record.session.sessionId,
+						error: cleanupError,
+					});
+				}
+			}
+			throw error;
+		}
 		const response: LoadSessionResponse = {
 			configOptions: this.#buildConfigOptions(record.session),
 			modes: this.#buildModeState(record.session),
@@ -639,7 +657,7 @@ export class AcpAgent implements Agent {
 
 	async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
 		assertAbsoluteCwd(params.cwd);
-		const record = await this.#loadManagedSession(params.sessionId, params.cwd, params.mcpServers ?? []);
+		const { record } = await this.#loadManagedSession(params.sessionId, params.cwd, params.mcpServers ?? []);
 		const response: ResumeSessionResponse = {
 			configOptions: this.#buildConfigOptions(record.session),
 			modes: this.#buildModeState(record.session),
@@ -1087,12 +1105,12 @@ export class AcpAgent implements Agent {
 		cwd: string,
 		mcpServers: McpServer[],
 		searchAcrossCwds = false,
-	): Promise<ManagedSessionRecord> {
+	): Promise<{ record: ManagedSessionRecord; openedFromDisk: boolean }> {
 		const existing = this.#sessions.get(sessionId) ?? this.#reclaimBackgrounded(sessionId, cwd);
 		if (existing) {
 			assertMatchingCwd(existing.session, cwd);
 			await this.#configureMcpServers(existing, mcpServers);
-			return existing;
+			return { record: existing, openedFromDisk: false };
 		}
 		// Its turn ended while the claim was being made: wait until its record is
 		// released and its transcript closed, then open it from disk like any stored session.
@@ -1102,7 +1120,10 @@ export class AcpAgent implements Agent {
 		if (!storedSession) {
 			throw new Error(`ACP session not found: ${sessionId}`);
 		}
-		return await this.#openStoredSession(storedSession.path, cwd, mcpServers, sessionId);
+		return {
+			record: await this.#openStoredSession(storedSession.path, cwd, mcpServers, sessionId),
+			openedFromDisk: true,
+		};
 	}
 
 	async #forkManagedSession(params: ForkSessionRequest): Promise<ManagedSessionRecord> {
@@ -1755,8 +1776,11 @@ export class AcpAgent implements Agent {
 		return this.#connection.sessionUpdate({ sessionId, update: buildTodoPlanUpdate(phases) });
 	}
 
-	async #emitRecordedTodoPlan(record: ManagedSessionRecord): Promise<void> {
-		const snapshot = getLatestTodoPhasesSnapshotFromEntries(record.session.sessionManager.getBranch());
+	async #emitRecordedTodoPlan(
+		record: ManagedSessionRecord,
+		branch: SessionEntry[] = record.session.sessionManager.getBranch(),
+	): Promise<void> {
+		const snapshot = getLatestTodoPhasesSnapshotFromEntries(branch);
 		if (snapshot.found) await this.#emitTodoPlan(record.session.sessionId, snapshot.phases);
 	}
 
@@ -1843,30 +1867,13 @@ export class AcpAgent implements Agent {
 	async #replaySessionHistory(record: ManagedSessionRecord): Promise<void> {
 		const manager = record.session.sessionManager;
 		const cwd = manager.getCwd();
+		const branch = manager.getBranch();
 		const replayedToolCallIds = new Set<string>();
 		const replayedToolCallArgs = new Map<string, unknown>();
-		// Defer dangling-call filtering until replay reads the individual turn.
-		const { messages } = manager.buildSessionContext({ transcript: true, keepDanglingToolCalls: true });
-		const pending = new Map<string, AgentMessage>();
-		if (record.pendingExternalEntryIds.size > 0) {
-			for (const entry of manager.getBranch()) {
-				if (!record.pendingExternalEntryIds.has(entry.id)) continue;
-				const [message] = manager.buildEntryContext(entry).messages;
-				if (message) pending.set(entry.id, message);
-			}
-		}
 		const representedPendingIds: string[] = [];
-		for (const message of readTranscriptMessagesForReplay(messages)) {
-			for (const [id, projected] of pending) {
-				if (
-					message === projected ||
-					(message.role === projected.role &&
-						message.timestamp === projected.timestamp &&
-						isDeepStrictEqual(message, readColdMessage(projected)))
-				) {
-					representedPendingIds.push(id);
-					pending.delete(id);
-				}
+		for (const { entryId, message } of readBranchMessagesForReplay(branch)) {
+			if (this.#connection.signal.aborted) {
+				throw this.#connection.signal.reason ?? new Error("ACP connection closed");
 			}
 			for (const notification of this.#messageToReplayNotifications(
 				record.session.sessionId,
@@ -1877,9 +1884,15 @@ export class AcpAgent implements Agent {
 			)) {
 				await this.#connection.sessionUpdate(notification);
 			}
+			if (record.pendingExternalEntryIds.has(entryId)) {
+				representedPendingIds.push(entryId);
+			}
+		}
+		if (this.#connection.signal.aborted) {
+			throw this.#connection.signal.reason ?? new Error("ACP connection closed");
 		}
 		// Tool cards are historical, but ACP's plan replaces the client's current checklist.
-		await this.#emitRecordedTodoPlan(record);
+		await this.#emitRecordedTodoPlan(record, branch);
 		// Only acknowledge the snapshot represented by this successful full replay.
 		for (const id of representedPendingIds) record.pendingExternalEntryIds.delete(id);
 	}
@@ -1948,6 +1961,8 @@ export class AcpAgent implements Agent {
 			typeof message.toolCallId === "string" &&
 			typeof message.toolName === "string"
 		) {
+			const toolArgs = replayedToolCallArgs.get(message.toolCallId);
+			replayedToolCallArgs.delete(message.toolCallId);
 			return this.#replayToolResult(
 				sessionId,
 				cwd,
@@ -1958,15 +1973,11 @@ export class AcpAgent implements Agent {
 				},
 				{
 					includeStart: !replayedToolCallIds.has(message.toolCallId),
-					toolArgs: replayedToolCallArgs.get(message.toolCallId),
+					toolArgs,
 				},
 			);
 		}
-		if (
-			message.role === "bashExecution" ||
-			message.role === "pythonExecution" ||
-			message.role === "compactionSummary"
-		) {
+		if (message.role === "bashExecution" || message.role === "pythonExecution") {
 			return wrapReplayContent(
 				sessionId,
 				extractReplayContent(message.content, undefined),
@@ -2031,7 +2042,9 @@ export class AcpAgent implements Agent {
 					});
 					notifications.push({ sessionId, update });
 					replayedToolCallIds.add(toolItem.id);
-					replayedToolCallArgs.set(toolItem.id, args);
+					if (toolEndNeedsStartArgs(toolItem.name)) {
+						replayedToolCallArgs.set(toolItem.id, args);
+					}
 				}
 			}
 		}
