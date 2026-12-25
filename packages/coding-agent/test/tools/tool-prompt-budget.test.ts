@@ -66,13 +66,15 @@ const TOOL_PROMPT_CEILINGS: Record<string, number> = {
 	bash: 3932,
 	// 2640 -> 2880: ready parameter on view and pending-decision continuation rules (Refs #1433).
 	todo: 2880,
-	irc: 3450,
+	// 3450 -> 3901: detached child startup roster (#1289) and queued-message cancellation (#1407).
+	irc: 3901,
 	launch: 3605,
 	task: 2720,
 	debug: 2350,
 	search: 3420,
 	ast_edit: 2120,
-	job: 1700,
+	// 1700 -> 1842: detached child startup phases in list snapshots (#1289).
+	job: 1842,
 	set_cwd: 1690,
 	write: 700,
 	goal: 700,
