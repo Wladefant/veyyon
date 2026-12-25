@@ -72,7 +72,8 @@ the pattern would be longer than 48 characters, or when the guard flags it.
 A pattern grant is compared by string equality with the pattern the next call reports.
 
 The selected option uses a radio marker and includes a short description. Navigate with the usual
-list keys (`up`/`down`, `enter` to confirm, `esc` to cancel; cancelling counts as a denial).
+list keys (`up`/`down`, `enter` to confirm, `esc` to cancel; cancelling refuses the call and returns
+`Tool call not approved: <name>`).
 Denied actions return an error to the model, and permissions are never widened.
 
 ## Headless
