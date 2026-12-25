@@ -363,6 +363,14 @@ async function runBlobGc(options: ResolvedGcOptions, archiveSessionsRoot: string
 	return result;
 }
 
+function compareSessionsForGc(a: SessionInfo, b: SessionInfo): number {
+	const byModified = b.modified.getTime() - a.modified.getTime();
+	if (byModified !== 0) return byModified;
+	if (a.path < b.path) return -1;
+	if (a.path > b.path) return 1;
+	return 0;
+}
+
 async function listActiveSessions(sessionsRoot: string): Promise<SessionInfo[]> {
 	let entries: Array<{ name: string; isDirectory(): boolean }>;
 	try {
@@ -379,7 +387,7 @@ async function listActiveSessions(sessionsRoot: string): Promise<SessionInfo[]> 
 		const subSessions = await listSessionsReadOnly(path.join(sessionsRoot, entry.name), storage);
 		for (let si = 0; si < subSessions.length; si++) sessions.push(subSessions[si]!);
 	}
-	sessions.sort((a, b) => b.modified.getTime() - a.modified.getTime());
+	sessions.sort(compareSessionsForGc);
 	return sessions;
 }
 
@@ -392,7 +400,7 @@ async function listNestedSessionsReadOnly(artifactsRoot: string): Promise<Sessio
 		const subSessions = await listSessionsReadOnly(dir, storage);
 		for (let si = 0; si < subSessions.length; si++) sessions.push(subSessions[si]!);
 	}
-	sessions.sort((a, b) => b.modified.getTime() - a.modified.getTime());
+	sessions.sort(compareSessionsForGc);
 	return sessions;
 }
 
