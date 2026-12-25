@@ -32,6 +32,12 @@ export const quotaDomain: ErrorDomain = {
 		},
 		{
 			flags: Flag.UsageLimit,
+			name: "payment-required",
+			why: "HTTP 402 identifies a payment requirement even when the provider sends no error description.",
+			structural: signal => signal.status === 402,
+		},
+		{
+			flags: Flag.UsageLimit,
 			name: "opaque-or-exhausted-429",
 			why: "A 429 whose body is opaque or names an exhausted quota is a wall, not a throttle: the structure decides and the prose only says which.",
 			structural: signal => signal.status === 429,
