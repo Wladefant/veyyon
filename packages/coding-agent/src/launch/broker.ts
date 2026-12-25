@@ -1336,7 +1336,7 @@ export class DaemonBroker {
 	#trackOutput(record: ManagedDaemon, generation: number, text: string): void {
 		if (generation !== record.generation) return;
 		record.readinessBuffer = (record.readinessBuffer + text).slice(-READINESS_BUFFER_CHARS);
-		if (!record.logReady && record.readyPattern) {
+		if (record.snapshot.state === "starting" && !record.logReady && record.readyPattern) {
 			const match = record.readyPattern.exec(record.readinessBuffer);
 			if (match) {
 				record.logReady = true;
@@ -1581,6 +1581,8 @@ export class DaemonBroker {
 				record.consecutiveFailures = nextConsecutiveFailures;
 				record.snapshot.restartCount++;
 				record.snapshot.state = "restarting";
+				record.snapshot.readyAt = undefined;
+				record.snapshot.readyMatch = undefined;
 				const delay = exponentialBackoffDelay(record.consecutiveFailures, {
 					baseMs: this.#restartBaseDelayMs,
 					maxMs: this.#restartMaxDelayMs,
