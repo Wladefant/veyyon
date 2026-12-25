@@ -360,4 +360,165 @@ describe("ToolCallLoopGuard", () => {
 			argumentsSummary: '{"path":"src/foo.ts:50-200"}',
 		});
 	});
+
+	function batchTurn(
+		calls: ReadonlyArray<{ id: string; name: string; arguments: Record<string, unknown>; resultText?: string }>,
+	) {
+		return {
+			message: {
+				role: "assistant" as const,
+				content: calls.map(call => ({
+					type: "toolCall" as const,
+					id: call.id,
+					name: call.name,
+					arguments: call.arguments,
+				})),
+				api: "openai-responses",
+				provider: "openai",
+				model: "test-model",
+				usage: zeroUsage,
+				stopReason: "toolUse" as const,
+				timestamp: Date.now(),
+			},
+			toolResults: calls.map(call => ({
+				role: "toolResult" as const,
+				toolCallId: call.id,
+				toolName: call.name,
+				content: [{ type: "text" as const, text: call.resultText ?? "ok" }],
+				isError: false,
+				timestamp: Date.now(),
+			})),
+		};
+	}
+
+	test("detects consecutive identical multi-call batches at the threshold", () => {
+		const guard = new ToolCallLoopGuard({ threshold: 3, exemptTools: [] });
+		const makeBatch = (step: number) =>
+			batchTurn([
+				{ id: `b-${step}-1`, name: "bash", arguments: { command: "echo a" }, resultText: "a" },
+				{ id: `b-${step}-2`, name: "read", arguments: { path: "a.ts" }, resultText: "file" },
+			]);
+
+		expect(guard.recordTurn(makeBatch(1))).toBeNull();
+		expect(guard.recordTurn(makeBatch(2))).toBeNull();
+		expect(guard.recordTurn(makeBatch(3))).toEqual({
+			kind: "repeated_tool_call",
+			toolName: "bash",
+			count: 3,
+			resultSummary: "a",
+			argumentsSummary: '{"command":"echo a"}',
+		});
+		expect(guard.recordTurn(makeBatch(4))).toBeNull();
+	});
+
+	test("resets multi-call count on a turn with no tool calls", () => {
+		const guard = new ToolCallLoopGuard({ threshold: 2, exemptTools: [] });
+		const makeBatch = (step: number) =>
+			batchTurn([
+				{ id: `b-${step}-1`, name: "bash", arguments: { command: "echo a" } },
+				{ id: `b-${step}-2`, name: "read", arguments: { path: "a.ts" } },
+			]);
+
+		expect(guard.recordTurn(makeBatch(1))).toBeNull();
+		expect(
+			guard.recordTurn({
+				message: {
+					role: "assistant",
+					content: [{ type: "text", text: "making progress" }],
+					api: "openai-responses",
+					provider: "openai",
+					model: "test-model",
+					usage: zeroUsage,
+					stopReason: "stop",
+					timestamp: Date.now(),
+				},
+				toolResults: [],
+			}),
+		).toBeNull();
+		expect(guard.recordTurn(makeBatch(2))).toBeNull();
+	});
+
+	test("resets when every call in a multi-call batch is exempt", () => {
+		const guard = new ToolCallLoopGuard({ threshold: 2, exemptTools: ["read"] });
+		const makeMixed = (step: number) =>
+			batchTurn([
+				{ id: `m-${step}-1`, name: "read", arguments: { path: "a.ts" } },
+				{ id: `m-${step}-2`, name: "bash", arguments: { command: "echo a" } },
+			]);
+
+		expect(guard.recordTurn(makeMixed(1))).toBeNull();
+		expect(
+			guard.recordTurn(
+				batchTurn([
+					{ id: "e-1", name: "read", arguments: { path: "x.ts" } },
+					{ id: "e-2", name: "read", arguments: { path: "y.ts" } },
+				]),
+			),
+		).toBeNull();
+		expect(guard.recordTurn(makeMixed(2))).toBeNull();
+	});
+
+	test("counts a mixed batch and reports the first non-exempt call", () => {
+		const guard = new ToolCallLoopGuard({ threshold: 2, exemptTools: ["read"] });
+		const makeMixed = (step: number) =>
+			batchTurn([
+				{ id: `m-${step}-1`, name: "read", arguments: { path: "a.ts" }, resultText: "ignored" },
+				{ id: `m-${step}-2`, name: "bash", arguments: { command: "echo a" }, resultText: "bash-out" },
+			]);
+
+		expect(guard.recordTurn(makeMixed(1))).toBeNull();
+		expect(guard.recordTurn(makeMixed(2))).toEqual({
+			kind: "repeated_tool_call",
+			toolName: "bash",
+			count: 2,
+			resultSummary: "bash-out",
+			argumentsSummary: '{"command":"echo a"}',
+		});
+	});
+
+	test("does not trigger on alternating or reordered multi-call batches", () => {
+		const guard = new ToolCallLoopGuard({ threshold: 2, exemptTools: [] });
+		const batchAB = (step: number) =>
+			batchTurn([
+				{ id: `ab-${step}-1`, name: "bash", arguments: { command: "echo a" } },
+				{ id: `ab-${step}-2`, name: "read", arguments: { path: "a.ts" } },
+			]);
+		const batchBA = (step: number) =>
+			batchTurn([
+				{ id: `ba-${step}-1`, name: "read", arguments: { path: "a.ts" } },
+				{ id: `ba-${step}-2`, name: "bash", arguments: { command: "echo a" } },
+			]);
+		const batchSingle = (step: number) =>
+			batchTurn([{ id: `s-${step}-1`, name: "bash", arguments: { command: "echo b" } }]);
+
+		expect(guard.recordTurn(batchAB(1))).toBeNull();
+		expect(guard.recordTurn(batchSingle(1))).toBeNull();
+		expect(guard.recordTurn(batchAB(2))).toBeNull();
+		expect(guard.recordTurn(batchBA(1))).toBeNull();
+	});
+
+	test("canonicalizes argument key order and ignores intent fields across a multi-call batch", () => {
+		const guard = new ToolCallLoopGuard({ threshold: 2, exemptTools: [] });
+		expect(
+			guard.recordTurn(
+				batchTurn([
+					{ id: "c-1-1", name: "write", arguments: { path: "x.ts", content: "hi", [INTENT_FIELD]: "first" } },
+					{ id: "c-1-2", name: "bash", arguments: { command: "echo 1", timeout: 10 } },
+				]),
+			),
+		).toBeNull();
+		expect(
+			guard.recordTurn(
+				batchTurn([
+					{ id: "c-2-1", name: "write", arguments: { [INTENT_FIELD]: "second", content: "hi", path: "x.ts" } },
+					{ id: "c-2-2", name: "bash", arguments: { timeout: 10, command: "echo 1" } },
+				]),
+			),
+		).toMatchObject({
+			kind: "repeated_tool_call",
+			toolName: "write",
+			count: 2,
+			argumentsSummary: '{"content":"hi","path":"x.ts"}',
+		});
+	});
 });
