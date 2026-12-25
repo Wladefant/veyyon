@@ -192,8 +192,62 @@ export interface ReleaseTabOptions {
 export interface OwnerTabReleaseOptions extends ReleaseTabOptions {
 	/** Chrome tab IDs explicitly approved from this session's relay inventory. */
 	approvedTabIds?: readonly number[];
+	/** Expected Chrome window ID per approved tab ID, anchored to the caller's inventory snapshot. */
+	approvedTabWindowIds?: ReadonlyMap<number, number> | Readonly<Record<number, number>>;
 	/** Revoke this lane's authenticated relay CDP credentials (true on terminal session disposal). */
 	revokeLane?: boolean;
+}
+
+interface InventoryWindowSnapshot {
+	generation: number;
+	tabWindows: Map<number, number>;
+}
+
+const inventorySnapshots = new WeakMap<ExtensionRelay, Map<string, InventoryWindowSnapshot>>();
+
+function recordInventorySnapshot(
+	relay: ExtensionRelay,
+	ownerId: string,
+	generation: number,
+	tabWindows: Map<number, number>,
+): void {
+	let byOwner = inventorySnapshots.get(relay);
+	if (!byOwner) {
+		byOwner = new Map();
+		inventorySnapshots.set(relay, byOwner);
+	}
+	byOwner.set(ownerId, { generation, tabWindows });
+}
+
+function readExplicitWindowId(
+	windows: ReadonlyMap<number, number> | Readonly<Record<number, number>>,
+	tabId: number,
+): number | undefined {
+	if ("get" in windows && typeof windows.get === "function") {
+		return windows.get(tabId);
+	}
+	return (windows as Readonly<Record<number, number>>)[tabId];
+}
+
+function resolveApprovedExpectedWindowId(
+	relay: ExtensionRelay,
+	ownerId: string,
+	tabId: number,
+	opts: OwnerTabReleaseOptions,
+	trackedWindowId?: number,
+): number | undefined {
+	if (opts.approvedTabWindowIds !== undefined) {
+		const explicit = readExplicitWindowId(opts.approvedTabWindowIds, tabId);
+		if (typeof explicit === "number" && Number.isSafeInteger(explicit) && explicit > 0) {
+			return explicit;
+		}
+	}
+	const snapshot = inventorySnapshots.get(relay)?.get(ownerId);
+	if (snapshot !== undefined && snapshot.generation === relay.generation) {
+		const snapped = snapshot.tabWindows.get(tabId);
+		if (snapped !== undefined) return snapped;
+	}
+	return trackedWindowId;
 }
 
 export interface ExtensionTabInventoryEntry {
@@ -290,6 +344,7 @@ export async function queryExtensionTabInventory(ownerId?: string): Promise<Exte
 	for (const relay of activeRelays) {
 		const result = await relay.queryLiveInventory(ownerId);
 		if (result.status !== "unavailable") anyConnected = true;
+		else if (ownerId !== undefined) inventorySnapshots.get(relay)?.delete(ownerId);
 		if (result.status !== "live") allLive = false;
 		if (result.metadataStatus === "metadata-denied") sawMetadataDenied = true;
 		else if (result.metadataStatus === "partial") sawPartialMetadata = true;
@@ -301,6 +356,8 @@ export async function queryExtensionTabInventory(ownerId?: string): Promise<Exte
 			const numericWindowId = Number(winId);
 			windowTabCounts[numericWindowId] = (windowTabCounts[numericWindowId] ?? 0) + count;
 		}
+		const snapshotWindows =
+			ownerId !== undefined && result.status !== "unavailable" ? new Map<number, number>() : undefined;
 		for (const row of result.tabs) {
 			const sessionTab =
 				row.targetId === undefined
@@ -317,6 +374,9 @@ export async function queryExtensionTabInventory(ownerId?: string): Promise<Exte
 				hiddenForeignTabCount++;
 				continue;
 			}
+			if (snapshotWindows && row.windowId !== undefined) {
+				snapshotWindows.set(row.tabId, row.windowId);
+			}
 			const ownership: ExtensionTabInventoryEntry["ownership"] =
 				sessionTab !== undefined ? (sessionTab.ownerSessionId === undefined ? "attached" : "owned") : row.ownership;
 			entries.push({
@@ -330,6 +390,9 @@ export async function queryExtensionTabInventory(ownerId?: string): Promise<Exte
 				ownership,
 				...(row.lifecycleState === undefined ? {} : { lifecycleState: row.lifecycleState }),
 			});
+		}
+		if (ownerId !== undefined && snapshotWindows) {
+			recordInventorySnapshot(relay, ownerId, result.generation, snapshotWindows);
 		}
 	}
 
@@ -1150,10 +1213,17 @@ export async function releaseTabForOwner(
 	if (!tab.ownerSessionId && tabId !== undefined && opts.approvedTabIds?.includes(tabId)) {
 		if (tab.backend === "worker" && tab.kindTag === "extension" && tab.browser.relay && ownerId) {
 			const tracked = tab.browser.relay.getTrackedTabs().find(item => item.tabId === tabId);
+			const expectedWindowId = resolveApprovedExpectedWindowId(
+				tab.browser.relay,
+				ownerId,
+				tabId,
+				opts,
+				tracked?.windowId,
+			);
 			const grant = tab.browser.relay.issueCloseApproval({
 				ownerId,
 				tabId,
-				expectedWindowId: tracked?.windowId,
+				expectedWindowId,
 			});
 			const result = await tab.browser.relay.closeApprovedTab(grant.grantId, ownerId);
 			if (result.outcome !== "closed" && result.outcome !== "already-closed") {
@@ -1208,10 +1278,17 @@ export async function releaseTabsForOwner(
 				const tabId = approvedExtensionTabId(tab);
 				if (tabId !== undefined) {
 					const tracked = tab.browser.relay.getTrackedTabs().find(item => item.tabId === tabId);
+					const expectedWindowId = resolveApprovedExpectedWindowId(
+						tab.browser.relay,
+						ownerId,
+						tabId,
+						opts,
+						tracked?.windowId,
+					);
 					const grant = tab.browser.relay.issueCloseApproval({
 						ownerId,
 						tabId,
-						expectedWindowId: tracked?.windowId,
+						expectedWindowId,
 					});
 					const closeResult = await tab.browser.relay.closeApprovedTab(grant.grantId, ownerId);
 					if (closeResult.outcome !== "closed" && closeResult.outcome !== "already-closed") {
@@ -1240,7 +1317,9 @@ export async function releaseTabsForOwner(
 			logger.warn("Failed to sweep lane-owned extension tabs", { error: errorMessage(err) });
 		}
 	}
-	// Close any explicitly approved untracked tab IDs only when live tabs.query can prove window preservation.
+	// Close any explicitly approved untracked tab IDs only when an expected window ID is anchored
+	// (via caller-supplied `approvedTabWindowIds` or a generation-matching inventory snapshot) and
+	// live `tabs.query` proves both window membership and last-tab preservation.
 	if (opts.approvedTabIds && opts.approvedTabIds.length > 0) {
 		const foreignOwnedIds = new Set<number>();
 		for (const tab of tabs.values()) {
@@ -1254,18 +1333,34 @@ export async function releaseTabsForOwner(
 			for (const relay of seenRelays) {
 				if (relay.closed || !relay.extensionConnected) continue;
 				if (relay.getCapabilities().liveInventory === "unsupported") continue;
+				const expectedWindowId = resolveApprovedExpectedWindowId(relay, ownerId, tabId, opts);
+				if (expectedWindowId === undefined) {
+					logger.warn("Refused to close approved untracked extension tab without expected window ID", { tabId });
+					continue;
+				}
 				try {
-					const grant = relay.issueCloseApproval({ ownerId, tabId });
+					const grant = relay.issueCloseApproval({ ownerId, tabId, expectedWindowId });
 					const result = await relay.closeApprovedTab(grant.grantId, ownerId);
 					if (result.outcome === "closed") {
+						inventorySnapshots.get(relay)?.get(ownerId)?.tabWindows.delete(tabId);
 						count++;
 						break;
+					}
+					if (result.outcome !== "already-closed") {
+						logger.warn("Approved untracked extension tab retained during release", {
+							tabId,
+							outcome: result.outcome,
+							reason: result.reason,
+						});
 					}
 				} catch {
 					// Foreign-owned or ineligible on this relay; skip without disturbing other lanes.
 				}
 			}
 		}
+	}
+	if (opts.revokeLane === true) {
+		for (const relay of seenRelays) inventorySnapshots.get(relay)?.delete(ownerId);
 	}
 	await releaseOrphanBrowsers({
 		kill: opts.kill ?? false,

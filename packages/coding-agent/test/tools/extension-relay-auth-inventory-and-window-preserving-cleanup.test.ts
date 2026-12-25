@@ -24,11 +24,13 @@ import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ToolSession } from "@veyyon/coding-agent/sdk";
 import { BrowserTool } from "@veyyon/coding-agent/tools/web/browser";
-import { ExtensionRelay } from "@veyyon/coding-agent/tools/web/browser/extension-relay";
+import { buildConnectUrl, ExtensionRelay } from "@veyyon/coding-agent/tools/web/browser/extension-relay";
 import type { PuppeteerBrowserHandle } from "@veyyon/coding-agent/tools/web/browser/registry";
 import type { TabWorkerInbound, TabWorkerOutbound } from "@veyyon/coding-agent/tools/web/browser/tab-protocol";
 import {
 	getTabsMapForTest,
+	queryExtensionTabInventory,
+	releaseTabsForOwner,
 	type TabSession,
 	type WorkerTabSession,
 } from "@veyyon/coding-agent/tools/web/browser/tab-supervisor";
@@ -56,19 +58,38 @@ interface Closable {
 class LiveFakeExtension implements Closable {
 	readonly calls: RecordedCall[] = [];
 	readonly liveTabs = new Map<number, SimulatedTab>();
-	queryMode: "full" | "metadata-denied" | "unsupported" | "error" = "full";
+	queryMode:
+		| "full"
+		| "metadata-denied"
+		| "unsupported"
+		| "error"
+		| "malformed-non-array"
+		| "malformed-entry"
+		| "silent-timeout" = "full";
 	queryError = "tabs permission revoked";
+	deferRemove = false;
 	onQuery?: (callIndex: number) => void;
 	#queryCount = 0;
 	#nextTabId: number;
 	#defaultWindowId: number;
+	readonly #delayed = new Map<string, () => Promise<void>>();
 	readonly #ws: WebSocket;
 
 	private constructor(ws: WebSocket, firstTabId: number, defaultWindowId: number) {
 		this.#ws = ws;
 		this.#nextTabId = firstTabId;
 		this.#defaultWindowId = defaultWindowId;
-		ws.onmessage = event => this.#onMessage(String(event.data));
+		ws.onmessage = event => void this.#onMessage(String(event.data));
+	}
+
+	delayNext(key: string): { received: Promise<void>; release: () => void } {
+		const received = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		this.#delayed.set(key, () => {
+			received.resolve();
+			return gate.promise;
+		});
+		return { received: received.promise, release: () => gate.resolve() };
 	}
 
 	static async connect(url: string, firstTabId = 100, defaultWindowId = 1): Promise<LiveFakeExtension> {
@@ -112,17 +133,25 @@ class LiveFakeExtension implements Closable {
 			.filter((id): id is number => typeof id === "number");
 	}
 
-	#onMessage(text: string): void {
+	async #onMessage(text: string): Promise<void> {
 		const message: { id: number; method: string; params: unknown[] } = JSON.parse(text);
 		this.calls.push({ method: message.method, params: message.params });
 		if (message.method === "chrome.tabs.remove") {
 			const removedId = message.params[0];
-			if (typeof removedId === "number") this.liveTabs.delete(removedId);
+			if (typeof removedId === "number" && !this.deferRemove) this.liveTabs.delete(removedId);
 			return;
+		}
+		const delayKey = message.method === "chrome.debugger.sendCommand" ? String(message.params[1]) : message.method;
+		const delayed = this.#delayed.get(delayKey);
+		if (delayed) {
+			this.#delayed.delete(delayKey);
+			await delayed();
+			if (!this.open) return;
 		}
 		if (message.method === "chrome.tabs.query") {
 			this.#queryCount++;
 			this.onQuery?.(this.#queryCount);
+			if (this.queryMode === "silent-timeout") return;
 			if (this.queryMode === "unsupported") {
 				this.#ws.send(
 					JSON.stringify({ id: message.id, error: { message: "Command chrome.tabs.query not allowed" } }),
@@ -131,6 +160,14 @@ class LiveFakeExtension implements Closable {
 			}
 			if (this.queryMode === "error") {
 				this.#ws.send(JSON.stringify({ id: message.id, error: { message: this.queryError } }));
+				return;
+			}
+			if (this.queryMode === "malformed-non-array") {
+				this.#ws.send(JSON.stringify({ id: message.id, result: { tabs: [] } }));
+				return;
+			}
+			if (this.queryMode === "malformed-entry") {
+				this.#ws.send(JSON.stringify({ id: message.id, result: [{ windowId: 1 }] }));
 				return;
 			}
 			const rows = [...this.liveTabs.values()].map(tab =>
@@ -801,5 +838,227 @@ describe("window preservation, simultaneous closes, external conflicts, and boun
 		]) {
 			expect(text).not.toContain(secret);
 		}
+	});
+});
+
+describe("review regressions: disconnect serialization, conservative query errors, external conflicts, and approval window anchoring", () => {
+	test("disconnect queries live tabs even when liveInventory is unknown, re-queries before each removal, and preserves last tab for pending bootstrap tabs", async () => {
+		// 1. Fresh relay with liveInventory === "unknown": single tab in window 1 must NOT be blindly removed on disconnect.
+		const fresh = await startLiveRelay("test-disconnect-unknown");
+		fresh.ext.liveTabs.delete(900);
+		await fresh.relay.createTabForLane("lane-A", "about:blank"); // sole tab 100 in window 1
+		expect(fresh.relay.getCapabilities().liveInventory).toBe("unknown");
+
+		await fresh.relay.disconnect();
+		expect(fresh.ext.callsOf("chrome.tabs.query").length).toBeGreaterThanOrEqual(1);
+		expect(fresh.ext.removedTabIds()).toEqual([]);
+		expect(fresh.ext.callsOf("chrome.debugger.detach").map(call => call.params)).toContainEqual([{ tabId: 100 }]);
+
+		// 2. Disconnect re-queries before each tab removal so an external close between removals preserves the last tab.
+		const requery = await startLiveRelay("test-disconnect-requery");
+		await requery.relay.createTabForLane("lane-A", "about:blank"); // 100 in window 1 (with 900)
+		await requery.relay.createTabForLane("lane-A", "about:blank"); // 101 in window 1 (with 900)
+		requery.ext.onQuery = callIndex => {
+			if (callIndex === 2) requery.ext.liveTabs.delete(900);
+		};
+
+		await requery.relay.disconnect();
+		expect(requery.ext.callsOf("chrome.tabs.query")).toHaveLength(2);
+		expect(requery.ext.removedTabIds()).toEqual([100]);
+		expect(requery.ext.liveTabs.has(101)).toBe(true);
+
+		// 3. Pending bootstrap tab that is the sole tab in its window is preserved (not removed) by disconnect().
+		const bootstrap = {
+			extensionId: "mmlmfjhmonkocbjadbfplnigmagldckm",
+			protocolVersion: 2,
+			token: "SYNTH_BOOTSTRAP_TOKEN_1234",
+			clientName: "veyyon",
+		};
+		const bootRelay = ExtensionRelay.start({ instance: "test-disconnect-bootstrap", bootstrap });
+		relays.push(bootRelay);
+		const bootExt = await LiveFakeExtension.connect(bootRelay.extensionUrl, 400, 2);
+		closables.push(bootExt);
+		const { received: fetchPaused, release: releaseFetch } = bootExt.delayNext("Fetch.enable");
+		const connectUrl = buildConnectUrl({ ...bootstrap, relayUrl: bootRelay.extensionUrl });
+		bootExt.addLiveTab({ id: 42, windowId: 2, url: connectUrl, title: "Connect" });
+		bootExt.emit("chrome.tabs.onCreated", [{ id: 42, windowId: 2, url: connectUrl }]);
+		await fetchPaused;
+
+		await bootRelay.disconnect();
+		releaseFetch();
+		expect(bootExt.callsOf("chrome.tabs.query").length).toBeGreaterThanOrEqual(1);
+		expect(bootExt.removedTabIds()).toEqual([]);
+		expect(bootExt.callsOf("chrome.debugger.detach").map(call => call.params)).toContainEqual([{ tabId: 42 }]);
+	});
+
+	test("disconnect serializes through the close queue and retains pendingRemoval across a concurrent close", async () => {
+		const { relay, ext } = await startLiveRelay("test-disconnect-serialized");
+		ext.liveTabs.delete(900); // window 1 holds only owned tabs 100 and 101
+		const first = await relay.createTabForLane("lane-A", "about:blank"); // 100
+		await relay.createTabForLane("lane-A", "about:blank"); // 101
+		// Simulate Chrome not having dropped tab 100 from tabs.query yet when disconnect queries.
+		ext.deferRemove = true;
+		const { received: queryStarted, release: releaseQuery } = ext.delayNext("chrome.tabs.query");
+
+		const closePromise = relay.closeLaneTab(first.targetId, "lane-A");
+		await queryStarted;
+		const disconnectPromise = relay.disconnect();
+		releaseQuery();
+
+		const [closeRes] = await Promise.all([closePromise, disconnectPromise]);
+		expect(closeRes.outcome).toBe("closed");
+		// Because disconnect waited behind closeLaneTab and did not clear #pendingRemoval before querying,
+		// only tab 100 was removed and tab 101 was preserved.
+		expect(ext.removedTabIds()).toEqual([100]);
+	});
+
+	test("permission errors, malformed responses, and timeouts when liveInventory is unknown return retryable-error, scrub secrets, and do not latch unsupported", async () => {
+		const secret = "SYNTH_RELAY_SECRET_TOKEN_777";
+		const relay = ExtensionRelay.start({ instance: "test-conservative-unknown", scrub: [secret] });
+		relays.push(relay);
+		const ext = await LiveFakeExtension.connect(relay.extensionUrl, 100, 1);
+		closables.push(ext);
+		await relay.waitForExtension(2000);
+		ext.addLiveTab({ id: 900, windowId: 1, url: "https://operator.example.com", title: "Op" });
+		const owned = await relay.createTabForLane("lane-A", "about:blank"); // 100
+		expect(relay.getCapabilities().liveInventory).toBe("unknown");
+
+		// 1. Permission error on first query: must NOT latch unsupported, must scrub secret from reason, and must NOT blindly remove.
+		ext.queryMode = "error";
+		ext.queryError = `tabs permission denied for token ${secret}`;
+		const deniedInv = await relay.queryLiveInventory("lane-A");
+		expect(deniedInv.status).toBe("partial");
+		expect(deniedInv.reason).toContain("[redacted]");
+		expect(deniedInv.reason).not.toContain(secret);
+		expect(relay.getCapabilities().liveInventory).toBe("unknown");
+
+		const deniedClose = await relay.closeLaneTab(owned.targetId, "lane-A");
+		expect(deniedClose.outcome).toBe("retryable-error");
+		expect(deniedClose.reason).not.toContain(secret);
+		expect(relay.getCapabilities().liveInventory).toBe("unknown");
+		expect(ext.removedTabIds()).toEqual([]);
+
+		// 2. Malformed non-array response: must NOT latch unsupported or trigger blind removal.
+		ext.queryMode = "malformed-non-array";
+		const nonArrayClose = await relay.closeLaneTab(owned.targetId, "lane-A");
+		expect(nonArrayClose.outcome).toBe("retryable-error");
+		expect(relay.getCapabilities().liveInventory).toBe("unknown");
+		expect(ext.removedTabIds()).toEqual([]);
+
+		// 3. Malformed tab entry: must NOT latch unsupported or trigger blind removal.
+		ext.queryMode = "malformed-entry";
+		const badEntryClose = await relay.closeLaneTab(owned.targetId, "lane-A");
+		expect(badEntryClose.outcome).toBe("retryable-error");
+		expect(relay.getCapabilities().liveInventory).toBe("unknown");
+		expect(ext.removedTabIds()).toEqual([]);
+
+		// 4. Query timeout: must NOT latch unsupported or trigger blind removal.
+		ext.queryMode = "silent-timeout";
+		const timedOutReceipt = await relay.cleanupLaneTabs("lane-A", {
+			deadlineMs: 40,
+			maxAttempts: 1,
+			revokeLane: false,
+		});
+		expect(timedOutReceipt.entries[0]?.outcome).toBe("retryable-error");
+		expect(relay.getCapabilities().liveInventory).toBe("unknown");
+		expect(ext.removedTabIds()).toEqual([]);
+
+		// 5. Once live tabs.query recovers, the same generation transitions cleanly to supported.
+		ext.queryMode = "full";
+		const liveInv = await relay.queryLiveInventory("lane-A");
+		expect(liveInv.status).toBe("live");
+		expect(liveInv.liveQuerySupported).toBe(true);
+		expect(relay.getCapabilities().liveInventory).toBe("supported");
+	});
+
+	test("external removal with multiple remaining tabs halts the window with retained-external-conflict without retrying or misreporting retained-last-tab", async () => {
+		const { relay, ext } = await startLiveRelay("test-external-conflict-multi");
+		ext.addLiveTab({ id: 901, windowId: 1, url: "https://operator.example.com/2", title: "Op 2" });
+		await relay.createTabForLane("lane-A", "about:blank"); // 100
+		await relay.createTabForLane("lane-A", "about:blank"); // 101
+		await relay.createTabForLane("lane-A", "about:blank"); // 102
+		// Operator removes tab 900 after tab 100 closes, leaving [101, 102, 901] (> 1 tab in window 1).
+		ext.onQuery = callIndex => {
+			if (callIndex === 2) ext.liveTabs.delete(900);
+		};
+
+		const receipt = await relay.cleanupLaneTabs("lane-A", { maxAttempts: 3 });
+		expect(receipt.closedCount).toBe(1);
+		expect(receipt.retainedCount).toBe(2);
+		expect(receipt.retryableCount).toBe(0);
+		expect(receipt.completed).toBe(true);
+		expect(receipt.abortedWindowIds).toEqual([1]);
+		expect(receipt.entries.map(entry => ({ outcome: entry.outcome, attempts: entry.attempts }))).toEqual([
+			{ outcome: "closed", attempts: 1 },
+			{ outcome: "retained-external-conflict", attempts: 1 },
+			{ outcome: "retained-external-conflict", attempts: 1 },
+		]);
+		expect(ext.removedTabIds()).toEqual([100]);
+	});
+
+	test("releaseTabsForOwner refuses unanchored untracked approvedTabIds and enforces window-moved guard from inventory snapshots", async () => {
+		const { relay, ext } = await startLiveRelay("test-untracked-window-anchor");
+		const foreignTab = await relay.createTabForLane("session-other", "about:blank"); // 100 in window 1
+		ext.addLiveTab({ id: 901, windowId: 1, url: "https://operator.example.com/1", title: "Op 1" });
+		ext.addLiveTab({ id: 902, windowId: 1, url: "https://operator.example.com/2", title: "Op 2" });
+		ext.addLiveTab({ id: 950, windowId: 2, url: "https://operator.example.com/w2", title: "W2" });
+
+		// Keep the relay discoverable via a live foreign session tab so releaseTabsForOwner sees `relay` without closing it.
+		const browserHandle: PuppeteerBrowserHandle = {
+			key: "extension:test-untracked-window-anchor",
+			kind: { kind: "extension", instanceId: "test-untracked-window-anchor" },
+			browser: { connected: true, disconnect: () => undefined, targets: () => [] } as unknown as Browser,
+			relay,
+			refCount: 2,
+			ownerSessionId: "session-other",
+		};
+		const seeded: WorkerTabSession = {
+			name: "anchor-other-tab",
+			backend: "worker",
+			kindTag: "extension",
+			browser: browserHandle,
+			targetId: foreignTab.targetId,
+			state: "alive",
+			info: { url: "about:blank", viewport: { width: 800, height: 600 }, targetId: foreignTab.targetId },
+			pending: new Map(),
+			ownerSessionId: "session-other",
+			worker: new FakeTabWorker(),
+		};
+		tabMap.set("anchor-other-tab", seeded);
+		seededTabNames.push("anchor-other-tab");
+
+		// 1. Direct grant issuance for an untracked tab without expectedWindowId is rejected.
+		expect(() => relay.issueCloseApproval({ ownerId: "session-anchor", tabId: 901 })).toThrow("expectedWindowId");
+
+		// 2. Without a prior inventory snapshot or explicit approvedTabWindowIds, untracked tab 901 is refused.
+		expect(await releaseTabsForOwner("session-anchor", { approvedTabIds: [901] })).toBe(0);
+		expect(ext.removedTabIds()).toEqual([]);
+
+		// 3. Query inventory while tab 901 is in window 1, then move 901 to window 2 before release: refused by window-moved guard.
+		const inv1 = await queryExtensionTabInventory("session-anchor");
+		expect(inv1.tabs.find(row => row.tabId === 901)?.windowId).toBe(1);
+		ext.moveLiveTab(901, 2);
+
+		expect(await releaseTabsForOwner("session-anchor", { approvedTabIds: [901] })).toBe(0);
+		expect(ext.removedTabIds()).toEqual([]);
+
+		// 4. Refresh inventory after move (now anchored to window 2 alongside 950) and release: closes 901 cleanly.
+		const inv2 = await queryExtensionTabInventory("session-anchor");
+		expect(inv2.tabs.find(row => row.tabId === 901)?.windowId).toBe(2);
+		expect(await releaseTabsForOwner("session-anchor", { approvedTabIds: [901] })).toBe(1);
+		expect(ext.removedTabIds()).toEqual([901]);
+		expect(ext.liveTabs.has(950)).toBe(true);
+
+		// 5. Explicit caller-supplied approvedTabWindowIds refuses on mismatch and closes when window matches.
+		expect(
+			await releaseTabsForOwner("session-anchor", { approvedTabIds: [902], approvedTabWindowIds: { 902: 99 } }),
+		).toBe(0);
+		expect(ext.removedTabIds()).toEqual([901]);
+
+		expect(
+			await releaseTabsForOwner("session-anchor", { approvedTabIds: [902], approvedTabWindowIds: { 902: 1 } }),
+		).toBe(1);
+		expect(ext.removedTabIds()).toEqual([901, 902]);
+		expect(ext.liveTabs.has(900)).toBe(true);
 	});
 });
