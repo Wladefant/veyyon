@@ -1,7 +1,7 @@
 import { expect, it } from "bun:test";
 import { createServer } from "node:http";
 import * as path from "node:path";
-import { MCPManager } from "@veyyon/coding-agent/mcp/manager";
+import { type MCPLoadResult, MCPManager } from "@veyyon/coding-agent/mcp/manager";
 import { createMCPToolName } from "@veyyon/coding-agent/mcp/tool-bridge";
 import { MCPToolCache } from "@veyyon/coding-agent/mcp/tool-cache";
 import type { AgentStorage } from "@veyyon/kernel/session/agent-storage";
@@ -494,7 +494,7 @@ async function exerciseInitialRefreshRace(initialRejects: boolean): Promise<void
 	const address = server.address();
 	if (!address || typeof address === "string") throw new Error("Expected loopback fixture address");
 	const config = { type: "http" as const, url: `http://127.0.0.1:${address.port}/mcp` };
-	let connecting: ReturnType<MCPManager["connectServers"]> | undefined;
+	let connecting: Promise<MCPLoadResult> | undefined;
 	let refreshing: Promise<void> | undefined;
 	let restoreRequest: (() => void) | undefined;
 	let refreshRequests = 0;
@@ -682,7 +682,7 @@ it("a completed startup catalog does not replace a newer live refresh while a pe
 		type: "http" as const,
 		url: `http://127.0.0.1:${address.port}/${route}`,
 	});
-	let startup: Promise<Awaited<ReturnType<MCPManager["connectServers"]>>> | undefined;
+	let startup: Promise<MCPLoadResult> | undefined;
 	try {
 		const pendingStartup = manager.connectServers({ [owner]: config("owner"), [peer]: config("peer") }, {});
 		startup = pendingStartup;

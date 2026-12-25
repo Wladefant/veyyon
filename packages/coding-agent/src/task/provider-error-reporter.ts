@@ -25,7 +25,7 @@ export function resolveRoutingScriptPath(override = process.env.VEYYON_MODEL_ROU
 export function reportProviderError(model: string, body: string, options: ReportProviderErrorOptions = {}): void {
 	if (!isProvider429Or402(body)) return;
 	let child: ChildProcess;
-	let timer: ReturnType<typeof setTimeout> | undefined;
+	let timer: NodeJS.Timeout | undefined;
 	let failed = false;
 	const fail = () => {
 		if (failed) return;

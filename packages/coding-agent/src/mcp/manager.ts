@@ -112,7 +112,7 @@ type MCPEventControlCallback = (
 	serverName: string,
 	subscriptionKey: string,
 	message: MCPWebhookControl,
-) => ReturnType<MCPEventCallback>;
+) => void | "queued" | "duplicate" | Promise<void | "queued" | "duplicate">;
 
 const MCP_EVENT_STREAM_HEARTBEAT_TIMEOUT_MS = 60_000;
 
