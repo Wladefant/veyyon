@@ -4,7 +4,32 @@ import { type } from "@veyyon/ai/utils/schema/arktype";
 import { atomicWriteJson } from "@veyyon/utils/atomic-write";
 import { isEexist } from "@veyyon/utils/fs-error";
 import { checkpointPath } from "../registry/successor-claim";
+import {
+	type DispatchReceipt,
+	type LaneContinuitySnapshot,
+	mergeDispatchReceipts,
+	mergeParentAmendments,
+	type ParentAmendment,
+} from "./continuity-receipts";
 import type { AgentDefinition, SingleResult } from "./types";
+
+const dispatchReceiptSchema = type({
+	key: "string",
+	toolName: "string",
+	toolCallId: "string",
+	action: "string",
+	receipt: "string",
+	"agentId?": "string",
+	"headSha?": "string",
+	timestamp: "number",
+});
+
+const parentAmendmentSchema = type({
+	id: "string",
+	from: "string",
+	body: "string",
+	sentAt: "number",
+});
 
 const checkpointSchema = type({
 	version: "3",
@@ -14,6 +39,8 @@ const checkpointSchema = type({
 	workflow: "string",
 	cancellationAcknowledged: "boolean",
 	results: type({ agentId: "string", output: "string", stderr: "string", "error?": "string" }).array(),
+	"dispatchReceipts?": dispatchReceiptSchema.array(),
+	"parentAmendments?": parentAmendmentSchema.array(),
 });
 
 export type SuccessorCheckpoint = typeof checkpointSchema.infer;
@@ -135,7 +162,16 @@ export async function writeSuccessorCheckpoint(
 	result: SingleResult,
 	workflow: string,
 	predecessor?: SuccessorCheckpoint,
+	continuity?: Partial<LaneContinuitySnapshot>,
 ): Promise<void> {
+	const dispatchReceipts: DispatchReceipt[] = mergeDispatchReceipts(
+		predecessor?.dispatchReceipts ?? [],
+		continuity?.dispatchReceipts ?? [],
+	);
+	const parentAmendments: ParentAmendment[] = mergeParentAmendments(
+		predecessor?.parentAmendments ?? [],
+		continuity?.parentAmendments ?? [],
+	);
 	const checkpoint: SuccessorCheckpoint = {
 		version: 3,
 		sliceId: predecessor?.sliceId ?? result.id,
@@ -152,6 +188,8 @@ export async function writeSuccessorCheckpoint(
 				error: result.error,
 			},
 		],
+		...(dispatchReceipts.length > 0 ? { dispatchReceipts } : {}),
+		...(parentAmendments.length > 0 ? { parentAmendments } : {}),
 	};
 	await atomicWriteJson(checkpointPath(directory, result.id), checkpoint);
 }

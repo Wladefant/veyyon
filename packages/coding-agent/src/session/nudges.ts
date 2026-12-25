@@ -41,6 +41,12 @@ export const MEMORY_CONTEXT_MESSAGE_TYPE = "memory-context";
  */
 export const SESSION_STATE_MESSAGE_TYPE = "session-state";
 
+/**
+ * Restates completed external-action receipts and the latest verified-parent
+ * operational amendment when compaction drops them from active context.
+ */
+export const LANE_CONTINUITY_STATE_MESSAGE_TYPE = "lane-continuity-state";
+
 /** Hidden plan nudge injected by prewalk; scrubbed from the context at the switch. */
 export const PREWALK_PLAN_MESSAGE_TYPE = "prewalk-plan";
 
@@ -87,6 +93,7 @@ export const HIDDEN_MESSAGE_TYPES: readonly string[] = Object.freeze([
 	MID_RUN_TODO_NUDGE_MESSAGE_TYPE,
 	MEMORY_CONTEXT_MESSAGE_TYPE,
 	SESSION_STATE_MESSAGE_TYPE,
+	LANE_CONTINUITY_STATE_MESSAGE_TYPE,
 	PREWALK_PLAN_MESSAGE_TYPE,
 	PREWALK_CONTINUE_MESSAGE_TYPE,
 	PREWALK_CHECKLIST_MESSAGE_TYPE,

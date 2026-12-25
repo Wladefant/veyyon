@@ -601,8 +601,9 @@ describe("each prompt directory owns its rows and registry.ts aggregates every o
 		// accept any string, a typo would compile, and `PROMPTS[typo]` would render as `undefined`. The
 		// compile-time half of this lives in the row modules' `satisfies` clause; this is the runtime
 		// half, which fails if a row module ever stops contributing its ids.
-		// 175 since `tools/isolation-*` and `side-channel/composer-prediction` were added.
-		expect(PROMPT_IDS.length).toBe(175);
+		// 175 since `tools/isolation-*` and `side-channel/composer-prediction` were added;
+		// 177 with `agent/stall-recovery` (already on `main`) and `session/lane-continuity-state` (`#1095`).
+		expect(PROMPT_IDS.length).toBe(177);
 		expect(PROMPT_IDS).toContain("tools/read");
 		expect(new Set(PROMPT_IDS).size).toBe(PROMPT_IDS.length);
 	});

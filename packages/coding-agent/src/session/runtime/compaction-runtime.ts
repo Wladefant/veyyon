@@ -56,7 +56,7 @@ import type { CompactOptions } from "../../extensibility/extensions/types";
 import type { GoalAbortReason } from "../../goals/state";
 import { compactionModelCandidates } from "../agent-session-model-targets";
 import type { AgentSessionEvent, ContextUsageBreakdown } from "../agent-session-types";
-import { SESSION_STATE_MESSAGE_TYPE } from "../nudges";
+import { LANE_CONTINUITY_STATE_MESSAGE_TYPE, SESSION_STATE_MESSAGE_TYPE } from "../nudges";
 import {
 	type AutoCompactionReason,
 	CompactionRecovery,
@@ -77,7 +77,10 @@ import type { NonMessageBreakdown } from "./context-accounting";
  * (`afterHistoryCompacted`). A history span holding nothing else is not a history, and summarizing it
  * is a model request that produces nothing.
  */
-const RESTATED_BLOCK_TYPES: ReadonlySet<string> = new Set([SESSION_STATE_MESSAGE_TYPE]);
+const RESTATED_BLOCK_TYPES: ReadonlySet<string> = new Set([
+	SESSION_STATE_MESSAGE_TYPE,
+	LANE_CONTINUITY_STATE_MESSAGE_TYPE,
+]);
 
 /** What {@link CompactionRuntime} reads from the session's public surface. */
 export interface CompactionSession extends CompactionSummarizerSession, CompactionRecoverySession {

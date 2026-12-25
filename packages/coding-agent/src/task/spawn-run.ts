@@ -34,6 +34,7 @@ import {
 } from "./agent-settings";
 import { runAntigravityTask } from "./antigravity-executor";
 import { inheritContextFiles } from "./context-inheritance";
+import { readContinuityFromSessionFile } from "./continuity-receipts";
 import { discoverAgents, getAgent } from "./discovery";
 import { type ExecutorOptions, runSubprocess } from "./executor";
 import { inheritResolvedCollection, resolveAutoloadSkills } from "./inherited-collections";
@@ -880,6 +881,9 @@ async function runPreparedSpawn(
 			await AgentLifecycleManager.global().release(params.successorOf);
 		}
 		options.task = renderAgentUserPrompt(assignment, parentAgentId, checkpoint, ownershipLease, repositoryContext);
+		if (checkpoint.dispatchReceipts?.length) {
+			options.inheritedDispatchReceipts = checkpoint.dispatchReceipts;
+		}
 	}
 	if (ownershipLease && Date.parse(ownershipLease.expiresAt) <= Date.now()) {
 		return spawnRefusal(
@@ -910,7 +914,9 @@ async function runPreparedSpawn(
 
 	if (!isolation) {
 		try {
-			await writeSuccessorCheckpoint(spawn.artifacts.dir, result, workflow, checkpoint);
+			const childSessionFile = path.join(spawn.artifacts.dir, `${agentId}.jsonl`);
+			const continuity = await readContinuityFromSessionFile(childSessionFile, agentId);
+			await writeSuccessorCheckpoint(spawn.artifacts.dir, result, workflow, checkpoint, continuity);
 		} catch (error) {
 			const checkpointError = `successor-checkpoint-write-failed: ${errorMessage(error)}; lane already ran, do not repeat its work`;
 			result = {
