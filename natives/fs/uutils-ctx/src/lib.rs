@@ -201,6 +201,12 @@ pub fn cwd() -> PathBuf {
 /// paths are returned unchanged. uutils utilities are patched to resolve every
 /// path argument through this before touching the filesystem.
 ///
+/// On Windows, drive-relative paths (`C:`, `C:name`, `C:.`, `C:..`) are
+/// resolved lexically against the scope's working directory when on the same
+/// drive (otherwise against that drive's root `X:\`) instead of letting
+/// `Path::join` return the bare drive-relative path for Win32 to resolve
+/// against the host process's per-drive working directory.
+///
 /// A path naming a descriptor ([`descriptor_named_by`]) is the exception on
 /// unix: inside a scope it resolves to the descriptor the COMMAND holds under
 /// that number, read through the scope's descriptor table, because this
@@ -219,11 +225,69 @@ pub fn resolve(p: impl AsRef<Path>) -> PathBuf {
 	{
 		return path;
 	}
+	#[cfg(windows)]
+	if let Some(resolved) = resolve_drive_relative(&cwd(), p) {
+		return resolved;
+	}
 	if p.is_absolute() {
 		p.to_path_buf()
 	} else {
 		cwd().join(p)
 	}
+}
+
+/// Joins a Windows drive-relative `rel` (`C:`, `C:.`, `C:..`, `C:name`)
+/// lexically; returns `None` for any other path. Left to `Path::join` and
+/// Win32, a drive-relative path replaces `base` and resolves against the host
+/// process's per-drive working directory instead of the shell's. On `base`'s
+/// drive the remainder joins onto `base` (`C:` is `base` itself); otherwise
+/// (another drive, or a `base` without a drive prefix) onto that drive's root
+/// `X:\`.
+#[cfg(windows)]
+fn resolve_drive_relative(base: &Path, rel: &Path) -> Option<PathBuf> {
+	use std::{
+		ffi::OsString,
+		path::{Component, Prefix},
+	};
+
+	let mut components = rel.components();
+	let Some(Component::Prefix(prefix)) = components.next() else {
+		return None;
+	};
+	let Prefix::Disk(drive) = prefix.kind() else {
+		return None;
+	};
+	if rel.has_root() {
+		return None;
+	}
+	let same_drive = matches!(
+		base.components().next(),
+		Some(Component::Prefix(base_prefix))
+			if matches!(
+				base_prefix.kind(),
+				Prefix::Disk(d) | Prefix::VerbatimDisk(d) if d.eq_ignore_ascii_case(&drive)
+			)
+	);
+	let out = if same_drive {
+		base.to_path_buf()
+	} else {
+		let mut root = OsString::from(prefix.as_os_str());
+		root.push("\\");
+		PathBuf::from(root)
+	};
+	let mut out_os = out.into_os_string();
+	let rest = components.as_path();
+	if !rest.as_os_str().is_empty() {
+		// Append lexically instead of calling `PathBuf::push`, which re-parses
+		// `rest` for Windows drive prefixes (e.g. `C:D:\Windows` or `C:C:..`)
+		// and would discard `out` completely.
+		let bytes = out_os.as_encoded_bytes();
+		if !bytes.ends_with(b"\\") && !bytes.ends_with(b"/") {
+			out_os.push("\\");
+		}
+		out_os.push(rest.as_os_str());
+	}
+	Some(PathBuf::from(out_os))
 }
 
 /// The descriptor a path names, when it is one of the spellings a shell reads
@@ -1173,5 +1237,88 @@ mod tests {
 		let unwound = std::panic::catch_unwind(|| scope(empty_io(), || panic!("boom")));
 		assert!(unwound.is_err(), "panic propagated out of the scope");
 		assert!(!is_active(), "scope depth restored after an unwinding panic");
+	}
+
+	#[cfg(windows)]
+	mod resolve_drive_relative_paths_against_scope_cwd {
+		use super::*;
+
+		fn scoped_cwd<R>(cwd: &Path, f: impl FnOnce() -> R) -> R {
+			let mut io = empty_io();
+			io.cwd = cwd.to_path_buf();
+			scope(io, f)
+		}
+
+		#[test]
+		fn same_drive_operands_resolve_against_scope_cwd() {
+			let cwd = Path::new(r"C:\Temp\probe");
+			scoped_cwd(cwd, || {
+				assert_eq!(resolve("C:"), cwd);
+				assert_eq!(resolve("c:"), cwd);
+				assert_eq!(resolve("C:."), cwd);
+				assert_eq!(resolve("C:.."), Path::new(r"C:\Temp\probe\.."));
+				assert_eq!(resolve("c:sub"), Path::new(r"C:\Temp\probe\sub"));
+				assert_eq!(resolve("C:sub/nested"), Path::new(r"C:\Temp\probe\sub\nested"));
+			});
+		}
+
+		#[test]
+		fn verbatim_disk_scope_cwd_matches_same_drive() {
+			let cwd = Path::new(r"\\?\C:\Temp\probe");
+			scoped_cwd(cwd, || {
+				assert_eq!(resolve("C:"), cwd);
+				assert_eq!(resolve("C:a"), Path::new(r"\\?\C:\Temp\probe\a"));
+			});
+		}
+
+		#[test]
+		fn other_drive_and_non_drive_cwd_anchor_to_drive_root() {
+			let cwd = Path::new(r"C:\Temp\probe");
+			scoped_cwd(cwd, || {
+				assert_eq!(resolve("D:"), Path::new(r"D:\"));
+				assert_eq!(resolve("D:sub"), Path::new(r"D:\sub"));
+			});
+			scoped_cwd(Path::new("."), || {
+				assert_eq!(resolve("C:a"), Path::new(r"C:\a"));
+			});
+		}
+
+		#[test]
+		fn nested_drive_prefix_operands_append_lexically() {
+			let cwd = Path::new(r"C:\Temp\probe");
+			scoped_cwd(cwd, || {
+				assert_eq!(resolve("C:C:").as_os_str(), OsStr::new(r"C:\Temp\probe\C:"));
+				assert_eq!(resolve("C:C:.").as_os_str(), OsStr::new(r"C:\Temp\probe\C:."));
+				assert_eq!(resolve("C:C:..").as_os_str(), OsStr::new(r"C:\Temp\probe\C:.."));
+				assert_eq!(resolve("C:D:foo").as_os_str(), OsStr::new(r"C:\Temp\probe\D:foo"));
+				assert_eq!(
+					resolve(r"C:D:\Windows").as_os_str(),
+					OsStr::new(r"C:\Temp\probe\D:\Windows")
+				);
+			});
+			scoped_cwd(Path::new(r"D:\work"), || {
+				assert_eq!(resolve("C:C:").as_os_str(), OsStr::new(r"C:\C:"));
+				assert_eq!(resolve("C:C:.").as_os_str(), OsStr::new(r"C:\C:."));
+				assert_eq!(resolve("C:C:..").as_os_str(), OsStr::new(r"C:\C:.."));
+				assert_eq!(resolve("C:D:foo").as_os_str(), OsStr::new(r"C:\D:foo"));
+				assert_eq!(resolve(r"C:D:\Windows").as_os_str(), OsStr::new(r"C:\D:\Windows"));
+			});
+			scoped_cwd(Path::new(r"C:\"), || {
+				assert_eq!(resolve("C:C:..").as_os_str(), OsStr::new(r"C:\C:.."));
+			});
+			scoped_cwd(Path::new("C:/Temp/"), || {
+				assert_eq!(resolve("C:D:foo").as_os_str(), OsStr::new("C:/Temp/D:foo"));
+			});
+		}
+
+		#[test]
+		fn rooted_drive_paths_stay_unchanged() {
+			let cwd = Path::new(r"C:\Temp\probe");
+			scoped_cwd(cwd, || {
+				assert_eq!(resolve(r"C:\x"), Path::new(r"C:\x"));
+				assert_eq!(resolve(r"D:\x"), Path::new(r"D:\x"));
+				assert_eq!(resolve("C:/x"), Path::new("C:/x"));
+			});
+		}
 	}
 }
