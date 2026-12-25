@@ -18,12 +18,14 @@
 import { readSseJson, type SseEventObserver } from "@veyyon/utils/stream";
 import * as AIError from "../error";
 import { OpenAIHttpError } from "../error";
+import { formatZeroAllowanceNotice } from "../error/rate-limit";
 
 export { OpenAIHttpError };
 
 import type { FetchImpl } from "../types";
 import { captureHttpErrorResponse, eventStreamBody } from "./http-inspector";
 import { fetchProviderWithRetry } from "./provider-fetch";
+import { getZeroRateLimitHeader } from "./retry-after";
 
 /**
  * Total attempts (initial + retries). Parity with the removed SDK clients'
@@ -109,8 +111,12 @@ export async function captureOpenAIHttpError(response: Response): Promise<AIErro
 	const { detail, code } = OpenAIHttpError.parseEnvelope(captured.bodyJson, captured.bodyText);
 	// "status code (no body)" matches the SDK's former APIError phrasing;
 	// `finalizeErrorMessage` keys a repair path on that exact wording.
-	const message = detail
+	let message = detail
 		? `${response.status} ${detail.length > MAX_DETAIL_CHARS ? detail.slice(0, MAX_DETAIL_CHARS) : detail}`
 		: `${response.status} status code (no body)`;
+	// Headers do not reach persisted turns; carry a zero allowance in the text so
+	// retry/rotation classifiers and the user both see it.
+	const zeroLimitHeader = response.status === 429 ? getZeroRateLimitHeader(response.headers) : undefined;
+	if (zeroLimitHeader) message += ` ${formatZeroAllowanceNotice(zeroLimitHeader)}`;
 	return new AIError.OpenAIHttpError(message, captured, code);
 }
