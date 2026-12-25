@@ -17,14 +17,16 @@
  * is exactly the failure this guards.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { clearCache as clearFsCache } from "@veyyon/coding-agent/discovery/capability/fs";
 import { loadAllMCPConfigs } from "@veyyon/coding-agent/mcp/config";
 import { MCPManager } from "@veyyon/coding-agent/mcp/manager";
 import type { McpConnectionStatusEvent } from "@veyyon/coding-agent/mcp/startup-events";
-import { removeWithRetries, setAgentDir } from "@veyyon/utils";
+import { removeWithRetries, setAgentDir, withTimeout } from "@veyyon/utils";
 import { captureDirOverrides, restoreDirOverrides } from "@veyyon/utils/dirs";
 import { TOOL_NAME } from "./fixtures/instructions-mcp";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
@@ -88,6 +90,49 @@ describe("a profile-scoped mcp.json is discovered and connected", () => {
 			expect(manager.getTools().map(tool => tool.mcpToolName)).toContain(TOOL_NAME);
 			expect(events.filter(event => event.type === "failed")).toEqual([]);
 		} finally {
+			await manager.disconnectAll();
+		}
+	}, 20_000);
+
+	it("replaces a pending automatic reconnect with the reloaded profile's live status", async () => {
+		const manager = new MCPManager(projectDir);
+		const events: McpConnectionStatusEvent[] = [];
+		const stop = manager.addConnectionStatusListener(event => events.push(event));
+		const gate = path.join(projectDir, "handshake");
+		const delayed = path.join(import.meta.dirname, "fixtures", "many-tools-mcp.ts");
+		const profile = { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] };
+		await fs.writeFile(path.join(agentDir, "mcp.json"), JSON.stringify({ mcpServers: { [SERVER_NAME]: profile } }));
+		try {
+			await manager.connectServers(
+				{ [SERVER_NAME]: { type: "stdio", command: process.execPath, args: [delayed, "--initialize-gate", gate] } },
+				{},
+			);
+			const original = await manager.waitForConnection(SERVER_NAME);
+			// Hold only the automatic replacement, not the new profile's handshake.
+			await fs.writeFile(`${gate}.hold`, "");
+			original.transport.onClose?.();
+			for (let i = 0; i < 500 && !existsSync(`${gate}.pending`); i++) await sleep(10);
+			expect(existsSync(`${gate}.pending`)).toBe(true);
+			expect(events).toEqual([{ type: "reconnecting", serverName: SERVER_NAME }]);
+			// Join the automatic attempt so the assertion also covers its late completion.
+			const superseded = manager.reconnectServer(SERVER_NAME);
+			await manager.disconnectAll();
+			const refreshed = Promise.withResolvers<void>();
+			manager.setOnToolsChanged(tools => {
+				if (tools.some(tool => tool.mcpToolName === TOOL_NAME)) refreshed.resolve();
+			});
+			await manager.discoverAndConnect();
+			await withTimeout(refreshed.promise, 5000, "reload did not restore the profile's tools");
+			await fs.writeFile(`${gate}.release`, "");
+			expect(await superseded).toBeNull();
+			expect(manager.getConnectionStatus(SERVER_NAME)).toBe("connected");
+			expect(events.slice(1)).toEqual([
+				{ type: "connecting", serverNames: [SERVER_NAME] },
+				{ type: "connected", serverName: SERVER_NAME },
+			]);
+		} finally {
+			if (!existsSync(`${gate}.release`)) await fs.writeFile(`${gate}.release`, "");
+			stop();
 			await manager.disconnectAll();
 		}
 	}, 20_000);

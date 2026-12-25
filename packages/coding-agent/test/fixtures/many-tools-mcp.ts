@@ -16,7 +16,9 @@
  * same shape as `instructions-mcp.ts`. Exported constants are imported by the
  * test; the server only starts when run as the entry module (`import.meta.main`).
  */
+import * as fs from "node:fs";
 import * as readline from "node:readline";
+import { setTimeout as sleep } from "node:timers/promises";
 
 /** Enough tools to push any small session past TOOL_DISCOVERY_AUTO_THRESHOLD (40). */
 export const MANY_TOOL_COUNT = 45;
@@ -60,6 +62,8 @@ function buildResult(method: string): Record<string, unknown> {
 function startServer(): void {
 	const delayIndex = process.argv.indexOf("--delay");
 	const initializeDelayMs = delayIndex >= 0 ? Number(process.argv[delayIndex + 1]) || 0 : 0;
+	const gateIndex = process.argv.indexOf("--initialize-gate");
+	const gate = gateIndex >= 0 ? process.argv[gateIndex + 1] : undefined;
 	const rl = readline.createInterface({ input: process.stdin });
 	rl.on("line", line => {
 		void (async () => {
@@ -73,6 +77,11 @@ function startServer(): void {
 			}
 			// Notifications (no `id`) get no response.
 			if (msg.id === undefined || msg.id === null) return;
+			if (msg.method === "initialize" && gate && fs.existsSync(`${gate}.hold`)) {
+				fs.writeFileSync(`${gate}.pending`, "");
+				for (let i = 0; i < 1000 && !fs.existsSync(`${gate}.release`); i++) await sleep(10);
+				if (!fs.existsSync(`${gate}.release`)) throw new Error("initialize was never released");
+			}
 			if (msg.method === "initialize" && initializeDelayMs > 0) {
 				await Bun.sleep(initializeDelayMs);
 			}

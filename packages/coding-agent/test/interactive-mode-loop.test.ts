@@ -1,6 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import type { AuthStorage } from "@veyyon/ai/auth-storage";
 import { AssistantMessageEventStream } from "@veyyon/ai/utils/event-stream";
-import type { AuthStorage } from "@veyyon/ai/auth-storage"
 import { resetSettingsForTest, Settings, settings } from "@veyyon/coding-agent/config/settings";
 import { InputController } from "@veyyon/coding-agent/modes/terminal/controllers/input-controller";
 import { InteractiveMode } from "@veyyon/coding-agent/modes/terminal/interactive-mode";
@@ -9,7 +9,7 @@ import type { AgentSession } from "@veyyon/coding-agent/session/agent-session";
 import { initTheme } from "@veyyon/coding-agent/theme/theme";
 import { TempDir } from "@veyyon/utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
-import { createTestAgentSession } from "./helpers/test-agent-session"
+import { createTestAgentSession } from "./helpers/test-agent-session";
 
 async function flushMicrotasks(): Promise<void> {
 	await Promise.resolve();
@@ -176,7 +176,7 @@ describe("InteractiveMode loop auto-submit", () => {
 		vi.useFakeTimers();
 		mode.loopModeEnabled = true;
 		mode.loopPrompt = "captured loop body";
-		const pending = mode.startPendingSubmission({ text: "deferred loop body", customType: "loop" });
+		const pending = mode.startPendingSubmission({ text: "deferred loop body", loopContinuation: true });
 		const controller = new InputController(mode);
 		controller.setupKeyHandlers();
 		controller.setupEditorSubmitHandler();

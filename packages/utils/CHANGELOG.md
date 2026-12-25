@@ -8,6 +8,10 @@
 
 - Reduced memory use and repeated work when comparing edits and suggesting mistyped settings or commands ([#1441](https://github.com/Wladefant/veyyon/issues/1441)).
 
+### Fixed
+
+- Label secret requests in session trees without exposing submitted values ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+
 ## [1.12.5] - 2026-12-03
 
 ### Changed

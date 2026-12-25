@@ -233,6 +233,8 @@ class AnchoredLiveContainer extends Container implements NativeScrollbackLiveReg
  *  before it auto-clears, mirroring the todo HUD's auto-clear timer. */
 const MODEL_CYCLE_TRACK_CLEAR_MS = 4000;
 
+type PendingSubmittedInput = SubmittedUserInput & { loopContinuation?: true };
+
 export class InteractiveMode implements InteractiveModeContext {
 	session: AgentSession;
 	sessionManager: SessionManager;
@@ -368,7 +370,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	get locallySubmittedUserSignatures(): Set<string> {
 		return this.#transcriptComposer.localEchoSignatures;
 	}
-	#pendingSubmittedInput: SubmittedUserInput | undefined;
+	#pendingSubmittedInput: PendingSubmittedInput | undefined;
 	get hasPendingSubmission(): boolean {
 		return this.#pendingSubmittedInput !== undefined;
 	}
@@ -1613,7 +1615,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#deferLoopAutoSubmit(() => this.#submitLoopPromptWhenReady(prompt));
 			return;
 		}
-		this.onInputCallback(this.startPendingSubmission({ text: prompt }));
+		this.onInputCallback(this.startPendingSubmission({ text: prompt, loopContinuation: true }));
 	}
 
 	async #runLoopIteration(action: "prompt" | "compact" | "reset", prompt: string): Promise<void> {
@@ -1659,6 +1661,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	pauseLoop(): void {
 		this.loopPrompt = undefined;
 		this.#cancelLoopAutoSubmit();
+		// During a stream, Esc must leave a pending manual submission alone.
+		if (this.session.isStreaming && this.#pendingSubmittedInput?.loopContinuation) {
+			this.cancelPendingSubmission();
+		}
 	}
 
 	async handleLoopCommand(args = ""): Promise<string | undefined> {
@@ -1722,9 +1728,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		streamingBehavior?: "steer" | "followUp";
 		telegramTrace?: TelegramDeliveryTraceData;
 		provenance?: SubmittedUserInput["provenance"];
+		loopContinuation?: true;
 	}): SubmittedUserInput {
 		this.takeAtRestReading();
-		const submission: SubmittedUserInput = {
+		const submission: PendingSubmittedInput = {
 			text: input.text,
 			images: input.images,
 			imageLinks: input.imageLinks,
@@ -1733,6 +1740,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			streamingBehavior: input.streamingBehavior,
 			telegramTrace: input.telegramTrace,
 			provenance: input.provenance,
+			loopContinuation: input.loopContinuation,
 			cancelled: false,
 			started: false,
 		};
