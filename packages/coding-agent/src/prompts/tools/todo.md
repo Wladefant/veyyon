@@ -14,7 +14,7 @@ When nothing is in progress, the earliest open task (in phase order) auto-promot
 |`rm`|`task` or `phase` (optional)|Remove task or phase's tasks; omit both to clear the list|
 |`append`|`phase`, `items: string[]`|Append tasks to `phase`; lazily creates phase|
 |`pending`|`task` or `phase` (optional)|Reset to pending; omit both to reset all|
-|`view`|—|Read-only: echo the list, no modify|
+|`view`|`ready?: string[]`|Read list; after a pending decision, pass exact ready open tasks or `[]` (grants no approval)|
 
 ## Anatomy
 - **Task content**: 5–10 words; what, not how. Unique identifier.
@@ -22,8 +22,8 @@ When nothing is in progress, the earliest open task (in phase order) auto-promot
 
 ## Rules
 - Mark tasks done immediately after finishing.
-- Complete phases in order.
-- Blocked? `append` a task to the active phase to unblock, or `drop`.
+- Follow phase order for dependencies; a pending decision holds only its task and dependents (leave open).
+- Before stopping, check all phases for authorized unowned work; respect global stops, leases, and gates. If none is ready, wait without polling or re-asking.
 - Keep `task`/`phase` strings stable once introduced.
 - Lost the exact task text? `view` echoes the list — NEVER guess from memory; a mismatched `task` string is an error.
 
