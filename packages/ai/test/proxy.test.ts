@@ -238,14 +238,30 @@ describe("shouldBypassProxy NO_PROXY rules", () => {
 		expect(shouldBypassProxy(new URL("https://api.sakana.ai/v1"))).toBe(false);
 		expect(shouldBypassProxy(new URL("http://api.sakana.ai:8080/v1"))).toBe(true);
 	});
+
+	it("uses default port 443 for wss and 80 for ws targets", () => {
+		Bun.env.NO_PROXY = "api.sakana.ai:443";
+		expect(shouldBypassProxy(new URL("wss://api.sakana.ai/ws"))).toBe(true);
+		expect(shouldBypassProxy(new URL("wss://api.sakana.ai:8443/ws"))).toBe(false);
+		expect(shouldBypassProxy(new URL("ws://api.sakana.ai/ws"))).toBe(false);
+
+		Bun.env.NO_PROXY = "api.sakana.ai:80";
+		expect(shouldBypassProxy(new URL("ws://api.sakana.ai/ws"))).toBe(true);
+		expect(shouldBypassProxy(new URL("ws://api.sakana.ai:8080/ws"))).toBe(false);
+		expect(shouldBypassProxy(new URL("wss://api.sakana.ai/ws"))).toBe(false);
+	});
 });
 
 describe("wrapFetchForProxy", () => {
-	function makeCapture(): { fetch: FetchImpl; calls: Array<{ url: string; proxy: unknown }> } {
-		const calls: Array<{ url: string; proxy: unknown }> = [];
+	function makeCapture(): { fetch: FetchImpl; calls: Array<{ url: string; proxy: unknown; unix: unknown }> } {
+		const calls: Array<{ url: string; proxy: unknown; unix: unknown }> = [];
 		const fetch: FetchImpl = async (input, init) => {
 			const url = input instanceof Request ? input.url : input.toString();
-			calls.push({ url, proxy: (init as { proxy?: unknown } | undefined)?.proxy });
+			calls.push({
+				url,
+				proxy: (init as { proxy?: unknown } | undefined)?.proxy,
+				unix: (init as { unix?: unknown } | undefined)?.unix,
+			});
 			return new Response("ok");
 		};
 		return { fetch, calls };
@@ -285,6 +301,26 @@ describe("wrapFetchForProxy", () => {
 		await wrapFetchForProxy(fetch, "wrap-badurl")("not a url");
 		expect(calls).toHaveLength(1);
 		expect(calls[0].proxy).toBeUndefined();
+	});
+
+	it("does not inject a proxy when init.unix is specified", async () => {
+		Bun.env.VEYYON_PROXY_WRAP_UNIX = PROXY;
+		const { fetch, calls } = makeCapture();
+		const socketPath = "/tmp/veyyon-proxy-test.sock";
+		const init: RequestInit & { unix: string } = { unix: socketPath };
+		await wrapFetchForProxy(fetch, "wrap-unix")("http://blob-broker.local/info", init);
+		expect(calls).toHaveLength(1);
+		expect(calls[0].proxy).toBeUndefined();
+		expect(calls[0].unix).toBe(socketPath);
+	});
+
+	it("still injects a proxy when init.unix is empty", async () => {
+		Bun.env.VEYYON_PROXY_WRAP_UNIX_EMPTY = PROXY;
+		const { fetch, calls } = makeCapture();
+		const init: RequestInit & { unix: string } = { unix: "" };
+		await wrapFetchForProxy(fetch, "wrap-unix-empty")("https://api.sakana.ai/v1/responses", init);
+		expect(calls).toHaveLength(1);
+		expect(calls[0].proxy).toBe(PROXY);
 	});
 });
 

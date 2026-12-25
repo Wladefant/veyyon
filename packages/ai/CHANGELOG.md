@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Honor default ports `443` for `wss:` and `80` for `ws:` when matching `NO_PROXY` host:port rules, and bypass proxy attachment when `init.unix` is set on fetch options ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Expose active per-scope credential quota blocks across in-memory and persisted stores while excluding plan restrictions and reconciled predictions ([Refs #611](https://github.com/Wladefant/veyyon/issues/611)).
 - Send the runtime-resolved Codex client version in OpenAI Codex Responses requests so GPT-6.3 Astra and newer Codex SKUs are not gated behind a stale client version ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
 
