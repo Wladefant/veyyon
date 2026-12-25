@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Use the runtime-resolved Codex client version for model registry cache keying and Codex web search requests so GPT-6.3 Astra discovery stays in sync ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
 - Stop reporting an approval prompt nobody answered as "denied by user", and take the prompt down when its turn stops ([Refs superboard#7713](https://github.com/Wladefant/superboard/issues/7713)).
 - Allow one provider overflow recovery while routine auto-compaction is paused ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).
 - Identify the task request-budget warning as an automated Veyyon notice ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).

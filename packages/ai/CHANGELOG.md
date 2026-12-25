@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Send the runtime-resolved Codex client version in OpenAI Codex Responses requests so GPT-6.3 Astra and newer Codex SKUs are not gated behind a stale client version ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
+
 ## [1.12.5] - 2026-12-03
 
 - GitHub Copilot GPT-6.2 Sol Responses requests default to detailed reasoning summaries when no summary level is configured.

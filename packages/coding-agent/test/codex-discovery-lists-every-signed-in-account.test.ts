@@ -18,6 +18,7 @@ import * as oauthUtils from "@veyyon/ai/registry/oauth";
 import { buildModel } from "@veyyon/catalog/build";
 import { readModelCache, writeModelCache } from "@veyyon/catalog/model-cache";
 import { openAICodexModelCacheProviderId } from "@veyyon/catalog/provider-models";
+import { CODEX_CLIENT_VERSION } from "@veyyon/catalog/wire/codex";
 import { ModelRegistry } from "@veyyon/coding-agent/config/model-registry";
 import { resetSettingsForTest } from "@veyyon/coding-agent/config/settings";
 import { removeSyncWithRetries, Snowflake } from "@veyyon/utils";
@@ -111,16 +112,16 @@ describe("Codex discovery lists every signed-in account", () => {
 
 	test("discovery lists each account, and a model one tier is listed is sent from that tier's account", async () => {
 		const listed: Array<string | null> = [];
-		vi.spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request, init?: RequestInit) => {
+		const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
 			const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
 			if (!url.pathname.endsWith("/codex/models")) return new Response("not found", { status: 404 });
 			const accountId = new Headers(init?.headers).get("chatgpt-account-id");
 			listed.push(accountId);
 			const models = accountId === null ? undefined : LISTINGS[accountId];
 			return models ? new Response(JSON.stringify({ models })) : new Response("unavailable", { status: 503 });
-		}) as typeof fetch);
+		}) as typeof fetch;
 
-		const registry = new ModelRegistry(auth, modelsPath);
+		const registry = new ModelRegistry(auth, modelsPath, { fetch: mockFetch });
 		await registry.refresh("online");
 
 		expect(listed.toSorted()).toEqual(["account-blue", "account-standard"]);
@@ -143,5 +144,63 @@ describe("Codex discovery lists every signed-in account", () => {
 		expect(await auth.getApiKey("openai-codex", "session-shared", { modelId: "gpt-shared" })).toBe(
 			"token-account-standard",
 		);
+	});
+
+	test("ignores warm old-version caches, preserves account separation, and stays authoritative when Astra is omitted", async () => {
+		const cacheDbPath = path.join(dir, "models.db");
+		// Seed both a legacy unversioned cache row and an explicit 0.169.0 cache row for the same account set.
+		writeModelCache(
+			`openai-codex:union-v2:${ACCOUNT_FINGERPRINT}`,
+			Date.now(),
+			[cachedModel("gpt-legacy-cache")],
+			true,
+			"",
+			cacheDbPath,
+		);
+		writeModelCache(
+			openAICodexModelCacheProviderId(ACCOUNT_FINGERPRINT, "0.169.0"),
+			Date.now(),
+			[cachedModel("gpt-old-version-cache")],
+			true,
+			"",
+			cacheDbPath,
+		);
+
+		const seenVersions: Array<{ query: string | null; header: string | null }> = [];
+		const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+			if (!url.pathname.endsWith("/codex/models")) return new Response("not found", { status: 404 });
+			seenVersions.push({
+				query: url.searchParams.get("client_version"),
+				header: new Headers(init?.headers).get("version"),
+			});
+			return new Response(
+				JSON.stringify({
+					models: [{ slug: "gpt-6.1-sol", supported_in_api: true }],
+				}),
+			);
+		}) as typeof fetch;
+
+		const registry = new ModelRegistry(auth, modelsPath, { fetch: mockFetch });
+		expect(registry.find("openai-codex", "gpt-legacy-cache")).toBeUndefined();
+		expect(registry.find("openai-codex", "gpt-old-version-cache")).toBeUndefined();
+
+		await registry.refresh("online-if-uncached");
+
+		expect(seenVersions).toEqual([
+			{ query: CODEX_CLIENT_VERSION, header: CODEX_CLIENT_VERSION },
+			{ query: CODEX_CLIENT_VERSION, header: CODEX_CLIENT_VERSION },
+		]);
+		expect(registry.find("openai-codex", "gpt-6.1-sol")).toBeDefined();
+		expect(registry.find("openai-codex", "gpt-6.3-astra")).toBeUndefined();
+
+		const freshCached = readModelCache(
+			openAICodexModelCacheProviderId(ACCOUNT_FINGERPRINT, CODEX_CLIENT_VERSION),
+			HOUR_MS,
+			Date.now,
+			cacheDbPath,
+		);
+		expect(freshCached?.models.map(model => model.id)).toContain("gpt-6.1-sol");
+		expect(freshCached?.models.map(model => model.id)).not.toContain("gpt-6.3-astra");
 	});
 });
