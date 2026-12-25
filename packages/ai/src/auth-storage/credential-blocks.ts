@@ -272,9 +272,16 @@ export class CredentialBlocks {
 				try {
 					for (const block of listCredentialBlocks([credentialId])) {
 						if (block.providerKey !== providerKey) continue;
+						// Mirror `getCredentialBlockedUntil`: a persisted unscoped `openai-codex` row may be
+						// legacy pre-scoping quota data rather than a real credential-wide hold, so surface
+						// only scoped persisted rows for Codex (in-memory unscoped holds are still recorded above).
+						if (provider === "openai-codex" && block.blockScope === "") continue;
 						if (block.blockScope.startsWith(MODEL_NOT_IN_PLAN_SCOPE_PREFIX)) continue;
 						if (block.blockedUntilMs <= nowMs) continue;
 						if (isRecordFromFutureClock(block.updatedAtMs, nowMs)) continue;
+						// Match `getCredentialBlock` in SqliteAuthCredentialStore and RemoteAuthCredentialStore:
+						// an active cutoff supersedes persisted prediction rows only when `updatedAtMs` is known
+						// to precede it; rows with missing `updatedAtMs` are retained rather than dropped.
 						const cutoff = predictionCutoffFor(block.blockScope);
 						if (cutoff !== undefined && block.updatedAtMs !== undefined && block.updatedAtMs < cutoff) continue;
 						record(block.blockScope, block.blockedUntilMs);
@@ -286,7 +293,7 @@ export class CredentialBlocks {
 						providerKey,
 					});
 				}
-			} else {
+			} else if (provider !== "openai-codex") {
 				record("", this.#readPersistedCredentialBlock(credentialId, providerKey, ""));
 			}
 		}

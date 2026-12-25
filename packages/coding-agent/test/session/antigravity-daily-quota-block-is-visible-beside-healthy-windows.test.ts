@@ -21,6 +21,7 @@ import { stripVTControlCharacters } from "node:util";
 import { AuthStorage, SqliteAuthCredentialStore } from "@veyyon/ai";
 import * as oauthUtils from "@veyyon/ai/registry/oauth";
 import type { OAuthCredentials } from "@veyyon/ai/registry/oauth/types";
+import type { UsageReport } from "@veyyon/ai/usage";
 import { antigravityRankingStrategy, antigravityUsageProvider } from "@veyyon/ai/usage/google-antigravity";
 import {
 	buildRedactionMap,
@@ -300,5 +301,64 @@ describe("Antigravity daily-429 counter block visibility alongside healthy 5h/we
 		const rows = inventory.providers.find(group => group.provider === PROVIDER)?.rows ?? [];
 		expect(accountNoticeLines(rows[0]!, currentNowMs)).toEqual(["rate limited (Gemini) · unblocks in 24h"]);
 		expect(accountNoticeLines(rows[1]!, currentNowMs)).toEqual(["rate limited (Claude/GPT) · unblocks in 4h"]);
+	});
+
+	test("ignores stale persisted openai-codex unscoped blocks beside healthy scoped windows in inventory and activeCredentialBlocks", async () => {
+		if (!store) throw new Error("test setup failed");
+		const codexStore = store;
+		codexStore.saveOAuth("openai-codex", {
+			access: "access-codex",
+			refresh: "refresh-codex",
+			expires: currentNowMs + 12 * HOUR_MS,
+			accountId: "codex-acct-1",
+			email: "codex@example.test",
+		});
+		const [codexRow] = codexStore.listAuthCredentials("openai-codex");
+		if (!codexRow) throw new Error("expected codex credential");
+
+		// Persist a legacy unscoped block whose deadline is still in the future.
+		codexStore.upsertCredentialBlock({
+			credentialId: codexRow.id,
+			providerKey: "openai-codex:oauth",
+			blockScope: "",
+			blockedUntilMs: currentNowMs + 7 * 24 * HOUR_MS,
+		});
+
+		const peerStorage = new AuthStorage(codexStore);
+		await peerStorage.reload();
+
+		expect(peerStorage.activeCredentialBlocks("openai-codex", "openai-codex:oauth", 0)).toEqual([]);
+
+		const healthyCodexReport: UsageReport = {
+			provider: "openai-codex",
+			fetchedAt: currentNowMs,
+			limits: [
+				{
+					id: "openai-codex:5h",
+					label: "5h",
+					scope: { provider: "openai-codex", accountId: "codex-acct-1", windowId: "5h" },
+					window: { id: "5h", label: "5 Hour", resetsAt: currentNowMs + 4 * HOUR_MS, durationMs: 5 * HOUR_MS },
+					amount: {
+						unit: "percent",
+						used: 10,
+						limit: 100,
+						remaining: 90,
+						usedFraction: 0.1,
+						remainingFraction: 0.9,
+					},
+					status: "ok",
+				},
+			],
+			metadata: { accountId: "codex-acct-1", email: "codex@example.test" },
+		};
+
+		const inventory = applyUsageReports(buildAccountInventory(peerStorage), [healthyCodexReport]);
+		const codexRows = inventory.providers.find(group => group.provider === "openai-codex")?.rows ?? [];
+		expect(codexRows).toHaveLength(1);
+		const row = codexRows[0]!;
+		expect(row.activeBlocks).toBeUndefined();
+		expect(row.blockedUntilMs).toBeUndefined();
+		expect(accountCredentialStatus(row, currentNowMs).state).toBe("valid");
+		expect(accountNoticeLines(row, currentNowMs)).toEqual([]);
 	});
 });

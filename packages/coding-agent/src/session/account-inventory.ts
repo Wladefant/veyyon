@@ -329,8 +329,9 @@ export function buildAccountInventory(
 				if (routing.selectedBlockedUntilMs !== undefined) row.blockedUntilMs = routing.selectedBlockedUntilMs;
 			}
 			const providerKey = `${provider}:${row.type}`;
-			const activeBlocks =
-				authStorage.activeCredentialBlocks?.(provider, providerKey, index).map(block => {
+			const activeBlocksFn = authStorage.activeCredentialBlocks?.bind(authStorage);
+			if (activeBlocksFn) {
+				const activeBlocks = activeBlocksFn(provider, providerKey, index).map(block => {
 					const label = formatBlockScopeLabel(block.blockScope);
 					return {
 						scope: block.blockScope,
@@ -338,14 +339,15 @@ export function buildAccountInventory(
 						blockedUntilMs: block.blockedUntilMs,
 						predicted: block.predicted,
 					};
-				}) ?? [];
-			if (activeBlocks.length > 0) {
-				row.activeBlocks = activeBlocks;
-				const latestActiveUntil = activeBlocks.reduce(
-					(latest, block) => Math.max(latest, block.blockedUntilMs),
-					row.blockedUntilMs ?? 0,
-				);
-				if (latestActiveUntil > 0) row.blockedUntilMs = latestActiveUntil;
+				});
+				if (activeBlocks.length > 0) {
+					row.activeBlocks = activeBlocks;
+					const latestActiveUntil = activeBlocks.reduce(
+						(latest, block) => Math.max(latest, block.blockedUntilMs),
+						row.blockedUntilMs ?? 0,
+					);
+					if (latestActiveUntil > 0) row.blockedUntilMs = latestActiveUntil;
+				}
 			} else if (row.blockedUntilMs === undefined) {
 				// Fallback for test doubles that expose only `credentialBlockedUntil`.
 				// `${provider}:${type}` is the block key AuthStorage writes; the bare type matches
