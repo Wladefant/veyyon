@@ -10,6 +10,7 @@ import {
 	isProductionUrl,
 	readExtensionToken,
 	redactSecrets,
+	redactTabInventoryTitle,
 	redactTabInventoryUrl,
 	removeExtensionToken,
 	secretsEqual,
@@ -135,13 +136,34 @@ describe("secrets", () => {
 		expect(removeExtensionToken(undefined)).toBe(false);
 	});
 
-	test("inventory URLs redact credentials and sensitive query values", () => {
+	test("inventory URLs redact credentials, path segments, queries, encoded values, and fragments to origin-only", () => {
 		expect(
-			redactTabInventoryUrl("https://user:pass@example.com/path?access_token=SECRET&view=full&client_secret=KEY"),
-		).toBe(
-			"https://%5Bredacted%5D:%5Bredacted%5D@example.com/path" +
-				"?access_token=%5Bredacted%5D&view=full&client_secret=%5Bredacted%5D",
+			redactTabInventoryUrl(
+				"https://user:pass@example.com/secret-customer/doc/SYNTH_PATH_99?access_token=SECRET&view=full&q=Bearer%20SYNTH_ENC_42#fragment_secret=FRAG_99",
+			),
+		).toBe("https://example.com");
+		expect(redactTabInventoryUrl("http://127.0.0.1:8080/internal/key/12345?x=1#y")).toBe("http://127.0.0.1:8080");
+		expect(
+			redactTabInventoryUrl(
+				"chrome-extension://mmlmfjhmonkocbjadbfplnigmagldckm/connect.html?token=SECRET_TOKEN&mcpRelayUrl=ws://127.0.0.1:9/x",
+			),
+		).toBe("chrome-extension://mmlmfjhmonkocbjadbfplnigmagldckm");
+		expect(redactTabInventoryUrl("chrome://settings/passwords?q=secret")).toBe("chrome://settings");
+		expect(redactTabInventoryUrl("blob:https://app.example.com/550e8400-e29b-41d4-a716-446655440000")).toBe(
+			"blob:https://app.example.com",
 		);
+		expect(redactTabInventoryUrl("file:///Users/alice/private/payroll.pdf")).toBe("file://[redacted]");
+		expect(redactTabInventoryUrl("data:text/html,<h1>SYNTH_DATA_SECRET</h1>")).toBe("data:[redacted]");
+		expect(redactTabInventoryUrl("about:blank")).toBe("about:blank");
+		expect(redactTabInventoryUrl("not a url")).toBe("[URL omitted]");
+	});
+
+	test("inventory titles redact any non-empty title while keeping empty titles blank", () => {
+		expect(redactTabInventoryTitle(undefined)).toBe("");
+		expect(redactTabInventoryTitle("")).toBe("");
+		expect(redactTabInventoryTitle("   ")).toBe("");
+		expect(redactTabInventoryTitle("Customer Acme — token=SYNTH_TITLE_SECRET_777")).toBe("[redacted]");
+		expect(redactTabInventoryTitle("Quarterly Board Deck")).toBe("[redacted]");
 	});
 
 	test("redaction removes every listed secret", () => {
