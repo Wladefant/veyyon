@@ -555,6 +555,7 @@ veyyon config get compaction.threshold
 | `mcp.discoveryDefaultServers` | MCP Discovery Default Servers | array | `[]` | Keep MCP tools from these servers visible while discovery mode hides other MCP tools. |
 | `mcp.notifications` | MCP Update Injection | boolean | `false` | Inject MCP resource updates into the agent conversation. |
 | `mcp.notificationDebounceMs` | MCP Notification Delay | number | `500` | Milliseconds of quiet after an MCP resource update before one notification for that resource is added to the conversation; further updates to the same resource inside the window restart it. |
+| `mcp.startupTimeoutMs` | MCP Startup Wait | number | `250` | Milliseconds to wait for MCP servers to settle during initial connect before falling back to deferred/background startup; 0 disables the grace wait. |
 
 ### Developer
 
@@ -920,4 +921,4 @@ These keys are not in `/settings`. Some are state veyyon writes for itself (a sc
 | `tui.maxInlineImageRows` | number | `20` |  |
 | `tui.maxInlineImages` | number | `8` |  |
 
-366 settings in /settings, 128 configuration-file keys, 494 in all.
+367 settings in /settings, 128 configuration-file keys, 495 in all.

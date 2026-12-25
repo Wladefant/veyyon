@@ -1592,6 +1592,7 @@ export class MCPManager {
 		configs: Record<string, MCPServerConfig>,
 		sources: Record<string, SourceMeta>,
 		onStatus?: (event: McpConnectionStatusEvent) => void,
+		startupTimeoutMs?: number,
 	): Promise<MCPLoadResult> {
 		// A NEW connection started after teardown increments #epoch would capture
 		// that new epoch and escape the stale-start guard. Refuse admission until
@@ -1810,11 +1811,11 @@ export class MCPManager {
 		}
 
 		if (connectionTasks.length > 0) {
-			await settleWithin(
-				Promise.allSettled(connectionTasks.map(task => task.tracked.promise)),
-				STARTUP_TOOL_WAIT_MS,
-				undefined,
-			);
+			const waitMs =
+				startupTimeoutMs !== undefined && Number.isFinite(startupTimeoutMs) && startupTimeoutMs >= 0
+					? startupTimeoutMs
+					: STARTUP_TOOL_WAIT_MS;
+			await settleWithin(Promise.allSettled(connectionTasks.map(task => task.tracked.promise)), waitMs, undefined);
 
 			const cachedTools = new Map<string, MCPToolDefinition[]>();
 			const pendingTasks = connectionTasks.filter(task => task.tracked.status === "pending");

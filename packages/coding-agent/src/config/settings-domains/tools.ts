@@ -735,4 +735,17 @@ export const TOOLS_SETTINGS = {
 				"Milliseconds of quiet after an MCP resource update before one notification for that resource is added to the conversation; further updates to the same resource inside the window restart it",
 		},
 	},
+
+	"mcp.startupTimeoutMs": {
+		type: "number",
+		default: 250,
+		ui: {
+			min: 0,
+			tab: "tools",
+			group: "Discovery & MCP",
+			label: "MCP Startup Wait",
+			description:
+				"Milliseconds to wait for MCP servers to settle during initial connect before falling back to deferred/background startup; 0 disables the grace wait",
+		},
+	},
 } as const;

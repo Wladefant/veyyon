@@ -14,6 +14,7 @@ import { Effort } from "@veyyon/catalog/effort";
 import { emptyUsage } from "@veyyon/catalog/models";
 import { ModelRegistry } from "@veyyon/coding-agent/config/model-registry";
 import { Settings } from "@veyyon/coding-agent/config/settings";
+import { MCPManager } from "@veyyon/coding-agent/mcp/manager";
 import { mcpOAuthCredentialId } from "@veyyon/coding-agent/mcp/oauth-flow";
 import type { RuntimeMCPConfig } from "@veyyon/coding-agent/mcp/runtime-config";
 import { AcpAgent } from "@veyyon/coding-agent/modes/acp/acp-agent";
@@ -256,6 +257,7 @@ async function createRealSessionHarness(options?: {
 	runtimeMCPConfig?: RuntimeMCPConfig;
 	withExtension?: boolean;
 	streamFn?: StreamFn;
+	mcpStartupTimeoutMs?: number;
 }): Promise<RealSessionHarness> {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "veyyon-acp-mcp-775-"));
 	cleanupDirs.push(root);
@@ -322,7 +324,9 @@ async function createRealSessionHarness(options?: {
 		const session = new AgentSession({
 			agent,
 			sessionManager,
-			settings: Settings.isolated(),
+			settings: Settings.isolated(
+				options?.mcpStartupTimeoutMs !== undefined ? { "mcp.startupTimeoutMs": options.mcpStartupTimeoutMs } : {},
+			),
 			modelRegistry,
 			toolRegistry: new Map<string, AgentTool>(),
 			extensionRunner: extensionRunner as unknown as AgentSession["extensionRunner"],
@@ -874,6 +878,109 @@ describe("ACP MCP setup preserves lifecycle boundaries and rolls back on failure
 		const pendingSession = abortHarness.agent.newSession({ cwd: abortHarness.cwd, mcpServers: [] });
 		await stalledForAbort.firstRequestSeen;
 		// Wait past MCPManager's 250ms initial startup grace so AcpAgent is awaiting status.promise.
+		await delay(350);
+		abortHarness.abortController.abort();
+		await expect(pendingSession).rejects.toThrow(/ACP connection closed/i);
+		expect(Date.now() - abortStart).toBeLessThan(5_000);
+	}, 15_000);
+
+	it("honors mcp.startupTimeoutMs for slow servers while preserving timeout and abort bounds", async () => {
+		// 1. Default connectServers grace window (250ms) returns before a gated server answers.
+		const defaultGate = Promise.withResolvers<void>();
+		const defaultDelayed = await startLoopbackMcpServer({
+			serverName: "default-delayed",
+			requestGate: defaultGate.promise,
+		});
+		cleanupServers.push(defaultDelayed);
+		const defaultManager = new MCPManager(os.tmpdir());
+		try {
+			const defaultResult = await defaultManager.connectServers(
+				{ delayed: { type: "http", url: defaultDelayed.url } },
+				{},
+			);
+			expect(defaultResult.connectedServers).toEqual([]);
+			expect(defaultResult.tools).toEqual([]);
+		} finally {
+			defaultGate.resolve();
+			await defaultManager.disconnectAll();
+		}
+
+		// 2. Explicit startupTimeoutMs waits past 250ms so connectServers binds tools synchronously.
+		const slowGate = Promise.withResolvers<void>();
+		const explicitDelayed = await startLoopbackMcpServer({
+			serverName: "explicit-delayed",
+			requestGate: slowGate.promise,
+		});
+		cleanupServers.push(explicitDelayed);
+		const explicitManager = new MCPManager(os.tmpdir());
+		const releaseSlow = setTimeout(() => slowGate.resolve(), 400);
+		try {
+			const explicitResult = await explicitManager.connectServers(
+				{ delayed: { type: "http", url: explicitDelayed.url } },
+				{},
+				undefined,
+				5_000,
+			);
+			expect(explicitResult.connectedServers).toEqual(["delayed"]);
+			expect(explicitResult.tools.map(tool => tool.name)).toEqual(["mcp__delayed_ping"]);
+		} finally {
+			clearTimeout(releaseSlow);
+			slowGate.resolve();
+			await explicitManager.disconnectAll();
+		}
+
+		// 3. ACP session/new honors mcp.startupTimeoutMs for client-declared servers slower than 250ms.
+		const acpGate = Promise.withResolvers<void>();
+		const acpDelayed = await startLoopbackMcpServer({ serverName: "acp-delayed", requestGate: acpGate.promise });
+		cleanupServers.push(acpDelayed);
+		const acpHarness = await createRealSessionHarness({ mcpStartupTimeoutMs: 5_000 });
+		const releaseAcp = setTimeout(() => acpGate.resolve(), 400);
+		try {
+			const created = await acpHarness.agent.newSession({
+				cwd: acpHarness.cwd,
+				mcpServers: [{ type: "http", name: "delayed", url: acpDelayed.url, headers: [] }],
+			});
+			const session = acpHarness.sessions.find(candidate => candidate.sessionId === created.sessionId);
+			if (!session) throw new Error("Expected created AgentSession");
+			expect(session.agent.state.tools.map(tool => tool.name)).toEqual(["mcp__delayed_ping"]);
+			const call = await session.agent.state.tools[0]!.execute("call-delayed-1", {}, undefined, undefined as never);
+			expect(call.content[0]).toEqual({ type: "text", text: "pong-from-acp-delayed" });
+		} finally {
+			clearTimeout(releaseAcp);
+			acpGate.resolve();
+		}
+
+		// 4. Even with a long mcp.startupTimeoutMs, per-server timeout and ACP abort bound startup promptly.
+		const stalledForTimeout = await startLoopbackMcpServer({
+			serverName: "stalled-wide-timeout",
+			holdRequests: true,
+		});
+		const stalledForAbort = await startLoopbackMcpServer({ serverName: "stalled-wide-abort", holdRequests: true });
+		cleanupServers.push(stalledForTimeout, stalledForAbort);
+
+		const timeoutHarness = await createRealSessionHarness({
+			mcpStartupTimeoutMs: 10_000,
+			runtimeMCPConfig: {
+				path: "/pilot/mcp.json",
+				configs: { stalled: { type: "http", url: stalledForTimeout.url, timeout: 400 } },
+			},
+		});
+		const timeoutStartedAt = Date.now();
+		await expect(timeoutHarness.agent.newSession({ cwd: timeoutHarness.cwd, mcpServers: [] })).rejects.toThrow(
+			/timed out|exceeded/i,
+		);
+		expect(Date.now() - timeoutStartedAt).toBeLessThan(5_000);
+
+		const abortHarness = await createRealSessionHarness({
+			mcpStartupTimeoutMs: 10_000,
+			runtimeMCPConfig: {
+				path: "/pilot/mcp.json",
+				configs: { stalled: { type: "http", url: stalledForAbort.url, timeout: 30_000 } },
+			},
+		});
+		const abortStart = Date.now();
+		const pendingSession = abortHarness.agent.newSession({ cwd: abortHarness.cwd, mcpServers: [] });
+		await stalledForAbort.firstRequestSeen;
 		await delay(350);
 		abortHarness.abortController.abort();
 		await expect(pendingSession).rejects.toThrow(/ACP connection closed/i);
