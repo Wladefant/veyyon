@@ -61,6 +61,9 @@ export function retryResponse(response: Response, body: string | undefined, poli
 	if (status === 429 && getZeroRateLimitHeader(response.headers) !== undefined) return false;
 	if (body !== undefined && policy.refusesReplay?.(body)) return false;
 	if (policy.alsoRetry?.includes(status)) return true;
+	// Mirror `isProviderRetryableError`: a non-transient 4xx is a wall at the transport stage,
+	// even when gateway prose carries transient wording such as "Upstream request failed".
+	if (status >= 400 && status < 500 && !isTransientStatus(status)) return false;
 	const kinds = classifySignal({
 		text: body ?? "",
 		status,
