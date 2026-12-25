@@ -61,5 +61,6 @@ record palette opening, closing, and repeated interruption on the private X11
 display. The scene includes sustained transitions so idle pauses do not constitute
 the entire motion sample.
 
-Follow the [capture requirements](../foundations/verification.md) for paired
-animated clips. A still image does not establish transition timing.
+Follow the [capture requirements](../foundations/verification.md) for labeled
+After animated clips; matched Before comparisons are optional. A still image
+does not establish transition timing.
