@@ -168,6 +168,33 @@ describe("openai-responses parseRequest", () => {
 		expect(() => parseRequest({ input: "hi" })).toThrow(/model/);
 	});
 
+	it("coerces message items with content:null to empty content arrays", () => {
+		const parsed = parseRequest({
+			model: "gpt-5.3-codex-spark",
+			input: [
+				{ type: "message", role: "system", content: null },
+				{ type: "message", role: "developer", content: null },
+				{ type: "message", role: "user", content: [{ type: "input_text", text: "again" }] },
+				{ role: "user", content: null },
+				{ type: "message", role: "assistant", content: null },
+			],
+			max_output_tokens: 16,
+		});
+
+		expect(parsed.context.systemPrompt).toBeUndefined();
+		const msgs = parsed.context.messages;
+		expect(msgs).toHaveLength(4);
+		const [developer, userText, userEmpty, assistantEmpty] = msgs;
+		if (developer?.role !== "developer") throw new Error("expected developer");
+		expect(developer.content).toEqual([]);
+		if (userText?.role !== "user") throw new Error("expected user");
+		expect(userText.content).toBe("again");
+		if (userEmpty?.role !== "user") throw new Error("expected user");
+		expect(userEmpty.content).toEqual([]);
+		if (assistantEmpty?.role !== "assistant") throw new Error("expected assistant");
+		expect(assistantEmpty.content).toEqual([]);
+	});
+
 	it("preserves string message content and system input items", () => {
 		const parsed = parseRequest({
 			model: "m",
