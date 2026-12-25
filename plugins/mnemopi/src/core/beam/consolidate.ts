@@ -572,6 +572,37 @@ function storeDateFacts(
 	}
 }
 
+/** Dotted number that may name a version: `v1.2`, `1.2.3`, `1.2-rc1`, `1.2.3-beta.1`, or a bare `1.2`. */
+const VERSION_CANDIDATE = /\b(v?\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9.]+)?)\b/g;
+/**
+ * Keyword immediately before a bare `x.y` marking it as a version rather than a decimal or price.
+ * Opening prose/Markdown delimiters may sit between them: `version (2.4)`, ``version `2.4` ``, `version **2.4**`.
+ */
+const VERSION_CUE_BEFORE =
+	/\b(?:versions?|ver|releases?|released|upgraded?|downgraded?|bumped?)(?:\s+(?:is|was|to|from|of|at|on))?[\s:=#([`"'*_]*$/i;
+/** Runtime or tool name immediately before a bare `x.y` (e.g. `python 3.12`, `node 22.1`). */
+const RUNTIME_VERSION_CUE_BEFORE =
+	/\b(?:python|node\.?js|node|bun|deno|ruby|rust|java|php|swift|kotlin)[\s:=#([`"'*_]*$/i;
+/** Prerelease (containing a letter) or build-metadata suffix on a version candidate. */
+const VERSION_PRERELEASE_OR_BUILD = /(?:-[A-Za-z0-9.]*[A-Za-z][A-Za-z0-9.]*|\+[A-Za-z0-9.]+)$/;
+
+/**
+ * Whether a {@link VERSION_CANDIDATE} match at `index` is a version mention.
+ *
+ * A bare `x.y` is indistinguishable from a decimal (`3.14`, `0.95`, `12.50`), so it only
+ * counts after a version/runtime keyword or `@`. `v`-prefixed, three-part `x.y.z`, and
+ * prerelease/build-suffixed forms count on their own unless they are a slice of a longer
+ * dotted run such as an IP address.
+ */
+function isVersionMention(text: string, value: string, index: number): boolean {
+	const end = index + value.length;
+	if (text[index - 1] === "." || /^\.\d/.test(text.slice(end, end + 2))) return false;
+	if (value.startsWith("v") || /^\d+\.\d+\.\d+/.test(value) || VERSION_PRERELEASE_OR_BUILD.test(value)) return true;
+	if (text[index - 1] === "@") return true;
+	const before = text.slice(Math.max(0, index - 40), index);
+	return VERSION_CUE_BEFORE.test(before) || RUNTIME_VERSION_CUE_BEFORE.test(before);
+}
+
 function storeVersionFacts(
 	beam: BeamMemoryState,
 	text: string,
@@ -579,9 +610,9 @@ function storeVersionFacts(
 	sourceMemoryId: string | null,
 ): number {
 	let stored = 0;
-	for (const match of text.matchAll(/\b(v?\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9.]+)?)\b/g)) {
+	for (const match of text.matchAll(VERSION_CANDIDATE)) {
 		const value = match[1] ?? "";
-		if (/^\d{4}-\d{2}$/.test(value)) continue;
+		if (!isVersionMention(text, value, match.index ?? 0)) continue;
 		insertFactRows(
 			beam,
 			messageIdx,
