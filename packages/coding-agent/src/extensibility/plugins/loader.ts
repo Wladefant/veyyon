@@ -97,9 +97,33 @@ function reportUnreadablePluginFile(filePath: string, err: unknown, skipped: str
 	});
 }
 
+export async function collectInstalledNames(
+	nodeModulesPath: string,
+	depsKeys: string[],
+	runtimeConfig: PluginRuntimeConfig,
+): Promise<{ names: Set<string>; orphans: string[] }> {
+	// Uninstall can leave both runtime state and a hoisted package behind.
+	// Only a link in node_modules establishes an install without a dependency.
+	const names = new Set(depsKeys);
+	const orphans: string[] = [];
+	for (const name of Object.keys(runtimeConfig.plugins)) {
+		if (names.has(name)) continue;
+		const entry = path.join(nodeModulesPath, name);
+		try {
+			if ((await fs.promises.lstat(entry)).isSymbolicLink()) names.add(name);
+			else orphans.push(name);
+		} catch (err) {
+			if (isEnoent(err)) orphans.push(name);
+			else reportUnreadablePluginFile(entry, err, `the linked plugin "${name}"`);
+		}
+	}
+	return { names, orphans };
+}
+
 /**
- * Per-root enumeration of plugins from `<root>/node_modules`,
- * `<root>/package.json#dependencies`, and `<root>/veyyon-plugins.lock.json#plugins`.
+ * Enumerates declared dependencies and lockfile-only plugins whose entries in
+ * `<root>/node_modules` are symlinks or Windows junctions. A regular directory
+ * left behind by a hoisted dependency does not establish a plugin install.
  * Honors `projectOverrides.disabled` and `projectOverrides.features`. Returns an
  * empty array when the root has no `node_modules` yet.
  */
@@ -131,19 +155,7 @@ async function collectPluginsAtRoot(
 		runtimeConfig = normalizePluginRuntimeConfig({});
 	}
 
-	// Uninstall can leave both runtime state and a hoisted package behind.
-	// Only a link in node_modules establishes an install without a dependency.
-	const names = new Set(depsKeys);
-	for (const name of Object.keys(runtimeConfig.plugins)) {
-		if (names.has(name)) continue;
-		const entry = path.join(nodeModulesPath, name);
-		try {
-			if ((await fs.promises.lstat(entry)).isSymbolicLink()) names.add(name);
-		} catch (err) {
-			if (!isEnoent(err)) reportUnreadablePluginFile(entry, err, `the linked plugin "${name}"`);
-		}
-	}
-
+	const { names } = await collectInstalledNames(nodeModulesPath, depsKeys, runtimeConfig);
 	const plugins: ScopedInstalledPlugin[] = [];
 	for (const name of names) {
 		const pluginPkgPath = path.join(nodeModulesPath, name, "package.json");
