@@ -52,6 +52,15 @@ function modelFacingFailure(detail: string, server = "test-server", tool = TOOL_
 	);
 }
 
+function modelFacingStateChangingFailure(detail: string, server = "test-server", tool = TOOL_DEF.name): string {
+	return (
+		`MCP tool "${tool}" on server "${server}" failed: ${detail}\n` +
+		"Next step: do not automatically repeat this call, because the server may have already applied a state change " +
+		"before reporting the error. Reconcile through a read-only status or receipt check, or ask the operator before " +
+		"any new invocation, and tell the operator what failed, which server it was on, and any fix named above."
+	);
+}
+
 // ---------------------------------------------------------------------------
 // mcpFailureWarrantsReconnect
 // ---------------------------------------------------------------------------
@@ -224,7 +233,10 @@ describe("MCPTool.execute refuses implicit replay after a lost response", () => 
 
 		expect(reconnectCalled).toBe(false);
 		expect(result.details?.isError).toBe(true);
-		expect(result.content[0]).toEqual({ type: "text", text: modelFacingFailure("MCP error -32603: Internal error") });
+		expect(result.content[0]).toEqual({
+			type: "text",
+			text: modelFacingStateChangingFailure("MCP error -32603: Internal error"),
+		});
 	});
 
 	it("does not retry when no reconnect callback", async () => {
@@ -496,7 +508,7 @@ describe("DeferredMCPTool.execute retry", () => {
 		expect(result.isError).toBe(true);
 		expect(result.content[0]).toEqual({
 			type: "text",
-			text: modelFacingFailure("MCP error -32603: Internal error"),
+			text: modelFacingStateChangingFailure("MCP error -32603: Internal error"),
 		});
 	});
 });

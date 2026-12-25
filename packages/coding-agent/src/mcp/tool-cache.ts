@@ -8,7 +8,8 @@ import type { AgentStorage } from "@veyyon/kernel/session/agent-storage";
 import { DAY_MS, isRecord, logger } from "@veyyon/utils";
 import type { MCPServerConfig, MCPToolDefinition } from "./types";
 
-const CACHE_VERSION = 1;
+// v2 preserves validated MCP tool annotations (readOnlyHint, etc.); reject v1 entries that omitted them.
+const CACHE_VERSION = 2;
 const CACHE_PREFIX = "mcp_tools:";
 const CACHE_TTL_MS = 30 * DAY_MS;
 

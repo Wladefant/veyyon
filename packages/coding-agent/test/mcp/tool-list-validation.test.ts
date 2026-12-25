@@ -93,6 +93,49 @@ describe("a well-formed tools/list response passes through unchanged", () => {
 		expect(page.nextCursor).toBe("page-2");
 		expect(page.rejected).toEqual([]);
 	});
+
+	/**
+	 * Valid MCP tool annotations pass through with strict runtime type checks;
+	 * non-boolean hints (such as `"true"`) are dropped so a malformed payload
+	 * cannot falsely classify a mutating tool as read-only.
+	 */
+	it("preserves valid tool annotations and ignores malformed hint values", () => {
+		const page = validateToolListPage(
+			{
+				tools: [
+					{
+						...VALID_TOOL,
+						annotations: {
+							title: "Search",
+							readOnlyHint: true,
+							destructiveHint: false,
+							idempotentHint: true,
+							openWorldHint: true,
+						},
+					},
+					{
+						name: "mutate",
+						inputSchema: { type: "object" },
+						annotations: {
+							readOnlyHint: "true",
+							destructiveHint: 1,
+						},
+					},
+				],
+			},
+			"example",
+		);
+
+		expect(page.rejected).toEqual([]);
+		expect(page.tools[0]?.annotations).toEqual({
+			title: "Search",
+			readOnlyHint: true,
+			destructiveHint: false,
+			idempotentHint: true,
+			openWorldHint: true,
+		});
+		expect(page.tools[1]?.annotations).toBeUndefined();
+	});
 });
 
 describe("a malformed response yields no tools rather than corrupt ones", () => {

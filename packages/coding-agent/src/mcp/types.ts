@@ -397,7 +397,11 @@ export function validateMCPEventsConfig(serverName: string, config: unknown): st
 							);
 						}
 
-						if (!Number.isInteger(wh.listenPort) || (wh.listenPort as number) < 1 || (wh.listenPort as number) > 65535) {
+						if (
+							!Number.isInteger(wh.listenPort) ||
+							(wh.listenPort as number) < 1 ||
+							(wh.listenPort as number) > 65535
+						) {
 							errors.push(`${prefix}.webhook "listenPort" must be an integer from 1 through 65535.`);
 						}
 					}
@@ -411,6 +415,15 @@ export function validateMCPEventsConfig(serverName: string, config: unknown): st
 	return errors;
 }
 
+/** MCP tool annotations (MCP 2025-03-26 / 2025-11-25). Untrusted hints from the server. */
+export interface MCPToolAnnotations {
+	title?: string;
+	readOnlyHint?: boolean;
+	destructiveHint?: boolean;
+	idempotentHint?: boolean;
+	openWorldHint?: boolean;
+}
+
 /** MCP tool definition */
 export interface MCPToolDefinition {
 	name: string;
@@ -421,6 +434,7 @@ export interface MCPToolDefinition {
 		required?: string[];
 		[key: string]: unknown;
 	};
+	annotations?: MCPToolAnnotations;
 }
 
 /** tools/list response */

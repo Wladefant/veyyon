@@ -1,5 +1,5 @@
 import { isRecord, logger } from "@veyyon/utils";
-import type { MCPToolDefinition } from "./types";
+import type { MCPToolAnnotations, MCPToolDefinition } from "./types";
 
 /**
  * Validating a `tools/list` response before any of it reaches the registry.
@@ -70,6 +70,38 @@ function normalizeInputSchema(value: unknown): { schema: MCPToolDefinition["inpu
 }
 
 /**
+ * Extract known MCP tool annotation hints with strict runtime type checks.
+ * Untrusted non-boolean values (such as `"true"`) are ignored so a malformed
+ * payload cannot falsely classify a mutating tool as read-only.
+ */
+function normalizeToolAnnotations(value: unknown): MCPToolAnnotations | undefined {
+	if (!isRecord(value)) return undefined;
+	const annotations: MCPToolAnnotations = {};
+	let hasField = false;
+	if (typeof value.title === "string") {
+		annotations.title = value.title;
+		hasField = true;
+	}
+	if (typeof value.readOnlyHint === "boolean") {
+		annotations.readOnlyHint = value.readOnlyHint;
+		hasField = true;
+	}
+	if (typeof value.destructiveHint === "boolean") {
+		annotations.destructiveHint = value.destructiveHint;
+		hasField = true;
+	}
+	if (typeof value.idempotentHint === "boolean") {
+		annotations.idempotentHint = value.idempotentHint;
+		hasField = true;
+	}
+	if (typeof value.openWorldHint === "boolean") {
+		annotations.openWorldHint = value.openWorldHint;
+		hasField = true;
+	}
+	return hasField ? annotations : undefined;
+}
+
+/**
  * Extract the valid tool definitions from one raw `tools/list` response.
  *
  * Never throws for a malformed payload. A server that answers nonsense should
@@ -125,11 +157,13 @@ export function validateToolListPage(raw: unknown, serverName: string): ToolList
 				`tool "${name}" had an inputSchema that was ${describe(entry.inputSchema)}; treated it as taking no arguments`,
 			);
 		}
+		const annotations = normalizeToolAnnotations(entry.annotations);
 		seen.add(name);
 		tools.push({
 			inputSchema: schema,
 			name,
 			...(typeof entry.description === "string" ? { description: entry.description } : {}),
+			...(annotations ? { annotations } : {}),
 		});
 	}
 
