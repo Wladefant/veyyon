@@ -560,6 +560,7 @@ export async function launchKernelSubprocess<
 	kernel.setProcess(proc, process.platform === "win32" ? processHandle(proc.pid) : undefined, {
 		sessionId: options.sessionId,
 		ownerId: options.kernelOwnerId,
+		terminateGroup: shouldDetachKernel(process.platform) ? () => process.kill(-proc.pid, "SIGKILL") : undefined,
 	});
 	options.adoptPid?.(proc.pid);
 	logger.info("eval kernel subprocess started", {
@@ -701,6 +702,7 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 	#disposed = false;
 	#shuttingDown = false;
 	#shutdownConfirmed = false;
+	#groupCleanupFailed = false;
 	#stdoutReadError: string | undefined;
 	#stopReason: string | undefined;
 	#lastExit: KernelExitInfo | undefined;
@@ -730,7 +732,7 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 	setProcess(
 		proc: Subprocess<"pipe", "pipe", "pipe">,
 		ownedProcess?: Process | null,
-		context?: { sessionId?: string; ownerId?: string },
+		context?: { sessionId?: string; ownerId?: string; terminateGroup?: () => void },
 	) {
 		this.#proc = proc;
 		this.#stdin = proc.stdin;
@@ -739,6 +741,16 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 		this.#sessionContext = context;
 		if (ownedProcess) this.#ownedTree.set(ownedProcess.pid, ownedProcess);
 		void this.#exitedPromise.then(code => {
+			// Signal the detached group once at leader exit. A later shutdown retry
+			// must never signal a numeric group ID that may have been reused.
+			try {
+				context?.terminateGroup?.();
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
+					this.#groupCleanupFailed = true;
+					logger.warn("eval kernel group termination failed", { pid: proc.pid, error: errorMessage(error) });
+				}
+			}
 			this.#alive = false;
 			const exitedAt = new Date().toISOString();
 			const pid = typeof proc.pid === "number" && proc.pid > 0 ? proc.pid : undefined;
@@ -1025,20 +1037,19 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 			}
 		})();
 
-		// `result === null` means the wait TIMED OUT (process still running) and we
-		// escalate. A truthy result means the process actually exited — including a
-		// clean `code: 0` and a signal's `code: null` — so we must NOT escalate on
-		// those. Branching on code truthiness here (the old `number | null` return)
-		// treated a graceful exit-0 as still-running and hard-killed every kernel.
-		const exited = this.#waitForExitWithTimeout(timeoutMs);
-		let result = await exited;
-		if (!result) {
+		// Only a timeout warrants escalating the leader. Retained descendants
+		// can outlive even a clean exit and must be stopped before we await them.
+		let result = await this.#waitForExitWithTimeout(timeoutMs);
+		for (const owned of this.#ownedTree.values()) {
+			if (result && owned === this.#ownedProcess) continue;
 			try {
-				for (const owned of this.#ownedTree.values()) owned.killTree();
+				owned.killTree();
 			} catch (error) {
 				treeObserved = false;
-				logger.warn("eval kernel tree termination failed", { pid: proc.pid, error: errorMessage(error) });
+				logger.warn("eval kernel tree termination failed", { pid: owned.pid, error: errorMessage(error) });
 			}
+		}
+		if (!result) {
 			try {
 				proc.kill("SIGTERM");
 			} catch {
@@ -1088,7 +1099,7 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 				clearTimeout(treeTimeout);
 			}
 		}
-		const confirmed = !!result && treeExited;
+		const confirmed = !!result && treeExited && !this.#groupCleanupFailed;
 		this.#shutdownConfirmed = confirmed;
 		this.#disposed = true;
 		logger.info("eval kernel subprocess shutdown", {
