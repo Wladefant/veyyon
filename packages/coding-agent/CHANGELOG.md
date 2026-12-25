@@ -20,6 +20,7 @@
 - Preserve baseline commit changes when replaying commits from an isolated task agent that branched from an older parent over dirty working-tree state ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Canonicalize `retry.fallbackChains` selector IDs via the model lookup and deduplicate chain entries by canonical `provider/id` identity so dotted model aliases resolve and skip self-retry cleanly ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Cap consecutive generic abort retries at two attempts even when the configured retry budget is higher ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
+- Reject empty or malformed non-compact handoff documents lacking a `## Goal` heading before replacing session history, while allowing leading preamble text before `## Goal` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Advance empty regex matches by full Unicode code point in secret obfuscation so surrogate pairs are not split during global scanning ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Honor `mcp.startupTimeoutMs` when connecting client-declared MCP servers in ACP sessions while preserving per-server timeout and connection-abort bounds ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Fall back to `/v1/models` when LiteLLM rich-metadata discovery fails or times out instead of aborting discovery ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).

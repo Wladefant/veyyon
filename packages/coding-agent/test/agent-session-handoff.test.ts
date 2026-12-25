@@ -2043,6 +2043,71 @@ describe("AgentSession handoff", () => {
 		expect(session.agent.state.messages).toEqual(sourceMessages);
 	});
 
+	it.each([
+		["empty output", "", /Handoff document is empty/],
+		["whitespace-only output", "   \n\t  ", /Handoff document is empty/],
+		["missing ## Goal heading", "## Summary\nEverything is fine", /missing ## Goal/],
+		["inline ## Goal mention", "Preamble mentioning ## Goal inline\n\n## Next Steps\n1. Continue", /missing ## Goal/],
+		["deeper ### Goal heading", "### Goal\nNot a level-two heading", /missing ## Goal/],
+	])("rejects non-compact handoff with %s without replacing session history", async (_label, doc, errorPattern) => {
+		const sourceSessionId = session.sessionId;
+		const sourceSessionFile = session.sessionFile;
+		const sourceMessages = [
+			{
+				role: "user" as const,
+				content: [{ type: "text" as const, text: "Read src/app.ts" }],
+				timestamp: Date.now() - 2,
+			},
+			{
+				role: "assistant" as const,
+				content: [
+					{
+						type: "toolCall" as const,
+						id: "call-read-1",
+						name: "read",
+						arguments: { path: "src/app.ts" },
+					},
+				],
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				stopReason: "toolUse" as const,
+				usage: { ...emptyUsage(), input: 16, output: 8, totalTokens: 24 },
+				timestamp: Date.now() - 1,
+			},
+		];
+		session.agent.replaceMessages(sourceMessages);
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValueOnce(doc);
+
+		await expect(session.handoff()).rejects.toThrow(errorPattern);
+		expect(session.sessionId).toBe(sourceSessionId);
+		expect(session.sessionFile).toBe(sourceSessionFile);
+		expect(session.agent.state.messages).toEqual(sourceMessages);
+		expect(
+			sessionManager.getEntries().some(entry => entry.type === "custom_message" && entry.customType === "handoff"),
+		).toBe(false);
+	});
+
+	it.each([
+		["starting with ## Goal", "## Goal\nContinue shipping the fix\n\n## Next Steps\n1. Verify tests"],
+		[
+			"with preamble text before ## Goal",
+			"Here is the handoff document for the next session:\n\n## Goal\nContinue shipping the fix",
+		],
+	])("accepts non-compact handoff %s", async (_label, handoffText) => {
+		const sourceSessionFile = session.sessionFile;
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValueOnce(handoffText);
+
+		const result = await session.handoff();
+
+		expect(result?.document).toBe(handoffText);
+		expect(session.sessionFile).not.toBe(sourceSessionFile);
+		const handoffEntry = sessionManager
+			.getEntries()
+			.find(entry => entry.type === "custom_message" && entry.customType === "handoff");
+		expect(handoffEntry?.type).toBe("custom_message");
+	});
+
 	it("keeps a spawned parent's live descendant across automatic handoff", async () => {
 		const parentId = "lineage-parent";
 		const childId = "lineage-live-child";
