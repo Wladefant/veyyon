@@ -16,6 +16,8 @@
 
 - Use exponential backoff with jitter and honor `Retry-After` hints (capped at 30 s) via `extractRetryHint` for advisor turn retries ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - On Linux, keep the JS eval worker subprocess on the running compiled image via `/proc/self/exe` when an in-place upgrade replaces or removes `process.execPath` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
+- Make session garbage collection retain the same sessions when modification times tie by sorting equal timestamps by path ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
+
 - Bound total recursive `@`-import expansions at `MAX_AT_IMPORT_EXPANSIONS` (256) per top-level document so wide fan-out trees cannot trigger unbounded file reads, leaving remaining `@`-import tokens untouched ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Preserve baseline commit changes when replaying commits from an isolated task agent that branched from an older parent over dirty working-tree state ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Canonicalize `retry.fallbackChains` selector IDs via the model lookup and deduplicate chain entries by canonical `provider/id` identity so dotted model aliases resolve and skip self-retry cleanly ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
