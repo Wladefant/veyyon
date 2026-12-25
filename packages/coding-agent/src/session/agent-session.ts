@@ -1764,6 +1764,31 @@ export class AgentSession {
 		// injection boundary, but also expose a non-consuming interrupt peek so
 		// `job poll` / `irc wait` can return early before the boundary drains them.
 		this.agent.hasIrcInterrupts = () => this.#irc.inbox.hasInterrupts;
+		this.agent.shouldCoalesceSteering = (head, candidate) => {
+			if (
+				head.role !== "custom" ||
+				candidate.role !== "custom" ||
+				head.customType !== "irc:incoming" ||
+				candidate.customType !== "irc:incoming"
+			) {
+				return false;
+			}
+			const headDetails = head.details && typeof head.details === "object" ? head.details : undefined;
+			const candidateDetails =
+				candidate.details && typeof candidate.details === "object" ? candidate.details : undefined;
+			const headFrom = headDetails ? Reflect.get(headDetails, "from") : undefined;
+			const candidateFrom = candidateDetails ? Reflect.get(candidateDetails, "from") : undefined;
+			return (
+				headDetails !== undefined &&
+				candidateDetails !== undefined &&
+				Reflect.get(headDetails, "streamingSteer") === true &&
+				Reflect.get(candidateDetails, "streamingSteer") === true &&
+				Reflect.get(headDetails, "relation") === "parent" &&
+				Reflect.get(candidateDetails, "relation") === "parent" &&
+				typeof headFrom === "string" &&
+				headFrom === candidateFrom
+			);
+		};
 		this.agent.setAsideMessageProvider(() => {
 			const pendingIrc = this.#takeIrcRecords();
 			const thunks: AsideMessage[] = pendingIrc.map(record => () => record);
@@ -3158,6 +3183,7 @@ export class AgentSession {
 		this.yieldQueue.clear();
 		this.agent.setAsideMessageProvider(undefined);
 		this.agent.hasIrcInterrupts = undefined;
+		this.agent.shouldCoalesceSteering = undefined;
 		this.#advisorRoster.stop();
 		this.#executions.stopEval();
 	}
@@ -4728,12 +4754,19 @@ export class AgentSession {
 		this.#replanTitle.systemPrompt = prompt;
 	}
 
+	/** True once this session has been permanently fenced against new turns and writes. */
+	get isTurnsFencedForCancellation(): boolean {
+		return this.#turnsFencedForCancellation;
+	}
+
 	/** Stop admitting turns on an initial native child that is being cancelled for good. */
 	fenceTurnsForCancellation(): void {
 		if (this.#turnsFencedForCancellation) return;
 		this.#turnsFencedForCancellation = true;
 		this.#promptGeneration++;
 		this.#wakeAbortController.abort();
+		this.agent.clearAllQueues();
+		this.#irc.flushPending();
 	}
 
 	/**

@@ -63,6 +63,7 @@ import {
 	normalizeToolNames,
 	TOOL,
 } from "./core/builtin-names";
+import type { ExternalWriteReadbackGuard } from "./core/external-write-readback-guard";
 import {
 	augmentRequestedToolNames,
 	type BuiltinToolPermissionInputs,
@@ -180,6 +181,11 @@ export interface ToolSessionLocalState {
 	 *  breaking agent loops that ignore the textual hint (issue #2081).
 	 *  Lazily initialized by `getNoopLoopGuard`. */
 	noopLoopGuard?: NoopLoopGuard;
+
+	/** Per-session ledger of external GitHub writes that exited 0 with empty
+	 *  output and require a native readback before retry or edit (Refs #1101).
+	 *  Lazily initialized by `getExternalWriteReadbackGuard`. */
+	externalWriteReadbackGuard?: ExternalWriteReadbackGuard;
 }
 
 /** The keys of {@link ToolSessionLocalState}. `satisfies` fails the type check when the two differ. */
@@ -188,6 +194,7 @@ export const TOOL_SESSION_LOCAL_STATE_KEYS = Object.keys({
 	conflictHistory: true,
 	diagnosticsLedger: true,
 	noopLoopGuard: true,
+	externalWriteReadbackGuard: true,
 } satisfies Record<keyof ToolSessionLocalState, true>) as ReadonlyArray<keyof ToolSessionLocalState>;
 
 /** Session context for tool factories */
@@ -301,7 +308,9 @@ export interface ToolSession extends ToolSessionLocalState {
 	 * construction; identity-sensitive callers must compare this object with the
 	 * registry's current actor rather than trusting stable IDs alone.
 	 */
-	getOwningAgentSession?: () => { readonly isDisposed: boolean } | undefined;
+	getOwningAgentSession?: () =>
+		| { readonly isDisposed: boolean; readonly isTurnsFencedForCancellation?: boolean }
+		| undefined;
 	/**
 	 * Whether a `/` command has granted this agent type for the turn in flight.
 	 *

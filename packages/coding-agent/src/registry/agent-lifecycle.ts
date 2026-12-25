@@ -778,6 +778,7 @@ export class AgentLifecycleManager {
 	async #terminateOne(id: string, reason: string): Promise<void> {
 		const ref = this.#registry.get(id);
 		if (ref?.abortSettling) throw new Error(`Cancellation is pending for agent "${id}".`);
+		ref?.session?.fenceTurnsForCancellation?.();
 		if (ref?.status === "running" && ref.session) {
 			await ref.session.abort({ reason });
 		}

@@ -466,6 +466,12 @@ export class Agent {
 	 * Hook that peeks whether interrupting IRC asides are queued for the next boundary.
 	 */
 	hasIrcInterrupts?: AgentLoopConfig["hasIrcInterrupts"];
+	/**
+	 * Optional predicate allowing consecutive steering messages to dequeue together
+	 * even when `steeringMode` is `"one-at-a-time"` (e.g., parent IRC steering updates
+	 * so a newer stop instruction is never delayed behind an earlier queued steer).
+	 */
+	shouldCoalesceSteering?: (head: AgentMessage, candidate: AgentMessage) => boolean;
 
 	constructor(opts: AgentOptions = {}) {
 		// The fallback model is read only when the caller names none: reading it builds the whole Google
@@ -1026,7 +1032,7 @@ export class Agent {
 	}
 
 	#dequeueSteeringMessages(): AgentMessage[] {
-		const { taken, remaining } = dequeue(this.#steeringQueue, this.#steeringMode);
+		const { taken, remaining } = dequeue(this.#steeringQueue, this.#steeringMode, this.shouldCoalesceSteering);
 		this.#steeringQueue = remaining;
 		return taken;
 	}
@@ -1492,9 +1498,18 @@ export class Agent {
 function dequeue(
 	queue: AgentMessage[],
 	mode: "all" | "one-at-a-time",
+	shouldCoalesce?: (head: AgentMessage, candidate: AgentMessage) => boolean,
 ): { taken: AgentMessage[]; remaining: AgentMessage[] } {
 	if (mode === "one-at-a-time") {
-		return queue.length > 0 ? { taken: [queue[0]], remaining: queue.slice(1) } : { taken: [], remaining: queue };
+		if (queue.length === 0) return { taken: [], remaining: queue };
+		let count = 1;
+		if (shouldCoalesce) {
+			const head = queue[0]!;
+			while (count < queue.length && shouldCoalesce(head, queue[count]!)) {
+				count++;
+			}
+		}
+		return { taken: queue.slice(0, count), remaining: queue.slice(count) };
 	}
 	return { taken: queue.slice(), remaining: [] };
 }

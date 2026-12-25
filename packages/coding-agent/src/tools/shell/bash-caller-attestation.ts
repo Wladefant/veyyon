@@ -114,7 +114,10 @@ function isStoredReceiptLive(entry: StoredCallerReceipt): boolean {
 		if (
 			!current.actor.session ||
 			current.actor.session !== binding.actorSession ||
-			current.actor.session.isDisposed
+			current.actor.session.isDisposed ||
+			current.actor.session.isTurnsFencedForCancellation ||
+			current.actor.abortSettling ||
+			current.actor.status === "aborted"
 		) {
 			return false;
 		}
@@ -277,7 +280,13 @@ function resolveAttestedBashCallerWithBinding(session: ToolSession): AttestedCal
 		if (actor.kind !== "main" && actor.kind !== "sub") {
 			return undefined;
 		}
-		if (!actor.session || actor.session.isDisposed) {
+		if (
+			!actor.session ||
+			actor.session.isDisposed ||
+			actor.session.isTurnsFencedForCancellation ||
+			actor.abortSettling ||
+			actor.status === "aborted"
+		) {
 			return undefined;
 		}
 
