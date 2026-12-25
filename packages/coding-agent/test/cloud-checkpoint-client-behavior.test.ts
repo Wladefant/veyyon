@@ -18,8 +18,14 @@ const bundle: CheckpointBundle = {
 	workspace: { dirty: ["src/a.ts"], files: [] },
 	pins: { bun: "1", commit: "a".repeat(40), runtime: "v1" },
 };
+interface CommitHead {
+	sequence: number;
+	manifestHash: string;
+	manifest: { version: 1; sessionId: string; sequence: number; objects: { hash: string; size: number }[] };
+}
+
 // Mirror the pinned authority Worker commit response, not a generic HTTP 200.
-function commitHeadForRequest(init?: RequestInit) {
+function commitHeadForRequest(init?: RequestInit): CommitHead {
 	const { manifest } = JSON.parse(String(init?.body)) as {
 		manifest: { version: 1; sessionId: string; sequence: number; objects: { hash: string; size: number }[] };
 	};
@@ -636,18 +642,18 @@ describe("cloud checkpoints", () => {
 
 	test("an unverified 200 commit receipt retains the original idempotency key for reconciliation", async () => {
 		const corruptions = [
-			{ name: "missing receipt", change: (_head: ReturnType<typeof commitHeadForRequest>) => null },
+			{ name: "missing receipt", change: (_head: CommitHead) => null },
 			{
 				name: "wrong sequence",
-				change: (head: ReturnType<typeof commitHeadForRequest>) => ({ ...head, sequence: head.sequence + 1 }),
+				change: (head: CommitHead) => ({ ...head, sequence: head.sequence + 1 }),
 			},
 			{
 				name: "wrong manifest hash",
-				change: (head: ReturnType<typeof commitHeadForRequest>) => ({ ...head, manifestHash: "0".repeat(64) }),
+				change: (head: CommitHead) => ({ ...head, manifestHash: "0".repeat(64) }),
 			},
 			{
 				name: "wrong manifest",
-				change: (head: ReturnType<typeof commitHeadForRequest>) => ({
+				change: (head: CommitHead) => ({
 					...head,
 					manifest: { ...head.manifest, sessionId: "other-session" },
 				}),

@@ -24,6 +24,7 @@ import {
 	ensureIsolation,
 	getGitNoIndexNullPath,
 	getRepoRoot,
+	type IsolationHandle,
 	mergeTaskBranches,
 	parseIsolationMode,
 	removeLinkedWorktreeRegistrations,
@@ -429,7 +430,7 @@ describe("worktree isolation helpers", () => {
 				// different-id isolation B is registered.
 				await fs.rm(baseA, { recursive: true, force: true });
 				const realRm = fs.rm;
-				let b: Awaited<ReturnType<typeof ensureIsolation>> | undefined;
+				let b: IsolationHandle | undefined;
 				vi.spyOn(fs, "rm").mockImplementation(async (target, options) => {
 					if (target === adminDir && b === undefined) {
 						await runGit(source, ["worktree", "prune", "--expire", "now"]);

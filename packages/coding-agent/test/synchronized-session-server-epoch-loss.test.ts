@@ -597,7 +597,7 @@ test("lost admission never renews and close drains the periodic renewal before r
 		8,
 	);
 	let closing: Promise<void> | undefined;
-	let deadline: ReturnType<typeof setTimeout> | undefined;
+	let deadline: NodeJS.Timeout | undefined;
 	try {
 		await live.admit();
 		deadline = setTimeout(() => started.reject(new Error("Periodic renewal never fired")), 3000);
@@ -713,7 +713,7 @@ test("invalid periodic HTTP-200 lease renewals fence further admission and stop 
 			undefined,
 			5,
 		);
-		let deadline: ReturnType<typeof setTimeout> | undefined;
+		let deadline: NodeJS.Timeout | undefined;
 		try {
 			// Time only the periodic tick, not unrelated initial admission or CI setup.
 			await session.admit();
