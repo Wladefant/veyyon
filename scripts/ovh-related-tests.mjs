@@ -15,6 +15,8 @@ const head = option('--head', 'HEAD');
 const changedFile = option('--changed-files', null);
 const typecheckPlanned = args.includes('--typecheck-planned');
 const dryRun = args.includes('--dry-run');
+const reportJson = option('--report-json', null);
+if (args.includes('--report-json') && !reportJson) throw new Error('--report-json requires a file path');
 const changed = changedFile
   ? JSON.parse(fs.readFileSync(changedFile, 'utf8'))
   : execFileSync('git', ['diff', '--name-only', '-z', `${base}...${head}`], { encoding: 'utf8' }).split('\0').filter(Boolean);
@@ -423,11 +425,13 @@ function reachableFrom(rootFile) {
 }
 const selected = new Set([...tests].filter(test => changedSet.has(test)));
 const decisions = [];
+const reachedByRoot = Object.create(null);
 for (const changedRoot of changedSet) {
   const distances = reachableFrom(changedRoot);
   const reachedTests = [...distances.keys()].filter(file => tests.has(file))
     .sort((a, b) => distances.get(a) - distances.get(b) || (a < b ? -1 : a > b ? 1 : 0));
   for (const test of reachedTests) selected.add(test);
+  reachedByRoot[changedRoot] = reachedTests;
   decisions.push({ root: changedRoot, reachedTests: reachedTests.length, mode: 'transitive', selectedTests: reachedTests.length });
 }
 const selectedList = [...selected].sort();
@@ -439,6 +443,17 @@ const tsChanged = changedCode.some(file => /\.(?:[cm]?ts|tsx)$/.test(file));
 console.log(`Changed files (${changed.length}):\n${changed.map(file => `  ${file}`).join('\n')}`);
 console.log(`Selection roots (${decisions.length}):\n${decisions.map(item => `  ${item.root}: ${item.mode}; transitive tests=${item.reachedTests}; selected=${item.selectedTests}`).join('\n')}`);
 console.log(`Selected related tests (${selectedList.length}):\n${selectedList.join('\n') || '(none)'}`);
+if (reportJson) {
+  fs.writeFileSync(
+    reportJson,
+    JSON.stringify({
+      changed: [...changedSet],
+      decisions,
+      selected: selectedList,
+      reachedByRoot,
+    }),
+  );
+}
 if (dryRun) process.exit(0);
 if (!process.env.RELATED_TESTS || !process.env.TOUCHED_PACKAGES || !process.env.RECEIPT || !process.env.GITHUB_OUTPUT) throw new Error('RELATED_TESTS, TOUCHED_PACKAGES, RECEIPT, and GITHUB_OUTPUT are required outside --dry-run');
 fs.writeFileSync(process.env.RELATED_TESTS, selectedList.join('\n') + (selectedList.length ? '\n' : ''));
