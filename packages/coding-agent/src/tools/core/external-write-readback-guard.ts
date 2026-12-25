@@ -164,12 +164,17 @@ const GH_VALUE_FLAGS: ReadonlySet<string> = new Set([
 
 const SHELL_PREFIX_WRAPPERS: ReadonlySet<string> = new Set(["env", "command", "exec", "nohup"]);
 
-const INTERPRETER_EXECUTABLES =
-	/^(?:python(?:\d+(?:\.\d+)?)?|py|node|bun|deno|sh|bash|zsh|pwsh|powershell)(?:\.exe)?$/i;
+const SHELL_INTERPRETER_EXECUTABLES = /^(?:sh|bash|zsh|dash|ksh|pwsh|powershell)(?:\.exe)?$/i;
+
+const SCRIPT_INTERPRETER_EXECUTABLES = /^(?:python(?:\d+(?:\.\d+)?)?|py|node|bun|deno)(?:\.exe)?$/i;
 
 const GH_WRAPPER_SCRIPT_BASENAME = /^gh[_-](?:app|review|write|comment|post)(?:\.[a-z0-9]+)?$/i;
 
 const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+const REPO_ROOT_ENDPOINT_RE = /^repos\/[^/]+\/[^/]+$/i;
+
+const MAX_INLINE_SCAN_DEPTH = 4;
 
 /** Lazily create the per-session guard, mirroring `getNoopLoopGuard`. */
 export function getExternalWriteReadbackGuard(session: ExternalWriteReadbackGuardOwner): ExternalWriteReadbackGuard {
@@ -314,9 +319,49 @@ function stripLeadingShellWrappers(tokens: readonly string[]): string[] {
 	return tokens.slice(idx);
 }
 
-interface ResolvedCommand {
-	readonly kind: "gh" | "wrapper";
-	readonly args: readonly string[];
+type ResolvedCommand =
+	| { readonly kind: "gh"; readonly args: readonly string[] }
+	| { readonly kind: "wrapper"; readonly args: readonly string[] }
+	| {
+			readonly kind: "inline-script";
+			readonly interpreter: "shell" | "script";
+			readonly script: string;
+	  };
+
+function extractInlineScriptArg(
+	tokens: readonly string[],
+	argIdx: number,
+	interpreter: "shell" | "script",
+): string | undefined {
+	const arg = tokens[argIdx]!;
+	const lower = arg.toLowerCase();
+	if (arg === "-c" || arg === "-e" || arg === "--eval" || lower === "-command" || lower === "--command") {
+		const next = tokens[argIdx + 1];
+		if (interpreter === "shell" && next === "--") {
+			return tokens[argIdx + 2];
+		}
+		return next;
+	}
+	if (arg.startsWith("--eval=")) {
+		return arg.slice("--eval=".length);
+	}
+	if (lower.startsWith("--command=")) {
+		return arg.slice("--command=".length);
+	}
+	if (lower.startsWith("-command=")) {
+		return arg.slice("-command=".length);
+	}
+	if (interpreter === "shell" && /^-[a-zA-Z]+c$/.test(arg)) {
+		const next = tokens[argIdx + 1];
+		if (next === "--") {
+			return tokens[argIdx + 2];
+		}
+		return next;
+	}
+	if (interpreter === "script" && (arg.startsWith("-c") || arg.startsWith("-e")) && arg.length > 2) {
+		return arg.slice(2);
+	}
+	return undefined;
 }
 
 function resolveGhOrWrapper(rawTokens: readonly string[]): ResolvedCommand | undefined {
@@ -324,6 +369,9 @@ function resolveGhOrWrapper(rawTokens: readonly string[]): ResolvedCommand | und
 	if (tokens.length === 0) return undefined;
 	const first = tokens[0]!;
 	const firstBase = basenameLower(first);
+	if (firstBase === "eval" && tokens.length > 1) {
+		return { kind: "inline-script", interpreter: "shell", script: tokens.slice(1).join(" ") };
+	}
 	if (firstBase === "gh" || firstBase === "gh.exe") {
 		return { kind: "gh", args: tokens.slice(1) };
 	}
@@ -345,12 +393,28 @@ function resolveGhOrWrapper(rawTokens: readonly string[]): ResolvedCommand | und
 	if (GH_WRAPPER_SCRIPT_BASENAME.test(runnerBase)) {
 		return { kind: "wrapper", args: tokens.slice(start + 1) };
 	}
-	if (INTERPRETER_EXECUTABLES.test(runnerBase)) {
+	const isShell = SHELL_INTERPRETER_EXECUTABLES.test(runnerBase);
+	const isScript = !isShell && SCRIPT_INTERPRETER_EXECUTABLES.test(runnerBase);
+	if (isShell || isScript) {
+		const interpreter: "shell" | "script" = isShell ? "shell" : "script";
 		let argIdx = start + 1;
 		while (argIdx < tokens.length) {
 			const arg = tokens[argIdx]!;
-			if (arg === "-c" || arg === "-e" || arg === "--eval") return undefined;
-			if (arg === "-m" || arg === "-X" || arg === "-W" || arg === "-File" || arg === "-f") {
+			const inlineScript = extractInlineScriptArg(tokens, argIdx, interpreter);
+			if (inlineScript !== undefined) {
+				return { kind: "inline-script", interpreter, script: inlineScript };
+			}
+			if (isScript && (runnerBase === "deno" || runnerBase === "deno.exe") && arg === "eval" && tokens[argIdx + 1]) {
+				return { kind: "inline-script", interpreter: "script", script: tokens[argIdx + 1]! };
+			}
+			if (
+				isShell &&
+				(arg === "-o" || arg === "+o" || /^-[a-zA-Z]*o$/.test(arg) || arg.toLowerCase() === "-executionpolicy")
+			) {
+				argIdx += 2;
+				continue;
+			}
+			if (arg === "-m" || arg === "-X" || arg === "-W" || arg === "-f" || arg.toLowerCase() === "-file") {
 				const target = tokens[argIdx + 1];
 				if (target && GH_WRAPPER_SCRIPT_BASENAME.test(basenameLower(target))) {
 					return { kind: "wrapper", args: tokens.slice(argIdx + 2) };
@@ -358,7 +422,7 @@ function resolveGhOrWrapper(rawTokens: readonly string[]): ResolvedCommand | und
 				argIdx += 2;
 				continue;
 			}
-			if (arg.startsWith("-")) {
+			if (arg.startsWith("-") || (isShell && arg.startsWith("+"))) {
 				argIdx++;
 				continue;
 			}
@@ -550,10 +614,162 @@ function targetFromApiEndpoint(endpoint: string | undefined, repoHint: string | 
 	};
 }
 
-function classifySegment(rawTokens: readonly string[]): ExternalCommandAction | undefined {
-	const resolved = resolveGhOrWrapper(rawTokens);
-	if (!resolved) return undefined;
-	const { kind, args } = resolved;
+interface SegmentClassification {
+	readonly actions: readonly ExternalCommandAction[];
+	readonly isPureNativeReadback: boolean;
+}
+
+interface ExternalCommandAnalysis {
+	readonly actions: readonly ExternalCommandAction[];
+	readonly hasNonReadbackSegment: boolean;
+}
+
+function isPotentialExternalCommandHead(token: string): boolean {
+	const base = basenameLower(token);
+	return (
+		base === "gh" ||
+		base === "gh.exe" ||
+		base === "uv" ||
+		base === "uv.exe" ||
+		base === "eval" ||
+		SHELL_PREFIX_WRAPPERS.has(base) ||
+		base === "timeout" ||
+		GH_WRAPPER_SCRIPT_BASENAME.test(base) ||
+		SHELL_INTERPRETER_EXECUTABLES.test(base) ||
+		SCRIPT_INTERPRETER_EXECUTABLES.test(base)
+	);
+}
+
+function dedupeActions(actions: readonly ExternalCommandAction[]): ExternalCommandAction[] {
+	const unique: ExternalCommandAction[] = [];
+	for (const action of actions) {
+		const exists = unique.some(
+			existing =>
+				existing.kind === action.kind &&
+				existing.target.kind === action.target.kind &&
+				existing.target.repo === action.target.repo &&
+				existing.target.number === action.target.number &&
+				existing.target.endpoint === action.target.endpoint,
+		);
+		if (!exists) unique.push(action);
+	}
+	return unique;
+}
+
+function extractScriptStatements(script: string): string[][] {
+	const statements: string[][] = [];
+	let current: string[] = [];
+	let parenDepth = 0;
+	let bracketDepth = 0;
+
+	const pushStatement = () => {
+		if (current.length > 0) {
+			statements.push(current);
+			current = [];
+		}
+	};
+
+	for (let i = 0; i < script.length; i++) {
+		const ch = script[i]!;
+		if ((ch === '"' || ch === "'") && script[i + 1] === ch && script[i + 2] === ch) {
+			const quote = ch;
+			i += 3;
+			let lit = "";
+			while (i < script.length) {
+				if (script[i] === "\\" && i + 1 < script.length) {
+					lit += script[i + 1]!;
+					i += 2;
+					continue;
+				}
+				if (script[i] === quote && script[i + 1] === quote && script[i + 2] === quote) {
+					i += 2;
+					break;
+				}
+				lit += script[i]!;
+				i++;
+			}
+			if (lit.length > 0) current.push(lit);
+			continue;
+		}
+		if (ch === '"' || ch === "'" || ch === "`") {
+			const quote = ch;
+			i++;
+			let lit = "";
+			while (i < script.length && script[i] !== quote) {
+				if (script[i] === "\\" && i + 1 < script.length) {
+					lit += script[i + 1]!;
+					i += 2;
+					continue;
+				}
+				lit += script[i]!;
+				i++;
+			}
+			if (lit.length > 0) current.push(lit);
+			continue;
+		}
+		if (ch === "(") {
+			parenDepth++;
+			continue;
+		}
+		if (ch === ")") {
+			if (parenDepth > 0) parenDepth--;
+			continue;
+		}
+		if (ch === "[") {
+			bracketDepth++;
+			continue;
+		}
+		if (ch === "]") {
+			if (bracketDepth > 0) bracketDepth--;
+			continue;
+		}
+		if ((ch === ";" || ch === "\n") && parenDepth === 0 && bracketDepth === 0) {
+			pushStatement();
+		}
+	}
+	pushStatement();
+	return statements;
+}
+
+function scanInlineScriptWrites(
+	script: string,
+	interpreter: "shell" | "script",
+	depth: number,
+): ExternalCommandAction[] {
+	if (depth >= MAX_INLINE_SCAN_DEPTH || script.trim().length === 0) return [];
+	const writes: ExternalCommandAction[] = [];
+	const collectWrites = (actions: readonly ExternalCommandAction[]) => {
+		for (const action of actions) {
+			if (action.kind === "write") writes.push(action);
+		}
+	};
+
+	if (interpreter === "shell") {
+		for (const segment of tokenizeShellSegments(script)) {
+			collectWrites(classifySegment(segment, depth + 1).actions);
+		}
+		return dedupeActions(writes);
+	}
+
+	// Scripting interpreter (python -c, node -e, bun -e, deno eval):
+	// scan both string literals containing shell commands and argv-array string sequences.
+	for (const literals of extractScriptStatements(script)) {
+		for (const literal of literals) {
+			if (/\s/.test(literal)) {
+				for (const segment of tokenizeShellSegments(literal)) {
+					collectWrites(classifySegment(segment, depth + 1).actions);
+				}
+			}
+		}
+		for (let i = 0; i < literals.length; i++) {
+			if (!isPotentialExternalCommandHead(literals[i]!)) continue;
+			collectWrites(classifySegment(literals.slice(i), depth + 1).actions);
+		}
+	}
+	return dedupeActions(writes);
+}
+
+function classifyDirectCommand(kind: "gh" | "wrapper", args: readonly string[]): ExternalCommandAction | undefined {
 	const isNativeGh = kind === "gh";
 	const first = args[0]?.toLowerCase();
 	if (!first) return undefined;
@@ -599,41 +815,124 @@ function classifySegment(rawTokens: readonly string[]): ExternalCommandAction | 
 	return undefined;
 }
 
+function classifySegment(rawTokens: readonly string[], depth = 0): SegmentClassification {
+	const resolved = resolveGhOrWrapper(rawTokens);
+	if (!resolved) {
+		return { actions: [], isPureNativeReadback: false };
+	}
+	if (resolved.kind === "inline-script") {
+		return {
+			actions: scanInlineScriptWrites(resolved.script, resolved.interpreter, depth),
+			isPureNativeReadback: false,
+		};
+	}
+	const action = classifyDirectCommand(resolved.kind, resolved.args);
+	if (!action) {
+		return { actions: [], isPureNativeReadback: false };
+	}
+	return {
+		actions: [action],
+		isPureNativeReadback: resolved.kind === "gh" && action.kind === "native-readback",
+	};
+}
+
+function analyzeExternalBashCommand(command: string): ExternalCommandAnalysis {
+	const segments = tokenizeShellSegments(command);
+	const actions: ExternalCommandAction[] = [];
+	let hasNonReadbackSegment = segments.length === 0;
+	for (const segment of segments) {
+		const classified = classifySegment(segment, 0);
+		actions.push(...classified.actions);
+		if (!classified.isPureNativeReadback) {
+			hasNonReadbackSegment = true;
+		}
+	}
+	return { actions, hasNonReadbackSegment };
+}
+
 /** Classify every external GitHub write and native readback segment in a bash command. */
 export function classifyExternalBashActions(command: string): ExternalCommandAction[] {
-	const actions: ExternalCommandAction[] = [];
-	for (const segment of tokenizeShellSegments(command)) {
-		const action = classifySegment(segment);
-		if (action) actions.push(action);
-	}
-	return actions;
+	return [...analyzeExternalBashCommand(command).actions];
 }
 
 /** True when any segment in `command` performs an external GitHub write. */
 export function isExternalWriteBashCommand(command: string): boolean {
-	return classifyExternalBashActions(command).some(action => action.kind === "write");
+	return analyzeExternalBashCommand(command).actions.some(action => action.kind === "write");
 }
 
-/** Whether two external targets may refer to the same GitHub resource. */
-export function externalTargetsOverlap(a: ExternalWriteTarget, b: ExternalWriteTarget): boolean {
-	if (a.repo && b.repo && a.repo !== b.repo) return false;
-	if (a.kind === "api" || b.kind === "api") {
-		if (a.endpoint && b.endpoint && a.endpoint !== b.endpoint) {
-			return a.endpoint.startsWith(b.endpoint) || b.endpoint.startsWith(a.endpoint);
+/**
+ * Whether two external targets may refer to the same GitHub resource.
+ * Conservative by design so ambiguous retries to a pending write remain blocked.
+ */
+export function externalTargetsOverlap(pending: ExternalWriteTarget, candidateWrite: ExternalWriteTarget): boolean {
+	if (pending.repo && candidateWrite.repo && pending.repo !== candidateWrite.repo) return false;
+	if (pending.kind === "api" || candidateWrite.kind === "api") {
+		if (pending.endpoint && candidateWrite.endpoint && pending.endpoint !== candidateWrite.endpoint) {
+			return (
+				pending.endpoint.startsWith(candidateWrite.endpoint) || candidateWrite.endpoint.startsWith(pending.endpoint)
+			);
 		}
 		return true;
 	}
-	if (a.kind !== b.kind) {
+	if (pending.kind !== candidateWrite.kind) {
 		// GitHub pull requests and issues share a number namespace (PR comments use `/issues/<N>/comments`).
-		if (a.number !== undefined && b.number !== undefined) {
-			return a.number === b.number;
+		if (pending.number !== undefined && candidateWrite.number !== undefined) {
+			return pending.number === candidateWrite.number;
 		}
 		return false;
 	}
-	if (a.number !== undefined && b.number !== undefined) {
-		return a.number === b.number;
+	if (pending.number !== undefined && candidateWrite.number !== undefined) {
+		return pending.number === candidateWrite.number;
 	}
 	return true;
+}
+
+function isApiEndpointMatchForReadback(pendingEndpoint: string, readbackEndpoint: string): boolean {
+	if (pendingEndpoint === readbackEndpoint) return true;
+	if (readbackEndpoint.startsWith(`${pendingEndpoint}/`)) return true;
+	if (pendingEndpoint.startsWith(`${readbackEndpoint}/`) && !REPO_ROOT_ENDPOINT_RE.test(readbackEndpoint)) {
+		return true;
+	}
+	return false;
+}
+
+/**
+ * Whether a completed native GitHub readback is specific enough to verify and clear
+ * a pending empty-output external write latch.
+ *
+ * Unlike {@link externalTargetsOverlap} (which stays conservative to block ambiguous retries),
+ * readback clearing is strict: unrelated API endpoints (`user`, `rate_limit`, `graphql`,
+ * `repos/.../branches`), unnumbered list commands (`gh pr list`), and repo-less cross-repo
+ * reads cannot clear a specific pending latch.
+ */
+export function canReadbackClearPending(pending: ExternalWriteTarget, readback: ExternalWriteTarget): boolean {
+	if (pending.repo) {
+		if (!readback.repo || readback.repo !== pending.repo) return false;
+	}
+
+	if (pending.kind === "pr" || pending.kind === "issue") {
+		if (pending.number !== undefined) {
+			if (readback.kind !== "pr" && readback.kind !== "issue") return false;
+			return readback.number === pending.number;
+		}
+		if (readback.kind === pending.kind) return true;
+		if (readback.kind === "api" && readback.endpoint) {
+			const collection = pending.kind === "pr" ? "pulls" : "issues";
+			if (pending.repo) {
+				return readback.endpoint === `repos/${pending.repo}/${collection}`;
+			}
+			return new RegExp(`^repos/[^/]+/[^/]+/${collection}$`, "i").test(readback.endpoint);
+		}
+		return false;
+	}
+
+	if (readback.kind !== "api") return false;
+	if (pending.endpoint) {
+		if (!readback.endpoint) return false;
+		return isApiEndpointMatchForReadback(pending.endpoint, readback.endpoint);
+	}
+	if (!readback.endpoint) return false;
+	return readback.endpoint !== "user" && readback.endpoint !== "rate_limit" && readback.endpoint !== "graphql";
 }
 
 function formatTargetSummary(target: ExternalWriteTarget): string {
@@ -684,7 +983,7 @@ export function recordExternalWriteOutcome(
 	outcome: { exitCode: number | undefined; outputText: string },
 ): string | undefined {
 	if (outcome.exitCode !== 0) return undefined;
-	const actions = classifyExternalBashActions(command);
+	const { actions, hasNonReadbackSegment } = analyzeExternalBashCommand(command);
 	if (actions.length === 0) return undefined;
 
 	const hasOutput = outcome.outputText.trim().length > 0;
@@ -709,11 +1008,11 @@ export function recordExternalWriteOutcome(
 		return EMPTY_EXTERNAL_WRITE_NOTICE;
 	}
 
-	if (writes.length === 0 && readbacks.length > 0 && hasOutput) {
+	if (!hasNonReadbackSegment && writes.length === 0 && readbacks.length > 0 && hasOutput) {
 		const guard = session.externalWriteReadbackGuard;
 		if (!guard || guard.pending.length === 0) return undefined;
 		guard.pending = guard.pending.filter(
-			entry => !readbacks.some(readback => externalTargetsOverlap(entry.target, readback.target)),
+			entry => !readbacks.every(readback => canReadbackClearPending(entry.target, readback.target)),
 		);
 	}
 	return undefined;

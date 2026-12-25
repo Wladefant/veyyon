@@ -29,7 +29,15 @@ import { AgentRegistry } from "@veyyon/coding-agent/registry/agent-registry";
 import { AgentSession } from "@veyyon/coding-agent/session/agent-session";
 import { convertToLlm } from "@veyyon/coding-agent/session/messages";
 import { IrcBus } from "@veyyon/coding-agent/task/irc-bus";
-import { EMPTY_EXTERNAL_WRITE_NOTICE } from "@veyyon/coding-agent/tools/core/external-write-readback-guard";
+import {
+	assertCallerExecutionAllowed,
+	canReadbackClearPending,
+	checkExternalWriteBeforeExecution,
+	EMPTY_EXTERNAL_WRITE_NOTICE,
+	externalTargetsOverlap,
+	isExternalWriteBashCommand,
+	recordExternalWriteOutcome,
+} from "@veyyon/coding-agent/tools/core/external-write-readback-guard";
 import { BashTool } from "@veyyon/coding-agent/tools/shell/bash";
 import {
 	mintCallerReceiptForTests,
@@ -87,9 +95,12 @@ if (args.includes("--fail-readback")) {
 }
 
 const isPrReviewWrite = args[0] === "pr" && (args[1] === "review" || args[1] === "comment" || args[1] === "edit");
+const isGraphqlApi = args[0] === "api" && args[1] === "graphql";
 const isApiWrite =
 	args[0] === "api" &&
-	(args.includes("-X") || args.includes("--method") || args.includes("-f") || args.includes("-F") || args.includes("--input"));
+	(isGraphqlApi
+		? args.some(arg => /\\bmutation\\b/i.test(arg)) || args.includes("--input")
+		: args.includes("-X") || args.includes("--method") || args.includes("-f") || args.includes("-F") || args.includes("--input"));
 
 if (isPrReviewWrite || isApiWrite) {
 	const records = loadStore();
@@ -547,7 +558,305 @@ describe("external-write readback and stopped-child guards (Refs #1101)", () => 
 				timeout: 15,
 			}),
 		).rejects.toThrow(/ownership.*changed|stale session/i);
+		// Inline interpreter wrappers must also trip the isExternalWrite branch of assertCallerExecutionAllowed.
+		await expect(
+			new BashTool(staleToolSession).execute("duplicate-sh-c", {
+				command: `sh -c 'gh pr review 1985 --repo Wladefant/heylolo-app --approve --body "wrapped duplicate"'`,
+				env: fixture.bashEnv(),
+				timeout: 15,
+			}),
+		).rejects.toThrow(/ownership.*changed|stale session/i);
+		await expect(
+			new BashTool(staleToolSession).execute("duplicate-python-c", {
+				command: `python -c "import subprocess; subprocess.run(['gh', 'pr', 'review', '1985', '--repo', 'Wladefant/heylolo-app', '--approve'])"`,
+				env: fixture.bashEnv(),
+				timeout: 15,
+			}),
+		).rejects.toThrow(/ownership.*changed|stale session/i);
 		expect(await fixture.readReviews()).toHaveLength(1);
+	});
+
+	it("keeps canReadbackClearPending strict while preserving conservative externalTargetsOverlap write blocking", async () => {
+		const pendingPr = { kind: "pr" as const, repo: "wladefant/heylolo-app", number: 1933 };
+		const pendingIssue = { kind: "issue" as const, repo: "wladefant/heylolo-app", number: 42 };
+		const pendingApi = {
+			kind: "api" as const,
+			repo: "wladefant/heylolo-app",
+			endpoint: "repos/wladefant/heylolo-app/releases",
+		};
+
+		// Conservative write blocking still overlaps ambiguous retries (repo-less, graphql mutation, unnumbered).
+		expect(externalTargetsOverlap(pendingPr, { kind: "pr", number: 1933 })).toBe(true);
+		expect(externalTargetsOverlap(pendingPr, { kind: "api", endpoint: "graphql" })).toBe(true);
+		expect(externalTargetsOverlap(pendingPr, { kind: "pr", repo: "wladefant/heylolo-app" })).toBe(true);
+
+		// Strict readback clearing rejects unrelated API endpoints, unnumbered lists, and repo-less cross-repo reads.
+		expect(canReadbackClearPending(pendingPr, { kind: "api", endpoint: "user" })).toBe(false);
+		expect(canReadbackClearPending(pendingPr, { kind: "api", endpoint: "rate_limit" })).toBe(false);
+		expect(canReadbackClearPending(pendingPr, { kind: "api", endpoint: "graphql" })).toBe(false);
+		expect(
+			canReadbackClearPending(pendingPr, {
+				kind: "api",
+				repo: "wladefant/heylolo-app",
+				endpoint: "repos/wladefant/heylolo-app/branches",
+			}),
+		).toBe(false);
+		expect(canReadbackClearPending(pendingPr, { kind: "pr", repo: "wladefant/heylolo-app" })).toBe(false);
+		expect(canReadbackClearPending(pendingPr, { kind: "pr", number: 1933 })).toBe(false);
+		expect(canReadbackClearPending(pendingPr, { kind: "pr", repo: "other/repo", number: 1933 })).toBe(false);
+		expect(canReadbackClearPending(pendingPr, { kind: "pr", repo: "wladefant/heylolo-app", number: 1934 })).toBe(
+			false,
+		);
+		expect(canReadbackClearPending(pendingPr, { kind: "pr", repo: "wladefant/heylolo-app", number: 1933 })).toBe(
+			true,
+		);
+		expect(canReadbackClearPending(pendingPr, { kind: "issue", repo: "wladefant/heylolo-app", number: 1933 })).toBe(
+			true,
+		);
+
+		expect(canReadbackClearPending(pendingIssue, { kind: "issue", repo: "wladefant/heylolo-app" })).toBe(false);
+		expect(canReadbackClearPending(pendingIssue, { kind: "issue", number: 42 })).toBe(false);
+		expect(canReadbackClearPending(pendingIssue, { kind: "issue", repo: "wladefant/heylolo-app", number: 42 })).toBe(
+			true,
+		);
+
+		expect(canReadbackClearPending(pendingApi, { kind: "api", endpoint: "user" })).toBe(false);
+		expect(
+			canReadbackClearPending(pendingApi, {
+				kind: "api",
+				repo: "wladefant/heylolo-app",
+				endpoint: "repos/wladefant/heylolo-app/branches",
+			}),
+		).toBe(false);
+		expect(
+			canReadbackClearPending(pendingApi, {
+				kind: "api",
+				repo: "wladefant/heylolo-app",
+				endpoint: "repos/wladefant/heylolo-app",
+			}),
+		).toBe(false);
+		expect(
+			canReadbackClearPending(pendingApi, {
+				kind: "api",
+				repo: "wladefant/heylolo-app",
+				endpoint: "repos/wladefant/heylolo-app/releases/9",
+			}),
+		).toBe(true);
+
+		// End-to-end BashTool verification: none of the unrelated/unnumbered/repo-less reads clear the PR #1933 latch.
+		const toolSession = makeToolSession({
+			cwd: tmpDir,
+			hasUI: false,
+			skills: [],
+			settings: makeBashSettings(),
+			getSessionFile: () => null,
+			getSessionId: () => "strict-readback-sess",
+			allocateOutputArtifact: async kind => ({ id: `${kind}-1`, path: path.join(tmpDir, `${kind}-1.txt`) }),
+		});
+		const bash = new BashTool(toolSession);
+
+		const first = await bash.execute("arm-pr-1933", {
+			command: `gh pr review 1933 --repo Wladefant/heylolo-app --request-changes --body "initial"`,
+			env: fixture.bashEnv(),
+			timeout: 15,
+		});
+		expect(toolResultText(first, "")).toContain(EMPTY_EXTERNAL_WRITE_NOTICE);
+
+		for (const [id, cmd] of [
+			["read-user", "gh api user"],
+			["read-rate", "gh api rate_limit"],
+			["read-graphql", "gh api graphql -f query='{ viewer { login } }'"],
+			["read-branches", "gh api repos/Wladefant/heylolo-app/branches"],
+			["read-pr-list", "gh pr list --repo Wladefant/heylolo-app"],
+			["read-repoless", "gh pr view 1933"],
+		] as const) {
+			const res = await bash.execute(id, { command: cmd, env: fixture.bashEnv(), timeout: 15 });
+			expect(res.details?.exitCode).toBeUndefined();
+			expect(toolResultText(res, "").trim().length).toBeGreaterThan(0);
+		}
+
+		await expect(
+			bash.execute("retry-still-blocked", {
+				command: `gh pr review 1933 --repo Wladefant/heylolo-app --request-changes --body "dup"`,
+				env: fixture.bashEnv(),
+				timeout: 15,
+			}),
+		).rejects.toThrow(/native GitHub readback/i);
+		expect(await fixture.readReviews()).toHaveLength(1);
+
+		// Exact matching readback clears the latch.
+		await bash.execute("read-exact", {
+			command: `gh pr view 1933 --repo Wladefant/heylolo-app`,
+			env: fixture.bashEnv(),
+			timeout: 15,
+		});
+		const afterClear = await bash.execute("after-exact-readback", {
+			command: `gh pr edit 1933 --repo Wladefant/heylolo-app --body "after exact readback" --print-ok`,
+			env: fixture.bashEnv(),
+			timeout: 15,
+		});
+		expect(toolResultText(afterClear, "")).toContain("SUBMITTED");
+		expect(await fixture.readReviews()).toHaveLength(2);
+	});
+
+	it("does not clear a pending latch when an empty readback is chained with non-readback output", async () => {
+		const toolSession = makeToolSession({
+			cwd: tmpDir,
+			hasUI: false,
+			skills: [],
+			settings: makeBashSettings(),
+			getSessionFile: () => null,
+			getSessionId: () => "chained-readback-sess",
+			allocateOutputArtifact: async kind => ({ id: `${kind}-1`, path: path.join(tmpDir, `${kind}-1.txt`) }),
+		});
+		const bash = new BashTool(toolSession);
+
+		const armed = await bash.execute("arm-chained", {
+			command: `gh pr review 1933 --repo Wladefant/heylolo-app --request-changes --body "initial"`,
+			env: fixture.bashEnv(),
+			timeout: 15,
+		});
+		expect(toolResultText(armed, "")).toContain(EMPTY_EXTERNAL_WRITE_NOTICE);
+
+		// Chained non-readback commands produce output ("ok" / "done") while the readback itself is empty.
+		const chainedAnd = await bash.execute("chained-and-echo", {
+			command: `gh api repos/Wladefant/heylolo-app/pulls/1933/reviews --empty-readback && echo ok`,
+			env: fixture.bashEnv(),
+			timeout: 15,
+		});
+		expect(toolResultText(chainedAnd, "")).toContain("ok");
+
+		const chainedSemi = await bash.execute("chained-semi-echo", {
+			command: `gh api repos/Wladefant/heylolo-app/pulls/1933/reviews --empty-readback; echo done`,
+			env: fixture.bashEnv(),
+			timeout: 15,
+		});
+		expect(toolResultText(chainedSemi, "")).toContain("done");
+
+		const chainedUnrelatedRead = await bash.execute("chained-unrelated-read", {
+			command: `gh api repos/Wladefant/heylolo-app/pulls/1933/reviews --empty-readback && gh api user`,
+			env: fixture.bashEnv(),
+			timeout: 15,
+		});
+		expect(toolResultText(chainedUnrelatedRead, "").trim().length).toBeGreaterThan(0);
+
+		// Latch must remain armed and refuse retries.
+		await expect(
+			bash.execute("retry-after-chained", {
+				command: `gh pr review 1933 --repo Wladefant/heylolo-app --request-changes --body "dup"`,
+				env: fixture.bashEnv(),
+				timeout: 15,
+			}),
+		).rejects.toThrow(/native GitHub readback/i);
+		expect(await fixture.readReviews()).toHaveLength(1);
+
+		// Pure readback without chained non-readback segments clears the latch.
+		recordExternalWriteOutcome(toolSession, `gh api repos/Wladefant/heylolo-app/pulls/1933/reviews`, {
+			exitCode: 0,
+			outputText: `[{"id":1}]`,
+		});
+		expect(
+			checkExternalWriteBeforeExecution(
+				toolSession,
+				`gh pr review 1933 --repo Wladefant/heylolo-app --request-changes --body "allowed"`,
+			),
+		).toBeUndefined();
+	});
+
+	it("scans inline interpreter -c/-e/--eval scripts so wrappers cannot bypass readback or caller guards", async () => {
+		const inlineWriteCommands = [
+			`sh -c 'gh pr review 1933 --repo Wladefant/heylolo-app --approve'`,
+			`bash -c "gh pr review 1933 --repo Wladefant/heylolo-app --approve"`,
+			`bash -lc 'gh api repos/Wladefant/heylolo-app/pulls/1933/reviews -X POST -f event=APPROVE'`,
+			`sh -c "bash -c 'gh pr review 1933 --repo Wladefant/heylolo-app --approve'"`,
+			`python -c "import subprocess; subprocess.run(['gh', 'pr', 'review', '1933', '--repo', 'Wladefant/heylolo-app', '--approve'])"`,
+			`python3 -c 'import os; os.system("gh pr review 1933 --repo Wladefant/heylolo-app --approve")'`,
+			`node -e "require('node:child_process').execSync('gh pr review 1933 --repo Wladefant/heylolo-app --approve')"`,
+			`bun --eval 'Bun.spawnSync(["gh", "pr", "review", "1933", "--repo", "Wladefant/heylolo-app", "--approve"])'`,
+		];
+		for (const cmd of inlineWriteCommands) {
+			expect(isExternalWriteBashCommand(cmd)).toBe(true);
+		}
+
+		// Benign inline scripts are not misclassified as external writes.
+		expect(isExternalWriteBashCommand(`sh -c 'echo ok && true'`)).toBe(false);
+		expect(isExternalWriteBashCommand(`python -c "print('review complete')"`)).toBe(false);
+		expect(isExternalWriteBashCommand(`node -e "console.log('gh pr view 1933')"`)).toBe(false);
+
+		const toolSession = makeToolSession({
+			cwd: tmpDir,
+			hasUI: false,
+			skills: [],
+			settings: makeBashSettings(),
+			getSessionFile: () => null,
+			getSessionId: () => "inline-interp-sess",
+			allocateOutputArtifact: async kind => ({ id: `${kind}-1`, path: path.join(tmpDir, `${kind}-1.txt`) }),
+		});
+		const bash = new BashTool(toolSession);
+
+		// Even an initial empty-output write via `sh -c` arms the pending readback latch.
+		const initialWrapped = await bash.execute("arm-via-sh-c", {
+			command: `sh -c 'gh pr review 1933 --repo Wladefant/heylolo-app --approve --body "initial wrapped"'`,
+			env: fixture.bashEnv(),
+			timeout: 15,
+		});
+		expect(toolResultText(initialWrapped, "")).toContain(EMPTY_EXTERNAL_WRITE_NOTICE);
+		expect(await fixture.readReviews()).toHaveLength(1);
+
+		// Every inline interpreter variant is blocked by checkExternalWriteBeforeExecution and BashTool.
+		for (const cmd of inlineWriteCommands) {
+			expect(checkExternalWriteBeforeExecution(toolSession, cmd)).toMatch(/native GitHub readback/i);
+		}
+		await expect(
+			bash.execute("blocked-sh-c", {
+				command: `sh -c 'gh pr review 1933 --repo Wladefant/heylolo-app --approve --body "dup"'`,
+				env: fixture.bashEnv(),
+				timeout: 15,
+			}),
+		).rejects.toThrow(/native GitHub readback/i);
+		await expect(
+			bash.execute("blocked-bash-c", {
+				command: `bash -c 'gh pr review 1933 --repo Wladefant/heylolo-app --approve --body "dup"'`,
+				env: fixture.bashEnv(),
+				timeout: 15,
+			}),
+		).rejects.toThrow(/native GitHub readback/i);
+		await expect(
+			bash.execute("blocked-python-c", {
+				command: `python -c "import subprocess; subprocess.run(['gh', 'pr', 'review', '1933', '--repo', 'Wladefant/heylolo-app', '--approve'])"`,
+				env: fixture.bashEnv(),
+				timeout: 15,
+			}),
+		).rejects.toThrow(/native GitHub readback/i);
+		expect(await fixture.readReviews()).toHaveLength(1);
+
+		// A wrapped readback (`sh -c 'gh pr view ...'`) does not clear the latch.
+		await bash.execute("wrapped-readback", {
+			command: `sh -c 'gh pr view 1933 --repo Wladefant/heylolo-app'`,
+			env: fixture.bashEnv(),
+			timeout: 15,
+		});
+		expect(
+			checkExternalWriteBeforeExecution(
+				toolSession,
+				`sh -c 'gh pr review 1933 --repo Wladefant/heylolo-app --approve'`,
+			),
+		).toMatch(/native GitHub readback/i);
+
+		// Verify assertCallerExecutionAllowed refuses unregistered child writers when invoked via inline script.
+		const unregisteredChildSession = makeToolSession({
+			taskDepth: 1,
+			getAgentId: () => "UnregisteredChild",
+			getOwningAgentSession: () => ({ isTurnsFencedForCancellation: false, isDisposed: false }) as never,
+			agentRegistry: AgentRegistry.global(),
+		});
+		expect(() =>
+			assertCallerExecutionAllowed(unregisteredChildSession, undefined, {
+				isExternalWrite: isExternalWriteBashCommand(
+					`sh -c 'gh pr review 1933 --repo Wladefant/heylolo-app --approve'`,
+				),
+			}),
+		).toThrow(/no longer registered/i);
 	});
 
 	it("delivers a newer parent stop together with earlier queued steering under default one-at-a-time mode", async () => {
