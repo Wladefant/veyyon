@@ -28,7 +28,16 @@
 import { scheduler } from "node:timers/promises";
 import { discardAttemptUsage } from "@veyyon/catalog/models";
 import { exponentialBackoffDelay } from "@veyyon/utils/backoff";
-import type { Api, AssistantMessage, AssistantMessageEvent, CacheRequestRecord, Context, Model, Usage } from "../types";
+import type {
+	Api,
+	AssistantMessage,
+	AssistantMessageEvent,
+	CacheRequestRecord,
+	Context,
+	Model,
+	ToolCall,
+	Usage,
+} from "../types";
 import { AssistantMessageEventStream } from "./event-stream";
 import {
 	type FirstEventBudget,
@@ -67,7 +76,18 @@ export function hasVisibleAssistantContent(message: AssistantMessage): boolean {
 	return false;
 }
 
-/** A streamed event that delivers content worth committing the attempt for. */
+/** Whether a finalized tool call carries at least one argument key. */
+function hasToolCallArguments(toolCall: ToolCall | undefined): boolean {
+	const args = toolCall?.arguments;
+	return typeof args === "object" && args !== null && !Array.isArray(args) && Object.keys(args).length > 0;
+}
+
+/**
+ * A streamed event that delivers content worth committing the attempt for.
+ * `toolcall_start` alone carries no argument data, and a `toolcall_end` with
+ * empty or missing arguments can come from a block finalized before any
+ * argument delta arrived, so neither commits the attempt early.
+ */
 function isMeaningfulCompletionEvent(event: AssistantMessageEvent): boolean {
 	switch (event.type) {
 		case "text_delta":
@@ -78,8 +98,9 @@ function isMeaningfulCompletionEvent(event: AssistantMessageEvent): boolean {
 		case "thinking_end":
 			return event.content.length > 0;
 		case "toolcall_start":
+			return false;
 		case "toolcall_end":
-			return true;
+			return hasToolCallArguments(event.toolCall);
 		default:
 			return false;
 	}
@@ -282,10 +303,7 @@ class TurnRetries<TApi extends Api> {
 			}
 		}
 		if (discardedCacheRequests.length > 0) {
-			delivered.usage.cacheRequests = [
-				...discardedCacheRequests,
-				...(delivered.usage.cacheRequests ?? []),
-			];
+			delivered.usage.cacheRequests = [...discardedCacheRequests, ...(delivered.usage.cacheRequests ?? [])];
 		}
 		return delivered;
 	}
