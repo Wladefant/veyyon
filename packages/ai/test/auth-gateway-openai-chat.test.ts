@@ -145,6 +145,55 @@ describe("auth-gateway openai-chat: parseRequest", () => {
 		expect(parsed.stream).toBe(false);
 	});
 
+	it("coerces content:null to empty content for non-function roles", () => {
+		const parsed = parseRequest({
+			model: "gpt-5.2",
+			messages: [
+				{ role: "system", content: null },
+				{ role: "developer", content: null },
+				{ role: "user", content: "hi" },
+				{ role: "user", content: null },
+				{ role: "assistant", content: null },
+				{ role: "tool", tool_call_id: "call_null", content: null },
+			],
+		});
+		expect(parsed.context.systemPrompt).toBeUndefined();
+		expect(parsed.context.messages).toHaveLength(5);
+		const [developer, userText, userEmpty, assistantEmpty, toolEmpty] = parsed.context.messages;
+		expect(developer.role).toBe("developer");
+		if (developer.role !== "developer") throw new Error("unreachable");
+		expect(developer.content).toEqual([]);
+		expect(userText.role).toBe("user");
+		if (userText.role !== "user") throw new Error("unreachable");
+		expect(userText.content).toBe("hi");
+		expect(userEmpty.role).toBe("user");
+		if (userEmpty.role !== "user") throw new Error("unreachable");
+		expect(userEmpty.content).toEqual([]);
+		expect(assistantEmpty.role).toBe("assistant");
+		if (assistantEmpty.role !== "assistant") throw new Error("unreachable");
+		expect(assistantEmpty.content).toEqual([]);
+		expect(toolEmpty.role).toBe("toolResult");
+		if (toolEmpty.role !== "toolResult") throw new Error("unreachable");
+		expect(toolEmpty.toolCallId).toBe("call_null");
+		expect(toolEmpty.toolName).toBe("");
+		expect(toolEmpty.content).toEqual([{ type: "text", text: "" }]);
+	});
+
+	it("leaves legacy function-role content:null on the string path", () => {
+		const fnMessage = { role: "function", name: "lookup", content: null };
+		const parsed = parseRequest({
+			model: "gpt-5.2",
+			messages: [fnMessage],
+		});
+		expect(fnMessage.content).toBeNull();
+		expect(parsed.context.messages).toHaveLength(1);
+		const result = parsed.context.messages[0];
+		expect(result.role).toBe("toolResult");
+		if (result.role !== "toolResult") throw new Error("unreachable");
+		expect(result.toolName).toBe("lookup");
+		expect(result.content).toEqual([{ type: "text", text: "" }]);
+	});
+
 	it("accepts assistant null content when replaying tool calls", () => {
 		const parsed = parseRequest({
 			model: "m",

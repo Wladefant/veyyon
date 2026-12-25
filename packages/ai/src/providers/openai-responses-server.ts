@@ -32,7 +32,7 @@ import {
 	type OpenAIResponsesTool,
 	openaiResponsesRequestSchema,
 } from "./openai-responses-server-schema";
-import { encodeTextSignatureV1 } from "./openai-shared";
+import { coerceNullMessageContentInPlace, encodeTextSignatureV1 } from "./openai-shared";
 
 export { encodeResponse } from "./openai-responses-server-output";
 export { encodeStream } from "./openai-responses-server-stream";
@@ -420,6 +420,7 @@ function routingOptions(
 // ─── parseRequest ───────────────────────────────────────────────────────────
 
 export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
+	coerceNullMessageContentInPlace(isRecord(body) ? body.input : undefined);
 	const data = openaiResponsesRequestSchema(body);
 	if (data instanceof type.errors) {
 		throw new AIError.ValidationError(`openai-responses: ${data.summary}`);

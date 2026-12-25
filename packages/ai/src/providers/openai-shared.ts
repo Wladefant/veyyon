@@ -26,6 +26,7 @@ import { extractHttpStatusFromError } from "@veyyon/utils/fetch-retry";
 import { stringifyJson } from "@veyyon/utils/json";
 import * as logger from "@veyyon/utils/logger";
 import { parseImageMetadata } from "@veyyon/utils/mime";
+import { isRecord } from "@veyyon/utils/type-guards";
 import { trimTrailingSlashes } from "@veyyon/utils/url";
 import * as AIError from "../error";
 import {
@@ -703,6 +704,30 @@ export function applyOpenAIExtraBody<P extends object>(
 		if (shaped.reasoning_effort !== undefined) {
 			delete shaped.thinking;
 		}
+	}
+}
+
+/**
+ * Normalize `content: null` to `[]` in place across a list of inbound wire
+ * message items.
+ *
+ * Codex and other OpenAI clients emit `content: null` on empty message items
+ * during multi-turn/tool turns; OpenAI tolerates it. Normalizing before the
+ * auth-gateway's request schema validation lets the item take the same path as
+ * an explicit empty content array instead of returning 400. Shared by the
+ * `/v1/responses` (`input[]`) and `/v1/chat/completions` (`messages[]`) routes.
+ *
+ * `isEligible` lets a route skip items whose content is not array-typed, such
+ * as the chat `function` role whose content is `string | null`.
+ */
+export function coerceNullMessageContentInPlace(
+	items: unknown,
+	isEligible?: (item: Record<string, unknown>) => boolean,
+): void {
+	if (!Array.isArray(items)) return;
+	for (const item of items) {
+		if (!isRecord(item)) continue;
+		if (item.content === null && (isEligible?.(item) ?? true)) item.content = [];
 	}
 }
 
