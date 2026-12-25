@@ -14,6 +14,7 @@ import {
 	ndJsonStream,
 	type PromptRequest,
 	type PromptResponse,
+	RequestError,
 	type RequestPermissionRequest,
 	type RequestPermissionResponse,
 	type SessionNotification,
@@ -1185,6 +1186,54 @@ describe("ACP agent", () => {
 
 		harness.abortController.abort();
 		await Bun.sleep(0);
+	});
+
+	it("plan-approval standing handler surfaces elicitation RPC errors without exiting plan mode", async () => {
+		const rpcError = new RequestError(-32602, "Unsupported ACP elicitation form");
+		const harness = await createHarness({
+			elicitationHandler: async () => {
+				throw rpcError;
+			},
+		});
+		Settings.instance.set("plan.enabled", true);
+
+		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		const session = harness.findSession(created.sessionId)!;
+		await harness.agent.setSessionMode({ sessionId: created.sessionId, modeId: "plan" });
+
+		const localOptions = {
+			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
+			getSessionId: () => session.sessionManager.getSessionId(),
+		};
+		cleanupRoots.push(resolveLocalUrlToPath("local://", localOptions));
+		const planPath = resolveLocalUrlToPath("local://PLAN.md", localOptions);
+		await fsp.writeFile(planPath, "# Words Counter\n\nFile contents.");
+
+		const updatesBefore = harness.updates.length;
+		const handler = session.standingResolveHandler!;
+		await expect(
+			handler({
+				action: "apply",
+				reason: "Plan complete.",
+				extra: { title: "words-counter" },
+			}),
+		).rejects.toThrow("Unsupported ACP elicitation form");
+
+		expect(fs.existsSync(planPath)).toBe(true);
+		expect(session.planModeState?.enabled).toBe(true);
+		expect(typeof session.standingResolveHandler).toBe("function");
+		expect(session.planReferencePath).toBeUndefined();
+		const postErrorUpdates = harness.updates.slice(updatesBefore);
+		expect(
+			postErrorUpdates.some(
+				notification =>
+					notification.update.sessionUpdate === "current_mode_update" &&
+					notification.update.currentModeId === "default",
+			),
+		).toBe(false);
+
+		harness.abortController.abort();
+		await setTimeout(0);
 	});
 
 	it("pushes config_option_update when thinking level changes internally", async () => {
@@ -4211,16 +4260,69 @@ describe("ACP agent", () => {
 			expect(calls).toHaveLength(0);
 		});
 
-		it("treats transport-level elicitation failures as undecided input", async () => {
+		it("rejects select, confirm, and input with the client's JSON-RPC error instead of reporting a cancel", async () => {
+			const clientError = new RequestError(-32602, "Unsupported ACP elicitation form");
 			const { connection, calls } = createElicitConnection(async () => {
-				throw new Error("connection closed");
+				throw clientError;
+			});
+			const ctx = createAcpExtensionUiContext(connection, () => "session-rpc-error", FORM_CAPABILITIES);
+
+			const captureError = async (operation: Promise<unknown>): Promise<unknown> =>
+				operation.then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+
+			const selectError = await captureError(ctx.select("X", ["a"]));
+			expect(selectError).toBeInstanceOf(Error);
+			expect((selectError as Error).message).toContain("select elicitation");
+			expect((selectError as Error).message).toContain("Unsupported ACP elicitation form");
+			expect((selectError as Error).cause).toBe(clientError);
+
+			const confirmError = await captureError(ctx.confirm("X", "Y"));
+			expect(confirmError).toBeInstanceOf(Error);
+			expect((confirmError as Error).message).toContain("confirm elicitation");
+			expect((confirmError as Error).message).toContain("Unsupported ACP elicitation form");
+			expect((confirmError as Error).cause).toBe(clientError);
+
+			const inputError = await captureError(ctx.input("X"));
+			expect(inputError).toBeInstanceOf(Error);
+			expect((inputError as Error).message).toContain("input elicitation");
+			expect((inputError as Error).message).toContain("Unsupported ACP elicitation form");
+			expect((inputError as Error).cause).toBe(clientError);
+
+			expect(calls).toHaveLength(3);
+		});
+
+		it("rejects elicitation calls with transport errors while preserving cause", async () => {
+			const transportError = new Error("connection closed");
+			const { connection, calls } = createElicitConnection(async () => {
+				throw transportError;
 			});
 			const ctx = createAcpExtensionUiContext(connection, () => "session-throw", FORM_CAPABILITIES);
 
-			expect(await ctx.select("X", ["a"])).toBeUndefined();
-			expect(await ctx.confirm("X", "Y")).toBe(false);
-			expect(await ctx.input("X")).toBeUndefined();
-			expect(calls).toHaveLength(3);
+			const caught = await ctx.select("X", ["a"]).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			expect(caught).toBeInstanceOf(Error);
+			expect((caught as Error).message).toContain("ACP client failed the select elicitation: connection closed");
+			expect((caught as Error).cause).toBe(transportError);
+			expect(calls).toHaveLength(1);
+		});
+
+		it("drops late elicitation rejections quietly after signal abort", async () => {
+			const { reject, promise: deferred } = Promise.withResolvers<CreateElicitationResponse>();
+			const { connection, calls } = createElicitConnection(() => deferred);
+			const ctx = createAcpExtensionUiContext(connection, () => "session-late-reject", FORM_CAPABILITIES);
+			const controller = new AbortController();
+
+			const pending = ctx.select("X", ["a"], { signal: controller.signal });
+			controller.abort();
+			expect(await pending).toBeUndefined();
+			expect(calls).toHaveLength(1);
+			reject(new RequestError(-32603, "late failure after abort"));
+			await setTimeout(0);
 		});
 
 		it("skips the SDK call entirely when dialogOptions.signal is already aborted", async () => {

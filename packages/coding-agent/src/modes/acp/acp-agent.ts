@@ -46,7 +46,7 @@ import { readBranchMessagesForReplay } from "@veyyon/kernel/session/session-cont
 import type { SessionEntry, UsageStatistics } from "@veyyon/kernel/session/session-entries";
 import type { SessionInfo as StoredSessionInfo } from "@veyyon/kernel/session/session-listing";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
-import { clampLow, getBlobsDir, isEnoent, logger, VERSION } from "@veyyon/utils";
+import { clampLow, errorMessage, getBlobsDir, isEnoent, logger, VERSION } from "@veyyon/utils";
 import { formatModelString } from "../../config/model-resolver";
 import { Settings } from "../../config/settings";
 import { disableProvider, enableProvider, reset as resetCapabilities } from "../../discovery/capability";
@@ -323,6 +323,20 @@ function buildAcpSpeechModelsCatalog(): Record<string, unknown> {
 	};
 }
 
+function formatElicitationErrorReason(error: unknown): string {
+	if (
+		!(error instanceof Error) &&
+		typeof error === "object" &&
+		error !== null &&
+		"message" in error &&
+		typeof error.message === "string" &&
+		error.message.length > 0
+	) {
+		return error.message;
+	}
+	return errorMessage(error);
+}
+
 /**
  * Bridge a single ExtensionUIContext call to the ACP `unstable_createElicitation`
  * surface. Skills/extensions ask for one value at a time (a chosen option, a
@@ -346,6 +360,11 @@ function buildAcpSpeechModelsCatalog(): Record<string, unknown> {
  * the caller's promise resolves to the stub fallback. Late SDK responses that
  * arrive after abort/timeout — both rejections and successful `accept`s —
  * are dropped silently (no `logger.warn`) to keep operator logs clean.
+ *
+ * A client that rejects the request (JSON-RPC error, unrenderable schema,
+ * closed transport) rejects the returned promise with that error as `cause`:
+ * `undefined` means the user dismissed or cancelled the form (or abort/timeout
+ * fired), and a failed request is not a user decision.
  */
 async function elicitFromAcpClient(
 	connection: AgentSideConnection,
@@ -359,16 +378,17 @@ async function elicitFromAcpClient(
 	if (signal?.aborted) {
 		return undefined;
 	}
-	const { promise, resolve } = Promise.withResolvers<CreateElicitationResponse | undefined>();
+	const { promise, resolve, reject } = Promise.withResolvers<CreateElicitationResponse | undefined>();
 	let settled = false;
 	let timeoutId: NodeJS.Timeout | undefined;
-	const finish = (value: CreateElicitationResponse | undefined) => {
+	const settle = (done: () => void) => {
 		if (settled) return;
 		settled = true;
 		if (timeoutId !== undefined) clearTimeout(timeoutId);
 		signal?.removeEventListener("abort", onAbort);
-		resolve(value);
+		done();
 	};
+	const finish = (value: CreateElicitationResponse | undefined) => settle(() => resolve(value));
 	const onAbort = () => finish(undefined);
 	signal?.addEventListener("abort", onAbort, { once: true });
 	if (dialogOptions?.timeout !== undefined) {
@@ -404,7 +424,8 @@ async function elicitFromAcpClient(
 			// Caller may already have moved on via abort/timeout; suppress noise.
 			if (settled) return;
 			logger.warn("ACP elicitation failed", { sessionId, method, error });
-			finish(undefined);
+			const reason = formatElicitationErrorReason(error);
+			settle(() => reject(new Error(`ACP client failed the ${method} elicitation: ${reason}`, { cause: error })));
 		});
 	const response = await promise;
 	if (!isAcceptedElicitation(response) || !response.content) {
@@ -1711,9 +1732,11 @@ export class AcpAgent implements Agent {
 	 * Ask the ACP client to confirm plan approval. Returns `true` only on an
 	 * explicit `APPROVE_OPTION` selection. Refine, dismissal (`undefined`), or
 	 * any unrecognized value falls through to refine semantics — the caller
-	 * keeps plan mode active and surfaces guidance text to the agent. Clients
-	 * without `elicitation.form` support auto-approve because there is no
-	 * confirmation surface available; without that, plan mode would strand
+	 * keeps plan mode active and surfaces guidance text to the agent. JSON-RPC
+	 * and transport failures propagate so the agent sees the client error
+	 * (still keeping plan mode active) instead of a false refine decision.
+	 * Clients without `elicitation.form` support auto-approve because there is
+	 * no confirmation surface available; without that, plan mode would strand
 	 * the agent (the bug this method exists to fix).
 	 */
 	async #requestAcpPlanApprovalChoice(sessionId: string, title: string, planContent: string): Promise<boolean> {

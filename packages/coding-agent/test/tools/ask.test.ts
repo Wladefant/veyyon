@@ -1,4 +1,10 @@
 import { beforeAll, describe, expect, it, vi } from "bun:test";
+import {
+	type AgentSideConnection,
+	type ClientCapabilities,
+	type CreateElicitationResponse,
+	RequestError,
+} from "@agentclientprotocol/sdk";
 import type { AgentToolContext } from "@veyyon/agent-core";
 import { Settings } from "@veyyon/coding-agent/config/settings";
 import type {
@@ -6,6 +12,7 @@ import type {
 	ExtensionAskDialogResult,
 	ExtensionUISelectItem,
 } from "@veyyon/coding-agent/extensibility/extensions";
+import { createAcpExtensionUiContext } from "@veyyon/coding-agent/modes/acp/acp-agent";
 import { drawToolView } from "@veyyon/coding-agent/modes/terminal/draw/draw-tool-view";
 import { initTheme } from "@veyyon/coding-agent/theme/theme";
 import type { ToolSession } from "@veyyon/coding-agent/tools";
@@ -1710,5 +1717,91 @@ describe("AskTool rich ask dialog", () => {
 			questions: [{ id: "q1", question: "Q?", options: [{ label: "Next →" }] }],
 		});
 		expect(reservedNext instanceof type.errors).toBe(true);
+	});
+});
+
+describe("AskTool ACP elicitation errors", () => {
+	const FORM_CAPABILITIES: ClientCapabilities = { elicitation: { form: {} } };
+
+	function createAcpContext(handler: () => Promise<CreateElicitationResponse>, onAbort: () => void): AgentToolContext {
+		const connection = {
+			unstable_createElicitation: async () => handler(),
+		} as unknown as AgentSideConnection;
+		const ui = createAcpExtensionUiContext(connection, () => "session-ask-acp", FORM_CAPABILITIES);
+		return {
+			hasUI: true,
+			ui,
+			abort: onAbort,
+		} as unknown as AgentToolContext;
+	}
+
+	it("surfaces an ACP elicitation JSON-RPC error as a tool error without aborting the turn", async () => {
+		const clientError = new RequestError(-32602, "Unsupported ACP elicitation form");
+		let abortCount = 0;
+		const context = createAcpContext(
+			async () => {
+				throw clientError;
+			},
+			() => {
+				abortCount += 1;
+			},
+		);
+
+		const outcome = new AskTool(createSession()).execute(
+			"call-acp-rpc-error",
+			{
+				questions: [
+					{
+						id: "confirm",
+						question: "Proceed?",
+						options: [{ label: "yes" }, { label: "no" }],
+					},
+				],
+			},
+			undefined,
+			undefined,
+			context,
+		);
+
+		const rejection = await outcome.then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		expect(rejection).toBeInstanceOf(Error);
+		expect(rejection).not.toBeInstanceOf(ToolAbortError);
+		expect((rejection as Error).message).toContain("Unsupported ACP elicitation form");
+		expect((rejection as Error).cause).toBe(clientError);
+		expect(abortCount).toBe(0);
+	});
+
+	it("still aborts with ToolAbortError when the ACP user cancels or declines elicitation", async () => {
+		for (const action of ["cancel", "decline"] as const) {
+			let abortCount = 0;
+			const context = createAcpContext(
+				async () => ({ action }),
+				() => {
+					abortCount += 1;
+				},
+			);
+
+			await expect(
+				new AskTool(createSession()).execute(
+					`call-acp-${action}`,
+					{
+						questions: [
+							{
+								id: "confirm",
+								question: "Proceed?",
+								options: [{ label: "yes" }, { label: "no" }],
+							},
+						],
+					},
+					undefined,
+					undefined,
+					context,
+				),
+			).rejects.toBeInstanceOf(ToolAbortError);
+			expect(abortCount).toBe(1);
+		}
 	});
 });
