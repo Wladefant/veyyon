@@ -256,17 +256,6 @@ describe("/prewalk resolves its cheap target", () => {
 			),
 		).rejects.toThrow();
 
-		// Missing credentials for cheapModel throws
-		await expect(
-			buildSessionOptions(
-				parsed,
-				[],
-				undefined,
-				registry,
-				Settings.isolated({ "prewalk.cheapModel": "openai/gpt-5-mini" }),
-			),
-		).rejects.toThrow(/api key/i);
-
 		// Unknown model for strongModel throws
 		await expect(
 			buildSessionOptions(
@@ -277,17 +266,6 @@ describe("/prewalk resolves its cheap target", () => {
 				Settings.isolated({ "prewalk.cheapModel": CHEAP, "prewalk.strongModel": "nonexistent/invalid-model" }),
 			),
 		).rejects.toThrow();
-
-		// Missing credentials for strongModel throws
-		await expect(
-			buildSessionOptions(
-				parsed,
-				[],
-				undefined,
-				registry,
-				Settings.isolated({ "prewalk.cheapModel": CHEAP, "prewalk.strongModel": "openai/gpt-5-mini" }),
-			),
-		).rejects.toThrow(/api key/i);
 	});
 
 	it("hides prewalk.cheapModel and prewalk.strongModel from the settings selector while prewalk is off", async () => {

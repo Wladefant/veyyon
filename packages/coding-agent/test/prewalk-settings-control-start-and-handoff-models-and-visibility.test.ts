@@ -19,7 +19,7 @@
  *   - Non-default values change observable outcomes in launch options and command output.
  *   - CLI argument precedence: `--no-prewalk`, `--prewalk-into`, `--model`, `/prewalk <model>`.
  *   - Role alias expansion and comma-separated model chain normalization.
- *   - Fail-closed behavior: unset cheap target, unknown model IDs, unconfigured credentials.
+ *   - Fail-closed behavior: unset cheap target, unknown model IDs, unconfigured slash-command credentials.
  *   - Master-toggle condition gating: dependent knobs hide when off, reveal when on.
  *
  * What this does NOT catch:
@@ -363,18 +363,6 @@ describe("prewalk settings end-to-end", () => {
 			expect(h.outputLines[0]).toMatch(/unknown model|could not resolve|not found/i);
 		});
 
-		it("fails loud when prewalk.cheapModel specifies a model without configured credentials", async () => {
-			const registry = makeRegistry();
-			const settings = Settings.isolated({
-				"prewalk.enabled": true,
-				"prewalk.cheapModel": "openai/gpt-5-mini",
-			});
-
-			await expect(buildSessionOptions(parseArgs([]), [], undefined, registry, settings)).rejects.toThrow(
-				/api key/i,
-			);
-		});
-
 		it("slash command /prewalk fails loud when target has unconfigured credentials", async () => {
 			const registry = makeRegistry();
 			const settings = Settings.isolated({ "prewalk.cheapModel": "openai/gpt-5-mini" });
@@ -396,19 +384,6 @@ describe("prewalk settings end-to-end", () => {
 			});
 
 			await expect(buildSessionOptions(parseArgs([]), [], undefined, registry, settings)).rejects.toThrow();
-		});
-
-		it("fails loud when prewalk.strongModel specifies a model without credentials", async () => {
-			const registry = makeRegistry();
-			const settings = Settings.isolated({
-				"prewalk.enabled": true,
-				"prewalk.cheapModel": CHEAP_MODEL_ID,
-				"prewalk.strongModel": "openai/gpt-5-mini",
-			});
-
-			await expect(buildSessionOptions(parseArgs([]), [], undefined, registry, settings)).rejects.toThrow(
-				/api key/i,
-			);
 		});
 	});
 

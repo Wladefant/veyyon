@@ -1061,6 +1061,8 @@ export function applyResolvedSystemPromptInputs(
 	}
 }
 
+class MissingLaunchCredentialsError extends Error {}
+
 /**
  * Resolve a model pattern a launch flag or setting named. A resolution warning is
  * printed; an unresolved pattern or missing credentials throws the failure `source` owns.
@@ -1079,7 +1081,9 @@ function resolveLaunchModel(
 		throw new Error(resolved.error ?? modelResolutionFailureMessage([pattern], modelRegistry));
 	}
 	if (!modelRegistry.hasConfiguredAuth(resolved.model)) {
-		throw new Error(missingCredentialsMessage(resolved.model.provider, resolved.model.id, source));
+		throw new MissingLaunchCredentialsError(
+			missingCredentialsMessage(resolved.model.provider, resolved.model.id, source),
+		);
 	}
 	return { ...resolved, model: resolved.model };
 }
@@ -1252,9 +1256,6 @@ function resolvePrewalkEnabled(parsed: Args, settings: Settings): boolean {
 function applyPrewalk(options: CreateAgentSessionOptions, ctx: LaunchModelContext): void {
 	const { parsed } = ctx;
 	if (!resolvePrewalkEnabled(parsed, ctx.settings)) return;
-	if (!parsed.model && !parsed.continue && !parsed.resume) {
-		applyPrewalkStrongModel(options, ctx);
-	}
 	// The cheap target has no fallback: a target the operator did not name
 	// fails loud and points at the setting that fixes it.
 	const cheapPattern =
@@ -1265,8 +1266,19 @@ function applyPrewalk(options: CreateAgentSessionOptions, ctx: LaunchModelContex
 			'Prewalk needs a cheap target model: set "prewalk.cheapModel" in settings or pass --prewalk-into <model>.',
 		);
 	}
-	const resolved = resolveLaunchModel(cheapPattern, "--prewalk target", ctx.modelRegistry, ctx.preferences);
-	options.prewalk = { target: resolved.model, thinkingLevel: resolved.thinkingLevel };
+	try {
+		// Validate the handoff before applying a start-model or thinking override.
+		const resolved = resolveLaunchModel(cheapPattern, "--prewalk target", ctx.modelRegistry, ctx.preferences);
+		if (!parsed.model && !parsed.continue && !parsed.resume) {
+			applyPrewalkStrongModel(options, ctx);
+		}
+		options.prewalk = { target: resolved.model, thinkingLevel: resolved.thinkingLevel };
+	} catch (error) {
+		if (!(error instanceof MissingLaunchCredentialsError)) throw error;
+		const warning = `Prewalk disabled for this session. ${error.message}`;
+		logger.warn(warning);
+		process.stderr.write(`${chalk.yellow(`Warning: ${warning}`)}\n`);
+	}
 }
 
 /**
