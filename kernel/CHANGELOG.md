@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Add `writePluginRuntimeConfig` to write plugin runtime lockfiles atomically to a fresh owner-only (`0600`) inode via sibling rename ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
+
 ### Fixed
 
 - Stream branch transcript replay one entry at a time without warming cold compaction or custom-message entries ([Refs #1019](https://github.com/Wladefant/veyyon/issues/1019)).
