@@ -58,7 +58,7 @@ describe("a failed probe", () => {
 	}
 
 	it("leaves the database untouched when it restarts no backoff and changes nothing", async () => {
-		await failAt(1_000, false);
+		writeModelCache(PROVIDER, 1_000, [], false, "", dbPath);
 		expect(stampOfRow()).toBe(1_000);
 		const before = fs.readFileSync(dbPath);
 
@@ -92,7 +92,7 @@ describe("a failed probe", () => {
 	});
 
 	it("restamps an unchanged row by default, which restarts the backoff", async () => {
-		await failAt(1_000);
+		writeModelCache(PROVIDER, 1_000, [], false, "", dbPath);
 		await failAt(2_000);
 
 		expect(stampOfRow()).toBe(2_000);

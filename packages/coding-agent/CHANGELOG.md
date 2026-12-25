@@ -15,6 +15,7 @@
 
 - Advance empty regex matches by full Unicode code point in secret obfuscation so surrogate pairs are not split during global scanning ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Honor `mcp.startupTimeoutMs` when connecting client-declared MCP servers in ACP sessions while preserving per-server timeout and connection-abort bounds ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
+- Fall back to `/v1/models` when LiteLLM rich-metadata discovery fails or times out instead of aborting discovery ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Write plugin runtime lockfiles (`veyyon-plugins.lock.json`) to a fresh owner-only (`0600`) file via atomic rename so plugin settings marked `secret` never land in an older, wider-mode inode ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Restrict MCP OAuth discovery to authorization servers advertised by protected-resource metadata, report advertised issuer mismatches, and preserve the protected-resource audience over authorization-server metadata ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Surface active per-scope credential quota blocks (including Antigravity `counter:google` and `counter:claude-gpt` observed 429 holds) in account inventory, account status surfaces, and `veyyon usage` text and JSON output ([Refs #611](https://github.com/Wladefant/veyyon/issues/611)).

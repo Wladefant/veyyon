@@ -262,28 +262,32 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				dbPath,
 			);
 		} else {
-			// Dynamic fetch failed — update cache with a non-authoritative snapshot so
-			// stale state remains visible while retry backoff still applies.
+			// Remote fetch failed. Re-persist any prior catalog as a
+			// non-authoritative snapshot so stale state stays visible while the
+			// retry backoff applies. When there is no prior cache and nothing to
+			// preserve (a discovery-only provider on its first failed fetch), leave
+			// the row absent rather than writing an empty snapshot: an empty
+			// non-authoritative row reads back as a fresh catalog and suppresses
+			// refetch for NON_AUTHORITATIVE_RETRY_MS, hiding every discovery-only
+			// model until it ages out. Writing nothing lets the next launch retry
+			// immediately (Refs #107).
 			const latestCache = readModelCache<TApi>(cacheProviderId, ttlMs, now, dbPath);
-			writeModelCache(
-				cacheProviderId,
-				now(),
-				collapseBuiltModelVariants(
-					mergeDynamicModels(
-						mergeDynamicModels(staticModels, modelsDevModels, fetchedModelsDevModels?.explicitKindModels),
-						prepareCacheModelsForStaticMismatch(
-							normalizeModelList<TApi>(latestCache?.models ?? cache?.models ?? []).models,
-							staticModels,
-							cacheFingerprintMatches,
-							options.dropCachedModelIdsOnStaticMismatch,
-						),
+			const fallbackSnapshotModels = collapseBuiltModelVariants(
+				mergeDynamicModels(
+					mergeDynamicModels(staticModels, modelsDevModels, fetchedModelsDevModels?.explicitKindModels),
+					prepareCacheModelsForStaticMismatch(
+						normalizeModelList<TApi>(latestCache?.models ?? cache?.models ?? []).models,
+						staticModels,
+						cacheFingerprintMatches,
+						options.dropCachedModelIdsOnStaticMismatch,
 					),
 				),
-				false,
-				staticFingerprint,
-				dbPath,
-				{ skipUnchanged: options.failureRestartsBackoff === false },
 			);
+			if (fallbackSnapshotModels.length > 0 || latestCache !== null || cache !== null) {
+				writeModelCache(cacheProviderId, now(), fallbackSnapshotModels, false, staticFingerprint, dbPath, {
+					skipUnchanged: options.failureRestartsBackoff === false,
+				});
+			}
 		}
 	}
 	return {
