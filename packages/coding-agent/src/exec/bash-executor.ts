@@ -663,7 +663,11 @@ async function runBash(
 	const reportDeadline = options?.reportWatchdogDeadline;
 	if (stop.deadlineAtMs !== undefined) reportDeadline?.(stop.deadlineAtMs + BASH_TIMEOUT_CLEANUP_MS);
 	const probe = reportDeadline && stop.deadlineAtMs === undefined ? liveProcessProbe(lease.shell) : undefined;
-	const watchdogId = probe ? (nextWatchdogId = (nextWatchdogId + 1) >>> 0) : undefined;
+	let watchdogId: number | undefined;
+	if (probe) {
+		nextWatchdogId = (nextWatchdogId + 1) >>> 0;
+		watchdogId = nextWatchdogId;
+	}
 	let livenessTimer: NodeJS.Timeout | undefined;
 	let acceptingChunks = true;
 	let acceptedOutput = false;

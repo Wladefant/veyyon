@@ -44,6 +44,7 @@ import { type EvalBackendsAllowance, resolveEvalBackends } from "./eval-backends
 import { EVAL_DISPLAY_VERSION, formatDisplayJson } from "./eval-display";
 import { evalToolView } from "./eval-view";
 import { evalBackendLoaders } from "./manifest";
+
 export { formatDisplayJsonForText } from "./eval-display";
 
 /** Language tokens the eval tool accepts, in stable display order. */
@@ -170,7 +171,6 @@ export type EvalToolResult = {
 };
 
 export type EvalProxyExecutor = (params: EvalToolParams, signal?: AbortSignal) => Promise<EvalToolResult>;
-
 
 export interface EvalToolDescriptionOptions {
 	py?: boolean;
@@ -684,7 +684,8 @@ export class EvalTool implements AgentTool<typeof evalSchema.value, EvalToolDeta
 						: new IdleTimeout(
 								idleTimeoutMs,
 								reportDeadline
-									? deadline => reportDeadline(deadline === undefined ? undefined : deadline + EVAL_TIMEOUT_CLEANUP_MS)
+									? deadline =>
+											reportDeadline(deadline === undefined ? undefined : deadline + EVAL_TIMEOUT_CLEANUP_MS)
 									: undefined,
 							);
 				const combinedSignal =

@@ -18,7 +18,7 @@ import type { Model } from "@veyyon/ai";
 import * as AIError from "@veyyon/ai/error";
 import { createMockModel } from "@veyyon/ai/providers/mock";
 import { AssistantMessageEventStream } from "@veyyon/ai/utils/event-stream";
-import { createAssistantMessage, createUserMessage, identityConverter } from "./helpers";
+import { createAssistantMessage, createUserMessage, identityConverter, requireBundledModel } from "./helpers";
 
 interface Settled {
 	agent: Agent;
@@ -45,10 +45,10 @@ function expectOneErrorMessage({ agent, ends }: Settled, stopReason: "error" | "
 
 async function expireCodexOpen<T>(
 	budgetMs: number,
-	run: (model: Model<"openai-codex-responses">, streamFn: StreamFn) => Promise<T>,
+	run: (model: Model, streamFn: StreamFn) => Promise<T>,
 ): Promise<T | undefined> {
 	const mock = createMockModel({ handler: { content: ["late response"] } });
-	const model = { ...mock.model, api: "openai-codex-responses" as const };
+	const model = requireBundledModel("openai-codex", "gpt-5.1-codex");
 	const opened = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	let requestSignal: AbortSignal | undefined;
@@ -102,16 +102,19 @@ describe("a run the loop throws out of ends with one error message", () => {
 				streamFn,
 			)
 				.result()
-				.then(() => undefined, (error: unknown) => error),
+				.then(
+					() => undefined,
+					(error: unknown) => error,
+				),
 		);
 		expect(error).toBeInstanceOf(AIError.StreamTimeoutError);
 	});
 
 	it("emits one retryable assistant error when the Codex request does not open", async () => {
 		const budgetMs = 50;
-		const previousBudget = Bun.env.VEYYON_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS;
+		const previousBudget = process.env.VEYYON_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS;
 		const mock = createMockModel({ handler: { content: ["late response"] } });
-		const model = { ...mock.model, api: "openai-codex-responses" as const };
+		const model = requireBundledModel("openai-codex", "gpt-5.1-codex");
 		const release = Promise.withResolvers<void>();
 		let requestSignal: AbortSignal | undefined;
 		let attempts = 0;
@@ -124,14 +127,16 @@ describe("a run the loop throws out of ends with one error message", () => {
 				return mock.stream(mock.model, context);
 			},
 		});
-		let guard: ReturnType<typeof setTimeout> | undefined;
-		Bun.env.VEYYON_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS = String(budgetMs);
+		let guard: NodeJS.Timeout | undefined;
+		process.env.VEYYON_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS = String(budgetMs);
 		try {
 			// Agent yields to its listeners before it opens the stream.
-			const deadline = new Promise<never>((_, reject) => {
-				guard = setTimeout(() => reject(new Error("Agent did not settle after the Codex open deadline")), 2_000);
-			});
-			const result = await Promise.race([settle(agent), deadline]);
+			const deadline = Promise.withResolvers<never>();
+			guard = setTimeout(
+				() => deadline.reject(new Error("Agent did not settle after the Codex open deadline")),
+				2_000,
+			);
+			const result = await Promise.race([settle(agent), deadline.promise]);
 			expect(requestSignal?.aborted).toBe(true);
 			expect(attempts).toBe(1);
 			expectOneErrorMessage(result, "error", `OpenAI Codex timed out after ${budgetMs} ms opening the stream`);
@@ -143,9 +148,9 @@ describe("a run the loop throws out of ends with one error message", () => {
 		} finally {
 			clearTimeout(guard);
 			if (previousBudget === undefined) {
-				delete Bun.env.VEYYON_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS;
+				delete process.env.VEYYON_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS;
 			} else {
-				Bun.env.VEYYON_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS = previousBudget;
+				process.env.VEYYON_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS = previousBudget;
 			}
 			agent.abort("Codex fixture cleanup");
 			release.resolve();

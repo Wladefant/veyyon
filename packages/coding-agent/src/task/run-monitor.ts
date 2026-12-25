@@ -444,7 +444,8 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 			}
 			earliest = earliest === undefined ? deadline : Math.min(earliest, deadline);
 		}
-		progress.currentToolDeadlineMs = earliest === undefined ? undefined : Math.min(earliest, UNBOUNDED_WAIT_DEADLINE_MS);
+		progress.currentToolDeadlineMs =
+			earliest === undefined ? undefined : Math.min(earliest, UNBOUNDED_WAIT_DEADLINE_MS);
 	};
 	// Per `task` call, each running child's own bounded-wait deadline (undefined when it is not in one).
 	const childWaits = new Map<string, Map<string, number | undefined>>();

@@ -270,9 +270,13 @@ describe("run monitor phase supervision", () => {
 		const timeoutMs = 20 * 60_000;
 		const settings = Settings.isolated({ "irc.timeoutMs": timeoutMs + 60_000 });
 		const { monitor, emit } = createMonitor({ settings });
-		emit(event("tool_execution_start", {
-			toolName: "irc", toolCallId: "irc-1", args: { op, await: op === "send", timeoutMs },
-		}));
+		emit(
+			event("tool_execution_start", {
+				toolName: "irc",
+				toolCallId: "irc-1",
+				args: { op, await: op === "send", timeoutMs },
+			}),
+		);
 		vi.advanceTimersByTime(timeoutMs - 1);
 		expect(monitor.abortKind()).toBeUndefined();
 		emit(event("tool_execution_end", { toolName: "irc", toolCallId: "irc-1" }));
@@ -297,9 +301,13 @@ describe("run monitor phase supervision", () => {
 		const configuredMs = 20 * 60_000;
 		const settings = Settings.isolated({ "irc.timeoutMs": configuredMs });
 		const { monitor, emit } = createMonitor({ settings });
-		emit(event("tool_execution_start", {
-			toolName: "irc", toolCallId: "irc-1", args: { op: "wait", timeoutMs: requestedMs },
-		}));
+		emit(
+			event("tool_execution_start", {
+				toolName: "irc",
+				toolCallId: "irc-1",
+				args: { op: "wait", timeoutMs: requestedMs },
+			}),
+		);
 		vi.advanceTimersByTime(configuredMs + WATCHDOG_TRANSPORT_SLACK_MS - 1);
 		expect(monitor.abortKind()).toBeUndefined();
 		vi.advanceTimersByTime(1);
@@ -309,9 +317,13 @@ describe("run monitor phase supervision", () => {
 	it("does not grant a deadline extension without configured settings", () => {
 		vi.useFakeTimers();
 		const { monitor, emit } = createMonitor();
-		emit(event("tool_execution_start", {
-			toolName: "irc", toolCallId: "irc-1", args: { op: "wait", timeoutMs: 0 },
-		}));
+		emit(
+			event("tool_execution_start", {
+				toolName: "irc",
+				toolCallId: "irc-1",
+				args: { op: "wait", timeoutMs: 0 },
+			}),
+		);
 		vi.advanceTimersByTime(PHASE_WATCHDOG_LIMITS_MS["tool-running"]);
 		expect(monitor.abortKind()).toBe("stalled");
 	});
@@ -321,9 +333,13 @@ describe("run monitor phase supervision", () => {
 		const maxRuntimeMs = 20 * 60_000;
 		const settings = Settings.isolated({ "irc.timeoutMs": 0 });
 		const { monitor, emit } = createMonitor({ maxRuntimeMs, settings });
-		emit(event("tool_execution_start", {
-			toolName: "irc", toolCallId: "irc-1", args: { op: "wait", timeoutMs: 0 },
-		}));
+		emit(
+			event("tool_execution_start", {
+				toolName: "irc",
+				toolCallId: "irc-1",
+				args: { op: "wait", timeoutMs: 0 },
+			}),
+		);
 		vi.advanceTimersByTime(maxRuntimeMs - 1);
 		expect(monitor.abortKind()).toBeUndefined();
 		vi.advanceTimersByTime(1);
@@ -334,9 +350,13 @@ describe("run monitor phase supervision", () => {
 		vi.useFakeTimers();
 		const settings = Settings.isolated({ "irc.timeoutMs": 0 });
 		const { monitor, emit } = createMonitor({ settings });
-		emit(event("tool_execution_start", {
-			toolName: "irc", toolCallId: "irc-1", args: { op: "wait", timeoutMs: 0 },
-		}));
+		emit(
+			event("tool_execution_start", {
+				toolName: "irc",
+				toolCallId: "irc-1",
+				args: { op: "wait", timeoutMs: 0 },
+			}),
+		);
 		emit(event("tool_execution_start", { toolName: "read", toolCallId: "read-1", args: { path: "file.ts" } }));
 		vi.advanceTimersByTime(PHASE_WATCHDOG_LIMITS_MS["tool-running"]);
 		expect(monitor.abortKind()).toBe("stalled");
@@ -416,70 +436,78 @@ describe("run monitor phase supervision", () => {
 
 	const quietForeground = "/usr/bin/head -c 1 ./foreground > /dev/null";
 
-	it.skipIf(process.platform !== "linux")("tracks only the foreground child of the matching native shell run", async () => {
-		const shell = new Shell();
-		if (!("hasLiveRunProcess" in shell) || typeof shell.hasLiveRunProcess !== "function") {
-			throw new Error("Missing candidate native shell liveness probe");
-		}
-		const isLive = shell.hasLiveRunProcess.bind(shell);
-		const watchdogId = 41;
-		await using dir = await TempDir.create();
-		await using background = await openQuietProcessGate(dir.join("background"));
-		await using foreground = await openQuietProcessGate(dir.join("foreground"));
-		const options = {
-			command: `/usr/bin/head -c 1 ./background > /dev/null & ${quietForeground}; wait`,
-			cwd: dir.path(),
-			timeoutMs: 8_000,
-			watchdogId,
-		};
-		let settled = false;
-		const run = shell.run(options).finally(() => {
-			settled = true;
-		});
-		void run.catch(() => undefined);
-		try {
-			await waitForNativeProcess(() => isLive(watchdogId), "the quiet foreground child was not observed");
-			expect(isLive(watchdogId + 1)).toBe(false);
-			await foreground.write("x");
-			await waitForNativeProcess(() => !isLive(watchdogId), "the background child kept the watchdog protected");
-			expect(settled).toBe(false); // The background job still holds `wait`.
-			await background.write("x");
-			expect((await run).exitCode).toBe(0);
-		} finally {
-			if (!settled) await shell.abort();
-			await run.catch(() => undefined);
-		}
-		expect(isLive(watchdogId)).toBe(false);
-	}, 10_000);
+	it.skipIf(process.platform !== "linux")(
+		"tracks only the foreground child of the matching native shell run",
+		async () => {
+			const shell = new Shell();
+			if (!("hasLiveRunProcess" in shell) || typeof shell.hasLiveRunProcess !== "function") {
+				throw new Error("Missing candidate native shell liveness probe");
+			}
+			const isLive = shell.hasLiveRunProcess.bind(shell);
+			const watchdogId = 41;
+			await using dir = await TempDir.create();
+			await using background = await openQuietProcessGate(dir.join("background"));
+			await using foreground = await openQuietProcessGate(dir.join("foreground"));
+			const options = {
+				command: `/usr/bin/head -c 1 ./background > /dev/null & ${quietForeground}; wait`,
+				cwd: dir.path(),
+				timeoutMs: 8_000,
+				watchdogId,
+			};
+			let settled = false;
+			const run = shell.run(options).finally(() => {
+				settled = true;
+			});
+			void run.catch(() => undefined);
+			try {
+				await waitForNativeProcess(() => isLive(watchdogId), "the quiet foreground child was not observed");
+				expect(isLive(watchdogId + 1)).toBe(false);
+				await foreground.write("x");
+				await waitForNativeProcess(() => !isLive(watchdogId), "the background child kept the watchdog protected");
+				expect(settled).toBe(false); // The background job still holds `wait`.
+				await background.write("x");
+				expect((await run).exitCode).toBe(0);
+			} finally {
+				if (!settled) await shell.abort();
+				await run.catch(() => undefined);
+			}
+			expect(isLive(watchdogId)).toBe(false);
+		},
+		10_000,
+	);
 
-	it.skipIf(process.platform !== "linux")("reports and clears liveness for a quiet timeout-disabled Bash command", async () => {
-		await using dir = await TempDir.create();
-		await using foreground = await openQuietProcessGate(dir.join("foreground"));
-		const deadlines: Array<number | undefined> = [];
-		const observedLive = Promise.withResolvers<void>();
-		const stop = new AbortController();
-		const run = executeBash(quietForeground, {
-			cwd: dir.path(),
-			timeout: 0,
-			signal: AbortSignal.any([stop.signal, AbortSignal.timeout(8_000)]),
-			sessionKey: "phase-test:async:quiet-native",
-			reportWatchdogDeadline(deadline) {
-				deadlines.push(deadline);
-				if (deadline === Infinity) observedLive.resolve();
-				return true;
-			},
-		});
-		try {
-			const live = await Promise.race([observedLive.promise.then(() => true), run.then(() => false)]);
-			expect(live).toBe(true);
-			await foreground.write("x");
-			expect((await run).exitCode).toBe(0);
-			expect(deadlines.at(-1)).toBeUndefined();
-		} finally {
-			stop.abort();
-			await run.catch(() => undefined);
-		}
-	}, 10_000);
+	it.skipIf(process.platform !== "linux")(
+		"reports and clears liveness for a quiet timeout-disabled Bash command",
+		async () => {
+			await using dir = await TempDir.create();
+			await using foreground = await openQuietProcessGate(dir.join("foreground"));
+			const deadlines: Array<number | undefined> = [];
+			const observedLive = Promise.withResolvers<void>();
+			const stop = new AbortController();
+			const run = executeBash(quietForeground, {
+				cwd: dir.path(),
+				timeout: 0,
+				signal: AbortSignal.any([stop.signal, AbortSignal.timeout(8_000)]),
+				sessionKey: "phase-test:async:quiet-native",
+				reportWatchdogDeadline(deadline) {
+					deadlines.push(deadline);
+					if (deadline === Infinity) observedLive.resolve();
+					return true;
+				},
+			});
+			try {
+				const live = await Promise.race([observedLive.promise.then(() => true), run.then(() => false)]);
+				expect(live).toBe(true);
+				await foreground.write("x");
+				expect((await run).exitCode).toBe(0);
+				expect(deadlines.at(-1)).toBeUndefined();
+			} finally {
+				stop.abort();
+				await run.catch(() => undefined);
+			}
+		},
+		10_000,
+	);
 
 	it("does not charge an inline spawn queue wait to the child no-progress window", () => {
 		vi.useFakeTimers();
@@ -571,7 +599,9 @@ describe("run monitor phase supervision", () => {
 		const waitMs = 40 * 60_000;
 		const { monitor, emit } = createMonitor();
 		emit(event("tool_execution_start", { toolName: "task", toolCallId: "child-1", args: { task: "review" } }));
-		emit(taskChildUpdate("child-1", [{ id: "lane-1", status: "running", currentToolDeadlineMs: Date.now() + waitMs }]));
+		emit(
+			taskChildUpdate("child-1", [{ id: "lane-1", status: "running", currentToolDeadlineMs: Date.now() + waitMs }]),
+		);
 		vi.advanceTimersByTime(waitMs + WATCHDOG_TRANSPORT_SLACK_MS - 1);
 		expect(monitor.abortKind()).toBeUndefined();
 		vi.advanceTimersByTime(1);
@@ -585,9 +615,13 @@ describe("run monitor phase supervision", () => {
 		const toolCallId = "child";
 		const limit = PHASE_WATCHDOG_LIMITS_MS["waiting-child"];
 		emit(event("tool_execution_start", { toolName: "task", toolCallId }));
-		emit(taskChildUpdate(toolCallId, [
-			{ id: "lane", status: "running", currentToolDeadlineMs: Number.MAX_SAFE_INTEGER },
-		], false));
+		emit(
+			taskChildUpdate(
+				toolCallId,
+				[{ id: "lane", status: "running", currentToolDeadlineMs: Number.MAX_SAFE_INTEGER }],
+				false,
+			),
+		);
 		vi.advanceTimersByTime(limit + 1);
 		expect(monitor.abortKind()).toBeUndefined();
 		emit(taskChildUpdate(toolCallId, [{ id: "lane", status: "running" }], false));
@@ -601,7 +635,11 @@ describe("run monitor phase supervision", () => {
 		vi.useFakeTimers();
 		const { monitor, emit } = createMonitor();
 		emit(event("tool_execution_start", { toolName: "task", toolCallId: "child-1", args: { task: "review" } }));
-		emit(taskChildUpdate("child-1", [{ id: "lane-1", status: "running", currentToolDeadlineMs: Date.now() + 40 * 60_000 }]));
+		emit(
+			taskChildUpdate("child-1", [
+				{ id: "lane-1", status: "running", currentToolDeadlineMs: Date.now() + 40 * 60_000 },
+			]),
+		);
 		emit(event("tool_execution_start", { toolName: "read", toolCallId: "read-1", args: { path: "file.ts" } }));
 		vi.advanceTimersByTime(PHASE_WATCHDOG_LIMITS_MS["waiting-child"] - 1);
 		expect(monitor.abortKind()).toBeUndefined();
@@ -615,7 +653,11 @@ describe("run monitor phase supervision", () => {
 		const maxRuntimeMs = 2 * 60 * 60_000;
 		const { monitor, emit } = createMonitor({ maxRuntimeMs });
 		emit(event("tool_execution_start", { toolName: "task", toolCallId: "child-1", args: { task: "review" } }));
-		emit(taskChildUpdate("child-1", [{ id: "lane-1", status: "running", currentToolDeadlineMs: Number.MAX_SAFE_INTEGER }]));
+		emit(
+			taskChildUpdate("child-1", [
+				{ id: "lane-1", status: "running", currentToolDeadlineMs: Number.MAX_SAFE_INTEGER },
+			]),
+		);
 		vi.advanceTimersByTime(maxRuntimeMs - 1);
 		expect(monitor.abortKind()).toBeUndefined();
 		vi.advanceTimersByTime(1);
@@ -627,7 +669,11 @@ describe("run monitor phase supervision", () => {
 		vi.useFakeTimers();
 		const { monitor, emit } = createMonitor();
 		emit(event("tool_execution_start", { toolName: "task", toolCallId: "child-1", args: { task: "review" } }));
-		emit(taskChildUpdate("child-1", [{ id: "lane-1", status: "running", currentToolDeadlineMs: Date.now() + 10 * 60_000 }]));
+		emit(
+			taskChildUpdate("child-1", [
+				{ id: "lane-1", status: "running", currentToolDeadlineMs: Date.now() + 10 * 60_000 },
+			]),
+		);
 		vi.advanceTimersByTime(10 * 60_000);
 		emit(taskChildUpdate("child-1", [{ id: "lane-1", status: "completed" }]));
 		emit(event("tool_execution_end", { toolName: "task", toolCallId: "child-1" }));
@@ -642,7 +688,11 @@ describe("run monitor phase supervision", () => {
 		vi.useFakeTimers();
 		const { monitor, emit } = createMonitor();
 		emit(event("tool_execution_start", { toolName: "task", toolCallId: "child-1", args: { task: "review" } }));
-		emit(taskChildUpdate("child-1", [{ id: "lane-1", status: "running", currentToolDeadlineMs: Date.now() + 40 * 60_000 }]));
+		emit(
+			taskChildUpdate("child-1", [
+				{ id: "lane-1", status: "running", currentToolDeadlineMs: Date.now() + 40 * 60_000 },
+			]),
+		);
 		vi.advanceTimersByTime(60_000);
 		emit(taskChildUpdate("child-1", []));
 		vi.advanceTimersByTime(PHASE_WATCHDOG_LIMITS_MS["waiting-child"] - 1);

@@ -2792,7 +2792,7 @@ class ToolBatch {
 					args.execution,
 					record.signal,
 					partialResult => this.#pushUpdate(record, args.display, partialResult),
-					{ ...toolContext, reportWatchdogDeadline },
+					toolContext ? { ...toolContext, reportWatchdogDeadline } : undefined,
 				);
 			} finally {
 				reportWatchdogDeadline(undefined);
