@@ -130,8 +130,10 @@ import { sideChannelPrompts } from "../prompts/side-channel/rows";
 import { steeringPrompts } from "../prompts/steering/rows";
 import { turnControlPrompts } from "../prompts/turn-control/rows";
 import { AgentRegistry } from "../registry/agent-registry";
+import { hasSuccessorClaim, hasSuccessorClaimInDir } from "../registry/successor-claim";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { isLivePromptGate } from "../system-prompt-builder/gate-registry";
+import { extractDispatchReceipts, findMatchingDispatchReceipt } from "../task/continuity-receipts";
 import {
 	HELPER_IDS,
 	type HelperId,
@@ -626,6 +628,7 @@ export class AgentSession {
 			this.#resetAllAdvisorRuntimes();
 			this.#todo.syncFromBranch();
 			this.#preludes.restateSessionState();
+			this.#preludes.restateLaneContinuity();
 		},
 		closeCodexProviderSessionsForHistoryRewrite: () => this.#providerSessions.closeCodexForHistoryRewrite(this.model),
 		whileDisconnectedFromAgent: run => this.#whileDisconnectedFromAgent(run),
@@ -1316,6 +1319,21 @@ export class AgentSession {
 		this.sessionManager = config.sessionManager;
 		this.settings = config.settings;
 		this.#config = config;
+		const previousBeforeToolCall = this.agent.beforeToolCall;
+		this.agent.beforeToolCall = async (context, signal) => {
+			const duplicate = findMatchingDispatchReceipt(
+				extractDispatchReceipts(this.sessionManager.getEntries(), this.#config.agentId),
+				context.toolCall.name,
+				context.args,
+			);
+			if (duplicate) {
+				return {
+					block: true,
+					reason: `Duplicate external dispatch blocked: action already completed with receipt "${duplicate.receipt}" (toolCallId=${duplicate.toolCallId}). Reuse the recorded receipt instead of repeating the dispatch.`,
+				};
+			}
+			return previousBeforeToolCall?.(context, signal);
+		};
 		this.#holdIrcUntilFirstPrompt = config.holdIrcUntilFirstPrompt === true;
 		// Power assertions are taken per turn; nothing acquired here.
 		this.#inFlight = new TurnsInFlight(this.settings);
@@ -1960,6 +1978,7 @@ export class AgentSession {
 		this.#preludes = new TurnPreludes({
 			settings: this.settings,
 			sessionStore: this.sessionManager,
+			agentId: this.#config.agentId,
 			todo: this.#todo,
 			isSubagent: this.#config.agentKind === "sub",
 			messages: () => this.agent.state.messages,
@@ -5557,6 +5576,14 @@ export class AgentSession {
 		}
 	}
 
+	#isStaleChildCompletionSender(senderId: string): boolean {
+		const senderRef = AgentRegistry.global().get(senderId);
+		if (senderRef?.status === "aborted") return true;
+		if (hasSuccessorClaim(senderRef?.sessionFile, senderId)) return true;
+		if (hasSuccessorClaimInDir(this.sessionManager.getArtifactsDir(), senderId)) return true;
+		return false;
+	}
+
 	/**
 	 * Deliver an IRC message through the session's verified frame, durable inbox, and phase owner.
 	 */
@@ -5565,6 +5592,11 @@ export class AgentSession {
 			throw new Error("Recipient session is disposed.");
 		}
 		if (this.#turnsFencedForCancellation) throw new Error("Recipient session cancellation requested.");
+		if (msg.completion && this.#isStaleChildCompletionSender(msg.from)) {
+			throw new Error(
+				`Stale child "${msg.from}" was aborted or superseded by a successor claim and cannot restore publication ownership.`,
+			);
+		}
 		if (!this.#ircContinuations) {
 			this.#ircContinuations = new IrcContinuationOutbox(this.sessionManager);
 		}
@@ -5773,6 +5805,13 @@ export class AgentSession {
 		const outbox = this.#ircContinuations;
 		await outbox.flush(async completion => {
 			const registry = AgentRegistry.global();
+			const selfRef = registry.get(completion.agentId);
+			if (
+				selfRef?.status === "aborted" ||
+				hasSuccessorClaim(this.sessionManager.getSessionFile(), completion.agentId)
+			) {
+				return false;
+			}
 			const context = registry.actorContext(completion.agentId);
 			// Pin before sending: a failed/absent acknowledgement cannot prove the
 			// recipient did not persist its receipt. Never fail over an attempted send.
@@ -5820,10 +5859,17 @@ export class AgentSession {
 			const id = Reflect.get(message.details ?? {}, "completionId");
 			if (typeof id === "string") consumedInContext.add(id);
 		}
-		const pendingCompletion = outbox.pendingReceivedCompletions(consumedInContext)[0];
-		if (pendingCompletion?.role === "custom") {
+		for (const pendingCompletion of outbox.pendingReceivedCompletions(consumedInContext)) {
+			if (pendingCompletion.role !== "custom") continue;
 			const from = Reflect.get(pendingCompletion.details ?? {}, "from");
+			const completionId = Reflect.get(pendingCompletion.details ?? {}, "completionId");
 			const selfId = this.#config.agentId;
+			if (typeof from === "string" && this.#isStaleChildCompletionSender(from)) {
+				if (typeof completionId === "string") {
+					this.sessionManager.appendCustomEntry("irc:completion-consumed", completionId);
+				}
+				continue;
+			}
 			if (
 				selfId &&
 				typeof from === "string" &&

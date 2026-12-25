@@ -20,6 +20,7 @@ import { errorMessage, logger, Snowflake } from "@veyyon/utils";
 import { settingsOrNull } from "../config/settings-instance";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentActorContext, type AgentKind, AgentRegistry } from "../registry/agent-registry";
+import { hasSuccessorClaim } from "../registry/successor-claim";
 import type { CustomMessage } from "../session/messages";
 
 export interface IrcMessage {
@@ -613,6 +614,19 @@ export class IrcBus {
 				route: "refused",
 				revived: false,
 			};
+		}
+		if (message.completion) {
+			const senderRef = this.#registry.get(message.from);
+			if (senderRef?.status === "aborted" || hasSuccessorClaim(senderRef?.sessionFile, message.from)) {
+				return {
+					to: message.to,
+					outcome: "failed",
+					error: `Stale child "${message.from}" was aborted or superseded by a successor claim and cannot publish completion "${message.completion.phaseId}".`,
+					recipientClass: ref.kind,
+					route: "refused",
+					revived: false,
+				};
+			}
 		}
 		// Advisor refs are observability-only transcripts, never messageable peers.
 		if (ref.kind === "advisor") {

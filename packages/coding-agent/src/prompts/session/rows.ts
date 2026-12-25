@@ -23,6 +23,7 @@ import { definePromptRows, type PromptEntry } from "@veyyon/utils/prompt-registr
 import sessionCodeReviewReminder from "./code-review-reminder.md" with { type: "text" };
 import sessionContextFileAuthority from "./context-file-authority.md" with { type: "text" };
 import sessionCustomSystemPrompt from "./custom-system-prompt.md" with { type: "text" };
+import sessionLaneContinuityState from "./lane-continuity-state.md" with { type: "text" };
 import sessionPersonalitiesDefault from "./personalities/default.md" with { type: "text" };
 import sessionPersonalitiesFriendly from "./personalities/friendly.md" with { type: "text" };
 import sessionPersonalitiesPragmatic from "./personalities/pragmatic.md" with { type: "text" };
@@ -48,6 +49,11 @@ export const sessionPrompts = definePromptRows({
 	"session/custom-system-prompt": {
 		text: sessionCustomSystemPrompt,
 		purpose: "assembles an operator-supplied system prompt with its context files",
+	},
+	"session/lane-continuity-state": {
+		text: sessionLaneContinuityState,
+		purpose:
+			"restates completed external-action receipts and the latest verified-parent amendment when compaction drops them",
 	},
 	"session/personalities/default": {
 		text: sessionPersonalitiesDefault,

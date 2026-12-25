@@ -81,6 +81,7 @@ import {
 	resolveAgentMaxNestedSpawnDepth,
 	resolveAgentPruneBudget,
 } from "./agent-settings";
+import { DISPATCH_RECEIPT_ENTRY_TYPE, type DispatchReceipt } from "./continuity-receipts";
 import { type AutoloadSkillPlan, settleAutoloadSkills } from "./inherited-collections";
 import { reserveNativeLane } from "./native-lane-capacity";
 import { openNativeTranscript, readNativeReviveInit } from "./native-transcript";
@@ -302,6 +303,8 @@ export interface ExecutorOptions {
 	parentToolCallId?: string;
 	/** Root-only startup gate, after reserving a fresh transcript and before constructing the child. */
 	beforeChildStart?: (childSessionId: string, sessionFile: string) => Promise<void>;
+	/** Completed dispatch receipts inherited from a claimed predecessor checkpoint. */
+	inheritedDispatchReceipts?: DispatchReceipt[];
 	/** Synchronous observation only; must not hold up readiness or grant publication. */
 	onStartupPhase?: (phase: TaskStartupPhase) => void;
 	/**
@@ -2428,6 +2431,11 @@ async function startChildSession(
 		maxNestedSpawnDepth: ctx.maxNestedSpawnDepth,
 		outputSchema: options.outputSchema,
 	});
+	if (options.inheritedDispatchReceipts?.length) {
+		for (const receipt of options.inheritedDispatchReceipts) {
+			session.sessionManager.appendCustomEntry(DISPATCH_RECEIPT_ENTRY_TYPE, receipt);
+		}
+	}
 	const abortSignal = monitor.abortSignal;
 	abortSignal.addEventListener(
 		"abort",

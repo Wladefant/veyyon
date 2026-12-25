@@ -20,11 +20,17 @@ import type { Settings } from "../../config/settings";
 import { sessionPrompts } from "../../prompts/session/rows";
 import { turnControlPrompts } from "../../prompts/turn-control/rows";
 import { enabledAgentNames, resolveDelegation } from "../../task/agent-settings";
+import {
+	extractDispatchReceipts,
+	extractParentAmendments,
+	hasDispatchReceiptInMessages,
+	hasParentAmendmentInMessages,
+} from "../../task/continuity-receipts";
 import { TOOL } from "../../tools/core/builtin-names";
 import { shortenPath } from "../../tools/core/render-utils";
 import { normalizePromptPath } from "../../utils/prompt-path";
 import type { CustomMessage } from "../messages";
-import { SESSION_STATE_MESSAGE_TYPE } from "../nudges";
+import { LANE_CONTINUITY_STATE_MESSAGE_TYPE, SESSION_STATE_MESSAGE_TYPE } from "../nudges";
 import { lastDeliveredBlock } from "./memory-context";
 import type { TodoRuntime } from "./todo-runtime";
 
@@ -35,8 +41,10 @@ export interface TurnPreludesHost {
 	 * agent table from it; the delegate reminder also reads `agent.batch`.
 	 */
 	readonly settings: Settings;
-	/** The transcript: its working directory, and the file a restated session-state block is recorded in. */
-	readonly sessionStore: Pick<SessionManager, "getCwd" | "appendCustomMessageEntry">;
+	/** The transcript: its working directory, entries, and the file restated blocks are recorded in. */
+	readonly sessionStore: Pick<SessionManager, "getCwd" | "getEntries" | "appendCustomMessageEntry">;
+	/** Agent ID of this session, when known. */
+	readonly agentId?: string;
 	/** The todo board, whose reminder opens the post-compaction nudges. */
 	readonly todo: Pick<TodoRuntime, "eagerPrelude">;
 	/** Whether this session is a spawned agent rather than the main one. */
@@ -101,6 +109,57 @@ export class TurnPreludes {
 		this.#host.appendMessage(message);
 		this.#host.sessionStore.appendCustomMessageEntry(
 			SESSION_STATE_MESSAGE_TYPE,
+			message.content,
+			false,
+			undefined,
+			"agent",
+		);
+	}
+
+	/**
+	 * Build a compact continuity restatement for completed external-action receipts and
+	 * the latest verified-parent operational amendment that compaction dropped from live context.
+	 */
+	laneContinuityState(): CustomMessage | null {
+		const entries = this.#host.sessionStore.getEntries();
+		const liveMessages = this.#host.messages();
+		const missingReceipts = extractDispatchReceipts(entries, this.#host.agentId).filter(
+			receipt => !hasDispatchReceiptInMessages(liveMessages, receipt),
+		);
+		const latestAmendment = extractParentAmendments(entries).at(-1);
+		const missingAmendment =
+			latestAmendment && !hasParentAmendmentInMessages(liveMessages, latestAmendment) ? latestAmendment : undefined;
+		if (missingReceipts.length === 0 && !missingAmendment) return null;
+		const dispatchReceiptsMarkdown = missingReceipts
+			.map(item => `- [${item.key}] ${item.action} -> ${item.receipt}`)
+			.join("\n");
+		const content = prompt
+			.render(sessionPrompts["session/lane-continuity-state"].text, {
+				dispatchReceiptsMarkdown,
+				parentAmendment: missingAmendment,
+			})
+			.trim();
+		if (content === lastDeliveredBlock(liveMessages, LANE_CONTINUITY_STATE_MESSAGE_TYPE)) return null;
+		return {
+			role: "custom",
+			customType: LANE_CONTINUITY_STATE_MESSAGE_TYPE,
+			content,
+			display: false,
+			attribution: "agent",
+			timestamp: Date.now(),
+		};
+	}
+
+	/**
+	 * Restate dropped external-action receipts and the latest verified-parent amendment after compaction
+	 * so a continued lane does not repeat completed dispatches or revert to an obsolete brief.
+	 */
+	restateLaneContinuity(): void {
+		const message = this.laneContinuityState();
+		if (!message) return;
+		this.#host.appendMessage(message);
+		this.#host.sessionStore.appendCustomMessageEntry(
+			LANE_CONTINUITY_STATE_MESSAGE_TYPE,
 			message.content,
 			false,
 			undefined,

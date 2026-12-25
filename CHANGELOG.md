@@ -6,14 +6,35 @@
 
 ### Added
 
+- Expose an `approval_mode` ACP session config option (`ask`, `ask-command`, `auto`, `yolo`) that applies a session-scoped runtime override to `tools.approvalMode` without persisting to disk ([Refs #1439](https://github.com/Wladefant/veyyon/issues/1439)).
 - Run the official Antigravity CLI with a pinned native profile. Veyyon checks for a fresh account receipt and confirms the model before sending a prompt ([Refs #1421](https://github.com/Wladefant/veyyon/issues/1421)).
 - Opt in to Antigravity task roles that pin one native profile and model and return a background job result ([Refs #1421](https://github.com/Wladefant/veyyon/issues/1421)).
+- Add `ShellRunOptions.watchdogId` and `Shell.hasLiveRunProcess(watchdogId)` to report whether an active shell run owns a live pinned foreground process ([#1415](https://github.com/Wladefant/veyyon/pull/1415)).
+
+### Changed
+
+- Stats sync skips unrelated history when reading new session entries and uses less memory during full imports.
+- Reduced memory use and repeated work when comparing edits and suggesting mistyped settings or commands ([#1441](https://github.com/Wladefant/veyyon/issues/1441)).
 
 ### Fixed
 
+- Preserve completed external dispatch receipts and the latest verified-parent amendment across compaction and successor handoffs, block duplicate external dispatches, and reject stale child completions after abort or successor claim ([Refs #1095](https://github.com/Wladefant/veyyon/issues/1095)).
+- Use the runtime-resolved Codex client version for model registry cache keying and Codex web search requests so GPT-6.3 Astra discovery stays in sync ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
+- Stop reporting an approval prompt nobody answered as "denied by user", and take the prompt down when its turn stops ([Refs superboard#7713](https://github.com/Wladefant/superboard/issues/7713)).
+- Recheck independent work after a pending Telegram decision read instead of stopping on an unchanged todo list ([Refs #1433](https://github.com/Wladefant/veyyon/issues/1433)).
+- Evaluate ACP client permission gate bypass dynamically per tool call so mid-session changes to `tools.approvalMode` or `/yolo` take effect immediately ([Refs #1439](https://github.com/Wladefant/veyyon/issues/1439)).
 - Allow one provider overflow recovery while routine auto-compaction is paused ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).
 - Identify the task request-budget warning as an automated Veyyon notice ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).
+- Fail native Antigravity turns with no usable reply and report the ACP outcome without printing private protocol details ([Refs #1429](https://github.com/Wladefant/veyyon/issues/1429)).
+- Give non-isolated child tasks GitHub App command examples for the repository Git fetches from their working directory ([Refs #883](https://github.com/Wladefant/veyyon/issues/883)).
+- Keep a predecessor with a successor claim out of the parked roster and prevent it from waking without removing its history ([Refs #706](https://github.com/Wladefant/veyyon/issues/706)).
+- Keep lane watchdogs tied to each active tool's owned deadline or pinned foreground process, and hold startup IRC until the child's first prompt is accepted without emitting a false auto-reply notice ([#1415](https://github.com/Wladefant/veyyon/pull/1415)).
+- Keep ignored artifact allocation reservations out of the history directory cache budget, and avoid indexing unrelated tool results for a user-only bounded transcript prefix ([Refs #1121](https://github.com/Wladefant/veyyon/issues/1121)).
+- Report per-tool watchdog deadlines on `AgentToolContext` and cancel stalled OpenAI Codex stream creation when it misses the first-event deadline ([#1415](https://github.com/Wladefant/veyyon/pull/1415)).
+- Send the runtime-resolved Codex client version in OpenAI Codex Responses requests so GPT-6.3 Astra and newer Codex SKUs are not gated behind a stale client version ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
+- Bump the offline Codex client version floor to `0.180.0` and add a runtime `@openai/codex` version resolver so `/codex/models` discovery surfaces GPT-6.3 Astra (`gpt-6.3-astra`) and future SKUs without waiting for a release ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
 - Treat a missing session journal as empty with no malformed launch receipts, matching the other session readers.
+- `closeDb()` now forces immediate SQLite handle teardown so Windows releases `stats.db-wal`/`-shm` locks before test cleanup removes the temp directory (Refs #1450).
 
 ## [1.12.8] - 2026-12-05
 

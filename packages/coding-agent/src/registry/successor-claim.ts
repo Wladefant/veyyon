@@ -9,15 +9,21 @@ export function checkpointPath(directory: string, id: string): string {
 }
 
 /** Exclusive creation reserves the predecessor even if the writer crashed before writing claim contents. */
-export function hasSuccessorClaim(sessionFile: string | null | undefined, id: string): boolean {
-	if (!sessionFile) return false;
-	const claim = `${checkpointPath(path.dirname(sessionFile), id)}.claim`;
+export function hasSuccessorClaimInDir(directory: string | null | undefined, id: string): boolean {
+	if (!directory) return false;
+	const claim = `${checkpointPath(directory, id)}.claim`;
 	try {
 		return lstatSync(claim, { throwIfNoEntry: false }) !== undefined;
 	} catch (error) {
 		logger.warn("Cannot rule out a successor claim", { id, error: errorMessage(error) });
 		return true;
 	}
+}
+
+/** Exclusive creation reserves the predecessor even if the writer crashed before writing claim contents. */
+export function hasSuccessorClaim(sessionFile: string | null | undefined, id: string): boolean {
+	if (!sessionFile) return false;
+	return hasSuccessorClaimInDir(path.dirname(sessionFile), id);
 }
 
 export function assertUnclaimed(sessionFile: string | null | undefined, id: string): void {
