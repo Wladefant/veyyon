@@ -509,6 +509,7 @@ export const repoScriptTests = [
 	"scripts/barrel-files-are-imported.test.ts",
 	"scripts/class-privacy-is-the-hash.test.ts",
 	"scripts/a-test-reads-a-module-through-its-graph-not-its-bytes.test.ts",
+	"scripts/host-http-boundaries-trace-every-request-at-its-definition.test.ts",
 	"scripts/handbook-built-pages-contain-source-contracts.test.ts",
 	"scripts/prompt-formatter-checks-current-tree.test.ts",
 	"scripts/workspace-layout.test.ts",

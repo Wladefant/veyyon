@@ -234,6 +234,9 @@
       },
       "devDependencies": {
         "@bufbuild/protoc-gen-es": "catalog:",
+        "@opentelemetry/api": "catalog:",
+        "@opentelemetry/context-async-hooks": "catalog:",
+        "@opentelemetry/sdk-trace-base": "catalog:",
         "@types/bun": "catalog:",
         "fast-check": "catalog:",
       },
@@ -350,6 +353,7 @@
       "name": "@veyyon/utils",
       "version": "1.12.8",
       "dependencies": {
+        "@opentelemetry/api": "catalog:",
         "@veyyon/host": "workspace:*",
         "@veyyon/natives": "workspace:*",
         "handlebars": "catalog:",
@@ -358,6 +362,8 @@
         "yaml": "catalog:",
       },
       "devDependencies": {
+        "@opentelemetry/context-async-hooks": "catalog:",
+        "@opentelemetry/sdk-trace-base": "catalog:",
         "@types/bun": "catalog:",
         "@types/turndown": "catalog:",
         "fast-check": "catalog:",

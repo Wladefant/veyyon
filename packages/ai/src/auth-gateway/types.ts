@@ -1,4 +1,5 @@
 import type { Effort } from "@veyyon/catalog/effort";
+import type { HostTelemetryOptions } from "@veyyon/utils/request-telemetry";
 import type {
 	AssistantMessage,
 	AssistantMessageEventStream,
@@ -149,6 +150,8 @@ export interface AuthGatewayServerOptions {
 	resolveBearerTokens?: () => readonly string[] | Promise<readonly string[]>;
 	/** Version surfaced on `/healthz`. */
 	version?: string;
+	/** Optional host request tracing and wide-event configuration. */
+	telemetry?: HostTelemetryOptions;
 }
 
 export interface AuthGatewayServerHandle {

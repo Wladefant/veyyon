@@ -1,4 +1,5 @@
 import { postmortem } from "@veyyon/utils";
+import { recordRequestContext, traceHttpRequest } from "@veyyon/utils/request-telemetry";
 import {
 	createHistoryCallerCapability,
 	type HistoryCallerCapability,
@@ -157,37 +158,52 @@ function isStoredReceiptLive(entry: StoredCallerReceipt): boolean {
 	}
 }
 
-function handleCallerRequest(request: Request): Response {
-	const url = new URL(request.url);
-	if (url.pathname !== CALLER_ATTESTATION_PATH) {
-		return new Response("Not Found", { status: 404 });
-	}
-	if (request.method !== "GET") {
-		return new Response("Method Not Allowed", {
-			status: 405,
-			headers: { Allow: "GET" },
-		});
-	}
-
-	const nowMs = Date.now();
-	pruneExpiredReceipts(nowMs);
-
-	const token = parseBearerToken(request.headers.get("authorization"));
-	if (!token) {
-		return new Response("Unauthorized", { status: 401 });
-	}
-
-	const entry = state.receipts.get(token);
-	if (!entry || nowMs >= entry.expiresAtMs || !isStoredReceiptLive(entry)) {
-		if (entry) state.receipts.delete(token);
-		return new Response("Unauthorized", { status: 401 });
-	}
-
-	return Response.json(entry.receipt, {
-		headers: {
-			"Cache-Control": "no-store",
+function handleCallerRequest(request: Request): Promise<Response> {
+	return traceHttpRequest(
+		{
+			service: "bash-caller-attestation",
+			resolveRoute: (_req, url) => ({
+				route: url.pathname === CALLER_ATTESTATION_PATH ? CALLER_ATTESTATION_PATH : "/*",
+				routeKind: url.pathname === CALLER_ATTESTATION_PATH ? "caller_attestation" : "not_found",
+			}),
 		},
-	});
+		request,
+		() => {
+			const url = new URL(request.url);
+			if (url.pathname !== CALLER_ATTESTATION_PATH) {
+				return new Response("Not Found", { status: 404 });
+			}
+			if (request.method !== "GET") {
+				return new Response("Method Not Allowed", {
+					status: 405,
+					headers: { Allow: "GET" },
+				});
+			}
+
+			const nowMs = Date.now();
+			pruneExpiredReceipts(nowMs);
+
+			const token = parseBearerToken(request.headers.get("authorization"));
+			if (!token) {
+				recordRequestContext({ authenticated: false });
+				return new Response("Unauthorized", { status: 401 });
+			}
+
+			const entry = state.receipts.get(token);
+			if (!entry || nowMs >= entry.expiresAtMs || !isStoredReceiptLive(entry)) {
+				if (entry) state.receipts.delete(token);
+				recordRequestContext({ authenticated: false });
+				return new Response("Unauthorized", { status: 401 });
+			}
+
+			recordRequestContext({ authenticated: true, sessionId: entry.receipt.session_id });
+			return Response.json(entry.receipt, {
+				headers: {
+					"Cache-Control": "no-store",
+				},
+			});
+		},
+	);
 }
 
 function ensureAttestationServer(): string {

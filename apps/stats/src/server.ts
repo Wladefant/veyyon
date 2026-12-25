@@ -2,6 +2,7 @@ import type { Dirent } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent, privateTempDir } from "@veyyon/utils";
+import { type HostTelemetryOptions, type ResolvedHttpRoute, traceHttpRequest } from "@veyyon/utils/request-telemetry";
 import { $ } from "bun";
 import {
 	getBehaviorDashboardStats,
@@ -244,58 +245,84 @@ async function handleStatic(requestPath: string): Promise<Response> {
 	return new Response("Not Found", { status: 404 });
 }
 
+function resolveStatsRoute(pathname: string): ResolvedHttpRoute {
+	if (Object.hasOwn(RANGE_READS, pathname) || Object.hasOwn(LIMIT_READS, pathname)) {
+		return { route: pathname, routeKind: "stats_api" };
+	}
+	if (pathname.startsWith("/api/request/")) return { route: "/api/request/:id", routeKind: "request_details" };
+	if (pathname === "/api/sync") return { route: "/api/sync", routeKind: "sync" };
+	if (pathname.startsWith("/api/")) return { route: "/api/*", routeKind: "not_found" };
+	return { route: "/*", routeKind: "static" };
+}
+
 /**
  * Start the HTTP server.
  */
 export async function startServer(
 	port = 3847,
+	telemetry?: HostTelemetryOptions,
 ): Promise<{ port: number; stop: (closeActiveConnections?: boolean) => void }> {
 	await ensureClientBuild();
 
+	const handleStatsRequest = (req: Request): Promise<Response> =>
+		traceHttpRequest(
+			{
+				service: telemetry?.service ?? "veyyon-stats",
+				serviceVersion: telemetry?.serviceVersion,
+				environment: telemetry?.environment,
+				tracerName: telemetry?.tracerName,
+				tracer: telemetry?.tracer,
+				onRequestComplete: telemetry?.onRequestComplete,
+				resolveRoute: (_request, url) => resolveStatsRoute(url.pathname),
+			},
+			req,
+			async () => {
+				const url = new URL(req.url);
+				const path = url.pathname;
+
+				// CORS headers for local development
+				const corsHeaders = {
+					"Access-Control-Allow-Origin": "*",
+					"Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+					"Access-Control-Allow-Headers": "Content-Type, traceparent, tracestate",
+				};
+
+				if (req.method === "OPTIONS") {
+					return new Response(null, { headers: corsHeaders });
+				}
+
+				try {
+					let response: Response;
+
+					if (path.startsWith("/api/")) {
+						response = await handleApi(req);
+					} else {
+						response = await handleStatic(path);
+					}
+
+					// Add CORS headers to all responses
+					const headers = new Headers(response.headers);
+					for (const [key, value] of Object.entries(corsHeaders)) {
+						headers.set(key, value);
+					}
+
+					return new Response(response.body, {
+						status: response.status,
+						headers,
+					});
+				} catch (error) {
+					console.error("Server error:", error);
+					return Response.json(
+						{ error: error instanceof Error ? error.message : "Unknown error" },
+						{ status: 500, headers: corsHeaders },
+					);
+				}
+			},
+		);
+
 	const server = Bun.serve({
 		port,
-		async fetch(req) {
-			const url = new URL(req.url);
-			const path = url.pathname;
-
-			// CORS headers for local development
-			const corsHeaders = {
-				"Access-Control-Allow-Origin": "*",
-				"Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-				"Access-Control-Allow-Headers": "Content-Type",
-			};
-
-			if (req.method === "OPTIONS") {
-				return new Response(null, { headers: corsHeaders });
-			}
-
-			try {
-				let response: Response;
-
-				if (path.startsWith("/api/")) {
-					response = await handleApi(req);
-				} else {
-					response = await handleStatic(path);
-				}
-
-				// Add CORS headers to all responses
-				const headers = new Headers(response.headers);
-				for (const [key, value] of Object.entries(corsHeaders)) {
-					headers.set(key, value);
-				}
-
-				return new Response(response.body, {
-					status: response.status,
-					headers,
-				});
-			} catch (error) {
-				console.error("Server error:", error);
-				return Response.json(
-					{ error: error instanceof Error ? error.message : "Unknown error" },
-					{ status: 500, headers: corsHeaders },
-				);
-			}
-		},
+		fetch: handleStatsRequest,
 	});
 
 	return {

@@ -3,6 +3,12 @@ import * as net from "node:net";
 import * as path from "node:path";
 import type { AuthStorage } from "@veyyon/ai";
 import { errorMessage, getAgentDir, logger } from "@veyyon/utils";
+import {
+	type HostActionOutcome,
+	type HostTelemetryOptions,
+	recordRequestContext,
+	traceHostAction,
+} from "@veyyon/utils/request-telemetry";
 import { discoverAuthStorage } from "../session/auth-broker-config";
 import { currentImageDisplayProbe, setImageDisplayProbe } from "../session/image-visibility";
 import { allActionHandlers } from "./actions";
@@ -43,6 +49,8 @@ export interface GuiHostServerOptions {
 	 * never lands there.
 	 */
 	authStorage?: AuthStorage;
+	/** Optional host request tracing and wide-event configuration. */
+	telemetry?: HostTelemetryOptions;
 }
 
 interface ParsedEndpoint {
@@ -121,12 +129,14 @@ export class GuiHostServer {
 	 */
 	#priorImageProbe: (() => boolean) | undefined;
 	#installedImageProbe = false;
+	#telemetry?: HostTelemetryOptions;
 
 	constructor(options: GuiHostServerOptions = {}) {
 		this.#cwd = options.cwd ?? process.cwd();
 		this.#agentDir = options.agentDir ?? getAgentDir();
 		this.#authStorage = options.authStorage ? Promise.resolve(options.authStorage) : null;
 		this.#parsedEndpoint = parseEndpoint(options.endpoint ?? "", this.#agentDir);
+		this.#telemetry = options.telemetry;
 	}
 
 	/**
@@ -318,21 +328,44 @@ export class GuiHostServer {
 		const requestId = rawFrame.id;
 		const action = "action" in rawFrame ? (rawFrame.action as HostAction) : "";
 		const actionTag = getActionTag(action);
+		const traceparent =
+			"traceparent" in rawFrame && typeof rawFrame.traceparent === "string" ? rawFrame.traceparent : undefined;
+		const tracestate =
+			"tracestate" in rawFrame && typeof rawFrame.tracestate === "string" ? rawFrame.tracestate : undefined;
 
-		try {
-			await this.#dispatchAction(socket, clientState, requestId, action, actionTag);
-		} catch (error) {
-			logger.error("GUI host error executing action", { action: actionTag, error });
-			const backendError: BackendError = {
-				scope: mapActionToErrorScope(actionTag),
-				code: "ACTION_FAILED",
-				message: errorMessage(error),
-				retryable: false,
-				request: requestId,
-				occurred_at_ms: Date.now(),
-			};
-			writeFrame(socket, { RequestFailed: { request: requestId, error: backendError } });
-		}
+		await traceHostAction(
+			{
+				service: this.#telemetry?.service ?? "veyyon-gui-host",
+				serviceVersion: this.#telemetry?.serviceVersion,
+				environment: this.#telemetry?.environment,
+				tracerName: this.#telemetry?.tracerName,
+				tracer: this.#telemetry?.tracer,
+				onRequestComplete: this.#telemetry?.onRequestComplete,
+				action: actionTag,
+				requestId: String(requestId),
+				traceparent,
+				tracestate,
+			},
+			async (): Promise<HostActionOutcome> => {
+				const sessionId = clientState.sessionManager?.getSessionId() ?? clientState.agentSession?.sessionId;
+				if (sessionId) recordRequestContext({ sessionId });
+				try {
+					return await this.#dispatchAction(socket, clientState, requestId, action, actionTag);
+				} catch (error) {
+					logger.error("GUI host error executing action", { action: actionTag, error });
+					const backendError: BackendError = {
+						scope: mapActionToErrorScope(actionTag),
+						code: "ACTION_FAILED",
+						message: errorMessage(error),
+						retryable: false,
+						request: requestId,
+						occurred_at_ms: Date.now(),
+					};
+					writeFrame(socket, { RequestFailed: { request: requestId, error: backendError } });
+					return { status: 500, outcome: "error", errorType: "ACTION_FAILED" };
+				}
+			},
+		);
 	}
 
 	async #dispatchAction(
@@ -341,18 +374,21 @@ export class GuiHostServer {
 		requestId: number,
 		action: HostAction,
 		actionTag: string,
-	): Promise<void> {
+	): Promise<HostActionOutcome> {
 		// A request has one outcome. A handler that fails partway and then
 		// reports success -- which a refused snapshot makes reachable, since
 		// the handler that asked for it carries on -- would otherwise send the
 		// window both, and the second erases the reason for the first.
 		let settled = false;
+		let outcome: HostActionOutcome = { status: 200, outcome: "ok" };
 		const failure: ReplyHelper["failure"] = err => {
 			if (settled) return;
 			settled = true;
+			const code = err.code ?? "ACTION_FAILED";
+			outcome = { status: code === "UNIMPLEMENTED_ACTION" ? 404 : 400, outcome: "client_error", errorType: code };
 			const error: BackendError = {
 				scope: err.scope,
-				code: err.code ?? "ACTION_FAILED",
+				code,
 				message: err.message,
 				retryable: err.retryable ?? false,
 				request: requestId,
@@ -364,6 +400,7 @@ export class GuiHostServer {
 			success: () => {
 				if (settled) return;
 				settled = true;
+				outcome = { status: 200, outcome: "ok" };
 				writeFrame(socket, { RequestSucceeded: { request: requestId } });
 			},
 			failure,
@@ -390,7 +427,7 @@ export class GuiHostServer {
 				message: `Action '${actionTag}' is not implemented by this host`,
 				retryable: false,
 			});
-			return;
+			return outcome;
 		}
 
 		let payload: unknown;
@@ -412,12 +449,16 @@ export class GuiHostServer {
 			reply,
 		};
 
-		if (await refuseTerminalOwnedSession(ctx, payload)) return;
+		if (await refuseTerminalOwnedSession(ctx, payload)) return outcome;
 		await handler(ctx, payload as never);
+
+		const sessionId = clientState.sessionManager?.getSessionId() ?? clientState.agentSession?.sessionId;
+		if (sessionId) recordRequestContext({ sessionId });
 
 		if (actionTag === "Shutdown") {
 			void this.close();
 		}
+		return outcome;
 	}
 
 	close(): Promise<void> {

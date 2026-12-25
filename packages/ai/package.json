@@ -48,6 +48,9 @@
   },
   "devDependencies": {
     "@bufbuild/protoc-gen-es": "catalog:",
+    "@opentelemetry/api": "catalog:",
+    "@opentelemetry/context-async-hooks": "catalog:",
+    "@opentelemetry/sdk-trace-base": "catalog:",
     "@types/bun": "catalog:",
     "fast-check": "catalog:"
   },

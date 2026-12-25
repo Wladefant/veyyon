@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Wire W3C `traceparent`/`tracestate` propagation and single-shot `request.complete` wide events across `startAuthGateway`, `startAuthBroker`, and `AuthBrokerClient` ([Refs #979](https://github.com/Wladefant/veyyon/issues/979)).
+
 ### Fixed
 
 - Send the runtime-resolved Codex client version in OpenAI Codex Responses requests so GPT-6.3 Astra and newer Codex SKUs are not gated behind a stale client version ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
