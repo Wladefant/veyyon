@@ -279,8 +279,7 @@ describe("task spawn routing", () => {
 			ledgerPath,
 			nativeDispatchBound: true,
 		} as TaskParams);
-		expect(admission).toHaveBeenCalledTimes(1);
-		expect(admission).toHaveBeenCalledWith("run-verifier", "agent://VerifierSpawn", ledgerPath, "ticket-verifier");
+		expect(admission.mock.calls).toEqual([["run-verifier", "agent://VerifierSpawn", ledgerPath, "ticket-verifier"]]);
 		expect(result.details?.results[0]?.agent).toBe("reviewer");
 		expect(runSpy).toHaveBeenCalledTimes(1);
 		expect(events).toEqual(["admit", "start", "execute", "complete"]);
@@ -509,7 +508,7 @@ describe("task spawn routing", () => {
 				expect(result.isError).toBe(true);
 				expect(firstToolResultText(result)).toContain(expected);
 				expect(await trace.exists()).toBe(false);
-				expect(grantRecord).not.toHaveBeenCalled();
+				expect(grantRecord.mock.calls).toHaveLength(0);
 				return;
 			}
 			const receipt = firstToolResultText(result);
