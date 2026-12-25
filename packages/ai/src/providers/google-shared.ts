@@ -156,6 +156,8 @@ function isGemini3Model(modelId: string): boolean {
 	return modelId.includes("gemini-3");
 }
 
+const SKIP_THOUGHT_SIGNATURE_BASE64 = Buffer.from(SKIP_THOUGHT_SIGNATURE, "utf8").toString("base64");
+
 /** The per-model wire facts every converted message reads, resolved once per request. */
 interface GoogleWireTraits {
 	readonly supportsImages: boolean;
@@ -172,6 +174,8 @@ interface GoogleWireTraits {
 	 * Unsigned parallel siblings stay unsigned (#9638). Vertex AI never sends the marker.
 	 */
 	readonly unsignedToolCallPolicy: "all" | "first" | "first-foreign" | "none";
+	/** Sentinel value emitted when `unsignedToolCallPolicy` requires a bypass signature. */
+	readonly skipThoughtSignature: string;
 	/**
 	 * Tool-result images nest inside `functionResponse.parts`. Gemini 3+ and the
 	 * non-Gemini models behind Cloud Code Assist / Antigravity accept that shape;
@@ -201,6 +205,9 @@ function googleWireTraits<T extends GoogleApiType>(model: Model<T>): GoogleWireT
 				((model.api === "google-gemini-cli" || model.provider === "google-antigravity") &&
 					model.id.startsWith("gpt-oss-"))),
 		unsignedToolCallPolicy,
+		skipThoughtSignature: model.compat?.base64SkipThoughtSignature
+			? SKIP_THOUGHT_SIGNATURE_BASE64
+			: SKIP_THOUGHT_SIGNATURE,
 		multimodalFunctionResponse: geminiMajorVersion === undefined || geminiMajorVersion >= 3,
 	};
 }
@@ -343,7 +350,7 @@ class GoogleContentWriter {
 			policy === "all" ||
 			(firstFunctionCall && (policy === "first" || (policy === "first-foreign" && !sameModel)))
 		) {
-			part.thoughtSignature = SKIP_THOUGHT_SIGNATURE;
+			part.thoughtSignature = this.traits.skipThoughtSignature;
 		}
 		return part;
 	}

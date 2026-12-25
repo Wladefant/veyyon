@@ -901,6 +901,22 @@ export interface CursorCompat {
 /** Fully-resolved cursor-agent compat view. */
 export type ResolvedCursorCompat = Required<CursorCompat>;
 
+/**
+ * Compatibility settings for Google Gemini APIs (`google-generative-ai`,
+ * `google-gemini-cli`, `google-vertex`).
+ */
+export interface GoogleCompat {
+	/**
+	 * Send the `skip_thought_signature_validator` bypass sentinel base64-encoded.
+	 * For gateways that decode `thoughtSignature` as base64 and reject the raw
+	 * literal with HTTP 400.
+	 */
+	base64SkipThoughtSignature?: boolean;
+}
+
+/** Fully-resolved Google compat view. */
+export type ResolvedGoogleCompat = Required<GoogleCompat>;
+
 /** Sparse, user-authored compat overrides for a given API (models.json / config vocabulary). */
 export type CompatConfigOf<TApi extends Api> = TApi extends
 	| "openai-completions"
@@ -915,7 +931,9 @@ export type CompatConfigOf<TApi extends Api> = TApi extends
 			? DevinCompat
 			: TApi extends "cursor-agent"
 				? CursorCompat
-				: undefined;
+				: TApi extends "google-generative-ai" | "google-gemini-cli" | "google-vertex"
+					? GoogleCompat
+					: undefined;
 
 /** Resolved compat for a given API: complete record, materialized once by `buildModel`. */
 export type CompatOf<TApi extends Api> = TApi extends "openrouter"
@@ -930,7 +948,9 @@ export type CompatOf<TApi extends Api> = TApi extends "openrouter"
 					? ResolvedDevinCompat
 					: TApi extends "cursor-agent"
 						? ResolvedCursorCompat
-						: undefined;
+						: TApi extends "google-generative-ai" | "google-gemini-cli" | "google-vertex"
+							? ResolvedGoogleCompat
+							: undefined;
 
 // Model interface for the unified model system
 export interface Model<TApi extends Api = Api> {

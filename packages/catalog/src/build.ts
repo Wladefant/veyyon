@@ -13,6 +13,7 @@
 import { buildAnthropicCompat } from "./compat/anthropic";
 import { buildCursorCompat } from "./compat/cursor";
 import { buildDevinCompat } from "./compat/devin";
+import { buildGoogleCompat } from "./compat/google";
 import { buildOpenAICompat, buildOpenAIResponsesCompat, buildOpenRouterCompat } from "./compat/openai";
 import { shareCompat } from "./compat/share";
 import { resolveModelThinking } from "./model-thinking";
@@ -84,6 +85,10 @@ export function buildCompat(spec: ModelSpec<Api>): CompatOf<Api> {
 			return buildDevinCompat(spec as ModelSpec<"devin-agent">);
 		case "cursor-agent":
 			return buildCursorCompat(spec as ModelSpec<"cursor-agent">);
+		case "google-generative-ai":
+		case "google-gemini-cli":
+		case "google-vertex":
+			return buildGoogleCompat(spec as ModelSpec<"google-generative-ai" | "google-gemini-cli" | "google-vertex">);
 		default:
 			return undefined;
 	}
