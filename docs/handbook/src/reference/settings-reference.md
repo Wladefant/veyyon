@@ -149,6 +149,7 @@ veyyon config get compaction.threshold
 | Key | Setting | Type | Default | What it does |
 |---|---|---|---|---|
 | `images.describeForTextModels` | Describe Images for Text Models | boolean | `true` | When an image is attached to a model without vision support, save it under local:// and inject a description from a vision-capable model instead of dropping it. |
+| `images.compactAfterTurns` | Compact Old Screenshots After | number | `0` | Opt in to compacting older user screenshots in saved sessions. Add [keep-originals] to a prompt to retain earlier screenshots. Set to 0 to keep originals by default. |
 
 ## Interaction
 
@@ -790,6 +791,8 @@ These keys are not in `/settings`. Some are state veyyon writes for itself (a sc
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
+| `agent.antigravityBinary` | string | _(unset)_ |  |
+| `agent.antigravityProfiles` | record | `{}` |  |
 | `agent.helpers` | record | `{}` |  |
 | `agent.modelByDepth` | record | `{}` | Retired: use `agent.agents` instead. |
 | `async.maxJobs` | number | `100` |  |
@@ -917,4 +920,4 @@ These keys are not in `/settings`. Some are state veyyon writes for itself (a sc
 | `tui.maxInlineImageRows` | number | `20` |  |
 | `tui.maxInlineImages` | number | `8` |  |
 
-365 settings in /settings, 126 configuration-file keys, 491 in all.
+366 settings in /settings, 128 configuration-file keys, 494 in all.
