@@ -87,6 +87,12 @@ describe("the verdict is the registry's, not the ladder's", () => {
 		}
 	});
 
+	it("keeps non-transient 4xx as a wall even when gateway wording looks transient", () => {
+		const gatewayBody = "Upstream request failed: [invalid_request_error] rejected request";
+		expect(retryResponse(failure(400, gatewayBody), gatewayBody)).toBe(false);
+		expect(retryResponse(failure(503, gatewayBody), gatewayBody)).toBe(true);
+	});
+
 	it("takes the provider's own instruction over every reading of the response", () => {
 		expect(retryResponse(failure(503, "", { "x-should-retry": "false" }), "")).toBe(false);
 		expect(retryResponse(failure(400, "", { "x-should-retry": "true" }), "")).toBe(true);
