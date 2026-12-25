@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Include subprocess PID, exit code or termination signal, timestamp, kernel ID, and exit reason in eval kernel exit errors and structured logs ([Refs #1031](https://github.com/Wladefant/veyyon/issues/1031)).
 - Use the runtime-resolved Codex client version for model registry cache keying and Codex web search requests so GPT-6.3 Astra discovery stays in sync ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
 - Stop reporting an approval prompt nobody answered as "denied by user", and take the prompt down when its turn stops ([Refs superboard#7713](https://github.com/Wladefant/superboard/issues/7713)).
 - Recheck independent work after a pending Telegram decision read instead of stopping on an unchanged todo list ([Refs #1433](https://github.com/Wladefant/veyyon/issues/1433)).
