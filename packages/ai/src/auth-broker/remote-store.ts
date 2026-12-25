@@ -380,10 +380,6 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	/**
-	 * A broker restart may reset the numeric generation. Only the local applied-state
-	 * revision can prove whether an in-flight GET predates newer client state.
-	 */
-	/**
 	 * An incoming SSE/GET frame can describe broker state from before an in-flight
 	 * block POST completed. Keep local speculative restrictions while accepting
 	 * distinct broker-authoritative scopes (and the stricter deadline for a shared
@@ -422,6 +418,10 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		return next;
 	}
 
+	/**
+	 * A broker restart may reset the numeric generation. Only the local applied-state
+	 * revision can prove whether an in-flight GET predates newer client state.
+	 */
 	#applyFetchedSnapshot(snapshot: SnapshotResponse, generation: number, revisionAtRequest: number): boolean {
 		if (revisionAtRequest !== this.#appliedSnapshotRevision) {
 			logger.debug("auth-broker stale snapshot response ignored", {

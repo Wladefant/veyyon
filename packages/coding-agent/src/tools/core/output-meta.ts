@@ -15,17 +15,15 @@ import type { ImageContent, Static, TextContent, TSchema } from "@veyyon/ai";
 // Owners, not the `@veyyon/utils` barrel: 2 modules against 74.
 import * as logger from "@veyyon/utils/logger";
 import { errorMessage } from "@veyyon/utils/type-guards";
-import type { Theme } from "../../theme/theme";
 import type { Settings } from "../../config/settings";
 import { getDefault } from "../../config/settings-schema";
 import { mapJsonStrings } from "../../json-transform";
 import {
 	currentProducerSecretOwner,
+	type ProducerSecretOwner,
 	producerSecretOwnerFor,
 	runWithProducerSecretOwner,
-	type ProducerSecretOwner,
 } from "../../secrets/producer-owner";
-import type { ToolSession } from "../index";
 // `getDefault` from the SCHEMA that owns it, not through the store's re-export: the store is 95 modules
 // and the schema is 60, and this file only needs to know what a setting defaults to. `Settings` is a
 // type here, so naming the store for it is free.
@@ -36,6 +34,8 @@ import {
 	truncateMiddle,
 	truncateTail,
 } from "../../session/streaming-output";
+import type { Theme } from "../../theme/theme";
+import type { ToolSession } from "../index";
 import { inlineBudgetFor } from "./output-artifact";
 import { wrapBrackets } from "./render-utils";
 import { renderError } from "./tool-errors";
@@ -114,18 +114,6 @@ export type LimitsInput = {
 } & ({ columnMax?: undefined } | { columnMax: number | undefined; columnUnit: ColumnUnit });
 
 /**
- * Fluent builder for OutputMeta.
- *
- * @example
- * ```ts
- * details.meta = outputMeta()
- *   .truncation(truncation, { direction: "head" })
- *   .matchLimit(limitReached ? effectiveLimit : 0)
- *   .columnTruncated(linesTruncated ? DEFAULT_MAX_COLUMN : 0, "bytes")
- *   .get();
- * ```
- */
-/**
  * Resolve the maximum byte size for streaming output artifact files from settings.
  * 0 means unbounded.
  */
@@ -138,6 +126,18 @@ export function resolveOutputSinkArtifactMaxBytes(settings: Settings | undefined
 	return mb * 1024 * 1024;
 }
 
+/**
+ * Fluent builder for OutputMeta.
+ *
+ * @example
+ * ```ts
+ * details.meta = outputMeta()
+ *   .truncation(truncation, { direction: "head" })
+ *   .matchLimit(limitReached ? effectiveLimit : 0)
+ *   .columnTruncated(linesTruncated ? DEFAULT_MAX_COLUMN : 0, "bytes")
+ *   .get();
+ * ```
+ */
 export class OutputMetaBuilder {
 	#meta: OutputMeta = {};
 
@@ -145,7 +145,15 @@ export class OutputMetaBuilder {
 	truncation(result: TruncationResult, options: TruncationOptions): this {
 		if (!result.truncated) return this;
 
-		const { direction, startLine = 1, totalFileLines, totalLinesUnknown, artifactId, artifactElidedBytes, maxBytes } = options;
+		const {
+			direction,
+			startLine = 1,
+			totalFileLines,
+			totalLinesUnknown,
+			artifactId,
+			artifactElidedBytes,
+			maxBytes,
+		} = options;
 		if (artifactElidedBytes && artifactElidedBytes > 0) {
 			this.#meta.artifactElidedBytes = artifactElidedBytes;
 		}
@@ -494,10 +502,6 @@ export function formatStyledArtifactReference(artifactId: string, theme: Theme):
 }
 
 /**
- * Format notices from OutputMeta for LLM consumption.
- * Returns empty string if no notices needed.
- */
-/**
  * Format a styled truncation warning message.
  * Returns null if no truncation metadata present.
  */
@@ -799,54 +803,53 @@ async function wrappedExecute(
 		session?.captureProducerSecretOwner?.() ??
 		(context?.obfuscateProviderText ? { redact: context.obfuscateProviderText } : undefined);
 	const execute = async (): Promise<AgentToolResult> => {
+		try {
+			const update: AgentToolUpdateCallback | undefined = onUpdate
+				? result => onUpdate(redactProducedResult(result, owner))
+				: undefined;
+			let result = redactProducedResult(
+				await originalExecute.call(this, toolCallId, params, signal, update, context),
+				owner,
+			);
 
-	try {
-		const update: AgentToolUpdateCallback | undefined = onUpdate
-			? result => onUpdate(redactProducedResult(result, owner))
-			: undefined;
-		let result = redactProducedResult(
-			await originalExecute.call(this, toolCallId, params, signal, update, context),
-			owner,
-		);
+			// Spill large results to artifact, truncate to tail
+			result = await spillLargeResultToArtifact(result, this.name, context);
 
-		// Spill large results to artifact, truncate to tail
-		result = await spillLargeResultToArtifact(result, this.name, context);
-
-		// Append notices from meta
-		const meta = (result.details as { meta?: OutputMeta } | undefined)?.meta;
-		if (meta) {
-			return {
-				...result,
-				content: appendOutputNotice(result.content, meta),
-			};
+			// Append notices from meta
+			const meta = (result.details as { meta?: OutputMeta } | undefined)?.meta;
+			if (meta) {
+				return {
+					...result,
+					content: appendOutputNotice(result.content, meta),
+				};
+			}
+			return result;
+		} catch (e) {
+			// RETHROW UNCHANGED. This used to be `throw new Error(renderError(e))`,
+			// which destroyed the identity of every error every registered tool throws.
+			//
+			// It cost nothing visible, which is why it survived: `renderError` returns
+			// `e.message` for any Error (`ToolError.render()` is the base implementation
+			// returning `this.message`, and nothing in the codebase overrides it), so the
+			// text was always identical and every message still read correctly. What was
+			// lost was the type and the NAME. Every builtin tool is wrapped here, so a
+			// `ToolAbortError` thrown by edit, eval, bash or the LSP arrived downstream as
+			// a plain `Error` named "Error": the roughly twenty `instanceof ToolAbortError`
+			// branches stopped matching, and so did `isAbortError`, which is name-based
+			// precisely because `@veyyon/utils` cannot import the class ("the name is the
+			// contract"). A cancellation therefore read as an ordinary tool failure at
+			// every consumer, while the message it carried still said it was cancelled.
+			// `cause` went with it, taking the `TimeoutError` identity that
+			// `throwIfAborted` goes out of its way to preserve.
+			//
+			// A non-Error throw still needs a message the agent loop can render, and there
+			// is no identity to keep in that case.
+			if (e instanceof Error) {
+				if (owner) redactProducedError(e, owner);
+				throw e;
+			}
+			throw new Error(owner ? owner.redact(renderError(e)) : renderError(e));
 		}
-		return result;
-	} catch (e) {
-		// RETHROW UNCHANGED. This used to be `throw new Error(renderError(e))`,
-		// which destroyed the identity of every error every registered tool throws.
-		//
-		// It cost nothing visible, which is why it survived: `renderError` returns
-		// `e.message` for any Error (`ToolError.render()` is the base implementation
-		// returning `this.message`, and nothing in the codebase overrides it), so the
-		// text was always identical and every message still read correctly. What was
-		// lost was the type and the NAME. Every builtin tool is wrapped here, so a
-		// `ToolAbortError` thrown by edit, eval, bash or the LSP arrived downstream as
-		// a plain `Error` named "Error": the roughly twenty `instanceof ToolAbortError`
-		// branches stopped matching, and so did `isAbortError`, which is name-based
-		// precisely because `@veyyon/utils` cannot import the class ("the name is the
-		// contract"). A cancellation therefore read as an ordinary tool failure at
-		// every consumer, while the message it carried still said it was cancelled.
-		// `cause` went with it, taking the `TimeoutError` identity that
-		// `throwIfAborted` goes out of its way to preserve.
-		//
-		// A non-Error throw still needs a message the agent loop can render, and there
-		// is no identity to keep in that case.
-		if (e instanceof Error) {
-			if (owner) redactProducedError(e, owner);
-			throw e;
-		}
-		throw new Error(owner ? owner.redact(renderError(e)) : renderError(e));
-	}
 	};
 	return owner ? runWithProducerSecretOwner(owner, execute) : execute();
 }

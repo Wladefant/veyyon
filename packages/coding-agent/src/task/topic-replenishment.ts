@@ -640,11 +640,6 @@ export async function checkMemoryAdmission(options?: MemoryAdmissionOptions): Pr
 }
 
 // --- Cross-Platform File Locking Backed by Python native-ledger-bridge ---
-/**
- * Safely resolve the native ledger bridge script path.
- * In development, resolves to source tree. In a compiled binary,
- * extracts to an on-disk temp file if virtual bunfs is detected.
- */
 /** Whether the cache file at `target` is byte-for-byte the asset it stands in for. */
 function cachedFileMatches(target: string, bytes: Buffer): boolean {
 	let existing: Buffer;
