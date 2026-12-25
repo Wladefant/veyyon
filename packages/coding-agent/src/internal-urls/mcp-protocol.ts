@@ -92,7 +92,11 @@ function formatAvailableResources(mcpManager: MCPManager): string {
 		.getConnectedServers()
 		.flatMap(name => {
 			const serverResources = mcpManager.getServerResources(name);
-			return (serverResources?.resources ?? []).map(r => `  ${r.uri} (${name})`);
+			if (!serverResources) return [];
+			return [
+				...serverResources.resources.map(r => `  ${r.uri} (${name})`),
+				...serverResources.templates.map(t => `  ${t.uriTemplate} (${name}, template)`),
+			];
 		})
 		.join("\n");
 	return available || "  (none)";

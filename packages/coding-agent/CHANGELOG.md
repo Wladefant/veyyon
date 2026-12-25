@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- Show URI templates alongside concrete resources when an MCP resource is missing ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi c88c59db84d7).
 - Preserve prerelease suffixes during launcher verification so updates distinguish prereleases from stable releases ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Preserve distinct terminal retry errors in session history when attempts share a timestamp ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Keep streamed output within its byte budget when only part of a giant final line fits ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 00d0453716d0).
