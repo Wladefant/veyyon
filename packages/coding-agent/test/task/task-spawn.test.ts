@@ -236,8 +236,10 @@ describe("task spawn routing", () => {
 		// The bridge has its own integration suite. Check its exact admission request
 		// and ordering without requiring a machine-local workflow backend.
 		const events: string[] = [];
-		const admission = vi.spyOn(ledger, "assertNativeDispatchAdmitted").mockImplementation(async () => {
+		const admissions: Parameters<typeof ledger.assertNativeDispatchAdmitted>[] = [];
+		vi.spyOn(ledger, "assertNativeDispatchAdmitted").mockImplementation(async (...args) => {
 			events.push("admit");
+			admissions.push(args);
 		});
 		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
 			agents: [taskAgent, reviewerAgent],
@@ -279,8 +281,7 @@ describe("task spawn routing", () => {
 			ledgerPath,
 			nativeDispatchBound: true,
 		} as TaskParams);
-		expect(admission).toHaveBeenCalledTimes(1);
-		expect(admission).toHaveBeenCalledWith("run-verifier", "agent://VerifierSpawn", ledgerPath, "ticket-verifier");
+		expect(admissions).toEqual([["run-verifier", "agent://VerifierSpawn", ledgerPath, "ticket-verifier"]]);
 		expect(result.details?.results[0]?.agent).toBe("reviewer");
 		expect(runSpy).toHaveBeenCalledTimes(1);
 		expect(events).toEqual(["admit", "start", "execute", "complete"]);
@@ -473,7 +474,7 @@ describe("task spawn routing", () => {
 				configFiles: useOverlay ? [overlay] : undefined,
 			});
 			const manager = background ? createManager() : undefined;
-			const grantRecord = vi.fn(async () => {});
+			const recordedGrants: Parameters<NonNullable<ToolSession["recordSubagentLaunchGrant"]>>[0][] = [];
 			const rootId = "agy-task-root";
 			const tool = await TaskTool.create(
 				makeToolSession({
@@ -484,7 +485,9 @@ describe("task spawn routing", () => {
 					getAgentId: () => mainAgentIdFor(rootId),
 					getSessionFile: () => scratch.join("parent.jsonl"),
 					getSessionSpawns: () => "*",
-					recordSubagentLaunchGrant: grantRecord,
+					recordSubagentLaunchGrant: async record => {
+						recordedGrants.push(record);
+					},
 					asyncJobManager: manager,
 				}),
 			);
@@ -509,7 +512,7 @@ describe("task spawn routing", () => {
 				expect(result.isError).toBe(true);
 				expect(firstToolResultText(result)).toContain(expected);
 				expect(await trace.exists()).toBe(false);
-				expect(grantRecord).not.toHaveBeenCalled();
+				expect(recordedGrants).toHaveLength(0);
 				return;
 			}
 			const receipt = firstToolResultText(result);
