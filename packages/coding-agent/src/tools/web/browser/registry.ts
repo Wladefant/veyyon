@@ -11,13 +11,7 @@ import type { ExtensionRelay } from "./extension-relay";
 import { type ExtensionKind, openExtensionSession } from "./extension-session";
 import type { HostIdentity } from "./host-identity";
 import * as launch from "./launch";
-import {
-	BROWSER_PROTOCOL_TIMEOUT_MS,
-	type LaunchedBrowser,
-	launchHeadlessBrowser,
-	loadPuppeteer,
-	type UserAgentOverride,
-} from "./launch";
+import { BROWSER_PROTOCOL_TIMEOUT_MS, type LaunchedBrowser, loadPuppeteer } from "./launch";
 import { preparePersistentProfile, profileLock, profileLockedError, removeProfile } from "./profiles";
 
 export type PuppeteerBrowserKind =
@@ -434,6 +428,17 @@ async function disposeBrowserHandle(handle: BrowserHandle, opts: { kill: boolean
 	// the spawn path only, which is the same distinction `puppeteer.connect`'s
 	// failure handler already makes.
 	if (opts.kill && handle.subprocess !== undefined) await gracefulKillTreeOnce(handle.subprocess.pid);
+}
+
+/** Active extension relays currently registered in this process. */
+export function getExtensionRelays(): ExtensionRelay[] {
+	const relays: ExtensionRelay[] = [];
+	for (const handle of browsers.values()) {
+		if ("relay" in handle && handle.relay !== undefined && !handle.relay.closed) {
+			relays.push(handle.relay);
+		}
+	}
+	return relays;
 }
 
 /** Test-only accessor for the module-global browsers map. */

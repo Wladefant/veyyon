@@ -2,13 +2,15 @@
  * Loopback relay between the Playwright Extension and puppeteer.
  *
  * The extension connects OUT to this relay over a WebSocket and offers a small allow-listed
- * `chrome.*` RPC (`chrome.debugger.attach/detach/sendCommand`, `chrome.tabs.create/remove`).
+ * `chrome.*` RPC (`chrome.debugger.attach/detach/sendCommand`, `chrome.tabs.create/remove`,
+ * and optionally `chrome.tabs.query` plus `onAttached`/`onDetached`/`onUpdated`/`onReplaced`).
  * This module turns that RPC into a browser-level CDP endpoint (`Target.*` with flat sessions),
  * so puppeteer, the tab worker and every `tab.*` helper run unchanged.
  *
  * The relay never opens a CDP port on the browser. It listens on 127.0.0.1 only, accepts one
- * extension connection, exposes only tabs it created or that those tabs opened, and applies
- * the policy of `extension-policy.ts` to every navigation and every export-style command.
+ * extension connection, exposes only tabs it created or that those tabs opened (scoped per
+ * authenticated lane), and applies the policy of `extension-policy.ts` to every navigation
+ * and every export-style command.
  *
  * Extension protocol: Playwright Extension 0.4.0, relay protocol version 2 (Apache-2.0).
  * `chrome.tabs.remove` does not answer on the wire, so teardown never waits for it.
@@ -23,12 +25,15 @@ import { extensionCdpTimeout } from "./connection-relay";
 import {
 	checkCdpMethod,
 	checkNavigation,
+	EXTENSION_PROTOCOL_VERSION,
 	extensionStateDir,
 	generateSecret,
 	instanceFileName,
 	isProductionUrl,
 	type PolicyDecision,
 	redactSecrets,
+	redactTabInventoryTitle,
+	redactTabInventoryUrl,
 	secretsEqual,
 } from "./extension-policy";
 
@@ -36,6 +41,10 @@ const EXTENSION_CALL_TIMEOUT_MS = 15_000;
 // A busy Chrome can reply late without losing the connection.
 const FORWARDED_CDP_TIMEOUT_MS = 30_000;
 const DETACH_TIMEOUT_MS = 2_000;
+const DEFAULT_APPROVAL_TTL_MS = 60_000;
+const MAX_APPROVAL_TTL_MS = 300_000;
+const DEFAULT_CLEANUP_DEADLINE_MS = 5_000;
+const DEFAULT_CLEANUP_MAX_ATTEMPTS = 2;
 const CDP_ERROR_CODE = -32000;
 const METHOD_NOT_FOUND_CODE = -32601;
 
@@ -131,6 +140,126 @@ export interface ExtensionRelayOptions {
 	onAudit?: (entry: NavigationAudit) => void;
 }
 
+export type TabLifecycleState = "attached" | "owned" | "cleanup-requested" | "closing" | "closed";
+
+export type TabCleanupOutcome =
+	| "closed"
+	| "already-closed"
+	| "retained-last-tab"
+	| "retained-owner-conflict"
+	| "retained-identity-unknown"
+	| "retained-window-moved"
+	| "retained-external-conflict"
+	| "retryable-error";
+
+export type LiveInventoryStatus = "live" | "partial" | "unavailable";
+
+export type MetadataAccessStatus = "full" | "partial" | "metadata-denied" | "unavailable";
+
+export interface ExtensionCapabilities {
+	protocolVersion: number;
+	generation: number;
+	connected: boolean;
+	liveInventory: "supported" | "unsupported" | "unknown";
+	metadataAccess: "full" | "partial" | "metadata-denied" | "unknown";
+	eventsObserved: {
+		onAttached: boolean;
+		onDetached: boolean;
+		onUpdated: boolean;
+		onReplaced: boolean;
+	};
+}
+
+export interface LiveTabInventoryEntry {
+	tabId: number;
+	windowId?: number;
+	targetId?: string;
+	url: string;
+	title: string;
+	metadataDenied: boolean;
+	tracked: boolean;
+	ownership: "owned" | "attached" | "untracked";
+	lifecycleState?: TabLifecycleState;
+}
+
+export interface LiveTabInventoryResult {
+	status: LiveInventoryStatus;
+	metadataStatus: MetadataAccessStatus;
+	generation: number;
+	liveQuerySupported: boolean;
+	windowTabCounts: Record<number, number>;
+	totalLiveTabs: number;
+	hiddenForeignTabCount: number;
+	tabs: LiveTabInventoryEntry[];
+	reason?: string;
+}
+
+export interface TabApprovalGrantInput {
+	/** Authenticated lane authorized to execute this one-shot close. */
+	ownerId: string;
+	/** Exact Chrome tab ID approved for removal. */
+	tabId: number;
+	/** Expected window ID at approval time; moving windows before close invalidates the grant. */
+	expectedWindowId?: number;
+	/** Grant lifetime in milliseconds (clamped to 1..300_000, default 60_000). */
+	ttlMs?: number;
+}
+
+export interface TabApprovalGrant {
+	readonly grantId: string;
+	readonly ownerId: string;
+	readonly tabId: number;
+	readonly expectedWindowId?: number;
+	readonly generation: number;
+	readonly action: "close";
+	readonly expiresAt: number;
+}
+
+export interface TabCloseResult {
+	tabId: number;
+	targetId?: string;
+	windowId?: number;
+	outcome: TabCleanupOutcome;
+	reason?: string;
+}
+
+export interface TabCleanupEntry extends TabCloseResult {
+	attempts: number;
+}
+
+export interface LaneCleanupOptions {
+	/** Maximum total wall-clock budget for this cleanup pass (default: 5_000 ms). */
+	deadlineMs?: number;
+	/** Maximum attempts per candidate tab on retryable error (default: 2). */
+	maxAttempts?: number;
+	/** Whether to revoke the lane's CDP credentials and stop admitting new operations (default: true). */
+	revokeLane?: boolean;
+}
+
+export interface LaneCleanupReceipt {
+	ownerId: string;
+	generation: number;
+	entries: TabCleanupEntry[];
+	closedCount: number;
+	retainedCount: number;
+	retryableCount: number;
+	abortedWindowIds: number[];
+	completed: boolean;
+}
+
+export interface ReconcileResult {
+	generation: number;
+	liveQuerySupported: boolean;
+	keptTabIds: number[];
+	removedStaleTabIds: number[];
+	untrackedLiveCount: number;
+	reason?: string;
+}
+
+interface StoredApprovalGrant extends TabApprovalGrant {
+	consumed: boolean;
+}
+
 interface OwnedTab {
 	tabId: number;
 	windowId?: number;
@@ -139,11 +268,16 @@ interface OwnedTab {
 	mainFrameId: string;
 	url: string;
 	title: string;
+	/** Authenticated lane that created (or opened via popup) this tab; undefined when ownerless. */
+	ownerId?: string;
+	generation: number;
+	lifecycleState: TabLifecycleState;
 }
 
 interface CdpClient {
 	id: number;
 	ws: ServerWebSocket<SocketData>;
+	ownerId?: string;
 	discover: boolean;
 	autoAttach: boolean;
 	/** Root session id to tab id. */
@@ -153,7 +287,24 @@ interface CdpClient {
 interface SocketData {
 	role: "extension" | "cdp";
 	clientId?: number;
+	ownerId?: string;
 }
+
+interface QueriedChromeTab {
+	id: number;
+	windowId?: number;
+	url?: string;
+	pendingUrl?: string;
+	title?: string;
+	active?: boolean;
+	pinned?: boolean;
+}
+
+type QueryTabsOutcome =
+	| { kind: "live"; tabs: QueriedChromeTab[]; metadataStatus: "full" | "partial" | "metadata-denied" }
+	| { kind: "unsupported"; reason: string }
+	| { kind: "unavailable"; reason: string }
+	| { kind: "error"; reason: string };
 
 interface PendingCall {
 	resolve: (value: unknown) => void;
@@ -189,7 +340,37 @@ const relaySchemas = lazy(() => {
 			"openerTabId?": "number",
 			"pendingUrl?": "string",
 			"url?": "string",
+			"title?": "string",
 			"windowId?": "number",
+		}),
+		queriedTab: type({
+			id: "number",
+			"windowId?": "number",
+			"url?": "string",
+			"pendingUrl?": "string",
+			"title?": "string",
+			"active?": "boolean",
+			"pinned?": "boolean",
+		}),
+		tabAttachInfo: type({
+			newWindowId: "number",
+			"newPosition?": "number",
+		}),
+		tabDetachInfo: type({
+			oldWindowId: "number",
+			"oldPosition?": "number",
+		}),
+		tabUpdateInfo: type({
+			"url?": "string",
+			"title?": "string",
+			"status?": "string",
+		}),
+		tabUpdateSnapshot: type({
+			"id?": "number",
+			"windowId?": "number",
+			"url?": "string",
+			"pendingUrl?": "string",
+			"title?": "string",
 		}),
 		requestPaused: type({
 			requestId: "string",
@@ -223,6 +404,34 @@ function errorText(error: unknown): string {
 		return error.message;
 	}
 	return JSON.stringify(error);
+}
+
+function extractRpcErrorCode(error: unknown): number | undefined {
+	if (error !== null && typeof error === "object" && "code" in error && typeof error.code === "number") {
+		return error.code;
+	}
+	return undefined;
+}
+
+/**
+ * Only explicit unsupported-method RPC responses may latch `#liveInventory = "unsupported"`.
+ * Timeouts, permission errors, and malformed replies must fail conservatively as retryable errors
+ * without disabling live inventory or triggering blind removal.
+ */
+function isUnsupportedTabsQueryError(error: unknown): boolean {
+	if (!(error instanceof ExtensionRpcError)) return false;
+	if (error.code === METHOD_NOT_FOUND_CODE) return true;
+	const message = error.message;
+	if (/\bpermission/i.test(message)) return false;
+	return (
+		/\b(?:unknown|unsupported)\s+(?:command|method|rpc)\b/i.test(message) ||
+		/\b(?:command|method)\b[^.\n]*\b(?:not found|not supported|not implemented|unsupported|not allowed)\b/i.test(
+			message,
+		) ||
+		/\bchrome\.tabs\.query\b[^.\n]*\b(?:not found|not supported|not implemented|unsupported|not allowed)\b/i.test(
+			message,
+		)
+	);
 }
 
 /**
@@ -270,6 +479,16 @@ export class ExtensionRelay {
 	/** Isolated worlds (`debuggee:contextId`) whose guard failed; commands on them are refused. */
 	readonly #unguardedWorlds = new Set<string>();
 	readonly #pending = new Map<number, PendingCall>();
+	readonly #laneSecrets = new Map<string, string>();
+	readonly #ownerSecrets = new Map<string, string>();
+	readonly #drainingLanes = new Set<string>();
+	readonly #approvalGrants = new Map<string, StoredApprovalGrant>();
+	readonly #pendingRemoval = new Set<number>();
+	#closeChain: Promise<void> = Promise.resolve();
+	#generation = 0;
+	#liveInventory: "supported" | "unsupported" | "unknown" = "unknown";
+	#metadataAccess: "full" | "partial" | "metadata-denied" | "unknown" = "unknown";
+	#eventsObserved = { onAttached: false, onDetached: false, onUpdated: false, onReplaced: false };
 	#bootstrapUrl: string | undefined;
 	#bootstrapTabId: number | undefined;
 	#bootstrapReady: Promise<void> | undefined;
@@ -330,6 +549,60 @@ export class ExtensionRelay {
 		return this.#tabs.size;
 	}
 
+	/** Monotonic connection generation; increments on every extension connect/disconnect. */
+	get generation(): number {
+		return this.#generation;
+	}
+
+	/** Report current protocol version, connection generation, live-inventory support, and observed events. */
+	getCapabilities(): ExtensionCapabilities {
+		return {
+			protocolVersion: EXTENSION_PROTOCOL_VERSION,
+			generation: this.#generation,
+			connected: this.extensionConnected,
+			liveInventory: this.#liveInventory,
+			metadataAccess: this.#metadataAccess,
+			eventsObserved: { ...this.#eventsObserved },
+		};
+	}
+
+	/**
+	 * Mint or reuse a transport-authenticated CDP endpoint bound to `ownerId`.
+	 * Every tab created over this socket is stamped with `ownerId` on the relay, and foreign
+	 * lanes cannot read, attach, navigate, evaluate on, or close it. Carries a secret: never log it.
+	 */
+	cdpUrlForLane(ownerId: string): string {
+		if (ownerId.length === 0) throw new Error("Lane ownerId must be a non-empty string.");
+		if (this.#drainingLanes.has(ownerId)) {
+			throw new Error("Lane is shutting down and cannot open new connections.");
+		}
+		let secret = this.#ownerSecrets.get(ownerId);
+		if (secret === undefined) {
+			secret = generateSecret();
+			this.#ownerSecrets.set(ownerId, secret);
+			this.#laneSecrets.set(secret, ownerId);
+			this.#scrub.push(secret);
+		}
+		return `ws://127.0.0.1:${this.port}/cdp/${secret}`;
+	}
+
+	/** Stop admitting new operations for `ownerId`, revoke its CDP secret, and drop its open sockets. */
+	revokeLane(ownerId: string): void {
+		if (ownerId.length === 0) return;
+		this.#drainingLanes.add(ownerId);
+		const secret = this.#ownerSecrets.get(ownerId);
+		if (secret !== undefined) {
+			this.#ownerSecrets.delete(ownerId);
+			this.#laneSecrets.delete(secret);
+		}
+		for (const [grantId, grant] of this.#approvalGrants) {
+			if (grant.ownerId === ownerId) this.#approvalGrants.delete(grantId);
+		}
+		for (const client of this.#clients.values()) {
+			if (client.ownerId === ownerId) client.ws.close(1000, "lane closed");
+		}
+	}
+
 	/** Snapshot only tabs this relay already created or adopted; never queries Chrome's other tabs. */
 	getTrackedTabs(): Array<{ tabId: number; windowId?: number; targetId: string; url: string; title: string }> {
 		return [...this.#tabs.values()].map(({ tabId, windowId, targetId, url, title }) => ({
@@ -341,6 +614,380 @@ export class ExtensionRelay {
 		}));
 	}
 
+	/** Owner of a relay-tracked tab by targetId, or undefined if ownerless or untracked. */
+	getTrackedTabOwner(targetId: string): string | undefined {
+		return this.#tabByTargetId(targetId)?.ownerId;
+	}
+
+	/** Create a tab directly bound to an authenticated lane owner before exposing it. */
+	async createTabForLane(
+		ownerId: string,
+		url = "about:blank",
+	): Promise<{ tabId: number; targetId: string; windowId?: number }> {
+		if (ownerId.length === 0) throw new Error("Lane ownerId must be a non-empty string.");
+		if (this.#drainingLanes.has(ownerId)) {
+			throw new Error("Lane is shutting down and cannot create tabs.");
+		}
+		const tab = await this.#createOwnedTarget({ url }, ownerId);
+		return { tabId: tab.tabId, targetId: tab.targetId, windowId: tab.windowId };
+	}
+
+	/**
+	 * Issue a short-lived, single-use close approval grant bound to the current extension generation,
+	 * lane identity, exact tab ID, and optional expected window ID. Never approves a foreign lane's tab.
+	 */
+	issueCloseApproval(input: TabApprovalGrantInput): TabApprovalGrant {
+		if (!this.extensionConnected) throw new Error("The extension is not connected.");
+		if (input.ownerId.length === 0) throw new Error("Lane ownerId must be a non-empty string.");
+		if (!Number.isSafeInteger(input.tabId) || input.tabId <= 0) {
+			throw new Error("Approved tab ID must be a positive integer.");
+		}
+		const tracked = this.#tabs.get(input.tabId);
+		if (tracked && tracked.ownerId !== undefined && tracked.ownerId !== input.ownerId) {
+			throw new Error("Cannot approve closure of a tab owned by another lane.");
+		}
+		if (
+			input.expectedWindowId !== undefined &&
+			(!Number.isSafeInteger(input.expectedWindowId) || input.expectedWindowId <= 0)
+		) {
+			throw new Error("Expected window ID must be a positive integer.");
+		}
+		const expectedWindowId = input.expectedWindowId ?? tracked?.windowId;
+		if (tracked === undefined && expectedWindowId === undefined) {
+			throw new Error("Approving closure of an untracked tab requires expectedWindowId.");
+		}
+		const ttlMs = Math.min(MAX_APPROVAL_TTL_MS, Math.max(1, Math.floor(input.ttlMs ?? DEFAULT_APPROVAL_TTL_MS)));
+		const grantId = generateSecret();
+		this.#scrub.push(grantId);
+		const grant: StoredApprovalGrant = {
+			grantId,
+			ownerId: input.ownerId,
+			tabId: input.tabId,
+			expectedWindowId,
+			generation: this.#generation,
+			action: "close",
+			expiresAt: Date.now() + ttlMs,
+			consumed: false,
+		};
+		this.#approvalGrants.set(grantId, grant);
+		return {
+			grantId: grant.grantId,
+			ownerId: grant.ownerId,
+			tabId: grant.tabId,
+			expectedWindowId: grant.expectedWindowId,
+			generation: grant.generation,
+			action: grant.action,
+			expiresAt: grant.expiresAt,
+		};
+	}
+
+	/**
+	 * Query live tab inventory through `chrome.tabs.query` when supported, distinguishing
+	 * live, partial (tracked-only fallback), metadata-denied, unavailable, and empty results.
+	 * Foreign lanes' tabs are excluded before metadata is returned; URLs and titles are redacted.
+	 */
+	async queryLiveInventory(ownerId?: string): Promise<LiveTabInventoryResult> {
+		if (!this.extensionConnected) {
+			return {
+				status: "unavailable",
+				metadataStatus: "unavailable",
+				generation: this.#generation,
+				liveQuerySupported: false,
+				windowTabCounts: {},
+				totalLiveTabs: 0,
+				hiddenForeignTabCount: 0,
+				tabs: [],
+				reason: "The extension is not connected.",
+			};
+		}
+		const queried = await this.#queryChromeTabs();
+		if (queried.kind === "live") {
+			this.#reconcileWithLiveTabs(queried.tabs);
+			const windowTabCounts: Record<number, number> = {};
+			const entries: LiveTabInventoryEntry[] = [];
+			let hiddenForeignTabCount = 0;
+			for (const liveTab of queried.tabs) {
+				if (liveTab.windowId !== undefined) {
+					windowTabCounts[liveTab.windowId] = (windowTabCounts[liveTab.windowId] ?? 0) + 1;
+				}
+				const tracked = this.#tabs.get(liveTab.id);
+				if (tracked && tracked.ownerId !== undefined && tracked.ownerId !== ownerId) {
+					hiddenForeignTabCount++;
+					continue;
+				}
+				const rawUrl = liveTab.url ?? liveTab.pendingUrl ?? tracked?.url;
+				const rawTitle = liveTab.title ?? tracked?.title;
+				const metadataDenied =
+					liveTab.url === undefined && liveTab.pendingUrl === undefined && liveTab.title === undefined;
+				entries.push({
+					tabId: liveTab.id,
+					windowId: liveTab.windowId ?? tracked?.windowId,
+					...(tracked === undefined ? {} : { targetId: tracked.targetId }),
+					url: rawUrl === undefined ? "[metadata denied]" : redactTabInventoryUrl(rawUrl),
+					title:
+						metadataDenied && rawTitle === undefined ? "[metadata denied]" : redactTabInventoryTitle(rawTitle),
+					metadataDenied,
+					tracked: tracked !== undefined,
+					ownership: tracked === undefined ? "untracked" : tracked.ownerId === undefined ? "attached" : "owned",
+					...(tracked === undefined ? {} : { lifecycleState: tracked.lifecycleState }),
+				});
+			}
+			return {
+				status: "live",
+				metadataStatus: queried.metadataStatus,
+				generation: this.#generation,
+				liveQuerySupported: true,
+				windowTabCounts,
+				totalLiveTabs: queried.tabs.length,
+				hiddenForeignTabCount,
+				tabs: entries,
+			};
+		}
+		if (queried.kind === "unavailable") {
+			return {
+				status: "unavailable",
+				metadataStatus: "unavailable",
+				generation: this.#generation,
+				liveQuerySupported: false,
+				windowTabCounts: {},
+				totalLiveTabs: 0,
+				hiddenForeignTabCount: 0,
+				tabs: [],
+				reason: queried.reason,
+			};
+		}
+		// Partial fallback: live query unsupported or temporarily failed; report only tracked tabs visible to ownerId.
+		const windowTabCounts: Record<number, number> = {};
+		const entries: LiveTabInventoryEntry[] = [];
+		let hiddenForeignTabCount = 0;
+		for (const tracked of this.#tabs.values()) {
+			if (tracked.windowId !== undefined) {
+				windowTabCounts[tracked.windowId] = (windowTabCounts[tracked.windowId] ?? 0) + 1;
+			}
+			if (tracked.ownerId !== undefined && tracked.ownerId !== ownerId) {
+				hiddenForeignTabCount++;
+				continue;
+			}
+			entries.push({
+				tabId: tracked.tabId,
+				windowId: tracked.windowId,
+				targetId: tracked.targetId,
+				url: redactTabInventoryUrl(tracked.url),
+				title: redactTabInventoryTitle(tracked.title),
+				metadataDenied: false,
+				tracked: true,
+				ownership: tracked.ownerId === undefined ? "attached" : "owned",
+				lifecycleState: tracked.lifecycleState,
+			});
+		}
+		return {
+			status: "partial",
+			metadataStatus: "partial",
+			generation: this.#generation,
+			liveQuerySupported: false,
+			windowTabCounts,
+			totalLiveTabs: this.#tabs.size,
+			hiddenForeignTabCount,
+			tabs: entries,
+			reason: queried.reason,
+		};
+	}
+
+	/**
+	 * Reconcile tracked tabs against live `chrome.tabs.query` state. Drops stale tracked entries
+	 * that no longer exist in Chrome without sending `chrome.tabs.remove`, and never claims
+	 * untracked live tabs as owned.
+	 */
+	async reconcile(): Promise<ReconcileResult> {
+		const queried = await this.#queryChromeTabs();
+		if (queried.kind !== "live") {
+			return {
+				generation: this.#generation,
+				liveQuerySupported: false,
+				keptTabIds: [...this.#tabs.keys()],
+				removedStaleTabIds: [],
+				untrackedLiveCount: 0,
+				reason: queried.reason,
+			};
+		}
+		const { keptTabIds, removedStaleTabIds, untrackedLiveCount } = this.#reconcileWithLiveTabs(queried.tabs);
+		return {
+			generation: this.#generation,
+			liveQuerySupported: true,
+			keptTabIds,
+			removedStaleTabIds,
+			untrackedLiveCount,
+		};
+	}
+
+	/** Close one tracked tab positively owned by `ownerId`, serialized with live window preservation. */
+	async closeLaneTab(targetId: string, ownerId: string): Promise<TabCloseResult> {
+		const tab = this.#tabByTargetId(targetId);
+		if (!tab) {
+			return { tabId: 0, targetId, outcome: "already-closed", reason: "Tab is no longer tracked." };
+		}
+		if (tab.ownerId !== ownerId) {
+			return {
+				tabId: tab.tabId,
+				targetId: tab.targetId,
+				windowId: tab.windowId,
+				outcome: "retained-owner-conflict",
+				reason: "Cannot close a tab that is not owned by this lane.",
+			};
+		}
+		return await this.#enqueueClose(() =>
+			this.#closeTabLocked(tab.tabId, {
+				ownerId,
+				allowOwnerless: false,
+				requireLiveWindowPreservation: false,
+			}),
+		);
+	}
+
+	/** Consume an exact single-use approval grant, revalidate live state, and close the approved tab. */
+	async closeApprovedTab(grantId: string, callerOwnerId: string): Promise<TabCloseResult> {
+		const validation = this.#validateAndConsumeGrant(grantId, callerOwnerId);
+		if (!validation.ok) throw new Error(validation.reason);
+		const grant = validation.grant;
+		const tracked = this.#tabs.get(grant.tabId);
+		if (tracked && tracked.ownerId !== undefined && tracked.ownerId !== callerOwnerId) {
+			return {
+				tabId: grant.tabId,
+				targetId: tracked.targetId,
+				windowId: tracked.windowId,
+				outcome: "retained-owner-conflict",
+				reason: "Cannot close a tab owned by another lane.",
+			};
+		}
+		if (tracked === undefined && grant.expectedWindowId === undefined) {
+			return {
+				tabId: grant.tabId,
+				outcome: "retained-identity-unknown",
+				reason: "Closing an untracked tab requires an expected window ID.",
+			};
+		}
+		return await this.#enqueueClose(() =>
+			this.#closeTabLocked(grant.tabId, {
+				ownerId: callerOwnerId,
+				expectedWindowId: grant.expectedWindowId,
+				allowOwnerless: true,
+				// Closing an untracked operator tab requires live window-preservation proof.
+				requireLiveWindowPreservation: tracked === undefined,
+			}),
+		);
+	}
+
+	/**
+	 * Bounded, idempotent lane-exit cleanup: stops admitting new operations for `ownerId`,
+	 * processes only positively owned tabs of the current generation one by one with live
+	 * re-query and last-tab preservation, and returns a per-tab receipt.
+	 */
+	async cleanupLaneTabs(ownerId: string, opts: LaneCleanupOptions = {}): Promise<LaneCleanupReceipt> {
+		if (opts.revokeLane !== false) this.revokeLane(ownerId);
+		const generation = this.#generation;
+		const deadlineMs = Math.max(1, Math.floor(opts.deadlineMs ?? DEFAULT_CLEANUP_DEADLINE_MS));
+		const maxAttempts = Math.max(1, Math.floor(opts.maxAttempts ?? DEFAULT_CLEANUP_MAX_ATTEMPTS));
+		const deadlineAt = performance.now() + deadlineMs;
+		const candidates = [...this.#tabs.values()].filter(
+			tab => tab.ownerId === ownerId && tab.generation === generation,
+		);
+		const candidateIds = new Set(candidates.map(tab => tab.tabId));
+		for (const tab of candidates) tab.lifecycleState = "cleanup-requested";
+
+		const entries: TabCleanupEntry[] = [];
+		const abortedWindows = new Set<number>();
+		const externalBaselines = new Map<number, Set<number>>();
+
+		for (const candidate of candidates) {
+			if (!this.#tabs.has(candidate.tabId)) {
+				entries.push({
+					tabId: candidate.tabId,
+					targetId: candidate.targetId,
+					windowId: candidate.windowId,
+					outcome: "already-closed",
+					attempts: 0,
+				});
+				continue;
+			}
+			if (performance.now() >= deadlineAt) {
+				candidate.lifecycleState = "owned";
+				entries.push({
+					tabId: candidate.tabId,
+					targetId: candidate.targetId,
+					windowId: candidate.windowId,
+					outcome: "retryable-error",
+					attempts: 0,
+					reason: "Cleanup deadline exceeded.",
+				});
+				continue;
+			}
+			let lastResult: TabCloseResult | undefined;
+			let attempts = 0;
+			while (attempts < maxAttempts) {
+				if (performance.now() >= deadlineAt) {
+					lastResult = {
+						tabId: candidate.tabId,
+						targetId: candidate.targetId,
+						windowId: candidate.windowId,
+						outcome: "retryable-error",
+						reason: "Cleanup deadline exceeded.",
+					};
+					break;
+				}
+				attempts++;
+				const remainingMs = Math.max(1, Math.floor(deadlineAt - performance.now()));
+				lastResult = await this.#enqueueClose(() =>
+					this.#closeTabLocked(candidate.tabId, {
+						ownerId,
+						allowOwnerless: false,
+						requireLiveWindowPreservation: false,
+						timeoutMs: remainingMs,
+						candidateIds,
+						abortedWindows,
+						externalBaselines,
+					}),
+				);
+				if (lastResult.outcome !== "retryable-error") break;
+			}
+			const finalResult: TabCloseResult = lastResult ?? {
+				tabId: candidate.tabId,
+				targetId: candidate.targetId,
+				windowId: candidate.windowId,
+				outcome: "retryable-error",
+				reason: "Cleanup did not complete.",
+			};
+			if (
+				finalResult.outcome !== "closed" &&
+				finalResult.outcome !== "already-closed" &&
+				this.#tabs.has(candidate.tabId)
+			) {
+				candidate.lifecycleState = "owned";
+			}
+			entries.push({ ...finalResult, attempts });
+		}
+
+		const closedCount = entries.filter(entry => entry.outcome === "closed").length;
+		const retryableCount = entries.filter(entry => entry.outcome === "retryable-error").length;
+		const retainedCount = entries.filter(
+			entry =>
+				entry.outcome === "retained-last-tab" ||
+				entry.outcome === "retained-owner-conflict" ||
+				entry.outcome === "retained-identity-unknown" ||
+				entry.outcome === "retained-window-moved" ||
+				entry.outcome === "retained-external-conflict",
+		).length;
+		return {
+			ownerId,
+			generation,
+			entries,
+			closedCount,
+			retainedCount,
+			retryableCount,
+			abortedWindowIds: [...abortedWindows].sort((a, b) => a - b),
+			completed: retryableCount === 0,
+		};
+	}
+
 	get closed(): boolean {
 		return this.#closed;
 	}
@@ -348,59 +995,88 @@ export class ExtensionRelay {
 	/** Resolve once the extension has connected. */
 	waitForExtension(timeoutMs: number, signal?: AbortSignal): Promise<void> {
 		if (this.#ready) return Promise.resolve();
-		return new Promise<void>((resolve, reject) => {
-			const done = (): void => {
-				clearTimeout(timer);
-				signal?.removeEventListener("abort", onAbort);
-				resolve();
-			};
-			const onAbort = (): void => {
-				clearTimeout(timer);
-				this.#extensionWaiters = this.#extensionWaiters.filter(w => w !== done);
-				reject(
-					signal?.reason instanceof Error ? signal.reason : new Error("Waiting for the extension was aborted."),
-				);
-			};
-			const timer = setTimeout(() => {
-				this.#extensionWaiters = this.#extensionWaiters.filter(w => w !== done);
-				signal?.removeEventListener("abort", onAbort);
-				this.#log("extension connection wait timed out", {
-					port: this.port,
-					extensionConnected: this.extensionConnected,
-					ready: this.#ready,
-					trackedTabCount: this.#tabs.size,
-				});
-				reject(new Error(`The extension did not connect within ${Math.round(timeoutMs / 1000)} s.`));
-			}, timeoutMs);
-			this.#extensionWaiters.push(done);
-			signal?.addEventListener("abort", onAbort, { once: true });
-			if (signal?.aborted) onAbort();
-		});
+		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		const done = (): void => {
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		};
+		const onAbort = (): void => {
+			clearTimeout(timer);
+			this.#extensionWaiters = this.#extensionWaiters.filter(w => w !== done);
+			reject(signal?.reason instanceof Error ? signal.reason : new Error("Waiting for the extension was aborted."));
+		};
+		const timer = setTimeout(() => {
+			this.#extensionWaiters = this.#extensionWaiters.filter(w => w !== done);
+			signal?.removeEventListener("abort", onAbort);
+			this.#log("extension connection wait timed out", {
+				port: this.port,
+				extensionConnected: this.extensionConnected,
+				ready: this.#ready,
+				trackedTabCount: this.#tabs.size,
+			});
+			reject(new Error(`The extension did not connect within ${Math.round(timeoutMs / 1000)} s.`));
+		}, timeoutMs);
+		this.#extensionWaiters.push(done);
+		signal?.addEventListener("abort", onAbort, { once: true });
+		if (signal?.aborted) onAbort();
+		return promise;
 	}
 
 	/**
 	 * Detach every debugger session and drop the extension. Never waits for `chrome.tabs.remove`:
-	 * it does not reply. Returns how many tabs were detached.
+	 * it does not reply. Serializes through `#enqueueClose`, preserves `#pendingRemoval` across
+	 * per-tab live `tabs.query` re-queries (even when `#liveInventory` is still `"unknown"`), and
+	 * enforces window preservation for both tracked tabs and pending bootstrap tabs so disconnect
+	 * never closes a window's final tab. Returns how many tracked tabs were detached.
 	 */
 	async disconnect(): Promise<number> {
-		const tabs = [...this.#tabs.values()];
-		const pendingBootstrapTabs = [...this.#pendingBootstrapTabs];
-		this.#pendingBootstrapTabs.clear();
-		this.#tabs.clear();
-		this.#childSessions.clear();
-		// Removing the last tab first avoids losing the socket when debugger detach closes the extension group.
-		for (const tab of tabs) this.#fireAndForget("chrome.tabs.remove", [tab.tabId]);
-		for (const tabId of pendingBootstrapTabs) this.#fireAndForget("chrome.tabs.remove", [tabId]);
-		await Promise.all(
-			[...tabs.map(tab => tab.tabId), ...pendingBootstrapTabs].map(tabId =>
-				this.#call("chrome.debugger.detach", [{ tabId }], DETACH_TIMEOUT_MS).catch(() => undefined),
-			),
-		);
-		for (const client of this.#clients.values()) client.ws.close(1001, "relay disconnected");
-		this.#clients.clear();
-		this.#extension?.close(1000, "disconnected by veyyon");
-		this.#extension = undefined;
-		return tabs.length;
+		return await this.#enqueueClose(async () => {
+			const tabs = [...this.#tabs.values()];
+			const pendingBootstrapTabs = [...this.#pendingBootstrapTabs];
+			this.#bootstrapUrl = undefined;
+			this.#bootstrapTabId = undefined;
+			this.#pendingBootstrapTabs.clear();
+			this.#tabs.clear();
+			this.#childSessions.clear();
+			this.#approvalGrants.clear();
+			const candidateTabIds = [...new Set([...tabs.map(tab => tab.tabId), ...pendingBootstrapTabs])];
+			if (this.extensionConnected && candidateTabIds.length > 0) {
+				for (const tabId of candidateTabIds) {
+					if (!this.extensionConnected) break;
+					const queried = await this.#queryChromeTabs(DETACH_TIMEOUT_MS);
+					if (queried.kind === "unavailable" || queried.kind === "error") {
+						// Fail conservatively without blind removal when live inventory cannot be queried.
+						break;
+					}
+					if (queried.kind === "unsupported") {
+						// Removing before detach avoids losing the socket when debugger detach closes the extension group.
+						this.#pendingRemoval.add(tabId);
+						this.#fireAndForget("chrome.tabs.remove", [tabId]);
+						continue;
+					}
+					const liveTab = queried.tabs.find(candidate => candidate.id === tabId);
+					if (!liveTab || liveTab.windowId === undefined) continue;
+					const liveInWindow = queried.tabs.filter(
+						candidate => candidate.windowId === liveTab.windowId && !this.#pendingRemoval.has(candidate.id),
+					);
+					if (liveInWindow.length <= 1) continue;
+					this.#pendingRemoval.add(tabId);
+					this.#fireAndForget("chrome.tabs.remove", [tabId]);
+				}
+			}
+			await Promise.all(
+				candidateTabIds.map(tabId =>
+					this.#call("chrome.debugger.detach", [{ tabId }], DETACH_TIMEOUT_MS).catch(() => undefined),
+				),
+			);
+			this.#pendingRemoval.clear();
+			for (const client of this.#clients.values()) client.ws.close(1001, "relay disconnected");
+			this.#clients.clear();
+			this.#extension?.close(1000, "disconnected by veyyon");
+			this.#extension = undefined;
+			return tabs.length;
+		});
 	}
 
 	/** Disconnect, stop listening and remove the state file. */
@@ -457,8 +1133,9 @@ export class ExtensionRelay {
 		}
 		if (parts[0] === "cdp") {
 			if (origin !== null) return new Response("forbidden", { status: 403 });
-			if (!secretsEqual(this.#cdpSecret, parts[1])) return new Response("unauthorized", { status: 401 });
-			const data: SocketData = { role: "cdp", clientId: this.#nextClientId++ };
+			const auth = this.#authenticateCdpSecret(parts[1]);
+			if (!auth.authenticated) return new Response("unauthorized", { status: 401 });
+			const data: SocketData = { role: "cdp", clientId: this.#nextClientId++, ownerId: auth.ownerId };
 			if (server.upgrade(req, { data })) return undefined;
 			return new Response("expected a websocket", { status: 400 });
 		}
@@ -476,6 +1153,18 @@ export class ExtensionRelay {
 		return new Response("not found", { status: 404 });
 	}
 
+	#authenticateCdpSecret(token: string | undefined): { authenticated: boolean; ownerId?: string } {
+		if (secretsEqual(this.#cdpSecret, token)) return { authenticated: true };
+		let matchedOwner: string | undefined;
+		for (const [secret, ownerId] of this.#laneSecrets) {
+			if (secretsEqual(secret, token)) matchedOwner = ownerId;
+		}
+		if (matchedOwner !== undefined && !this.#drainingLanes.has(matchedOwner)) {
+			return { authenticated: true, ownerId: matchedOwner };
+		}
+		return { authenticated: false };
+	}
+
 	#markReady(): void {
 		this.#ready = true;
 		const waiters = this.#extensionWaiters;
@@ -486,14 +1175,27 @@ export class ExtensionRelay {
 	#onOpen(ws: ServerWebSocket<SocketData>): void {
 		if (ws.data.role === "extension") {
 			this.#extension = ws;
-			this.#log("extension websocket accepted", { port: this.port });
+			this.#generation++;
+			this.#liveInventory = "unknown";
+			this.#metadataAccess = "unknown";
+			this.#eventsObserved = { onAttached: false, onDetached: false, onUpdated: false, onReplaced: false };
+			this.#approvalGrants.clear();
+			this.#pendingRemoval.clear();
+			this.#log("extension websocket accepted", { port: this.port, generation: this.#generation });
 			if (this.#bootstrapUrl === undefined) this.#markReady();
 			return;
 		}
 		const clientId = ws.data.clientId;
 		this.#log("CDP websocket accepted", { port: this.port, clientId: ws.data.clientId });
 		if (clientId === undefined) return;
-		this.#clients.set(clientId, { id: clientId, ws, discover: false, autoAttach: false, sessions: new Map() });
+		this.#clients.set(clientId, {
+			id: clientId,
+			ws,
+			ownerId: ws.data.ownerId,
+			discover: false,
+			autoAttach: false,
+			sessions: new Map(),
+		});
 	}
 
 	#onSocketClose(ws: ServerWebSocket<SocketData>): void {
@@ -510,6 +1212,11 @@ export class ExtensionRelay {
 	#onExtensionGone(): void {
 		this.#extension = undefined;
 		this.#ready = false;
+		this.#generation++;
+		this.#liveInventory = "unknown";
+		this.#metadataAccess = "unknown";
+		this.#approvalGrants.clear();
+		this.#pendingRemoval.clear();
 		this.#tabs.clear();
 		this.#childSessions.clear();
 		for (const pending of this.#pending.values()) {
@@ -538,7 +1245,14 @@ export class ExtensionRelay {
 		if (request instanceof type.errors) return;
 		const client = ws.data.clientId === undefined ? undefined : this.#clients.get(ws.data.clientId);
 		if (!client) return;
-		void this.#handleCdp(client, request.id, request.method, request.params ?? {}, request.sessionId, request.timeoutMs);
+		void this.#handleCdp(
+			client,
+			request.id,
+			request.method,
+			request.params ?? {},
+			request.sessionId,
+			request.timeoutMs,
+		);
 	}
 
 	// ----- Extension RPC -----------------------------------------------------------------
@@ -547,30 +1261,30 @@ export class ExtensionRelay {
 		const ws = this.#extension;
 		if (!ws) return Promise.reject(new Error("The extension is not connected."));
 		const id = this.#nextCallId++;
-		return new Promise<unknown>((resolve, reject) => {
-			const timer = setTimeout(() => {
-				const debuggee = params[0];
-				const cdpMethod =
-					method === "chrome.debugger.sendCommand" && Array.isArray(params) && typeof params[1] === "string"
-						? params[1]
-						: undefined;
-				this.#log("extension RPC timed out", {
-					port: this.port,
-					method,
-					...(cdpMethod === undefined ? {} : { cdpMethod: diagnosticMethod(cdpMethod, this.#scrub) }),
-					...(typeof debuggee === "object" &&
-					debuggee !== null &&
-					"tabId" in debuggee &&
-					typeof debuggee.tabId === "number"
-						? { tabId: debuggee.tabId }
-						: {}),
-				});
-				this.#pending.delete(id);
-				reject(new Error(`The extension did not answer ${method} within ${Math.round(timeoutMs / 1000)} s.`));
-			}, timeoutMs);
-			this.#pending.set(id, { resolve, reject, timer });
-			ws.send(JSON.stringify({ id, method, params }));
-		});
+		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
+		const timer = setTimeout(() => {
+			const debuggee = params[0];
+			const cdpMethod =
+				method === "chrome.debugger.sendCommand" && Array.isArray(params) && typeof params[1] === "string"
+					? params[1]
+					: undefined;
+			this.#log("extension RPC timed out", {
+				port: this.port,
+				method,
+				...(cdpMethod === undefined ? {} : { cdpMethod: diagnosticMethod(cdpMethod, this.#scrub) }),
+				...(typeof debuggee === "object" &&
+				debuggee !== null &&
+				"tabId" in debuggee &&
+				typeof debuggee.tabId === "number"
+					? { tabId: debuggee.tabId }
+					: {}),
+			});
+			this.#pending.delete(id);
+			reject(new Error(`The extension did not answer ${method} within ${Math.round(timeoutMs / 1000)} s.`));
+		}, timeoutMs);
+		this.#pending.set(id, { resolve, reject, timer });
+		ws.send(JSON.stringify({ id, method, params }));
+		return promise;
 	}
 
 	/** Send a command and never wait for its reply (`chrome.tabs.remove` has none). */
@@ -586,8 +1300,9 @@ export class ExtensionRelay {
 			this.#pending.delete(message.id);
 			if (!pending) return;
 			clearTimeout(pending.timer);
-			if (message.error !== undefined) pending.reject(new Error(errorText(message.error)));
-			else pending.resolve(message.result);
+			if (message.error !== undefined) {
+				pending.reject(new ExtensionRpcError(errorText(message.error), extractRpcErrorCode(message.error)));
+			} else pending.resolve(message.result);
 			return;
 		}
 		if (message.method === undefined) return;
@@ -602,8 +1317,56 @@ export class ExtensionRelay {
 				return;
 			}
 			case "chrome.tabs.onRemoved":
-				if (typeof params[0] === "number") this.#dropTab(params[0]);
+				if (typeof params[0] === "number") {
+					this.#pendingRemoval.delete(params[0]);
+					this.#dropTab(params[0]);
+				}
 				return;
+			case "chrome.tabs.onAttached": {
+				const tabId = params[0];
+				const attachInfo = relaySchemas.value.tabAttachInfo(params[1]);
+				if (typeof tabId !== "number" || attachInfo instanceof type.errors) return;
+				this.#eventsObserved.onAttached = true;
+				const tracked = this.#tabs.get(tabId);
+				if (tracked) tracked.windowId = attachInfo.newWindowId;
+				return;
+			}
+			case "chrome.tabs.onDetached": {
+				const tabId = params[0];
+				const detachInfo = relaySchemas.value.tabDetachInfo(params[1]);
+				if (typeof tabId !== "number" || detachInfo instanceof type.errors) return;
+				this.#eventsObserved.onDetached = true;
+				const tracked = this.#tabs.get(tabId);
+				if (tracked) tracked.windowId = undefined;
+				return;
+			}
+			case "chrome.tabs.onUpdated": {
+				const tabId = params[0];
+				const changeInfo = relaySchemas.value.tabUpdateInfo(params[1]);
+				if (typeof tabId !== "number" || changeInfo instanceof type.errors) return;
+				this.#eventsObserved.onUpdated = true;
+				const tracked = this.#tabs.get(tabId);
+				if (!tracked) return;
+				const snapshot = params[2] === undefined ? undefined : relaySchemas.value.tabUpdateSnapshot(params[2]);
+				const validSnapshot = snapshot instanceof type.errors ? undefined : snapshot;
+				if (validSnapshot?.windowId !== undefined) tracked.windowId = validSnapshot.windowId;
+				if (changeInfo.url !== undefined) tracked.url = changeInfo.url;
+				else if (validSnapshot?.url !== undefined) tracked.url = validSnapshot.url;
+				else if (validSnapshot?.pendingUrl !== undefined) tracked.url = validSnapshot.pendingUrl;
+				if (changeInfo.title !== undefined) tracked.title = changeInfo.title;
+				else if (validSnapshot?.title !== undefined) tracked.title = validSnapshot.title;
+				return;
+			}
+			case "chrome.tabs.onReplaced": {
+				const addedTabId = params[0];
+				const removedTabId = params[1];
+				if (typeof addedTabId !== "number" || typeof removedTabId !== "number") return;
+				this.#eventsObserved.onReplaced = true;
+				this.#pendingRemoval.delete(removedTabId);
+				// Remove the stale ownership record without claiming or closing the unverified replacement tab.
+				this.#dropTab(removedTabId);
+				return;
+			}
 			case "chrome.tabs.onCreated": {
 				const tab = relaySchemas.value.tab(params[0]);
 				if (tab instanceof type.errors) return;
@@ -625,7 +1388,12 @@ export class ExtensionRelay {
 					void this.#bootstrapReady.catch(() => undefined);
 					return;
 				}
-				if (tab.openerTabId === undefined || !this.#tabs.has(tab.openerTabId)) return;
+				const openerTab = tab.openerTabId === undefined ? undefined : this.#tabs.get(tab.openerTabId);
+				if (!openerTab) return;
+				if (openerTab.ownerId !== undefined && this.#drainingLanes.has(openerTab.ownerId)) {
+					this.#fireAndForget("chrome.tabs.remove", [tab.id]);
+					return;
+				}
 				if (landing !== undefined && landing !== "") {
 					const decision = checkNavigation(landing);
 					if (!decision.allowed) {
@@ -634,7 +1402,7 @@ export class ExtensionRelay {
 						return;
 					}
 				}
-				void this.#registerTab(tab.id, false, tab.windowId).catch(error =>
+				void this.#registerTab(tab.id, false, tab.windowId, openerTab.ownerId).catch(error =>
 					this.#log("could not adopt a popup", { error: errorText(error) }),
 				);
 				return;
@@ -858,9 +1626,325 @@ export class ExtensionRelay {
 		this.#onAudit?.(entry);
 	}
 
+	// ----- Live query, reconciliation, grants and serialized close --------------------------
+
+	async #queryChromeTabs(timeoutMs = EXTENSION_CALL_TIMEOUT_MS): Promise<QueryTabsOutcome> {
+		if (!this.extensionConnected) {
+			return { kind: "unavailable", reason: "The extension is not connected." };
+		}
+		if (this.#liveInventory === "unsupported") {
+			return { kind: "unsupported", reason: "The connected extension does not support chrome.tabs.query." };
+		}
+		let raw: unknown;
+		try {
+			raw = await this.#call("chrome.tabs.query", [{}], timeoutMs);
+		} catch (error) {
+			const reason = redactSecrets(errorText(error), this.#scrub);
+			if (!this.extensionConnected) return { kind: "unavailable", reason };
+			// Only explicit unsupported-method errors latch `#liveInventory = "unsupported"`, and never
+			// after live inventory already succeeded on this connection generation.
+			if (this.#liveInventory === "unknown" && isUnsupportedTabsQueryError(error)) {
+				this.#liveInventory = "unsupported";
+				return { kind: "unsupported", reason };
+			}
+			return { kind: "error", reason };
+		}
+		if (!Array.isArray(raw)) {
+			const reason = "The connected extension did not return a tab array for chrome.tabs.query.";
+			return { kind: "error", reason };
+		}
+		const tabs: QueriedChromeTab[] = [];
+		for (const item of raw) {
+			const parsed = relaySchemas.value.queriedTab(item);
+			if (parsed instanceof type.errors) {
+				const reason = "chrome.tabs.query returned a malformed tab entry.";
+				return { kind: "error", reason };
+			}
+			tabs.push(parsed);
+		}
+		this.#liveInventory = "supported";
+		const liveIds = new Set(tabs.map(tab => tab.id));
+		for (const removingId of [...this.#pendingRemoval]) {
+			if (!liveIds.has(removingId)) this.#pendingRemoval.delete(removingId);
+		}
+		let withMetadata = 0;
+		for (const tab of tabs) {
+			if (tab.url !== undefined || tab.pendingUrl !== undefined || tab.title !== undefined) withMetadata++;
+		}
+		const metadataStatus: "full" | "partial" | "metadata-denied" =
+			tabs.length === 0
+				? "full"
+				: withMetadata === 0
+					? "metadata-denied"
+					: withMetadata === tabs.length
+						? "full"
+						: "partial";
+		this.#metadataAccess = metadataStatus;
+		return { kind: "live", tabs, metadataStatus };
+	}
+
+	#reconcileWithLiveTabs(liveTabs: readonly QueriedChromeTab[]): {
+		keptTabIds: number[];
+		removedStaleTabIds: number[];
+		untrackedLiveCount: number;
+	} {
+		const liveById = new Map<number, QueriedChromeTab>();
+		for (const liveTab of liveTabs) liveById.set(liveTab.id, liveTab);
+		const keptTabIds: number[] = [];
+		const removedStaleTabIds: number[] = [];
+		for (const [tabId, tracked] of [...this.#tabs.entries()]) {
+			const live = liveById.get(tabId);
+			if (!live) {
+				removedStaleTabIds.push(tabId);
+				this.#pendingRemoval.delete(tabId);
+				this.#dropTab(tabId);
+				continue;
+			}
+			if (live.windowId !== undefined) tracked.windowId = live.windowId;
+			if (live.url !== undefined) tracked.url = live.url;
+			else if (live.pendingUrl !== undefined) tracked.url = live.pendingUrl;
+			if (live.title !== undefined) tracked.title = live.title;
+			keptTabIds.push(tabId);
+		}
+		let untrackedLiveCount = 0;
+		for (const liveTab of liveTabs) {
+			if (!this.#tabs.has(liveTab.id)) untrackedLiveCount++;
+		}
+		return {
+			keptTabIds: keptTabIds.sort((a, b) => a - b),
+			removedStaleTabIds: removedStaleTabIds.sort((a, b) => a - b),
+			untrackedLiveCount,
+		};
+	}
+
+	#enqueueClose<T>(operation: () => Promise<T>): Promise<T> {
+		const run = this.#closeChain.then(operation);
+		this.#closeChain = run.then(
+			() => undefined,
+			() => undefined,
+		);
+		return run;
+	}
+
+	#validateAndConsumeGrant(
+		grantId: string,
+		callerOwnerId: string,
+		expectedTabId?: number,
+	): { ok: true; grant: StoredApprovalGrant } | { ok: false; reason: string } {
+		const grant = this.#approvalGrants.get(grantId);
+		if (!grant) return { ok: false, reason: "Approval grant is unknown." };
+		if (grant.consumed) return { ok: false, reason: "Approval grant has already been used." };
+		if (grant.ownerId !== callerOwnerId) return { ok: false, reason: "Approval grant belongs to another lane." };
+		if (expectedTabId !== undefined && grant.tabId !== expectedTabId) {
+			return { ok: false, reason: "Approval grant does not match the target tab." };
+		}
+		if (grant.generation !== this.#generation) {
+			this.#approvalGrants.delete(grantId);
+			return { ok: false, reason: "Approval grant is stale after extension reconnect." };
+		}
+		if (Date.now() > grant.expiresAt) {
+			this.#approvalGrants.delete(grantId);
+			return { ok: false, reason: "Approval grant has expired." };
+		}
+		grant.consumed = true;
+		return { ok: true, grant };
+	}
+
+	async #closeTabLocked(
+		tabId: number,
+		opts: {
+			ownerId?: string;
+			expectedWindowId?: number;
+			allowOwnerless: boolean;
+			requireLiveWindowPreservation: boolean;
+			timeoutMs?: number;
+			candidateIds?: ReadonlySet<number>;
+			abortedWindows?: Set<number>;
+			externalBaselines?: Map<number, Set<number>>;
+		},
+	): Promise<TabCloseResult> {
+		const tracked = this.#tabs.get(tabId);
+		if (tracked) {
+			if (tracked.ownerId !== undefined && tracked.ownerId !== opts.ownerId) {
+				return {
+					tabId,
+					targetId: tracked.targetId,
+					windowId: tracked.windowId,
+					outcome: "retained-owner-conflict",
+					reason: "Cannot close a tab owned by another lane.",
+				};
+			}
+			if (tracked.ownerId === undefined && !opts.allowOwnerless) {
+				return {
+					tabId,
+					targetId: tracked.targetId,
+					windowId: tracked.windowId,
+					outcome: "retained-owner-conflict",
+					reason: "Cannot close an ownerless tab without an exact approval grant.",
+				};
+			}
+		}
+		if (!this.extensionConnected) {
+			return {
+				tabId,
+				...(tracked === undefined ? {} : { targetId: tracked.targetId, windowId: tracked.windowId }),
+				outcome: "retryable-error",
+				reason: "The extension is not connected.",
+			};
+		}
+		if (tracked) tracked.lifecycleState = "closing";
+
+		const queried = await this.#queryChromeTabs(opts.timeoutMs ?? EXTENSION_CALL_TIMEOUT_MS);
+		if (queried.kind === "unavailable" || queried.kind === "error") {
+			if (tracked) tracked.lifecycleState = tracked.ownerId === undefined ? "attached" : "owned";
+			return {
+				tabId,
+				...(tracked === undefined ? {} : { targetId: tracked.targetId, windowId: tracked.windowId }),
+				outcome: "retryable-error",
+				reason: queried.reason,
+			};
+		}
+		if (queried.kind === "unsupported") {
+			if (opts.requireLiveWindowPreservation || tracked === undefined) {
+				if (tracked) tracked.lifecycleState = tracked.ownerId === undefined ? "attached" : "owned";
+				return {
+					tabId,
+					...(tracked === undefined ? {} : { targetId: tracked.targetId, windowId: tracked.windowId }),
+					outcome: "retained-identity-unknown",
+					reason: "Live tabs.query is unavailable, so window preservation cannot be verified for this tab.",
+				};
+			}
+			this.#pendingRemoval.add(tabId);
+			this.#fireAndForget("chrome.tabs.remove", [tabId]);
+			this.#dropTab(tabId);
+			return {
+				tabId,
+				targetId: tracked.targetId,
+				windowId: tracked.windowId,
+				outcome: "closed",
+			};
+		}
+
+		// Live query succeeded: revalidate target existence, current window, external changes, and last-tab constraint.
+		const liveTab = queried.tabs.find(candidate => candidate.id === tabId);
+		if (!liveTab) {
+			this.#pendingRemoval.delete(tabId);
+			this.#dropTab(tabId);
+			return {
+				tabId,
+				...(tracked === undefined ? {} : { targetId: tracked.targetId, windowId: tracked.windowId }),
+				outcome: "already-closed",
+			};
+		}
+		if (liveTab.windowId === undefined) {
+			if (tracked) tracked.lifecycleState = tracked.ownerId === undefined ? "attached" : "owned";
+			return {
+				tabId,
+				...(tracked === undefined ? {} : { targetId: tracked.targetId }),
+				outcome: "retained-identity-unknown",
+				reason: "Live tab window membership is unknown.",
+			};
+		}
+		const currentWindowId = liveTab.windowId;
+		if (tracked) tracked.windowId = currentWindowId;
+		if (opts.expectedWindowId !== undefined && currentWindowId !== opts.expectedWindowId) {
+			if (tracked) tracked.lifecycleState = tracked.ownerId === undefined ? "attached" : "owned";
+			return {
+				tabId,
+				...(tracked === undefined ? {} : { targetId: tracked.targetId }),
+				windowId: currentWindowId,
+				outcome: "retained-window-moved",
+				reason: `Tab ${tabId} moved from window ${opts.expectedWindowId} to window ${currentWindowId}; revalidation refused close.`,
+			};
+		}
+
+		const liveInWindow = queried.tabs.filter(
+			candidate => candidate.windowId === currentWindowId && !this.#pendingRemoval.has(candidate.id),
+		);
+		if (opts.abortedWindows?.has(currentWindowId)) {
+			if (tracked) tracked.lifecycleState = tracked.ownerId === undefined ? "attached" : "owned";
+			return {
+				tabId,
+				...(tracked === undefined ? {} : { targetId: tracked.targetId }),
+				windowId: currentWindowId,
+				outcome: liveInWindow.length <= 1 ? "retained-last-tab" : "retained-external-conflict",
+				reason: `Aborted remaining closes in window ${currentWindowId} after conflicting external change.`,
+			};
+		}
+		if (opts.externalBaselines && opts.candidateIds) {
+			const nonCandidateIds = new Set(
+				liveInWindow.filter(candidate => !opts.candidateIds?.has(candidate.id)).map(candidate => candidate.id),
+			);
+			const baseline = opts.externalBaselines.get(currentWindowId);
+			if (!baseline) {
+				opts.externalBaselines.set(currentWindowId, nonCandidateIds);
+			} else {
+				const externalDisappeared = [...baseline].some(externalId => !nonCandidateIds.has(externalId));
+				if (externalDisappeared) {
+					opts.abortedWindows?.add(currentWindowId);
+					if (tracked) tracked.lifecycleState = tracked.ownerId === undefined ? "attached" : "owned";
+					return {
+						tabId,
+						...(tracked === undefined ? {} : { targetId: tracked.targetId }),
+						windowId: currentWindowId,
+						outcome: liveInWindow.length <= 1 ? "retained-last-tab" : "retained-external-conflict",
+						reason: `Conflicting external change detected in window ${currentWindowId}; aborted remaining closes.`,
+					};
+				}
+			}
+		}
+
+		if (liveInWindow.length <= 1) {
+			if (tracked) tracked.lifecycleState = tracked.ownerId === undefined ? "attached" : "owned";
+			return {
+				tabId,
+				...(tracked === undefined ? {} : { targetId: tracked.targetId }),
+				windowId: currentWindowId,
+				outcome: "retained-last-tab",
+				reason: `Cannot close the last remaining tab in window ${currentWindowId}.`,
+			};
+		}
+
+		this.#pendingRemoval.add(tabId);
+		this.#fireAndForget("chrome.tabs.remove", [tabId]);
+		this.#dropTab(tabId);
+		return {
+			tabId,
+			...(tracked === undefined ? {} : { targetId: tracked.targetId }),
+			windowId: currentWindowId,
+			outcome: "closed",
+		};
+	}
+
 	// ----- Tabs and sessions ---------------------------------------------------------------
 
-	async #registerTab(tabId: number, bootstrap = false, windowId?: number): Promise<OwnedTab> {
+	#canAccessTab(client: CdpClient, tab: OwnedTab): boolean {
+		if (tab.ownerId === undefined) return true;
+		return client.ownerId !== undefined && client.ownerId === tab.ownerId;
+	}
+
+	#canCloseTab(
+		client: CdpClient,
+		tab: OwnedTab,
+		approvalGrantId?: string,
+	): { allowed: true; expectedWindowId?: number } | { allowed: false; reason: string } {
+		if (tab.ownerId !== undefined) {
+			if (client.ownerId === tab.ownerId) return { allowed: true };
+			return { allowed: false, reason: "Cannot close a tab owned by another lane." };
+		}
+		if (client.ownerId === undefined) return { allowed: true };
+		if (approvalGrantId === undefined) {
+			return {
+				allowed: false,
+				reason: "Closing an ownerless tab from an authenticated lane requires an exact approval grant.",
+			};
+		}
+		const validated = this.#validateAndConsumeGrant(approvalGrantId, client.ownerId, tab.tabId);
+		if (!validated.ok) return { allowed: false, reason: validated.reason };
+		return { allowed: true, expectedWindowId: validated.grant.expectedWindowId };
+	}
+
+	async #registerTab(tabId: number, bootstrap = false, windowId?: number, ownerId?: string): Promise<OwnedTab> {
 		let mainFrameId: string;
 		let url = "about:blank";
 		let title = "";
@@ -892,9 +1976,20 @@ export class ExtensionRelay {
 			throw error;
 		}
 		if (bootstrap) this.#pendingBootstrapTabs.delete(tabId);
-		const tab: OwnedTab = { tabId, windowId, targetId: `ext-${tabId}`, mainFrameId, url, title };
+		const tab: OwnedTab = {
+			tabId,
+			windowId,
+			targetId: `ext-${tabId}`,
+			mainFrameId,
+			url,
+			title,
+			ownerId,
+			generation: this.#generation,
+			lifecycleState: ownerId === undefined ? "attached" : "owned",
+		};
 		this.#tabs.set(tabId, tab);
 		for (const client of this.#clients.values()) {
+			if (!this.#canAccessTab(client, tab)) continue;
 			if (client.discover)
 				this.#send(client, {
 					method: "Target.targetCreated",
@@ -929,15 +2024,20 @@ export class ExtensionRelay {
 	#dropTab(tabId: number): void {
 		const tab = this.#tabs.get(tabId);
 		if (!tab) return;
+		tab.lifecycleState = "closed";
 		this.#tabs.delete(tabId);
 		for (const [child, owner] of this.#childSessions) if (owner === tabId) this.#childSessions.delete(child);
 		for (const client of this.#clients.values()) {
+			let hadSession = false;
 			for (const [sessionId, owner] of client.sessions) {
 				if (owner !== tabId) continue;
+				hadSession = true;
 				client.sessions.delete(sessionId);
 				this.#send(client, { method: "Target.detachedFromTarget", params: { sessionId, targetId: tab.targetId } });
 			}
-			this.#send(client, { method: "Target.targetDestroyed", params: { targetId: tab.targetId } });
+			if (hadSession || this.#canAccessTab(client, tab)) {
+				this.#send(client, { method: "Target.targetDestroyed", params: { targetId: tab.targetId } });
+			}
 		}
 	}
 
@@ -1001,15 +2101,42 @@ export class ExtensionRelay {
 		params: Record<string, unknown>,
 		timeoutMs: number | undefined,
 	): Promise<unknown> {
+		if (client.ownerId !== undefined && this.#drainingLanes.has(client.ownerId)) {
+			throw new Error("Lane is shutting down and no longer accepts commands.");
+		}
 		const rootTab = client.sessions.get(sessionId);
 		const childTab = this.#childSessions.get(sessionId);
 		const tabId = rootTab ?? childTab;
-		if (tabId === undefined || !this.#tabs.has(tabId)) throw new Error(`Session ${sessionId} is not attached.`);
+		const tab = tabId === undefined ? undefined : this.#tabs.get(tabId);
+		if (tabId === undefined || !tab || !this.#canAccessTab(client, tab)) {
+			throw new Error(`Session ${sessionId} is not attached.`);
+		}
+		// Child sessions belong to the tab's root debuggee; require the client to hold a session on that tab.
+		if (rootTab === undefined && ![...client.sessions.values()].includes(tabId)) {
+			throw new Error(`Session ${sessionId} is not attached.`);
+		}
 		// The relay owns auto-attach (it is what keeps new targets paused until they are gated). A client's
 		// own call is acknowledged and ignored, so it can neither turn auto-attach off nor widen it.
 		if (method === "Target.setAutoAttach") return {};
 		const blocked = checkCdpMethod(method);
 		if (!blocked.allowed) throw new Error(blocked.reason);
+		if (method === "Page.close") {
+			const approvalGrantId = typeof params.approvalGrantId === "string" ? params.approvalGrantId : undefined;
+			const auth = this.#canCloseTab(client, tab, approvalGrantId);
+			if (!auth.allowed) throw new Error(auth.reason);
+			const closeResult = await this.#enqueueClose(() =>
+				this.#closeTabLocked(tab.tabId, {
+					ownerId: client.ownerId,
+					expectedWindowId: auth.expectedWindowId,
+					allowOwnerless: true,
+					requireLiveWindowPreservation: false,
+				}),
+			);
+			if (closeResult.outcome !== "closed" && closeResult.outcome !== "already-closed") {
+				throw new Error(closeResult.reason ?? `Cannot close tab ${tab.tabId}: ${closeResult.outcome}.`);
+			}
+			return {};
+		}
 		if (method === "Page.navigate" && typeof params.url === "string") this.#checkNavigationOrThrow(tabId, params.url);
 		const debuggee = rootTab !== undefined ? { tabId } : { tabId, sessionId };
 		const key = rootTab !== undefined ? `${tabId}:root` : `${tabId}:${sessionId}`;
@@ -1098,6 +2225,7 @@ export class ExtensionRelay {
 				client.discover = params.discover === true;
 				if (client.discover) {
 					for (const tab of this.#tabs.values()) {
+						if (!this.#canAccessTab(client, tab)) continue;
 						this.#send(client, {
 							method: "Target.targetCreated",
 							params: { targetInfo: this.#targetInfo(tab, false) },
@@ -1110,41 +2238,65 @@ export class ExtensionRelay {
 				client.autoAttach = params.autoAttach === true;
 				if (client.autoAttach) {
 					const attachedTabs = new Set(client.sessions.values());
-					for (const tab of this.#tabs.values()) if (!attachedTabs.has(tab.tabId)) this.#attachClient(client, tab);
+					for (const tab of this.#tabs.values()) {
+						if (!this.#canAccessTab(client, tab)) continue;
+						if (!attachedTabs.has(tab.tabId)) this.#attachClient(client, tab);
+					}
 				}
 				return {};
 			}
 			case "Target.getTargets":
-				return { targetInfos: [...this.#tabs.values()].map(tab => this.#targetInfo(tab, false)) };
+				return {
+					targetInfos: [...this.#tabs.values()]
+						.filter(tab => this.#canAccessTab(client, tab))
+						.map(tab => this.#targetInfo(tab, false)),
+				};
 			case "Target.getTargetInfo": {
 				const tab = this.#tabByTargetId(params.targetId);
-				if (!tab) throw new Error("No such target.");
+				if (!tab || !this.#canAccessTab(client, tab)) throw new Error("No such target.");
 				return { targetInfo: this.#targetInfo(tab, false) };
 			}
 			case "Target.attachToTarget": {
 				const tab = this.#tabByTargetId(params.targetId);
-				if (!tab) throw new Error("No such target.");
+				if (!tab || !this.#canAccessTab(client, tab)) throw new Error("No such target.");
 				return { sessionId: this.#attachClient(client, tab) };
 			}
 			case "Target.detachFromTarget": {
 				if (typeof params.sessionId === "string") client.sessions.delete(params.sessionId);
 				return {};
 			}
-			case "Target.createTarget":
-				return await this.#createTarget(params);
+			case "Target.createTarget": {
+				if (client.ownerId !== undefined && this.#drainingLanes.has(client.ownerId)) {
+					throw new Error("Lane is shutting down and cannot create tabs.");
+				}
+				const tab = await this.#createOwnedTarget(params, client.ownerId);
+				return { targetId: tab.targetId };
+			}
 			case "Target.closeTarget": {
 				const tab = this.#tabByTargetId(params.targetId);
 				if (!tab) return { success: false };
-				this.#fireAndForget("chrome.tabs.remove", [tab.tabId]);
-				this.#dropTab(tab.tabId);
-				return { success: true };
+				const approvalGrantId = typeof params.approvalGrantId === "string" ? params.approvalGrantId : undefined;
+				const auth = this.#canCloseTab(client, tab, approvalGrantId);
+				if (!auth.allowed) throw new Error(auth.reason);
+				const closeResult = await this.#enqueueClose(() =>
+					this.#closeTabLocked(tab.tabId, {
+						ownerId: client.ownerId,
+						expectedWindowId: auth.expectedWindowId,
+						allowOwnerless: true,
+						requireLiveWindowPreservation: false,
+					}),
+				);
+				if (closeResult.outcome === "closed" || closeResult.outcome === "already-closed") {
+					return { success: true };
+				}
+				throw new Error(closeResult.reason ?? `Cannot close tab ${tab.tabId}: ${closeResult.outcome}.`);
 			}
 			default:
 				throw new UnsupportedMethod(`${method} is not supported by the extension relay.`);
 		}
 	}
 
-	async #createTarget(params: Record<string, unknown>): Promise<unknown> {
+	async #createOwnedTarget(params: Record<string, unknown>, ownerId?: string): Promise<OwnedTab> {
 		const url = typeof params.url === "string" && params.url.length > 0 ? params.url : "about:blank";
 		const decision = checkNavigation(url);
 		if (!decision.allowed) {
@@ -1154,22 +2306,79 @@ export class ExtensionRelay {
 		await this.#bootstrapReady;
 		let tab = this.#bootstrapTabId === undefined ? undefined : this.#tabs.get(this.#bootstrapTabId);
 		this.#bootstrapTabId = undefined;
-		if (!tab) {
+		if (tab) {
+			if (ownerId !== undefined) {
+				tab.ownerId = ownerId;
+				tab.lifecycleState = "owned";
+				// Detach any non-owner clients that attached while the bootstrap tab was unclaimed,
+				// and announce it to the claiming lane's clients.
+				for (const client of this.#clients.values()) {
+					if (this.#canAccessTab(client, tab)) {
+						const attachedTabs = new Set(client.sessions.values());
+						if (client.discover) {
+							this.#send(client, {
+								method: "Target.targetCreated",
+								params: { targetInfo: this.#targetInfo(tab, false) },
+							});
+						}
+						if (client.autoAttach && !attachedTabs.has(tab.tabId)) this.#attachClient(client, tab);
+						continue;
+					}
+					let hadSession = false;
+					for (const [sessionId, attachedTabId] of client.sessions) {
+						if (attachedTabId !== tab.tabId) continue;
+						hadSession = true;
+						client.sessions.delete(sessionId);
+						this.#send(client, {
+							method: "Target.detachedFromTarget",
+							params: { sessionId, targetId: tab.targetId },
+						});
+					}
+					if (hadSession || client.discover) {
+						this.#send(client, { method: "Target.targetDestroyed", params: { targetId: tab.targetId } });
+					}
+				}
+			}
+		} else {
 			const created = relaySchemas.value.tab(
 				await this.#call("chrome.tabs.create", [{ url: "about:blank", active: true }]),
 			);
 			if (created instanceof type.errors) throw new Error("The extension returned no tab.");
-			tab = await this.#registerTab(created.id, false, created.windowId);
+			tab = await this.#registerTab(created.id, false, created.windowId, ownerId);
 		}
 		if (url !== "about:blank") {
 			this.#audit(tab.tabId, url, decision);
-			await this.#call("chrome.debugger.sendCommand", [{ tabId: tab.tabId }, "Page.navigate", { url }]);
+			const urlBeforeNavigate = tab.url;
+			const navResult = await this.#call("chrome.debugger.sendCommand", [
+				{ tabId: tab.tabId },
+				"Page.navigate",
+				{ url },
+			]);
+			const hasErrorText =
+				typeof navResult === "object" &&
+				navResult !== null &&
+				"errorText" in navResult &&
+				typeof navResult.errorText === "string" &&
+				navResult.errorText.length > 0;
+			// Record the navigated URL when no event already moved the tab (for example,
+			// extensions that reject chrome.tabs.query and emit no onUpdated/targetInfoChanged).
+			if (!hasErrorText && tab.url === urlBeforeNavigate) {
+				tab.url = url;
+			}
 		}
-		return { targetId: tab.targetId };
+		return tab;
 	}
 }
 
 class UnsupportedMethod extends Error {}
+
+class ExtensionRpcError extends Error {
+	readonly code: number | undefined;
+	constructor(message: string, code?: number) {
+		super(message);
+		this.code = code;
+	}
+}
 
 export interface ConnectUrlOptions {
 	extensionId: string;

@@ -78,6 +78,10 @@ class FakeExtension {
 		this.calls.push({ method: message.method, params: message.params });
 		// chrome.tabs.remove never answers on the real extension.
 		if (message.method === "chrome.tabs.remove") return;
+		if (message.method === "chrome.tabs.query") {
+			this.#ws.send(JSON.stringify({ id: message.id, error: { message: "Command chrome.tabs.query not allowed" } }));
+			return;
+		}
 		const target = message.method === "chrome.debugger.sendCommand" ? String(message.params[1]) : "";
 		const delayed = this.#delayed.get(target);
 		if (delayed) {

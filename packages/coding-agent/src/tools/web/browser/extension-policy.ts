@@ -185,31 +185,46 @@ export function redactSecrets(text: string, secrets: readonly string[]): string 
 	return out;
 }
 
-const SENSITIVE_URL_PARAM =
-	/(?:token|secret|password|passwd|auth|credential|cookie|session|code|api[-_]?key|access[-_]?key|signature|(?:^|[-_])key(?:$|[-_])|(?:^|[-_])state(?:$|[-_]))/i;
-
-/** Redact URL credentials and sensitive values before an inventory row reaches tool output. */
+/**
+ * Redact a tab URL before it reaches inventory output or logs: strip credentials, path, query,
+ * encoded values, and fragment, returning only an origin or scheme-level placeholder.
+ */
 export function redactTabInventoryUrl(value: string): string {
+	const trimmed = value.trim();
+	if (trimmed === "about:blank") return "about:blank";
 	let url: URL;
 	try {
-		url = new URL(value);
+		url = new URL(trimmed);
 	} catch {
 		return "[URL omitted]";
 	}
-	if (url.username) url.username = "[redacted]";
-	if (url.password) url.password = "[redacted]";
-	for (const key of [...url.searchParams.keys()]) {
-		if (SENSITIVE_URL_PARAM.test(key)) url.searchParams.set(key, "[redacted]");
+	if (url.protocol === "http:" || url.protocol === "https:") {
+		return url.origin;
 	}
-	if (url.hash) {
-		const fragment = new URLSearchParams(url.hash.slice(1));
-		let redacted = false;
-		for (const key of [...fragment.keys()]) {
-			if (!SENSITIVE_URL_PARAM.test(key)) continue;
-			fragment.set(key, "[redacted]");
-			redacted = true;
-		}
-		if (redacted) url.hash = fragment.toString();
+	if (
+		url.protocol === "chrome-extension:" ||
+		url.protocol === "chrome:" ||
+		url.protocol === "edge:" ||
+		url.protocol === "brave:"
+	) {
+		return url.host ? `${url.protocol}//${url.host}` : `${url.protocol}//[redacted]`;
 	}
-	return url.toString();
+	if (url.protocol === "blob:") {
+		try {
+			const inner = new URL(url.pathname);
+			if (inner.protocol === "http:" || inner.protocol === "https:") return `blob:${inner.origin}`;
+		} catch {}
+		return "blob:[redacted]";
+	}
+	if (url.protocol === "file:") return "file://[redacted]";
+	return `${url.protocol}[redacted]`;
+}
+
+/**
+ * Redact a tab title before it reaches inventory output or logs. Titles can carry document names,
+ * customer identity, search terms, or synthetic secrets, so any non-empty title is redacted in full.
+ */
+export function redactTabInventoryTitle(value: string | undefined): string {
+	if (value === undefined || value.trim().length === 0) return "";
+	return "[redacted]";
 }

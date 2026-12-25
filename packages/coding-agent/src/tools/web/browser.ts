@@ -49,9 +49,9 @@ import {
 	acquireTab,
 	captureTabState,
 	dropHeadlessTabs,
-	getExtensionTabInventory,
 	getTab,
 	isolatedContextName,
+	queryExtensionTabInventory,
 	releaseTab,
 	releaseTabForOwner,
 	releaseTabsForOwner,
@@ -407,7 +407,7 @@ export class BrowserTool implements AgentTool<typeof browserSchema.value, Browse
 					result = await close(name, params, details, ownerId, signal);
 					break;
 				case "inventory":
-					result = inventory(ownerId, details);
+					result = await inventory(ownerId, details, signal);
 					break;
 				case "run":
 					result = await this.#run(name, params, details, timeoutMs, signal);
@@ -898,23 +898,39 @@ async function close(
 	return toolResult(details).text(details.result).done();
 }
 
-function inventory(ownerId: string | undefined, details: BrowserToolDetails): AgentToolResult<BrowserToolDetails> {
-	const tabs = getExtensionTabInventory(ownerId);
-	if (tabs.length === 0) {
+async function inventory(
+	ownerId: string | undefined,
+	details: BrowserToolDetails,
+	signal?: AbortSignal,
+): Promise<AgentToolResult<BrowserToolDetails>> {
+	const report = await untilAborted(signal, () => queryExtensionTabInventory(ownerId));
+	if (!report.hasActiveRelay && report.tabs.length === 0) {
 		details.result = "No relay-managed extension tabs are open.";
 		return toolResult(details).text(details.result).done();
 	}
-	const rows = tabs.map(tab => ({
+	const rows = report.tabs.map(tab => ({
 		tab_id: tab.tabId,
 		window_id: tab.windowId,
-		name: truncateForPrompt(tab.name),
+		...(tab.name === undefined ? {} : { name: truncateForPrompt(tab.name) }),
 		url: truncateForPrompt(tab.url),
 		title: truncateForPrompt(tab.title),
+		metadata_denied: tab.metadataDenied === true,
+		tracked: tab.tracked !== false,
 		ownership: tab.ownership,
 	}));
-	details.result = `Listed ${rows.length} relay-managed extension tab(s)`;
+	const payload = {
+		status: report.status,
+		metadata_status: report.metadataStatus,
+		live_query_supported: report.liveQuerySupported,
+		total_live_tabs: report.totalLiveTabs,
+		hidden_foreign_tab_count: report.hiddenForeignTabCount,
+		window_tab_counts: report.windowTabCounts,
+		...(report.reason === undefined ? {} : { reason: report.reason }),
+		tabs: rows,
+	};
+	details.result = `Listed ${rows.length} extension tab(s) (${report.status}, metadata: ${report.metadataStatus})`;
 	return toolResult(details)
-		.text(JSON.stringify(rows, null, 2))
+		.text(JSON.stringify(payload, null, 2))
 		.done();
 }
 
