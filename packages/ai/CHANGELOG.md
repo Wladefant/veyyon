@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Keep Kimi requests working with a stable per-process device ID when the ID cannot be read or saved ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 3fdd85ab6c6b).
 - Keep the user prompt as Cursor's active `userMessageAction` when a context hook appends trailing `developer` messages, moving the trailing developer context into prior history instead of displacing the prompt ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi d47018947a77).
 - Keep signature-only `thought: true` parts as signed thinking blocks on Gemini CLI and Cloud Code Assist routes so they neither attach to preceding text blocks nor drop when no block is open, and replay them as thought parts ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi d0b09e88ae9a).
 - Preserve `stopSequences` and `frequencyPenalty` on simple provider requests across `stream.ts`, GitLab Duo, and the OpenAI/Anthropic shim so callers' stop sequences and frequency penalties reach underlying provider APIs ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi f009104e30e0).

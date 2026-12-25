@@ -29,6 +29,7 @@ function getDeviceModel(): string {
 
 let getDeviceId = (): string => {
 	const deviceIdPath = path.join(getAgentDir(), DEVICE_ID_FILENAME);
+	let canPersist = true;
 	try {
 		const existing = fs.readFileSync(deviceIdPath, "utf-8");
 		const trimmed = existing.trim();
@@ -37,20 +38,20 @@ let getDeviceId = (): string => {
 			return trimmed;
 		}
 	} catch (error) {
-		if (!isEnoent(error)) throw error;
+		// Avoid overwriting an existing identity we could not read.
+		canPersist = isEnoent(error);
 	}
 
 	const deviceId = crypto.randomUUID().replace(/-/g, "");
-	// getAgentDir() only names the config root; it does not guarantee the
-	// directory exists on disk. On a fresh host (a clean CI runner, a
-	// first-ever launch) the parent is absent, so the write below would throw
-	// ENOENT. That error used to propagate up through getKimiCommonHeaders()
-	// into the usage/OAuth request try-blocks and get swallowed as a null
-	// "usage unavailable", masking a filesystem failure as a network one.
-	// Create the parent first so the device-id file is always writable.
-	fs.mkdirSync(path.dirname(deviceIdPath), { recursive: true });
-	fs.writeFileSync(deviceIdPath, `${deviceId}\n`, { mode: 0o600 });
 	getDeviceId = () => deviceId;
+	if (canPersist) {
+		try {
+			fs.mkdirSync(path.dirname(deviceIdPath), { recursive: true });
+			fs.writeFileSync(deviceIdPath, `${deviceId}\n`, { mode: 0o600 });
+		} catch {
+			// A read-only config directory still permits a stable identity for this process.
+		}
+	}
 	return deviceId;
 };
 
