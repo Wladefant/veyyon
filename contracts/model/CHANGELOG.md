@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Add optional `encryptedReasoningFloor` flag on `OpenAIResponsesHistoryPayload` so recovered turns record the point before which stale encrypted reasoning blobs are omitted on later requests ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
+
 ## [1.12.5] - 2026-12-03
 
 ### Added
