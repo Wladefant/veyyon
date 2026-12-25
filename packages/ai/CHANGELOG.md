@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Strip `deprecated`, `readOnly`, `writeOnly`, and `$comment` from Google and Cloud Code Assist tool schemas so MCP tool definitions containing them do not fail protojson validation ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi a91c5f481b0d).
 - Honor default ports `443` for `wss:` and `80` for `ws:` when matching `NO_PROXY` host:port rules, and bypass proxy attachment when `init.unix` is set on fetch options ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Broaden diagnostic header redaction to cover `cf-aig-authorization`, `x-amz-security-token`, and general auth, oauth, key, token, secret, credential, and cookie headers across request-debug, HTTP 400/413, and Codex diagnostic dumps without over-redacting harmless metadata headers ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Fail fast on HTTP 429 responses reporting a zero `x-ratelimit-limit` or `x-ratelimit-limit-*` allowance and classify `spend[- _]?limit` messages as persistent usage limits ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).

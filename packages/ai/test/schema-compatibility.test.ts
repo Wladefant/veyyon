@@ -133,4 +133,31 @@ describe("schema compatibility validation", () => {
 		expect(hasRule(compatibility, "cca-combiner")).toBe(true);
 		expect(hasRule(compatibility, "cca-null-type")).toBe(true);
 	});
+
+	it("reports Google and Cloud Code Assist violations for deprecated, readOnly, writeOnly, and $comment", () => {
+		const schema = {
+			type: "object",
+			deprecated: true,
+			readOnly: true,
+			writeOnly: true,
+			$comment: "metadata",
+			properties: {
+				value: { type: "string" },
+			},
+		};
+
+		for (const [provider, rule] of [
+			["google", "google-forbidden-key"],
+			["cloud-code-assist-claude", "cca-forbidden-key"],
+		] as const) {
+			const compatibility = validateSchemaCompatibility(schema, provider);
+			expect(compatibility.compatible).toBe(false);
+			expect(compatibility.violations.filter(v => v.rule === rule).map(v => v.key)).toEqual([
+				"deprecated",
+				"readOnly",
+				"writeOnly",
+				"$comment",
+			]);
+		}
+	});
 });

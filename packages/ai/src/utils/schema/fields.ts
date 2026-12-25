@@ -37,6 +37,10 @@ export const UNSUPPORTED_SCHEMA_FIELDS: Record<string, true> = {
 	multipleOf: true,
 	pattern: true,
 	format: true,
+	deprecated: true,
+	readOnly: true,
+	writeOnly: true,
+	$comment: true,
 };
 
 /**
@@ -193,10 +197,6 @@ export const CLOUD_CODE_ASSIST_SHARED_SCHEMA_KEYS: Record<string, true> = {
 	description: true,
 	default: true,
 	examples: true,
-	deprecated: true,
-	readOnly: true,
-	writeOnly: true,
-	$comment: true,
 };
 
 /**
@@ -227,7 +227,8 @@ export const SCHEMA_MAP_KEYWORDS: ReadonlySet<string> = new Set([
  * Cloud Code Assist Claude unsupported schema fields.
  * Much smaller than UNSUPPORTED_SCHEMA_FIELDS (Google) because CCA supports
  * validation keywords like additionalProperties, minLength, pattern, etc.
- * Meta/reference keywords plus object-key validators that CCA cannot resolve are stripped.
+ * Meta/reference keywords, object-key validators, and annotation metadata
+ * rejected by Google protojson are stripped.
  */
 export const CCA_UNSUPPORTED_SCHEMA_FIELDS: Record<string, true> = {
 	$schema: true,
@@ -236,4 +237,8 @@ export const CCA_UNSUPPORTED_SCHEMA_FIELDS: Record<string, true> = {
 	$dynamicRef: true,
 	$dynamicAnchor: true,
 	propertyNames: true,
+	deprecated: true,
+	readOnly: true,
+	writeOnly: true,
+	$comment: true,
 };
