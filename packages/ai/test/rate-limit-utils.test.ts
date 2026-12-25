@@ -1,12 +1,16 @@
 import { describe, expect, it } from "bun:test";
-import { ProviderHttpError } from "@veyyon/ai/error";
+import { isProviderRetryableError, ProviderHttpError, retryResponse } from "@veyyon/ai/error";
 import { isUsageLimit } from "@veyyon/ai/error/flags";
 import {
 	calculateRateLimitBackoffMs,
+	formatZeroAllowanceNotice,
 	parseRateLimitReason,
 	RATE_LIMIT_BACKOFF_CONTEXTS,
 	type RateLimitReason,
 } from "@veyyon/ai/error/rate-limit";
+import type { FetchImpl } from "@veyyon/ai/types";
+import { OpenAIHttpError, postOpenAIStream } from "@veyyon/ai/utils/openai-http";
+import { getZeroRateLimitHeader } from "@veyyon/ai/utils/retry-after";
 
 describe("parseRateLimitReason", () => {
 	/**
@@ -198,6 +202,35 @@ describe("isUsageLimit", () => {
 		expect(parseRateLimitReason(message)).toBe("QUOTA_EXHAUSTED");
 	});
 
+	it("classifies spend[- _]?limit and spending[- _]?limit as persistent usage limits", () => {
+		const anthropicMonthlySpendCap =
+			'429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s monthly spend limit. Please try again later."}}';
+		expect(isUsageLimit(anthropicMonthlySpendCap)).toBe(true);
+		expect(isProviderRetryableError(new Error(anthropicMonthlySpendCap))).toBe(false);
+		expect(parseRateLimitReason(anthropicMonthlySpendCap)).toBe("QUOTA_EXHAUSTED");
+
+		for (const variant of [
+			"spend limit",
+			"spend-limit",
+			"spend_limit",
+			"spendlimit",
+			"spending limit",
+			"spending-limit",
+			"spending_limit",
+			"spendinglimit",
+		]) {
+			const message = `Rate limit exceeded: ${variant} reached`;
+			expect(isUsageLimit(message)).toBe(true);
+			expect(isProviderRetryableError(new Error(message))).toBe(false);
+			expect(parseRateLimitReason(message)).toBe("QUOTA_EXHAUSTED");
+		}
+
+		// Negative control: generic transient rate limit still retries and is not a usage limit.
+		expect(isUsageLimit("Rate limit exceeded")).toBe(false);
+		expect(isProviderRetryableError(new Error("Rate limit exceeded"))).toBe(true);
+		expect(parseRateLimitReason("Rate limit exceeded")).toBe("RATE_LIMIT_EXCEEDED");
+	});
+
 	it("detects OpenAI quota payload codes as credential-rotatable usage limits", () => {
 		for (const message of ["insufficient_quota", "usage_limit_exceeded", "usage_limit_reached"]) {
 			expect(isUsageLimit(message)).toBe(true);
@@ -314,5 +347,143 @@ describe("calculateRateLimitBackoffMs", () => {
 			);
 			expect(costs.size).toBe(1);
 		}
+	});
+});
+
+describe("zero x-ratelimit-limit 429 handling", () => {
+	const mistralBody = JSON.stringify({
+		object: "error",
+		message: "Rate limit exceeded",
+		type: "rate_limited",
+		code: "1300",
+		raw_status_code: 429,
+	});
+
+	async function postWithHeaders(headers: Record<string, string>, onAttempt: () => void): Promise<unknown> {
+		const fetchImpl: FetchImpl = async () => {
+			onAttempt();
+			return new Response(mistralBody, {
+				status: 429,
+				headers: { "content-type": "application/json", ...headers },
+			});
+		};
+		return postOpenAIStream({
+			url: "https://api.mistral.ai/v1/chat/completions",
+			headers: {},
+			body: { model: "mistral-medium-latest", messages: [] },
+			signal: new AbortController().signal,
+			fetch: fetchImpl,
+		}).then(
+			() => undefined,
+			(err: unknown) => err,
+		);
+	}
+
+	it("detects explicit zero x-ratelimit-limit headers and ignores non-zero or remaining headers", () => {
+		expect(getZeroRateLimitHeader(new Headers({ "x-ratelimit-limit": "0" }))).toBe("x-ratelimit-limit");
+		expect(getZeroRateLimitHeader({ "X-RateLimit-Limit-Req-Minute": " 0 " })).toBe("x-ratelimit-limit-req-minute");
+		expect(getZeroRateLimitHeader({ "x-ratelimit-limit-requests": "0" })).toBe("x-ratelimit-limit-requests");
+
+		// Negative controls.
+		expect(getZeroRateLimitHeader(new Headers({ "x-ratelimit-limit": "60" }))).toBeUndefined();
+		expect(getZeroRateLimitHeader({ "x-ratelimit-limit-req-minute": "0.5" })).toBeUndefined();
+		expect(getZeroRateLimitHeader({ "x-ratelimit-limit-req-minute": "60" })).toBeUndefined();
+		expect(getZeroRateLimitHeader({ "x-ratelimit-remaining": "0" })).toBeUndefined();
+		expect(getZeroRateLimitHeader({ "x-ratelimit-remaining-req-minute": "0" })).toBeUndefined();
+		expect(getZeroRateLimitHeader({ "x-ratelimit-limitfoo": "0" })).toBeUndefined();
+		expect(getZeroRateLimitHeader(undefined)).toBeUndefined();
+	});
+
+	it("classifies zero-allowance notices as non-retryable QUOTA_EXHAUSTED usage limits", () => {
+		for (const header of ["x-ratelimit-limit", "x-ratelimit-limit-req-minute"]) {
+			const message = `429 Rate limit exceeded ${formatZeroAllowanceNotice(header)}`;
+			expect(parseRateLimitReason(message)).toBe("QUOTA_EXHAUSTED");
+			expect(isUsageLimit(message)).toBe(true);
+			expect(isProviderRetryableError(new Error(message))).toBe(false);
+		}
+		// Negative controls: non-zero or fractional values do not match zero-allowance notice.
+		expect(parseRateLimitReason("429 Rate limit exceeded (x-ratelimit-limit-req-minute: 60)")).toBe(
+			"RATE_LIMIT_EXCEEDED",
+		);
+		expect(parseRateLimitReason("429 Rate limit exceeded (x-ratelimit-limit: 0.5)")).toBe("RATE_LIMIT_EXCEEDED");
+	});
+
+	it("refuses transport retries for 429 with zero x-ratelimit-limit while keeping transient 429 and 503 retryable", () => {
+		expect(
+			retryResponse(
+				new Response("Rate limit exceeded", { status: 429, headers: { "x-ratelimit-limit": "0" } }),
+				"Rate limit exceeded",
+			),
+		).toBe(false);
+		expect(
+			retryResponse(
+				new Response("Too many requests", {
+					status: 429,
+					headers: { "x-ratelimit-limit-req-minute": "0" },
+				}),
+				"Too many requests",
+			),
+		).toBe(false);
+
+		// Negative controls.
+		expect(
+			retryResponse(
+				new Response("Rate limit exceeded", {
+					status: 429,
+					headers: { "x-ratelimit-limit-req-minute": "60", "x-ratelimit-remaining-req-minute": "0" },
+				}),
+				"Rate limit exceeded",
+			),
+		).toBe(true);
+		expect(
+			retryResponse(
+				new Response("Service unavailable", { status: 503, headers: { "x-ratelimit-limit": "0" } }),
+				"Service unavailable",
+			),
+		).toBe(true);
+	});
+
+	it("fails fast on attempt 1 in postOpenAIStream and names the zero-limit header", async () => {
+		let attempts = 0;
+		const error = await postWithHeaders(
+			{ "x-ratelimit-limit-req-minute": "0", "x-ratelimit-remaining-req-minute": "0" },
+			() => {
+				attempts += 1;
+			},
+		);
+
+		expect(attempts).toBe(1);
+		expect(error).toBeInstanceOf(OpenAIHttpError);
+		const message = (error as OpenAIHttpError).message;
+		expect(message).toContain("x-ratelimit-limit-req-minute: 0");
+		expect(isProviderRetryableError(error)).toBe(false);
+		expect(isUsageLimit(error)).toBe(true);
+		expect(parseRateLimitReason(message)).toBe("QUOTA_EXHAUSTED");
+	});
+
+	it("fails fast on attempt 1 for bare x-ratelimit-limit: 0", async () => {
+		let attempts = 0;
+		const error = await postWithHeaders({ "x-ratelimit-limit": "0", "x-ratelimit-remaining": "0" }, () => {
+			attempts += 1;
+		});
+
+		expect(attempts).toBe(1);
+		expect(error).toBeInstanceOf(OpenAIHttpError);
+		expect((error as OpenAIHttpError).message).toContain("x-ratelimit-limit: 0");
+		expect(isUsageLimit(error)).toBe(true);
+	});
+
+	it("still retries a spent 429 window with a non-zero x-ratelimit-limit", async () => {
+		let attempts = 0;
+		const error = await postWithHeaders(
+			{ "x-ratelimit-limit-req-minute": "60", "x-ratelimit-remaining-req-minute": "0", "retry-after-ms": "1" },
+			() => {
+				attempts += 1;
+			},
+		);
+
+		expect(attempts).toBeGreaterThan(1);
+		expect(isUsageLimit(error)).toBe(false);
+		expect(isProviderRetryableError(error)).toBe(true);
 	});
 });

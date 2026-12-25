@@ -23,6 +23,7 @@
  * Those are facts about one provider. What a status MEANS is not, and it lives in the registry.
  */
 import type { Api } from "../types";
+import { getZeroRateLimitHeader } from "../utils/retry-after";
 import { readProviderErrorBody } from "./error-body";
 import { create } from "./flag";
 import { classifySignal, recover } from "./registry";
@@ -57,6 +58,7 @@ export function retryResponse(response: Response, body: string | undefined, poli
 	if (header === "false") return false;
 	const status = response.status;
 	if (policy.neverRetry?.includes(status)) return false;
+	if (status === 429 && getZeroRateLimitHeader(response.headers) !== undefined) return false;
 	if (body !== undefined && policy.refusesReplay?.(body)) return false;
 	if (policy.alsoRetry?.includes(status)) return true;
 	const kinds = classifySignal({

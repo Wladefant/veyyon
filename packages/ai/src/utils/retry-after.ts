@@ -66,6 +66,43 @@ export function getRetryAfterMsFromHeaders(headers: HeadersLike): number | undef
 	}
 }
 
+const RATE_LIMIT_LIMIT_HEADER = "x-ratelimit-limit";
+const RATE_LIMIT_LIMIT_HEADER_PREFIX = "x-ratelimit-limit-";
+
+function isRateLimitLimitHeader(name: string): boolean {
+	return name === RATE_LIMIT_LIMIT_HEADER || name.startsWith(RATE_LIMIT_LIMIT_HEADER_PREFIX);
+}
+
+/**
+ * Name of the first `x-ratelimit-limit` or `x-ratelimit-limit-*` header that
+ * reports a zero allowance (for example `x-ratelimit-limit: 0`, Mistral
+ * `x-ratelimit-limit-req-minute: 0`, or OpenAI `x-ratelimit-limit-requests: 0`),
+ * or `undefined` when none does.
+ *
+ * A zero limit means the plan grants no quota for the model at all, so a 429
+ * carrying one never clears by waiting; `retryResponse` and
+ * `captureOpenAIHttpError` use it to fail fast instead of replaying.
+ */
+export function getZeroRateLimitHeader(headers: HeadersLike): string | undefined {
+	if (!headers) return undefined;
+	try {
+		if (headers instanceof Headers) {
+			for (const [name, value] of headers) {
+				if (isRateLimitLimitHeader(name) && value.trim() === "0") return name;
+			}
+			return undefined;
+		}
+		for (const [key, value] of Object.entries(headers)) {
+			const name = key.toLowerCase();
+			if (isRateLimitLimitHeader(name) && typeof value === "string" && value.trim() === "0") return name;
+		}
+	} catch {
+		// Header bags are provider-controlled and occasionally Proxy-backed.
+		return undefined;
+	}
+	return undefined;
+}
+
 export function getHeadersFromError(error: unknown): HeadersLike {
 	const seen = new Set<object>();
 	let current = error;

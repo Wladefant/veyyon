@@ -40,6 +40,23 @@ const UNREADABLE_FAILURE_BACKOFF_MS: Record<RateLimitBackoffContext, number> = {
 const ACCOUNT_RATE_LIMIT_PATTERN =
 	/\baccount(?:'s)?\b[^\n]{0,80}\brate.?limit\b|\brate.?limit\b[^\n]{0,80}\baccount\b/i;
 const INSUFFICIENT_BALANCE_PATTERN = /insufficient.?balance/i;
+const SPEND_LIMIT_PATTERN = /spend(?:ing)?[- _]?limit/i;
+// A 429 whose `x-ratelimit-limit` or `x-ratelimit-limit-*` header reports 0
+// (e.g. Mistral `x-ratelimit-limit-req-minute: 0` for a model the plan does not
+// cover) is an entitlement wall, not a window: no wait or replay can succeed.
+// Headers do not survive into persisted turns, so transports append
+// {@link formatZeroAllowanceNotice} to the message and the text classifiers
+// below key on it.
+const ZERO_ALLOWANCE_PATTERN = /\bx-ratelimit-limit(?:-[a-z0-9-]+)?:\s*0(?![\d.])/i;
+
+/**
+ * Actionable suffix for a 429 whose `header` (`x-ratelimit-limit` or an
+ * `x-ratelimit-limit-*` name) reported a zero allowance. Recognized by
+ * {@link matchesUsageLimitText} and {@link parseRateLimitReason}.
+ */
+export function formatZeroAllowanceNotice(header: string): string {
+	return `(${header}: 0 — this plan grants no allowance for the model; switch models or upgrade the plan)`;
+}
 // Google's generic rate limiter, on every Gemini surface (Cloud Code Assist, Gemini CLI, Vertex):
 // `"message": "Resource has been exhausted (e.g. check quota).", "status": "RESOURCE_EXHAUSTED"`
 // with no ErrorInfo detail and no retry hint. It is the per-minute throttle, and the same body
@@ -88,7 +105,13 @@ export function parseRateLimitReason(errorMessage: string): RateLimitReason {
 	// The literal "capacity" used to pre-empt the QUOTA branch even though "quota
 	// will reset" is the long-wait signal — short-circuit here before the
 	// MODEL_CAPACITY fallthrough so credential rotation (not 60s backoff) kicks in.
-	if (lower.includes("quota will reset") || lower.includes("exhausted your capacity")) {
+	// A zero-allowance notice is the same quota state, though its "Rate limit
+	// exceeded" body would otherwise land in RATE_LIMIT_EXCEEDED below.
+	if (
+		lower.includes("quota will reset") ||
+		lower.includes("exhausted your capacity") ||
+		ZERO_ALLOWANCE_PATTERN.test(errorMessage)
+	) {
 		return "QUOTA_EXHAUSTED";
 	}
 
@@ -100,7 +123,7 @@ export function parseRateLimitReason(errorMessage: string): RateLimitReason {
 		return "MODEL_CAPACITY_EXHAUSTED";
 	}
 
-	if (ACCOUNT_RATE_LIMIT_PATTERN.test(errorMessage)) {
+	if (ACCOUNT_RATE_LIMIT_PATTERN.test(errorMessage) || SPEND_LIMIT_PATTERN.test(errorMessage)) {
 		return "QUOTA_EXHAUSTED";
 	}
 
@@ -125,8 +148,6 @@ export function parseRateLimitReason(errorMessage: string): RateLimitReason {
 		// account-local cap — rotate, don't treat as auth failure.
 		lower.includes("run out of credits") ||
 		lower.includes("out of credits") ||
-		lower.includes("spending-limit") ||
-		lower.includes("spending limit") ||
 		INSUFFICIENT_BALANCE_PATTERN.test(errorMessage)
 	) {
 		return "QUOTA_EXHAUSTED";
@@ -169,7 +190,7 @@ export function calculateRateLimitBackoffMs(reason: RateLimitReason, context: Ra
 
 /** Detect usage/quota limit errors in error messages (persistent, requires credential switch). */
 const USAGE_LIMIT_PATTERN =
-	/usage.?limit|usage_limit_reached|usage_not_included|limit_reached|quota.?(?:exceeded|reached|insufficient)|额度不足|额度耗尽|resource.?exhausted|exhausted your capacity|quota will reset|insufficient.?(?:balance|quota)|run out of credits|out of credits|out of usage|spending[- _]?limit|personal-team-blocked/i;
+	/usage.?limit|usage_limit_reached|usage_not_included|limit_reached|quota.?(?:exceeded|reached|insufficient)|额度不足|额度耗尽|resource.?exhausted|exhausted your capacity|quota will reset|insufficient.?(?:balance|quota)|run out of credits|out of credits|out of usage|personal-team-blocked/i;
 
 // `isUsageLimitStatus` and `isUsageLimitOutcome` are gone. They were the quota decision tree written
 // a second time, outside the registry: `isUsageLimit(error) || isUsageLimitOutcome(status, message)`
@@ -198,5 +219,10 @@ export function isOpaqueStatusBody(message: string): boolean {
  * {@link isUsageLimitOutcome} uses it for the account-rotation decision.
  */
 export function matchesUsageLimitText(errorMessage: string): boolean {
-	return USAGE_LIMIT_PATTERN.test(errorMessage) || ACCOUNT_RATE_LIMIT_PATTERN.test(errorMessage);
+	return (
+		USAGE_LIMIT_PATTERN.test(errorMessage) ||
+		SPEND_LIMIT_PATTERN.test(errorMessage) ||
+		ACCOUNT_RATE_LIMIT_PATTERN.test(errorMessage) ||
+		ZERO_ALLOWANCE_PATTERN.test(errorMessage)
+	);
 }
