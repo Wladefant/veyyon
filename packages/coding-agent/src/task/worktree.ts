@@ -849,10 +849,24 @@ interface FilteredAgentReplayOptions {
 	taskId: string;
 }
 
-async function replayFilteredAgentCommits(opts: FilteredAgentReplayOptions): Promise<void> {
+/**
+ * `treeish` with the baseline WIP applied, or bare `treeish` when the WIP does
+ * not apply there (it was captured against the baseline commit).
+ */
+async function dirtyTreeAt(repoDir: string, treeish: string, baselineWip: readonly string[]): Promise<string> {
+	try {
+		return await writeSyntheticTree(repoDir, treeish, baselineWip);
+	} catch (error) {
+		if (!(error instanceof git.GitCommandError)) throw error;
+		return writeSyntheticTree(repoDir, treeish, []);
+	}
+}
+
+async function replayFilteredAgentCommits(opts: FilteredAgentReplayOptions): Promise<boolean> {
 	const baselineSha = opts.baseline.root.headCommit;
 	await git.branch.create(opts.repoRoot, opts.branchName, baselineSha);
 
+	let filteredCommitsApplied = 0;
 	const tmpDir = path.join(privateTempDir(), `veyyon-branch-${Snowflake.next()}`);
 	try {
 		await git.worktree.add(opts.repoRoot, tmpDir, opts.branchName);
@@ -863,11 +877,19 @@ async function replayFilteredAgentCommits(opts: FilteredAgentReplayOptions): Pro
 		// cannot read objects created only inside isolation.
 		await writeSyntheticTree(opts.repoRoot, baselineSha, baselineWip);
 		const dirtyBaselineTree = await writeSyntheticTree(opts.isolationDir, baselineSha, baselineWip);
+		// The agent can branch from a commit older than the baseline (`git switch
+		// -c work <older>`). Measure its work from where it forked, or every state
+		// below also undoes what the baseline commit added since that fork.
+		const forkSha = (await git.mergeBase(opts.isolationDir, baselineSha, opts.isolationHead)) ?? baselineSha;
+		if (forkSha !== baselineSha) {
+			await dirtyTreeAt(opts.repoRoot, forkSha, baselineWip);
+		}
+		const dirtyForkTree =
+			forkSha === baselineSha ? dirtyBaselineTree : await dirtyTreeAt(opts.isolationDir, forkSha, baselineWip);
 		let previousFilteredTree = baselineSha;
-		let filteredCommitsApplied = 0;
 
 		for (const commitSha of agentCommits) {
-			const taskStatePatch = await git.diff.tree(opts.isolationDir, dirtyBaselineTree, `${commitSha}^{tree}`, {
+			const taskStatePatch = await git.diff.tree(opts.isolationDir, dirtyForkTree, `${commitSha}^{tree}`, {
 				allowFailure: true,
 				binary: true,
 			});
@@ -891,24 +913,36 @@ async function replayFilteredAgentCommits(opts: FilteredAgentReplayOptions): Pro
 			}
 			previousFilteredTree = currentFilteredTree;
 		}
+		// `rootPatch` is measured from the dirty baseline; rebase it onto the fork
+		// point like the commits above.
+		const finalStatePatch =
+			forkSha === baselineSha
+				? opts.rootPatch
+				: await git.diff.tree(
+						opts.isolationDir,
+						dirtyForkTree,
+						await writeSyntheticTree(opts.isolationDir, dirtyBaselineTree, [opts.rootPatch]),
+						{ allowFailure: true, binary: true },
+					);
 		if (filteredCommitsApplied === 0) {
 			// No filtered commit landed — tmpDir is still pinned at baselineSha.
-			// The `finalFilteredTree = writeSyntheticTree(HEAD, [rootPatch])`
-			// path here fails hard whenever rootPatch's WIP-context can't be
+			// The `finalFilteredTree = writeSyntheticTree(HEAD, [finalStatePatch])`
+			// path here fails hard whenever finalStatePatch's WIP-context can't be
 			// applied to a HEAD-only index (untracked WIP + agent modifies,
 			// staged-new WIP + agent modifies — see #4136). Bypass the synthesis
 			// entirely and collapse the isolation output onto a single commit
 			// with WIP seed, matching the no-agent-commit path in commitToBranch.
 			// This also handles the "agent committed only baseline WIP" corner
 			// case where every filtered patch collapsed to empty.
-			if (opts.rootPatch.trim()) {
-				const msg = (opts.commitMessage && (await opts.commitMessage(opts.rootPatch))) || opts.fallbackMessage;
-				await commitPatchToBranchWorktree(tmpDir, opts.taskId, opts.rootPatch, msg, undefined, opts.baseline.root);
+			if (finalStatePatch.trim()) {
+				const msg = (opts.commitMessage && (await opts.commitMessage(finalStatePatch))) || opts.fallbackMessage;
+				await commitPatchToBranchWorktree(tmpDir, opts.taskId, finalStatePatch, msg, undefined, opts.baseline.root);
+				filteredCommitsApplied++;
 			}
 		} else {
 			// A filtered commit landed; reconstruct the final HEAD-derived tree
 			// with the same dirty-side blobs and 3-way synthesis used above.
-			const finalFilteredTree = await writeSyntheticTree(opts.repoRoot, baselineSha, [opts.rootPatch], {
+			const finalFilteredTree = await writeSyntheticTree(opts.repoRoot, baselineSha, [finalStatePatch], {
 				threeWay: true,
 			});
 			const leftoverPatch = await git.diff.tree(opts.repoRoot, previousFilteredTree, finalFilteredTree, {
@@ -918,12 +952,19 @@ async function replayFilteredAgentCommits(opts: FilteredAgentReplayOptions): Pro
 			if (leftoverPatch.trim()) {
 				const msg = (opts.commitMessage && (await opts.commitMessage(leftoverPatch))) || opts.fallbackMessage;
 				await commitPatchToBranchWorktree(tmpDir, opts.taskId, leftoverPatch, msg);
+				filteredCommitsApplied++;
 			}
 		}
 	} finally {
 		await git.worktree.tryRemove(opts.repoRoot, tmpDir);
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	}
+
+	if (filteredCommitsApplied === 0) {
+		await git.branch.tryDelete(opts.repoRoot, opts.branchName);
+		return false;
+	}
+	return true;
 }
 
 /**
@@ -969,7 +1010,7 @@ export async function commitToBranch(
 
 	if (agentCommitted) {
 		if (baselineHasRootWip(baseline.root)) {
-			await replayFilteredAgentCommits({
+			branchCreated = await replayFilteredAgentCommits({
 				baseline,
 				branchName,
 				commitMessage,
@@ -1009,8 +1050,8 @@ export async function commitToBranch(
 					await fs.rm(tmpDir, { recursive: true, force: true });
 				}
 			}
+			branchCreated = true;
 		}
-		branchCreated = true;
 	} else if (rootPatch.trim()) {
 		await git.branch.create(repoRoot, branchName, baselineSha);
 		branchCreated = true;
@@ -1027,9 +1068,11 @@ export async function commitToBranch(
 		}
 	}
 
+	if (!branchCreated && nestedPatches.length === 0) return null;
+
 	return {
 		branchName: branchCreated ? branchName : undefined,
-		baseSha: baselineSha,
+		baseSha: branchCreated ? baselineSha : undefined,
 		nestedPatches,
 	};
 }

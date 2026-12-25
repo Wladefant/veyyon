@@ -1006,6 +1006,132 @@ describe("worktree isolation helpers", () => {
 				}
 			});
 
+			// Refs #107: an agent that branches from a commit older than the baseline
+			// must not have the baseline commit's own changes reverted on its branch.
+			it("keeps the baseline commit when the agent commits from an older parent over dirty WIP", async () => {
+				await fs.writeFile(path.join(repo, "added-at-baseline.txt"), "baseline commit\n");
+				await runGit(repo, ["add", "added-at-baseline.txt"]);
+				await runGit(repo, ["commit", "-q", "-m", "baseline commit"]);
+				const baselineSha = await runGit(repo, ["rev-parse", "HEAD"]);
+				await fs.writeFile(path.join(repo, "staged.txt"), "user wip\n");
+				const baseline = await captureBaseline(repo);
+
+				const isoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "veyyon-worktree-iso-"));
+				tempDirs.push(isoRoot);
+				const iso = path.join(isoRoot, "repo");
+				await runGit(isoRoot, ["clone", "-q", repo, iso]);
+				await runGit(iso, ["config", "user.email", "test@example.com"]);
+				await runGit(iso, ["config", "user.name", "Test User"]);
+				await fs.writeFile(path.join(iso, "staged.txt"), "user wip\n");
+				// The WIP carries over the checkout; the agent commits it along with its edit.
+				await runGit(iso, ["checkout", "-q", "-b", "work", initialSha]);
+				await fs.writeFile(path.join(iso, "merged.txt"), "agent edit\n");
+				await runGit(iso, ["commit", "-q", "-am", "agent edit from an older parent"]);
+				// Uncommitted work lands as a trailing commit, measured from the same fork point.
+				await fs.writeFile(path.join(iso, "leftover.txt"), "uncommitted\n");
+
+				const taskId = `older-parent-${path.basename(isoRoot)}`;
+				let branchName = `veyyon/task/${taskId}`;
+				try {
+					const commitResult = await commitToBranch(iso, baseline, taskId, "older parent");
+					if (!commitResult?.branchName) throw new Error("expected task branch");
+					branchName = commitResult.branchName;
+
+					expect(await runGit(repo, ["diff", "--name-status", baselineSha, branchName])).toBe(
+						"A\tleftover.txt\nM\tmerged.txt",
+					);
+					expect(await runGit(repo, ["show", `${branchName}:added-at-baseline.txt`])).toBe("baseline commit");
+					expect(await runGit(repo, ["show", `${branchName}:merged.txt`])).toBe("agent edit");
+					expect(await runGit(repo, ["show", `${branchName}:leftover.txt`])).toBe("uncommitted");
+					expect(await runGit(repo, ["show", `${branchName}:staged.txt`])).toBe("base staged");
+					expect(await runGit(repo, ["log", "--pretty=%s", `${baselineSha}..${branchName}`])).toBe(
+						"older parent\nagent edit from an older parent",
+					);
+
+					const mergeResult = await mergeTaskBranches(repo, [
+						{ branchName, taskId, baseSha: commitResult.baseSha },
+					]);
+					expect(mergeResult).toEqual({ failed: [], merged: [branchName] });
+					expect(await fs.readFile(path.join(repo, "added-at-baseline.txt"), "utf8")).toBe("baseline commit\n");
+					expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toBe("agent edit\n");
+					expect(await fs.readFile(path.join(repo, "leftover.txt"), "utf8")).toBe("uncommitted\n");
+					expect(await fs.readFile(path.join(repo, "staged.txt"), "utf8")).toBe("user wip\n");
+				} finally {
+					await cleanupTaskBranches(repo, [branchName]);
+				}
+			});
+
+			it("keeps the baseline commit when baseline WIP does not apply at the older fork point", async () => {
+				await fs.writeFile(path.join(repo, "added-at-baseline.txt"), "baseline commit\n");
+				await runGit(repo, ["add", "added-at-baseline.txt"]);
+				await runGit(repo, ["commit", "-q", "-m", "baseline commit"]);
+				const baselineSha = await runGit(repo, ["rev-parse", "HEAD"]);
+				// WIP touches the file introduced at baselineSha, so it cannot apply cleanly to initialSha.
+				await fs.writeFile(path.join(repo, "added-at-baseline.txt"), "baseline commit\nuser wip\n");
+				const baseline = await captureBaseline(repo);
+
+				const isoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "veyyon-worktree-iso-"));
+				tempDirs.push(isoRoot);
+				const iso = path.join(isoRoot, "repo");
+				await runGit(isoRoot, ["clone", "-q", repo, iso]);
+				await runGit(iso, ["config", "user.email", "test@example.com"]);
+				await runGit(iso, ["config", "user.name", "Test User"]);
+				await runGit(iso, ["checkout", "-q", "-f", "-b", "work", initialSha]);
+				await fs.writeFile(path.join(iso, "merged.txt"), "agent edit\n");
+				await runGit(iso, ["commit", "-q", "-am", "agent edit without fork wip"]);
+
+				const taskId = `older-parent-unapplicable-wip-${path.basename(isoRoot)}`;
+				let branchName = `veyyon/task/${taskId}`;
+				try {
+					const commitResult = await commitToBranch(iso, baseline, taskId, "older parent unapplicable wip");
+					if (!commitResult?.branchName) throw new Error("expected task branch");
+					branchName = commitResult.branchName;
+
+					expect(await runGit(repo, ["diff", "--name-status", baselineSha, branchName])).toBe("M\tmerged.txt");
+					expect(await runGit(repo, ["show", `${branchName}:added-at-baseline.txt`])).toBe("baseline commit");
+					expect(await runGit(repo, ["show", `${branchName}:merged.txt`])).toBe("agent edit");
+				} finally {
+					await cleanupTaskBranches(repo, [branchName]);
+				}
+			});
+
+			it("falls back safely when the isolated branch has no merge-base with the baseline", async () => {
+				await fs.writeFile(path.join(repo, "added-at-baseline.txt"), "baseline commit\n");
+				await runGit(repo, ["add", "added-at-baseline.txt"]);
+				await runGit(repo, ["commit", "-q", "-m", "baseline commit"]);
+				await fs.writeFile(path.join(repo, "staged.txt"), "user wip\n");
+				const baseline = await captureBaseline(repo);
+
+				const isoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "veyyon-worktree-iso-"));
+				tempDirs.push(isoRoot);
+				const iso = path.join(isoRoot, "repo");
+				await runGit(isoRoot, ["clone", "-q", repo, iso]);
+				await runGit(iso, ["config", "user.email", "test@example.com"]);
+				await runGit(iso, ["config", "user.name", "Test User"]);
+				await fs.writeFile(path.join(iso, "staged.txt"), "user wip\n");
+				await runGit(iso, ["checkout", "-q", "--orphan", "orphan-work"]);
+				await runGit(iso, ["rm", "-rf", "-q", "--cached", "."]);
+				await fs.rm(path.join(iso, "added-at-baseline.txt"), { force: true });
+				await fs.rm(path.join(iso, "merged.txt"), { force: true });
+				await fs.writeFile(path.join(iso, "orphan.txt"), "orphan content\n");
+				await runGit(iso, ["add", "staged.txt", "orphan.txt"]);
+				await runGit(iso, ["commit", "-q", "-m", "orphan commit"]);
+
+				const taskId = `orphan-parent-${path.basename(isoRoot)}`;
+				let branchName = `veyyon/task/${taskId}`;
+				try {
+					const commitResult = await commitToBranch(iso, baseline, taskId, "orphan parent");
+					if (!commitResult?.branchName) throw new Error("expected task branch");
+					branchName = commitResult.branchName;
+
+					expect(await runGit(repo, ["show", `${branchName}:orphan.txt`])).toBe("orphan content");
+					expect(await runGit(repo, ["show", `${branchName}:staged.txt`])).toBe("base staged");
+					expect(await runGit(repo, ["log", "-1", "--pretty=%s", branchName])).toBe("orphan commit");
+				} finally {
+					await cleanupTaskBranches(repo, [branchName]);
+				}
+			});
+
 			it("subtracts baseline dirty state even when the task commits it", async () => {
 				await Promise.all([
 					fs.writeFile(path.join(repo, "merged.txt"), "baseline dirty change\n"),
