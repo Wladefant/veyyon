@@ -3,6 +3,7 @@ import type { ToolExample } from "@veyyon/ai";
 import { type SessionTelemetryDetail, sessionTelemetryDetail } from "@veyyon/ai/instrumentation";
 import { type } from "@veyyon/ai/utils/schema/arktype";
 import { toolSchema } from "@veyyon/ai/utils/schema/tool-schema";
+import { readColdEntry, readColdMessage } from "@veyyon/kernel/session/session-cold-payloads";
 import type { SessionEntry } from "@veyyon/kernel/session/session-entries";
 import { lazy, NON_ALNUM_RUN_RE, prompt } from "@veyyon/utils";
 import { collapseWhitespace } from "@veyyon/utils/collapse-whitespace";
@@ -589,16 +590,18 @@ export function getLatestTodoPhasesSnapshotFromEntries(entries: SessionEntry[]):
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
 		if (entry.type === "custom" && entry.customType === USER_TODO_EDIT_CUSTOM_TYPE) {
-			const data = entry.data as { phases?: unknown } | undefined;
+			const restored = readColdEntry(entry) ?? entry;
+			const data = (restored.type === "custom" ? restored.data : undefined) as { phases?: unknown } | undefined;
 			if (data && Array.isArray(data.phases)) {
 				return { found: true, phases: clonePhases(data.phases as TodoPhase[]) };
 			}
 			continue;
 		}
 		if (entry.type !== "message") continue;
-		const message = entry.message as { role?: string; toolName?: string; details?: unknown; isError?: boolean };
-		if (message.role !== "toolResult" || message.toolName !== "todo" || message.isError) continue;
+		const resident = entry.message as { role?: string; toolName?: string; isError?: boolean };
+		if (resident.role !== "toolResult" || resident.toolName !== "todo" || resident.isError) continue;
 
+		const message = readColdMessage(entry.message) as { details?: unknown };
 		const details = message.details as { phases?: unknown } | undefined;
 		if (!details || !Array.isArray(details.phases)) continue;
 

@@ -37,7 +37,7 @@ import { coerceServiceTierByFamily, type ServiceTierByFamily } from "@veyyon/ai/
 // the graph of the URL router and the read tool.
 import * as logger from "@veyyon/utils/logger";
 import { isCustomMessageContent, normalizeCustomMessagePayload } from "./custom-message-payload";
-import { readColdMessage } from "./session-cold-payloads";
+import { readColdEntry, readColdMessage } from "./session-cold-payloads";
 import { type CompactionEntry, EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "./session-entries";
 
 export interface SessionContext {
@@ -387,10 +387,7 @@ function contextProvider(settings: BranchSettings): string | undefined {
  * Offline callers default to the branch's persisted default model; live callers
  * pass the provider actually reading the context.
  */
-export function contextCompaction(
-	path: readonly SessionEntry[],
-	activeProvider?: string,
-): CompactionEntry | null {
+export function contextCompaction(path: readonly SessionEntry[], activeProvider?: string): CompactionEntry | null {
 	return getEffectiveCompactionEntry(path, activeProvider ?? contextProvider(readBranchSettings(path)));
 }
 
@@ -652,19 +649,56 @@ function withoutDanglingToolCalls(
 	return rewritten;
 }
 
+/** One branch entry projected for full-history replay without warming cold payloads. */
+export interface ReplayTranscriptEntry {
+	readonly entryId: string;
+	readonly message: AgentMessage;
+}
+
 /**
- * Read a transcript built with `keepDanglingToolCalls` one message at a time.
- * The first pass collects result IDs without reading cold payloads. Filter
- * assistant content after the one-shot read so the retained entries stay cold.
+ * Stream displayable transcript messages from a resolved root-to-leaf `branch` one
+ * entry at a time without warming cold payloads or allocating a full message array.
+ *
+ * The first pass collects `toolResult` IDs from resident stand-in fields alone.
+ * The second pass reads each cold message or visible custom message through its
+ * pinned reader, skips hidden custom messages and compaction/branch summaries, and
+ * filters dangling tool calls after the one-shot read so retained entries stay cold.
  */
-export function* readTranscriptMessagesForReplay(messages: readonly AgentMessage[]): Iterable<AgentMessage> {
+export function* readBranchMessagesForReplay(branch: readonly SessionEntry[]): Iterable<ReplayTranscriptEntry> {
 	const resultIds = new Set<string>();
-	for (const message of messages) {
-		if (message.role === "toolResult") resultIds.add(message.toolCallId);
+	for (const entry of branch) {
+		if (entry.type === "message" && entry.message.role === "toolResult") {
+			resultIds.add(entry.message.toolCallId);
+		}
 	}
-	for (const message of messages) {
-		// In transcript mode the turn stays even if all its calls are stripped.
-		yield withoutDanglingToolCalls(readColdMessage(message), resultIds, true)!;
+	for (const entry of branch) {
+		if (entry.type === "message") {
+			// In transcript mode the turn stays even if all its calls are stripped.
+			yield {
+				entryId: entry.id,
+				message: withoutDanglingToolCalls(readColdMessage(entry.message), resultIds, true)!,
+			};
+			continue;
+		}
+		if (entry.type === "custom_message") {
+			// `display` is a resident scalar, so non-display custom messages never read disk.
+			if (entry.display !== true) continue;
+			const restored = readColdEntry(entry) ?? entry;
+			if (restored.type !== "custom_message" || !isCustomMessageContent(restored.content)) continue;
+			const normalized = normalizeCustomMessagePayload(restored);
+			const attribution = restored.attribution === undefined ? undefined : normalized.attribution;
+			yield {
+				entryId: entry.id,
+				message: createCustomMessage(
+					normalized.customType,
+					normalized.content,
+					normalized.display,
+					normalized.details,
+					restored.timestamp,
+					attribution,
+				),
+			};
+		}
 	}
 }
 

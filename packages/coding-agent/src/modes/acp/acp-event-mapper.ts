@@ -458,6 +458,16 @@ function buildToolStartContent(toolName: string, args: unknown): ToolCallContent
 	return text ? [textToolCallContent(text)] : [];
 }
 
+/**
+ * Whether `tool_execution_end` reads `options.getToolArgs` to preserve the
+ * start-card text (shell command or eval cells). Keeping this predicate beside
+ * `buildToolStartText` lets replay avoid retaining large tool arguments (such as
+ * `write` or `edit` payloads) for tools whose completion update never reads them.
+ */
+export function toolEndNeedsStartArgs(toolName: string): boolean {
+	return isCommandToolName(toolName) || toolName === "eval";
+}
+
 function buildToolStartText(toolName: string, args: unknown): string | undefined {
 	if (isCommandToolName(toolName)) {
 		const command = extractStringProperty<CommandContainer>(args, "command");

@@ -6,6 +6,7 @@
 
 ### Fixed
 
+- Stream branch transcript replay one entry at a time without warming cold compaction or custom-message entries ([Refs #1019](https://github.com/Wladefant/veyyon/issues/1019)).
 - Treat a missing session journal as empty with no malformed launch receipts, matching the other session readers.
 
 ## [1.12.8] - 2026-12-05
