@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { saveRejectedRequestDump } from "@veyyon/ai/utils/rejected-request-dumps";
 
 const dayMs = 24 * 60 * 60 * 1000;
 const mib = 1024 * 1024;
@@ -117,5 +118,21 @@ test("a full count cap preserves recent evidence and returns a diagnostic", asyn
 		for (let index = 0; index < 256; index++) await seedDump(managed, 1);
 		expect(await rejectRequest(home)).toContain("raw-http-request-save-failed=");
 		expect(await fs.readdir(managed)).toHaveLength(256);
+	});
+});
+
+test("saveRejectedRequestDump removes orphaned staging files and persists valid JSON", async () => {
+	await withProfile(async home => {
+		const logsDir = path.join(home, "logs");
+		const managed = path.join(logsDir, "http-400-requests", "retained-v1");
+		await fs.mkdir(managed, { recursive: true });
+		const orphanName = `.${Date.now()}-${crypto.randomUUID()}.json.1234.1.tmp`;
+		const orphanPath = path.join(managed, orphanName);
+		await fs.writeFile(orphanPath, "partial");
+
+		const saved = await saveRejectedRequestDump(logsDir, { ok: false });
+		expect(path.dirname(saved)).toBe(managed);
+		expect(JSON.parse(await fs.readFile(saved, "utf8"))).toEqual({ ok: false });
+		expect(await fs.readdir(managed)).not.toContain(orphanName);
 	});
 });

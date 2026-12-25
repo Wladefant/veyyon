@@ -6,6 +6,7 @@ import * as path from "node:path";
 import * as utils from "@veyyon/utils";
 import { serveTerminalControl, type TerminalOwner } from "../src/launch/terminal-control";
 import { startTerminalControl } from "../src/launch/terminal-control-session";
+import { REGISTRY_SNAPSHOT_CAPABILITY } from "../src/launch/terminal-registry-snapshot";
 import { AgentRegistry } from "../src/registry/agent-registry";
 import type { AgentSession } from "../src/session/agent-session";
 
@@ -173,7 +174,7 @@ test("the terminal publishes only its own in-memory roster, including live advis
 	register({ id: "foreign-snapshot-root", kind: "main", displayName: "Foreign", scope: "foreign", session: null });
 	register({ id: "unattributed-snapshot", kind: "sub", displayName: "Unknown", session: null });
 
-	expect(owner.capabilities).toContain("registry-snapshot-v1");
+	expect(owner.capabilities).toContain(REGISTRY_SNAPSHOT_CAPABILITY);
 	expect(owner.ownerGeneration).toBeTruthy();
 	const frame = await request(owner, {});
 	expect(frame).toMatchObject({
@@ -299,6 +300,6 @@ test("an unsupported terminal does not advertise or return an empty snapshot", a
 		),
 	);
 	const owner = await ownerAt(root);
-	expect(owner.capabilities).not.toContain("registry-snapshot-v1");
+	expect(owner.capabilities).not.toContain(REGISTRY_SNAPSHOT_CAPABILITY);
 	expect(await request(owner, {})).toMatchObject({ ok: false });
 });

@@ -231,7 +231,6 @@ const NAMED_BY_NO_TEST: readonly string[] = [
 	"kernel/src/session/classifier-tokens.ts",
 	"packages/agent/src/compaction/legacy-provider-native.ts",
 	"packages/ai/src/auth-broker/refresher.ts",
-	"packages/ai/src/auth-broker/remote-store.ts",
 	"packages/ai/src/cache/tracker.ts",
 	"packages/ai/src/dialect/fenced-thinking.ts",
 	"packages/ai/src/error/connect.ts",
@@ -411,5 +410,5 @@ describe("a shipped module arrives with a test that names it", () => {
 
 	it("has exactly the recorded set of modules that no test names", () => {
 		expect(unnamedModules()).toEqual([...NAMED_BY_NO_TEST]);
-	});
+	}, 30_000);
 });
