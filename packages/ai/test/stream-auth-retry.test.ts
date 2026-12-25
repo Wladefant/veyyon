@@ -189,6 +189,82 @@ describe("streamSimple resolver auth retry", () => {
 		expect(keys).toEqual(["old-key", "new-key"]);
 	});
 
+	it("rotates directly when Codex reports an invalidated OAuth token without an HTTP status", async () => {
+		const keys: unknown[] = [];
+		const retryContexts: ApiKeyResolveContext[] = [];
+		registerCustomApi(
+			API,
+			(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+				pushKey(keys, options);
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => {
+					if (keys.length === 1) {
+						stream.push({ type: "start", partial: assistant() });
+						stream.push({
+							type: "error",
+							reason: "error",
+							error: assistantError("Encountered invalidated oauth token for user, failing request"),
+						});
+						return;
+					}
+					ok(stream);
+				});
+				return stream;
+			},
+			SOURCE_ID,
+		);
+
+		const stream = streamSimple(model(), context, {
+			apiKey: async ctx => {
+				if (ctx.error !== undefined) retryContexts.push(ctx);
+				return ctx.error === undefined ? "invalidated-key" : ctx.lastChance ? "healthy-key" : "refresh-same-key";
+			},
+		});
+		for await (const _event of stream) {
+			// drain
+		}
+
+		expect((await stream.result()).content).toEqual([{ type: "text", text: "ok" }]);
+		expect(keys).toEqual(["invalidated-key", "healthy-key"]);
+		expect(retryContexts.map(ctx => ctx.lastChance)).toEqual([true]);
+	});
+
+	it("does not rotate on a 503 stream error whose body echoes token_revoked", async () => {
+		const keys: unknown[] = [];
+		const retryContexts: ApiKeyResolveContext[] = [];
+		registerCustomApi(
+			API,
+			(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+				pushKey(keys, options);
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial: assistant() });
+					stream.push({
+						type: "error",
+						reason: "error",
+						error: assistantError("503 Service Unavailable: token_revoked", 503),
+					});
+				});
+				return stream;
+			},
+			SOURCE_ID,
+		);
+
+		const stream = streamSimple(model(), context, {
+			apiKey: async ctx => {
+				if (ctx.error !== undefined) retryContexts.push(ctx);
+				return ctx.error === undefined ? "healthy-key" : "sibling-key";
+			},
+		});
+		for await (const _event of stream) {
+			// drain
+		}
+
+		expect((await stream.result()).stopReason).toBe("error");
+		expect(keys).toEqual(["healthy-key"]);
+		expect(retryContexts).toEqual([]);
+	});
+
 	it("does not retry after replay-unsafe content has been emitted", async () => {
 		let retryResolves = 0;
 		const failure = authError();

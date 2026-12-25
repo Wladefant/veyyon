@@ -4176,15 +4176,17 @@ export class AuthStorage {
 		if (!sessionCredential) return false;
 
 		const providerKey = getProviderTypeKey(provider, sessionCredential.type);
+		const storedEntries = this.#getStoredCredentials(provider);
 		// Snapshot sibling availability before mutating so a soft-deleting
 		// suspect hook can't reindex the answer out from under us.
-		const hasSibling = this.#getCredentialsForProvider(provider).some(
-			(credential, index) =>
-				credential.type === sessionCredential.type &&
+		const hasSibling = storedEntries.some(
+			(entry, index) =>
+				entry.credential.type === sessionCredential.type &&
 				index !== sessionCredential.index &&
+				!this.#authDeadCredentials.has(entry.id) &&
 				!this.#blocks.isCredentialBlocked(provider, providerKey, index),
 		);
-		const target = this.#getStoredCredentials(provider)[sessionCredential.index];
+		const target = storedEntries[sessionCredential.index];
 		const sticky = this.#routedCredential(provider, sessionId);
 		if (
 			!sessionCredential.explicit ||
@@ -4218,7 +4220,12 @@ export class AuthStorage {
 		}
 
 		if (target) {
-			const markSuspect = this.#store.markCredentialSuspect?.bind(this.#store);
+			// Invalidated OAuth tokens rotate non-destructively (symmetric with local SQLite):
+			// never issue an unconditional remote disable without CAS and never force a
+			// broker refresh on a dead token, which can fail or abort sibling rotation.
+			const markSuspect = AIError.isInvalidatedOAuthTokenError(error)
+				? undefined
+				: this.#store.markCredentialSuspect?.bind(this.#store);
 			if (markSuspect) {
 				await markSuspect(target.id, { signal: options?.signal });
 			} else {
@@ -4263,10 +4270,10 @@ export class AuthStorage {
 					apiKey: previousKey,
 				});
 				if (!switched) {
-					// Preserve no-sibling quota backoff instead of re-resolving an
-					// already-blocked fallback. Hard-auth declines still re-resolve
-					// because a peer may have refreshed the failed bearer.
-					if (AIError.isUsageLimit(error)) return undefined;
+					// Preserve no-sibling quota backoff and dead-token termination instead
+					// of re-resolving an already-blocked or dead fallback. Ordinary 401
+					// declines still re-resolve because a peer may have refreshed the bearer.
+					if (AIError.isUsageLimit(error) || AIError.isInvalidatedOAuthTokenError(error)) return undefined;
 				}
 				return this.getApiKey(provider, sessionId, {
 					baseUrl,

@@ -63,6 +63,11 @@ describe("isAuthRetryableError", () => {
 		// credentials won't help an org/global limit.
 		expect(isAuthRetryableError(Object.assign(new Error("429 too many requests"), { status: 429 }))).toBe(false);
 		expect(isAuthRetryableError("Error: 401 unauthorized")).toBe(true);
+		expect(isAuthRetryableError("Encountered invalidated oauth token for user, failing request")).toBe(true);
+		expect(isAuthRetryableError(new Error("token_revoked"))).toBe(true);
+		expect(
+			isAuthRetryableError(Object.assign(new Error("503 Service Unavailable: token_revoked"), { status: 503 })),
+		).toBe(false);
 		// xAI SuperGrok surfaces account exhaustion as 403 + "run out of credits" /
 		// spending-limit, not 429. Must rotate so multi-account xai-oauth pools work.
 		expect(
@@ -541,6 +546,25 @@ describe("withOAuthAccess", () => {
 			"rotate",
 			{ forceRefresh: undefined },
 		]);
+	});
+
+	it("invalidates and rotates directly when upstream reports an invalidated OAuth token", async () => {
+		const storage = fakeStorage({
+			initial: access("dead", { credentialId: 1 }),
+			rotated: access("sibling", { credentialId: 2 }),
+		});
+		const attempts: string[] = [];
+		const result = await withOAuthAccess(storage, "prov", async a => {
+			attempts.push(a.accessToken);
+			if (a.accessToken === "dead") {
+				throw new Error("Encountered invalidated oauth token for user, failing request");
+			}
+			return "ok";
+		});
+
+		expect(result).toBe("ok");
+		expect(attempts).toEqual(["dead", "sibling"]);
+		expect(storage.calls).toEqual([{ forceRefresh: undefined }, "rotate", { forceRefresh: undefined }]);
 	});
 
 	it("rotates directly to a sibling on usage limits", async () => {

@@ -4,7 +4,7 @@ import type { OAuthAccess } from "./auth-storage";
 // them through `./error` pulled the whole registry and every domain behind it.
 import { RequestAbortError } from "./error/abort";
 import { MissingApiKeyError } from "./error/auth";
-import { isAuthRetryableError } from "./error/auth-classify";
+import { isAuthRetryableError, isInvalidatedOAuthTokenError } from "./error/auth-classify";
 import { isUsageLimit } from "./error/flags";
 
 /**
@@ -113,17 +113,21 @@ export function seedApiKeyResolver(
 }
 
 // Re-exported from the error module (its new home); see error/auth-classify.ts.
-export { isAuthRetryableError };
+export { isAuthRetryableError, isInvalidatedOAuthTokenError };
 
 /**
  * Legacy bounded a/b/c retry sequence retained for public compatibility:
  * `false` → refresh-same, `true` → rotate/switch. Current drivers consume it
- * once for ordinary 401/auth failures; usage/account-limit failures may repeat
- * sibling rotation until a termination guard fires.
+ * once for ordinary 401/auth failures; usage/account-limit and invalidated
+ * OAuth token failures may repeat sibling rotation until a termination guard fires.
  */
 export const AUTH_RETRY_STEPS: readonly boolean[] = [false, true];
 
 export const AUTH_RETRY_MAX_ATTEMPTS = 64;
+
+function isDirectCredentialRotationError(error: unknown): boolean {
+	return isUsageLimit(error) || isInvalidatedOAuthTokenError(error);
+}
 
 /** Resolve a single retry step, swallowing resolver failures into `undefined`. */
 export async function resolveRetryKey(
@@ -136,7 +140,7 @@ export async function resolveRetryKey(
 ): Promise<string | undefined> {
 	if (signal?.aborted) return undefined;
 	try {
-		const rotateSibling = lastChance || isUsageLimit(error);
+		const rotateSibling = lastChance || isDirectCredentialRotationError(error);
 		const resolved =
 			(await resolver({ lastChance: rotateSibling, error, signal, previousKey, onCredentialSelected })) || undefined;
 		if (signal?.aborted) return undefined;
@@ -196,7 +200,7 @@ export async function resolveNextAuthRetryKey(
 	onCredentialSelected?: (credentialId: string) => void,
 ): Promise<string | undefined> {
 	if (state.attempts >= AUTH_RETRY_MAX_ATTEMPTS) return undefined;
-	const directRotation = isUsageLimit(error);
+	const directRotation = isDirectCredentialRotationError(error);
 	if (!directRotation) {
 		if (state.legacyAuthSwitchUsed) return undefined;
 		const refreshed = await refreshCurrentRetryKey(state, resolver, error, signal, onCredentialSelected);
@@ -377,7 +381,7 @@ class OAuthAccessRetry<T> {
 	/** The access for the next attempt, already recorded, or `undefined` when the policy is spent. */
 	async #nextAccess(): Promise<OAuthAccess | undefined> {
 		if (this.#attempts >= AUTH_RETRY_MAX_ATTEMPTS) return undefined;
-		const directRotation = isUsageLimit(this.#lastError);
+		const directRotation = isDirectCredentialRotationError(this.#lastError);
 		if (!directRotation) {
 			if (this.#legacyAuthSwitchUsed) return undefined;
 			const refreshed = await this.#refreshCurrent();

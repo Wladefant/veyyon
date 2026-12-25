@@ -33,6 +33,8 @@ const ROTATING_MESSAGES = [
 	"status_code: 401",
 	"HTTP 401 from gateway",
 	"rate limit reached for your account",
+	"Encountered invalidated oauth token for user, failing request",
+	"invalid_grant: token_revoked",
 ];
 
 class LocalRefusal extends Error {
