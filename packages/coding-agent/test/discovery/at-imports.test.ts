@@ -2,7 +2,11 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { expandAtImports, MAX_AT_IMPORT_DEPTH } from "@veyyon/coding-agent/discovery/at-imports";
+import {
+	expandAtImports,
+	MAX_AT_IMPORT_DEPTH,
+	MAX_AT_IMPORT_EXPANSIONS,
+} from "@veyyon/coding-agent/discovery/at-imports";
 import { clearCache as clearFsCache } from "@veyyon/coding-agent/discovery/capability/fs";
 import { removeWithRetries } from "@veyyon/utils";
 
@@ -158,5 +162,74 @@ describe("expandAtImports", () => {
 		const expanded = await expandAtImports(input, source);
 
 		expect(expanded).toContain("See INLINED, and then continue.");
+	});
+
+	test("expands fan-out graphs fully when total imports equal MAX_AT_IMPORT_EXPANSIONS", async () => {
+		// 16 groups * 15 leaves + 16 groups = 256 total imports (exact cap).
+		const groupCount = 16;
+		const leavesPerGroup = 15;
+		expect(groupCount + groupCount * leavesPerGroup).toBe(MAX_AT_IMPORT_EXPANSIONS);
+
+		const writes: Array<Promise<string>> = [];
+		const groupImports: string[] = [];
+		for (let g = 0; g < groupCount; g++) {
+			const leafImports: string[] = [];
+			for (let l = 0; l < leavesPerGroup; l++) {
+				const leafName = `g${g}-l${l}.md`;
+				leafImports.push(`@${leafName}`);
+				writes.push(writeFile(`exact/${leafName}`, `EXPANDED_LEAF_${g}_${l}`));
+			}
+			const groupRel = `exact/group-${g}.md`;
+			groupImports.push(`@${groupRel}`);
+			writes.push(writeFile(groupRel, `EXPANDED_GROUP_${g}: ${leafImports.join(" ")}\n`));
+		}
+		await Promise.all(writes);
+
+		const root = await writeFile("exact-root.md", groupImports.join("\n"));
+		const expanded = await expandAtImports(await fs.readFile(root, "utf8"), root);
+
+		const expandedGroups = expanded.match(/EXPANDED_GROUP_\d+/g) ?? [];
+		const expandedLeaves = expanded.match(/EXPANDED_LEAF_\d+_\d+/g) ?? [];
+		expect(expandedGroups.length).toBe(groupCount);
+		expect(expandedLeaves.length).toBe(groupCount * leavesPerGroup);
+		expect(expanded).not.toContain("@exact/");
+		expect(expanded).not.toContain("@g");
+	});
+
+	test("caps recursive fan-out expansion at MAX_AT_IMPORT_EXPANSIONS total imports", async () => {
+		// 16 groups * 17 leaves + 16 groups = 288 total distinct imports (> 256).
+		// Depth-first traversal expands groups 0..13 in full (14 * 18 = 252),
+		// group 14 itself (253), and leaves g14-l0..l2 (254..256). Remaining
+		// leaves in group 14 and root-level group 15 stay verbatim as @-tokens.
+		const groupCount = 16;
+		const leavesPerGroup = 17;
+		const totalImports = groupCount + groupCount * leavesPerGroup;
+		expect(totalImports).toBeGreaterThan(MAX_AT_IMPORT_EXPANSIONS);
+
+		const writes: Array<Promise<string>> = [];
+		const groupImports: string[] = [];
+		for (let g = 0; g < groupCount; g++) {
+			const leafImports: string[] = [];
+			for (let l = 0; l < leavesPerGroup; l++) {
+				const leafName = `g${g}-l${l}.md`;
+				leafImports.push(`@${leafName}`);
+				writes.push(writeFile(`fanout/${leafName}`, `NODE_LEAF_${g}_${l}`));
+			}
+			const groupRel = `fanout/group-${g}.md`;
+			groupImports.push(`@${groupRel}`);
+			writes.push(writeFile(groupRel, `NODE_GROUP_${g}: ${leafImports.join(" ")}\n`));
+		}
+		await Promise.all(writes);
+
+		const root = await writeFile("fanout-root.md", groupImports.join("\n"));
+		const expanded = await expandAtImports(await fs.readFile(root, "utf8"), root);
+
+		const expandedNodes = expanded.match(/NODE_(?:GROUP|LEAF)_\d+(?:_\d+)?/g) ?? [];
+		expect(expandedNodes.length).toBe(MAX_AT_IMPORT_EXPANSIONS);
+		expect(expanded).toContain("NODE_LEAF_14_2");
+		expect(expanded).toContain("@g14-l3.md");
+		expect(expanded).not.toContain("NODE_LEAF_14_3");
+		expect(expanded).toContain("@fanout/group-15.md");
+		expect(expanded).not.toContain("NODE_GROUP_15");
 	});
 });

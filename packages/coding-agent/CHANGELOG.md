@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- Bound total recursive `@`-import expansions at `MAX_AT_IMPORT_EXPANSIONS` (256) per top-level document so wide fan-out trees cannot trigger unbounded file reads, leaving remaining `@`-import tokens untouched ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Advance empty regex matches by full Unicode code point in secret obfuscation so surrogate pairs are not split during global scanning ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Honor `mcp.startupTimeoutMs` when connecting client-declared MCP servers in ACP sessions while preserving per-server timeout and connection-abort bounds ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Fall back to `/v1/models` when LiteLLM rich-metadata discovery fails or times out instead of aborting discovery ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
