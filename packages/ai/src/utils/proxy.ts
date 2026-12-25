@@ -100,7 +100,7 @@ export function shouldBypassProxy(urlObj: URL): boolean {
 	// A URL writes an IPv6 hostname in brackets and already lowercased; an entry is compared without them.
 	const hostname = urlObj.hostname;
 	const targetHost = hostname.startsWith("[") ? hostname.slice(1, -1) : hostname.toLowerCase();
-	const targetPort = urlObj.port || (urlObj.protocol === "https:" ? "443" : "80");
+	const targetPort = urlObj.port || (urlObj.protocol === "https:" || urlObj.protocol === "wss:" ? "443" : "80");
 	for (const rule of parsedNoProxyRules(noProxyVal)) {
 		if (rule.any) return true;
 		if (rule.port !== undefined && rule.port !== targetPort) continue;
@@ -135,6 +135,7 @@ export function getProxyForProvider(provider: string): string | undefined {
 
 /**
  * Wraps a fetch implementation to inject proxy options for non-local hosts.
+ * Unix-socket fetches (`init.unix`) bypass proxy attachment.
  */
 export function wrapFetchForProxy(fetchImpl: FetchImpl, provider: string): FetchImpl {
 	const proxyUrl = getProxyForProvider(provider);
@@ -143,6 +144,9 @@ export function wrapFetchForProxy(fetchImpl: FetchImpl, provider: string): Fetch
 	}
 
 	const wrapped = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+		if (init && "unix" in init && init.unix) {
+			return fetchImpl(input, init);
+		}
 		const urlStr = input instanceof Request ? input.url : input.toString();
 		let urlObj: URL;
 		try {
