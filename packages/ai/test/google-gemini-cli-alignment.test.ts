@@ -563,12 +563,18 @@ describe("Google Gemini CLI alignment", () => {
 				'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"  \\"thought\\": \\"let us do something\\",\\n"}]}}]}}\n\n',
 				'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"  \\"call\\": \\"read\\",\\n  \\"paths\\": [\\"src/main.ts\\"]\\n}"}]},"finishReason":"STOP"}]}}\n\n',
 			];
+			const followUpChunks = [
+				'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"Clean follow-up."}]},"finishReason":"STOP"}]}}\n\n',
+			];
 
+			let fetchCalls = 0;
 			const fetchMock: FetchImpl = async () => {
+				fetchCalls += 1;
+				const chunks = fetchCalls === 1 ? sseChunks : followUpChunks;
 				const stream = new ReadableStream({
 					async start(controller) {
 						const encoder = new TextEncoder();
-						for (const chunk of sseChunks) {
+						for (const chunk of chunks) {
 							controller.enqueue(encoder.encode(chunk));
 							await Bun.sleep(5);
 						}
@@ -596,13 +602,14 @@ describe("Google Gemini CLI alignment", () => {
 			}
 			const result = await stream.result();
 
-			// A fully-discarded planning leak leaves no residual content — no empty
-			// text block survives (the central healing wrapper strips empties too).
-			expect(result.content).toHaveLength(0);
+			// A fully-discarded planning leak counts as empty, so the provider retries
+			// and surfaces only the clean follow-up with zero leak bytes emitted.
+			expect(fetchCalls).toBe(2);
 			expect(result.stopReason).toBe("stop");
+			expect(result.content).toEqual([{ type: "text", text: "Clean follow-up." }]);
 
 			const textDeltaEvents = events.filter(e => e.type === "text_delta");
-			expect(textDeltaEvents).toHaveLength(0);
+			expect(textDeltaEvents.map(e => e.delta).join("")).toBe("Clean follow-up.");
 		});
 
 		it("does not intercept normal JSON starting with { and releases it", async () => {
@@ -886,7 +893,9 @@ describe("Google Gemini CLI alignment", () => {
 			const sseChunks = [
 				'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"{\\n  \\"thought\\": \\"incomplete thought with \\"unescaped quotes\\" inside"}]},"finishReason":"STOP"}]}}\n\n',
 			];
+			let fetchCalls = 0;
 			const fetchMock: FetchImpl = async () => {
+				fetchCalls += 1;
 				const stream = new ReadableStream({
 					async start(controller) {
 						const encoder = new TextEncoder();
@@ -911,7 +920,11 @@ describe("Google Gemini CLI alignment", () => {
 				events.push(event);
 			}
 			const result = await stream.result();
+			expect(fetchCalls).toBe(3);
 			expect(result.content).toHaveLength(0);
+			expect(result.stopReason).toBe("error");
+			expect(result.errorMessage).toContain("empty response");
+			expect(events.filter(e => e.type === "text_delta")).toHaveLength(0);
 		});
 	});
 });

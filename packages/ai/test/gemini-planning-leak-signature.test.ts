@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamGoogleGeminiCli } from "@veyyon/ai/providers/google-gemini-cli";
-import type { AssistantMessageEvent, Context, FetchImpl, Model } from "@veyyon/ai/types";
+import type { AssistantMessage, AssistantMessageEvent, Context, FetchImpl, Model } from "@veyyon/ai/types";
 import { buildModel } from "@veyyon/catalog/build";
 
 function createModel(): Model<"google-gemini-cli"> {
@@ -41,12 +41,18 @@ function createContext(): Context {
  */
 describe("the planning-leak signature is one rule, whichever path reaches it", () => {
 	/** Drive the streaming provider over a fixed list of SSE chunks. */
-	async function streamChunks(sseChunks: string[]): Promise<{ text: string; blocks: number }> {
+	async function streamChunks(
+		sseChunks: string[],
+		retryChunks?: string[],
+	): Promise<{ text: string; blocks: number; calls: number; stopReason: AssistantMessage["stopReason"] }> {
+		let calls = 0;
 		const fetchMock: FetchImpl = async () => {
+			calls += 1;
+			const chunks = calls > 1 && retryChunks ? retryChunks : sseChunks;
 			const stream = new ReadableStream({
 				async start(controller) {
 					const encoder = new TextEncoder();
-					for (const chunk of sseChunks) controller.enqueue(encoder.encode(chunk));
+					for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
 					controller.close();
 				},
 			});
@@ -75,7 +81,7 @@ describe("the planning-leak signature is one rule, whichever path reaches it", (
 			.filter(event => event.type === "text_delta")
 			.map(event => (event as { delta: string }).delta)
 			.join("");
-		return { text, blocks: result.content.length };
+		return { text, blocks: result.content.length, calls, stopReason: result.stopReason };
 	}
 
 	/** One SSE frame carrying `text` as a model part, optionally finishing the turn. */
@@ -96,12 +102,15 @@ describe("the planning-leak signature is one rule, whichever path reaches it", (
 		// Only the "thought" key marks this as a leak. Adding a second signature
 		// (a tool name, "command", "paths") would let the case keep passing after a
 		// regression removed the first, which is exactly the drift being guarded.
-		const { text, blocks } = await streamChunks([
-			frame('{\n  "thought": "plan the work",\n'),
-			frame('  "note": "nothing else marks this"\n}', true),
-		]);
-		expect(text).toBe("");
-		expect(blocks).toBe(0);
+		// Discarded leaks count as empty, so supply a clean follow-up on retry.
+		const { text, blocks, calls, stopReason } = await streamChunks(
+			[frame('{\n  "thought": "plan the work",\n'), frame('  "note": "nothing else marks this"\n}', true)],
+			[frame("after retry", true)],
+		);
+		expect(calls).toBe(2);
+		expect(stopReason).toBe("stop");
+		expect(text).toBe("after retry");
+		expect(blocks).toBe(1);
 	});
 
 	/**
@@ -110,19 +119,29 @@ describe("the planning-leak signature is one rule, whichever path reaches it", (
 	 * predicate was most likely to drift, because nothing else exercises it.
 	 */
 	it("suppresses a leak whose JSON does not parse, through the textual signature", async () => {
-		const { text, blocks } = await streamChunks([
-			frame('{\n  "thought": "the user said "go" and I will plan",\n'),
-			frame('  "note": "nothing else marks this"\n}', true),
-		]);
-		expect(text).toBe("");
-		expect(blocks).toBe(0);
+		const { text, blocks, calls, stopReason } = await streamChunks(
+			[
+				frame('{\n  "thought": "the user said "go" and I will plan",\n'),
+				frame('  "note": "nothing else marks this"\n}', true),
+			],
+			[frame("after retry", true)],
+		);
+		expect(calls).toBe(2);
+		expect(stopReason).toBe("stop");
+		expect(text).toBe("after retry");
+		expect(blocks).toBe(1);
 	});
 
 	/** Door three: the stream ends mid-object, with no closing brace to slice on. */
 	it("suppresses a leak that never closes its brace before the stream ends", async () => {
-		const { text, blocks } = await streamChunks([frame('{\n  "thought": "planning, and then the stream died', true)]);
-		expect(text).toBe("");
-		expect(blocks).toBe(0);
+		const { text, blocks, calls, stopReason } = await streamChunks(
+			[frame('{\n  "thought": "planning, and then the stream died', true)],
+			[frame("after retry", true)],
+		);
+		expect(calls).toBe(2);
+		expect(stopReason).toBe("stop");
+		expect(text).toBe("after retry");
+		expect(blocks).toBe(1);
 	});
 
 	/**
@@ -132,7 +151,12 @@ describe("the planning-leak signature is one rule, whichever path reaches it", (
 	 * it silently eats the answer.
 	 */
 	it("releases ordinary JSON content that carries no leak signature", async () => {
-		const { text } = await streamChunks([frame('{\n  "name": "veyyon",\n'), frame('  "version": "1.0.0"\n}', true)]);
+		const { text, calls, stopReason } = await streamChunks([
+			frame('{\n  "name": "veyyon",\n'),
+			frame('  "version": "1.0.0"\n}', true),
+		]);
+		expect(calls).toBe(1);
+		expect(stopReason).toBe("stop");
 		expect(text).toBe('{\n  "name": "veyyon",\n  "version": "1.0.0"\n}');
 	});
 
@@ -142,10 +166,12 @@ describe("the planning-leak signature is one rule, whichever path reaches it", (
 	 * behaviour is to release unrecognised content as normal text.
 	 */
 	it("releases unparseable JSON that carries no leak signature", async () => {
-		const { text } = await streamChunks([
+		const { text, calls, stopReason } = await streamChunks([
 			frame('{\n  "note": "he said "hi" to me",\n'),
 			frame('  "ok": true\n}', true),
 		]);
+		expect(calls).toBe(1);
+		expect(stopReason).toBe("stop");
 		expect(text).toContain('"note"');
 		expect(text).toContain("hi");
 	});

@@ -399,6 +399,53 @@ describe("Google empty-response retry (Cloud Code Assist path)", () => {
 		void events;
 	});
 
+	it("retries a STOP turn whose only content was a discarded planning leak", async () => {
+		let calls = 0;
+		const fetchMock: FetchImpl = async () => {
+			calls += 1;
+			const response =
+				calls === 1
+					? sseResponse([ccaChunk('{"thought":"plan before answering"}')])
+					: sseResponse([ccaChunk("Recovered answer.")]);
+			Object.defineProperty(response, "url", { value: "https://example.com/v1internal:streamGenerateContent" });
+			return response;
+		};
+
+		const stream = streamGoogleGeminiCli(cliModel, context, {
+			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
+			fetch: fetchMock,
+		});
+		const { starts } = await drain(stream);
+		const result = await stream.result();
+
+		expect(calls).toBe(2);
+		expect(starts).toBe(1);
+		expect(result.stopReason).toBe("stop");
+		expect(textOf(result)).toBe("Recovered answer.");
+	});
+
+	it("does not retry when a discarded planning leak is followed by meaningful text", async () => {
+		let calls = 0;
+		const fetchMock: FetchImpl = async () => {
+			calls += 1;
+			const response = sseResponse([ccaChunk('{"thought":"plan before answering"}Final answer.')]);
+			Object.defineProperty(response, "url", { value: "https://example.com/v1internal:streamGenerateContent" });
+			return response;
+		};
+
+		const stream = streamGoogleGeminiCli(cliModel, context, {
+			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
+			fetch: fetchMock,
+		});
+		const { starts } = await drain(stream);
+		const result = await stream.result();
+
+		expect(calls).toBe(1);
+		expect(starts).toBe(1);
+		expect(result.stopReason).toBe("stop");
+		expect(textOf(result)).toBe("Final answer.");
+	});
+
 	it("does not coalesce function-call thought signatures into the preceding text block", async () => {
 		const chunks = [
 			{ response: { candidates: [{ content: { parts: [{ text: "Done" }] } }] } },
