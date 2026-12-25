@@ -3,7 +3,7 @@ import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { errorMessage, logger, scopedTimeoutSignal } from "@veyyon/utils";
 import { sessionFileName } from "@veyyon/utils/session-file";
 import { type AntigravityProfile, runAntigravityCliTurn } from "../cli/antigravity-cli";
-import { EXIT_INTERRUPTED } from "../cli/exit-codes";
+import { EXIT_INTERRUPTED, EXIT_OK } from "../cli/exit-codes";
 import { truncateTail } from "../session/streaming-output";
 import { normalizeSchema } from "../tools/core/jtd-to-json-schema";
 import { finalizeSubprocessOutput, writeOutputArtifact } from "./executor";
@@ -87,18 +87,15 @@ export async function runAntigravityTask(options: AntigravityTask): Promise<Sing
 				: "Antigravity task cancelled."
 			: undefined;
 		const reply = chunks.join("");
-		const failure = abortReason ?? (code === 0 ? "" : statuses.join("\n"));
-		const { rawOutput, exitCode, stderr } =
-			reply.trim() || code !== 0
-				? finalizeSubprocessOutput({
-						rawOutput: reply,
-						exitCode: code,
-						stderr: failure,
-						doneAborted: aborted,
-						signalAborted: aborted,
-						outputSchema,
-					})
-				: { rawOutput: "", exitCode: 1, stderr: "Antigravity completed without returning a text result." };
+		const failure = abortReason ?? (code === EXIT_OK ? "" : statuses.join("\n"));
+		const { rawOutput, exitCode, stderr } = finalizeSubprocessOutput({
+			rawOutput: code === EXIT_OK || /\S/.test(reply) ? reply : "",
+			exitCode: code,
+			stderr: failure,
+			doneAborted: aborted,
+			signalAborted: aborted,
+			outputSchema,
+		});
 		transcript.appendCustomMessageEntry(
 			"antigravity-result",
 			[rawOutput, stderr].filter(Boolean).join("\n\n"),
