@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Stop persisting an empty model cache row when a dynamic fetch fails with no prior cache so the next launch retries immediately, while preserving non-empty cached catalogs and retry backoff for existing cache rows ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Bump the offline Codex client version floor to `0.180.0` and add a runtime `@openai/codex` version resolver so `/codex/models` discovery surfaces GPT-6.3 Astra (`gpt-6.3-astra`) and future SKUs without waiting for a release ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
 
 ## [1.12.2] - 2026-11-21

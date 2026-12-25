@@ -10,6 +10,7 @@ import { Effort } from "@veyyon/catalog/effort";
 import { writeModelCache } from "@veyyon/catalog/model-cache";
 import type { OpenAICompat } from "@veyyon/catalog/types";
 import { kNoAuth } from "@veyyon/coding-agent/config/auth-state";
+import { discoverLiteLLMModels } from "@veyyon/coding-agent/config/model-discovery";
 import { ModelRegistry } from "@veyyon/coding-agent/config/model-registry";
 import { resetSettingsForTest } from "@veyyon/coding-agent/config/settings";
 import { removeSyncWithRetries, Snowflake } from "@veyyon/utils";
@@ -2080,5 +2081,44 @@ describe("ModelRegistry runtime discovery", () => {
 
 		expect(registry.find("litellm-test", "team-gpt")?.contextWindow).toBe(200_000);
 		expect(registry.find("litellm-test", "deployment-id")).toBeUndefined();
+	});
+
+	test("litellm discovery falls back to /v1/models when the rich phase throws a non-401 error", async () => {
+		let v1ModelsHits = 0;
+		let keyLookups = 0;
+		const models = await discoverLiteLLMModels(
+			{
+				provider: "litellm-test",
+				api: "openai-completions",
+				baseUrl: "http://127.0.0.1:4013/v1",
+				discovery: { type: "litellm" },
+			},
+			{
+				fetch: async input => {
+					const url = String(input);
+					if (url === "http://127.0.0.1:4013/v1/models") {
+						v1ModelsHits++;
+						return Response.json({
+							object: "list",
+							data: [{ id: "vendor-7/model-7", object: "model", owned_by: "mockvendor" }],
+						});
+					}
+					throw new DOMException("The operation timed out.", "TimeoutError");
+				},
+				getBearerApiKeyResolver: async () => {
+					keyLookups++;
+					if (keyLookups === 1) {
+						return async () => {
+							throw new Error("rich-phase credential refresh timed out");
+						};
+					}
+					return undefined;
+				},
+			},
+		);
+
+		expect(v1ModelsHits).toBe(1);
+		expect(models.map(model => model.id)).toEqual(["vendor-7/model-7"]);
+		expect(models[0]?.baseUrl).toBe("http://127.0.0.1:4013/v1");
 	});
 });
