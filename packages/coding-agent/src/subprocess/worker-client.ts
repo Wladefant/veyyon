@@ -110,6 +110,56 @@ export interface WorkerSpawnCommand {
  */
 export const SMOKE_TEST_TIMEOUT_MS = 30_000;
 
+const PROC_SELF_EXE = "/proc/self/exe";
+
+export interface ExecutableIdentity {
+	dev: number | bigint;
+	ino: number | bigint;
+}
+
+export interface ResolveWorkerSpawnOptions {
+	/**
+	 * Keep a worker that runs host-sent code (JS eval preludes) on this
+	 * process's build: after an in-place upgrade replaces or unlinks the
+	 * on-disk binary, Linux can still exec the running image via `/proc/self/exe`.
+	 */
+	sameBuild?: boolean;
+	/** Override platform check (defaults to `process.platform`). */
+	platform?: NodeJS.Platform;
+	/** Override compiled-binary check (defaults to `isCompiledBinary()`). */
+	compiled?: boolean;
+	/** Override executable path (defaults to `process.execPath`). */
+	execPath?: string;
+	/** Override stat lookup for `/proc/self/exe` and `execPath`. */
+	statSync?: (filePath: string) => ExecutableIdentity | undefined;
+}
+
+/**
+ * Whether the file at `execPath` is no longer the image this process runs
+ * (replaced with a different `(dev, ino)` or missing/unstatable).
+ */
+export function isRunningImageReplaced(
+	execPath: string = process.execPath,
+	stat: (filePath: string) => ExecutableIdentity | undefined = filePath =>
+		fs.statSync(filePath, { throwIfNoEntry: false }),
+): boolean {
+	let running: ExecutableIdentity | undefined;
+	try {
+		running = stat(PROC_SELF_EXE);
+	} catch {
+		return false;
+	}
+	if (!running) return false;
+	let onDisk: ExecutableIdentity | undefined;
+	try {
+		onDisk = stat(execPath);
+	} catch {
+		return true;
+	}
+	if (!onDisk) return true;
+	return onDisk.ino !== running.ino || onDisk.dev !== running.dev;
+}
+
 /**
  * Resolve the command used to relaunch the agent CLI into worker mode. In a
  * compiled binary the entry point is the binary itself; otherwise re-enter the
@@ -117,10 +167,22 @@ export const SMOKE_TEST_TIMEOUT_MS = 30_000;
  * IPC is more reliable that way under `bun test`), falling back to this
  * package's own `src/cli.ts` when no host entry is declared (bun test, SDK
  * embedding).
+ *
+ * When `options.sameBuild` is true on Linux in a compiled binary and
+ * `process.execPath` no longer matches `/proc/self/exe` (replaced or removed
+ * by an in-place upgrade), spawn `/proc/self/exe` so host-sent preludes stay
+ * paired with this process's build.
  */
-export function resolveWorkerSpawnCmd(workerArg: string): WorkerSpawnCommand {
-	const executable = stripWindowsExtendedLengthPathPrefix(process.execPath);
-	if (isCompiledBinary()) return { cmd: [executable, workerArg] };
+export function resolveWorkerSpawnCmd(workerArg: string, options?: ResolveWorkerSpawnOptions): WorkerSpawnCommand {
+	const platform = options?.platform ?? process.platform;
+	const compiled = options?.compiled ?? isCompiledBinary();
+	const rawExecPath = options?.execPath ?? process.execPath;
+	const execPath = stripWindowsExtendedLengthPathPrefix(rawExecPath);
+	const executable =
+		options?.sameBuild && platform === "linux" && compiled && isRunningImageReplaced(execPath, options.statSync)
+			? PROC_SELF_EXE
+			: execPath;
+	if (compiled) return { cmd: [executable, workerArg] };
 	const hostEntry = workerHostEntry();
 	if (hostEntry) {
 		return { cmd: [executable, path.basename(hostEntry), workerArg], cwd: path.dirname(hostEntry) };
