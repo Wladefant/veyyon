@@ -38,6 +38,12 @@ interface HookRun {
 	leftoverWorktrees: string[];
 	/** The temp repo the hook ran in, so a test can assert a path is NOT inside it. */
 	repoRoot: string;
+	/** Value of MSYS observed by a stub `ln` (when recorded to binDir/ln-msys.log). */
+	lnMsysEnv: string;
+	/** Recorded `git worktree remove` invocations when a test wraps `git`. */
+	gitWorktreeRemoveLog: string;
+	/** Contents of `packages/pkg/index.ts` in the temp repo right after the hook exits, or null if absent. */
+	pkgIndexContent: string | null;
 }
 
 /**
@@ -73,6 +79,8 @@ async function runHook(options: {
 	 * - "failing": mdbook stub that exits with error code 1
 	 */
 	mdbook?: "missing" | "success" | "missing-assets" | "nested-assets-missing" | "failing";
+	/** Extra stub executables written into `binDir` (takes precedence over `systemBin`). */
+	extraBins?: Record<string, string>;
 }): Promise<HookRun> {
 	using dir = TempDir.createSync("veyyon-hooktest-");
 	// TempDir.path() is relative to the process cwd. The hook runs as a child
@@ -89,6 +97,7 @@ async function runHook(options: {
 		"bash",
 		"sh",
 		"rm",
+		"rmdir",
 		"mkdir",
 		"ln",
 		"readlink",
@@ -124,6 +133,13 @@ async function runHook(options: {
 			`#!/usr/bin/env bash\nif [ "$1" = "run" ] && [ "$2" = "check:ts" ]; then\n  pwd > ${JSON.stringify(marker)}\n  readlink -f node_modules/@veyyon/pkg > ${JSON.stringify(linkMarker)} 2>/dev/null || true\nfi\nexit ${options.bunExit ?? 0}\n`,
 		);
 		await Bun.$`chmod +x ${path.join(binDir, "bun")}`.quiet();
+	}
+	if (options.extraBins) {
+		for (const [name, content] of Object.entries(options.extraBins)) {
+			const binPath = path.join(binDir, name);
+			await Bun.write(binPath, content);
+			await Bun.$`chmod +x ${binPath}`.quiet();
+		}
 	}
 	// mdbook's own layout: the root page loads a stylesheet out of `book/css/`,
 	// a page one directory down loads the same file through `../css/`, and the
@@ -233,11 +249,23 @@ async function runHook(options: {
 	const ranCheck = await Bun.file(marker).exists();
 	const checkedIn = ranCheck ? (await Bun.file(marker).text()).trim() : "";
 	const workspaceLinkTarget = (await Bun.file(linkMarker).exists()) ? (await Bun.file(linkMarker).text()).trim() : "";
+	const lnMsysLog = path.join(binDir, "ln-msys.log");
+	const lnMsysEnv = (await Bun.file(lnMsysLog).exists()) ? (await Bun.file(lnMsysLog).text()).trim() : "";
+	const removeLog = path.join(binDir, "git-worktree-remove.log");
+	const gitWorktreeRemoveLog = (await Bun.file(removeLog).exists()) ? (await Bun.file(removeLog).text()).trim() : "";
 	const worktrees = (await Bun.$`git -C ${root} worktree list`.text())
 		.split("\n")
 		.filter(Boolean)
 		.map(line => line.split(" ")[0] ?? "")
 		.filter(p => p !== root && p !== "");
+	// Read before `using dir` disposes `root` on return.
+	const pkgIndexContent = await fs.readFile(path.join(root, "packages", "pkg", "index.ts"), "utf8").catch(() => null);
+	// Remove any throwaway worktree left behind by a fail-closed refusal test so `/tmp` stays clean.
+	for (const wt of worktrees) {
+		if (path.basename(wt).startsWith("veyyon-prepush-")) {
+			await fs.rm(wt, { recursive: true, force: true }).catch(() => {});
+		}
+	}
 	return {
 		exitCode,
 		stdout,
@@ -247,6 +275,9 @@ async function runHook(options: {
 		workspaceLinkTarget,
 		leftoverWorktrees: worktrees,
 		repoRoot: root,
+		lnMsysEnv,
+		gitWorktreeRemoveLog,
+		pkgIndexContent,
 	};
 }
 
@@ -523,5 +554,68 @@ describe("pre-push hook", () => {
 		});
 		expect(run.exitCode).toBe(0);
 		expect(run.stderr).not.toContain("docs/handbook/book");
+	});
+
+	/**
+	 * On Windows/MSYS2, bare `ln -s` silently deep-copies directories unless
+	 * `MSYS=winsymlinks:nativestrict` is set. The hook must pass
+	 * `winsymlinks:nativestrict` and fail closed if native linking is unavailable.
+	 */
+	it("enforces MSYS=winsymlinks:nativestrict on Windows/MSYS and fails closed when linking is unavailable", async () => {
+		const run = await runHook({
+			stdin: `refs/heads/main ${SHA} refs/heads/main ${SHA}\n`,
+			bunExit: 0,
+			env: { MSYSTEM: "MINGW64", OS: "Windows_NT" },
+			extraBins: {
+				ln: `#!/usr/bin/env bash\nprintf '%s\\n' "MSYS=\${MSYS:-}" > "\${0%/*}/ln-msys.log"\nexit 1\n`,
+			},
+		});
+		expect(run.exitCode).not.toBe(0);
+		expect(run.lnMsysEnv).toContain("MSYS=winsymlinks:nativestrict");
+		expect(run.stderr).toContain("without MSYS deep-copy");
+		expect(run.leftoverWorktrees).toEqual([]);
+	});
+
+	/**
+	 * NTFS junctions store absolute paths, so `readlink` on Windows returns
+	 * `<repoRoot>/packages/pkg` instead of `../../packages/pkg`. The hook must
+	 * still rewrite those workspace links to point inside the checkout.
+	 */
+	it("rewrites absolute repo-root workspace links into the throwaway checkout on Windows/MSYS", async () => {
+		const run = await runHook({
+			stdin: `refs/heads/main ${SHA} refs/heads/main ${SHA}\n`,
+			bunExit: 0,
+			env: { MSYSTEM: "MINGW64", OS: "Windows_NT" },
+			extraBins: {
+				readlink: `#!/usr/bin/env bash\nif [ "\${1:-}" = "-f" ]; then\n  PATH=/usr/bin:/bin exec readlink "$@"\nfi\nprintf '%s\\n' "$(pwd)/packages/pkg"\n`,
+			},
+		});
+		expect(run.exitCode).toBe(0);
+		expect(run.workspaceLinkTarget).toContain("veyyon-prepush-");
+		expect(run.workspaceLinkTarget).toEndWith("/packages/pkg");
+		expect(run.workspaceLinkTarget).not.toBe(path.join(run.repoRoot, "packages", "pkg"));
+		expect(run.leftoverWorktrees).toEqual([]);
+	});
+
+	/**
+	 * If unlinking any `node_modules` directory or junction fails during teardown,
+	 * the hook MUST fail closed and MUST NOT invoke `git worktree remove --force`,
+	 * because forced removal can recurse through a surviving junction into a shared
+	 * target directory.
+	 */
+	it("fails closed without calling git worktree remove when node_modules unlink fails", async () => {
+		const run = await runHook({
+			stdin: `refs/heads/main ${SHA} refs/heads/main ${SHA}\n`,
+			bunExit: 0,
+			extraBins: {
+				rmdir: `#!/usr/bin/env bash\ncase "$*" in\n  */node_modules*) echo "rmdir: simulated lock on $*" >&2; exit 1 ;;\nesac\nPATH=/usr/bin:/bin exec rmdir "$@"\n`,
+				git: `#!/usr/bin/env bash\ncase " $* " in\n  *" worktree remove "*) printf '%s\\n' "$*" >> "\${0%/*}/git-worktree-remove.log" ;;\nesac\nPATH=/usr/bin:/bin exec git "$@"\n`,
+			},
+		});
+		expect(run.exitCode).not.toBe(0);
+		expect(run.stderr).toContain("REFUSED to remove worktree");
+		expect(run.gitWorktreeRemoveLog).toBe("");
+		expect(run.leftoverWorktrees).toHaveLength(1);
+		expect(run.pkgIndexContent).toBe("export const committed = 1;\n");
 	});
 });
