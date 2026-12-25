@@ -18,7 +18,8 @@
  *
  * WHAT IT DOES NOT CATCH: provider-specific phrasing that does not name `invalidated` token,
  * `invalid_grant`, `token_revoked`, `revoked_token`, `token_invalidated`, `invalid_oauth_token`,
- * or `revoked`, or upstream services that mislabel a transient outage as HTTP 400 `token_revoked`.
+ * or `revoked` paired with an OAuth/credential/token/grant/session noun, or upstream services that
+ * mislabel a transient outage as HTTP 400 `token_revoked`.
  */
 
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
@@ -26,7 +27,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { withAuth, withOAuthAccess } from "@veyyon/ai/auth-retry";
-import { AuthStorage, type CredentialFailoverEvent } from "@veyyon/ai/auth-storage";
+import { type AuthCredentialStore, AuthStorage, type CredentialFailoverEvent } from "@veyyon/ai/auth-storage";
 import { SqliteAuthCredentialStore } from "@veyyon/ai/auth-storage-sqlite";
 import { ProviderHttpError } from "@veyyon/ai/error";
 import {
@@ -76,7 +77,10 @@ describe("isInvalidatedOAuthTokenError classification", () => {
 			["token_invalidated code in text", new Error("token_invalidated")],
 			["invalid_oauth_token code in text", new Error("invalid_oauth_token")],
 			["revoked prose", new Error("Token has been expired or revoked.")],
-			["bare revoked", "revoked"],
+			["revoked access token", new Error("Revoked access token")],
+			["OAuth grant revoked", new Error("OAuth grant has been revoked")],
+			["session revoked", new Error("Session was revoked by upstream")],
+			["credentials revoked", new Error("OAuth credentials have been revoked")],
 			[
 				"ProviderHttpError structured code invalid_grant",
 				new ProviderHttpError("Bad request", 400, { code: "invalid_grant" }),
@@ -134,6 +138,19 @@ describe("isInvalidatedOAuthTokenError classification", () => {
 			],
 			["bare 401 authentication_error", Object.assign(new Error("401 authentication_error"), { status: 401 })],
 			["bare 403 Forbidden", Object.assign(new Error("403 Forbidden"), { status: 403 })],
+			[
+				"403 permission revoked for model",
+				Object.assign(new Error("403 Forbidden: permission revoked for model claude-opus"), { status: 403 }),
+			],
+			[
+				"400 tool access revoked by workspace policy",
+				Object.assign(new Error("400 Bad Request: tool access revoked by workspace policy"), { status: 400 }),
+			],
+			[
+				"400 unknown enum value revoked",
+				Object.assign(new Error("400 invalid_request_error: unknown enum value 'revoked'"), { status: 400 }),
+			],
+			["bare revoked word", "revoked"],
 			["TLS certificate revoked", new Error("TLS handshake failed: certificate revoked (ERR_CERT_REVOKED)")],
 			[
 				"stack frame naming token_revoked.ts does not trigger false positive",
@@ -143,6 +160,22 @@ describe("isInvalidatedOAuthTokenError classification", () => {
 				"local refusal marked with AUTH_EVIDENCE_LOCAL",
 				Object.assign(new Error("Encountered invalidated oauth token for user, failing request"), {
 					[AUTH_EVIDENCE_LOCAL]: true,
+				}),
+			],
+			[
+				"wrapped AUTH_EVIDENCE_LOCAL cause",
+				new Error("Request failed", {
+					cause: Object.assign(new Error("Encountered invalidated oauth token for user, failing request"), {
+						[AUTH_EVIDENCE_LOCAL]: true,
+					}),
+				}),
+			],
+			[
+				"deeply wrapped AUTH_EVIDENCE_LOCAL cause",
+				new Error("Upstream wrapper", {
+					cause: new Error("Inner wrapper", {
+						cause: Object.assign(new Error("token_revoked"), { [AUTH_EVIDENCE_LOCAL]: true }),
+					}),
 				}),
 			],
 			["empty string", ""],
@@ -293,7 +326,59 @@ describe("AuthStorage automatic rotation on invalidated/revoked OAuth tokens", (
 		expect(new Set(attemptedTokens).size).toBe(2);
 	});
 
-	it("negative control: does not mark or rotate a healthy credential on transient 5xx or unrelated 400 errors", async () => {
+	it("rotates remote-capable stores non-destructively without calling deleteAuthCredentialRemote or markCredentialSuspect", async () => {
+		if (!store) throw new Error("test setup failed");
+		registerProvider();
+		store.replaceAuthCredentialsForProvider(PROVIDER, [oauthAccount("dead-remote"), oauthAccount("healthy-remote")]);
+		const baseStore = store;
+		let remoteDeleteCalled = false;
+		let markSuspectCalled = false;
+		const remoteLikeStore: AuthCredentialStore = {
+			listAuthCredentials: provider => baseStore.listAuthCredentials(provider),
+			replaceAuthCredentialsForProvider: (provider, credentials) =>
+				baseStore.replaceAuthCredentialsForProvider(provider, credentials),
+			upsertAuthCredentialForProvider: (provider, credential) =>
+				baseStore.upsertAuthCredentialForProvider(provider, credential),
+			updateAuthCredential: (id, credential) => baseStore.updateAuthCredential(id, credential),
+			deleteAuthCredential: (id, cause) => baseStore.deleteAuthCredential(id, cause),
+			tryDisableAuthCredentialIfMatches: (id, expectedData, cause) =>
+				baseStore.tryDisableAuthCredentialIfMatches(id, expectedData, cause),
+			deleteAuthCredentialsForProvider: (provider, cause) =>
+				baseStore.deleteAuthCredentialsForProvider(provider, cause),
+			getCache: key => baseStore.getCache(key),
+			setCache: (key, value, expiresAt) => baseStore.setCache(key, value, expiresAt),
+			cleanExpiredCache: () => baseStore.cleanExpiredCache(),
+			close: () => {},
+			deleteAuthCredentialRemote: async () => {
+				remoteDeleteCalled = true;
+				throw new Error("remote rotation must not unconditionally destroy broker credentials without CAS");
+			},
+			markCredentialSuspect: async () => {
+				markSuspectCalled = true;
+				throw new Error("remote invalidated-token rotation must not force-refresh a dead token");
+			},
+		};
+
+		storage = new AuthStorage(remoteLikeStore, { loadBalancing: false });
+		await storage.reload();
+
+		const attemptedKeys: string[] = [];
+		const result = await withAuth(storage.resolver(PROVIDER, { sessionId: "remote-non-destructive" }), async key => {
+			attemptedKeys.push(key);
+			if (key === "access-dead-remote") {
+				throw new Error("Encountered invalidated oauth token for user, failing request");
+			}
+			return `served-by:${key}`;
+		});
+
+		expect(result).toBe("served-by:access-healthy-remote");
+		expect(attemptedKeys).toEqual(["access-dead-remote", "access-healthy-remote"]);
+		expect(remoteDeleteCalled).toBe(false);
+		expect(markSuspectCalled).toBe(false);
+		expect(baseStore.listAuthCredentials(PROVIDER)).toHaveLength(2);
+	});
+
+	it("negative control: does not mark or rotate a healthy credential on transient 5xx, unrelated 400/403 policy errors, or wrapped local refusals", async () => {
 		if (!store) throw new Error("test setup failed");
 		registerProvider();
 
@@ -304,6 +389,14 @@ describe("AuthStorage automatic rotation on invalidated/revoked OAuth tokens", (
 			Object.assign(new Error("503 Service Unavailable: token_revoked"), { status: 503 }),
 			Object.assign(new Error("500 Internal Server Error: invalidated oauth token"), { status: 500 }),
 			Object.assign(new Error("400 invalid_request_error: model unsupported"), { status: 400 }),
+			Object.assign(new Error("403 Forbidden: permission revoked for model claude-opus"), { status: 403 }),
+			Object.assign(new Error("400 Bad Request: tool access revoked by workspace policy"), { status: 400 }),
+			Object.assign(new Error("400 invalid_request_error: unknown enum value 'revoked'"), { status: 400 }),
+			new Error("Request failed", {
+				cause: Object.assign(new Error("Encountered invalidated oauth token for user, failing request"), {
+					[AUTH_EVIDENCE_LOCAL]: true,
+				}),
+			}),
 		];
 
 		for (const failure of nonRotatingErrors) {

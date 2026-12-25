@@ -150,7 +150,7 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 		remoteStore.close();
 	});
 
-	test("invalidated OAuth tokens disable the remote row and rotate to a sibling", async () => {
+	test("invalidated OAuth tokens rotate non-destructively to a sibling without destroying broker credentials", async () => {
 		serverStore!.upsertAuthCredentialForProvider("anthropic", {
 			type: "oauth",
 			access: "server-access-2",
@@ -163,31 +163,96 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 		const seededRows = serverStore!.listAuthCredentials("anthropic");
 		expect(seededRows).toHaveLength(2);
 		const failedRow = seededRows[0];
-		if (failedRow?.credential.type !== "oauth") throw new Error("expected failed OAuth row");
+		const siblingRow = seededRows[1];
+		if (failedRow?.credential.type !== "oauth" || siblingRow?.credential.type !== "oauth") {
+			throw new Error("expected two seeded OAuth rows");
+		}
 
 		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
 		const initialResult = await brokerClient.fetchSnapshot();
 		if (initialResult.status !== 200) throw new Error("expected snapshot");
 		const remoteStore = new RemoteAuthCredentialStore({
 			client: brokerClient,
+			streamSnapshots: false,
 			initialSnapshot: initialResult.snapshot,
 		});
-		const clientStorage = new AuthStorage(remoteStore);
-		const first = {
-			accessToken: failedRow.credential.access,
-			credentialId: failedRow.id,
-		};
+		const clientStorage = new AuthStorage(remoteStore, { loadBalancing: false });
+		await clientStorage.reload();
+
+		// Simulate the broker concurrently refreshing row 1 to a healthy grant before
+		// this client processes its stale invalidated-token error.
+		serverStore!.updateAuthCredential(failedRow.id, {
+			...failedRow.credential,
+			access: "server-access-1-refreshed-on-broker",
+			refresh: "server-refresh-1-refreshed-on-broker",
+			expires: Date.now() + 300_000,
+		});
+		await serverStorage!.reload();
 
 		const rotated = await clientStorage.rotateSessionCredential("anthropic", "invalidated-session", {
 			error: new Error("Encountered invalidated oauth token for user, failing request"),
-			apiKey: first.accessToken,
-			credentialId: first.credentialId,
+			apiKey: failedRow.credential.access,
+			credentialId: failedRow.id,
 		});
 
 		expect(rotated).toBe(true);
-		expect(serverStore!.listAuthCredentials("anthropic").map(row => row.id)).not.toContain(first.credentialId);
+		// Broker credential row 1 must stay alive with its refreshed grant (never unconditionally disabled without CAS).
+		const activeOnServer = serverStore!.listAuthCredentials("anthropic");
+		const refreshedOnServer = activeOnServer.find(row => row.id === failedRow.id);
+		expect(refreshedOnServer?.credential.type).toBe("oauth");
+		if (refreshedOnServer?.credential.type === "oauth") {
+			expect(refreshedOnServer.credential.access).toBe("server-access-1-refreshed-on-broker");
+		}
 		const next = await clientStorage.getOAuthAccess("anthropic", "invalidated-session");
-		expect(next?.credentialId).not.toBe(first.credentialId);
+		expect(next?.credentialId).toBe(siblingRow.id);
+		expect(next?.accessToken).toBe("server-access-2");
+		clientStorage.close();
+		remoteStore.close();
+	});
+
+	test("invalidated OAuth token rotation still succeeds when a peer already disabled the row on the broker", async () => {
+		serverStore!.upsertAuthCredentialForProvider("anthropic", {
+			type: "oauth",
+			access: "server-access-2",
+			refresh: "server-refresh-2",
+			expires: Date.now() + 120_000,
+			accountId: "account-2",
+			email: "b@example.com",
+		});
+		await serverStorage!.reload();
+		const seededRows = serverStore!.listAuthCredentials("anthropic");
+		expect(seededRows).toHaveLength(2);
+		const failedRow = seededRows[0];
+		const siblingRow = seededRows[1];
+		if (failedRow?.credential.type !== "oauth" || siblingRow?.credential.type !== "oauth") {
+			throw new Error("expected two seeded OAuth rows");
+		}
+
+		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
+		const initialResult = await brokerClient.fetchSnapshot();
+		if (initialResult.status !== 200) throw new Error("expected snapshot");
+		const remoteStore = new RemoteAuthCredentialStore({
+			client: brokerClient,
+			streamSnapshots: false,
+			initialSnapshot: initialResult.snapshot,
+		});
+		const clientStorage = new AuthStorage(remoteStore, { loadBalancing: false });
+		await clientStorage.reload();
+
+		// A peer client or broker already disabled row 1 before this client rotates.
+		serverStore!.deleteAuthCredential(failedRow.id, "disabled by peer");
+		await serverStorage!.reload();
+
+		const rotated = await clientStorage.rotateSessionCredential("anthropic", "peer-disabled-session", {
+			error: new Error("Encountered invalidated oauth token for user, failing request"),
+			apiKey: failedRow.credential.access,
+			credentialId: failedRow.id,
+		});
+
+		expect(rotated).toBe(true);
+		const next = await clientStorage.getOAuthAccess("anthropic", "peer-disabled-session");
+		expect(next?.credentialId).toBe(siblingRow.id);
+		expect(next?.accessToken).toBe("server-access-2");
 		clientStorage.close();
 		remoteStore.close();
 	});

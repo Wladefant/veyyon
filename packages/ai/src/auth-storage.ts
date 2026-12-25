@@ -4178,7 +4178,7 @@ export class AuthStorage {
 		const providerKey = getProviderTypeKey(provider, sessionCredential.type);
 		const storedEntries = this.#getStoredCredentials(provider);
 		// Snapshot sibling availability before mutating so a soft-deleting
-		// suspect or remote-disable hook can't reindex the answer out from under us.
+		// suspect hook can't reindex the answer out from under us.
 		const hasSibling = storedEntries.some(
 			(entry, index) =>
 				entry.credential.type === sessionCredential.type &&
@@ -4219,26 +4219,13 @@ export class AuthStorage {
 			});
 		}
 
-		if (
-			target &&
-			target.credential.type === "oauth" &&
-			AIError.isInvalidatedOAuthTokenError(error) &&
-			this.#store.deleteAuthCredentialRemote
-		) {
-			const disabledCause = authFailureCause(error) || "upstream reported invalidated OAuth token";
-			const deleted = await this.#store.deleteAuthCredentialRemote(target.id, disabledCause);
-			if (deleted) {
-				const latestRows = this.#store.listAuthCredentials(provider);
-				this.#setStoredCredentials(
-					provider,
-					latestRows.map(row => ({ id: row.id, credential: row.credential })),
-				);
-			}
-			return deleted && hasSibling;
-		}
-
 		if (target) {
-			const markSuspect = this.#store.markCredentialSuspect?.bind(this.#store);
+			// Invalidated OAuth tokens rotate non-destructively (symmetric with local SQLite):
+			// never issue an unconditional remote disable without CAS and never force a
+			// broker refresh on a dead token, which can fail or abort sibling rotation.
+			const markSuspect = AIError.isInvalidatedOAuthTokenError(error)
+				? undefined
+				: this.#store.markCredentialSuspect?.bind(this.#store);
 			if (markSuspect) {
 				await markSuspect(target.id, { signal: options?.signal });
 			} else {

@@ -11,7 +11,13 @@ const EXPLICIT_INVALIDATED_OAUTH_TOKEN_PATTERN = new RegExp(
 	"i",
 );
 
-const REVOKED_TOKEN_WORD_PATTERN = /\brevoked\b/i;
+const REVOKED_OAUTH_CREDENTIAL_PATTERN = new RegExp(
+	[
+		String.raw`\b(?:(?:oauth|access|refresh|bearer)\s+)?(?:token|grant|session|credential)s?\s+(?:(?:has\s+been|have\s+been|was|were|is|are)\s+)?(?:(?:expired|invalidated)\s+or\s+)?revoked\b`,
+		String.raw`\brevoked\s+(?:or\s+(?:expired|invalidated)\s+)?(?:(?:oauth|access|refresh|bearer)\s+)?(?:token|grant|session|credential)s?\b`,
+	].join("|"),
+	"i",
+);
 const TLS_CERT_REVOKED_PATTERN = /\b(?:cert(?:ificate)?\s+(?:has\s+been\s+|was\s+|is\s+)?revoked|err_cert_revoked)\b/i;
 
 const TRANSIENT_INVALIDATION_GUARD_PATTERN =
@@ -48,7 +54,7 @@ function collectInvalidationSignals(link: unknown): string[] {
 
 function matchesInvalidatedOAuthTokenText(diagnostic: string): boolean {
 	if (EXPLICIT_INVALIDATED_OAUTH_TOKEN_PATTERN.test(diagnostic)) return true;
-	return REVOKED_TOKEN_WORD_PATTERN.test(diagnostic) && !TLS_CERT_REVOKED_PATTERN.test(diagnostic);
+	return REVOKED_OAUTH_CREDENTIAL_PATTERN.test(diagnostic) && !TLS_CERT_REVOKED_PATTERN.test(diagnostic);
 }
 
 /**
@@ -68,6 +74,7 @@ export function isInvalidatedOAuthTokenError(error: unknown): boolean {
 	const seen = new Set<object>();
 	let link: unknown = error;
 	while (link !== undefined && link !== null) {
+		if (isLocalEvidence(link)) return false;
 		if (typeof link === "object") {
 			if (seen.has(link)) break;
 			seen.add(link);
