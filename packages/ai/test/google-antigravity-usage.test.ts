@@ -414,21 +414,32 @@ describe("antigravity usage provider", () => {
 		let calls = 0;
 		const fetch: FetchImpl = async () => {
 			calls++;
-			return new Response(JSON.stringify(
-				calls === 1
-					? {
-							groups: [{
-								displayName: "Claude and GPT models",
-								buckets: [{ bucketId: "3p-5h", window: "5h", remainingFraction: 0.8 }],
-							}],
-						}
-					: {
-							models: {
-								claude: makeApiModel("Claude", { remainingFraction: 0.2, modelProvider: "MODEL_PROVIDER_ANTHROPIC" }),
-								gemini: makeApiModel("Gemini", { remainingFraction: 0.6, modelProvider: "MODEL_PROVIDER_GOOGLE" }),
+			return new Response(
+				JSON.stringify(
+					calls === 1
+						? {
+								groups: [
+									{
+										displayName: "Claude and GPT models",
+										buckets: [{ bucketId: "3p-5h", window: "5h", remainingFraction: 0.8 }],
+									},
+								],
+							}
+						: {
+								models: {
+									claude: makeApiModel("Claude", {
+										remainingFraction: 0.2,
+										modelProvider: "MODEL_PROVIDER_ANTHROPIC",
+									}),
+									gemini: makeApiModel("Gemini", {
+										remainingFraction: 0.6,
+										modelProvider: "MODEL_PROVIDER_GOOGLE",
+									}),
+								},
 							},
-						},
-			), { status: 200, headers: { "content-type": "application/json" } });
+				),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			);
 		};
 		const report = await antigravityUsageProvider.fetchUsage!(
 			{ provider: "google-antigravity", credential: makeCredential(), signal: undefined },
@@ -444,10 +455,32 @@ describe("antigravity usage provider", () => {
 		let calls = 0;
 		const fetch: FetchImpl = async () => {
 			calls++;
-			return new Response(JSON.stringify(calls === 1
-				? { groups: [{ displayName: "Claude and GPT models", buckets: [{ bucketId: "3p-5h", window: "5h", remainingFraction: 0.8 }] }] }
-				: { models: { claude: makeApiModel("Claude", { remainingFraction: 0.1, modelProvider: "MODEL_PROVIDER_ANTHROPIC" }), gemini: makeApiModel("Gemini", { remainingFraction: 0.4, modelProvider: "MODEL_PROVIDER_GOOGLE" }) } }),
-			{ status: 200, headers: { "content-type": "application/json" } });
+			return new Response(
+				JSON.stringify(
+					calls === 1
+						? {
+								groups: [
+									{
+										displayName: "Claude and GPT models",
+										buckets: [{ bucketId: "3p-5h", window: "5h", remainingFraction: 0.8 }],
+									},
+								],
+							}
+						: {
+								models: {
+									claude: makeApiModel("Claude", {
+										remainingFraction: 0.1,
+										modelProvider: "MODEL_PROVIDER_ANTHROPIC",
+									}),
+									gemini: makeApiModel("Gemini", {
+										remainingFraction: 0.4,
+										modelProvider: "MODEL_PROVIDER_GOOGLE",
+									}),
+								},
+							},
+				),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			);
 		};
 		const report = await antigravityUsageProvider.fetchUsage!(
 			{ provider: "google-antigravity", credential: makeCredential(), signal: undefined },
@@ -463,43 +496,70 @@ describe("antigravity usage provider", () => {
 	it.each([
 		{ counter: "google", label: "Gemini Models", provider: "MODEL_PROVIDER_GOOGLE" },
 		{ counter: "claude-gpt", label: "Claude and GPT models", provider: "MODEL_PROVIDER_ANTHROPIC" },
-	])("retains missing daily windows without replacing summary windows ($counter)", async ({ counter, label, provider }) => {
-		const dailyReset = "2030-01-02T00:00:00Z";
-		const fetch: FetchImpl = async input => {
-			const data = String(input).includes("retrieveUserQuotaSummary")
-				? { groups: [
-						{ displayName: "Gemini Models", buckets: [{ bucketId: "gemini-5h", window: "5h", remainingFraction: 0.7 }] },
-						{ displayName: "Claude and GPT models", buckets: [{ bucketId: "3p-5h", window: "5h", remainingFraction: 0.8 }] },
-					] }
-				: { models: { model: {
-						modelProvider: provider,
-						quotaInfos: [
-							{ remainingFraction: 0.1, windowId: "5h" },
-							{ remainingFraction: 0, windowId: "daily", resetTime: dailyReset },
-						],
-					} } };
-			return new Response(JSON.stringify(data), { status: 200, headers: { "content-type": "application/json" } });
-		};
-		const report = await antigravityUsageProvider.fetchUsage!(
-			{ provider: "google-antigravity", credential: makeCredential(), signal: undefined },
-			makeCtx(fetch),
-		);
-		const family = report?.limits.filter(limit => limit.label === label);
-		expect(family?.map(limit => limit.scope.windowId).sort()).toEqual(["5h", "daily"]);
-		expect(family?.find(limit => limit.scope.windowId === "5h")?.amount.remainingFraction).toBe(counter === "google" ? 0.7 : 0.8);
-		expect(family?.find(limit => limit.scope.windowId === "daily")).toMatchObject({
-			status: "exhausted",
-			amount: { remainingFraction: 0 },
-			window: { resetsAt: Date.parse(dailyReset) },
-		});
-	});
+	])(
+		"retains missing daily windows without replacing summary windows ($counter)",
+		async ({ counter, label, provider }) => {
+			const dailyReset = "2030-01-02T00:00:00Z";
+			const fetch: FetchImpl = async input => {
+				const data = String(input).includes("retrieveUserQuotaSummary")
+					? {
+							groups: [
+								{
+									displayName: "Gemini Models",
+									buckets: [{ bucketId: "gemini-5h", window: "5h", remainingFraction: 0.7 }],
+								},
+								{
+									displayName: "Claude and GPT models",
+									buckets: [{ bucketId: "3p-5h", window: "5h", remainingFraction: 0.8 }],
+								},
+							],
+						}
+					: {
+							models: {
+								model: {
+									modelProvider: provider,
+									quotaInfos: [
+										{ remainingFraction: 0.1, windowId: "5h" },
+										{ remainingFraction: 0, windowId: "daily", resetTime: dailyReset },
+									],
+								},
+							},
+						};
+				return new Response(JSON.stringify(data), { status: 200, headers: { "content-type": "application/json" } });
+			};
+			const report = await antigravityUsageProvider.fetchUsage!(
+				{ provider: "google-antigravity", credential: makeCredential(), signal: undefined },
+				makeCtx(fetch),
+			);
+			const family = report?.limits.filter(limit => limit.label === label);
+			expect(family?.map(limit => limit.scope.windowId).sort()).toEqual(["5h", "daily"]);
+			expect(family?.find(limit => limit.scope.windowId === "5h")?.amount.remainingFraction).toBe(
+				counter === "google" ? 0.7 : 0.8,
+			);
+			expect(family?.find(limit => limit.scope.windowId === "daily")).toMatchObject({
+				status: "exhausted",
+				amount: { remainingFraction: 0 },
+				window: { resetsAt: Date.parse(dailyReset) },
+			});
+		},
+	);
 
 	it("returns the partial summary when its supplementary listing fails", async () => {
 		let calls = 0;
 		const fetch: FetchImpl = async () => {
 			calls++;
 			return calls === 1
-				? new Response(JSON.stringify({ groups: [{ displayName: "Claude and GPT models", buckets: [{ bucketId: "3p-5h", window: "5h", remainingFraction: 0.8 }] }] }), { status: 200, headers: { "content-type": "application/json" } })
+				? new Response(
+						JSON.stringify({
+							groups: [
+								{
+									displayName: "Claude and GPT models",
+									buckets: [{ bucketId: "3p-5h", window: "5h", remainingFraction: 0.8 }],
+								},
+							],
+						}),
+						{ status: 200, headers: { "content-type": "application/json" } },
+					)
 				: new Response("unavailable", { status: 503 });
 		};
 		const report = await antigravityUsageProvider.fetchUsage!(
@@ -513,12 +573,17 @@ describe("antigravity usage provider", () => {
 	it("returns the partial summary when supplementary listing transport throws", async () => {
 		const fetch: FetchImpl = async input => {
 			if (String(input).includes("retrieveUserQuotaSummary")) {
-				return new Response(JSON.stringify({
-					groups: [{
-						displayName: "Claude and GPT models",
-						buckets: [{ bucketId: "3p-5h", window: "5h", remainingFraction: 0.8 }],
-					}],
-				}), { status: 200, headers: { "content-type": "application/json" } });
+				return new Response(
+					JSON.stringify({
+						groups: [
+							{
+								displayName: "Claude and GPT models",
+								buckets: [{ bucketId: "3p-5h", window: "5h", remainingFraction: 0.8 }],
+							},
+						],
+					}),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				);
 			}
 			throw new Error("listing transport failed");
 		};
@@ -573,7 +638,11 @@ describe("antigravity usage provider", () => {
 		};
 
 		const report = await antigravityUsageProvider.fetchUsage!(
-			{ provider: "google-antigravity", credential: makeCredential({ projectId: "test-proj-123" }), signal: undefined },
+			{
+				provider: "google-antigravity",
+				credential: makeCredential({ projectId: "test-proj-123" }),
+				signal: undefined,
+			},
 			makeCtx(fetch),
 		);
 
@@ -665,6 +734,24 @@ describe("antigravity ranking strategy", () => {
 		// ranked unfairly.
 		expect(antigravityRankingStrategy.windowDefaults.primaryMs).toBe(24 * 60 * 60 * 1000);
 		expect(antigravityRankingStrategy.windowDefaults.secondaryMs).toBe(24 * 60 * 60 * 1000);
+	});
+
+	it("uses Google quota for tab_ models even when Claude and GPT are exhausted", () => {
+		const google = makeLimit(0.9, "Gemini Models");
+		google.id = "google-antigravity:google:default:5h";
+		const shared = makeLimit(0, "Claude and GPT models");
+		shared.id = "google-antigravity:claude-gpt:default:weekly";
+		const report = { provider: "google-antigravity" as const, fetchedAt: Date.now(), limits: [shared, google] };
+		const context = { modelId: "tab_flash" };
+
+		expect(antigravityRankingStrategy.findWindowLimits(report, context).primary).toBe(google);
+		expect(antigravityRankingStrategy.scopeLimits?.(report, context)).toEqual([google]);
+		expect(antigravityRankingStrategy.blockScope?.(context)).toBe("counter:google");
+	});
+
+	it("matches tab_ case-insensitively and requires the underscore", () => {
+		expect(antigravityRankingStrategy.blockScope?.({ modelId: "TAB_flash" })).toBe("counter:google");
+		expect(antigravityRankingStrategy.blockScope?.({ modelId: "tab-flash" })).toBe("counter:unknown");
 	});
 
 	it("scopes ranking bottleneck by modelId (Gemini vs Claude+GPT)", () => {
