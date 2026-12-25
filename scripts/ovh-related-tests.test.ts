@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -71,40 +71,125 @@ function createGitFixture(files: Record<string, string>): { fixtureDir: string; 
 	}
 }
 
+interface SelectorDecision {
+	root: string;
+	reachedTests: number;
+	mode: string;
+	selectedTests: number;
+}
+
+interface SelectorReport {
+	changed: string[];
+	decisions: SelectorDecision[];
+	selected: string[];
+	reachedByRoot: Record<string, string[]>;
+}
+
+interface CachedSelectorRun {
+	output: string;
+	report: SelectorReport;
+}
+
+function runSelectorWithReport(changedFiles: string[], options: SelectorRunOptions = {}): CachedSelectorRun {
+	const cwd = options.cwd ?? repoRoot;
+	const extraArgs = options.extraArgs ?? [];
+	const tempDir = mkdtempSync(join(tmpdir(), "ovh-selector-changed-"));
+	const changedPath = join(tempDir, "changed.json");
+	const reportPath = join(tempDir, "report.json");
+	try {
+		writeFileSync(changedPath, JSON.stringify(changedFiles));
+		const executable = options.execPath ?? process.execPath ?? "node";
+		const output = execFileSync(
+			executable,
+			[selector, "--dry-run", "--changed-files", changedPath, "--report-json", reportPath, ...extraArgs],
+			{
+				cwd,
+				encoding: "utf8",
+				timeout: 120000,
+				windowsHide: true,
+				env: {
+					...process.env,
+					NODE_PATH: resolve(repoRoot, "node_modules"),
+				},
+			},
+		);
+		const report: SelectorReport = JSON.parse(readFileSync(reportPath, "utf8"));
+		return { output, report };
+	} finally {
+		rmSync(tempDir, { recursive: true, force: true });
+	}
+}
+
+const REAL_REPO_SETTINGS_FILE = "packages/coding-agent/src/config/settings.ts";
+const REAL_REPO_CHANGED_TEST = "scripts/ovh-test-shards.test.ts";
+const REAL_REPO_ROOT_CHANGELOG = "CHANGELOG.md";
+const REAL_REPO_MEMBER_CHANGELOG = "packages/coding-agent/CHANGELOG.md";
+const REAL_REPO_WIRE_CHANGELOG = "contracts/wire/CHANGELOG.md";
+const REAL_REPO_GENERATED_SETTINGS_DOC = "docs/handbook/src/reference/settings-reference.md";
+const REAL_REPO_RUNTIME_PROMPT = "packages/coding-agent/src/prompts/agent/user-prompt.md";
+
+let cachedRealRepoRun: CachedSelectorRun | undefined;
+
+function getRealRepoSelection(): CachedSelectorRun {
+	if (!cachedRealRepoRun) {
+		cachedRealRepoRun = runSelectorWithReport([
+			REAL_REPO_SETTINGS_FILE,
+			REAL_REPO_CHANGED_TEST,
+			REAL_REPO_ROOT_CHANGELOG,
+			REAL_REPO_MEMBER_CHANGELOG,
+			REAL_REPO_WIRE_CHANGELOG,
+			REAL_REPO_GENERATED_SETTINGS_DOC,
+			REAL_REPO_RUNTIME_PROMPT,
+		]);
+	}
+	return cachedRealRepoRun;
+}
+
+function selectedTestsForRoots(report: SelectorReport, roots: string[]): string[] {
+	const selected = new Set<string>();
+	for (const root of roots) {
+		for (const test of report.reachedByRoot[root] ?? []) {
+			selected.add(test);
+		}
+	}
+	return [...selected].sort();
+}
+
 describe("OVH related-test selector", () => {
 	it("keeps coding-agent settings dependencies when the same change touches changelogs", () => {
-		const changedFile = "packages/coding-agent/src/config/settings.ts";
-		const changedTest = "scripts/ovh-test-shards.test.ts";
-		const rootChangelog = "CHANGELOG.md";
-		const memberChangelog = "packages/coding-agent/CHANGELOG.md";
-		const wireChangelog = "contracts/wire/CHANGELOG.md";
-		const output = runSelector([changedFile, changedTest, rootChangelog, memberChangelog, wireChangelog]);
-		const selectedTests = parseSelectedTests(output);
+		const { output, report } = getRealRepoSelection();
+		const selectedTests = selectedTestsForRoots(report, [
+			REAL_REPO_SETTINGS_FILE,
+			REAL_REPO_CHANGED_TEST,
+			REAL_REPO_ROOT_CHANGELOG,
+			REAL_REPO_MEMBER_CHANGELOG,
+			REAL_REPO_WIRE_CHANGELOG,
+		]);
 		const count = selectedTests.length;
 
 		// Reaches full transitive related graph without falling back to owning-package (old fallback selected 3423 tests)
+		expect(report.selected).toEqual(parseSelectedTests(output));
 		expect(count).toBeGreaterThan(0);
 		expect(count).toBeLessThan(3423);
 		expect(output).not.toContain("owning-package:");
 		expect(output).toContain(": transitive;");
-		expect(output).toContain("packages/coding-agent/test/config-hot-reload.test.ts");
-		expect(selectedTests).toContain(changedTest);
-		expect(output).toContain(`${rootChangelog}: transitive; transitive tests=0; selected=0`);
-		expect(output).toContain(`${memberChangelog}: transitive; transitive tests=6; selected=6`);
-		expect(output).toContain(`${wireChangelog}: transitive; transitive tests=5; selected=5`);
+		expect(selectedTests).toContain("packages/coding-agent/test/config-hot-reload.test.ts");
+		expect(selectedTests).toContain(REAL_REPO_CHANGED_TEST);
+		expect(output).toContain(`${REAL_REPO_ROOT_CHANGELOG}: transitive; transitive tests=0; selected=0`);
+		expect(output).toContain(`${REAL_REPO_MEMBER_CHANGELOG}: transitive; transitive tests=6; selected=6`);
+		expect(output).toContain(`${REAL_REPO_WIRE_CHANGELOG}: transitive; transitive tests=5; selected=5`);
 		expect(selectedTests).toContain("scripts/changelog-version-headings-are-unique.test.ts");
 		expect(selectedTests).toContain("scripts/release-changelog.test.ts");
 		expect(selectedTests).toContain("apps/site/deploy.test.ts");
 	}, 120000);
 
 	it("keeps the real generated settings reference and runtime prompt consumers", () => {
-		const generated = "docs/handbook/src/reference/settings-reference.md";
-		const prompt = "packages/coding-agent/src/prompts/agent/user-prompt.md";
-		const output = runSelector([generated, prompt]);
-		const selected = parseSelectedTests(output);
-		expect(selected).toContain("scripts/gen-settings-reference.test.ts");
-		expect(selected).toContain("scripts/a-generated-doc-says-so-on-its-first-line.test.ts");
-		expect(selected).toContain("packages/coding-agent/test/tools/tool-prompt-budget.test.ts");
+		const { report } = getRealRepoSelection();
+		const generatedSelected = report.reachedByRoot[REAL_REPO_GENERATED_SETTINGS_DOC] ?? [];
+		const promptSelected = report.reachedByRoot[REAL_REPO_RUNTIME_PROMPT] ?? [];
+		expect(generatedSelected).toContain("scripts/gen-settings-reference.test.ts");
+		expect(generatedSelected).toContain("scripts/a-generated-doc-says-so-on-its-first-line.test.ts");
+		expect(promptSelected).toContain("packages/coding-agent/test/tools/tool-prompt-budget.test.ts");
 	}, 120000);
 
 	describe("git fixture regressions", () => {
