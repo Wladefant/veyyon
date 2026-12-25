@@ -12,6 +12,10 @@
 
 - Reduced memory use and repeated work when comparing edits and suggesting mistyped settings or commands ([#1441](https://github.com/Wladefant/veyyon/issues/1441)).
 
+### Fixed
+
+- Route native `handle.terminate()` synchronous throws and asynchronous rejections in `ChildProcess.kill()` through the direct `proc.kill()` fallback and grace-period `SIGKILL` escalation ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
+
 ## [1.12.5] - 2026-12-03
 
 ### Changed
