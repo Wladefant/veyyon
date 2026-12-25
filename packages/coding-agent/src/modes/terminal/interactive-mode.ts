@@ -233,6 +233,8 @@ class AnchoredLiveContainer extends Container implements NativeScrollbackLiveReg
  *  before it auto-clears, mirroring the todo HUD's auto-clear timer. */
 const MODEL_CYCLE_TRACK_CLEAR_MS = 4000;
 
+type PendingSubmittedInput = SubmittedUserInput & { loopContinuation?: true };
+
 export class InteractiveMode implements InteractiveModeContext {
 	session: AgentSession;
 	sessionManager: SessionManager;
@@ -368,7 +370,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	get locallySubmittedUserSignatures(): Set<string> {
 		return this.#transcriptComposer.localEchoSignatures;
 	}
-	#pendingSubmittedInput: (SubmittedUserInput & { loopContinuation?: true }) | undefined;
+	#pendingSubmittedInput: PendingSubmittedInput | undefined;
 	get hasPendingSubmission(): boolean {
 		return this.#pendingSubmittedInput !== undefined;
 	}
@@ -1729,7 +1731,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		loopContinuation?: true;
 	}): SubmittedUserInput {
 		this.takeAtRestReading();
-		const submission: NonNullable<typeof this.#pendingSubmittedInput> = {
+		const submission: PendingSubmittedInput = {
 			text: input.text,
 			images: input.images,
 			imageLinks: input.imageLinks,
