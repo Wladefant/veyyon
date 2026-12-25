@@ -34,7 +34,7 @@ import type {
 	MarketplaceRegistryEntry,
 } from "@veyyon/kernel/loader/plugins/marketplace/types";
 import { buildPluginId, parsePluginId } from "@veyyon/kernel/loader/plugins/plugin-id";
-import { normalizePluginRuntimeConfig } from "@veyyon/kernel/loader/plugins/runtime-config";
+import { normalizePluginRuntimeConfig, writePluginRuntimeConfig } from "@veyyon/kernel/loader/plugins/runtime-config";
 import type { PluginRuntimeConfig } from "@veyyon/kernel/loader/plugins/types";
 import { DAY_MS, errorMessage, isEnoent, logger, pathIsWithin, removeTempPath } from "@veyyon/utils";
 import { classifySource, fetchMarketplace, parseMarketplaceCatalog, promoteCloneToCache } from "./fetcher";
@@ -343,9 +343,10 @@ export class MarketplaceManager {
 		let cachePath!: string;
 		try {
 			version = await resolvePluginVersion(pluginEntry, sourcePath);
-			const pluginsCacheDir = scope === "project"
-				? path.join(path.dirname(registryPath), "cache", "plugins")
-				: this.#opts.pluginsCacheDir;
+			const pluginsCacheDir =
+				scope === "project"
+					? path.join(path.dirname(registryPath), "cache", "plugins")
+					: this.#opts.pluginsCacheDir;
 			cachePath = await cachePlugin(sourcePath, pluginsCacheDir, marketplace, name, version);
 			await writeEmbeddedLspConfig(pluginEntry, cachePath);
 			await writeEmbeddedDapConfig(pluginEntry, cachePath);
@@ -699,7 +700,7 @@ export class MarketplaceManager {
 	}
 
 	async #writeRuntimeConfig(scope: "user" | "project", config: PluginRuntimeConfig): Promise<void> {
-		await Bun.write(this.#runtimeLockPath(scope), JSON.stringify(config, null, 2));
+		await writePluginRuntimeConfig(this.#runtimeLockPath(scope), config);
 	}
 
 	#runtimePackagePath(scope: "user" | "project", packageName: string): string {
