@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Enable `supportsConfigurationUpdate` for `gpt-6.2-astra` and `gpt-6.2-sol` alongside `gpt-6-astra`, and add Codex subscription pricing ($8/$40/$0.40 and $2/$10/$0.10 with zero cache-write cost), 2× priority tier multipliers, and 872K extended-context ceilings for both GPT-6.2 models while retaining legacy IDs ([Refs #1167](https://github.com/Wladefant/veyyon/issues/1167)).
+
 ### Fixed
 
 - Bump the offline Codex client version floor to `0.180.0` and add a runtime `@openai/codex` version resolver so `/codex/models` discovery surfaces GPT-6.3 Astra (`gpt-6.3-astra`) and future SKUs without waiting for a release ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).

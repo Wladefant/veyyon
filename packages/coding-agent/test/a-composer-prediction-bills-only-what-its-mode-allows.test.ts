@@ -235,6 +235,10 @@ describe("ComposerPredictor", () => {
 		const setupPro: typeof setup = options =>
 			setup({ ...options, settings: { "composer.predictions.mode": "chatgpt-pro", ...options.settings } });
 
+		it("lists GPT-6.2 Astra and Sol ahead of retained legacy GPT-6 prediction models", () => {
+			expect(INCLUDED_PREDICTION_MODELS).toEqual(["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol"]);
+		});
+
 		it("sends the backend's prompt and effort as a Codex prediction fork with the Pro login's token", async () => {
 			const { session, settings, sent, tokens } = await setupPro({
 				activeModel: CODEX_MODEL,

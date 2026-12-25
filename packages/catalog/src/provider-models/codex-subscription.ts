@@ -34,13 +34,16 @@ const CODEX_GPT_5_6_FLOOR_IDS: Readonly<Record<string, true>> = {
 /** flex halves the bill; priority doubles it, except where the subscription rates it higher. */
 const DEFAULT_SERVICE_TIER_COST: CodexTier = { flex: 0.5, priority: 2 };
 const PRIORITY_2_5_SERVICE_TIER_COST: CodexTier = { flex: 0.5, priority: 2.5 };
+/** GPT-6.2 Astra and Sol bill Fast/priority at 2x (DEFAULT_SERVICE_TIER_COST), not 2.5x. */
 const PRIORITY_2_5_IDS: Readonly<Record<string, true>> = { "gpt-5.5": true, "gpt-6-astra": true };
 
 /**
  * Curated extended-context ceilings. `/codex/models` reports an 872K maximum
  * (observed 2026-10-02) that an offline regeneration cannot see, so it is
- * recorded here. Astra and GPT-6.1 Sol report a stale 872K: OpenAI documents
- * 1.05M total with at most 922K input. A higher live maximum still wins.
+ * recorded here. Legacy GPT-6 Astra and GPT-6.1 Sol report a stale 872K where
+ * OpenAI documents 1.05M total with at most 922K input. GPT-6.2 Astra and Sol
+ * keep the published 872K Codex ceiling unless a higher live maximum is
+ * reported. A higher live maximum still wins.
  */
 const CURATED_MAX_CONTEXT_WINDOW: Readonly<Record<string, number>> = {
 	"gpt-5.6-luna": 872_000,
@@ -51,6 +54,8 @@ const CURATED_MAX_CONTEXT_WINDOW: Readonly<Record<string, number>> = {
 	"gpt-daybreak-blue-latest": 872_000,
 	"gpt-6-astra": 922_000,
 	"gpt-6.1-sol": 922_000,
+	"gpt-6.2-astra": 872_000,
+	"gpt-6.2-sol": 872_000,
 };
 
 /**
@@ -63,6 +68,8 @@ const COST_PATCH: Readonly<Record<string, CodexCost>> = {
 	"gpt-6-astra": { input: 10, output: 50, cacheRead: 1, cacheWrite: 0 },
 	"gpt-6-sol": { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 0 },
 	"gpt-6.1-sol": { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 0 },
+	"gpt-6.2-astra": { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 0 },
+	"gpt-6.2-sol": { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 0 },
 	"gpt-6-luna": { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0 },
 	"gpt-daybreak-blue-latest": { input: 5, output: 30, cacheRead: 0.5, cacheWrite: 6.25 },
 	"gpt-daybreak-red-latest": { input: 12.5, output: 75, cacheRead: 1.25, cacheWrite: 15.625 },
