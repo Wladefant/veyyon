@@ -1114,8 +1114,23 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
 		const initialResult = await brokerClient.fetchSnapshot();
 		if (initialResult.status !== 200) throw new Error("expected snapshot");
+		// Suppress background SSE and long-poll sync so the preceding disable's
+		// intermediate generation cannot bump `#appliedSnapshotRevision` while
+		// `POST /v1/credential` is in flight and discard the upload reply.
+		const actualFetchSnapshot = brokerClient.fetchSnapshot.bind(brokerClient);
+		vi.spyOn(brokerClient, "fetchSnapshot").mockImplementation(async opts => {
+			if (opts?.waitMs === 30_000) {
+				const { promise, resolve } = Promise.withResolvers<void>();
+				if (!opts.signal || opts.signal.aborted) resolve();
+				else opts.signal.addEventListener("abort", () => resolve(), { once: true });
+				await promise;
+				throw new Error("background poll aborted");
+			}
+			return actualFetchSnapshot(opts);
+		});
 		const remoteStore = new RemoteAuthCredentialStore({
 			client: brokerClient,
+			streamSnapshots: false,
 			initialSnapshot: initialResult.snapshot,
 		});
 		const clientStorage = new AuthStorage(remoteStore);
