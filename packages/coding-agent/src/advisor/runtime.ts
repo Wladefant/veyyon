@@ -3,6 +3,8 @@ import type { AgentMessage } from "@veyyon/agent-core";
 import { estimateTokens } from "@veyyon/agent-core/compaction/token-estimate";
 import type { AssistantMessage, ImageContent, TextContent } from "@veyyon/ai";
 import { errorMessage, logger } from "@veyyon/utils";
+import { exponentialBackoffDelay } from "@veyyon/utils/backoff";
+import { extractRetryHint } from "@veyyon/utils/fetch-retry";
 import { obfuscateToolArguments, type SecretObfuscator } from "../secrets/obfuscator";
 import { formatSessionHistoryMarkdown, PRIMARY_CONTEXT_CUSTOM_TYPES } from "../session/session-history-format";
 
@@ -178,6 +180,17 @@ export function buildAdvisorQuarantineSourceText(currentInput: string, messages:
  * so a pathologically fast primary + slow `maintainContext` cannot stall dispatch indefinitely.
  */
 const MAX_COALESCE_ROUNDS = 3;
+/** Upper bound on any advisor retry wait, including server-stated `Retry-After` hints. */
+const ADVISOR_RETRY_MAX_DELAY_MS = 30_000;
+/** Downward jitter fraction applied to advisor exponential backoff so waits never exceed the cap. */
+const ADVISOR_RETRY_JITTER = 0.25;
+
+export interface AdvisorRuntimeOptions {
+	/** Optional sleep function for deterministic tests; receives `(ms, signal)`. */
+	sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+	/** Optional `[0, 1)` random source for retry backoff jitter in deterministic tests. */
+	random?: () => number;
+}
 
 interface PendingDelta {
 	text: string;
@@ -215,12 +228,32 @@ export class AdvisorRuntime {
 	disposed = false;
 	/** Aborted by {@link dispose}; ends the review loop's retry delay. */
 	readonly #disposal = new AbortController();
+	readonly #sleep: (ms: number, signal: AbortSignal) => Promise<void>;
+	readonly #random: () => number;
 
 	constructor(
 		private readonly agent: AdvisorAgent,
 		private readonly host: AdvisorRuntimeHost,
 		private readonly retryDelayMs = 1000,
-	) {}
+		options?: AdvisorRuntimeOptions,
+	) {
+		this.#sleep = options?.sleep ?? ((ms, signal) => delay(ms, undefined, { signal }));
+		this.#random = options?.random ?? Math.random;
+	}
+
+	#computeRetryDelayMs(error: unknown, attempt: number): number {
+		if (this.retryDelayMs <= 0) return 0;
+		const backoffMs = exponentialBackoffDelay(attempt, {
+			baseMs: this.retryDelayMs,
+			maxMs: ADVISOR_RETRY_MAX_DELAY_MS,
+			jitter: ADVISOR_RETRY_JITTER,
+			jitterSpread: "below",
+			random: this.#random,
+		});
+		const hintMs = extractRetryHint(undefined, errorMessage(error));
+		const candidateMs = hintMs !== undefined && hintMs > 0 ? Math.max(backoffMs, hintMs) : backoffMs;
+		return Math.min(candidateMs, ADVISOR_RETRY_MAX_DELAY_MS);
+	}
 
 	get backlog(): number {
 		return this.#backlog;
@@ -666,11 +699,10 @@ export class AdvisorRuntime {
 						success = true;
 					} else {
 						this.#pending.unshift({ text: batch, turns: finalTurns, wip });
+						const retryMs = this.#computeRetryDelayMs(err, this.#consecutiveFailures - 1);
 						// A zero delay retries at once; a timer would only defer it a clamped tick.
-						if (this.retryDelayMs > 0) {
-							await delay(this.retryDelayMs, undefined, { signal: this.#disposal.signal }).catch(
-								() => undefined,
-							);
+						if (retryMs > 0) {
+							await this.#sleep(retryMs, this.#disposal.signal).catch(() => undefined);
 						}
 					}
 				}

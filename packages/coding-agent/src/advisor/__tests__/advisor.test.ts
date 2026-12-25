@@ -2322,6 +2322,177 @@ describe("advisor", () => {
 			expect(runtime.backlog).toBe(0);
 		});
 
+		it("backs off exponentially with downward jitter across consecutive failed turns", async () => {
+			const recordedDelays: number[] = [];
+			const state: { messages: AgentMessage[]; error?: string } = { messages: [] };
+			let promptCalls = 0;
+			const agent: AdvisorAgent = {
+				prompt: async () => {
+					promptCalls++;
+					state.error = `provider failed ${promptCalls}`;
+				},
+				abort: () => {},
+				reset: () => {
+					state.error = undefined;
+				},
+				state,
+			};
+			const messages: AgentMessage[] = [{ role: "user", content: "aaa", timestamp: 1 } as AgentMessage];
+			const host: AdvisorRuntimeHost = {
+				snapshotMessages: () => messages,
+				enqueueAdvice: () => {},
+			};
+			const runtime = new AdvisorRuntime(agent, host, 1_000, {
+				sleep: async ms => {
+					recordedDelays.push(ms);
+				},
+				random: () => 0.5,
+			});
+
+			runtime.onTurnEnd(messages);
+			await runtime.waitForCatchup(1_000, 1);
+
+			expect(promptCalls).toBe(3);
+			// Attempt 0: 1000 * (1 - 0.5 * 0.25) = 875; attempt 1: 2000 * 0.875 = 1750.
+			expect(recordedDelays).toEqual([875, 1_750]);
+			expect(runtime.backlog).toBe(0);
+		});
+
+		it("honors Retry-After hints without undercutting exponential backoff", async () => {
+			const recordedDelays: number[] = [];
+			const errors = [
+				"429 Too Many Requests. Retry-After: 5",
+				"429 Too Many Requests. Retry-After: 0.2",
+				"429 Too Many Requests. Retry-After: 5",
+			];
+			const state: { messages: AgentMessage[]; error?: string } = { messages: [] };
+			let promptCalls = 0;
+			const agent: AdvisorAgent = {
+				prompt: async () => {
+					state.error = errors[promptCalls++];
+				},
+				abort: () => {},
+				reset: () => {
+					state.error = undefined;
+				},
+				state,
+			};
+			const messages: AgentMessage[] = [{ role: "user", content: "aaa", timestamp: 1 } as AgentMessage];
+			const host: AdvisorRuntimeHost = {
+				snapshotMessages: () => messages,
+				enqueueAdvice: () => {},
+			};
+			const runtime = new AdvisorRuntime(agent, host, 1_000, {
+				sleep: async ms => {
+					recordedDelays.push(ms);
+				},
+				random: () => 0,
+			});
+
+			runtime.onTurnEnd(messages);
+			await runtime.waitForCatchup(1_000, 1);
+
+			expect(promptCalls).toBe(3);
+			// First failure honors Retry-After: 5 (5000ms > 1000ms backoff);
+			// second failure keeps 2000ms backoff over the shorter Retry-After: 0.2 hint.
+			expect(recordedDelays).toEqual([5_000, 2_000]);
+		});
+
+		it("caps retry waits and Retry-After hints at 30 seconds", async () => {
+			const recordedDelays: number[] = [];
+			const errors = [
+				"429 rate_limit_error retry-after: 120",
+				"429 rate_limit_error retry-after-ms=90000",
+				"429 rate_limit_error",
+			];
+			const state: { messages: AgentMessage[]; error?: string } = { messages: [] };
+			let promptCalls = 0;
+			const agent: AdvisorAgent = {
+				prompt: async () => {
+					state.error = errors[promptCalls++];
+				},
+				abort: () => {},
+				reset: () => {
+					state.error = undefined;
+				},
+				state,
+			};
+			const messages: AgentMessage[] = [{ role: "user", content: "aaa", timestamp: 1 } as AgentMessage];
+			const host: AdvisorRuntimeHost = {
+				snapshotMessages: () => messages,
+				enqueueAdvice: () => {},
+			};
+			const runtime = new AdvisorRuntime(agent, host, 1_000, {
+				sleep: async ms => {
+					recordedDelays.push(ms);
+				},
+				random: () => 0,
+			});
+
+			runtime.onTurnEnd(messages);
+			await runtime.waitForCatchup(1_000, 1);
+
+			expect(recordedDelays).toEqual([30_000, 30_000]);
+
+			const backoffDelays: number[] = [];
+			const backoffState: { messages: AgentMessage[]; error?: string } = { messages: [] };
+			const backoffAgent: AdvisorAgent = {
+				prompt: async () => {
+					backoffState.error = "provider unavailable";
+				},
+				abort: () => {},
+				reset: () => {
+					backoffState.error = undefined;
+				},
+				state: backoffState,
+			};
+			const highBaseRuntime = new AdvisorRuntime(backoffAgent, host, 20_000, {
+				sleep: async ms => {
+					backoffDelays.push(ms);
+				},
+				random: () => 0,
+			});
+
+			highBaseRuntime.onTurnEnd(messages);
+			await highBaseRuntime.waitForCatchup(1_000, 1);
+
+			// Attempt 0: 20_000; attempt 1: min(40_000, 30_000) = 30_000.
+			expect(backoffDelays).toEqual([20_000, 30_000]);
+		});
+
+		it("skips sleeping altogether when retryDelayMs is 0 even with a Retry-After hint", async () => {
+			const recordedDelays: number[] = [];
+			const state: { messages: AgentMessage[]; error?: string } = { messages: [] };
+			let promptCalls = 0;
+			const agent: AdvisorAgent = {
+				prompt: async () => {
+					promptCalls++;
+					state.error = promptCalls === 1 ? "429 Too Many Requests. Retry-After: 5" : undefined;
+				},
+				abort: () => {},
+				reset: () => {
+					state.error = undefined;
+				},
+				state,
+			};
+			const messages: AgentMessage[] = [{ role: "user", content: "aaa", timestamp: 1 } as AgentMessage];
+			const host: AdvisorRuntimeHost = {
+				snapshotMessages: () => messages,
+				enqueueAdvice: () => {},
+			};
+			const runtime = new AdvisorRuntime(agent, host, 0, {
+				sleep: async ms => {
+					recordedDelays.push(ms);
+				},
+			});
+
+			runtime.onTurnEnd(messages);
+			await runtime.waitForCatchup(1_000, 1);
+
+			expect(promptCalls).toBe(2);
+			expect(recordedDelays).toEqual([]);
+		});
+
 		it("rolls advisor state back after each failed prompt so retries don't replay duplicate turns", async () => {
 			// The real `Agent` appends the user batch + a synthetic `stopReason: "error"`
 			// assistant turn before `state.error` is read. Without rollback, the runtime's
