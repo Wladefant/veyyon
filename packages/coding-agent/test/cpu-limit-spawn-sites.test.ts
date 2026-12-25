@@ -226,6 +226,11 @@ const SPAWN_SITES: Record<string, SpawnSiteEntry> = {
 		reason:
 			"every bw-us vault CLI run is adopted into the root budget; the intake host has no single session to charge",
 	},
+	"packages/coding-agent/src/cli/antigravity-cli.ts": {
+		wired: true,
+		reason:
+			"the agy ACP subprocess is adopted into the root budget; standalone CLI runs have no registered session limiter",
+	},
 
 	// Exempt. Each of these is either not started by a session, or is not a
 	// process a per-process cgroup can hold. docs/handbook/src/features/cpu-limit.md
