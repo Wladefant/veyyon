@@ -81,6 +81,7 @@ Each of these requires its subsystem to be configured; the page says which setti
 | `generate_image` | [generate_image.md](generate_image.md) |
 | `tts` | [tts.md](tts.md) |
 | `ask` | [ask.md](ask.md) |
+| `secret_request` | [secret_request.md](secret_request.md) |
 
 ## Argot
 
