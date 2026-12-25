@@ -53,12 +53,26 @@ describe("a failed probe", () => {
 		);
 	}
 
+	async function seedEmptyNonAuthoritativeRow(at: number): Promise<void> {
+		await resolveProviderModels(
+			{
+				providerId: PROVIDER,
+				staticModels: [],
+				cacheDbPath: dbPath,
+				fetchDynamicModels: async () => [],
+				now: () => at,
+			},
+			"online",
+		);
+		await failAt(at, false);
+	}
+
 	function stampOfRow(): number | undefined {
 		return readModelCache(PROVIDER, Number.POSITIVE_INFINITY, () => 0, dbPath)?.updatedAt;
 	}
 
 	it("leaves the database untouched when it restarts no backoff and changes nothing", async () => {
-		writeModelCache(PROVIDER, 1_000, [], false, "", dbPath);
+		await seedEmptyNonAuthoritativeRow(1_000);
 		expect(stampOfRow()).toBe(1_000);
 		const before = fs.readFileSync(dbPath);
 
@@ -92,7 +106,7 @@ describe("a failed probe", () => {
 	});
 
 	it("restamps an unchanged row by default, which restarts the backoff", async () => {
-		writeModelCache(PROVIDER, 1_000, [], false, "", dbPath);
+		await seedEmptyNonAuthoritativeRow(1_000);
 		await failAt(2_000);
 
 		expect(stampOfRow()).toBe(2_000);
