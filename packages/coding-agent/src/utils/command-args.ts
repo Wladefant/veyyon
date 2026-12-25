@@ -39,38 +39,20 @@ export function parseCommandArgs(argsString: string): string[] {
  * containing patterns like $1, $@, or $ARGUMENTS are NOT recursively substituted.
  */
 export function substituteArgs(content: string, args: string[]): string {
-	let result = content;
-
-	// Replace $1, $2, etc. with positional args FIRST (before wildcards)
-	// This prevents wildcard replacement values containing $<digit> patterns from being re-substituted
-	result = result.replace(/\$(\d+)/g, (_, num) => {
-		const index = parseInt(num, 10) - 1;
-		return args[index] ?? "";
-	});
-
-	result = result.replace(/\$@\[(\d+)(?::(\d*)?)?\]/g, (_, startRaw: string, lengthRaw?: string) => {
-		const start = Number.parseInt(startRaw, 10);
-		if (!Number.isFinite(start) || start < 1) return "";
-		const startIndex = start - 1;
-		if (startIndex >= args.length) return "";
-
-		if (lengthRaw === undefined || lengthRaw === "") {
-			return args.slice(startIndex).join(" ");
-		}
-
-		const length = Number.parseInt(lengthRaw, 10);
-		if (!Number.isFinite(length) || length <= 0) return "";
-		return args.slice(startIndex, startIndex + length).join(" ");
-	});
-
-	// Pre-compute all args joined (optimization)
 	const allArgs = args.join(" ");
+	return content.replace(
+		/\$(?:(\d+)|ARGUMENTS|@(?:\[(\d+)(?::(\d*))?\])?)/g,
+		(_, position: string | undefined, startRaw: string | undefined, lengthRaw: string | undefined) => {
+			if (position !== undefined) return args[Number(position) - 1] ?? "";
+			if (startRaw === undefined) return allArgs;
 
-	// Replace $ARGUMENTS with all args joined (new syntax, aligns with Claude, Codex, OpenCode)
-	result = result.replaceAll("$ARGUMENTS", allArgs);
+			const start = Number(startRaw) - 1;
+			if (start < 0 || start >= args.length) return "";
+			if (!lengthRaw) return args.slice(start).join(" ");
 
-	// Replace $@ with all args joined (existing syntax)
-	result = result.replaceAll("$@", allArgs);
-
-	return result;
+			const length = Number(lengthRaw);
+			if (!Number.isFinite(length) || length === 0) return "";
+			return args.slice(start, start + length).join(" ");
+		},
+	);
 }
