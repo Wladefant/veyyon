@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Allow `Agent` callers to coalesce consecutive steering messages under `one-at-a-time` mode via `shouldCoalesceSteering` so newer parent instructions are not delayed behind earlier queued steering ([Refs #1101](https://github.com/Wladefant/veyyon/issues/1101)).
 - Report per-tool watchdog deadlines on `AgentToolContext` and cancel stalled OpenAI Codex stream creation when it misses the first-event deadline ([#1415](https://github.com/Wladefant/veyyon/pull/1415)).
 
 ## [1.12.7] - 2026-12-04

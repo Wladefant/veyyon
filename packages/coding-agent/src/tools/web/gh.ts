@@ -33,6 +33,7 @@ import * as git from "../../utils/git";
 import { loadImageAttachmentInput, webpExclusionForModel } from "../../utils/image-loading";
 import type { ToolSession } from "..";
 import { abortedPartway } from "../core/aborted-partway";
+import { assertCallerExecutionAllowed } from "../core/external-write-readback-guard";
 import { saveOutputArtifact } from "../core/output-artifact";
 import type { OutputMeta } from "../core/output-notice";
 import { type ToolAbortError, ToolError, throwIfAborted } from "../core/tool-errors";
@@ -1176,6 +1177,9 @@ export class GithubTool implements AgentTool<typeof githubSchema.value, GhToolDe
 		_context?: AgentToolContext,
 	): Promise<AgentToolResult<GhToolDetails>> {
 		throwIfAborted(signal);
+		assertCallerExecutionAllowed(this.session, signal, {
+			isExternalWrite: MUTATING_GITHUB_OPS.has(params.op),
+		});
 		const polysimDenial = checkGithubToolPolysimMainDenial(params, this.session.cwd);
 		if (polysimDenial) {
 			throw new ToolError(polysimDenial.reason);

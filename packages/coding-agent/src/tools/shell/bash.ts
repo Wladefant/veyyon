@@ -41,6 +41,12 @@ import { statementById } from "../../system-prompt-builder/statement-registry";
 // The owner, not the local `../tui` barrel, which re-exports `./file-list` and through it the theme engine.
 import type { ToolSession } from "..";
 import { truncateForPrompt } from "../core/approval";
+import {
+	assertCallerExecutionAllowed,
+	checkExternalWriteBeforeExecution,
+	isExternalWriteBashCommand,
+	recordExternalWriteOutcome,
+} from "../core/external-write-readback-guard";
 import { invalidateGithubCacheForBashCommand } from "../core/gh-cache-invalidation";
 import { inlineBudgetFor, inlineOutputPricing, saveOutputArtifact } from "../core/output-artifact";
 import { foldToolOutputBookkeeping } from "../core/output-fold";
@@ -708,6 +714,7 @@ export class BashTool
 		result: BashResult | BashInteractiveResult,
 		timeoutSec: number | undefined,
 		options: {
+			command?: string;
 			requestedTimeoutSec?: number;
 			notices?: readonly string[];
 			terminalId?: string;
@@ -734,6 +741,14 @@ export class BashTool
 
 		// Aborts / timeouts / missing-status still propagate as thrown errors.
 		await this.#throwIfUnfinished(result, timeoutSec, withNotices(body));
+
+		if (options.command) {
+			const readbackNotice = recordExternalWriteOutcome(this.session, options.command, {
+				exitCode,
+				outputText: normalizeResultOutput(result),
+			});
+			if (readbackNotice) notices.push(readbackNotice);
+		}
 
 		const details: BashToolDetails = {};
 		if (timeoutSec === undefined) {
@@ -852,6 +867,7 @@ export class BashTool
 					latestResult = result;
 					const wallTimeMs = performance.now() - wallTimeStart;
 					const finalResult = await this.#buildCompletedResult(result, options.timeoutSec, {
+						command: options.command,
 						requestedTimeoutSec: options.requestedTimeoutSec,
 						notices: options.notices ?? [],
 						wallTimeMs,
@@ -1004,7 +1020,13 @@ export class BashTool
 		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<BashToolDetails>> {
 		const pty = input.pty ?? false;
-		const call = await this.#prepareCall(input, ctx);
+		assertCallerExecutionAllowed(this.session, signal, {
+			isExternalWrite: isExternalWriteBashCommand(input.command),
+		});
+		const call = await this.#prepareCall(input, ctx, signal);
+		assertCallerExecutionAllowed(this.session, signal, {
+			isExternalWrite: isExternalWriteBashCommand(call.command),
+		});
 		if (input.async) return this.#startAsyncCall(call, onUpdate);
 
 		// The client-bridge terminal provides a live terminal card in the editor;
@@ -1104,7 +1126,11 @@ export class BashTool
 	 * before anything spawns when an interceptor rule blocks it, its directory is missing, or the
 	 * session's budget group is saturated.
 	 */
-	async #prepareCall(input: BashToolInput, ctx: AgentToolContext | undefined): Promise<PreparedBashCall> {
+	async #prepareCall(
+		input: BashToolInput,
+		ctx: AgentToolContext | undefined,
+		signal?: AbortSignal,
+	): Promise<PreparedBashCall> {
 		const rawCommand = input.command;
 		const extracted = extractEffectiveBashCommand(rawCommand, input.cwd);
 		const env = normalizeBashEnv(input.env);
@@ -1147,6 +1173,10 @@ export class BashTool
 		}
 		const deleteDenial = findRecursiveShellDeleteDenial(expanded.command, { ...process.env, ...expanded.env });
 		if (deleteDenial) throw new ToolError(deleteDenial);
+		const isExternalWrite = isExternalWriteBashCommand(expanded.command);
+		assertCallerExecutionAllowed(this.session, signal, { isExternalWrite });
+		const readbackDenial = checkExternalWriteBeforeExecution(this.session, expanded.command);
+		if (readbackDenial) throw new ToolError(readbackDenial);
 
 		// Best-effort cache invalidation: drop github-cache rows for any issue/PR
 		// number touched by a mutating `gh` subcommand inside this bash call so
@@ -1433,6 +1463,7 @@ export class BashTool
 			for (const notice of call.notices) bridgeNotices.push(notice);
 			return this.#buildCompletedResult(bridgeResult, call.timeoutSec, {
 				...resultOptions,
+				command: call.command,
 				notices: bridgeNotices,
 				wallTimeMs: performance.now() - wallTimeStart,
 			});
@@ -1503,6 +1534,7 @@ export class BashTool
 			throw new ToolError(`${out ? `${out}\n\n[${message}]` : message}${captureNotice}`);
 		}
 		return this.#buildCompletedResult(result, timeoutSec, {
+			command: call.command,
 			requestedTimeoutSec: call.requestedTimeoutSec,
 			notices,
 			wallTimeMs,

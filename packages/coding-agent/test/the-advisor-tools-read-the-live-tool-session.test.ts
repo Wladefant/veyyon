@@ -27,6 +27,7 @@ import { getDiagnosticsLedger } from "@veyyon/coding-agent/lsp/diagnostics-ledge
 import { BUILTIN_TOOLS, createAgentSession } from "@veyyon/coding-agent/sdk";
 import type { CreateAgentSessionResult } from "@veyyon/coding-agent/session/factory-options";
 import { TOOL_SESSION_LOCAL_STATE_KEYS, type ToolSession } from "@veyyon/coding-agent/tools";
+import { getExternalWriteReadbackGuard } from "@veyyon/coding-agent/tools/core/external-write-readback-guard";
 import { getConflictHistory } from "@veyyon/coding-agent/tools/fs/conflict-detect";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { TempDir } from "@veyyon/utils";
@@ -176,6 +177,7 @@ describe("the advisor's tool session", () => {
 			conflictHistory: getConflictHistory(primary),
 			diagnosticsLedger: getDiagnosticsLedger(primary),
 			noopLoopGuard: getNoopLoopGuard(primary),
+			externalWriteReadbackGuard: getExternalWriteReadbackGuard(primary),
 		};
 		expect(Object.keys(primaryState).sort()).toEqual([...TOOL_SESSION_LOCAL_STATE_KEYS].sort());
 
@@ -184,6 +186,7 @@ describe("the advisor's tool session", () => {
 			conflictHistory: getConflictHistory(advisor),
 			diagnosticsLedger: getDiagnosticsLedger(advisor),
 			noopLoopGuard: getNoopLoopGuard(advisor),
+			externalWriteReadbackGuard: getExternalWriteReadbackGuard(advisor),
 		};
 		for (const key of TOOL_SESSION_LOCAL_STATE_KEYS) {
 			expect(advisorState[key]).not.toBe(primaryState[key]);
