@@ -362,21 +362,30 @@ export class GuestClient {
 	 * session.
 	 */
 	#applyWelcome(frame: Extract<HostFrame, { t: "welcome" }>): void {
-		this.#header = frame.header;
+		// Read every field and derive values before mutating instance state so a
+		// malformed welcome frame leaves the prior replica untouched.
+		const header = frame.header;
+		const state = frame.state;
+		const agents = frame.agents.slice();
+		const working = state.isStreaming;
+		const readOnly = frame.readOnly === true;
+		const snapshotComplete = frame.entryCount === 0;
+
+		this.#header = header;
 		this.#entries = [];
-		this.#state = frame.state;
-		this.#agents = frame.agents.slice();
+		this.#state = state;
+		this.#agents = agents;
 		this.#stream = null;
 		this.#streamDone = false;
 		this.#activeTools = new Map();
 		this.#progress = new Map();
 		this.#lifecycle = new Map();
-		this.#working = frame.state.isStreaming;
-		this.#readOnly = frame.readOnly === true;
+		this.#working = working;
+		this.#readOnly = readOnly;
 		this.#clearUiRequests();
 		this.#welcomed = true;
 		this.#clearWelcomeTimer();
-		this.#settleSnapshotProgress(frame.entryCount === 0);
+		this.#settleSnapshotProgress(snapshotComplete);
 		this.#endedReason = null;
 	}
 

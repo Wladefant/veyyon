@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Read all welcome frame fields (`header`, `state`, `agents.slice()`, `state.isStreaming`, `readOnly`, and `entryCount`) before mutating guest replica state so a malformed welcome frame leaves prior client state intact ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
+
 ## [1.8.0] - 2026-11-05
 
 ### Changed
