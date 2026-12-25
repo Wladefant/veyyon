@@ -1070,7 +1070,10 @@ export class ModelRegistry {
 
 	#resolveStartupModelCacheProviderId(providerId: string): string {
 		if (providerId === "openai-codex") {
-			return openAICodexModelCacheProviderId(resolveCodexAccountFingerprint(this.authStorage), getCodexClientVersion());
+			return openAICodexModelCacheProviderId(
+				resolveCodexAccountFingerprint(this.authStorage),
+				getCodexClientVersion(),
+			);
 		}
 		const descriptor = PROVIDER_DESCRIPTORS.find(candidate => candidate.providerId === providerId);
 		if (!descriptor?.resolveCacheProviderId) return providerId;

@@ -60,7 +60,6 @@
  */
 import { scopedTimeoutSignal } from "@veyyon/utils/scoped-timeout";
 import { errorMessage, isRecord } from "@veyyon/utils/type-guards";
-import { normalizeBaseUrl } from "@veyyon/utils/url";
 import { Effort } from "../effort";
 import { CHATGPT_WEB_LOCAL_ENDPOINT } from "../provider-endpoints";
 import type { FetchImpl, ModelSpec, ThinkingConfig } from "../types";
@@ -125,6 +124,7 @@ export interface ChatGptWebModelDiscoveryResult {
  * ChatGPT credential leaves the machine, so a LAN address must fail.
  */
 import { normalizeChatGptWebBaseUrl } from "../provider-models/chatgpt-web";
+
 export { normalizeChatGptWebBaseUrl };
 
 export function isChatGptWebLoopbackUrl(baseUrl: string | undefined): boolean {
