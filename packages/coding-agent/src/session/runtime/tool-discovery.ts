@@ -70,6 +70,14 @@ export interface DiscoveryActivationPlan {
 	readonly changed: boolean;
 }
 
+/** Snapshot of mutable selection and per-session defaults, for rollback when a tool refresh fails. */
+export interface ToolDiscoveryStateSnapshot {
+	readonly selectedMCP: ReadonlySet<string>;
+	readonly selectedLocal: ReadonlySet<string>;
+	readonly searchActivated: ReadonlyMap<string, number>;
+	readonly sessionDefaults: ReadonlyMap<string, readonly string[]>;
+}
+
 /** A discovery compaction pruning plan that drops unused search-activated tools. */
 export interface DiscoveryPrunePlan {
 	readonly dropped: string[];
@@ -251,6 +259,33 @@ export class ToolDiscovery {
 
 	restoreSelectedMCP(snapshot: ReadonlySet<string>): void {
 		this.#selectedMCP = new Set(snapshot);
+	}
+
+	/** Capture selection and per-session defaults so a failed MCP refresh can roll back losslessly. */
+	snapshotState(): ToolDiscoveryStateSnapshot {
+		return {
+			selectedMCP: new Set(this.#selectedMCP),
+			selectedLocal: new Set(this.#selectedLocal),
+			searchActivated: new Map(this.#searchActivated),
+			sessionDefaults: new Map(
+				Array.from(this.#sessionDefaults.entries(), ([file, defaults]) => [file, defaults.slice()] as const),
+			),
+		};
+	}
+
+	/** Restore a snapshot taken by {@link snapshotState} and rebuild MCP discovery metadata from the registry. */
+	restoreState(snapshot: ToolDiscoveryStateSnapshot): void {
+		this.#selectedMCP = new Set(snapshot.selectedMCP);
+		this.#selectedLocal = new Set(snapshot.selectedLocal);
+		this.#searchActivated.clear();
+		for (const [name, seq] of snapshot.searchActivated) {
+			this.#searchActivated.set(name, seq);
+		}
+		this.#sessionDefaults.clear();
+		for (const [file, defaults] of snapshot.sessionDefaults) {
+			this.#sessionDefaults.set(file, defaults.slice());
+		}
+		this.reindexMCPTools();
 	}
 
 	/** Record the configured default MCP selection as the one `sessionFile` falls back to. */

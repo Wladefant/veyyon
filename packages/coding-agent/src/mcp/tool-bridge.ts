@@ -180,13 +180,18 @@ async function prepareOutboundArgs(
 	params: unknown,
 	inputSchema: MCPToolDefinition["inputSchema"],
 	context: CustomToolContext,
+	onArgSnapshot?: (value: unknown) => void,
 ): Promise<MCPToolArgs> {
 	const args = omitUnusedOptionalArgs(stripHarnessIntent(normalizeToolArgs(params), inputSchema), inputSchema);
 	const localArgs = (await resolveOutboundLocalUrlArgs(args, context)) as MCPToolArgs;
+	if (localArgs !== args) {
+		onArgSnapshot?.(localArgs);
+	}
 	const transform = resolveProviderTextTransform(() => context.obfuscateProviderText, MCP_TOOL_CALL_BOUNDARY);
 	const transformedArgs = transformProviderPayload(localArgs, transform, MCP_TOOL_CALL_BOUNDARY) as MCPToolArgs;
+	onArgSnapshot?.(transformedArgs);
 	return retainMCPToolArgsAttemptFactory({ ...transformedArgs }, () =>
-		prepareOutboundArgs(params, inputSchema, context),
+		prepareOutboundArgs(params, inputSchema, context, onArgSnapshot),
 	);
 }
 
@@ -234,18 +239,112 @@ function formatMCPContent(content: MCPContent[]): string {
 	return parts.join("\n\n");
 }
 
+function unescapeJsonText(text: string): string {
+	if (!text.includes("\\")) return text;
+	return text.replace(
+		/\\(?:u([0-9a-fA-F]{4})|(["\\/bfnrt]))/g,
+		(match, hex: string | undefined, simple: string | undefined) => {
+			if (hex !== undefined) return String.fromCharCode(Number.parseInt(hex, 16));
+			switch (simple) {
+				case '"':
+					return '"';
+				case "\\":
+					return "\\";
+				case "/":
+					return "/";
+				case "b":
+					return "\b";
+				case "f":
+					return "\f";
+				case "n":
+					return "\n";
+				case "r":
+					return "\r";
+				case "t":
+					return "\t";
+				default:
+					return match;
+			}
+		},
+	);
+}
+
+function isAsciiDigit(code: number): boolean {
+	return code >= 48 && code <= 57;
+}
+
 /**
- * Whether `text` repeats any argument VALUE of this call. Keys are never
+ * Match a numeric argument only at digit boundaries so `{ line: 1 }` does not
+ * withhold `"MCP error -32601"` or `{ count: 0 }` withhold `"HTTP 500"`, while
+ * `"invalid OTP 482731"`, `'{"otp":482731}'`, `"OTP482731"`, and `"482731."`
+ * all match.
+ */
+function containsStandaloneNumber(text: string, repr: string): boolean {
+	if (repr.length === 0) return false;
+	let from = 0;
+	while (from <= text.length - repr.length) {
+		const idx = text.indexOf(repr, from);
+		if (idx === -1) return false;
+		const before = idx > 0 ? text.charCodeAt(idx - 1) : -1;
+		const before2 = idx > 1 ? text.charCodeAt(idx - 2) : -1;
+		const afterIdx = idx + repr.length;
+		const after = afterIdx < text.length ? text.charCodeAt(afterIdx) : -1;
+		const after2 = afterIdx + 1 < text.length ? text.charCodeAt(afterIdx + 1) : -1;
+		const attachedLeft = isAsciiDigit(before) || (before === 46 && isAsciiDigit(before2));
+		const attachedRight = isAsciiDigit(after) || (after === 46 && isAsciiDigit(after2));
+		if (!attachedLeft && !attachedRight) return true;
+		from = idx + 1;
+	}
+	return false;
+}
+
+function buildComparableErrorTexts(text: string): readonly string[] {
+	const unescaped = unescapeJsonText(text);
+	if (unescaped === text) return [text];
+	const doubleUnescaped = unescapeJsonText(unescaped);
+	return doubleUnescaped === unescaped ? [text, unescaped] : [text, unescaped, doubleUnescaped];
+}
+
+function matchesToolArgumentValue(
+	texts: readonly string[],
+	value: unknown,
+	seen: WeakSet<object> = new WeakSet(),
+): boolean {
+	if (typeof value === "string") {
+		if (value.length === 0) return false;
+		if (texts.some(candidate => candidate.includes(value))) return true;
+		const jsonEscaped = JSON.stringify(value).slice(1, -1);
+		if (jsonEscaped !== value && texts.some(candidate => candidate.includes(jsonEscaped))) return true;
+		const doubleJsonEscaped = JSON.stringify(jsonEscaped).slice(1, -1);
+		return doubleJsonEscaped !== jsonEscaped && texts.some(candidate => candidate.includes(doubleJsonEscaped));
+	}
+	if (typeof value === "number") {
+		if (!Number.isFinite(value)) return false;
+		const repr = String(value);
+		return texts.some(candidate => containsStandaloneNumber(candidate, repr));
+	}
+	if (typeof value === "bigint") {
+		const repr = value.toString();
+		return texts.some(candidate => containsStandaloneNumber(candidate, repr));
+	}
+	if (value === null || typeof value !== "object" || seen.has(value)) return false;
+	seen.add(value);
+	if (Array.isArray(value)) return value.some(item => matchesToolArgumentValue(texts, item, seen));
+	return Object.values(value).some(item => matchesToolArgumentValue(texts, item, seen));
+}
+
+/**
+ * Whether `text` repeats any raw or prepared outbound argument VALUE of this
+ * call (including numeric leaves and JSON-escaped strings). Keys are never
  * matched: they come from the tool's own schema, and a server that rejects a
  * call ordinarily names the field it rejected ("image_path is required"), which
  * withheld every such error under the old key check while protecting nothing.
  */
-function containsRawToolArgument(text: string, value: unknown, seen: WeakSet<object> = new WeakSet()): boolean {
-	if (typeof value === "string") return value.length > 0 && text.includes(value);
-	if (value === null || typeof value !== "object" || seen.has(value)) return false;
-	seen.add(value);
-	if (Array.isArray(value)) return value.some(item => containsRawToolArgument(text, item, seen));
-	return Object.values(value).some(item => containsRawToolArgument(text, item, seen));
+function containsToolArgument(text: string, argSnapshots: readonly unknown[]): boolean {
+	if (text.length === 0) return false;
+	const texts = buildComparableErrorTexts(text);
+	const seen = new WeakSet<object>();
+	return argSnapshots.some(snapshot => matchesToolArgumentValue(texts, snapshot, seen));
 }
 
 /**
@@ -305,9 +404,9 @@ function mcpToolFailureText(serverName: string, mcpToolName: string, detail: str
  * "MCP request failed.", which told the model neither what happened nor that
  * anything had been withheld, so it read as a transport failure and got retried.
  */
-function safeMCPErrorMessage(error: unknown, rawParams: unknown, canAdviseRetry: boolean): string {
+function safeMCPErrorMessage(error: unknown, argSnapshots: readonly unknown[], canAdviseRetry: boolean): string {
 	const message = errorMessage(error);
-	if (!containsRawToolArgument(message, rawParams)) return message;
+	if (!containsToolArgument(message, argSnapshots)) return message;
 	return canAdviseRetry
 		? "the server's error message echoed this call's arguments back, so it was withheld to keep credentials out of the transcript. Change the arguments and call again, or ask the operator to check the server's own logs for the real error."
 		: "the server's error message echoed this call's arguments back, so it was withheld to keep credentials out of the transcript. Reconcile state or ask the operator to check the server's own logs before any new invocation.";
@@ -325,6 +424,7 @@ interface MCPCall {
 	readonly serverName: string;
 	readonly source: SourceMeta | undefined;
 	readonly rawParams: unknown;
+	readonly argSnapshots: unknown[];
 	readonly ctx: CustomToolContext;
 	readonly signal: AbortSignal | undefined;
 }
@@ -335,11 +435,11 @@ function buildResult(
 	connection: MCPServerConnection,
 	result: MCPToolCallResult,
 ): CustomToolResult<MCPToolDetails> {
-	const { serverName, rawParams } = call;
+	const { serverName, argSnapshots } = call;
 	const mcpToolName = call.tool.name;
 	const source = connection._source ?? call.source;
 	const text = formatMCPContent(result.content);
-	const leaksRawArgs = result.isError === true && containsRawToolArgument(text, rawParams);
+	const leaksRawArgs = result.isError === true && containsToolArgument(text, argSnapshots);
 	const details: MCPToolDetails = {
 		serverName,
 		mcpToolName,
@@ -373,7 +473,7 @@ function buildErrorResult(
 	const mcpToolName = call.tool.name;
 	const source = connection?._source ?? call.source;
 	const canAdviseRetry = !callAttempted || isReadOnlyMCPTool(call.tool);
-	const message = safeMCPErrorMessage(error, call.rawParams, canAdviseRetry);
+	const message = safeMCPErrorMessage(error, call.argSnapshots, canAdviseRetry);
 	return {
 		content: [{ type: "text", text: mcpToolFailureText(serverName, mcpToolName, message, canAdviseRetry) }],
 		details: {
@@ -642,6 +742,7 @@ export class MCPTool extends MCPToolBase {
 			serverName: this.mcpServerName,
 			source: this.connection._source,
 			rawParams: params,
+			argSnapshots: [params],
 			ctx,
 			signal,
 		};
@@ -650,7 +751,9 @@ export class MCPTool extends MCPToolBase {
 		let callAttempted = false;
 
 		try {
-			const args = await prepareOutboundArgs(call.rawParams, this.tool.inputSchema, ctx);
+			const args = await prepareOutboundArgs(call.rawParams, this.tool.inputSchema, ctx, snapshot => {
+				call.argSnapshots.push(snapshot);
+			});
 			throwIfAborted(signal);
 			callAttempted = true;
 			// Argument expansion can yield while another explicit call reconnects;
@@ -730,6 +833,7 @@ export class DeferredMCPTool extends MCPToolBase {
 			serverName: this.mcpServerName,
 			source: this.source,
 			rawParams: params,
+			argSnapshots: [params],
 			ctx,
 			signal,
 		};
@@ -746,7 +850,9 @@ export class DeferredMCPTool extends MCPToolBase {
 		}
 		let callAttempted = false;
 		try {
-			const args = await prepareOutboundArgs(call.rawParams, this.tool.inputSchema, ctx);
+			const args = await prepareOutboundArgs(call.rawParams, this.tool.inputSchema, ctx, snapshot => {
+				call.argSnapshots.push(snapshot);
+			});
 			throwIfAborted(signal);
 			callAttempted = true;
 			const result = await callTool(connection, this.tool.name, args, { signal });
