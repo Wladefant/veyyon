@@ -258,7 +258,7 @@ describe("ptree inherited pipe timeout handling", () => {
 			process.execPath,
 			[
 				"-e",
-				`const { spawn } = await import(${JSON.stringify(ptreeUrl)}); const text = await spawn([process.execPath, "-e", 'process.stdout.write("done\\n")'], { timeout: 10_000 }).text(); if (text.trim() !== "done") process.exit(2);`,
+				`const { spawn } = await import(${JSON.stringify(ptreeUrl)}); const text = await spawn([process.execPath, "-e", 'process.stdout.write("done\\\\n")'], { timeout: 10_000 }).text(); if (text.trim() !== "done") process.exit(2);`,
 			],
 			{ encoding: "utf8", timeout: 4_000 },
 		);
