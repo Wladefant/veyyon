@@ -1299,12 +1299,14 @@ SCENE_ARM=before PROOF_BASE_REF=HEAD \
 ```
 
 Output is written to `proof/captures/x11/`, or the absolute directory in `OUT_DIR`.
-The [capture requirements](../foundations/verification.md) specify paired static
-frames and animated clips. Headless scene PNGs do not replace native captures.
+The [capture requirements](../foundations/verification.md) require labeled After
+evidence from the exact PR head — a PNG for static changes, an animated clip for
+motion or timing, and Off/On PNGs for settings — with matched Before comparisons
+optional. Headless scene PNGs do not replace native captures.
 
-Native Before recording also requires `PROOF_NATIVE_BEFORE_BINARY` to identify
-the executable built from the baseline source, since holding source files back
-rebuilds no binary. The recorder rejects missing, non-executable, or
+When recording an optional native Before arm, also pass `PROOF_NATIVE_BEFORE_BINARY`
+to identify the executable built from the baseline source, since holding source
+files back rebuilds no binary. The recorder rejects missing, non-executable, or
 byte-identical Before and After binaries. `SCENE_ARM=before` sends
 `record-native.sh` down that path. For a native-only change, set
 `PROOF_BASE_REF=HEAD` to retain the same host source in both arms.
