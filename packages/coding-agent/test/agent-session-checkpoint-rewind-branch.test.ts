@@ -9,8 +9,10 @@ import { ModelRegistry } from "@veyyon/coding-agent/config/model-registry";
 import { Settings } from "@veyyon/coding-agent/config/settings";
 import { AgentSession } from "@veyyon/coding-agent/session/agent-session";
 import { convertToLlm } from "@veyyon/coding-agent/session/messages";
+import { CheckpointRuntime } from "@veyyon/coding-agent/session/runtime/checkpoint-runtime";
 import type { ToolSession } from "@veyyon/coding-agent/tools";
 import { RewindTool } from "@veyyon/coding-agent/tools/fs/checkpoint";
+import type { SessionEntry } from "@veyyon/kernel/session/session-entries";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { TempDir } from "@veyyon/utils";
 
@@ -438,5 +440,132 @@ describe("AgentSession checkpoint rewind branch context", () => {
 		expect(rewindResult.content.some(part => part.type === "text" && part.text.includes("Rewind requested"))).toBe(
 			true,
 		);
+	});
+});
+
+function toolResultMessage(
+	toolCallId: string,
+	toolName: string,
+	text: string,
+	details: Record<string, unknown>,
+	timestamp = 1,
+): Extract<AgentMessage, { role: "toolResult" }> {
+	return {
+		role: "toolResult",
+		toolCallId,
+		toolName,
+		content: [{ type: "text", text }],
+		details,
+		isError: false,
+		timestamp,
+	};
+}
+
+function userMessage(text: string, timestamp = 1): Extract<AgentMessage, { role: "user" }> {
+	return {
+		role: "user",
+		content: [{ type: "text", text }],
+		timestamp,
+	};
+}
+
+describe("CheckpointRuntime rewind report isolation", () => {
+	it("ignores stale rewind reports before checkpointMessageCount and recovers reports at or after it", () => {
+		const runtime = new CheckpointRuntime();
+		const staleRewind = toolResultMessage("call_rewind_old", "rewind", "rewind requested", {
+			report: "stale report",
+			rewound: true,
+		});
+		const checkpointResult = toolResultMessage("call_ckpt_2", "checkpoint", "checkpoint:second", {
+			startedAt: "2026-01-01T00:02:00.000Z",
+		});
+		const branchMessages: AgentMessage[] = [
+			userMessage("first turn"),
+			staleRewind,
+			userMessage("second turn"),
+			checkpointResult,
+		];
+
+		runtime.begin({
+			checkpointEntryId: "entry_ckpt_2",
+			startedAt: "2026-01-01T00:02:00.000Z",
+			checkpointMessageCount: branchMessages.length,
+		});
+
+		expect(runtime.takeReport(branchMessages)).toBeUndefined();
+
+		const freshRewind = toolResultMessage("call_rewind_new", "rewind", "rewind requested", {
+			report: "fresh report",
+			rewound: true,
+		});
+		expect(runtime.takeReport([...branchMessages, freshRewind])).toBe("fresh report");
+	});
+
+	it("isolates resumed rewind recovery to messages after the rehydrated checkpoint", () => {
+		const staleRewind = toolResultMessage("call_rewind_old", "rewind", "rewind requested", {
+			report: "stale report",
+			rewound: true,
+		});
+		const checkpointResult = toolResultMessage("call_ckpt_2", "checkpoint", "checkpoint:second", {
+			startedAt: "2026-01-01T00:02:00.000Z",
+		});
+		const firstUser = userMessage("first turn");
+		const secondUser = userMessage("second turn");
+		const branch: SessionEntry[] = [
+			{
+				type: "message",
+				id: "entry_user_1",
+				parentId: null,
+				timestamp: "2026-01-01T00:00:00.000Z",
+				message: firstUser,
+			},
+			{
+				type: "message",
+				id: "entry_rewind_old",
+				parentId: "entry_user_1",
+				timestamp: "2026-01-01T00:01:00.000Z",
+				message: staleRewind,
+			},
+			{
+				type: "message",
+				id: "entry_user_2",
+				parentId: "entry_rewind_old",
+				timestamp: "2026-01-01T00:01:30.000Z",
+				message: secondUser,
+			},
+			{
+				type: "message",
+				id: "entry_ckpt_2",
+				parentId: "entry_user_2",
+				timestamp: "2026-01-01T00:02:00.000Z",
+				message: checkpointResult,
+			},
+		];
+		const runtime = new CheckpointRuntime();
+		runtime.rehydrate(branch);
+		expect(runtime.state?.checkpointMessageCount).toBe(4);
+
+		const messages: AgentMessage[] = [firstUser, staleRewind, secondUser, checkpointResult];
+		expect(runtime.takeReport(messages)).toBeUndefined();
+
+		const freshRewind = toolResultMessage("call_rewind_new", "rewind", "rewind requested", {
+			report: "post-resume report",
+			rewound: true,
+		});
+		expect(runtime.takeReport([...messages, freshRewind])).toBe("post-resume report");
+	});
+
+	it("clamps a negative checkpointMessageCount to zero when recovering a report", () => {
+		const runtime = new CheckpointRuntime();
+		runtime.begin({
+			checkpointEntryId: "entry_ckpt_clamped",
+			startedAt: "2026-01-01T00:00:00.000Z",
+			checkpointMessageCount: -3,
+		});
+		const rewind = toolResultMessage("call_rewind", "rewind", "rewind requested", {
+			report: "clamped report",
+			rewound: true,
+		});
+		expect(runtime.takeReport([rewind])).toBe("clamped report");
 	});
 });
