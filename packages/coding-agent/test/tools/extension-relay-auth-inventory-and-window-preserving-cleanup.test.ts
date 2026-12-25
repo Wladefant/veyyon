@@ -181,10 +181,11 @@ class LiveFakeExtension implements Closable {
 		let result: unknown = {};
 		if (message.method === "chrome.tabs.create") {
 			const id = this.#nextTabId++;
+			const createProps = message.params[0] as { url?: string } | undefined;
 			const created: SimulatedTab = {
 				id,
 				windowId: this.#defaultWindowId,
-				url: "about:blank",
+				url: typeof createProps?.url === "string" && createProps.url.length > 0 ? createProps.url : "about:blank",
 				title: "",
 			};
 			this.liveTabs.set(id, created);
@@ -432,6 +433,7 @@ describe("all-route transport-bound lane authentication on ExtensionRelay", () =
 		// Lane A itself can still close its own tab via Page.close (and window 1 retains operator tab 900).
 		const pageCloseReply = await laneA.send("Page.close", {}, laneASessionId);
 		expect(pageCloseReply.error).toBeUndefined();
+		await until(() => ext.removedTabIds().length >= 1, "chrome.tabs.remove for tab 100");
 		expect(ext.removedTabIds()).toEqual([100]);
 	});
 
@@ -458,6 +460,7 @@ describe("all-route transport-bound lane authentication on ExtensionRelay", () =
 		const closeWithGrant = await laneA.send("Target.closeTarget", { targetId, approvalGrantId: grant.grantId });
 		expect(closeWithGrant.error).toBeUndefined();
 		expect(closeWithGrant.result?.success).toBe(true);
+		await until(() => ext.removedTabIds().length >= 1, "chrome.tabs.remove for approved tab 100");
 		expect(ext.removedTabIds()).toEqual([100]);
 	});
 
@@ -493,6 +496,7 @@ describe("exact single-use generation-bound approval grants", () => {
 		// Valid single-use grant closes exact approved untracked operator tab 901, leaving 900 and 902 open.
 		const closed = await relay.closeApprovedTab(wrongLaneGrant.grantId, "lane-A");
 		expect(closed.outcome).toBe("closed");
+		await until(() => ext.removedTabIds().length >= 1, "chrome.tabs.remove for approved tab 901");
 		expect(ext.removedTabIds()).toEqual([901]);
 		// Replaying the consumed grant is rejected.
 		await expect(relay.closeApprovedTab(wrongLaneGrant.grantId, "lane-A")).rejects.toThrow("already been used");
@@ -537,15 +541,25 @@ describe("tabs.query, onAttached, onDetached, onUpdated, onReplaced, inventory c
 		await relay.createTabForLane("lane-A", "about:blank"); // tab 100, window 1
 
 		ext.moveLiveTab(100, 4);
+		const updatedUrl = "https://docs.example.com/customer/SYNTH_SECRET_PATH?code=SYNTH_CODE#SYNTH_HASH";
+		const updatedTitle = "SYNTH_TITLE";
+		const liveTab = ext.liveTabs.get(100);
+		if (liveTab) {
+			liveTab.url = updatedUrl;
+			liveTab.title = updatedTitle;
+		}
 		ext.emit("chrome.tabs.onUpdated", [
 			100,
 			{
-				url: "https://docs.example.com/customer/SYNTH_SECRET_PATH?code=SYNTH_CODE#SYNTH_HASH",
-				title: "SYNTH_TITLE",
+				url: updatedUrl,
+				title: updatedTitle,
 			},
 			{ id: 100, windowId: 4 },
 		]);
-		await until(() => relay.getTrackedTabs()[0]?.windowId === 4, "onAttached window update");
+		await until(
+			() => relay.getTrackedTabs()[0]?.windowId === 4 && relay.getTrackedTabs()[0]?.url === updatedUrl,
+			"onAttached and onUpdated metadata update",
+		);
 
 		const caps = relay.getCapabilities();
 		expect(caps.eventsObserved.onAttached).toBe(true);
@@ -740,6 +754,7 @@ describe("window preservation, simultaneous closes, external conflicts, and boun
 		const retry = await relay.cleanupLaneTabs("lane-A");
 		expect(retry.completed).toBe(true);
 		expect(retry.closedCount).toBe(1);
+		await until(() => ext.removedTabIds().length >= 1, "chrome.tabs.remove for retried tab 100");
 		expect(ext.removedTabIds()).toEqual([100]);
 		const repeat = await relay.cleanupLaneTabs("lane-A");
 		expect(repeat.entries).toEqual([]);
@@ -1046,6 +1061,7 @@ describe("review regressions: disconnect serialization, conservative query error
 		const inv2 = await queryExtensionTabInventory("session-anchor");
 		expect(inv2.tabs.find(row => row.tabId === 901)?.windowId).toBe(2);
 		expect(await releaseTabsForOwner("session-anchor", { approvedTabIds: [901] })).toBe(1);
+		await until(() => ext.removedTabIds().length >= 1, "chrome.tabs.remove for anchored tab 901");
 		expect(ext.removedTabIds()).toEqual([901]);
 		expect(ext.liveTabs.has(950)).toBe(true);
 
@@ -1058,6 +1074,7 @@ describe("review regressions: disconnect serialization, conservative query error
 		expect(
 			await releaseTabsForOwner("session-anchor", { approvedTabIds: [902], approvedTabWindowIds: { 902: 1 } }),
 		).toBe(1);
+		await until(() => ext.removedTabIds().length >= 2, "chrome.tabs.remove for anchored tab 902");
 		expect(ext.removedTabIds()).toEqual([901, 902]);
 		expect(ext.liveTabs.has(900)).toBe(true);
 	});

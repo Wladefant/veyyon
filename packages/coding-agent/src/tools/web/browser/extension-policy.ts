@@ -198,10 +198,15 @@ export function redactTabInventoryUrl(value: string): string {
 	} catch {
 		return "[URL omitted]";
 	}
-	if (url.protocol === "http:" || url.protocol === "https:" || url.protocol === "chrome-extension:") {
+	if (url.protocol === "http:" || url.protocol === "https:") {
 		return url.origin;
 	}
-	if (url.protocol === "chrome:" || url.protocol === "edge:" || url.protocol === "brave:") {
+	if (
+		url.protocol === "chrome-extension:" ||
+		url.protocol === "chrome:" ||
+		url.protocol === "edge:" ||
+		url.protocol === "brave:"
+	) {
 		return url.host ? `${url.protocol}//${url.host}` : `${url.protocol}//[redacted]`;
 	}
 	if (url.protocol === "blob:") {
