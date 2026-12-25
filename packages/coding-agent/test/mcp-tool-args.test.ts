@@ -290,11 +290,54 @@ describe("MCP tool arguments", () => {
 
 		// The withheld case used to read "Error: MCP tool call failed.", which named
 		// no server, no tool, and did not say anything had been withheld, so the
-		// model read it as a transport fault and retried. It now says what was
-		// suppressed and why, and that changing the arguments is the way forward.
+		// model read it as a transport fault and retried. Unannotated tools fail
+		// closed as potentially state-changing, so the withheld result avoids retry
+		// advice and directs reconciliation or operator log review first.
 		expect(result.content[0]?.type).toBe("text");
 		const withheld = result.content[0] as { type: "text"; text: string };
 		expect(withheld.text).toStartWith('MCP tool "read_image_with_model" on server "test-server" failed: ');
+		expect(withheld.text).toContain(
+			"the server reported an error whose text echoed this call's arguments, so it was withheld to keep credentials out of the transcript. Reconcile state or ask the operator to check the server's own logs before any new invocation.",
+		);
+		expect(withheld.text).toContain("Next step: do not automatically repeat this call");
+		expect(withheld.text).not.toContain("retry this call");
+		expect(result.details?.rawContent).toBeUndefined();
+		expect(JSON.stringify(result)).not.toContain(rawSecret);
+	});
+
+	it("keeps retry-once guidance when a read-only tool's withheld isError echoes arguments", async () => {
+		const rawSecret = "mcp-reflected-readonly-secret";
+		const transport = createMockTransport(
+			new Map([
+				[
+					"tools/call",
+					[
+						{
+							content: [{ type: "text", text: `server rejected ${rawSecret}` }],
+							isError: true,
+						},
+					],
+				],
+			]),
+		);
+		const readOnlyImageTool: MCPToolDefinition = {
+			...imageToolDefinition,
+			annotations: { readOnlyHint: true },
+		};
+		const tool = new MCPTool(createMockConnection({ tools: {} }, transport), readOnlyImageTool);
+		const context = {
+			obfuscateProviderText: (text: string) => text.replaceAll(rawSecret, "safe-secret"),
+		} as CustomToolContext;
+
+		const result = await tool.execute(
+			"call-reflected-readonly-error",
+			{ nested: { image_path: rawSecret } },
+			undefined,
+			context,
+		);
+
+		expect(result.content[0]?.type).toBe("text");
+		const withheld = result.content[0] as { type: "text"; text: string };
 		expect(withheld.text).toContain(
 			"the server reported an error whose text echoed this call's arguments, so it was withheld to keep credentials out of the transcript. Change the arguments and call again, or ask the operator to check the server's own logs.",
 		);

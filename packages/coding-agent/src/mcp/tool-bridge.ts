@@ -249,6 +249,20 @@ function containsRawToolArgument(text: string, value: unknown, seen: WeakSet<obj
 }
 
 /**
+ * Whether an MCP tool definition declares itself read-only without also
+ * claiming destructive behavior.
+ *
+ * Fail closed: tools without annotations, with `readOnlyHint !== true`, or with
+ * contradictory `destructiveHint: true` are treated as potentially
+ * state-changing. `idempotentHint` is intentionally ignored here because MCP
+ * annotations are untrusted hints rather than an enforceable idempotency
+ * contract.
+ */
+function isReadOnlyMCPTool(tool: MCPToolDefinition): boolean {
+	return tool.annotations?.readOnlyHint === true && tool.annotations.destructiveHint !== true;
+}
+
+/**
  * The MODEL is the first reader of every message below, and that decides the wording.
  *
  * A failing MCP tool used to hand the model `MCP error: Transport not connected`.
@@ -257,19 +271,29 @@ function containsRawToolArgument(text: string, value: unknown, seen: WeakSet<obj
  * behaviours: call the same tool again with the same arguments, or abandon the
  * task. Both cost eval score directly, and the retry loop costs turns as well.
  *
- * So the model's action is stated explicitly: a retry budget of one, and an
- * escalation with the facts to escalate. The operator-facing fix (`/mcp
- * reconnect`, a `timeout` in the config, a `reauth`) is already inside `detail`,
- * put there by the layer that knows it: see `transports/transport-failure.ts`
- * and `transports/http-failure.ts`. This layer adds only what it alone knows:
- * who is reading.
+ * For read-only tools and pre-dispatch failures (where no `tools/call` was sent),
+ * the model gets a retry budget of one and escalation guidance. For potentially
+ * state-changing tools after `tools/call` was dispatched, even an explicit
+ * `isError` or protocol error does not prove the server rolled back a remote
+ * side effect, so the next step tells the model not to repeat the call
+ * automatically and to reconcile via a read-only check or ask the operator first.
+ *
+ * The operator-facing fix (`/mcp reconnect`, a `timeout` in the config, a
+ * `reauth`) is already inside `detail`, put there by the layer that knows it:
+ * see `transports/transport-failure.ts` and `transports/http-failure.ts`. This
+ * layer adds only what it alone knows: who is reading and whether the call may
+ * already have mutated remote state.
  */
-const MODEL_NEXT_STEP =
+const MODEL_NEXT_STEP_RETRY_ONCE =
 	"Next step: retry this call at most once. A transport, auth or configuration failure returns the same error on every attempt, so a retry loop costs turns and changes nothing. If a second attempt fails, stop calling this tool and tell the operator what failed, which server it was on, and the fix named above.";
 
+const MODEL_NEXT_STEP_STATE_CHANGING =
+	"Next step: do not automatically repeat this call, because the server may have already applied a state change before reporting the error. Reconcile through a read-only status or receipt check, or ask the operator before any new invocation, and tell the operator what failed, which server it was on, and any fix named above.";
+
 /** `serverName` and `mcpToolName` come from config and the tool schema, never from the caller's arguments, so naming them cannot leak one. */
-function mcpToolFailureText(serverName: string, mcpToolName: string, detail: string): string {
-	return `MCP tool "${mcpToolName}" on server "${serverName}" failed: ${detail}\n${MODEL_NEXT_STEP}`;
+function mcpToolFailureText(serverName: string, mcpToolName: string, detail: string, canAdviseRetry: boolean): string {
+	const nextStep = canAdviseRetry ? MODEL_NEXT_STEP_RETRY_ONCE : MODEL_NEXT_STEP_STATE_CHANGING;
+	return `MCP tool "${mcpToolName}" on server "${serverName}" failed: ${detail}\n${nextStep}`;
 }
 
 /**
@@ -281,10 +305,12 @@ function mcpToolFailureText(serverName: string, mcpToolName: string, detail: str
  * "MCP request failed.", which told the model neither what happened nor that
  * anything had been withheld, so it read as a transport failure and got retried.
  */
-function safeMCPErrorMessage(error: unknown, rawParams: unknown): string {
+function safeMCPErrorMessage(error: unknown, rawParams: unknown, canAdviseRetry: boolean): string {
 	const message = errorMessage(error);
 	if (!containsRawToolArgument(message, rawParams)) return message;
-	return "the server's error message echoed this call's arguments back, so it was withheld to keep credentials out of the transcript. Change the arguments and call again, or ask the operator to check the server's own logs for the real error.";
+	return canAdviseRetry
+		? "the server's error message echoed this call's arguments back, so it was withheld to keep credentials out of the transcript. Change the arguments and call again, or ask the operator to check the server's own logs for the real error."
+		: "the server's error message echoed this call's arguments back, so it was withheld to keep credentials out of the transcript. Reconcile state or ask the operator to check the server's own logs before any new invocation.";
 }
 
 /**
@@ -322,14 +348,12 @@ function buildResult(
 		provider: source?.provider,
 		providerName: source?.providerName,
 	};
+	const canAdviseRetry = isReadOnlyMCPTool(call.tool);
+	const withheldMessage = canAdviseRetry
+		? "the server reported an error whose text echoed this call's arguments, so it was withheld to keep credentials out of the transcript. Change the arguments and call again, or ask the operator to check the server's own logs."
+		: "the server reported an error whose text echoed this call's arguments, so it was withheld to keep credentials out of the transcript. Reconcile state or ask the operator to check the server's own logs before any new invocation.";
 	const contentText = result.isError
-		? mcpToolFailureText(
-				serverName,
-				mcpToolName,
-				leaksRawArgs
-					? "the server reported an error whose text echoed this call's arguments, so it was withheld to keep credentials out of the transcript. Change the arguments and call again, or ask the operator to check the server's own logs."
-					: text,
-			)
+		? mcpToolFailureText(serverName, mcpToolName, leaksRawArgs ? withheldMessage : text, canAdviseRetry)
 		: text;
 	const toolResult: CustomToolResult<MCPToolDetails> = { content: [{ type: "text", text: contentText }], details };
 	if (result.isError) {
@@ -343,13 +367,15 @@ function buildErrorResult(
 	call: MCPCall,
 	connection: MCPServerConnection | undefined,
 	error: unknown,
+	callAttempted: boolean,
 ): CustomToolResult<MCPToolDetails> {
 	const { serverName } = call;
 	const mcpToolName = call.tool.name;
 	const source = connection?._source ?? call.source;
-	const message = safeMCPErrorMessage(error, call.rawParams);
+	const canAdviseRetry = !callAttempted || isReadOnlyMCPTool(call.tool);
+	const message = safeMCPErrorMessage(error, call.rawParams, canAdviseRetry);
 	return {
-		content: [{ type: "text", text: mcpToolFailureText(serverName, mcpToolName, message) }],
+		content: [{ type: "text", text: mcpToolFailureText(serverName, mcpToolName, message, canAdviseRetry) }],
 		details: {
 			serverName,
 			mcpToolName,
@@ -603,7 +629,6 @@ export class MCPTool extends MCPToolBase {
 		super(connection.name, tool);
 	}
 
-
 	async execute(
 		_toolCallId: string,
 		params: unknown,
@@ -656,10 +681,13 @@ export class MCPTool extends MCPToolBase {
 					});
 				}
 				return buildUnknownOutcomeResult(
-					call.serverName, this.tool.name, call.source?.provider, call.source?.providerName,
+					call.serverName,
+					this.tool.name,
+					call.source?.provider,
+					call.source?.providerName,
 				);
 			}
-			return buildErrorResult(call, attemptedConnection, error);
+			return buildErrorResult(call, attemptedConnection, error, callAttempted);
 		}
 	}
 }
@@ -713,7 +741,7 @@ export class DeferredMCPTool extends MCPToolBase {
 			rethrowIfAborted(error, signal);
 			// Lookup failed before dispatch; recovery permits the first attempt, never a replay.
 			const recovered = this.reconnect ? await reconnectWithAbort(this.reconnect, signal) : null;
-			if (!recovered) return buildErrorResult(call, undefined, error);
+			if (!recovered) return buildErrorResult(call, undefined, error, false);
 			connection = recovered;
 		}
 		let callAttempted = false;
@@ -731,7 +759,7 @@ export class DeferredMCPTool extends MCPToolBase {
 				const source = connection._source ?? call.source;
 				return buildUnknownOutcomeResult(call.serverName, this.tool.name, source?.provider, source?.providerName);
 			}
-			return buildErrorResult(call, connection, error);
+			return buildErrorResult(call, connection, error, callAttempted);
 		}
 	}
 }

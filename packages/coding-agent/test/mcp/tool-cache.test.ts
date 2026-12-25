@@ -76,11 +76,21 @@ describe("MCPToolCache validation", () => {
 	it("rejects an entry written under a different cache version", async () => {
 		const config: MCPServerConfig = { type: "http", url: "https://x" };
 		await cache.set("srv", config, TOOLS);
-		storage.entries.set(
-			storage.lastKey as string,
-			JSON.stringify({ version: 999, configHash: "whatever", tools: [] }),
-		);
+		storage.entries.set(storage.lastKey as string, JSON.stringify({ version: 1, configHash: "whatever", tools: [] }));
 		expect(await cache.get("srv", config)).toBeNull();
+	});
+
+	it("preserves tool annotations across cache round-trip", async () => {
+		const config: MCPServerConfig = { type: "http", url: "https://x" };
+		const annotated: MCPToolDefinition[] = [
+			{
+				name: "search",
+				inputSchema: { type: "object", properties: { q: {} } },
+				annotations: { readOnlyHint: true, destructiveHint: false },
+			},
+		];
+		await cache.set("srv", config, annotated);
+		expect(await cache.get("srv", config)).toEqual(annotated);
 	});
 });
 
