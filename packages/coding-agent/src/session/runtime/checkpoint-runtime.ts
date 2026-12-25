@@ -102,8 +102,8 @@ export class CheckpointRuntime {
 
 	/**
 	 * The report to rewind the open checkpoint with, taken: the one a `rewind` result reported, else
-	 * the latest successful `rewind` result in `messages`. `undefined` when no checkpoint is open or
-	 * no report reached it.
+	 * the latest successful `rewind` result in `messages` at or after the open checkpoint's
+	 * `checkpointMessageCount`. `undefined` when no checkpoint is open or no report reached it.
 	 */
 	takeReport(messages: readonly AgentMessage[]): string | undefined {
 		if (!this.#state) return undefined;
@@ -112,7 +112,8 @@ export class CheckpointRuntime {
 			this.#pendingReport = undefined;
 			return pending;
 		}
-		for (let index = messages.length - 1; index >= 0; index--) {
+		const minIndex = Math.max(0, this.#state.checkpointMessageCount);
+		for (let index = messages.length - 1; index >= minIndex; index--) {
 			const message = messages[index];
 			if (message?.role !== "toolResult" || message.toolName !== TOOL.rewind || message.isError) continue;
 			const report = rewindReportOf(message.details, message.content);
