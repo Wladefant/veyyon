@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Report per-tool watchdog deadlines on `AgentToolContext` and cancel stalled OpenAI Codex stream creation when it misses the first-event deadline ([#1415](https://github.com/Wladefant/veyyon/pull/1415)).
+
 ## [1.12.7] - 2026-12-04
 
 ### Added

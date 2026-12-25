@@ -2280,10 +2280,10 @@ async function openChildSession(ctx: ChildSessionContext): Promise<OpenedChildSe
 			marks.sessionOpenedAt = performance.now();
 			ctx.setupPhase = "create-session";
 			options.onStartupPhase?.(ctx.setupPhase);
-			const { session } = await createSubagentSession(
-				options.parentSessionId,
-				buildSessionOptions(sessionManager, ctx.settings),
-			);
+			const { session } = await createSubagentSession(options.parentSessionId, {
+				...buildSessionOptions(sessionManager, ctx.settings),
+				holdIrcUntilFirstPrompt: true,
+			});
 			return session;
 		},
 		options.beforeChildStart !== undefined,

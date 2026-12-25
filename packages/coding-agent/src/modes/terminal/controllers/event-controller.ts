@@ -194,6 +194,7 @@ export class EventController {
 			message_end: e => this.#handleMessageEnd(e),
 			tool_execution_start: e => this.#cards.toolExecutionStarted(e),
 			tool_execution_update: e => this.#cards.toolExecutionUpdated(e),
+			tool_execution_watchdog: async () => {},
 			tool_execution_end: e => this.#cards.toolExecutionEnded(e),
 			auto_compaction_start: e => this.#recovery.compactionStarted(e),
 			auto_compaction_end: e => this.#recovery.compactionEnded(e),

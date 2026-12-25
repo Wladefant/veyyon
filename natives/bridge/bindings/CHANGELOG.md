@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Add `ShellRunOptions.watchdogId` and `Shell.hasLiveRunProcess(watchdogId)` to report whether an active shell run owns a live pinned foreground process ([#1415](https://github.com/Wladefant/veyyon/pull/1415)).
+
 ## [1.12.4] - 2026-11-28
 
 ### Fixed

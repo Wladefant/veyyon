@@ -144,6 +144,7 @@ const MOUNT_RISK = {
 	thinking_level_changed: "inert",
 	todo_auto_clear: "inert",
 	todo_reminder: "inert",
+	tool_execution_watchdog: "inert",
 	ttsr_triggered: "inert",
 } satisfies Record<AgentSessionEvent["type"], "can-mount" | "inert">;
 

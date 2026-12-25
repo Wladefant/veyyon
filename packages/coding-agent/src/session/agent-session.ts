@@ -870,6 +870,7 @@ export class AgentSession {
 	readonly #yields = new YieldTracker();
 	#ircContinuations: IrcContinuationOutbox | undefined;
 	#ircActivePhase: string | undefined;
+	#holdIrcUntilFirstPrompt: boolean;
 	#ircWakeSettled: Promise<void> | undefined;
 	#ircReplayPending: Promise<void> | undefined;
 	#attemptedOutboxReplayIds = new Set<string>();
@@ -1315,6 +1316,7 @@ export class AgentSession {
 		this.sessionManager = config.sessionManager;
 		this.settings = config.settings;
 		this.#config = config;
+		this.#holdIrcUntilFirstPrompt = config.holdIrcUntilFirstPrompt === true;
 		// Power assertions are taken per turn; nothing acquired here.
 		this.#inFlight = new TurnsInFlight(this.settings);
 		this.#events = new SessionEvents(config.extensionRunner, { promptInFlight: () => this.#inFlight.active });
@@ -4379,6 +4381,7 @@ export class AgentSession {
 			this.#context.beginPrompt(messages);
 			try {
 				await this.#promptAgentWithIdleRetry(messages, agentPromptOptions, generation, () => {
+					this.#holdIrcUntilFirstPrompt = false;
 					queued?.settle();
 					options?.prepended?.settle();
 				});
@@ -5551,9 +5554,12 @@ export class AgentSession {
 		// session cannot produce a real reply turn in time — either mid-turn with
 		// async execution disabled (no step boundary until the sender's own batch
 		// ends), or idle in plan mode (autonomous wake turns are suppressed).
+		// During the startup hold, the first prompt receives the frame without an auto-reply.
 		const planModeIdle = !this.isStreaming && this.#planMode.enabled;
 		const autoReply =
-			(opts?.expectsReply ?? false) && ((this.isStreaming && !this.settings.get("async.enabled")) || planModeIdle);
+			!this.#holdIrcUntilFirstPrompt &&
+			(opts?.expectsReply ?? false) &&
+			((this.isStreaming && !this.settings.get("async.enabled")) || planModeIdle);
 		const registry = AgentRegistry.global();
 		const identity = registry.actorContext(msg.to);
 		const senderIdentity = registry.actorContext(msg.from);
@@ -5568,7 +5574,7 @@ export class AgentSession {
 		const relation = registry.relationTo(msg.to, msg.from);
 		if (
 			!msg.completion &&
-			relation === "parent" &&
+			(relation === "parent" || this.#holdIrcUntilFirstPrompt) &&
 			this.sessionManager
 				.getEntries()
 				.some(
@@ -5645,7 +5651,7 @@ export class AgentSession {
 			await this.sessionManager.ensureOnDisk();
 			await this.sessionManager.sync();
 			void this.#events.send({ type: "irc_message", message: record });
-			if (this.isStreaming || this.#planMode.enabled) {
+			if (this.#holdIrcUntilFirstPrompt || this.isStreaming || this.#planMode.enabled) {
 				this.#irc.inbox.queueInterrupt(record);
 				return "injected";
 			}
@@ -5653,6 +5659,14 @@ export class AgentSession {
 			return "woken";
 		}
 		void this.#events.send({ type: "irc_message", message: record });
+		if (this.#holdIrcUntilFirstPrompt) {
+			// Setup and prompt admission can both yield before the agent takes the task.
+			// Persist the verified frame as context instead of starting a competing turn.
+			this.#appendCustomMessageToContext(record);
+			await this.sessionManager.ensureOnDisk();
+			await this.sessionManager.sync();
+			return "injected";
+		}
 		if (this.isStreaming) {
 			if (relation === "parent") {
 				if (!this.#ircContinuations) {

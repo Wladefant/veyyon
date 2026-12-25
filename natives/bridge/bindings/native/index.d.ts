@@ -175,6 +175,8 @@ export declare class Shell {
    * timed out.
    */
   run(options: ShellRunOptions, onChunk?: ((error: Error | null, chunk: string) => void) | undefined | null): Promise<ShellRunResult>
+  /** Whether this active call still owns a live, pinned foreground child. */
+  hasLiveRunProcess(watchdogId: number): boolean
   /**
    * Abort all running commands for this shell session.
    *
@@ -1067,7 +1069,6 @@ export interface HtmlToMarkdownOptions {
  */
 export declare function installConsoleCtrlHandler(path: string): ConsoleCtrlInstallResult
 
-
 /**
  * Invalidate the walker scan cache.
  *
@@ -1710,6 +1711,8 @@ export interface ShellRunOptions {
    * `cpu.max` bounds the whole command tree. Unset means uncapped.
    */
   cpuBudgetId?: string
+  /** Call identity for the read-only liveness probe. */
+  watchdogId?: number
 }
 
 /** Result of running a shell command. */
@@ -1745,7 +1748,6 @@ export interface ShellRunResult {
   /** Shell working directory after command completion. */
   workingDir?: string
 }
-
 
 /**
  * Skim the session file open at descriptor `fd` from byte `start`, reading it
