@@ -29,7 +29,7 @@ import type { Api, Message, Model, ToolChoice } from "@veyyon/ai";
 import { getLatestCompactionEntry } from "@veyyon/kernel/session/session-context";
 import type { SessionEntry } from "@veyyon/kernel/session/session-entries";
 import { mayContinueAtSettle, type SettleContinuationState } from "@veyyon/kernel/session/settle-continuation";
-import { getStringProperty, logger, prompt } from "@veyyon/utils";
+import { getStringProperty, isRecord, logger, prompt } from "@veyyon/utils";
 import { turnControlPrompts } from "../../prompts/turn-control/rows";
 import { clonePhases, getLatestTodoPhasesFromEntries, type TodoPhase } from "../../tools/agent/todo";
 import { TOOL } from "../../tools/core/builtin-names";
@@ -124,6 +124,83 @@ export interface TodoRuntimeHost {
 	promptGeneration(): number;
 }
 
+interface PendingDecisionCheck {
+	ready?: string[];
+}
+
+/**
+ * Only the latest tool batch's pending status check and/or explicit board
+ * readiness assessment count. A later unrelated tool, user instruction, error,
+ * or answered decision invalidates the assessment, including on replay.
+ */
+function pendingDecisionCheck(messages: readonly AgentMessage[]): PendingDecisionCheck | undefined {
+	const batchResults: Array<Extract<AgentMessage, { role: "toolResult" }>> = [];
+	let sawToolResults = false;
+	let toolCallAssistant: Extract<AgentMessage, { role: "assistant" }> | undefined;
+
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const message = messages[i];
+		if (!message) continue;
+		if (message.role === "user" || message.role === "developer") {
+			if (!sawToolResults) return undefined;
+			break;
+		}
+		if (message.role === "toolResult") {
+			sawToolResults = true;
+			batchResults.push(message);
+			continue;
+		}
+		if (sawToolResults) {
+			if (message.role === "assistant") {
+				toolCallAssistant = message;
+			}
+			break;
+		}
+	}
+
+	if (batchResults.length === 0) return undefined;
+
+	let ready: string[] | undefined;
+	let sawPendingGet = false;
+
+	for (const result of batchResults) {
+		if (result.isError || !isRecord(result.details)) return undefined;
+		const details = result.details;
+		if (result.toolName === TOOL.todo && details.op === "view") {
+			if (details.ready !== undefined) {
+				if (!Array.isArray(details.ready) || !details.ready.every(item => typeof item === "string")) {
+					return undefined;
+				}
+				if (ready === undefined) ready = details.ready;
+			}
+			continue;
+		}
+		if (
+			result.toolName === "telegram_question" &&
+			details.status === "pending" &&
+			getStringProperty(details, "decision_id")?.trim()
+		) {
+			if (!toolCallAssistant) return undefined;
+			const isGetCall = toolCallAssistant.content.some(
+				block =>
+					block.type === "toolCall" &&
+					block.id === result.toolCallId &&
+					block.name === "telegram_question" &&
+					isRecord(block.arguments) &&
+					block.arguments.action === "get",
+			);
+			if (!isGetCall) return undefined;
+			sawPendingGet = true;
+			continue;
+		}
+		return undefined;
+	}
+
+	if (ready !== undefined) return { ready };
+	if (sawPendingGet) return {};
+	return undefined;
+}
+
 export class TodoRuntime {
 	readonly #host: TodoRuntimeHost;
 	/** True once any successful `todo` call landed — opens the prewalk
@@ -138,7 +215,7 @@ export class TodoRuntime {
 	 */
 	#awaitingProgress = false;
 	/** Fingerprint of the last rendered incomplete state; unchanged retries omit the list. */
-	#lastFingerprint: string | undefined = undefined;
+	#lastFingerprint: { board: string; scope: "board" | "reconcile" | "ready" } | undefined = undefined;
 	/**
 	 * Error text of the most recent `todo` result that failed, cleared by the
 	 * next one that succeeds. While it is set the board write never landed, so
@@ -505,7 +582,19 @@ export class TodoRuntime {
 		}
 
 		const fingerprint = todoReminderFingerprint(incomplete);
-		if (fingerprint === this.#lastFingerprint) {
+		const decision = pendingDecisionCheck(this.#host.agent.state.messages);
+		const ready = decision?.ready;
+		if (decision && !ready && incomplete.length === 1) return false;
+		const eligible = ready ? incomplete.filter(item => ready.includes(item.content)) : incomplete;
+		if (!eligible.length) return false;
+		const scope = ready ? "ready" : decision ? "reconcile" : "board";
+		const previous = this.#lastFingerprint;
+		// For an unchanged board only a more specific assessment can advance the
+		// reminder. Polling, repeating a view, or returning to ordinary work cannot.
+		if (
+			fingerprint === previous?.board &&
+			(scope === "board" || previous.scope === "ready" || previous.scope === scope)
+		) {
 			this.#awaitingProgress = true;
 			logger.debug("Todo completion: unchanged todo state already reminded; staying silent", {
 				incomplete: incomplete.length,
@@ -526,18 +615,26 @@ export class TodoRuntime {
 		// back for the rest of the session.
 		const compactionBoundary = getLatestCompactionEntry(this.#host.sessionStore.getBranch())?.id ?? null;
 		const echoFullList = this.#echoCompactionId !== compactionBoundary;
-		const reminder = renderTodoContinuationReminder({
-			items: incomplete,
-			attempt: this.#reminderCount,
-			maxAttempts: remindersMax,
-			echoFullList,
-		});
+		const reminder =
+			decision && !decision.ready
+				? prompt.render(turnControlPrompts["turn-control/mid-run-todo-nudge"].text, {
+						decisionCheck: true,
+						toolRefs: this.#host.eagerPreludeContext().toolRefs,
+						incompleteCount: incomplete.length,
+						plural: incomplete.length !== 1,
+					})
+				: renderTodoContinuationReminder({
+						items: eligible,
+						attempt: this.#reminderCount,
+						maxAttempts: remindersMax,
+						echoFullList,
+					});
 		// Spent only when a list actually goes out, so a suppressed reminder
 		// leaves the allowance intact.
-		if (echoFullList) this.#echoCompactionId = compactionBoundary;
+		if (echoFullList && !decision) this.#echoCompactionId = compactionBoundary;
 		// Reserve before awaiting event subscribers so overlapping agent_end events
 		// cannot both emit the same reminder.
-		this.#lastFingerprint = fingerprint;
+		this.#lastFingerprint = { board: fingerprint, scope };
 		this.#awaitingProgress = true;
 
 		logger.debug("Todo completion: sending reminder", {
@@ -548,7 +645,7 @@ export class TodoRuntime {
 		// Emit event for UI to render notification
 		await this.#host.emitSessionEvent({
 			type: "todo_reminder",
-			todos: incomplete.map(({ content, status }) => ({ content, status })),
+			todos: eligible.map(({ content, status }) => ({ content, status })),
 			attempt: this.#reminderCount,
 			maxAttempts: remindersMax,
 		});
@@ -621,6 +718,7 @@ export class TodoRuntime {
 
 		const { toolRefs } = this.#host.eagerPreludeContext();
 		const reminder = prompt.render(turnControlPrompts["turn-control/mid-run-todo-nudge"].text, {
+			decisionCheck: false,
 			toolRefs,
 			incompleteCount: incomplete.length,
 			plural: incomplete.length !== 1,

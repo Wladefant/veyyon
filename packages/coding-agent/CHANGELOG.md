@@ -10,6 +10,7 @@
 ### Fixed
 
 - Stop reporting an approval prompt nobody answered as "denied by user", and take the prompt down when its turn stops ([Refs superboard#7713](https://github.com/Wladefant/superboard/issues/7713)).
+- Recheck independent work after a pending Telegram decision read instead of stopping on an unchanged todo list ([Refs #1433](https://github.com/Wladefant/veyyon/issues/1433)).
 - Allow one provider overflow recovery while routine auto-compaction is paused ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).
 - Identify the task request-budget warning as an automated Veyyon notice ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).
 - Fail native Antigravity turns with no usable reply and report the ACP outcome without printing private protocol details ([Refs #1429](https://github.com/Wladefant/veyyon/issues/1429)).

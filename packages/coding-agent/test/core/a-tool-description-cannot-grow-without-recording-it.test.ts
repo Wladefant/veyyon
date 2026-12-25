@@ -91,8 +91,8 @@ const RECORDED_TOKENS: Record<string, number> = {
 	"tools/ssh": 236,
 	"tools/task": 1071,
 	"tools/task-summary": 151,
-	// 500 -> 505: the `pending` op row and the concurrent in-progress rule the todo tool gained.
-	"tools/todo": 505,
+	// 505 -> 565: ready parameter on view and pending-decision continuation rules (Refs #1433).
+	"tools/todo": 565,
 	"tools/vibe-kill": 78,
 	"tools/vibe-list": 77,
 	"tools/vibe-send": 184,
@@ -105,7 +105,7 @@ const RECORDED_TOKENS: Record<string, number> = {
 };
 
 /** The sum the recorded table claims, so the total is in the diff of any trim. */
-const RECORDED_TOTAL = 22538;
+const RECORDED_TOTAL = 22598;
 
 const measured = new Map<string, number>([
 	...Object.entries(toolsPrompts).map(([id, entry]) => [id, estimateTokensFromText(entry.text)] as const),

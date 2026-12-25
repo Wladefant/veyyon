@@ -173,6 +173,8 @@ export interface TodoToolDetails {
 	op?: TodoOperation;
 	phases: TodoPhase[];
 	storage: "session" | "memory";
+	/** Open tasks independently ready at a decision check. Absence means not assessed. */
+	ready?: string[];
 	completedTasks?: TodoCompletionTransition[];
 	/** Canonical tasks entering in_progress in this write, retained for transcript replay. */
 	startedTasks?: TodoCompletionTransition[];
@@ -264,10 +266,20 @@ const todoSchema = toolSchema("todo", () =>
 		// and both enforce non-empty with op-specific errors. A stray `items: []` on
 		// an op that ignores it (e.g. `view`) must not be a hard schema rejection.
 		"items?": type("string").describe("task content").array().describe("tasks to append"),
+		"ready?": type("string")
+			.array()
+			.describe("view: independently ready open tasks after a decision check, [] if none"),
 		"todos?": TodoWriteEntry.value.array().describe("compatibility whole-board write; prefer op"),
 		"merge?": type("boolean").describe("compatibility: false replaces the board, true or omitted merges by content"),
 	})
 		.narrow((params, ctx) => {
+			if (params.ready !== undefined && (params.op !== "view" || params.todos !== undefined)) {
+				return ctx.reject({
+					expected: 'op: "view" without todos when ready is provided',
+					actual: params.todos !== undefined ? "todos with ready" : (params.op ?? "no op"),
+					path: ["ready"],
+				});
+			}
 			if (params.op !== undefined || params.todos !== undefined) return true;
 			return ctx.reject({
 				expected: 'an "op" naming the operation: init, start, done, rm, drop, append, view or pending',
@@ -1383,6 +1395,15 @@ export class TodoTool implements AgentTool<typeof todoSchema.value, TodoToolDeta
 		} = readOnly
 			? { phases: previousPhases, errors: [] as string[], notes: [] as string[] }
 			: applyParams(clonePhases(previousPhases), normalized);
+		if (params.ready !== undefined) {
+			if (!readOnly) errors.push("Only view accepts a readiness assessment.");
+			for (const content of params.ready) {
+				const match = matchTaskByContent(updated, content);
+				if (match.kind !== "hit" || match.task.content !== content || isTerminalTodoStatus(match.task.status)) {
+					errors.push(`Not an open task: ${content}`);
+				}
+			}
+		}
 		// A batch with any error is discarded wholesale: persisting a
 		// half-applied batch makes the natural retry hit "already exists" for
 		// the ops that did land. State and rendered summary stay at previous.
@@ -1392,6 +1413,7 @@ export class TodoTool implements AgentTool<typeof todoSchema.value, TodoToolDeta
 		if (!readOnly && !failed) this.session.setTodoPhases?.(updated);
 		const storage = this.session.getSessionFile() ? "session" : "memory";
 		const details: TodoToolDetails = { op: normalized.op, phases: effective, storage };
+		if (!failed && params.ready !== undefined) details.ready = [...new Set(params.ready)];
 		if (completedTasks.length > 0) details.completedTasks = completedTasks;
 		const startedTasks = readOnly || failed ? [] : getStatusTransitions(previousPhases, updated, "in_progress");
 		if (startedTasks.length > 0) details.startedTasks = startedTasks;
