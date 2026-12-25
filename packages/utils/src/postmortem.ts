@@ -34,35 +34,210 @@ export enum Reason {
 
 type CleanupCallback = (reason: Reason, canWait: boolean) => Promise<void> | void;
 
-// Internal list of active cleanup callbacks (in registration order)
-const callbackList: CleanupCallback[] = [];
+/** Controls when a registered cleanup callback participates in cleanup passes. */
+export interface CleanupRegistrationOptions {
+	/**
+	 * Run only on a real exit, never during a manual keep-alive cleanup.
+	 * The registration remains armed when a keep-alive pass skips it.
+	 */
+	exitOnly?: boolean;
+	/**
+	 * How long a pass waits for this callback, when that is longer than the
+	 * default 10 s cleanup deadline. It extends the pass only while the callback
+	 * is still pending: one that settles early ends its hold at once.
+	 */
+	deadlineMs?: number;
+	/**
+	 * With `deadlineMs`: a line printed to stderr, with the remaining wait
+	 * appended, if exit is still waiting on this callback once every other
+	 * callback has finished (a terminal owner has then released the screen), or
+	 * at the default 10 s deadline when another callback is still running.
+	 * Nothing is printed when the callback finishes first.
+	 */
+	waitMessage?: string;
+}
+
+interface CleanupRegistration {
+	id: string;
+	callback: CleanupCallback;
+	exitOnly: boolean;
+	deadlineMs: number | undefined;
+	waitMessage: string | undefined;
+	done: boolean;
+}
+
+interface CleanupPassDeadline {
+	extend(pending: Promise<unknown>, deadlineMs: number, waitMessage?: string): void;
+}
+
+// Active cleanup callbacks in registration order. Each callback runs at most once;
+// exit-only callbacks remain armed when a keep-alive cleanup pass skips them.
+const callbackList: CleanupRegistration[] = [];
 // Tracks cleanup run state (to prevent recursion/reentry issues)
 let cleanupStage: "idle" | "running" | "complete" = "idle";
+let cleanupPass = 0;
+let activeCleanupReason: Reason | undefined;
+let activeCleanupKeepAlive = false;
+let activeCleanupPromise: Promise<void> | undefined;
 let activeDrain: { pending: Promise<void>[] } | undefined;
+let activePassDeadline: CleanupPassDeadline | undefined;
 const CLEANUP_DEADLINE_MS = 10_000;
+
+function removeRegistration(registration: CleanupRegistration): void {
+	const index = callbackList.indexOf(registration);
+	if (index >= 0) {
+		callbackList.splice(index, 1);
+	}
+}
+
+function invokeCleanup(
+	registration: CleanupRegistration,
+	reason: Reason,
+	canWait: boolean,
+	keepAlive: boolean,
+): Promise<void> | void {
+	if (registration.done) return;
+	if (registration.exitOnly && keepAlive) return;
+	registration.done = true;
+	removeRegistration(registration);
+	try {
+		return registration.callback(reason, canWait);
+	} catch (e) {
+		const err = toError(e);
+		logger.error("Cleanup callback failed", { err, id: registration.id, stack: err.stack });
+	}
+}
 
 /**
  * Internal: runs all registered cleanup callbacks for the given reason.
- * Ensures each callback is invoked at most once. Handles errors and prevents reentrancy.
+ * Ensures each callback is invoked at most once, handles errors, and prevents
+ * reentrancy.
+ *
+ * `keepAlive` marks a manual cleanup that keeps the process running (see
+ * {@link cleanup}). Such a pass returns the stage to `idle`; exit-only callbacks
+ * skip keep-alive passes without consuming their registration so the eventual
+ * real exit still runs them. An exit-driven pass instead settles to `complete`
+ * and stays there.
  *
  * Returns a Promise that settles after all cleanups complete or error out.
  */
-function runCleanup(reason: Reason, canWait = true): Promise<void> {
+function runCleanup(reason: Reason, canWait = true, keepAlive = false): Promise<void> {
 	switch (cleanupStage) {
 		case "idle":
 			cleanupStage = "running";
 			break;
 		case "running":
-			return Promise.resolve();
+			if (!keepAlive && activeCleanupKeepAlive && activeCleanupPromise) {
+				return activeCleanupPromise.then(() => runCleanup(reason, canWait, false));
+			}
+			return activeCleanupPromise ?? Promise.resolve();
 		case "complete":
 			return Promise.resolve();
 	}
 
+	const pass = ++cleanupPass;
+	activeCleanupReason = reason;
+	activeCleanupKeepAlive = keepAlive;
 	const drain: { pending: Promise<void>[] } = { pending: [] };
 	if (canWait) activeDrain = drain;
-	for (const callback of callbackList.toReversed()) {
-		drain.pending.push(Promise.try(() => callback(reason, canWait)));
+
+	const deadline = Promise.withResolvers<void>();
+	const deadlineTimers = new Set<NodeJS.Timeout>();
+	let baseDeadlineElapsed = false;
+	let openExtensions = 0;
+	let passDone = false;
+
+	const scheduleTimer = (fn: () => void, ms: number): NodeJS.Timeout => {
+		const timer = setTimeout(() => {
+			deadlineTimers.delete(timer);
+			fn();
+		}, ms);
+		timer.unref();
+		deadlineTimers.add(timer);
+		return timer;
+	};
+
+	const settle = (): void => {
+		if (activeDrain === drain) activeDrain = undefined;
+		if (activePassDeadline === passDeadline) activePassDeadline = undefined;
+		if (cleanupPass !== pass) return;
+		cleanupStage = keepAlive ? "idle" : "complete";
+		if (keepAlive) {
+			activeCleanupReason = undefined;
+			activeCleanupKeepAlive = false;
+		}
+	};
+
+	const expireIfDue = (): void => {
+		if (passDone || !baseDeadlineElapsed || openExtensions > 0) return;
+		passDone = true;
+		logger.error("Cleanup deadline exceeded; proceeding with exit", { reason });
+		settle();
+		deadline.resolve();
+	};
+
+	const announced: { message: string; until: number; open: () => boolean }[] = [];
+	let othersSettled = false;
+	const announce = (): void => {
+		if (passDone || !othersSettled) return;
+		for (const hold of announced.splice(0)) {
+			if (!hold.open()) continue;
+			const seconds = Math.max(1, Math.ceil((hold.until - Date.now()) / 1000));
+			try {
+				process.stderr.write(`${hold.message} (up to ${seconds} s)…\n`);
+			} catch {}
+		}
+	};
+
+	const passDeadline: CleanupPassDeadline = {
+		extend(pending, deadlineMs, waitMessage) {
+			if (passDone || !canWait || deadlineMs <= 0) return;
+			openExtensions++;
+			let open = true;
+			let holdTimer: NodeJS.Timeout | undefined;
+			const close = (): void => {
+				if (!open) return;
+				open = false;
+				if (holdTimer !== undefined) {
+					clearTimeout(holdTimer);
+					deadlineTimers.delete(holdTimer);
+					holdTimer = undefined;
+				}
+				openExtensions--;
+				// Check on a later macrotask: when this was the last pending callback,
+				// cleanupSettled completes first and no deadline is reported.
+				scheduleTimer(expireIfDue, 0);
+			};
+
+			holdTimer = scheduleTimer(close, deadlineMs);
+			void pending.then(close, close);
+			if (waitMessage !== undefined) {
+				announced.push({ message: waitMessage, until: Date.now() + deadlineMs, open: () => open });
+				if (othersSettled) scheduleTimer(announce, 0);
+			}
+		},
+	};
+	if (canWait) activePassDeadline = passDeadline;
+
+	const snapshot = callbackList.toReversed();
+	const otherPromises: Promise<void>[] = [];
+	for (const registration of snapshot) {
+		const pending = Promise.try(() => {
+			const result = invokeCleanup(registration, reason, canWait, keepAlive);
+			if (result && registration.deadlineMs !== undefined) {
+				passDeadline.extend(result, registration.deadlineMs, registration.waitMessage);
+			}
+			return result;
+		});
+		drain.pending.push(pending);
+		if (registration.deadlineMs === undefined) {
+			otherPromises.push(pending);
+		}
 	}
+	void Promise.allSettled(otherPromises).then(() => {
+		othersSettled = true;
+		scheduleTimer(announce, 0);
+	});
 
 	const cleanupSettled = (async () => {
 		while (drain.pending.length > 0) {
@@ -75,20 +250,25 @@ function runCleanup(reason: Reason, canWait = true): Promise<void> {
 				}
 			}
 		}
-		cleanupStage = "complete";
-		activeDrain = undefined;
+		passDone = true;
+		settle();
 	})();
-	const deadline = Promise.withResolvers<void>();
-	const deadlineTimer = setTimeout(() => {
-		logger.error("Cleanup deadline exceeded; proceeding with exit", { reason });
-		cleanupStage = "complete";
-		activeDrain = undefined;
-		deadline.resolve();
+	scheduleTimer(() => {
+		baseDeadlineElapsed = true;
+		othersSettled = true;
+		announce();
+		expireIfDue();
 	}, CLEANUP_DEADLINE_MS);
-	deadlineTimer.unref();
-	return Promise.race([cleanupSettled, deadline.promise]).finally(() => {
-		clearTimeout(deadlineTimer);
+	const passPromise = Promise.race([cleanupSettled, deadline.promise]).finally(() => {
+		passDone = true;
+		for (const timer of deadlineTimers) {
+			clearTimeout(timer);
+		}
+		deadlineTimers.clear();
+		if (activeCleanupPromise === passPromise) activeCleanupPromise = undefined;
 	});
+	activeCleanupPromise = passPromise;
+	return passPromise;
 }
 
 // Register signal and error event handlers to trigger cleanup before exit.
@@ -408,52 +588,77 @@ if (isMainThread) {
 /**
  * Register a process cleanup callback, to be run on shutdown, signal, or fatal error.
  *
- * Returns a function that can unregister the callback. Late registrations run immediately and
- * join any active waitable cleanup.
+ * Each callback runs at most once. Set `exitOnly` for callbacks that should be
+ * skipped by keep-alive {@link cleanup} passes and remain armed for a real exit.
+ *
+ * Returns a function that permanently unregisters the callback. Late registrations
+ * run immediately and join any active waitable cleanup (and extend its deadline
+ * when `deadlineMs` is set).
  */
-export function register(id: string, callback: CleanupCallback): () => void {
-	let done = false;
-	const exec: CleanupCallback = (reason, canWait) => {
-		if (done) return;
-		done = true;
-		try {
-			return callback(reason, canWait);
-		} catch (e) {
-			const err = toError(e);
-			logger.error("Cleanup callback failed", { err, id, stack: err.stack });
-		}
+export function register(id: string, callback: CleanupCallback, options: CleanupRegistrationOptions = {}): () => void {
+	const registration: CleanupRegistration = {
+		id,
+		callback,
+		exitOnly: options.exitOnly ?? false,
+		deadlineMs: options.deadlineMs,
+		waitMessage: options.waitMessage,
+		done: false,
 	};
 
-	const cancel = () => {
-		const index = callbackList.indexOf(exec);
-		if (index >= 0) {
-			callbackList.splice(index, 1);
-		}
-		done = true;
+	const cancel = (): void => {
+		registration.done = true;
+		removeRegistration(registration);
 	};
 
-	if (cleanupStage !== "idle") {
+	const invokeLate = (reason: Reason, canWait: boolean, keepAlive: boolean): void => {
 		const drain = activeDrain;
-		logger.debug("Cleanup already started; running late callback once", { id });
-		const pending = Promise.try(() => exec(Reason.MANUAL, drain !== undefined)).catch(error => {
+		const passDeadline = activePassDeadline;
+		const pending = Promise.try(() => {
+			const result = invokeCleanup(registration, reason, canWait, keepAlive);
+			if (result && registration.deadlineMs !== undefined) {
+				passDeadline?.extend(result, registration.deadlineMs, registration.waitMessage);
+			}
+			return result;
+		}).catch(error => {
 			const err = toError(error);
 			logger.error("Cleanup callback failed", { err, id, stack: err.stack });
 		});
 		drain?.pending.push(pending);
+	};
+
+	if (cleanupStage === "idle") {
+		callbackList.push(registration);
 		return cancel;
 	}
 
-	// Register callback as "armed" (active).
-	callbackList.push(exec);
+	const reason = activeCleanupReason ?? Reason.MANUAL;
+	const canWait = activeDrain !== undefined;
+
+	if (cleanupStage === "running" && activeCleanupKeepAlive) {
+		// The current keep-alive pass already snapshotted its callbacks. Exit-only
+		// callbacks stay armed for a later real exit; normal callbacks join now.
+		if (registration.exitOnly) {
+			callbackList.push(registration);
+		} else {
+			invokeLate(reason, canWait, true);
+		}
+		return cancel;
+	}
+
+	// A real exit is running or complete. There is no later pass to arm for, so
+	// invoke every late registration now, including exit-only callbacks.
+	logger.debug("Cleanup already started; running late callback once", { id });
+	invokeLate(reason, canWait, false);
 	return cancel;
 }
 
 /**
- * Runs all cleanup callbacks without exiting.
+ * Runs all non-exit-only cleanup callbacks without exiting, then re-arms the
+ * system so resources opened afterwards are still cleaned at the eventual real exit.
  * Use this in workers or when you need to clean up but continue execution.
  */
 export function cleanup(): Promise<void> {
-	return runCleanup(Reason.MANUAL);
+	return runCleanup(Reason.MANUAL, true, true);
 }
 
 /** Controls how manual process shutdown handles terminal output. */

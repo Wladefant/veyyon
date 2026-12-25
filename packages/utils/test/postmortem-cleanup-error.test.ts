@@ -192,4 +192,69 @@ describe("postmortem expected cleanup errors", () => {
 		expect(result.stdout).toContain("cleanup deadline released");
 		expect(result.stderr).not.toContain("cleanup stayed pending after the deadline");
 	});
+
+	it("skips exitOnly callbacks during keep-alive cleanup and runs them on real exit", async () => {
+		const result = await runPostmortemProbe(`
+			import { postmortem } from "${postmortemModuleUrl}";
+
+			let normalCalls = 0;
+			let exitOnlyCalls = 0;
+			postmortem.register("normal", () => {
+				normalCalls++;
+				console.log("normal", normalCalls);
+			});
+			postmortem.register("exit-only", () => {
+				exitOnlyCalls++;
+				console.log("exit-only", exitOnlyCalls);
+			}, { exitOnly: true });
+
+			await postmortem.cleanup();
+			console.log("after-keep-alive", normalCalls, exitOnlyCalls);
+			await postmortem.quit(0, { drainStdout: false });
+		`);
+
+		expect(result.exitCode).toBe(0);
+		expect(
+			result.stdout
+				.trim()
+				.split("\n")
+				.map(line => line.trim()),
+		).toEqual(["normal 1", "after-keep-alive 1 0", "exit-only 1"]);
+	});
+
+	it("extends a cleanup pass up to deadlineMs while a callback is still pending and settles early when done", async () => {
+		const result = await runPostmortemProbe(`
+			import { vi } from "bun:test";
+			import { postmortem } from "${postmortemModuleUrl}";
+
+			vi.useFakeTimers();
+			const finish = Promise.withResolvers<void>();
+			postmortem.register("long-teardown", () => finish.promise, {
+				deadlineMs: 120_000,
+				waitMessage: "Finishing isolated task cleanup",
+			});
+
+			let settled = false;
+			const pass = postmortem.cleanup().then(() => {
+				settled = true;
+			});
+			await Promise.resolve();
+
+			vi.advanceTimersByTime(10_000);
+			await Promise.resolve();
+			if (settled) {
+				console.error("cleanup ended at the 10s default instead of honoring deadlineMs");
+				process.exit(2);
+			}
+
+			finish.resolve();
+			vi.advanceTimersByTime(1);
+			await pass;
+			console.log("extended cleanup settled early");
+		`);
+
+		expect(result.exitCode).toBe(0);
+		expect(result.stdout).toContain("extended cleanup settled early");
+		expect(result.stderr).toContain("Finishing isolated task cleanup");
+	});
 });

@@ -23,7 +23,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { setTimeout } from "node:timers/promises";
 import * as natives from "@veyyon/natives";
-import { errorMessage, logger, prompt } from "@veyyon/utils";
+import { errorMessage, logger, postmortem, prompt } from "@veyyon/utils";
 import { toolsPrompts } from "../prompts/tools/rows";
 import type { ToolSession } from "../tools";
 import * as git from "../utils/git";
@@ -376,6 +376,31 @@ function renderIsolationError(context: IsolationErrorContext): string {
 	return prompt.render(toolsPrompts["tools/isolation-error"].text, context);
 }
 
+const ISOLATION_TEARDOWN_DEADLINE_MS = 120_000;
+
+/**
+ * Keep signal-driven process exit alive while an isolated task finishes
+ * capturing its output and tearing down its sandbox, unregistering as soon as
+ * normal teardown settles.
+ */
+async function runWithExitTeardown<T>(agentId: string, work: () => Promise<T>): Promise<T> {
+	const { promise: settled, resolve: markSettled } = Promise.withResolvers<void>();
+	// Session teardown has only a short grace period. Once the subprocess has
+	// stopped, let a signal exit wait for the final capture and backend stop
+	// rather than abandoning a large sandbox or its results.
+	const unregister = postmortem.register(`isolation-release:${agentId}`, () => settled, {
+		exitOnly: true,
+		deadlineMs: ISOLATION_TEARDOWN_DEADLINE_MS,
+		waitMessage: "Finishing isolated task cleanup",
+	});
+	try {
+		return await work();
+	} finally {
+		unregister();
+		markSettled();
+	}
+}
+
 /**
  * Run a spawned agent inside an isolation worktree and capture its changes.
  *
@@ -397,8 +422,10 @@ function renderIsolationError(context: IsolationErrorContext): string {
 export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<SingleResult> {
 	let handle: IsolationHandle | undefined;
 	let retainWorkspace = false;
+	let taskBaseline: WorktreeBaseline;
+	let result: SingleResult;
 	try {
-		const taskBaseline = structuredClone(opts.context.baseline);
+		taskBaseline = structuredClone(opts.context.baseline);
 		handle = await ensureIsolation(opts.context.repoRoot, opts.agentId, opts.preferredBackend);
 		const isolationDir = handle.mergedDir;
 		// An explicit mode the host cannot honour runs on the next backend and
@@ -425,22 +452,103 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 			preloadedNamedExtensionPaths: undefined,
 			preloadedCustomToolPaths: undefined,
 		});
-		const result: SingleResult = isolationFallback ? { ...subprocessResult, isolationFallback } : subprocessResult;
-		if (opts.mergeMode === "branch" && result.exitCode === 0) {
-			let commitResult: CommitToBranchResult | null = null;
-			try {
-				commitResult = await commitToBranch(
-					isolationDir,
-					taskBaseline,
-					opts.agentId,
-					opts.description,
-					opts.buildCommitMessage?.(),
-				);
-			} catch (mergeErr) {
-				const baseSha = taskBaseline.root.headCommit;
-				const branchName = `${TASK_BRANCH_PREFIX}${opts.agentId}`;
-				const rescueBranch = await rescueTaskBranch(opts.context.repoRoot, branchName, baseSha);
-				const msg = errorMessage(mergeErr);
+		result = isolationFallback ? { ...subprocessResult, isolationFallback } : subprocessResult;
+	} catch (err) {
+		if (handle) {
+			const activeHandle = handle;
+			await runWithExitTeardown(opts.agentId, () => cleanupIsolation(activeHandle));
+		}
+		return { ...opts.buildFailureResult(err), isolated: true };
+	}
+
+	const activeHandle = handle;
+	const isolationDir = activeHandle.mergedDir;
+	return await runWithExitTeardown(opts.agentId, async () => {
+		try {
+			if (opts.mergeMode === "branch" && result.exitCode === 0) {
+				let commitResult: CommitToBranchResult | null = null;
+				try {
+					commitResult = await commitToBranch(
+						isolationDir,
+						taskBaseline,
+						opts.agentId,
+						opts.description,
+						opts.buildCommitMessage?.(),
+					);
+				} catch (mergeErr) {
+					const baseSha = taskBaseline.root.headCommit;
+					const branchName = `${TASK_BRANCH_PREFIX}${opts.agentId}`;
+					const rescueBranch = await rescueTaskBranch(opts.context.repoRoot, branchName, baseSha);
+					const msg = errorMessage(mergeErr);
+					try {
+						const patchResult = await writeIsolationPatch(
+							isolationDir,
+							taskBaseline,
+							opts.artifactsDir,
+							opts.agentId,
+						);
+						return {
+							...result,
+							...patchResult,
+							error: renderIsolationError({
+								kind: "merge-failed",
+								message: msg,
+								rescueBranch,
+							}),
+							isolated: true,
+						};
+					} catch (patchErr) {
+						retainWorkspace = true;
+						const patchMsg = errorMessage(patchErr);
+						const retained = await retainIsolationWorkspace(isolationDir, activeHandle.backend);
+						return {
+							...result,
+							error: renderIsolationError({
+								kind: "merge-failed",
+								message: msg,
+								captureError: patchMsg,
+								rescueBranch,
+								retainedDir: retained.dir,
+								sidecarMissing: !retained.sidecarOk,
+							}),
+							isolated: true,
+						};
+					}
+				}
+				try {
+					const nestedPatchPaths = await persistNestedPatches(
+						opts.artifactsDir,
+						opts.agentId,
+						commitResult?.nestedPatches ?? [],
+					);
+					return {
+						...result,
+						branchName: commitResult?.branchName,
+						branchBaseSha: commitResult?.baseSha,
+						nestedPatches: commitResult?.nestedPatches,
+						nestedPatchPaths,
+						isolated: true,
+					};
+				} catch (persistErr) {
+					retainWorkspace = true;
+					const persistMsg = errorMessage(persistErr);
+					const retained = await retainIsolationWorkspace(isolationDir, activeHandle.backend);
+					return {
+						...result,
+						branchName: commitResult?.branchName,
+						branchBaseSha: commitResult?.baseSha,
+						nestedPatches: commitResult?.nestedPatches,
+						error: renderIsolationError({
+							kind: "nested-capture-failed",
+							message: persistMsg,
+							retainedDir: retained.dir,
+							sidecarMissing: !retained.sidecarOk,
+						}),
+						isolated: true,
+					};
+				}
+			}
+			if (result.exitCode === 0) {
 				try {
 					const patchResult = await writeIsolationPatch(
 						isolationDir,
@@ -451,24 +559,17 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 					return {
 						...result,
 						...patchResult,
-						error: renderIsolationError({
-							kind: "merge-failed",
-							message: msg,
-							rescueBranch,
-						}),
 						isolated: true,
 					};
 				} catch (patchErr) {
 					retainWorkspace = true;
-					const patchMsg = errorMessage(patchErr);
-					const retained = await retainIsolationWorkspace(isolationDir, handle.backend);
+					const msg = errorMessage(patchErr);
+					const retained = await retainIsolationWorkspace(isolationDir, activeHandle.backend);
 					return {
 						...result,
 						error: renderIsolationError({
-							kind: "merge-failed",
+							kind: "patch-capture-failed",
 							message: msg,
-							captureError: patchMsg,
-							rescueBranch,
 							retainedDir: retained.dir,
 							sidecarMissing: !retained.sidecarOk,
 						}),
@@ -476,71 +577,15 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 					};
 				}
 			}
-			try {
-				const nestedPatchPaths = await persistNestedPatches(
-					opts.artifactsDir,
-					opts.agentId,
-					commitResult?.nestedPatches ?? [],
-				);
-				return {
-					...result,
-					branchName: commitResult?.branchName,
-					branchBaseSha: commitResult?.baseSha,
-					nestedPatches: commitResult?.nestedPatches,
-					nestedPatchPaths,
-					isolated: true,
-				};
-			} catch (persistErr) {
-				retainWorkspace = true;
-				const persistMsg = errorMessage(persistErr);
-				const retained = await retainIsolationWorkspace(isolationDir, handle.backend);
-				return {
-					...result,
-					branchName: commitResult?.branchName,
-					branchBaseSha: commitResult?.baseSha,
-					nestedPatches: commitResult?.nestedPatches,
-					error: renderIsolationError({
-						kind: "nested-capture-failed",
-						message: persistMsg,
-						retainedDir: retained.dir,
-						sidecarMissing: !retained.sidecarOk,
-					}),
-					isolated: true,
-				};
+			return { ...result, isolated: true };
+		} catch (err) {
+			return { ...opts.buildFailureResult(err), isolated: true };
+		} finally {
+			if (!retainWorkspace) {
+				await cleanupIsolation(activeHandle);
 			}
 		}
-		if (result.exitCode === 0) {
-			try {
-				const patchResult = await writeIsolationPatch(isolationDir, taskBaseline, opts.artifactsDir, opts.agentId);
-				return {
-					...result,
-					...patchResult,
-					isolated: true,
-				};
-			} catch (patchErr) {
-				retainWorkspace = true;
-				const msg = errorMessage(patchErr);
-				const retained = await retainIsolationWorkspace(isolationDir, handle.backend);
-				return {
-					...result,
-					error: renderIsolationError({
-						kind: "patch-capture-failed",
-						message: msg,
-						retainedDir: retained.dir,
-						sidecarMissing: !retained.sidecarOk,
-					}),
-					isolated: true,
-				};
-			}
-		}
-		return { ...result, isolated: true };
-	} catch (err) {
-		return { ...opts.buildFailureResult(err), isolated: true };
-	} finally {
-		if (handle && !retainWorkspace) {
-			await cleanupIsolation(handle);
-		}
-	}
+	});
 }
 
 export interface IsolationMergeOptions {
