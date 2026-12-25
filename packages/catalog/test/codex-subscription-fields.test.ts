@@ -23,17 +23,43 @@ describe("Codex subscription fields", () => {
 		expect(resolveCodexMaxContextWindow("gpt-6-astra", undefined)).toBe(922_000);
 		expect(resolveCodexMaxContextWindow("gpt-6-astra", 872_000)).toBe(922_000);
 		expect(resolveCodexMaxContextWindow("gpt-6-astra", 1_000_000)).toBe(1_000_000);
+		expect(resolveCodexMaxContextWindow("gpt-6.1-sol", undefined)).toBe(922_000);
+		expect(resolveCodexMaxContextWindow("gpt-6.2-astra", undefined)).toBe(872_000);
+		expect(resolveCodexMaxContextWindow("gpt-6.2-astra", 872_000)).toBe(872_000);
+		expect(resolveCodexMaxContextWindow("gpt-6.2-astra", 1_000_000)).toBe(1_000_000);
+		expect(resolveCodexMaxContextWindow("gpt-6.2-sol", undefined)).toBe(872_000);
+		expect(resolveCodexMaxContextWindow("gpt-6.2-sol-wm", 872_000)).toBe(872_000);
 		expect(resolveCodexMaxContextWindow("gpt-5.5", undefined)).toBeUndefined();
 	});
 
-	it("prices priority at 2.5x for gpt-5.5 and astra and 2x elsewhere, flex at half", () => {
+	it("prices priority at 2.5x for gpt-5.5 and legacy astra and 2x for 6.2 and elsewhere, flex at half", () => {
 		expect(codexServiceTierCost("gpt-5.5")).toEqual({ flex: 0.5, priority: 2.5 });
 		expect(codexServiceTierCost("gpt-6-astra")).toEqual({ flex: 0.5, priority: 2.5 });
+		expect(codexServiceTierCost("gpt-6.2-astra")).toEqual({ flex: 0.5, priority: 2 });
+		expect(codexServiceTierCost("gpt-6.2-sol")).toEqual({ flex: 0.5, priority: 2 });
 		expect(codexServiceTierCost("gpt-5.6-sol")).toEqual({ flex: 0.5, priority: 2 });
 	});
 
-	it("bills subscription GPT-6 cache writes at zero and Daybreak blue at its rate card", () => {
+	it("bills subscription GPT-6 and GPT-6.2 cache writes at zero and Daybreak blue at its rate card", () => {
 		expect(codexCostPatch("gpt-6-sol")?.cacheWrite).toBe(0);
+		expect(codexCostPatch("gpt-6.2-astra")).toEqual({
+			input: 8,
+			output: 40,
+			cacheRead: 0.4,
+			cacheWrite: 0,
+		});
+		expect(codexCostPatch("gpt-6.2-sol")).toEqual({
+			input: 2,
+			output: 10,
+			cacheRead: 0.1,
+			cacheWrite: 0,
+		});
+		expect(codexCostPatch("gpt-6.2-astra-wm")).toEqual({
+			input: 8,
+			output: 40,
+			cacheRead: 0.4,
+			cacheWrite: 0,
+		});
 		expect(codexCostPatch("gpt-daybreak-blue-latest")).toEqual({
 			input: 5,
 			output: 30,

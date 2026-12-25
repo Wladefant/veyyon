@@ -53,7 +53,12 @@ export const INCLUDED_PREDICTION_PLAN = "pro";
  * only on one of these that the backend config does not refuse; a model outside the list predicts
  * nothing rather than risk a turn the beta does not cover, which could draw on purchased credits.
  */
-export const INCLUDED_PREDICTION_MODELS: readonly string[] = ["gpt-6-astra", "gpt-6.1-sol"];
+export const INCLUDED_PREDICTION_MODELS: readonly string[] = [
+	"gpt-6.2-astra",
+	"gpt-6.2-sol",
+	"gpt-6-astra",
+	"gpt-6.1-sol",
+];
 
 /** Provider of the logins and models that answer `chatgpt-pro` predictions. */
 const CODEX_PROVIDER = "openai-codex";

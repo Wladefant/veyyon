@@ -5,6 +5,7 @@
 ### Added
 
 - Expose an `approval_mode` ACP session config option (`ask`, `ask-command`, `auto`, `yolo`) that applies a session-scoped runtime override to `tools.approvalMode` without persisting to disk ([Refs #1439](https://github.com/Wladefant/veyyon/issues/1439)).
+- Include `gpt-6.2-astra` and `gpt-6.2-sol` ahead of `gpt-6-astra` and `gpt-6.1-sol` in `INCLUDED_PREDICTION_MODELS` for ChatGPT Pro composer predictions ([Refs #1167](https://github.com/Wladefant/veyyon/issues/1167)).
 - Run the official Antigravity CLI with a pinned native profile. Veyyon checks for a fresh account receipt and confirms the model before sending a prompt ([Refs #1421](https://github.com/Wladefant/veyyon/issues/1421)).
 - Opt in to Antigravity task roles that pin one native profile and model and return a background job result ([Refs #1421](https://github.com/Wladefant/veyyon/issues/1421)).
 

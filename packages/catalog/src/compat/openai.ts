@@ -607,6 +607,8 @@ export function buildOpenAICompat(spec: ModelSpec<"openai-completions">): Resolv
 	return compat;
 }
 
+const CONFIGURATION_UPDATE_MODEL_IDS: ReadonlySet<string> = new Set(["gpt-6-astra", "gpt-6.2-astra", "gpt-6.2-sol"]);
+
 interface OpenAIResponsesSpecLike {
 	id?: string;
 	provider: string;
@@ -722,7 +724,7 @@ export function buildOpenAIResponsesCompat(spec: OpenAIResponsesSpecLike): Resol
 		// store and replay. A compatible gateway opts in with a
 		// `supportsServerCompaction` override.
 		supportsServerCompaction: isOfficialOpenAIEndpoint(spec.provider, baseUrl) || isAzure || isCodexBackend,
-		supportsConfigurationUpdate: bareModelId(id ?? "").toLowerCase() === "gpt-6-astra",
+		supportsConfigurationUpdate: CONFIGURATION_UPDATE_MODEL_IDS.has(bareModelId(id ?? "").toLowerCase()),
 		stripDeepseekSpecialTokens:
 			Boolean(id) && isDeepseekModelIdOrName(id) && (spec.provider === "nvidia" || spec.provider === "deepseek"),
 		streamMarkupHealingPattern: id ? detectStreamMarkupHealingPattern(spec.provider, id, baseUrl) : undefined,
