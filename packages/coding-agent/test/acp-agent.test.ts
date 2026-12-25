@@ -1207,6 +1207,7 @@ describe("ACP agent", () => {
 		};
 		cleanupRoots.push(resolveLocalUrlToPath("local://", localOptions));
 		const planPath = resolveLocalUrlToPath("local://PLAN.md", localOptions);
+		await fsp.mkdir(path.dirname(planPath), { recursive: true });
 		await fsp.writeFile(planPath, "# Words Counter\n\nFile contents.");
 
 		const updatesBefore = harness.updates.length;
