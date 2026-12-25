@@ -332,6 +332,11 @@ export abstract class OAuthCallbackFlow {
 		if (error) {
 			resultState = { ok: false, error: `Authorization failed: ${errorDescription}` };
 		} else if (!code) {
+			if (stateMatches) {
+				return new Response("Missing authorization code. Return to the provider to finish signing in.", {
+					status: 400,
+				});
+			}
 			resultState = { ok: false, error: "Missing authorization code" };
 		} else if (!stateMatches) {
 			resultState = { ok: false, error: "State mismatch - possible CSRF attack" };
