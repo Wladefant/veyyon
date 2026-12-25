@@ -64,7 +64,7 @@ import { loadSlashCommands } from "../../extensibility/slash-commands";
 // The owning module, not the `internal-urls` barrel: the barrel re-exports every protocol
 // handler and reaches hundreds of modules.
 import { listLocalPlanFileUrls } from "../../internal-urls/local-protocol";
-import { MCPManager } from "../../mcp/manager";
+import { type MCPLoadResult, MCPManager } from "../../mcp/manager";
 import { mergeRuntimeMCPConfig, type RuntimeMCPConfig } from "../../mcp/runtime-config";
 import type { McpConnectionStatusEvent } from "../../mcp/startup-events";
 import { isMCPTimeoutEnabled, resolveMCPTimeoutMs } from "../../mcp/timeout";
@@ -2234,6 +2234,31 @@ export class AcpAgent implements Agent {
 		}
 	}
 
+	async #connectMcpServersWithAbort(
+		manager: MCPManager,
+		configs: Record<string, MCPServerConfig>,
+		sources: Record<string, SourceMeta>,
+		onStatus: (event: McpConnectionStatusEvent) => void,
+		startupTimeoutMs: number | undefined,
+	): Promise<MCPLoadResult> {
+		const signal = this.#connection.signal;
+		if (signal.aborted) {
+			throw new Error("ACP connection closed while connecting MCP servers");
+		}
+		const gate = Promise.withResolvers<never>();
+		const onAbort = (): void => {
+			gate.reject(new Error("ACP connection closed while connecting MCP servers"));
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		const connectPromise = manager.connectServers(configs, sources, onStatus, startupTimeoutMs);
+		void connectPromise.catch(() => {});
+		try {
+			return await Promise.race([connectPromise, gate.promise]);
+		} finally {
+			signal.removeEventListener("abort", onAbort);
+		}
+	}
+
 	async #configureMcpServers(
 		record: ManagedSessionRecord,
 		servers: McpServer[],
@@ -2274,11 +2299,21 @@ export class AcpAgent implements Agent {
 				const status = Promise.withResolvers<McpConnectionStatusEvent>();
 				startupStatuses.set(name, { promise: status.promise, resolve: status.resolve });
 			}
-			const result = await manager.connectServers(merged.configs, merged.sources, event => {
-				if (event.type === "connected" || event.type === "failed") {
-					startupStatuses.get(event.serverName)?.resolve(event);
-				}
-			});
+			const startupTimeoutMs = resolveMcpStartupWaitMs(
+				merged.configs,
+				record.session.settings.get("mcp.startupTimeoutMs"),
+			);
+			const result = await this.#connectMcpServersWithAbort(
+				manager,
+				merged.configs,
+				merged.sources,
+				event => {
+					if (event.type === "connected" || event.type === "failed") {
+						startupStatuses.get(event.serverName)?.resolve(event);
+					}
+				},
+				startupTimeoutMs,
+			);
 			if (result.errors.size > 0) {
 				throw new Error(
 					Array.from(result.errors.entries())
@@ -2895,6 +2930,23 @@ function extractReplayContent(content: unknown, errorMessage: string | undefined
 		replay.push({ type: "text", text: errorMessage });
 	}
 	return replay;
+}
+
+function resolveMcpStartupWaitMs(
+	configs: Record<string, MCPServerConfig>,
+	configuredMs: number | undefined,
+): number | undefined {
+	if (configuredMs === undefined || !Number.isFinite(configuredMs) || configuredMs < 0) {
+		return undefined;
+	}
+	let effectiveMs = configuredMs;
+	for (const config of Object.values(configs)) {
+		const serverTimeoutMs = resolveMCPTimeoutMs(config.timeout);
+		if (isMCPTimeoutEnabled(serverTimeoutMs) && serverTimeoutMs < effectiveMs) {
+			effectiveMs = serverTimeoutMs;
+		}
+	}
+	return effectiveMs;
 }
 
 function toNameValueMap(values: Array<{ name: string; value: string }>): { [name: string]: string } {
