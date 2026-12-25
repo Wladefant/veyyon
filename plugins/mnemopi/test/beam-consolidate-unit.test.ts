@@ -347,6 +347,50 @@ describe("beam consolidation free functions", () => {
 		expect(facts.count).toBeGreaterThanOrEqual(4);
 	});
 
+	it("stores version facts only for version-shaped mentions, not plain decimals or IP fragments (Refs #107)", () => {
+		const beam = trackedState();
+		const text =
+			"Pi is 3.14, accuracy is 0.95, score is 12.5, total cost came to 3.9949820000000003 dollars and 12.50 per seat. " +
+			"Range 3.14-3.15 is out. Host 192.168.1.20 is up. " +
+			"Upgraded bun to 1.3.2 and pinned release 2.4 of the SDK, now on v18.18.8 and v2.1. " +
+			"Schema version (3.1), protocol version `5.0`, and runtime version **2.4** ship together. " +
+			"Running version 3.12, ver: 2.0, python 3.12, pkg@1.4, 1.2-rc1, and 1.2+build.7.\n";
+		extractAndStoreFacts(beam, text, 1, "version-source");
+
+		const rows = beam.db
+			.query("SELECT value FROM memoria_facts WHERE fact_type = 'version' ORDER BY id")
+			.all() as Array<{ value: string }>;
+		expect(rows.map(row => row.value)).toEqual([
+			"1.3.2",
+			"2.4",
+			"v18.18.8",
+			"v2.1",
+			"3.1",
+			"5.0",
+			"2.4",
+			"3.12",
+			"2.0",
+			"3.12",
+			"1.4",
+			"1.2-rc1",
+			"1.2+build.7",
+		]);
+	});
+
+	it("returns zero version facts for text containing only plain decimals and dotted runs (Refs #107)", () => {
+		const beam = trackedState();
+		const counts = extractAndStoreFacts(
+			beam,
+			"Values were 3.14, 0.95, and 12.5; server 10.0.0.1 responded in 1.25s; go to 3.14.\n",
+			1,
+			"decimal-only",
+		);
+
+		expect(counts.version).toBe(0);
+		const rows = beam.db.query("SELECT value FROM memoria_facts WHERE fact_type = 'version'").all();
+		expect(rows).toEqual([]);
+	});
+
 	it("skips pattern fact extraction for oversized raw transcripts", () => {
 		const beam = trackedState();
 		const line = "progress boot done 615014ms downloading gapps its@66% priv-app files done 221MB version 1.2.3\n";
