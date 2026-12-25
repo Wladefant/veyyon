@@ -544,12 +544,11 @@ class CloudCodeAssistResponseDecoder {
 	 * healer's trailing text is flushed with it at the end of the body.
 	 */
 	#heldSignature: string | undefined;
-	#sawLeak = false;
 	#reportedModel: string | undefined;
 	sawFinishReason = false;
 	/** The response id, committed as the next request's `last_execution_id` on success. */
 	responseId: string | undefined;
-	/** Whether the body carried anything to deliver: content, or a dropped planning leak. */
+	/** Whether the body carried meaningful content to deliver. */
 	receivedContent = false;
 
 	constructor(
@@ -601,14 +600,13 @@ class CloudCodeAssistResponseDecoder {
 	finish(): void {
 		if (this.#held) {
 			const held = consumePlanningBuffer(this.#held, this.toolNames, true);
-			if (held.kind === "leak") this.#sawLeak = true;
 			if (held.kind !== "incomplete") this.#feedVisibleText(held.visibleText, this.#heldSignature);
 			this.#heldSignature = undefined;
 			this.#held = undefined;
 		}
 		this.#emitHealingEvents(this.#healing.flushEvents(), this.#heldSignature);
 		this.#blocks.endBlock();
-		this.receivedContent = hasMeaningfulGoogleContent(this.output) || this.#sawLeak;
+		this.receivedContent = hasMeaningfulGoogleContent(this.output);
 	}
 
 	#applyPart(part: CloudCodeAssistPart): void {
@@ -644,7 +642,6 @@ class CloudCodeAssistResponseDecoder {
 
 		const held = consumePlanningBuffer(this.#held, this.toolNames);
 		if (held.kind === "incomplete") return;
-		if (held.kind === "leak") this.#sawLeak = true;
 		const signature = this.#heldSignature;
 		this.#held = undefined;
 		this.#heldSignature = undefined;
