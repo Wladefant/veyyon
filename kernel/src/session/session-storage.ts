@@ -420,15 +420,38 @@ async function copyRange(
 	from: number,
 	to: number,
 	at: number,
+	expectedDiskSize?: number | null,
 ): Promise<void> {
-	const input = await fs.promises.open(source, "r");
+	let input: fs.promises.FileHandle;
+	try {
+		input = await fs.promises.open(source, "r");
+	} catch (error) {
+		if (expectedDiskSize !== undefined && isEnoent(error)) {
+			throw new SessionWriteConflictError(source, expectedDiskSize, null);
+		}
+		throw error;
+	}
 	try {
 		const { size } = await input.stat();
-		if (size < to) throw keptBytesMissing(size, to);
+		if (size < to) {
+			if (expectedDiskSize !== undefined) {
+				throw new SessionWriteConflictError(source, expectedDiskSize, size);
+			}
+			throw keptBytesMissing(size, to);
+		}
 		const buffer = Buffer.allocUnsafe(Math.min(COPY_CHUNK_BYTES, to - from));
 		for (let position = from; position < to; ) {
 			const { bytesRead } = await input.read(buffer, 0, Math.min(buffer.length, to - position), position);
-			if (bytesRead === 0) throw keptBytesMissing(position, to);
+			if (bytesRead === 0) {
+				if (expectedDiskSize !== undefined) {
+					const actualSize = await input.stat().then(
+						stats => stats.size,
+						() => position,
+					);
+					throw new SessionWriteConflictError(source, expectedDiskSize, actualSize);
+				}
+				throw keptBytesMissing(position, to);
+			}
 			const { bytesWritten } = await target.write(buffer, 0, bytesRead, at + position - from);
 			if (bytesWritten !== bytesRead) throw new Error(`Short write: ${bytesWritten} of ${bytesRead} bytes`);
 			position += bytesRead;
@@ -1314,7 +1337,16 @@ export class FileSessionStorage implements SessionStorage {
 					this.#assertExpectedDiskSize(fpath, strictExpectedDiskSize);
 				}
 				const inPlace = headLength === headBytes;
-				if (inPlace) await fs.promises.copyFile(fpath, tempPath, fs.constants.COPYFILE_FICLONE);
+				if (inPlace) {
+					try {
+						await fs.promises.copyFile(fpath, tempPath, fs.constants.COPYFILE_FICLONE);
+					} catch (error) {
+						if (options?.expectedDiskSize !== undefined && isEnoent(error)) {
+							throw new SessionWriteConflictError(fpath, options.expectedDiskSize, null);
+						}
+						throw error;
+					}
+				}
 				const handle = await fs.promises.open(tempPath, inPlace ? "r+" : "w");
 				try {
 					if (inPlace) {
@@ -1327,7 +1359,7 @@ export class FileSessionStorage implements SessionStorage {
 						}
 						await handle.truncate(keepBytes);
 					} else {
-						await copyRange(fpath, handle, headBytes, keepBytes, headLength);
+						await copyRange(fpath, handle, headBytes, keepBytes, headLength, options?.expectedDiskSize);
 					}
 					await writeTextAt(handle, tempPath, head, 0);
 					let position = keepBytes - headBytes + headLength;
@@ -1630,11 +1662,17 @@ export class FileSessionStorage implements SessionStorage {
 				try {
 					this.renameSync(backupPath, targetPath);
 				} catch (restoreErr) {
+					const restoreError = toError(restoreErr);
 					logger.warn("Failed to restore backup after expectedDiskSize rejection", {
 						sessionFile: targetPath,
 						backupPath,
-						error: toError(restoreErr).message,
+						error: restoreError.message,
 					});
+					discardTemp(tempPath, targetPath);
+					throw new Error(
+						`Failed to restore session journal after EPERM size conflict (rollback: ${restoreError.message}); original retained at ${backupPath}`,
+						{ cause: restoreErr },
+					);
 				}
 				discardTemp(tempPath, targetPath);
 				throw new SessionWriteConflictError(targetPath, strictExpectedDiskSize, actualSize);

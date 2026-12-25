@@ -109,18 +109,27 @@ class FsCodeError extends Error {
 
 class EpermMutatingFileStorage extends FileSessionStorage {
 	failNextReplace = false;
+	failNextBackupRestore = false;
 	appendBeforeBackupCheck: string | undefined;
+	lastBackupPath: string | undefined;
 
 	override renameSync(source: string, target: string): void {
 		if (this.failNextReplace && path.basename(source).includes(".tmp") && target.endsWith(".jsonl")) {
 			this.failNextReplace = false;
 			throw new FsCodeError("EPERM", `EPERM: operation not permitted, rename '${source}' -> '${target}'`);
 		}
+		if (this.failNextBackupRestore && path.basename(source).includes(".bak") && target.endsWith(".jsonl")) {
+			this.failNextBackupRestore = false;
+			throw new FsCodeError("EACCES", `EACCES: permission denied, rename '${source}' -> '${target}'`);
+		}
 		super.renameSync(source, target);
-		if (this.appendBeforeBackupCheck !== undefined && path.basename(target).includes(".bak")) {
-			const extra = this.appendBeforeBackupCheck;
-			this.appendBeforeBackupCheck = undefined;
-			fs.appendFileSync(target, extra, "utf8");
+		if (path.basename(target).includes(".bak")) {
+			this.lastBackupPath = target;
+			if (this.appendBeforeBackupCheck !== undefined) {
+				const extra = this.appendBeforeBackupCheck;
+				this.appendBeforeBackupCheck = undefined;
+				fs.appendFileSync(target, extra, "utf8");
+			}
 		}
 	}
 }
@@ -336,6 +345,113 @@ describe("session rewrite CAS conflict protection", () => {
 			expect(await fsp.readdir(dir)).toEqual(["session.jsonl"]);
 		});
 
+		it("surfaces a non-conflict rollback error naming backupPath when EPERM CAS restore fails", async () => {
+			const dir = await makeTempDir("veyyon-cas-file-eperm-restore-fail-");
+			const file = path.join(dir, "session.jsonl");
+			const initial = `${JSON.stringify({ type: "session", version: 3, id: "s1" })}\n`;
+			await fsp.writeFile(file, initial, "utf8");
+			const expectedSize = Buffer.byteLength(initial, "utf8");
+			const concurrentTurn = userRecord("concurrent-eperm-restore", "durable stranded turn");
+
+			const storage = new EpermMutatingFileStorage();
+			storage.failNextReplace = true;
+			storage.appendBeforeBackupCheck = concurrentTurn;
+			storage.failNextBackupRestore = true;
+
+			let caught: unknown;
+			try {
+				storage.writeTextSync(file, `${initial}${userRecord("stale-eperm", "stale")}`, {
+					expectedDiskSize: expectedSize,
+				});
+			} catch (error) {
+				caught = error;
+			}
+
+			const backupPath = storage.lastBackupPath;
+			if (!backupPath) throw new Error("Expected EPERM fallback to create a backupPath");
+			expect(caught).toBeInstanceOf(Error);
+			expect(caught).not.toBeInstanceOf(SessionWriteConflictError);
+			if (!(caught instanceof Error)) throw new Error("Expected Error");
+			expect(caught.message).toContain(backupPath);
+			expect(caught.cause).toBeInstanceOf(FsCodeError);
+			if (!(caught.cause instanceof FsCodeError)) throw new Error("Expected FsCodeError cause");
+			expect(caught.cause.code).toBe("EACCES");
+			expect(await fsp.readFile(backupPath, "utf8")).toBe(initial + concurrentTurn);
+			expect(await fsp.readdir(dir)).toEqual([path.basename(backupPath)]);
+		});
+
+		it("rejects rewriteTailAtomic with sourceSnapshot on concurrent truncation and unlink", async () => {
+			const initialHead = `${JSON.stringify({ type: "session", version: 3, id: "s1" })}\n`;
+			const shiftedHead = `${JSON.stringify({ type: "session", version: 3, id: "s1-shifted" })}\n`;
+			const sameLengthHead = `${JSON.stringify({ type: "session", version: 3, id: "s2" })}\n`;
+			const kept = userRecord("m1", "kept turn");
+			const oldTail = userRecord("m2", "old tail");
+			const initial = initialHead + kept + oldTail;
+			const headBytes = Buffer.byteLength(initialHead, "utf8");
+			const keepBytes = Buffer.byteLength(initialHead + kept, "utf8");
+			const expectedSize = Buffer.byteLength(initial, "utf8");
+
+			// Shifted-head concurrent truncation (size < keepBytes)
+			{
+				const dir = await makeTempDir("veyyon-cas-tail-shifted-trunc-");
+				const file = path.join(dir, "session.jsonl");
+				await fsp.writeFile(file, initial, "utf8");
+				const storage = new FileSessionStorage();
+				const sourceSnapshot = storage.snapshotJournal(file);
+				if (!sourceSnapshot) throw new Error("Expected sourceSnapshot");
+
+				const truncatedSize = Math.floor(headBytes / 2);
+				await fsp.truncate(file, truncatedSize);
+
+				let caught: unknown;
+				try {
+					await storage.rewriteTailAtomic(file, headBytes, keepBytes, shiftedHead, userRecord("m2", "new tail"), {
+						sourceSnapshot,
+						expectedDiskSize: expectedSize,
+					});
+				} catch (error) {
+					caught = error;
+				}
+
+				expect(caught).toBeInstanceOf(SessionWriteConflictError);
+				if (!(caught instanceof SessionWriteConflictError)) throw new Error("Expected SessionWriteConflictError");
+				expect(caught.path).toBe(file);
+				expect(caught.expectedDiskSize).toBe(expectedSize);
+				expect(caught.actualDiskSize).toBe(truncatedSize);
+				expect((await fsp.stat(file)).size).toBe(truncatedSize);
+				expect(await fsp.readdir(dir)).toEqual(["session.jsonl"]);
+			}
+
+			// Shifted-head and in-place concurrent unlink (ENOENT before copyRange / copyFile)
+			for (const head of [shiftedHead, sameLengthHead]) {
+				const dir = await makeTempDir("veyyon-cas-tail-unlink-");
+				const file = path.join(dir, "session.jsonl");
+				await fsp.writeFile(file, initial, "utf8");
+				const storage = new FileSessionStorage();
+				const sourceSnapshot = storage.snapshotJournal(file);
+				if (!sourceSnapshot) throw new Error("Expected sourceSnapshot");
+
+				await fsp.unlink(file);
+
+				let caught: unknown;
+				try {
+					await storage.rewriteTailAtomic(file, headBytes, keepBytes, head, userRecord("m2", "new tail"), {
+						sourceSnapshot,
+						expectedDiskSize: expectedSize,
+					});
+				} catch (error) {
+					caught = error;
+				}
+
+				expect(caught).toBeInstanceOf(SessionWriteConflictError);
+				if (!(caught instanceof SessionWriteConflictError)) throw new Error("Expected SessionWriteConflictError");
+				expect(caught.path).toBe(file);
+				expect(caught.expectedDiskSize).toBe(expectedSize);
+				expect(caught.actualDiskSize).toBeNull();
+				expect(await fsp.readdir(dir)).toEqual([]);
+			}
+		});
+
 		it("rejects overwriting an existing file when expectedDiskSize is null and allows matching sizes", async () => {
 			const dir = await makeTempDir("veyyon-cas-file-null-");
 			const file = path.join(dir, "session.jsonl");
@@ -530,6 +646,55 @@ describe("session rewrite CAS conflict protection", () => {
 
 			await clean.close();
 			await first.close();
+		});
+
+		it("clears expectedDiskSize when dropSession removes the active session", async () => {
+			const backend = new InMemoryIndexedBackend();
+			const storage = new IndexedSessionStorage(backend);
+			await storage.initialize();
+
+			const manager = SessionManager.create("/project", "/sessions/drop-cas", storage);
+			await manager.ensureOnDisk();
+			const sessionFile = manager.getSessionFile();
+			if (!sessionFile) throw new Error("Expected session file");
+
+			const beforeDrop = manager.captureState();
+			expect(beforeDrop.expectedDiskSize).toBeGreaterThan(0);
+			expect(beforeDrop.publishedFileState).not.toBeNull();
+
+			// Dropping a different session file leaves the active session's CAS state intact.
+			await manager.dropSession("/sessions/drop-cas/other.jsonl");
+			expect(manager.captureState().expectedDiskSize).toBe(beforeDrop.expectedDiskSize);
+			expect(manager.captureState().publishedFileState).not.toBeNull();
+
+			await manager.dropSession(sessionFile);
+			expect(storage.existsSync(sessionFile)).toBe(false);
+			expect(manager.captureState().expectedDiskSize).toBeNull();
+			expect(manager.captureState().publishedFileState).toBeNull();
+
+			// If another writer creates a file at the dropped path before this manager flushes,
+			// flushSync must compare against null (absent) rather than the pre-drop byte count.
+			const foreignContent = `${JSON.stringify({ type: "session", version: 3, id: "foreign" })}\n`;
+			await storage.writeTextAtomic(sessionFile, foreignContent, { expectedDiskSize: null });
+			manager.restoreState({ ...manager.captureState(), needsRewrite: true });
+			let caught: unknown;
+			try {
+				manager.flushSync();
+			} catch (error) {
+				caught = error;
+			}
+			expect(caught).toBeInstanceOf(SessionWriteConflictError);
+			if (!(caught instanceof SessionWriteConflictError)) throw new Error("Expected SessionWriteConflictError");
+			expect(caught.expectedDiskSize).toBeNull();
+			expect(caught.actualDiskSize).toBe(Buffer.byteLength(foreignContent, "utf8"));
+
+			// When the path stays absent after dropSession, flushSync succeeds without a false conflict.
+			await manager.dropSession(sessionFile);
+			manager.restoreState({ ...manager.captureState(), needsRewrite: true });
+			manager.flushSync();
+			expect(storage.existsSync(sessionFile)).toBe(true);
+
+			await manager.close();
 		});
 	});
 });

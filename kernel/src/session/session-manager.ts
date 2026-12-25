@@ -2822,6 +2822,10 @@ export class SessionManager {
 		} catch (err) {
 			if (!isEnoent(err)) throw err;
 		}
+		if (this.#sessionFile && path.resolve(sessionPath) === path.resolve(this.#sessionFile)) {
+			this.#publishedFileState = null;
+			this.#expectedDiskSize = null;
+		}
 	}
 
 	/** Shared local-vs-explicit-foreign artifact URL scanner for forks and synchronous branches. */
