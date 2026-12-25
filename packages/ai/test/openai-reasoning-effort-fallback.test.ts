@@ -400,6 +400,15 @@ describe("OpenAI reasoning effort fallback retry", () => {
 	});
 });
 
+describe("camelCase reasoningEffort rejections", () => {
+	for (const message of ["Invalid reasoningEffort", "Unsupported reasoningEffort", "reasoningEffort is invalid"]) {
+		it(`selects the nearest allowed effort for "${message}"`, () => {
+			const error = Object.assign(new Error(`${message}. Allowed values: low, high`), { status: 400 });
+			expect(resolveOpenAIReasoningEffortFallback(error, undefined, { reasoning_effort: "xhigh" })).toBe("high");
+		});
+	}
+});
+
 describe("resolveOpenAIReasoningEffortFallback known-effort gate uses own-property semantics", () => {
 	// A recognized invalid-reasoning-effort error: 400 status + a message that
 	// names reasoning_effort and lists the allowed values. This drives the code
