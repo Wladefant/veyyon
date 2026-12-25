@@ -65,13 +65,15 @@ const TOOL_PROMPT_CEILINGS: Record<string, number> = {
 	read: 4900,
 	bash: 3932,
 	todo: 2640,
-	irc: 3450,
+	// 3450 -> 3901: detached child startup/refusal, artifact links, and direct-send cancel guidance.
+	irc: 3901,
 	launch: 3605,
 	task: 2720,
 	debug: 2350,
 	search: 3420,
 	ast_edit: 2120,
-	job: 1700,
+	// 1700 -> 1842: detached child startup-before-IRC-registration guidance.
+	job: 1842,
 	set_cwd: 1690,
 	write: 700,
 	goal: 700,
