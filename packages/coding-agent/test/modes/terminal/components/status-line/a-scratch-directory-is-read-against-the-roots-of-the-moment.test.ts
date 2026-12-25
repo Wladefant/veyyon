@@ -48,6 +48,22 @@ describe("a scratch directory is read against the roots of the moment", () => {
 		expect(classifyProjectDir(project)).toEqual({ scratch: false, relative: null });
 	});
 
+	it("does not treat projects in a temporary home as scratch", () => {
+		const home = path.join(TMP_A, "fake-home");
+		spyOn(os, "tmpdir").mockReturnValue(TMP_A);
+		spyOn(os, "homedir").mockReturnValue(home);
+
+		expect(classifyProjectDir(path.join(home, "Projects", "app"))).toEqual({ scratch: false, relative: null });
+		expect(classifyProjectDir(path.join(home, "tmp", "scratch-app"))).toEqual({
+			scratch: true,
+			relative: "scratch-app",
+		});
+		expect(classifyProjectDir(path.join(TMP_A, "other-scratch"))).toEqual({
+			scratch: true,
+			relative: "other-scratch",
+		});
+	});
+
 	it("answers for the directory asked about, not the one asked before it", () => {
 		spyOn(os, "tmpdir").mockReturnValue(TMP_A);
 		expect(classifyProjectDir(path.join(TMP_A, "first"))).toEqual({ scratch: true, relative: "first" });
