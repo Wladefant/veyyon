@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { buildModel } from "@veyyon/catalog/build";
 import { isOfficialAnthropicApiUrl } from "@veyyon/catalog/compat/anthropic";
+import { buildGoogleCompat } from "@veyyon/catalog/compat/google";
 import { buildOpenAICompat, buildOpenAIResponsesCompat } from "@veyyon/catalog/compat/openai";
 import { writeModelCache } from "@veyyon/catalog/model-cache";
 import { resolveProviderModels } from "@veyyon/catalog/model-manager";
@@ -781,5 +782,46 @@ describe("isOfficialAnthropicApiUrl", () => {
 
 	it("rejects lookalike hostnames", () => {
 		expect(isOfficialAnthropicApiUrl("https://api.anthropic.com.evil.com")).toBe(false);
+	});
+});
+
+describe("buildGoogleCompat", () => {
+	const baseSpec = (
+		api: "google-generative-ai" | "google-gemini-cli" | "google-vertex",
+		compat?: ModelSpec<typeof api>["compat"],
+	): ModelSpec<typeof api> => ({
+		id: "gemini-3.8-flash",
+		name: "Gemini 3.8 Flash",
+		api,
+		provider: "gateway",
+		baseUrl: "https://gateway.example.com",
+		reasoning: true,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_048_576,
+		maxTokens: 65_536,
+		...(compat ? { compat } : {}),
+	});
+
+	it("defaults base64SkipThoughtSignature to false across Google APIs", () => {
+		for (const api of ["google-generative-ai", "google-gemini-cli", "google-vertex"] as const) {
+			const model = buildModel(baseSpec(api));
+			expect(model.compat).toEqual({ base64SkipThoughtSignature: false });
+			expect(model.compatConfig).toBeUndefined();
+		}
+	});
+
+	it("applies base64SkipThoughtSignature override and ignores unknown keys", () => {
+		const compat = buildGoogleCompat(
+			baseSpec("google-generative-ai", {
+				base64SkipThoughtSignature: true,
+				...({ unknownKey: "ignored" } as Record<string, unknown>),
+			}),
+		);
+		expect(compat).toEqual({ base64SkipThoughtSignature: true });
+
+		const model = buildModel(baseSpec("google-gemini-cli", { base64SkipThoughtSignature: true }));
+		expect(model.compat.base64SkipThoughtSignature).toBe(true);
+		expect(model.compatConfig).toEqual({ base64SkipThoughtSignature: true });
 	});
 });

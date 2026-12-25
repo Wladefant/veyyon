@@ -4,6 +4,7 @@
 
 ### Added
 
+- Resolve `GoogleCompat` (`base64SkipThoughtSignature`, default `false`) for Google Gemini APIs in `buildCompat`/`buildModel` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 8a4a370cfc80).
 - Enable `supportsConfigurationUpdate` for `gpt-6.2-astra` and `gpt-6.2-sol` alongside `gpt-6-astra`, and add Codex subscription pricing ($8/$40/$0.40 and $2/$10/$0.10 with zero cache-write cost), 2× priority tier multipliers, and 872K extended-context ceilings for both GPT-6.2 models while retaining legacy IDs ([Refs #1167](https://github.com/Wladefant/veyyon/issues/1167)).
 
 ### Fixed

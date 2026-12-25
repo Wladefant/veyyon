@@ -22,15 +22,16 @@ const SECOND_SIGNATURE = "U0VDT05E";
 const FOREIGN_SIGNATURE = "Rk9SRUlHTg==";
 const LONG_SIGNATURE = "TE9OR19TSUdOQVRVUkU=";
 
-const GEMINI_4_CCA_TARGETS = [
-	"gemini-4-neon-medium",
-	"gemini-4-carbon-medium",
-	"gemini-4-hydrogen-medium",
-] as const;
+const GEMINI_4_CCA_TARGETS = ["gemini-4-neon-medium", "gemini-4-carbon-medium", "gemini-4-hydrogen-medium"] as const;
 
 type GoogleApi = Extract<Api, `google-${string}`>;
 
-function buildGeminiModel(api: GoogleApi, provider: string, id: string): Model<GoogleApi> {
+function buildGeminiModel(
+	api: GoogleApi,
+	provider: string,
+	id: string,
+	compat?: Model<GoogleApi>["compatConfig"],
+): Model<GoogleApi> {
 	return buildModel({
 		id,
 		name: id,
@@ -42,6 +43,7 @@ function buildGeminiModel(api: GoogleApi, provider: string, id: string): Model<G
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 1_048_576,
 		maxTokens: 65536,
+		...(compat ? { compat } : {}),
 	});
 }
 
@@ -51,7 +53,16 @@ function assistantMessage(
 	model: string,
 	content: AssistantMessage["content"],
 ): AssistantMessage {
-	return { role: "assistant", provider, api, model, content, usage: ZERO_USAGE, stopReason: "toolUse", timestamp: 2000 };
+	return {
+		role: "assistant",
+		provider,
+		api,
+		model,
+		content,
+		usage: ZERO_USAGE,
+		stopReason: "toolUse",
+		timestamp: 2000,
+	};
 }
 
 function assistantTurn(api: Api, provider: string, id: string, content: AssistantMessage["content"]): Context {
@@ -216,6 +227,38 @@ describe("Gemini 3 unsigned tool-call signatures (#9638)", () => {
 		expect(geminiCalls).toHaveLength(1);
 		expect(geminiCalls[0]?.thoughtSignature).toBe(VALID_SIGNATURE);
 	});
+
+	it("base64-encodes the sentinel when compat.base64SkipThoughtSignature is enabled", () => {
+		const encodedSentinel = Buffer.from(SENTINEL, "utf8").toString("base64");
+		const defaultModel = buildGeminiModel("google-generative-ai", "gateway", "gemini-3.8-flash");
+		const encodedModel = buildGeminiModel("google-generative-ai", "gateway", "gemini-3.8-flash", {
+			base64SkipThoughtSignature: true,
+		});
+
+		expect(defaultModel.compat.base64SkipThoughtSignature).toBe(false);
+		expect(encodedModel.compat.base64SkipThoughtSignature).toBe(true);
+
+		const unsigned = unsignedFirstCall("google-generative-ai", "gateway", "gemini-3.8-flash");
+		expect(toolCallParts(defaultModel, unsigned)[0]?.thoughtSignature).toBe(SENTINEL);
+		expect(toolCallParts(encodedModel, unsigned)[0]?.thoughtSignature).toBe(encodedSentinel);
+		expect(Buffer.from(encodedSentinel, "base64").toString("utf8")).toBe(SENTINEL);
+
+		const parallelCalls = toolCallParts(
+			encodedModel,
+			parallelToolCalls("google-generative-ai", "gateway", "gemini-3.8-flash"),
+		);
+		expect(parallelCalls[0]?.thoughtSignature).toBe(VALID_SIGNATURE);
+		expect(parallelCalls[1]?.thoughtSignature).toBe(encodedSentinel);
+		expect(parallelCalls[2]?.thoughtSignature).toBe(encodedSentinel);
+
+		const cliEncoded = buildGeminiModel("google-gemini-cli", "google-antigravity", "gemini-3.8-flash", {
+			base64SkipThoughtSignature: true,
+		});
+		const foreignTurn = assistantTurn("openai-completions", "openai-codex", "gpt-6-luna", [
+			{ type: "toolCall", id: "call_1", name: "read", arguments: { path: "src/index.ts" } },
+		]);
+		expect(toolCallParts(cliEncoded, foreignTurn)[0]?.thoughtSignature).toBe(encodedSentinel);
+	});
 });
 
 describe("Gemini 4 Cloud Code Assist tool-call signatures (#1284)", () => {
@@ -259,7 +302,15 @@ describe("Gemini 4 Cloud Code Assist tool-call signatures (#1284)", () => {
 			const contents = convertMessages(target, context);
 			expect(JSON.stringify(contents)).not.toContain(FOREIGN_SIGNATURE);
 			expect(contents.map(c => c.role)).toEqual([
-				"user", "model", "user", "model", "user", "model", "user", "model", "user",
+				"user",
+				"model",
+				"user",
+				"model",
+				"user",
+				"model",
+				"user",
+				"model",
+				"user",
 			]);
 
 			const callSigs = (index: number) =>

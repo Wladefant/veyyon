@@ -6,7 +6,7 @@ import type { FetchImpl, Model } from "@veyyon/ai";
 import { AuthStorage } from "@veyyon/ai/auth-storage";
 import { streamOpenAICompletions } from "@veyyon/ai/providers/openai-completions";
 import { getBundledModels, getBundledProviders } from "@veyyon/catalog/models";
-import type { AnthropicCompat, CursorCompat, DevinCompat, OpenAICompat } from "@veyyon/catalog/types";
+import type { AnthropicCompat, CursorCompat, DevinCompat, GoogleCompat, OpenAICompat } from "@veyyon/catalog/types";
 import { ModelRegistry } from "@veyyon/coding-agent/config/model-registry";
 import { modelsConfigSchemas, type OpenAICompatOverride } from "@veyyon/coding-agent/config/models-config-schema";
 import { removeSyncWithRetries } from "@veyyon/utils";
@@ -77,7 +77,7 @@ describe("every compat key a resolved record accepts is validated at config load
 	it("types the override with exactly the keys of the compat contracts", () => {
 		const exact: Exactly<
 			keyof OpenAICompatOverride,
-			keyof OpenAICompat | keyof AnthropicCompat | keyof DevinCompat | keyof CursorCompat
+			keyof OpenAICompat | keyof AnthropicCompat | keyof DevinCompat | keyof CursorCompat | keyof GoogleCompat
 		> extends true
 			? true
 			: never = true;
@@ -93,6 +93,8 @@ describe("every compat key a resolved record accepts is validated at config load
 			"anthropic-messages",
 			"cursor-agent",
 			"devin-agent",
+			"google-generative-ai",
+			"google-vertex",
 			"openai-completions",
 			"openai-responses",
 		]) {

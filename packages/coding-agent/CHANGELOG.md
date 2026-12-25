@@ -4,6 +4,7 @@
 
 ### Added
 
+- Accept and validate `compat.base64SkipThoughtSignature` in models config schema for Google Gemini gateways ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 8a4a370cfc80).
 - Add transport-bound per-lane CDP authentication, single-use generation-bound close approval grants, live `chrome.tabs.query`/`onAttached`/`onDetached`/`onUpdated`/`onReplaced` RPC inventory and window-preserving lane-exit cleanup, and origin-only URL plus full title redaction to the browser extension relay ([Refs #538](https://github.com/Wladefant/veyyon/issues/538)).
 - Wire W3C `traceparent`/`tracestate` propagation and single-shot `request.complete` wide events into `GuiHostServer`, `startMCPWebhookHost`, the kernel tool bridge, and the bash caller attestation server ([Refs #979](https://github.com/Wladefant/veyyon/issues/979)).
 - Expose an `approval_mode` ACP session config option (`ask`, `ask-command`, `auto`, `yolo`) that applies a session-scoped runtime override to `tools.approvalMode` without persisting to disk ([Refs #1439](https://github.com/Wladefant/veyyon/issues/1439)).

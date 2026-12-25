@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { arktypeRelease, scope } from "@veyyon/ai/utils/schema/arktype";
 import { THINKING_EFFORTS } from "@veyyon/catalog/effort";
-import type { AnthropicCompat, CursorCompat, DevinCompat, OpenAICompat } from "@veyyon/catalog/types";
+import type { AnthropicCompat, CursorCompat, DevinCompat, GoogleCompat, OpenAICompat } from "@veyyon/catalog/types";
 import { VERSION } from "@veyyon/utils/dirs";
 import type { Traversal, Type } from "arktype";
 
@@ -77,7 +77,7 @@ function buildModelsConfigSchemas() {
 
 	// One entry per key of the compat contracts in `@veyyon/model` that
 	// `CompatConfigOf` names (`OpenAICompat`, `AnthropicCompat`, `DevinCompat`,
-	// `CursorCompat`), typed as the contracts type them. `applyCompatOverrides`
+	// `CursorCompat`, `GoogleCompat`), typed as the contracts type them. `applyCompatOverrides`
 	// copies any key the resolved record declares, so a contract key missing
 	// here is still overridable but not validated: `thinkingKeep: "last"` went
 	// to Moonshot verbatim as `thinking.keep`. `a-compat-override-is-validated-
@@ -150,6 +150,8 @@ function buildModelsConfigSchemas() {
 		"escapeBuiltinToolNames?": "boolean",
 		// devin-agent and cursor-agent compat flag
 		"trustExplicitThinkingOnly?": "boolean",
+		// google compat flag
+		"base64SkipThoughtSignature?": "boolean",
 	} as const;
 
 	const OpenAICompatFieldsSchema = type(OpenAICompatFields);
@@ -363,7 +365,8 @@ export interface ModelCost {
 export type OpenAICompatOverride = Omit<OpenAICompat, "reasoningEffortMap" | "whenThinking"> &
 	AnthropicCompat &
 	DevinCompat &
-	CursorCompat & {
+	CursorCompat &
+	GoogleCompat & {
 		reasoningEffortMap?: {
 			minimal?: string;
 			low?: string;
