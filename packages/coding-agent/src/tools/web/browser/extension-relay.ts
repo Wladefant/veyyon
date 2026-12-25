@@ -2348,7 +2348,23 @@ export class ExtensionRelay {
 		}
 		if (url !== "about:blank") {
 			this.#audit(tab.tabId, url, decision);
-			await this.#call("chrome.debugger.sendCommand", [{ tabId: tab.tabId }, "Page.navigate", { url }]);
+			const urlBeforeNavigate = tab.url;
+			const navResult = await this.#call("chrome.debugger.sendCommand", [
+				{ tabId: tab.tabId },
+				"Page.navigate",
+				{ url },
+			]);
+			const hasErrorText =
+				typeof navResult === "object" &&
+				navResult !== null &&
+				"errorText" in navResult &&
+				typeof navResult.errorText === "string" &&
+				navResult.errorText.length > 0;
+			// Record the navigated URL when no event already moved the tab (for example,
+			// extensions that reject chrome.tabs.query and emit no onUpdated/targetInfoChanged).
+			if (!hasErrorText && tab.url === urlBeforeNavigate) {
+				tab.url = url;
+			}
 		}
 		return tab;
 	}
