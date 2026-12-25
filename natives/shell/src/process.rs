@@ -1720,8 +1720,8 @@ impl TerminationTargets {
 /// the run being cancelled (issue #4605).
 #[derive(Clone)]
 struct SpawnedProcess {
-	process: Option<Process>,
-	pgid:    Option<i32>,
+	process:    Option<Process>,
+	pgid:       Option<i32>,
 	background: bool,
 }
 
@@ -1792,7 +1792,9 @@ impl SpawnRegistry {
 	/// retaining one owned handle per historical spawn.
 	pub fn record(&self, pgid: Option<i32>, process: Option<Process>, background: bool) {
 		let mut state = self.state.lock();
-		state.spawned.push(SpawnedProcess { process, pgid, background });
+		state
+			.spawned
+			.push(SpawnedProcess { process, pgid, background });
 		if state.spawned.len() >= state.next_sweep_at.max(Self::PRUNE_THRESHOLD) {
 			prune_exited(&mut state.spawned);
 			// Schedule the next sweep `PRUNE_THRESHOLD` further records away.
@@ -1805,10 +1807,15 @@ impl SpawnRegistry {
 		}
 	}
 
-	/// Only a pinned foreground child can protect the active command from a stall.
+	/// Only a pinned foreground child can protect the active command from a
+	/// stall.
 	pub fn has_live_foreground_process(&self) -> bool {
 		self.state.lock().spawned.iter().any(|entry| {
-			!entry.background && entry.process.as_ref().is_some_and(|process| process.status() == ProcessStatus::Running)
+			!entry.background
+				&& entry
+					.process
+					.as_ref()
+					.is_some_and(|process| process.status() == ProcessStatus::Running)
 		})
 	}
 

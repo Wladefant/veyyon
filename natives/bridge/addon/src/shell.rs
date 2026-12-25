@@ -249,12 +249,20 @@ impl ActiveRunRegistry {
 		let id = self.next_id.fetch_add(1, Ordering::Relaxed);
 		let processes = Arc::new(SpawnRegistry::new());
 		let watchdog = watchdog_id.map(|id| (id, processes.clone()));
-		self.runs.lock().insert(id, ActiveRun { abort_token, watchdog });
+		self
+			.runs
+			.lock()
+			.insert(id, ActiveRun { abort_token, watchdog });
 		ActiveRunGuard { registry: Arc::clone(self), id, processes }
 	}
 
 	fn abort_all(&self, reason: CoreAbortReason) {
-		let tokens: Vec<_> = self.runs.lock().values().map(|run| run.abort_token.clone()).collect();
+		let tokens: Vec<_> = self
+			.runs
+			.lock()
+			.values()
+			.map(|run| run.abort_token.clone())
+			.collect();
 		for token in tokens {
 			token.abort(reason);
 		}
@@ -275,8 +283,8 @@ impl ActiveRunRegistry {
 }
 
 struct ActiveRunGuard {
-	registry: Arc<ActiveRunRegistry>,
-	id:       u64,
+	registry:  Arc<ActiveRunRegistry>,
+	id:        u64,
 	processes: Arc<SpawnRegistry>,
 }
 
@@ -311,7 +319,12 @@ impl Shell {
 		drain: Option<ChunkDrain>,
 	) -> Result<ShellRunResult> {
 		let result = inner
-			.run_with_spawn_registry(run_options, chunk_tx, core_cancel.clone(), run_guard.processes.clone())
+			.run_with_spawn_registry(
+				run_options,
+				chunk_tx,
+				core_cancel.clone(),
+				run_guard.processes.clone(),
+			)
 			.await
 			.map(Into::into)
 			.map_err(to_napi);
@@ -348,7 +361,9 @@ impl Shell {
 	) -> Result<PromiseRaw<'env, ShellRunResult>> {
 		let cancel_token = task::CancelToken::new(options.timeout_ms, options.signal);
 		let mut core_cancel = cancel_token.into_core();
-		let run_guard = self.active_runs.register(&mut core_cancel, options.watchdog_id);
+		let run_guard = self
+			.active_runs
+			.register(&mut core_cancel, options.watchdog_id);
 		let inner = Arc::clone(&self.inner);
 		let run_options = CoreShellRunOptions {
 			command:       options.command,

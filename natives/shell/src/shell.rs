@@ -210,7 +210,14 @@ impl Shell {
 		on_chunk: Option<Sender<String>>,
 		cancel_token: CancelToken,
 	) -> Result<ShellRunResult> {
-		self.run_with_spawn_registry(options, on_chunk, cancel_token, Arc::new(process::SpawnRegistry::new())).await
+		self
+			.run_with_spawn_registry(
+				options,
+				on_chunk,
+				cancel_token,
+				Arc::new(process::SpawnRegistry::new()),
+			)
+			.await
 	}
 
 	/// Run with the per-call process registry owned by the native bridge.
@@ -2057,7 +2064,11 @@ impl SpawnObserver for process::SpawnRegistry {
 	}
 
 	#[cfg(windows)]
-	fn spawn_windows(&self, command: tokio::process::Command, background: bool) -> io::Result<tokio::process::Child> {
+	fn spawn_windows(
+		&self,
+		command: tokio::process::Command,
+		background: bool,
+	) -> io::Result<tokio::process::Child> {
 		spawn_owned_windows(self, None, command, background)
 	}
 
@@ -2087,7 +2098,11 @@ impl SpawnObserver for RunSpawnObserver {
 	}
 
 	#[cfg(windows)]
-	fn spawn_windows(&self, command: tokio::process::Command, background: bool) -> io::Result<tokio::process::Child> {
+	fn spawn_windows(
+		&self,
+		command: tokio::process::Command,
+		background: bool,
+	) -> io::Result<tokio::process::Child> {
 		spawn_owned_windows(&self.registry, self.budget.as_deref(), command, background)
 	}
 
