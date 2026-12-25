@@ -6,7 +6,13 @@
 import type { OverlayHandle } from "@veyyon/tui";
 import { errorMessage, getMCPConfigPath, getProjectDir, isAbortError, withTimeout } from "@veyyon/utils";
 import { expandEnvVarsDeep, unresolvedRefusedDownstream } from "../../../discovery/env-expansion";
-import { analyzeAuthError, loadAllMCPConfigs, MCPManager, type OAuthEndpoints } from "../../../mcp";
+import {
+	analyzeAuthError,
+	loadAllMCPConfigs,
+	MCPManager,
+	type OAuthEndpoints,
+	OAuthIssuerMismatchError,
+} from "../../../mcp";
 import { connectToServer, disconnectServer, listTools } from "../../../mcp/client";
 import {
 	addMCPServer,
@@ -180,7 +186,17 @@ export class MCPCommandController {
 		}
 		const authResult = analyzeAuthError(failure.error, config.url);
 		if (!authResult.requiresAuth) return config;
-		const oauth = await oauthEndpointsForAuthFailure(authResult, config.url, { ignoreDiscoveryFailure: true });
+		let oauth: OAuthEndpoints | null;
+		try {
+			oauth = await oauthEndpointsForAuthFailure(authResult, config.url, { ignoreDiscoveryFailure: true });
+		} catch (discoveryError) {
+			// Name a misconfigured advertised server; other failures fall through below.
+			if (discoveryError instanceof OAuthIssuerMismatchError) {
+				this.ctx.showError(`Authentication required for "${name}": ${discoveryError.message}`);
+				return undefined;
+			}
+			throw discoveryError;
+		}
 		if (!oauth) {
 			this.ctx.showError(
 				`Authentication required for "${name}", but OAuth endpoints could not be discovered. ` +
