@@ -37,6 +37,8 @@ import type { ProviderSessions } from "./provider-sessions";
 import type { SessionSecrets } from "./session-secrets";
 import type { TodoRuntime } from "./todo-runtime";
 
+const HANDOFF_GOAL_HEADING = /^## Goal\b/m;
+
 const COMPACT_HANDOFF_SECTIONS = {
 	"# COMPACT": "",
 	"## Goal": "State the assignment and its intended result.",
@@ -252,6 +254,15 @@ export class SessionHandoff {
 						) ?? session.thinkingLevel)
 					: session.thinkingLevel,
 			});
+			const expandedHandoffText = host.secrets.expandForDisplay(rawHandoffText);
+			if (!options?.compactSummary) {
+				if (!expandedHandoffText.trim()) {
+					throw new Error("Handoff document is empty; keeping the original transcript");
+				}
+				if (!HANDOFF_GOAL_HEADING.test(expandedHandoffText)) {
+					throw new Error("Handoff document is missing ## Goal; keeping the original transcript");
+				}
+			}
 			// Append the same deterministic `<files>` block the summary strategy gets.
 			// It is machine-generated from the live messages, costs no LLM work, and is
 			// byte-identical across models.
@@ -259,7 +270,7 @@ export class SessionHandoff {
 			extractFileOpsFromMessages(agent.state.messages, handoffFileOps);
 			const handoffFileLists = computeFileLists(handoffFileOps);
 			const handoffText = upsertFileOperations(
-				host.secrets.expandForDisplay(rawHandoffText),
+				expandedHandoffText,
 				handoffFileLists.readFiles,
 				handoffFileLists.modifiedFiles,
 				handoffFileOps.read,
