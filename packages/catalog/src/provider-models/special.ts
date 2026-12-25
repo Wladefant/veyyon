@@ -6,6 +6,7 @@ import type { DevinModelDiscoveryOptions } from "../discovery/devin";
 import type { ModelManagerOptions } from "../model-manager";
 import { GITLAB_SAAS_URL, TYPESAFE_DEFAULT_BASE_URL } from "../provider-endpoints";
 import type { FetchImpl, ModelSpec } from "../types";
+import { getCodexClientVersion } from "../wire/codex-version";
 
 export function buildGitLabDuoWorkflowFallbackModel(
 	id = "claude_sonnet_4_6_vertex",
@@ -41,8 +42,10 @@ export interface OpenAICodexAccount {
 	accountId?: string;
 }
 
-export function openAICodexModelCacheProviderId(accountFingerprint?: string): string {
-	return accountFingerprint ? `openai-codex:union-v2:${accountFingerprint}` : "openai-codex:union-v2";
+export function openAICodexModelCacheProviderId(accountFingerprint?: string, clientVersion?: string): string {
+	const version = clientVersion?.trim() || getCodexClientVersion();
+	const prefix = `openai-codex:union-v2:v-${version}`;
+	return accountFingerprint ? `${prefix}:${accountFingerprint}` : prefix;
 }
 
 export interface OpenAICodexModelManagerConfig {
@@ -86,9 +89,10 @@ export function openaiCodexModelManagerOptions(
 ): ModelManagerOptions<"openai-codex-responses"> {
 	const { resolveAccounts, accessToken, accountId, clientVersion, fetch, cacheProviderId, accountFingerprint } =
 		config;
+	const resolvedClientVersion = clientVersion?.trim() || getCodexClientVersion();
 	return {
 		providerId: "openai-codex",
-		cacheProviderId: cacheProviderId ?? openAICodexModelCacheProviderId(accountFingerprint),
+		cacheProviderId: cacheProviderId ?? openAICodexModelCacheProviderId(accountFingerprint, resolvedClientVersion),
 		dynamicModelsAuthoritative: true,
 		...(resolveAccounts || accessToken
 			? {
@@ -100,7 +104,7 @@ export function openaiCodexModelManagerOptions(
 						const { fetchCodexAccountModels } = await import("../discovery/codex");
 						return fetchCodexAccountModels({
 							accounts: resolved,
-							clientVersion,
+							clientVersion: resolvedClientVersion,
 							fetchFn: fetch,
 							onFailure: hooks?.onFailure,
 						});

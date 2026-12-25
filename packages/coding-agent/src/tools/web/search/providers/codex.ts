@@ -17,13 +17,13 @@ import {
 	// literal, so a Codex host change would have moved every caller but this one and
 	// web search alone would have kept posting to the old endpoint.
 	CODEX_BASE_URL,
-	CODEX_CLIENT_VERSION,
 	type CodexRoutedBody,
 	codexRoutingHint,
 	getCodexAccountId,
 	OPENAI_HEADER_VALUES,
 	OPENAI_HEADERS,
 } from "@veyyon/catalog/wire/codex";
+import { getCodexClientVersion } from "@veyyon/catalog/wire/codex-version";
 import { $env, readSseJson } from "@veyyon/utils";
 import { withHardTimeout } from "@veyyon/web/hard-timeout";
 import packageJson from "../../../../../package.json" with { type: "json" };
@@ -123,7 +123,7 @@ function buildCodexHeaders(accessToken: string, accountId?: string): Record<stri
 		Authorization: `Bearer ${accessToken}`,
 		[OPENAI_HEADERS.BETA]: OPENAI_HEADER_VALUES.BETA_RESPONSES,
 		[OPENAI_HEADERS.ORIGINATOR]: OPENAI_HEADER_VALUES.ORIGINATOR_CODEX,
-		[OPENAI_HEADERS.VERSION]: CODEX_CLIENT_VERSION,
+		[OPENAI_HEADERS.VERSION]: getCodexClientVersion(),
 		"User-Agent": `pi/${packageJson.version} (${os.platform()} ${os.release()}; ${os.arch()})`,
 		Accept: "text/event-stream",
 		"Content-Type": "application/json",

@@ -3,10 +3,11 @@ import {
 	cursorModelManagerOptions,
 	devinModelManagerOptions,
 	gitLabDuoWorkflowModelManagerOptions,
-	openaiCodexCacheProviderId,
+	openAICodexModelCacheProviderId,
 	openaiCodexModelManagerOptions,
 	zaiModelManagerOptions,
 } from "../src/provider-models/special";
+import { CODEX_CLIENT_VERSION } from "../src/wire/codex";
 
 // These builders gate the dynamic-discovery closure on a present credential:
 // no credential -> a bare static provider config; credential -> a wired
@@ -90,13 +91,17 @@ describe("openaiCodexModelManagerOptions", () => {
 		expect(await options.fetchDynamicModels?.()).toBeNull();
 	});
 
-	it("namespaces cache under union-v2 and isolates distinct account fingerprints", () => {
-		expect(openaiCodexModelManagerOptions().cacheProviderId).toBe("openai-codex:union-v2");
+	it("namespaces cache under union-v2 with client version and isolates distinct accounts and versions", () => {
+		expect(openaiCodexModelManagerOptions().cacheProviderId).toBe(`openai-codex:union-v2:v-${CODEX_CLIENT_VERSION}`);
 		const a = openaiCodexModelManagerOptions({ accountFingerprint: "a" });
 		const b = openaiCodexModelManagerOptions({ accountFingerprint: "a\u0000b" });
-		expect(a.cacheProviderId).toBe("openai-codex:union-v2:a");
-		expect(b.cacheProviderId).toBe("openai-codex:union-v2:a\u0000b");
-		expect(a.cacheProviderId).not.toBe(b.cacheProviderId);
+		const older = openaiCodexModelManagerOptions({ accountFingerprint: "a", clientVersion: "0.169.0" });
+		expect(a.cacheProviderId).toBe(`openai-codex:union-v2:v-${CODEX_CLIENT_VERSION}:a`);
+		expect(b.cacheProviderId).toBe(`openai-codex:union-v2:v-${CODEX_CLIENT_VERSION}:a\u0000b`);
+		expect(older.cacheProviderId).toBe("openai-codex:union-v2:v-0.169.0:a");
+		expect(a.cacheProviderId).not.toBe(b.cacheProviderId!);
+		expect(a.cacheProviderId).not.toBe(older.cacheProviderId!);
+		expect(openAICodexModelCacheProviderId("a", "0.169.0")).toBe(older.cacheProviderId!);
 	});
 	// WHY: each account is listed the models its tier may use, so discovery lists every signed-in account,
 	// and the cached list belongs to the account set that produced it. A row shared by every account set
@@ -125,7 +130,6 @@ describe("openaiCodexModelManagerOptions", () => {
 		const fallback = await openaiCodexModelManagerOptions({
 			accessToken: "token-blue",
 			accountId: "acc_blue",
-
 		}).fetchDynamicModels?.();
 
 		expect(every?.map(model => [model.id, model.accountAccess])).toEqual([
@@ -135,7 +139,6 @@ describe("openaiCodexModelManagerOptions", () => {
 		expect(fallback?.map(model => model.id)).toEqual(["model-of-acc_blue"]);
 		expect(requested.toSorted()).toEqual(["acc_blue", "acc_blue", "acc_red"]);
 	});
-
 });
 
 describe("cursorModelManagerOptions", () => {

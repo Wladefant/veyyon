@@ -60,12 +60,11 @@
  */
 import { scopedTimeoutSignal } from "@veyyon/utils/scoped-timeout";
 import { errorMessage, isRecord } from "@veyyon/utils/type-guards";
-import { normalizeBaseUrl } from "@veyyon/utils/url";
 import { Effort } from "../effort";
 import { CHATGPT_WEB_LOCAL_ENDPOINT } from "../provider-endpoints";
 import type { FetchImpl, ModelSpec, ThinkingConfig } from "../types";
 import { discoveryFetch } from "../utils";
-import { CODEX_CLIENT_VERSION } from "../wire/codex";
+import { getCodexClientVersion } from "../wire/codex-version";
 import type { DiscoveryFailure, DiscoveryHooks } from "./failure";
 
 /** Slug prefix the daemon gives every browser-backed row (`chatgpt-web-models.ts`). */
@@ -125,6 +124,7 @@ export interface ChatGptWebModelDiscoveryResult {
  * ChatGPT credential leaves the machine, so a LAN address must fail.
  */
 import { normalizeChatGptWebBaseUrl } from "../provider-models/chatgpt-web";
+
 export { normalizeChatGptWebBaseUrl };
 
 export function isChatGptWebLoopbackUrl(baseUrl: string | undefined): boolean {
@@ -226,7 +226,7 @@ export async function fetchChatGptWebModels(
 		// failure: it only means Full mode was not proven.
 		const mode = await probeDaemonMode(fetchFn, baseUrl, deadline.signal);
 
-		const modelsUrl = `${baseUrl}${MODELS_PATH}?client_version=${CODEX_CLIENT_VERSION}`;
+		const modelsUrl = `${baseUrl}${MODELS_PATH}?client_version=${getCodexClientVersion()}`;
 		let response: Response;
 		try {
 			response = await fetchFn(modelsUrl, {

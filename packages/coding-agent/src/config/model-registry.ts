@@ -23,7 +23,7 @@ import {
 } from "@veyyon/catalog/provider-models";
 import { modelKind } from "@veyyon/catalog/types";
 import { collapseBuiltModelVariants, resolveVariantAlias } from "@veyyon/catalog/variant-collapse";
-import { CODEX_CLIENT_VERSION } from "@veyyon/catalog/wire/codex";
+import { getCodexClientVersion } from "@veyyon/catalog/wire/codex-version";
 import {
 	DAY_MS,
 	errorMessage,
@@ -1070,7 +1070,10 @@ export class ModelRegistry {
 
 	#resolveStartupModelCacheProviderId(providerId: string): string {
 		if (providerId === "openai-codex") {
-			return openAICodexModelCacheProviderId(resolveCodexAccountFingerprint(this.authStorage));
+			return openAICodexModelCacheProviderId(
+				resolveCodexAccountFingerprint(this.authStorage),
+				getCodexClientVersion(),
+			);
 		}
 		const descriptor = PROVIDER_DESCRIPTORS.find(candidate => candidate.providerId === providerId);
 		if (!descriptor?.resolveCacheProviderId) return providerId;
@@ -1703,7 +1706,7 @@ export class ModelRegistry {
 					const accountFingerprint = resolveCodexAccountFingerprint(this.authStorage, accessToken);
 					return openaiCodexModelManagerOptions({
 						resolveAccounts: () => resolveCodexDiscoveryAccounts(this.authStorage, accessToken),
-						clientVersion: CODEX_CLIENT_VERSION,
+						clientVersion: getCodexClientVersion(),
 						fetch: this.#fetch,
 						accountFingerprint,
 					});
