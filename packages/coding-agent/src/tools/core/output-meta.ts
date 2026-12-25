@@ -114,18 +114,6 @@ export type LimitsInput = {
 } & ({ columnMax?: undefined } | { columnMax: number | undefined; columnUnit: ColumnUnit });
 
 /**
- * Fluent builder for OutputMeta.
- *
- * @example
- * ```ts
- * details.meta = outputMeta()
- *   .truncation(truncation, { direction: "head" })
- *   .matchLimit(limitReached ? effectiveLimit : 0)
- *   .columnTruncated(linesTruncated ? DEFAULT_MAX_COLUMN : 0, "bytes")
- *   .get();
- * ```
- */
-/**
  * Resolve the maximum byte size for streaming output artifact files from settings.
  * 0 means unbounded.
  */
@@ -138,6 +126,18 @@ export function resolveOutputSinkArtifactMaxBytes(settings: Settings | undefined
 	return mb * 1024 * 1024;
 }
 
+/**
+ * Fluent builder for OutputMeta.
+ *
+ * @example
+ * ```ts
+ * details.meta = outputMeta()
+ *   .truncation(truncation, { direction: "head" })
+ *   .matchLimit(limitReached ? effectiveLimit : 0)
+ *   .columnTruncated(linesTruncated ? DEFAULT_MAX_COLUMN : 0, "bytes")
+ *   .get();
+ * ```
+ */
 export class OutputMetaBuilder {
 	#meta: OutputMeta = {};
 
@@ -493,10 +493,6 @@ export function formatStyledArtifactReference(artifactId: string, theme: Theme):
 	return theme.fg("warning", formatFullOutputReference(artifactId));
 }
 
-/**
- * Format notices from OutputMeta for LLM consumption.
- * Returns empty string if no notices needed.
- */
 /**
  * Format a styled truncation warning message.
  * Returns null if no truncation metadata present.

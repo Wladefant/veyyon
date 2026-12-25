@@ -194,12 +194,6 @@ export interface FetchAntigravityDiscoveryModelsOptions {
 	onFailure?: DiscoveryHooks["onFailure"];
 }
 
-/**
- * Fetches discoverable Antigravity models and normalizes them into canonical model entries.
- *
- * Returns `null` on network/payload/auth failures.
- * Returns `[]` only when the endpoint responds successfully with no usable models.
- */
 /** Advertised image model and serving endpoint for one Antigravity account. */
 export interface AntigravityImageModel {
 	id: string;
@@ -266,6 +260,12 @@ async function fetchAntigravityDiscoveryResponse(
 	return null;
 }
 
+/**
+ * Fetches discoverable Antigravity models and normalizes them into canonical model entries.
+ *
+ * Returns `null` on network/payload/auth failures.
+ * Returns `[]` only when the endpoint responds successfully with no usable models.
+ */
 export async function fetchAntigravityDiscoveryModels(
 	options: FetchAntigravityDiscoveryModelsOptions,
 ): Promise<ModelSpec<"google-gemini-cli">[] | null> {

@@ -3033,11 +3033,6 @@ export class AgentSession {
 	}
 
 	/**
-	 * Subscribe to agent events.
-	 * Session persistence is handled internally (saves messages on message_end).
-	 * Multiple listeners can be added. Returns unsubscribe function for this listener.
-	 */
-	/**
 	 * Re-read everything that depends on the session's working directory: settings, process-global
 	 * provider and capability state, secrets, the SSH tool and the base system prompt, in that order.
 	 * Every mode reaches this, not only the TUI's `cwd_changed` handler. A spawned agent re-roots
