@@ -50,6 +50,7 @@ import { clampLow, getBlobsDir, isEnoent, logger, VERSION } from "@veyyon/utils"
 import { formatModelString } from "../../config/model-resolver";
 import { Settings } from "../../config/settings";
 import { disableProvider, enableProvider, reset as resetCapabilities } from "../../discovery/capability";
+import type { SourceMeta } from "../../discovery/capability/types";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import { loadAllExtensions } from "../../extensibility/extension-state/state-manager";
 import {
@@ -66,6 +67,7 @@ import { listLocalPlanFileUrls } from "../../internal-urls/local-protocol";
 import { MCPManager } from "../../mcp/manager";
 import { mergeRuntimeMCPConfig, type RuntimeMCPConfig } from "../../mcp/runtime-config";
 import type { McpConnectionStatusEvent } from "../../mcp/startup-events";
+import { isMCPTimeoutEnabled, resolveMCPTimeoutMs } from "../../mcp/timeout";
 import type { MCPServerConfig } from "../../mcp/types";
 import { type PlanApprovalDetails, resolveApprovedPlan } from "../../plan-mode/approved-plan";
 import { DEFAULT_PLAN_FILE_URL } from "../../plan-mode/plan-file-url";
@@ -1090,14 +1092,9 @@ export class AcpAgent implements Agent {
 	}
 
 	async #createNewSessionRecord(cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
+		this.#resolveMcpServerConfigs(mcpServers);
 		const session = await this.#createSession(path.resolve(cwd));
-		try {
-			await session.sessionManager.ensureOnDisk();
-		} catch (error) {
-			await disposeStandaloneSession(session);
-			throw error;
-		}
-		return await this.#registerPreparedSession(session, mcpServers);
+		return await this.#registerPreparedSession(session, mcpServers, { ensureOnDisk: true });
 	}
 
 	async #loadManagedSession(
@@ -1106,15 +1103,42 @@ export class AcpAgent implements Agent {
 		mcpServers: McpServer[],
 		searchAcrossCwds = false,
 	): Promise<{ record: ManagedSessionRecord; openedFromDisk: boolean }> {
-		const existing = this.#sessions.get(sessionId) ?? this.#reclaimBackgrounded(sessionId, cwd);
-		if (existing) {
-			assertMatchingCwd(existing.session, cwd);
-			await this.#configureMcpServers(existing, mcpServers);
-			return { record: existing, openedFromDisk: false };
+		const active = this.#sessions.get(sessionId);
+		if (active) {
+			assertMatchingCwd(active.session, cwd);
+			await this.#configureMcpServers(active, mcpServers);
+			return { record: active, openedFromDisk: false };
 		}
-		// Its turn ended while the claim was being made: wait until its record is
-		// released and its transcript closed, then open it from disk like any stored session.
-		await this.#backgrounded.get(sessionId)?.released;
+
+		const backgroundEntry = this.#backgrounded.get(sessionId);
+		if (backgroundEntry) {
+			assertMatchingCwd(backgroundEntry.record.session, cwd);
+			let reclaimed: ManagedSessionRecord | undefined;
+			const configured = await this.#configureMcpServers(backgroundEntry.record, mcpServers, {
+				canCommit: () =>
+					this.#backgrounded.get(sessionId) === backgroundEntry &&
+					backgroundEntry.record.closedError === undefined,
+				onCommit: () => {
+					reclaimed = this.#reclaimBackgroundEntry(sessionId, backgroundEntry);
+					return reclaimed !== undefined;
+				},
+			});
+			if (configured && reclaimed) {
+				return { record: reclaimed, openedFromDisk: false };
+			}
+			// Its turn ended (or another load reclaimed it) while MCP setup was in flight.
+			await backgroundEntry.released;
+			const claimedMeanwhile = this.#sessions.get(sessionId);
+			if (claimedMeanwhile) {
+				assertMatchingCwd(claimedMeanwhile.session, cwd);
+				await this.#configureMcpServers(claimedMeanwhile, mcpServers);
+				return { record: claimedMeanwhile, openedFromDisk: false };
+			}
+		} else {
+			// Its turn ended while the claim was being made: wait until its record is
+			// released and its transcript closed, then open it from disk like any stored session.
+			await this.#backgrounded.get(sessionId)?.released;
+		}
 
 		const storedSession = await this.#findStoredSessionById(sessionId, searchAcrossCwds ? undefined : cwd);
 		if (!storedSession) {
@@ -1127,6 +1151,8 @@ export class AcpAgent implements Agent {
 	}
 
 	async #forkManagedSession(params: ForkSessionRequest): Promise<ManagedSessionRecord> {
+		const mcpServers = params.mcpServers ?? [];
+		this.#resolveMcpServerConfigs(mcpServers);
 		const sourcePath = await this.#resolveForkSourceSessionPath(params.sessionId);
 		const session = await this.#createSession(path.resolve(params.cwd));
 		try {
@@ -1142,7 +1168,7 @@ export class AcpAgent implements Agent {
 			await disposeStandaloneSession(session);
 			throw error;
 		}
-		return await this.#registerPreparedSession(session, params.mcpServers ?? []);
+		return await this.#registerPreparedSession(session, mcpServers);
 	}
 
 	async #openStoredSession(
@@ -1151,6 +1177,7 @@ export class AcpAgent implements Agent {
 		mcpServers: McpServer[],
 		sessionId: string,
 	): Promise<ManagedSessionRecord> {
+		this.#resolveMcpServerConfigs(mcpServers);
 		const session = await this.#createSession(path.resolve(cwd));
 		try {
 			const success = await session.switchSession(sessionPath);
@@ -1164,14 +1191,25 @@ export class AcpAgent implements Agent {
 		return await this.#registerPreparedSession(session, mcpServers);
 	}
 
-	async #registerPreparedSession(session: AgentSession, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
+	async #registerPreparedSession(
+		session: AgentSession,
+		mcpServers: McpServer[],
+		options?: { ensureOnDisk?: boolean },
+	): Promise<ManagedSessionRecord> {
 		const record = createManagedSessionRecord(session);
 		session.setClientBridge(createAcpClientBridge(this.#connection, session.sessionId, this.#clientCapabilities));
 		// `record.lifetimeUnsubscribe` is installed in `#scheduleBootstrapUpdates`
 		// so it shares the bootstrap race guard — see that comment for why.
 		try {
-			await this.#configureExtensions(record);
+			// Validate, connect, and activate MCP servers before materializing a new
+			// transcript on disk or running extension `session_start` hooks, so a
+			// rejected setup leaves neither a ghost transcript nor irreversible
+			// extension side effects.
 			await this.#configureMcpServers(record, mcpServers);
+			if (options?.ensureOnDisk) {
+				await session.sessionManager.ensureOnDisk();
+			}
+			await this.#configureExtensions(record);
 			this.#sessions.set(session.sessionId, record);
 			return record;
 		} catch (error) {
@@ -1242,18 +1280,14 @@ export class AcpAgent implements Agent {
 		return backgroundHandoff(kept, limit);
 	}
 
-	/** The background record for `sessionId`, attached again; `undefined` when none is still running. */
-	#reclaimBackgrounded(sessionId: string, cwd: string): ManagedSessionRecord | undefined {
-		const entry = this.#backgrounded.get(sessionId);
-		if (!entry) return undefined;
-		const { record, kept } = entry;
-		// Checked before the reclaim, so a load for the wrong directory leaves it running in the background.
-		assertMatchingCwd(record.session, cwd);
-		if (!BackgroundSessions.global().reclaim(kept)) return undefined;
+	/** Re-attach `entry` atomically once all pre-reclaim checks and MCP setup succeeded; `undefined` if it already ended. */
+	#reclaimBackgroundEntry(sessionId: string, entry: BackgroundRecord): ManagedSessionRecord | undefined {
+		if (this.#backgrounded.get(sessionId) !== entry) return undefined;
+		if (!BackgroundSessions.global().reclaim(entry.kept)) return undefined;
 		this.#backgrounded.delete(sessionId);
-		record.background = undefined;
-		this.#sessions.set(sessionId, record);
-		return record;
+		entry.record.background = undefined;
+		this.#sessions.set(sessionId, entry.record);
+		return entry.record;
 	}
 
 	/** Release the record `kept` belongs to once its turn ended, unless a load reclaimed it first. */
@@ -2142,7 +2176,10 @@ export class AcpAgent implements Agent {
 		record.extensionsConfigured = true;
 	}
 
-	async #configureMcpServers(record: ManagedSessionRecord, servers: McpServer[]): Promise<void> {
+	#resolveMcpServerConfigs(servers: McpServer[]): {
+		configs: Record<string, MCPServerConfig>;
+		sources: Record<string, SourceMeta>;
+	} {
 		const configs: MCPConfigMap = Object.create(null);
 		const sources: MCPSourceMap = Object.create(null);
 		for (const server of servers) {
@@ -2155,15 +2192,69 @@ export class AcpAgent implements Agent {
 				level: "project",
 			};
 		}
+		return mergeRuntimeMCPConfig(configs, sources, this.#runtimeMCPConfig);
+	}
 
-		const merged = mergeRuntimeMCPConfig(configs, sources, this.#runtimeMCPConfig);
+	async #awaitMcpStartupStatus(
+		name: string,
+		config: MCPServerConfig,
+		statusPromise: Promise<McpConnectionStatusEvent>,
+	): Promise<McpConnectionStatusEvent> {
+		const signal = this.#connection.signal;
+		if (signal.aborted) {
+			throw new Error(`ACP connection closed while connecting MCP server "${name}"`);
+		}
+		const timeoutMs = resolveMCPTimeoutMs(config.timeout);
+		const gate = Promise.withResolvers<McpConnectionStatusEvent>();
+		const onAbort = (): void => {
+			gate.reject(new Error(`ACP connection closed while connecting MCP server "${name}"`));
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		let timer: NodeJS.Timeout | undefined;
+		if (isMCPTimeoutEnabled(timeoutMs)) {
+			timer = setTimeout(() => {
+				gate.reject(new Error(`MCP server "${name}" connection timed out after ${timeoutMs}ms`));
+			}, timeoutMs);
+		}
+		try {
+			return await Promise.race([statusPromise, gate.promise]);
+		} finally {
+			if (timer !== undefined) clearTimeout(timer);
+			signal.removeEventListener("abort", onAbort);
+		}
+	}
+
+	async #configureMcpServers(
+		record: ManagedSessionRecord,
+		servers: McpServer[],
+		commitHooks?: { canCommit: () => boolean; onCommit: () => boolean },
+	): Promise<boolean> {
+		const merged = this.#resolveMcpServerConfigs(servers);
 		if (Object.keys(merged.configs).length === 0) {
-			await record.mcpManager?.disconnectAll();
-			record.mcpManager = undefined;
+			if (commitHooks && !commitHooks.canCommit()) {
+				return false;
+			}
+			const previousManager = record.mcpManager;
 			await record.session.refreshMCPTools([], { activateAll: true });
-			return;
+			if (commitHooks && !commitHooks.onCommit()) {
+				return false;
+			}
+			record.mcpManager = undefined;
+			if (previousManager) {
+				try {
+					await previousManager.disconnectAll();
+				} catch (error) {
+					logger.warn("Failed to disconnect replaced ACP MCP servers", { error });
+				}
+			}
+			return true;
 		}
 		const manager = new MCPManager(record.session.sessionManager.getCwd());
+		const authStorage = record.session.modelRegistry?.authStorage;
+		if (authStorage) {
+			manager.setAuthStorage(authStorage);
+		}
+		let adopted = false;
 		try {
 			const startupStatuses = new Map<
 				string,
@@ -2190,17 +2281,36 @@ export class AcpAgent implements Agent {
 				Array.from(startupStatuses.entries())
 					.filter(([name]) => !connectedServers.has(name))
 					.map(async ([name, status]) => {
-						const event = await status.promise;
+						const event = await this.#awaitMcpStartupStatus(name, merged.configs[name], status.promise);
 						if (event.type === "failed") {
 							throw new Error(`${name}: ${event.error}`);
 						}
 					}),
 			);
-			await record.mcpManager?.disconnectAll();
+			if (commitHooks && !commitHooks.canCommit()) {
+				await manager.disconnectAll();
+				return false;
+			}
+			const previousManager = record.mcpManager;
 			await record.session.refreshMCPTools(manager.getTools(), { activateAll: true });
+			if (commitHooks && !commitHooks.onCommit()) {
+				await manager.disconnectAll();
+				return false;
+			}
 			record.mcpManager = manager;
+			adopted = true;
+			if (previousManager) {
+				try {
+					await previousManager.disconnectAll();
+				} catch (error) {
+					logger.warn("Failed to disconnect replaced ACP MCP servers", { error });
+				}
+			}
+			return true;
 		} catch (error) {
-			await manager.disconnectAll();
+			if (!adopted) {
+				await manager.disconnectAll();
+			}
 			throw error;
 		}
 	}

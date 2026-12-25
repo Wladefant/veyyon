@@ -312,10 +312,10 @@ export class ToolActivation {
 		if (rebuildSystemPrompt) {
 			const signature = this.#signature(validToolNames, tools);
 			if (signature !== this.#lastAppliedToolSignature) {
+				const built = await rebuildSystemPrompt(validToolNames, this.#host.registry);
 				if (this.#lastAppliedToolSignature !== undefined) {
 					this.#host.providerSessions.clearInheritedCacheKey("tool-signature-change");
 				}
-				const built = await rebuildSystemPrompt(validToolNames, this.#host.registry);
 				this.#baseSystemPrompt = built.systemPrompt;
 				this.#session.agent.setSystemPrompt(this.#baseSystemPrompt);
 				this.#lastAppliedToolSignature = signature;
@@ -574,40 +574,67 @@ export class ToolActivation {
 	 */
 	async refreshMCPTools(mcpTools: CustomTool[], options?: { activateAll?: boolean }): Promise<void> {
 		const previousSelectedMCPToolNames = this.#session.getSelectedMCPToolNames();
-		const existingNames = Array.from(this.#host.registry.keys());
-		for (const name of existingNames) {
+		const previousMCPRegistryEntries: Array<[string, AgentTool]> = [];
+		for (const [name, tool] of this.#host.registry.entries()) {
 			if (isMCPToolName(name)) {
-				this.#host.registry.delete(name);
+				previousMCPRegistryEntries.push([name, tool]);
 			}
 		}
+		const previousActiveToolNames = this.#session.getActiveToolNames();
+		const previousAgentTools = this.#session.agent.state.tools.slice();
+		const previousDiscoveryState = this.#host.discovery.snapshotState();
 
-		const getCustomToolContext = (): CustomToolContext => this.#host.customToolContext();
-		for (const customTool of mcpTools) {
-			const finalTool = this.#wrapRuntimeTool(CustomToolAdapter.wrap(customTool, getCustomToolContext) as AgentTool);
-			this.#host.registry.set(finalTool.name, finalTool);
-		}
+		try {
+			const existingNames = Array.from(this.#host.registry.keys());
+			for (const name of existingNames) {
+				if (isMCPToolName(name)) {
+					this.#host.registry.delete(name);
+				}
+			}
 
-		this.#host.discovery.reindexMCPTools();
-		this.#host.discovery.pruneSelectedMCP();
-		if (this.#session.sessionManager.getMCPToolSelection() === undefined) {
-			this.#host.discovery.addConfiguredDefaultMCP();
-		}
-		this.#host.discovery.rememberSessionDefaults(this.#session.sessionFile);
+			const getCustomToolContext = (): CustomToolContext => this.#host.customToolContext();
+			for (const customTool of mcpTools) {
+				const finalTool = this.#wrapRuntimeTool(
+					CustomToolAdapter.wrap(customTool, getCustomToolContext) as AgentTool,
+				);
+				this.#host.registry.set(finalTool.name, finalTool);
+			}
 
-		if (options?.activateAll) {
-			// Force-activate every newly registered MCP tool. This path is used
-			// when MCP discovery is disabled and tools arrive after initial
-			// activation — without it, getSelectedMCPToolNames() returns only
-			// already-active tools (circular deadlock: tools can only become
-			// active if they're already active).
-			const newMcpNames = mcpTools.map(t => t.name);
-			const nextActive = [...new Set([...this.#host.discovery.activeNonMCP(), ...newMcpNames])];
+			this.#host.discovery.reindexMCPTools();
+			this.#host.discovery.pruneSelectedMCP();
+			if (this.#session.sessionManager.getMCPToolSelection() === undefined) {
+				this.#host.discovery.addConfiguredDefaultMCP();
+			}
+			this.#host.discovery.rememberSessionDefaults(this.#session.sessionFile);
+
+			if (options?.activateAll) {
+				// Force-activate every newly registered MCP tool. This path is used
+				// when MCP discovery is disabled and tools arrive after initial
+				// activation — without it, getSelectedMCPToolNames() returns only
+				// already-active tools (circular deadlock: tools can only become
+				// active if they're already active).
+				const newMcpNames = mcpTools.map(t => t.name);
+				const nextActive = [...new Set([...this.#host.discovery.activeNonMCP(), ...newMcpNames])];
+				await this.apply(nextActive, { previousSelectedMCPToolNames });
+				return;
+			}
+
+			const nextActive = [...this.#host.discovery.activeNonMCP(), ...this.#session.getSelectedMCPToolNames()];
 			await this.apply(nextActive, { previousSelectedMCPToolNames });
-			return;
+		} catch (error) {
+			for (const name of Array.from(this.#host.registry.keys())) {
+				if (isMCPToolName(name)) {
+					this.#host.registry.delete(name);
+				}
+			}
+			for (const [name, tool] of previousMCPRegistryEntries) {
+				this.#host.registry.set(name, tool);
+			}
+			this.#host.discovery.restoreState(previousDiscoveryState);
+			this.#host.config.setActiveToolNames?.(previousActiveToolNames);
+			this.#session.agent.setTools(previousAgentTools);
+			throw error;
 		}
-
-		const nextActive = [...this.#host.discovery.activeNonMCP(), ...this.#session.getSelectedMCPToolNames()];
-		await this.apply(nextActive, { previousSelectedMCPToolNames });
 	}
 
 	/**
