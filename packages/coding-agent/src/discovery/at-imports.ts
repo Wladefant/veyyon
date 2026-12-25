@@ -16,7 +16,8 @@
  *   spans (`` `…` ``) are preserved verbatim so technical examples like
  *   `npm install @types/node` survive intact.
  * - Recursive imports are followed up to {@link MAX_AT_IMPORT_DEPTH} hops;
- *   cycles are broken silently.
+ *   cycles are broken silently. A shared expansion budget
+ *   ({@link MAX_AT_IMPORT_EXPANSIONS}) also caps total expanded imports.
  * - When the referenced file cannot be read, the original `@token` is
  *   left untouched and a debug log is emitted.
  *
@@ -29,6 +30,9 @@ import { readFile } from "./capability/fs";
 
 /** Maximum number of recursive `@`-import hops. Matches Claude Code's documented cap. */
 export const MAX_AT_IMPORT_DEPTH = 5;
+
+/** Maximum number of successfully expanded imports in one top-level document. */
+export const MAX_AT_IMPORT_EXPANSIONS = 256;
 
 /**
  * Matches a candidate `@import` token: a leading boundary (start-of-string
@@ -70,7 +74,8 @@ export async function expandAtImports(
 	const home = options.home ?? os.homedir();
 	const absoluteSource = path.resolve(filePath);
 	const visited = new Set<string>([absoluteSource]);
-	return await expand(content, path.dirname(absoluteSource), 0, maxDepth, home, visited);
+	const budget = { remaining: MAX_AT_IMPORT_EXPANSIONS };
+	return await expand(content, path.dirname(absoluteSource), 0, maxDepth, home, visited, budget);
 }
 
 async function expand(
@@ -80,8 +85,9 @@ async function expand(
 	maxDepth: number,
 	home: string,
 	visited: Set<string>,
+	budget: { remaining: number },
 ): Promise<string> {
-	if (depth >= maxDepth || !content.includes("@")) return content;
+	if (depth >= maxDepth || budget.remaining <= 0 || !content.includes("@")) return content;
 
 	const segments = splitMarkdownSegments(content);
 	const out: string[] = [];
@@ -91,7 +97,7 @@ async function expand(
 			out.push(segment.text);
 			continue;
 		}
-		const expanded = await expandTextSegment(segment.text, baseDir, depth, maxDepth, home, visited);
+		const expanded = await expandTextSegment(segment.text, baseDir, depth, maxDepth, home, visited, budget);
 		if (expanded !== segment.text) changed = true;
 		out.push(expanded);
 	}
@@ -105,11 +111,12 @@ async function expandTextSegment(
 	maxDepth: number,
 	home: string,
 	visited: Set<string>,
+	budget: { remaining: number },
 ): Promise<string> {
 	const lines = text.split("\n");
 	let changed = false;
 	for (let i = 0; i < lines.length; i++) {
-		const expanded = await expandLine(lines[i], baseDir, depth, maxDepth, home, visited);
+		const expanded = await expandLine(lines[i], baseDir, depth, maxDepth, home, visited, budget);
 		if (expanded === lines[i]) continue;
 		lines[i] = expanded;
 		changed = true;
@@ -124,6 +131,7 @@ async function expandLine(
 	maxDepth: number,
 	home: string,
 	visited: Set<string>,
+	budget: { remaining: number },
 ): Promise<string> {
 	if (!line.includes("@")) return line;
 
@@ -152,7 +160,7 @@ async function expandLine(
 	let resolvedAny = false;
 	for (const m of matches) {
 		parts.push(line.slice(cursor, m.start));
-		const expanded = await resolveAndExpand(m.importPath, baseDir, depth, maxDepth, home, visited);
+		const expanded = await resolveAndExpand(m.importPath, baseDir, depth, maxDepth, home, visited, budget);
 		if (expanded !== null) resolvedAny = true;
 		parts.push(expanded ?? line.slice(m.start, m.end));
 		cursor = m.end;
@@ -169,7 +177,12 @@ async function resolveAndExpand(
 	maxDepth: number,
 	home: string,
 	visited: Set<string>,
+	budget: { remaining: number },
 ): Promise<string | null> {
+	if (budget.remaining <= 0) {
+		logger.debug("@-import: expansion budget exhausted", { remaining: budget.remaining });
+		return null;
+	}
 	const resolved = resolveImportPath(importPath, baseDir, home);
 	if (visited.has(resolved)) {
 		logger.debug("@-import: skipping cyclic include", { path: resolved });
@@ -189,7 +202,8 @@ async function resolveAndExpand(
 	// Visited is shared across the whole expansion tree to break cycles,
 	// even cycles that span multiple importing files.
 	visited.add(resolved);
-	return await expand(content, path.dirname(resolved), depth + 1, maxDepth, home, visited);
+	budget.remaining--;
+	return await expand(content, path.dirname(resolved), depth + 1, maxDepth, home, visited, budget);
 }
 
 function resolveImportPath(importPath: string, baseDir: string, home: string): string {
