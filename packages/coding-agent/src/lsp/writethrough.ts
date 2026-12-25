@@ -178,6 +178,8 @@ export interface WritethroughOptions {
 	deferredSignal?: AbortSignal;
 	/** Transform diagnostics before surfacing them after a successful fetch. */
 	transformDiagnostics?: (absPath: string, result: FileDiagnosticsResult) => FileDiagnosticsResult;
+	/** Called after file content is committed to disk and before LSP didSave/diagnostics run. */
+	onCommitted?: () => Promise<void> | void;
 }
 
 /** Internal resolved form of {@link WritethroughOptions} that the writethrough machinery operates on. */
@@ -201,6 +203,7 @@ export type WritethroughCallback = (
 	signal?: AbortSignal,
 	batch?: LspWritethroughBatchRequest,
 	getDeferred?: (dst: string) => WritethroughDeferredHandle | undefined,
+	onCommitted?: () => Promise<void> | void,
 ) => Promise<FileDiagnosticsResult | undefined>;
 
 /**
@@ -257,8 +260,10 @@ export async function writethroughNoop(
 	signal?: AbortSignal,
 	_batch?: LspWritethroughBatchRequest,
 	_getDeferred?: (dst: string) => WritethroughDeferredHandle | undefined,
+	onCommitted?: () => Promise<void> | void,
 ): Promise<FileDiagnosticsResult | undefined> {
 	await commitFileContentAtomic(dst, content, signal);
+	await onCommitted?.();
 	return undefined;
 }
 
@@ -266,6 +271,7 @@ interface PendingWritethrough {
 	dst: string;
 	content: string;
 	changeType: FileChangeType;
+	onCommitted?: () => Promise<void> | void;
 }
 
 interface LspWritethroughBatchRequest {
@@ -468,16 +474,24 @@ async function runLspWritethrough(
 		onDeferredDiagnostics: (diagnostics: FileDiagnosticsResult) => void;
 		signal: AbortSignal;
 	},
+	onCommitted?: () => Promise<void> | void,
 ): Promise<FileDiagnosticsResult | undefined> {
 	const { enableFormat, enableDiagnostics } = options;
 
 	let finalContent = content;
 	const writeContent = (value: string) => commitFileContentAtomic(dst, value, signal);
 	const commitWrite = lazy(() => writeContent(finalContent));
+	let committedHookCalled = false;
+	const runOnCommitted = async (): Promise<void> => {
+		if (committedHookCalled) return;
+		committedHookCalled = true;
+		await onCommitted?.();
+	};
 	let writeNotified = false;
 	const notifyWriteCommitted = async (notifySignal: AbortSignal | undefined = signal) => {
 		if (writeNotified) return;
 		writeNotified = true;
+		await runOnCommitted();
 		try {
 			await notifyWorkspaceWatchedFiles(cwd, [{ filePath: dst, type: changeType }], notifySignal);
 		} catch (error) {
@@ -646,6 +660,7 @@ async function flushWritethroughBatch(
 			entry.changeType,
 			signal,
 			deferredInner,
+			entry.onCommitted,
 		);
 		bundle?.finalize(diag);
 		results.push(diag);
@@ -660,13 +675,16 @@ export function createLspWritethrough(cwd: string, options?: WritethroughOptions
 		enableDiagnostics: options?.enableDiagnostics ?? false,
 		transformDiagnostics: options?.transformDiagnostics,
 	};
+	const defaultOnCommitted = options?.onCommitted;
 	return async (
 		dst: string,
 		content: string,
 		signal?: AbortSignal,
 		batch?: LspWritethroughBatchRequest,
 		getDeferred?: (dst: string) => WritethroughDeferredHandle | undefined,
+		onCommitted?: () => Promise<void> | void,
 	) => {
+		const effectiveOnCommitted = onCommitted ?? defaultOnCommitted;
 		const changeType = (await Bun.file(dst).exists()) ? FileChangeType.Changed : FileChangeType.Created;
 		if (!batch) {
 			const bundle = getDeferred?.(dst);
@@ -684,16 +702,22 @@ export function createLspWritethrough(cwd: string, options?: WritethroughOptions
 				changeType,
 				signal,
 				deferredInner,
+				effectiveOnCommitted,
 			);
 			bundle?.finalize(diagnostics);
 			return diagnostics;
 		}
 
 		const state = getOrCreateWritethroughBatch(batch.id, resolvedOptions);
-		state.entries.set(dst, { dst, content, changeType });
+		state.entries.set(dst, {
+			dst,
+			content,
+			changeType,
+			onCommitted: batch.flush ? effectiveOnCommitted : undefined,
+		});
 
 		if (!batch.flush) {
-			await writethroughNoop(dst, content, signal);
+			await writethroughNoop(dst, content, signal, undefined, undefined, effectiveOnCommitted);
 			return undefined;
 		}
 
