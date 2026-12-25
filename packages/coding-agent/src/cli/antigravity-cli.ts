@@ -229,7 +229,7 @@ function nativeAcpStream(
 			}
 			if (typeof method !== "string") {
 				const hasError = "error" in frame;
-				if ("method" in frame || id === undefined || ("result" in frame) === hasError) {
+				if ("method" in frame || id === undefined || "result" in frame === hasError) {
 					throw new InvalidNativeAcpFrame();
 				}
 				const { error } = frame;
@@ -531,7 +531,8 @@ export async function runAntigravityCliTurn({
 		} else if (error instanceof InvalidNativeAcpFrame) {
 			status(`Antigravity ${stage} failed (invalid ACP frame). No retry was sent.`);
 		} else {
-			const code = error instanceof RequestError && Number.isSafeInteger(error.code) ? ` (ACP code ${error.code})` : "";
+			const code =
+				error instanceof RequestError && Number.isSafeInteger(error.code) ? ` (ACP code ${error.code})` : "";
 			status(`Antigravity ${stage} failed${code}. No retry was sent.`);
 		}
 		return EXIT_FAILURE;
