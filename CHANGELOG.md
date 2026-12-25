@@ -9,10 +9,19 @@
 - Run the official Antigravity CLI with a pinned native profile. Veyyon checks for a fresh account receipt and confirms the model before sending a prompt ([Refs #1421](https://github.com/Wladefant/veyyon/issues/1421)).
 - Opt in to Antigravity task roles that pin one native profile and model and return a background job result ([Refs #1421](https://github.com/Wladefant/veyyon/issues/1421)).
 
+### Changed
+
+- Stats sync skips unrelated history when reading new session entries and uses less memory during full imports.
+- Reduced memory use and repeated work when comparing edits and suggesting mistyped settings or commands ([#1441](https://github.com/Wladefant/veyyon/issues/1441)).
+
 ### Fixed
 
+- Stop reporting an approval prompt nobody answered as "denied by user", and take the prompt down when its turn stops ([Refs superboard#7713](https://github.com/Wladefant/superboard/issues/7713)).
 - Allow one provider overflow recovery while routine auto-compaction is paused ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).
 - Identify the task request-budget warning as an automated Veyyon notice ([Refs #1416](https://github.com/Wladefant/veyyon/issues/1416)).
+- Give non-isolated child tasks GitHub App command examples for the repository Git fetches from their working directory ([Refs #883](https://github.com/Wladefant/veyyon/issues/883)).
+- Keep a predecessor with a successor claim out of the parked roster and prevent it from waking without removing its history ([Refs #706](https://github.com/Wladefant/veyyon/issues/706)).
+- Normalize expected working-directory paths in the settings store hook test suite so assertions pass on Windows and POSIX ([Refs #1452](https://github.com/Wladefant/veyyon/issues/1452)).
 - Treat a missing session journal as empty with no malformed launch receipts, matching the other session readers.
 
 ## [1.12.8] - 2026-12-05

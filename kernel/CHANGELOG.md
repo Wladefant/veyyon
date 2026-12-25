@@ -6,6 +6,7 @@
 
 ### Fixed
 
+- Normalize expected working-directory paths in the settings store hook test suite so assertions pass on Windows and POSIX ([Refs #1452](https://github.com/Wladefant/veyyon/issues/1452)).
 - Treat a missing session journal as empty with no malformed launch receipts, matching the other session readers.
 
 ## [1.12.8] - 2026-12-05

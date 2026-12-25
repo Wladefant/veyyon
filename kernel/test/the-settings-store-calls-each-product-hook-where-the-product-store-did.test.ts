@@ -259,7 +259,7 @@ describe("the side effect of a write", () => {
 
 		expect(hooks.calls).toEqual([
 			["mergedViewRebuilt"],
-			["resolveForCwd", "store.name", "next", "/work"],
+			["resolveForCwd", "store.name", "next", path.normalize("/work")],
 			["applyHook", "store.name", "next", "plain"],
 			["notifyEffectiveChange", "store.name"],
 		]);
@@ -359,14 +359,15 @@ describe("the merged view and what is derived from it", () => {
 		const { store, hooks } = inMemory({ "store.list": ["a"] });
 		hooks.calls.length = 0;
 
-		expect(store.get("store.list")).toEqual(["/work:a"]);
-		expect(store.get("store.list")).toEqual(["/work:a"]);
-		expect(hooks.calls).toEqual([["resolveForCwd", "store.list", ["a"], "/work"]]);
+		const work = path.normalize("/work");
+		expect(store.get("store.list")).toEqual([`${work}:a`]);
+		expect(store.get("store.list")).toEqual([`${work}:a`]);
+		expect(hooks.calls).toEqual([["resolveForCwd", "store.list", ["a"], work]]);
 
 		store.override("store.flag", true);
 		hooks.calls.length = 0;
-		expect(store.get("store.list")).toEqual(["/work:a"]);
-		expect(hooks.calls).toEqual([["resolveForCwd", "store.list", ["a"], "/work"]]);
+		expect(store.get("store.list")).toEqual([`${work}:a`]);
+		expect(hooks.calls).toEqual([["resolveForCwd", "store.list", ["a"], work]]);
 	});
 
 	it("re-resolves against a new working directory in place and re-applies every side effect", async () => {
@@ -375,8 +376,9 @@ describe("the merged view and what is derived from it", () => {
 
 		await store.reloadForCwd("/elsewhere");
 
-		expect(store.getCwd()).toBe(path.normalize("/elsewhere"));
-		expect(store.get("store.list")).toEqual(["/elsewhere:a"]);
+		const elsewhere = path.normalize("/elsewhere");
+		expect(store.getCwd()).toBe(elsewhere);
+		expect(store.get("store.list")).toEqual([`${elsewhere}:a`]);
 		expect(hooks.calls.filter(call => call[0] === "notifyEffectiveChange")).toEqual([
 			["notifyEffectiveChange", "store.list"],
 		]);
