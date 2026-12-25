@@ -14,11 +14,7 @@ function createGoogleModel<
 >(
 	id: string,
 	api: T = "google-generative-ai" as T,
-	provider = api === "google-vertex"
-		? "google-vertex"
-		: api === "google-gemini-cli"
-			? "google-antigravity"
-			: "google",
+	provider = api === "google-vertex" ? "google-vertex" : api === "google-gemini-cli" ? "google-gemini-cli" : "google",
 ): Model<T> {
 	return buildModel({
 		id,
@@ -149,8 +145,10 @@ describe("Google GenerateContent function response matching", () => {
 		expect(functionResponse?.id).toBe("call_12345_abc");
 		expect(functionResponse?.name).toBe(functionCall?.name);
 	});
-	it("preserves tool-call IDs for Antigravity gpt-oss-120b on both functionCall and matching functionResponse", () => {
-		const model = createGoogleModel("gpt-oss-120b", "google-gemini-cli", "google-antigravity");
+
+	it("preserves tool-call IDs for google-antigravity gpt-oss-120b without the Gemini CLI API", () => {
+		const model = createGoogleModel("gpt-oss-120b", "google-generative-ai", "google-antigravity");
+		expect(model.api).toBe("google-generative-ai");
 		expect(model.provider).toBe("google-antigravity");
 		const { functionCall, functionResponse } = functionCallAndResponse(
 			model,
@@ -164,8 +162,63 @@ describe("Google GenerateContent function response matching", () => {
 		expect(functionResponse?.name).toBe(functionCall?.name);
 	});
 
+	it("preserves tool-call IDs for google-gemini-cli gpt-oss-120b without the Antigravity provider", () => {
+		const model = createGoogleModel("gpt-oss-120b", "google-gemini-cli", "google-gemini-cli");
+		expect(model.api).toBe("google-gemini-cli");
+		expect(model.provider).toBe("google-gemini-cli");
+		const { functionCall, functionResponse } = functionCallAndResponse(
+			model,
+			contextWithToolResult("actual_tool_name"),
+		);
+
+		expect(functionCall?.id).toBe("call_12345_abc");
+		expect(functionResponse?.id).toBe("call_12345_abc");
+		expect(functionCall?.name).toBe("actual_tool_name");
+		expect(functionResponse?.name).toBe("actual_tool_name");
+		expect(functionResponse?.name).toBe(functionCall?.name);
+	});
+
+	it("omits tool-call IDs for gpt-oss-120b on unrelated Google providers", () => {
+		const model = createGoogleModel("gpt-oss-120b", "google-generative-ai", "google");
+		expect(model.api).toBe("google-generative-ai");
+		expect(model.provider).toBe("google");
+		const { functionCall, functionResponse } = functionCallAndResponse(
+			model,
+			contextWithToolResult("actual_tool_name"),
+		);
+
+		expect(functionCall?.id).toBeUndefined();
+		expect(functionResponse?.id).toBeUndefined();
+		expect(functionCall?.name).toBe("actual_tool_name");
+		expect(functionResponse?.name).toBe("actual_tool_name");
+		expect(functionResponse?.name).toBe(functionCall?.name);
+	});
+
+	it("omits tool-call IDs for Vertex gpt-oss-120b regardless of API or provider pairing", () => {
+		const models = [
+			createGoogleModel("gpt-oss-120b", "google-vertex", "google-vertex"),
+			createGoogleModel("gpt-oss-120b", "google-vertex", "google-antigravity"),
+			createGoogleModel("gpt-oss-120b", "google-gemini-cli", "google-vertex"),
+		];
+
+		for (const model of models) {
+			const { functionCall, functionResponse } = functionCallAndResponse(
+				model,
+				contextWithToolResult("actual_tool_name"),
+			);
+
+			expect(functionCall?.id).toBeUndefined();
+			expect(functionResponse?.id).toBeUndefined();
+			expect(functionCall?.name).toBe("actual_tool_name");
+			expect(functionResponse?.name).toBe("actual_tool_name");
+			expect(functionResponse?.name).toBe(functionCall?.name);
+		}
+	});
+
 	it("generates non-empty fallback ID for missing or empty tool-call IDs and replays matched IDs for gpt-oss-120b", () => {
 		const model = createGoogleModel("gpt-oss-120b", "google-gemini-cli", "google-antigravity");
+		expect(model.api).toBe("google-gemini-cli");
+		expect(model.provider).toBe("google-antigravity");
 
 		for (const incomingId of [undefined, ""]) {
 			const output: AssistantMessage = {
