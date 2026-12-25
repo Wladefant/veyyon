@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { getInstallId } from "@veyyon/utils/dirs";
 import { withScopedTimeoutSignal } from "@veyyon/utils/scoped-timeout";
 import { errorMessage } from "@veyyon/utils/type-guards";
-import { trimTrailingSlashes } from "@veyyon/utils/url";
+import { normalizeBaseUrl, trimTrailingSlashes } from "@veyyon/utils/url";
 import type { DiscoveryHooks } from "../discovery/failure";
 import type {
 	FetchOpenAICompatibleModelsOptions,
@@ -2735,8 +2735,13 @@ const OPENROUTER_DEFAULT_BASE_URL = "https://openrouter.ai/api/v1";
 const OPENROUTER_CACHE_PROVIDER_ID = "openrouter:pseudo-api";
 
 function normalizeOpenrouterBaseUrl(baseUrl?: string): string {
-	const trimmed = baseUrl?.trim();
-	return trimmed ? trimTrailingSlashes(trimmed) : OPENROUTER_DEFAULT_BASE_URL;
+	const normalized = normalizeBaseUrl(baseUrl, OPENROUTER_DEFAULT_BASE_URL);
+	if (!normalized) return OPENROUTER_DEFAULT_BASE_URL;
+	try {
+		return normalizeBaseUrl(new URL(normalized).toString(), OPENROUTER_DEFAULT_BASE_URL);
+	} catch {
+		return normalized;
+	}
 }
 
 export function resolveOpenrouterCacheProviderId(config?: OpenRouterModelManagerConfig): string {

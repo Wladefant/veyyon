@@ -33,6 +33,20 @@ describe("resolveOpenrouterCacheProviderId", () => {
 		const keylessTrailingSlash = resolveOpenrouterCacheProviderId({
 			baseUrl: "  https://openrouter.ai/api/v1///  ",
 		});
+		const keylessSlashOnly = resolveOpenrouterCacheProviderId({ baseUrl: "///" });
+		const keylessWhitespaceSlash = resolveOpenrouterCacheProviderId({ baseUrl: " / " });
+		const keylessSpaceBeforeSlash = resolveOpenrouterCacheProviderId({
+			baseUrl: "https://openrouter.ai/api/v1 /",
+		});
+		const keylessMixedCase = resolveOpenrouterCacheProviderId({
+			baseUrl: "HTTPS://OpenRouter.AI/api/v1",
+		});
+		const keylessDefaultPort = resolveOpenrouterCacheProviderId({
+			baseUrl: "https://openrouter.ai:443/api/v1",
+		});
+		const keylessMixedCasePortSpaceSlash = resolveOpenrouterCacheProviderId({
+			baseUrl: "HTTPS://OpenRouter.AI:443/api/v1 /",
+		});
 
 		const keyADefault = resolveOpenrouterCacheProviderId({ apiKey: keyA });
 		const keyBDefault = resolveOpenrouterCacheProviderId({ apiKey: keyB });
@@ -42,15 +56,39 @@ describe("resolveOpenrouterCacheProviderId", () => {
 			apiKey: keyA,
 			baseUrl: `${customBaseUrl}/`,
 		});
+		const proxyUser1 = resolveOpenrouterCacheProviderId({
+			baseUrl: "https://user1:secret@proxy.example.test/api/v1",
+		});
+		const proxyUser2 = resolveOpenrouterCacheProviderId({
+			baseUrl: "https://user2:secret@proxy.example.test/api/v1",
+		});
+		const proxyNoUser = resolveOpenrouterCacheProviderId({
+			baseUrl: "https://proxy.example.test/api/v1",
+		});
 
 		expect(keylessEmptyObj).toBe(keylessDefault);
 		expect(keylessEmptyStr).toBe(keylessDefault);
 		expect(keylessWhitespace).toBe(keylessDefault);
 		expect(keylessTrailingSlash).toBe(keylessDefault);
+		expect(keylessSlashOnly).toBe(keylessDefault);
+		expect(keylessWhitespaceSlash).toBe(keylessDefault);
+		expect(keylessSpaceBeforeSlash).toBe(keylessDefault);
+		expect(keylessMixedCase).toBe(keylessDefault);
+		expect(keylessDefaultPort).toBe(keylessDefault);
+		expect(keylessMixedCasePortSpaceSlash).toBe(keylessDefault);
 		expect(keyACustomTrailingSlash).toBe(keyACustom);
 
-		const distinctNamespaces = new Set([keylessDefault, keyADefault, keyBDefault, keylessCustom, keyACustom]);
-		expect(distinctNamespaces.size).toBe(5);
+		const distinctNamespaces = new Set([
+			keylessDefault,
+			keyADefault,
+			keyBDefault,
+			keylessCustom,
+			keyACustom,
+			proxyUser1,
+			proxyUser2,
+			proxyNoUser,
+		]);
+		expect(distinctNamespaces.size).toBe(8);
 
 		for (const cacheId of distinctNamespaces) {
 			expect(cacheId.startsWith("openrouter:pseudo-api:")).toBe(true);
@@ -58,6 +96,9 @@ describe("resolveOpenrouterCacheProviderId", () => {
 			expect(cacheId).not.toContain(keyB);
 			expect(cacheId).not.toContain("restricted-alpha");
 			expect(cacheId).not.toContain("wider-beta");
+			expect(cacheId).not.toContain("secret");
+			expect(cacheId).not.toContain("user1");
+			expect(cacheId).not.toContain("user2");
 		}
 	});
 
