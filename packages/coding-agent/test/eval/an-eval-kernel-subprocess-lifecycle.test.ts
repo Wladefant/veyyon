@@ -11,10 +11,14 @@
  * 7. Per-call mode runs in isolation and does not mutate session state.
  */
 import { afterEach, expect, it } from "bun:test";
+import { type KernelExecutorBaseOptions, KernelSessionPool } from "@veyyon/coding-agent/eval/executor-base";
 import { disposeJuliaKernelSessionsByOwner, executeJulia } from "@veyyon/coding-agent/eval/jl/executor";
 import { disposeKernelSessionsByOwner, executePython } from "@veyyon/coding-agent/eval/py/executor";
+import { PythonKernel } from "@veyyon/coding-agent/eval/py/kernel";
 import { disposeRubyKernelSessionsByOwner, executeRuby } from "@veyyon/coding-agent/eval/rb/executor";
-import { TempDir } from "@veyyon/utils";
+import { type Process, ProcessStatus } from "@veyyon/natives";
+import { $which, TempDir } from "@veyyon/utils";
+import { processHandle } from "@veyyon/utils/native-process";
 import { describeRequiringTool } from "../../../utils/test/helpers/requires-tool";
 import { useIsolatedAgentDir } from "../helpers/isolated-agent-dir";
 
@@ -201,6 +205,203 @@ describeRequiringTool("python3", "Python kernel subprocess lifecycle", () => {
 		);
 		expect(clearVar.exitCode).toBe(0);
 		expect(clearVar.output).toContain("ART_CLEARED=<unset>");
+	}, 30_000);
+});
+
+const REAL_PYTHON_TOOL = $which("python") ? "python" : "python3";
+
+function createRealPythonPool(): KernelSessionPool<KernelExecutorBaseOptions, PythonKernel> {
+	return new KernelSessionPool<KernelExecutorBaseOptions, PythonKernel>({
+		languageName: "Python",
+		logLabel: "python-real-subprocess-lifecycle-639",
+		startKernel: (cwd, options) =>
+			PythonKernel.start({
+				cwd,
+				interpreter: options.interpreter,
+				signal: options.signal,
+				deadlineMs: options.deadlineMs,
+				sessionId: options.sessionId,
+				kernelOwnerId: options.kernelOwnerId,
+			}),
+	});
+}
+
+function captureLiveHandle(pid: number | undefined): Process {
+	if (typeof pid !== "number" || pid <= 0) {
+		throw new Error(`Expected positive numeric PID for Python kernel, got ${String(pid)}`);
+	}
+	// Stable OS handle (pidfd on Linux, SYNCHRONIZE handle on Windows); never calls signal 0 on Windows.
+	const handle = processHandle(pid);
+	if (!handle) {
+		throw new Error(`Expected live OS process handle for PID ${pid}`);
+	}
+	expect(handle.status()).toBe(ProcessStatus.Running);
+	return handle;
+}
+
+async function runPythonCell(kernel: PythonKernel, code: string): Promise<string> {
+	let output = "";
+	const result = await kernel.execute(code, {
+		onChunk: text => {
+			output += text;
+		},
+	});
+	expect(result.cancelled).toBe(false);
+	expect(result.status).toBe("ok");
+	return output.trim();
+}
+
+describeRequiringTool(REAL_PYTHON_TOOL, "Python real-subprocess disposal and replacement (Refs #639)", () => {
+	it("disposes only unowned real Python runners on disposeByOwner and confirms OS exit", async () => {
+		using sharedDir = TempDir.createSync("@veyyon-py639-shared-");
+		using unrelatedDir = TempDir.createSync("@veyyon-py639-unrelated-");
+		const pool = createRealPythonPool();
+		const handles: Process[] = [];
+
+		try {
+			const sharedSession = await pool.acquireSession("shared-key", "shared-session", sharedDir.path(), {
+				kernelOwnerId: "owner-shared-a",
+			});
+			await pool.acquireSession("shared-key", "shared-session", sharedDir.path(), {
+				kernelOwnerId: "owner-shared-b",
+			});
+			const unrelatedSession = await pool.acquireSession("unrelated-key", "unrelated-session", unrelatedDir.path(), {
+				kernelOwnerId: "owner-unrelated",
+			});
+
+			const sharedPid = Number(await runPythonCell(sharedSession.kernel, "import os; print(os.getpid())"));
+			const unrelatedPid = Number(await runPythonCell(unrelatedSession.kernel, "import os; print(os.getpid())"));
+			expect(sharedSession.kernel.processId).toBe(sharedPid);
+			expect(unrelatedSession.kernel.processId).toBe(unrelatedPid);
+			expect(sharedPid).not.toBe(unrelatedPid);
+
+			const sharedHandle = captureLiveHandle(sharedPid);
+			const unrelatedHandle = captureLiveHandle(unrelatedPid);
+			handles.push(sharedHandle, unrelatedHandle);
+
+			await pool.disposeByOwner("owner-shared-a");
+			expect(sharedSession.kernel.isAlive()).toBe(true);
+			expect(sharedHandle.status()).toBe(ProcessStatus.Running);
+			expect(unrelatedHandle.status()).toBe(ProcessStatus.Running);
+			expect(Number(await runPythonCell(sharedSession.kernel, "import os; print(os.getpid())"))).toBe(sharedPid);
+
+			await pool.disposeByOwner("owner-shared-b");
+			expect(pool.sessions.has("shared-key")).toBe(false);
+			expect(sharedSession.kernel.isAlive()).toBe(false);
+			expect(sharedHandle.status()).toBe(ProcessStatus.Exited);
+			expect(unrelatedSession.kernel.isAlive()).toBe(true);
+			expect(unrelatedHandle.status()).toBe(ProcessStatus.Running);
+
+			await pool.disposeByOwner("owner-unrelated");
+			expect(pool.sessions.has("unrelated-key")).toBe(false);
+			expect(unrelatedSession.kernel.isAlive()).toBe(false);
+			expect(unrelatedHandle.status()).toBe(ProcessStatus.Exited);
+		} finally {
+			await pool.disposeAll();
+			for (const handle of handles) {
+				expect(handle.status()).toBe(ProcessStatus.Exited);
+			}
+		}
+	}, 60_000);
+
+	it("terminates the old real Python runner before replacing the session kernel", async () => {
+		using tempDir = TempDir.createSync("@veyyon-py639-replace-");
+		const pool = createRealPythonPool();
+		const handles: Process[] = [];
+
+		try {
+			const session = await pool.acquireSession("replace-key", "replace-session", tempDir.path(), {
+				kernelOwnerId: "owner-replace",
+			});
+			const oldKernel = session.kernel;
+			const oldPid = Number(await runPythonCell(oldKernel, "marker = 'before'; import os; print(os.getpid())"));
+			expect(oldKernel.processId).toBe(oldPid);
+			const oldHandle = captureLiveHandle(oldPid);
+			handles.push(oldHandle);
+
+			await pool.replaceSessionKernel(session, tempDir.path(), { kernelOwnerId: "owner-replace" });
+
+			expect(oldKernel.isAlive()).toBe(false);
+			expect(oldHandle.status()).toBe(ProcessStatus.Exited);
+			expect(session.kernel).not.toBe(oldKernel);
+
+			const newPid = Number(await runPythonCell(session.kernel, "import os; print(os.getpid())"));
+			expect(session.kernel.processId).toBe(newPid);
+			expect(newPid).not.toBe(oldPid);
+			const newHandle = captureLiveHandle(newPid);
+			handles.push(newHandle);
+			expect(await runPythonCell(session.kernel, "print('marker' in globals())")).toBe("False");
+
+			await pool.disposeByOwner("owner-replace");
+			expect(session.kernel.isAlive()).toBe(false);
+			expect(newHandle.status()).toBe(ProcessStatus.Exited);
+		} finally {
+			await pool.disposeAll();
+			for (const handle of handles) {
+				expect(handle.status()).toBe(ProcessStatus.Exited);
+			}
+		}
+	}, 60_000);
+
+	it("returns shutdown confirmed true only after the real Python PID exits gracefully", async () => {
+		using tempDir = TempDir.createSync("@veyyon-py639-shutdown-graceful-");
+		const kernel = await PythonKernel.start({
+			cwd: tempDir.path(),
+			sessionId: `py639-graceful:${crypto.randomUUID()}`,
+			kernelOwnerId: "owner-graceful",
+		});
+		let handle: Process | undefined;
+
+		try {
+			const pid = Number(await runPythonCell(kernel, "import os; print(os.getpid())"));
+			expect(kernel.processId).toBe(pid);
+			handle = captureLiveHandle(pid);
+
+			const shutdown = await kernel.shutdown({ timeoutMs: 2_000 });
+			expect(shutdown.confirmed).toBe(true);
+			expect(kernel.isAlive()).toBe(false);
+			expect(kernel.lastExit?.reason).toBe("shutdown");
+			expect(handle.status()).toBe(ProcessStatus.Exited);
+		} finally {
+			await kernel.shutdown({ timeoutMs: 1_000 });
+			if (handle) expect(handle.status()).toBe(ProcessStatus.Exited);
+		}
+	}, 30_000);
+
+	it("escalates a blocked real Python runner and confirms shutdown only after the OS PID exits", async () => {
+		using tempDir = TempDir.createSync("@veyyon-py639-shutdown-blocked-");
+		const kernel = await PythonKernel.start({
+			cwd: tempDir.path(),
+			sessionId: `py639-blocked:${crypto.randomUUID()}`,
+			kernelOwnerId: "owner-blocked",
+		});
+		let handle: Process | undefined;
+		let blockedExecution: Promise<unknown> | undefined;
+
+		try {
+			const pid = Number(await runPythonCell(kernel, "import os; print(os.getpid())"));
+			expect(kernel.processId).toBe(pid);
+			handle = captureLiveHandle(pid);
+
+			const started = Promise.withResolvers<void>();
+			blockedExecution = kernel.execute("import time; print('BLOCKING', flush=True); time.sleep(60)", {
+				onChunk: text => {
+					if (text.includes("BLOCKING")) started.resolve();
+				},
+			});
+			await started.promise;
+			expect(handle.status()).toBe(ProcessStatus.Running);
+
+			const shutdown = await kernel.shutdown({ timeoutMs: 1_000 });
+			expect(shutdown.confirmed).toBe(true);
+			expect(kernel.isAlive()).toBe(false);
+			expect(handle.status()).toBe(ProcessStatus.Exited);
+			await blockedExecution;
+		} finally {
+			await kernel.shutdown({ timeoutMs: 1_000 });
+			await blockedExecution?.catch(() => undefined);
+			if (handle) expect(handle.status()).toBe(ProcessStatus.Exited);
+		}
 	}, 30_000);
 });
 
