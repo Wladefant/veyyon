@@ -42,6 +42,23 @@ afterEach(async () => {
 	vi.restoreAllMocks();
 	await Promise.all(tempDirs.splice(0).map(dir => removeWithRetries(dir)));
 });
+
+describe("verifyBinaryVersion", () => {
+	it.each([
+		["15.1.8-canary.1", "15.1.8-canary.1", true],
+		["15.1.8-rc.2", "15.1.8-rc.1", false],
+		["15.1.8-alpha.0", "15.1.8", false],
+		["15.1.8", "15.1.8", true],
+	] as const)("checks launcher version %s against %s", async (reported, expected, ok) => {
+		const windows = process.platform === "win32";
+		const launcher = path.join(await makeTempDir(), windows ? "veyyon.cmd" : "veyyon");
+		const header = windows ? "@echo off\r\n" : "#!/bin/sh\n";
+		await fs.writeFile(launcher, `${header}echo veyyon/${reported}\n`, { mode: 0o755 });
+
+		expect(await updateCli.verifyBinaryVersion(launcher, expected)).toEqual({ ok, actual: reported, path: launcher });
+	});
+});
+
 const TEST_CONFIG: CliConfig = {
 	bin: "veyyon",
 	version: "0.0.0-test",

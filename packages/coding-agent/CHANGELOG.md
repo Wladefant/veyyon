@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- Preserve prerelease suffixes during launcher verification so updates distinguish prereleases from stable releases ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Preserve distinct terminal retry errors in session history when attempts share a timestamp ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Keep streamed output within its byte budget when only part of a giant final line fits ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 00d0453716d0).
 - Warn and continue startup with Prewalk disabled for the session when its start or handoff model lacks credentials ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).

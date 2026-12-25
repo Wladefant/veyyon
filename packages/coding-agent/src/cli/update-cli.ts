@@ -26,8 +26,8 @@ import {
 	isValidSemver,
 	logger,
 	postmortem,
-	readPipeText,
 	RELEASE_REPOSITORY,
+	readPipeText,
 	removeTempPath,
 	stripWindowsExtendedLengthPathPrefix,
 	tryWithFileLock,
@@ -847,8 +847,8 @@ export async function verifyBinaryVersion(
 			};
 		}
 		const output = result.text().trim();
-		// Output format: "veyyon/X.Y.Z"
-		const match = output.match(/\/(\d+\.\d+\.\d+)/);
+		// Keep prerelease identifiers so a canary cannot pass as the stable release.
+		const match = output.match(/\/(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)/);
 		const actual = match?.[1];
 		if (actual === undefined) {
 			// It ran and said something we cannot read a version out of. Quoting it is
@@ -1899,7 +1899,7 @@ export async function installRelease(
 	const result =
 		target.method === "source"
 			? await updateViaSourceAt(target.path, version, report)
-			: await updateViaBinaryAt(target.path, version, report)
+			: await updateViaBinaryAt(target.path, version, report);
 	if (version !== currentVersion) {
 		await recordVersionMove({ from: currentVersion, to: version, at: new Date().toISOString() }, historyPath);
 	}
