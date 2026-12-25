@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { AgentSideConnection, PromptRequest, SessionNotification } from "@agentclientprotocol/sdk";
-import { Agent, type AgentTool } from "@veyyon/agent-core";
+import { Agent, type AgentTool, type StreamFn } from "@veyyon/agent-core";
 import type { Model } from "@veyyon/ai";
 import { AuthStorage } from "@veyyon/ai/auth-storage";
 import { AssistantMessageEventStream } from "@veyyon/ai/utils/event-stream";
@@ -18,7 +18,6 @@ import { mcpOAuthCredentialId } from "@veyyon/coding-agent/mcp/oauth-flow";
 import type { RuntimeMCPConfig } from "@veyyon/coding-agent/mcp/runtime-config";
 import { AcpAgent } from "@veyyon/coding-agent/modes/acp/acp-agent";
 import { AgentSession } from "@veyyon/coding-agent/session/agent-session";
-import type { AgentSessionEvent } from "@veyyon/coding-agent/session/agent-session-types";
 import { BackgroundSessions } from "@veyyon/coding-agent/session/background-sessions";
 import { convertToLlm } from "@veyyon/coding-agent/session/messages";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
@@ -38,6 +37,10 @@ import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } f
 //    tool registry/selection without rolling back if `rebuildSystemPrompt` threw.
 // 5. `#configureMcpServers` did not attach `AuthStorage` to the ACP `MCPManager`
 //    and waited on `status.promise` without a deadline or connection-abort fence.
+// 6. `#loadManagedSession` awaited `backgroundEntry.released` before checking
+//    `#sessions` when another overlapping load/resume had already reclaimed the
+//    session during an active turn, stalling until the turn finished because
+//    `AgentSession.waitForQuiescence()` cannot observe abort inside `waitForIdle()`.
 //
 // Class closed: real `AcpAgent`, `AgentSession`, `ToolActivation`, `AuthStorage`,
 // `BackgroundSessions`, and loopback HTTP MCP servers exercise every setup,
@@ -75,6 +78,7 @@ async function startLoopbackMcpServer(options: {
 	toolResultText?: string;
 	failHttpStatus?: number;
 	holdRequests?: boolean;
+	requestGate?: Promise<void>;
 }): Promise<LoopbackMcpServer> {
 	const receivedAuthHeaders: Array<string | undefined> = [];
 	let toolCalls = 0;
@@ -114,6 +118,9 @@ async function startLoopbackMcpServer(options: {
 		}
 		if (options.holdRequests) {
 			return;
+		}
+		if (options.requestGate) {
+			await options.requestGate;
 		}
 		const message = JSON.parse(body) as { id?: string | number; method: string };
 		if (message.method === "notifications/initialized") {
@@ -248,6 +255,7 @@ afterEach(async () => {
 async function createRealSessionHarness(options?: {
 	runtimeMCPConfig?: RuntimeMCPConfig;
 	withExtension?: boolean;
+	streamFn?: StreamFn;
 }): Promise<RealSessionHarness> {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "veyyon-acp-mcp-775-"));
 	cleanupDirs.push(root);
@@ -290,7 +298,7 @@ async function createRealSessionHarness(options?: {
 				messages: [],
 			},
 			convertToLlm,
-			streamFn: () => new AssistantMessageEventStream(),
+			streamFn: options?.streamFn ?? (() => new AssistantMessageEventStream()),
 		});
 
 		let extensionSendMessage: ((message: { customType: string; content: string }) => void) | undefined;
@@ -347,6 +355,95 @@ async function createRealSessionHarness(options?: {
 		extensionMessages: () => extensionMessages.slice(),
 		setRebuildFailure: error => {
 			rebuildFailure = error;
+		},
+	};
+}
+
+interface ControlledTurn {
+	readonly entered: Promise<void>;
+	readonly isAborted: () => boolean;
+	emitText(delta: string): void;
+	finish(finalDelta?: string): void;
+	abort(): void;
+}
+
+function createControlledStreamController(): {
+	readonly streamFn: StreamFn;
+	readonly turns: ControlledTurn[];
+	readonly abortAll: () => void;
+} {
+	const turns: ControlledTurn[] = [];
+	const streamFn: StreamFn = (_model, _context, options) => {
+		const stream = new AssistantMessageEventStream();
+		const entered = Promise.withResolvers<void>();
+		const signal = options?.signal;
+		let closed = false;
+		let aborted = false;
+		let textStarted = false;
+		let text = "";
+
+		const abort = (): void => {
+			if (closed) return;
+			closed = true;
+			aborted = true;
+			signal?.removeEventListener("abort", abort);
+			stream.push({
+				type: "error",
+				reason: "aborted",
+				error: { ...makeAssistantMessage(text), stopReason: "aborted" },
+			});
+		};
+
+		const emitText = (delta: string): void => {
+			if (closed) return;
+			if (!textStarted) {
+				textStarted = true;
+				stream.push({ type: "text_start", contentIndex: 0, partial: makeAssistantMessage("") });
+			}
+			text += delta;
+			stream.push({ type: "text_delta", contentIndex: 0, delta, partial: makeAssistantMessage(text) });
+		};
+
+		const finish = (finalDelta?: string): void => {
+			if (closed) return;
+			if (finalDelta !== undefined) {
+				emitText(finalDelta);
+			}
+			closed = true;
+			signal?.removeEventListener("abort", abort);
+			if (textStarted) {
+				stream.push({ type: "text_end", contentIndex: 0, content: text, partial: makeAssistantMessage(text) });
+			}
+			stream.push({ type: "done", reason: "stop", message: makeAssistantMessage(text) });
+		};
+
+		turns.push({
+			entered: entered.promise,
+			isAborted: () => aborted,
+			emitText,
+			finish,
+			abort,
+		});
+
+		signal?.addEventListener("abort", abort, { once: true });
+		queueMicrotask(() => {
+			if (signal?.aborted) {
+				abort();
+				return;
+			}
+			stream.push({ type: "start", partial: makeAssistantMessage("") });
+			entered.resolve();
+		});
+		return stream;
+	};
+
+	return {
+		streamFn,
+		turns,
+		abortAll: () => {
+			for (const turn of turns) {
+				turn.abort();
+			}
 		},
 	};
 }
@@ -528,226 +625,196 @@ describe("ACP MCP setup preserves lifecycle boundaries and rolls back on failure
 		const broken = await startLoopbackMcpServer({ serverName: "broken", failHttpStatus: 500 });
 		cleanupServers.push(fleet, broken);
 
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "veyyon-acp-bg-mcp-775-"));
-		cleanupDirs.push(root);
-		const agentDir = path.join(root, "agent");
-		const cwd = path.join(root, "cwd");
-		await fs.mkdir(agentDir, { recursive: true });
-		await fs.mkdir(cwd, { recursive: true });
-		setAgentDir(agentDir);
-		await Settings.init({ agentDir, inMemory: true });
-
-		const updates: SessionNotification[] = [];
-		const abortController = new AbortController();
-		cleanupAborts.push(abortController);
-		const turnEntered = Promise.withResolvers<void>();
-		const turnRelease = Promise.withResolvers<void>();
-		const listeners = new Set<(event: AgentSessionEvent) => void>();
-		const sessionManager = SessionManager.create(cwd);
-		let streaming = false;
-		let turnEnded = Promise.withResolvers<void>();
-		let abortedReason: string | undefined;
-
-		const fakeSession = {
-			sessionManager,
-			sessionId: sessionManager.getSessionId(),
-			agent: { sessionId: sessionManager.getSessionId(), waitForIdle: async () => {}, appendMessage: () => {} },
-			model: TEST_MODEL,
-			thinkingLevel: undefined,
-			customCommands: [],
-			extensionRunner: undefined,
-			settings: Settings.isolated(),
-			get isStreaming(): boolean {
-				return streaming;
+		const streams = createControlledStreamController();
+		const harness = await createRealSessionHarness({
+			streamFn: streams.streamFn,
+			runtimeMCPConfig: {
+				path: "/pilot/mcp.json",
+				configs: { fleet: { type: "http", url: fleet.url } },
 			},
-			get sessionName(): string {
-				return `Session ${sessionManager.getSessionId()}`;
-			},
-			modelRegistry: { getApiKey: async () => "test-key" },
-			getAvailableModels: () => [TEST_MODEL],
-			getAvailableThinkingLevels: () => ["high"],
-			getTodoPhases: () => [],
-			setSlashCommands: () => {},
-			refreshExternalTurn: async () => [],
-			refreshMCPTools: async () => {},
-			getContextUsage: () => undefined,
-			getActiveToolNames: () => [],
-			getAllToolNames: () => [],
-			setActiveToolsByName: () => {},
-			setClientBridge: () => {},
-			getPlanModeState: () => undefined,
-			drainAsyncJobDeliveriesForAcp: async () => false,
-			subscribe(listener: (event: AgentSessionEvent) => void): () => void {
-				listeners.add(listener);
-				return () => {
-					listeners.delete(listener);
-				};
-			},
-			async prompt(): Promise<boolean> {
-				streaming = true;
-				turnEnded = Promise.withResolvers<void>();
-				turnEntered.resolve();
-				await turnRelease.promise;
-				const msg = makeAssistantMessage("finished-after-reclaim");
-				for (const listener of listeners) {
-					listener({
-						type: "message_update",
-						message: msg,
-						assistantMessageEvent: { type: "text_delta", delta: "finished-after-reclaim" },
-					} as AgentSessionEvent);
-				}
-				sessionManager.appendMessage(msg);
-				for (const listener of listeners) {
-					listener({ type: "agent_end", messages: [msg] } as AgentSessionEvent);
-				}
-				streaming = false;
-				turnEnded.resolve();
-				return true;
-			},
-			async waitForQuiescence(signal?: AbortSignal): Promise<void> {
-				if (!streaming || signal?.aborted) return;
-				const aborted = Promise.withResolvers<void>();
-				signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
-				await Promise.race([turnEnded.promise, aborted.promise]);
-			},
-			async abort(opts?: { reason?: string }): Promise<void> {
-				abortedReason = opts?.reason;
-				streaming = false;
-				turnEnded.resolve();
-			},
-			async dispose(): Promise<void> {
-				await sessionManager.close();
-			},
-		};
-
-		const connection = {
-			sessionUpdate: async (notification: SessionNotification) => {
-				updates.push(notification);
-			},
-			signal: abortController.signal,
-			closed: Promise.withResolvers<void>().promise,
-		} as unknown as AgentSideConnection;
-
-		const agent = new AcpAgent(connection, async () => fakeSession as unknown as AgentSession, undefined, {
-			path: "/pilot/mcp.json",
-			configs: { fleet: { type: "http", url: fleet.url } },
 		});
-		await agent.initialize({
-			protocolVersion: 1,
-			clientCapabilities: {},
-		} as Parameters<typeof agent.initialize>[0]);
 
-		const created = await agent.newSession({ cwd, mcpServers: [] });
-		const promptPromise = agent.prompt({
-			sessionId: created.sessionId,
-			prompt: [{ type: "text", text: "background work" }],
-		} as PromptRequest);
-		await turnEntered.promise;
+		try {
+			const created = await harness.agent.newSession({ cwd: harness.cwd, mcpServers: [] });
+			const session = harness.sessions.find(candidate => candidate.sessionId === created.sessionId);
+			if (!session) throw new Error("Expected created AgentSession");
+			expect(session.agent.state.tools.map(tool => tool.name)).toEqual(["mcp__fleet_ping"]);
 
-		const handoff = await agent.extMethod("_veyyon/sessions/background", { sessionId: created.sessionId });
-		expect(handoff.background).not.toBeNull();
-		const updatesBeforeFailedLoads = updates.length;
-
-		// Colliding client MCP list on both loadSession and resumeSession must reject without reclaiming.
-		await expect(
-			agent.loadSession({
+			const promptPromise = harness.agent.prompt({
 				sessionId: created.sessionId,
-				cwd,
-				mcpServers: [{ type: "http", name: "fleet", url: fleet.url, headers: [] }],
-			}),
-		).rejects.toThrow("conflicts");
-		await expect(
-			agent.resumeSession({
-				sessionId: created.sessionId,
-				cwd,
-				mcpServers: [{ type: "http", name: "fleet", url: fleet.url, headers: [] }],
-			}),
-		).rejects.toThrow("conflicts");
-		// Failing server connect must also reject without reclaiming.
-		await expect(
-			agent.loadSession({
-				sessionId: created.sessionId,
-				cwd,
-				mcpServers: [{ type: "http", name: "broken", url: broken.url, headers: [] }],
-			}),
-		).rejects.toThrow();
+				prompt: [{ type: "text", text: "background work" }],
+			} as PromptRequest);
+			while (streams.turns.length < 1) {
+				await delay(0);
+			}
+			const firstTurn = streams.turns[0]!;
+			await firstTurn.entered;
 
-		// Turn is still in background; emitted updates remain suppressed and background list still tracks it.
-		const bgList = (await agent.extMethod("_veyyon/sessions/background/list", {})) as {
-			sessions: Array<{ sessionId: string }>;
-		};
-		expect(bgList.sessions.map(item => item.sessionId)).toEqual([created.sessionId]);
+			const handoff = await harness.agent.extMethod("_veyyon/sessions/background", { sessionId: created.sessionId });
+			expect(handoff.background).not.toBeNull();
+			const updatesBeforeFailedLoads = harness.updates.length;
 
-		const hiddenMessage = makeAssistantMessage("must-stay-hidden");
-		for (const listener of listeners) {
-			listener({
-				type: "message_update",
-				message: hiddenMessage,
-				assistantMessageEvent: { type: "text_delta", delta: "must-stay-hidden" },
-			} as AgentSessionEvent);
+			// Colliding client MCP list on both loadSession and resumeSession must reject without reclaiming.
+			await expect(
+				harness.agent.loadSession({
+					sessionId: created.sessionId,
+					cwd: harness.cwd,
+					mcpServers: [{ type: "http", name: "fleet", url: fleet.url, headers: [] }],
+				}),
+			).rejects.toThrow("conflicts");
+			await expect(
+				harness.agent.resumeSession({
+					sessionId: created.sessionId,
+					cwd: harness.cwd,
+					mcpServers: [{ type: "http", name: "fleet", url: fleet.url, headers: [] }],
+				}),
+			).rejects.toThrow("conflicts");
+			// Failing server connect must also reject without reclaiming.
+			await expect(
+				harness.agent.loadSession({
+					sessionId: created.sessionId,
+					cwd: harness.cwd,
+					mcpServers: [{ type: "http", name: "broken", url: broken.url, headers: [] }],
+				}),
+			).rejects.toThrow();
+
+			// Turn is still in background; emitted updates remain suppressed and background list still tracks it.
+			const bgList = (await harness.agent.extMethod("_veyyon/sessions/background/list", {})) as {
+				sessions: Array<{ sessionId: string }>;
+			};
+			expect(bgList.sessions.map(item => item.sessionId)).toEqual([created.sessionId]);
+
+			firstTurn.emitText("must-stay-hidden");
+			await delay(0);
+			expect(
+				harness.updates
+					.slice(updatesBeforeFailedLoads)
+					.filter(item => item.update.sessionUpdate === "agent_message_chunk"),
+			).toEqual([]);
+
+			// Valid resume reclaims the live real AgentSession without aborting the turn.
+			await harness.agent.resumeSession({ sessionId: created.sessionId, cwd: harness.cwd, mcpServers: [] });
+			const bgListAfterReclaim = (await harness.agent.extMethod("_veyyon/sessions/background/list", {})) as {
+				sessions: Array<{ sessionId: string }>;
+			};
+			expect(bgListAfterReclaim.sessions).toEqual([]);
+			expect(firstTurn.isAborted()).toBe(false);
+
+			firstTurn.finish("finished-after-reclaim");
+			const promptResult = await promptPromise;
+			expect(promptResult.stopReason).toBe("end_turn");
+			const postReclaimChunks = harness.updates
+				.slice(updatesBeforeFailedLoads)
+				.filter(
+					item =>
+						item.sessionId === created.sessionId &&
+						item.update.sessionUpdate === "agent_message_chunk" &&
+						item.update.content.type === "text",
+				)
+				.map(item =>
+					item.update.sessionUpdate === "agent_message_chunk" && item.update.content.type === "text"
+						? item.update.content.text
+						: "",
+				);
+			expect(postReclaimChunks).toEqual(["finished-after-reclaim"]);
+
+			// Second held turn: after a failed load, background cancel still finds and cancels the real session.
+			const cancelPromptPromise = harness.agent.prompt({
+				sessionId: created.sessionId,
+				prompt: [{ type: "text", text: "background work to cancel" }],
+			} as PromptRequest);
+			while (streams.turns.length < 2) {
+				await delay(0);
+			}
+			const secondTurn = streams.turns[1]!;
+			await secondTurn.entered;
+			await harness.agent.extMethod("_veyyon/sessions/background", { sessionId: created.sessionId });
+			await expect(
+				harness.agent.loadSession({
+					sessionId: created.sessionId,
+					cwd: harness.cwd,
+					mcpServers: [{ type: "http", name: "fleet", url: fleet.url, headers: [] }],
+				}),
+			).rejects.toThrow("conflicts");
+			await expect(
+				harness.agent.extMethod("_veyyon/sessions/background/cancel", { sessionId: created.sessionId }),
+			).resolves.toEqual({ sessionId: created.sessionId });
+			const cancelledOutcome = await cancelPromptPromise;
+			expect(cancelledOutcome.stopReason).toBe("cancelled");
+			expect(secondTurn.isAborted()).toBe(true);
+		} finally {
+			streams.abortAll();
 		}
-		await delay(0);
-		expect(updates.slice(updatesBeforeFailedLoads)).toEqual([]);
-
-		// Background cancel still reaches the hidden session when not reclaimed; or valid resume reclaims once.
-		await agent.resumeSession({ sessionId: created.sessionId, cwd, mcpServers: [] });
-		const bgListAfterReclaim = (await agent.extMethod("_veyyon/sessions/background/list", {})) as {
-			sessions: Array<{ sessionId: string }>;
-		};
-		expect(bgListAfterReclaim.sessions).toEqual([]);
-		expect(abortedReason).toBeUndefined();
-
-		turnRelease.resolve();
-		const promptResult = await promptPromise;
-		expect(promptResult.stopReason).toBe("end_turn");
-		const postReclaimChunks = updates
-			.slice(updatesBeforeFailedLoads)
-			.filter(
-				item =>
-					item.sessionId === created.sessionId &&
-					item.update.sessionUpdate === "agent_message_chunk" &&
-					item.update.content.type === "text",
-			)
-			.map(item =>
-				item.update.sessionUpdate === "agent_message_chunk" && item.update.content.type === "text"
-					? item.update.content.text
-					: "",
-			);
-		expect(postReclaimChunks).toEqual(["finished-after-reclaim"]);
-
-		// Second held turn: after a failed load, background cancel still finds and cancels the session.
-		const cancelTurnEntered = Promise.withResolvers<void>();
-		const cancelTurnRelease = Promise.withResolvers<void>();
-		fakeSession.prompt = async (): Promise<boolean> => {
-			streaming = true;
-			turnEnded = Promise.withResolvers<void>();
-			cancelTurnEntered.resolve();
-			await cancelTurnRelease.promise;
-			streaming = false;
-			turnEnded.resolve();
-			return true;
-		};
-		const cancelPromptPromise = agent.prompt({
-			sessionId: created.sessionId,
-			prompt: [{ type: "text", text: "background work to cancel" }],
-		} as PromptRequest);
-		await cancelTurnEntered.promise;
-		await agent.extMethod("_veyyon/sessions/background", { sessionId: created.sessionId });
-		await expect(
-			agent.loadSession({
-				sessionId: created.sessionId,
-				cwd,
-				mcpServers: [{ type: "http", name: "fleet", url: fleet.url, headers: [] }],
-			}),
-		).rejects.toThrow("conflicts");
-		await expect(
-			agent.extMethod("_veyyon/sessions/background/cancel", { sessionId: created.sessionId }),
-		).resolves.toEqual({ sessionId: created.sessionId });
-		cancelTurnRelease.resolve();
-		const cancelledOutcome = await cancelPromptPromise;
-		expect(cancelledOutcome.stopReason).toBe("cancelled");
-		expect(abortedReason).toBeDefined();
 	});
+
+	it("does not stall an overlapping resume when another request already reclaimed a backgrounded session", async () => {
+		const slowGate = Promise.withResolvers<void>();
+		const slow = await startLoopbackMcpServer({ serverName: "slow", requestGate: slowGate.promise });
+		const fast = await startLoopbackMcpServer({ serverName: "fast" });
+		cleanupServers.push(slow, fast);
+
+		const streams = createControlledStreamController();
+		const harness = await createRealSessionHarness({ streamFn: streams.streamFn });
+
+		try {
+			const created = await harness.agent.newSession({ cwd: harness.cwd, mcpServers: [] });
+			const session = harness.sessions.find(candidate => candidate.sessionId === created.sessionId);
+			if (!session) throw new Error("Expected created AgentSession");
+
+			const promptPromise = harness.agent.prompt({
+				sessionId: created.sessionId,
+				prompt: [{ type: "text", text: "long running turn" }],
+			} as PromptRequest);
+			while (streams.turns.length < 1) {
+				await delay(0);
+			}
+			const turn = streams.turns[0]!;
+			await turn.entered;
+
+			const handoff = await harness.agent.extMethod("_veyyon/sessions/background", { sessionId: created.sessionId });
+			expect(handoff.background).not.toBeNull();
+
+			// Start slow resume first so it enters MCP setup against the backgrounded record.
+			const slowResume = harness.agent.resumeSession({
+				sessionId: created.sessionId,
+				cwd: harness.cwd,
+				mcpServers: [{ type: "http", name: "slow", url: slow.url, headers: [] }],
+			});
+			await slow.firstRequestSeen;
+
+			// Fast resume reclaims the live AgentSession while the turn is still streaming.
+			// Real AgentSession.waitForQuiescence() cannot observe the reclaim abort while inside waitForIdle().
+			await harness.agent.resumeSession({
+				sessionId: created.sessionId,
+				cwd: harness.cwd,
+				mcpServers: [{ type: "http", name: "fast", url: fast.url, headers: [] }],
+			});
+			expect(BackgroundSessions.global().list()).toEqual([]);
+			expect(session.agent.state.tools.map(tool => tool.name)).toEqual(["mcp__fast_ping"]);
+
+			// Unblock the slow resume: it must find the already-reclaimed session in `#sessions`
+			// and finish immediately WITHOUT waiting for the active turn to end.
+			slowGate.resolve();
+			const slowFinishedInTime = Promise.withResolvers<"finished" | "timeout">();
+			const timer = setTimeout(() => slowFinishedInTime.resolve("timeout"), 2_500);
+			try {
+				const race = await Promise.race([slowResume.then(() => "finished" as const), slowFinishedInTime.promise]);
+				expect(race).toBe("finished");
+			} finally {
+				clearTimeout(timer);
+			}
+			expect(turn.isAborted()).toBe(false);
+			expect(session.agent.state.tools.map(tool => tool.name)).toEqual(["mcp__slow_ping"]);
+
+			// Only now finish the active turn and confirm it ends cleanly.
+			turn.finish("turn-completed-after-overlapping-resume");
+			const promptResult = await promptPromise;
+			expect(promptResult.stopReason).toBe("end_turn");
+		} finally {
+			slowGate.resolve();
+			streams.abortAll();
+		}
+	}, 15_000);
 
 	it("attaches the session AuthStorage to ACP MCPManager so stored OAuth credentials authorize HTTP servers", async () => {
 		const oauthServer = await startLoopbackMcpServer({ serverName: "oauthsrv", toolName: "whoami" });

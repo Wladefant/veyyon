@@ -1126,13 +1126,23 @@ export class AcpAgent implements Agent {
 			if (configured && reclaimed) {
 				return { record: reclaimed, openedFromDisk: false };
 			}
-			// Its turn ended (or another load reclaimed it) while MCP setup was in flight.
-			await backgroundEntry.released;
+			// Another load may have already reclaimed the session while MCP setup was in flight.
+			// Check `#sessions` before awaiting `backgroundEntry.released`, because the real
+			// `AgentSession.waitForQuiescence()` cannot observe the reclaim abort while awaiting
+			// `waitForIdle()` during an active turn.
 			const claimedMeanwhile = this.#sessions.get(sessionId);
 			if (claimedMeanwhile) {
 				assertMatchingCwd(claimedMeanwhile.session, cwd);
 				await this.#configureMcpServers(claimedMeanwhile, mcpServers);
 				return { record: claimedMeanwhile, openedFromDisk: false };
+			}
+			// Its turn ended (or its release began) while MCP setup was in flight.
+			await backgroundEntry.released;
+			const claimedAfterRelease = this.#sessions.get(sessionId);
+			if (claimedAfterRelease) {
+				assertMatchingCwd(claimedAfterRelease.session, cwd);
+				await this.#configureMcpServers(claimedAfterRelease, mcpServers);
+				return { record: claimedAfterRelease, openedFromDisk: false };
 			}
 		} else {
 			// Its turn ended while the claim was being made: wait until its record is
