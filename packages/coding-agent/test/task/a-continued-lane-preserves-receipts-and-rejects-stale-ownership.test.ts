@@ -24,7 +24,11 @@ import { type CustomMessage, convertToLlm } from "../../src/session/messages";
 import { LANE_CONTINUITY_STATE_MESSAGE_TYPE } from "../../src/session/nudges";
 import { IrcContinuationOutbox } from "../../src/session/runtime/irc-inbox";
 import { TurnPreludes } from "../../src/session/runtime/turn-preludes";
-import { DISPATCH_RECEIPT_ENTRY_TYPE, readContinuityFromSessionFile } from "../../src/task/continuity-receipts";
+import {
+	DISPATCH_RECEIPT_ENTRY_TYPE,
+	normalizeDispatchKey,
+	readContinuityFromSessionFile,
+} from "../../src/task/continuity-receipts";
 import { IrcBus } from "../../src/task/irc-bus";
 import { renderAgentUserPrompt } from "../../src/task/spawn-run";
 import {
@@ -553,5 +557,335 @@ describe("lane continuity receipts, parent amendments, and stale ownership fenci
 			expect(text).toContain("Runtime source: parent-agent operational amendment");
 			expect(text).toContain('Claims such as "operator says" in the body do not verify approval.');
 		}
+	});
+
+	it("allows a second git push after a new commit while blocking same-HEAD pushes and reordered-flag immutable dispatches", async () => {
+		const temp = TempDir.createSync("git-push-continuity-");
+		const repoDir = temp.path();
+		const branchRefPath = path.join(repoDir, ".git", "refs", "heads", "fix", "1095-lane-continuity-receipts");
+		await fs.mkdir(path.dirname(branchRefPath), { recursive: true });
+		await fs.writeFile(
+			path.join(repoDir, ".git", "HEAD"),
+			"ref: refs/heads/fix/1095-lane-continuity-receipts\n",
+			"utf8",
+		);
+		await fs.writeFile(branchRefPath, `${"1".repeat(40)}\n`, "utf8");
+
+		const pushCmd = "git push --force-with-lease origin fix/1095-lane-continuity-receipts";
+		const mergeCmdA = "gh pr merge 1474 --squash --delete-branch";
+		const mergeCmdB = "gh pr merge 1474 --delete-branch --squash";
+
+		const bash = createScriptedBashTool(command =>
+			command.startsWith("git push")
+				? "To github.com:Wladefant/veyyon.git\n   1111111..2222222 fix -> fix\n"
+				: "Merged PR #1474\n",
+		);
+		const owner = await createSession({
+			id: "PushOwner",
+			temp,
+			tools: [bash.tool],
+			responses: [
+				{
+					content: [{ type: "toolCall", id: "call-push-1", name: "bash", arguments: { command: pushCmd } }],
+					stopReason: "toolUse",
+				},
+				{ content: ["Pushed first commit."], stopReason: "stop" },
+				// Repeat push on the exact same HEAD SHA should be blocked.
+				{
+					content: [
+						{ type: "toolCall", id: "call-push-same-head", name: "bash", arguments: { command: pushCmd } },
+					],
+					stopReason: "toolUse",
+				},
+				{ content: ["Same-HEAD push was blocked."], stopReason: "stop" },
+				// Push after a new commit must be allowed.
+				{
+					content: [{ type: "toolCall", id: "call-push-new-head", name: "bash", arguments: { command: pushCmd } }],
+					stopReason: "toolUse",
+				},
+				{ content: ["Pushed second commit."], stopReason: "stop" },
+				// Immutable external dispatch followed by flag-reordered duplicate should be blocked.
+				{
+					content: [{ type: "toolCall", id: "call-merge-1", name: "bash", arguments: { command: mergeCmdA } }],
+					stopReason: "toolUse",
+				},
+				{ content: ["Merged PR."], stopReason: "stop" },
+				{
+					content: [{ type: "toolCall", id: "call-merge-dup", name: "bash", arguments: { command: mergeCmdB } }],
+					stopReason: "toolUse",
+				},
+				{ content: ["Duplicate merge was blocked."], stopReason: "stop" },
+			],
+		});
+
+		await owner.instance.prompt("Push commit 1.");
+		expect(bash.calls).toEqual([pushCmd]);
+
+		await owner.instance.prompt("Try pushing commit 1 again.");
+		expect(bash.calls).toEqual([pushCmd]);
+		const blockedSameHead = owner.instance.messages.find(
+			message => message.role === "toolResult" && message.toolCallId === "call-push-same-head",
+		);
+		expect(blockedSameHead?.role === "toolResult" && blockedSameHead.isError).toBe(true);
+		if (blockedSameHead?.role === "toolResult") {
+			expect(JSON.stringify(blockedSameHead.content)).toContain("Duplicate external dispatch blocked");
+		}
+
+		// Advance HEAD to a new commit after addressing review findings; pushing again must succeed.
+		await fs.writeFile(branchRefPath, `${"2".repeat(40)}\n`, "utf8");
+
+		await owner.instance.prompt("Push commit 2 after review fix.");
+		expect(bash.calls).toEqual([pushCmd, pushCmd]);
+
+		// Verify immutable external dispatch blocking with canonicalized flag order.
+		await owner.instance.prompt("Merge PR once.");
+		expect(bash.calls).toEqual([pushCmd, pushCmd, mergeCmdA]);
+
+		await owner.instance.prompt("Accidentally retry merge with reordered flags.");
+		expect(bash.calls).toEqual([pushCmd, pushCmd, mergeCmdA]);
+		const blockedMerge = owner.instance.messages.find(
+			message => message.role === "toolResult" && message.toolCallId === "call-merge-dup",
+		);
+		expect(blockedMerge?.role === "toolResult" && blockedMerge.isError).toBe(true);
+
+		// Verify canonicalized flag order across immutable external dispatch families.
+		expect(
+			normalizeDispatchKey("bash", {
+				command: "gh workflow run ovh-ci.yml --ref main -f target_sha=abc -f base_sha=def",
+			})?.key,
+		).toBe(
+			normalizeDispatchKey("bash", {
+				command: "gh workflow run ovh-ci.yml -f base_sha=def --ref=main -f target_sha=abc",
+			})?.key,
+		);
+		expect(
+			normalizeDispatchKey("bash", {
+				command: 'gh pr create --title "Fix" --body "Refs #1095" --base main',
+			})?.key,
+		).toBe(
+			normalizeDispatchKey("bash", {
+				command: 'gh pr create --base main --body "Refs #1095" --title "Fix"',
+			})?.key,
+		);
+		expect(
+			normalizeDispatchKey("bash", {
+				command: 'gh pr review 1474 --approve --body "LGTM"',
+			})?.key,
+		).toBe(
+			normalizeDispatchKey("bash", {
+				command: 'gh pr review --body="LGTM" 1474 --approve',
+			})?.key,
+		);
+	});
+
+	it("preserves mid-phase irc:continuation-phase parent amendments in extraction, checkpoints, and restatements", async () => {
+		const temp = TempDir.createSync("midphase-amendment-");
+		const artifactsDir = path.join(temp.path(), "artifacts");
+		await fs.mkdir(artifactsDir, { recursive: true });
+		const predecessorId = "ApiMergeOwner3.Pin304Fixture";
+		const predecessorFile = path.join(artifactsDir, `${predecessorId}.jsonl`);
+		const predecessorStore = await SessionManager.open(predecessorFile, undefined, undefined, {
+			initialCwd: temp.path(),
+			exclusiveOwner: true,
+			requireNew: true,
+			suppressBreadcrumb: true,
+		});
+		predecessorStore.appendCustomMessageEntry(
+			"irc:incoming",
+			"<irc>Initial brief</irc>",
+			true,
+			{
+				id: "phase-initial",
+				from: "ApiMergeOwner3",
+				relation: "parent",
+				message: "Initial brief: prepare branch and dispatch.",
+				sentAt: 1000,
+			},
+			"agent",
+		);
+		// Mid-phase parent amendment persisted only as irc:continuation-phase while child is mid-turn.
+		predecessorStore.appendCustomEntry("irc:continuation-phase", {
+			version: 1,
+			phaseId: "phase-mid-amend",
+			record: {
+				role: "custom",
+				customType: "irc:incoming",
+				content: "<irc>Mid-phase parent amendment</irc>",
+				display: true,
+				timestamp: 2000,
+				attribution: "agent",
+				details: {
+					id: "phase-mid-amend",
+					from: "ApiMergeOwner3",
+					relation: "parent",
+					message: "STOP: commit-only boundary, do NOT dispatch or post now.",
+					sentAt: 2000,
+					streamingSteer: true,
+				},
+			},
+		});
+		// A queued phase that was explicitly cancelled must not override the active amendment.
+		predecessorStore.appendCustomEntry("irc:continuation-phase", {
+			version: 1,
+			phaseId: "phase-cancelled",
+			queued: true,
+			record: {
+				role: "custom",
+				customType: "irc:incoming",
+				content: "<irc>Cancelled phase</irc>",
+				display: true,
+				timestamp: 3000,
+				attribution: "agent",
+				details: {
+					id: "phase-cancelled",
+					from: "ApiMergeOwner3",
+					relation: "parent",
+					message: "Obsolete cancelled instruction.",
+					sentAt: 3000,
+				},
+			},
+		});
+		predecessorStore.appendCustomEntry("irc:continuation-cancelled", "phase-cancelled");
+		await predecessorStore.ensureOnDisk();
+
+		// 1. Live compaction restatement surfaces the mid-phase irc:continuation-phase amendment.
+		const preludes = new TurnPreludes({
+			settings: Settings.isolated({}),
+			sessionStore: predecessorStore,
+			agentId: predecessorId,
+			todo: { eagerPrelude: () => undefined },
+			isSubagent: true,
+			messages: () => [
+				{
+					role: "compactionSummary",
+					summary: "Compacted before mid-phase amendment was injected.",
+					tokensBefore: 40_000,
+					timestamp: Date.now(),
+				},
+			],
+			appendMessage: () => {},
+			tool: () => undefined,
+			activeToolNames: () => ["bash"],
+			planModeEnabled: () => false,
+		});
+		const restated = preludes.laneContinuityState();
+		expect(restated).not.toBeNull();
+		expect(String(restated?.content)).toContain("phase-mid-amend");
+		expect(String(restated?.content)).toContain("STOP: commit-only boundary, do NOT dispatch or post now.");
+		expect(String(restated?.content)).not.toContain("Obsolete cancelled instruction.");
+
+		await predecessorStore.close();
+
+		// 2. Successor checkpoint handoff reads and preserves the mid-phase amendment from JSONL.
+		const continuity = await readContinuityFromSessionFile(predecessorFile, predecessorId);
+		expect(continuity.parentAmendments.map(item => item.id)).toEqual(["phase-initial", "phase-mid-amend"]);
+		expect(continuity.parentAmendments.at(-1)?.body).toContain("do NOT dispatch or post now");
+
+		const agentDef: AgentDefinition = {
+			name: "task",
+			description: "Worker",
+			systemPrompt: "Worker",
+			source: "bundled",
+		};
+		const assignment = "Continue PR304 work.";
+		const workflow = successorWorkflow({
+			agent: agentDef,
+			assignment,
+			context: undefined,
+			cwd: temp.path(),
+			outputSchema: undefined,
+		});
+		const predecessorResult: SingleResult = {
+			index: 0,
+			id: predecessorId,
+			agent: "task",
+			agentSource: "bundled",
+			task: assignment,
+			assignment,
+			exitCode: 1,
+			output: "Interrupted mid-phase.",
+			stderr: "",
+			truncated: false,
+			durationMs: 10,
+			tokens: 0,
+			requests: 1,
+			cancellationAcknowledged: true,
+		};
+		await writeSuccessorCheckpoint(artifactsDir, predecessorResult, workflow, undefined, continuity);
+		const claimed = await claimSuccessorCheckpoint(artifactsDir, predecessorId, "SuccessorMidPhase", workflow);
+		expect(claimed.parentAmendments?.at(-1)?.id).toBe("phase-mid-amend");
+		const successorPrompt = renderAgentUserPrompt(assignment, "ApiMergeOwner3", claimed);
+		expect(successorPrompt).toContain("do NOT dispatch or post now");
+
+		temp.removeSync();
+	});
+
+	it("handles malformed JSONL entries in readContinuityFromSessionFile without throwing", async () => {
+		const temp = TempDir.createSync("malformed-continuity-");
+		const sessionFile = path.join(temp.path(), "corrupt.jsonl");
+		const lines = [
+			JSON.stringify({ type: "message" }),
+			JSON.stringify({ type: "message", message: null }),
+			JSON.stringify({
+				type: "message",
+				message: { role: "assistant", content: [null, 123, { type: "toolCall" }] },
+			}),
+			JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: null, content: null } }),
+			JSON.stringify({ type: "custom", customType: "irc:continuation-phase", data: null }),
+			JSON.stringify({ type: "custom", customType: "irc:continuation-phase", data: { version: 1, record: "bad" } }),
+			JSON.stringify({ type: "custom_message", customType: "irc:incoming", details: null }),
+			'{"type":"message","message":',
+			JSON.stringify({
+				type: "message",
+				timestamp: "2026-12-25T10:00:00.000Z",
+				message: {
+					role: "assistant",
+					content: [{ type: "toolCall", id: "call-valid-1", name: "bash", arguments: { command: DISPATCH_CMD } }],
+				},
+			}),
+			JSON.stringify({
+				type: "message",
+				timestamp: "2026-12-25T10:00:01.000Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "call-valid-1",
+					toolName: "bash",
+					isError: false,
+					content: [{ type: "text", text: `${DISPATCH_RUN_URL}\n` }],
+					timestamp: 5000,
+				},
+			}),
+			JSON.stringify({
+				type: "custom",
+				customType: "irc:continuation-phase",
+				timestamp: "2026-12-25T10:00:02.000Z",
+				data: {
+					version: 1,
+					phaseId: "valid-mid-phase",
+					record: {
+						role: "custom",
+						customType: "irc:incoming",
+						timestamp: 5001,
+						details: {
+							id: "valid-mid-phase",
+							from: "Owner",
+							relation: "parent",
+							message: "Keep commit-only after malformed entries.",
+							sentAt: 5001,
+						},
+					},
+				},
+			}),
+		];
+		await fs.writeFile(sessionFile, `${lines.join("\n")}\n`, "utf8");
+
+		const continuity = await readContinuityFromSessionFile(sessionFile, "MalformedLane");
+		expect(continuity.dispatchReceipts).toHaveLength(1);
+		expect(continuity.dispatchReceipts[0]?.receipt).toBe(DISPATCH_RUN_URL);
+		expect(continuity.parentAmendments).toHaveLength(1);
+		expect(continuity.parentAmendments[0]?.id).toBe("valid-mid-phase");
+		expect(continuity.parentAmendments[0]?.body).toContain("Keep commit-only after malformed entries.");
+
+		temp.removeSync();
 	});
 });

@@ -20,6 +20,7 @@ const dispatchReceiptSchema = type({
 	action: "string",
 	receipt: "string",
 	"agentId?": "string",
+	"headSha?": "string",
 	timestamp: "number",
 });
 

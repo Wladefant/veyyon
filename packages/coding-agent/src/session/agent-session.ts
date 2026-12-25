@@ -76,7 +76,16 @@ import type { ShakeMode, ShakeResult } from "@veyyon/kernel/session/shake-types"
 import type { SideCompleteImpl } from "@veyyon/kernel/session/side-complete";
 import { ToolChoiceQueue } from "@veyyon/kernel/session/tool-choice-queue";
 import { YieldQueue } from "@veyyon/kernel/session/yield-queue";
-import { attachTelegramTrace, errorMessage, logger, postmortem, prompt, Snowflake, withTimeout } from "@veyyon/utils";
+import {
+	attachTelegramTrace,
+	errorMessage,
+	isRecord,
+	logger,
+	postmortem,
+	prompt,
+	Snowflake,
+	withTimeout,
+} from "@veyyon/utils";
 import { contentText } from "@veyyon/utils/content-text";
 import { clearToolCallInFlight, markToolCallInFlight, reportAbandonedToolCalls } from "@veyyon/utils/inflight-marker";
 import { type HeartbeatHandle, joinHeartbeat, reportSilentDeaths } from "@veyyon/utils/session-heartbeat";
@@ -133,7 +142,15 @@ import { AgentRegistry } from "../registry/agent-registry";
 import { hasSuccessorClaim, hasSuccessorClaimInDir } from "../registry/successor-claim";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { isLivePromptGate } from "../system-prompt-builder/gate-registry";
-import { extractDispatchReceipts, findMatchingDispatchReceipt } from "../task/continuity-receipts";
+import {
+	DISPATCH_RECEIPT_ENTRY_TYPE,
+	extractDispatchReceiptFromCall,
+	extractDispatchReceipts,
+	findMatchingDispatchReceipt,
+	isGitPushCommand,
+	mutatesGitHeadBeforePush,
+	resolveGitPushHeadSha,
+} from "../task/continuity-receipts";
 import {
 	HELPER_IDS,
 	type HelperId,
@@ -1321,10 +1338,23 @@ export class AgentSession {
 		this.#config = config;
 		const previousBeforeToolCall = this.agent.beforeToolCall;
 		this.agent.beforeToolCall = async (context, signal) => {
+			if (context.toolCall.name !== "bash") {
+				return previousBeforeToolCall?.(context, signal);
+			}
+			const command =
+				isRecord(context.args) && typeof context.args.command === "string" ? context.args.command.trim() : "";
+			if (!command) {
+				return previousBeforeToolCall?.(context, signal);
+			}
+			const headSha =
+				isGitPushCommand(command) && !mutatesGitHeadBeforePush(command)
+					? await resolveGitPushHeadSha(command, this.sessionManager.getCwd())
+					: undefined;
 			const duplicate = findMatchingDispatchReceipt(
 				extractDispatchReceipts(this.sessionManager.getEntries(), this.#config.agentId),
 				context.toolCall.name,
 				context.args,
+				headSha ? { headSha } : undefined,
 			);
 			if (duplicate) {
 				return {
@@ -3060,7 +3090,30 @@ export class AgentSession {
 		) {
 			this.agent.abort(TERMINAL_TOOL_RESULT_ABORT_REASON);
 		}
+		if (ctx.toolCall.name === "bash" && !ctx.isError && isRecord(ctx.args) && typeof ctx.args.command === "string") {
+			const command = ctx.args.command.trim();
+			if (command && isGitPushCommand(command)) {
+				return this.#recordGitPushReceipt(ctx, command).then(() => this.#ttsr.afterToolCall(ctx));
+			}
+		}
 		return this.#ttsr.afterToolCall(ctx);
+	}
+
+	async #recordGitPushReceipt(ctx: AfterToolCallContext, command: string): Promise<void> {
+		const headSha = await resolveGitPushHeadSha(command, this.sessionManager.getCwd());
+		if (!headSha) return;
+		const receipt = extractDispatchReceiptFromCall(
+			"bash",
+			ctx.args,
+			contentText(ctx.result.content, { separator: "\n" }),
+			ctx.toolCall.id,
+			Date.now(),
+			this.#config.agentId,
+			{ headSha },
+		);
+		if (receipt) {
+			this.sessionManager.appendCustomEntry(DISPATCH_RECEIPT_ENTRY_TYPE, receipt);
+		}
 	}
 
 	/**
