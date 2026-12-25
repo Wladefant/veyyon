@@ -43,6 +43,10 @@ function getJwtExpiry(token: string): number {
 	return NEVER_EXPIRES;
 }
 
+function readOtpToken(value: unknown): string | undefined {
+	return typeof value === "string" ? value.trim() || undefined : undefined;
+}
+
 /** Build OAuthCredentials from a Perplexity JWT string. */
 function jwtToCredentials(jwt: string, email?: string): OAuthCredentials {
 	return {
@@ -178,8 +182,8 @@ async function httpEmailLogin(ctrl: OAuthController): Promise<OAuthCredentials> 
 	);
 
 	const verifyData = (await verifyResponse.json()) as {
-		token?: string;
-		challenge_token?: string;
+		token?: unknown;
+		challenge_token?: unknown;
 		status?: string;
 		error_code?: string;
 		text?: string;
@@ -194,7 +198,7 @@ async function httpEmailLogin(ctrl: OAuthController): Promise<OAuthCredentials> 
 		});
 	}
 
-	const token = verifyData.token ?? verifyData.challenge_token;
+	const token = readOtpToken(verifyData.token) ?? readOtpToken(verifyData.challenge_token);
 	if (!token) {
 		throw new AIError.OAuthError("Perplexity OTP verification response missing token", {
 			kind: "validation",

@@ -36,7 +36,7 @@ afterEach(() => {
 });
 
 /** Answers the three OTP endpoints the way Perplexity does and records each request. */
-function recordLoginRequests(verification: Record<string, string>): RecordedRequest[] {
+function recordLoginRequests(verification: Record<string, unknown>): RecordedRequest[] {
 	const requests: RecordedRequest[] = [];
 	vi.spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request, init?: RequestInit) => {
 		const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -64,8 +64,28 @@ describe("the Perplexity email login", () => {
 		expect(credentials.access).toBe("challenge-fixture");
 	});
 
+	for (const token of ["", " \t ", 42]) {
+		it(`accepts a trimmed challenge_token when token is ${JSON.stringify(token)}`, async () => {
+			recordLoginRequests({ token, challenge_token: " challenge-fixture " });
+			const credentials = await loginPerplexity(otpController());
+			expect(credentials.access).toBe("challenge-fixture");
+		});
+	}
+
+	for (const verification of [
+		{ token: "  ", challenge_token: "\t" },
+		{ token: 42, challenge_token: true },
+	]) {
+		it(`rejects unusable token fields ${JSON.stringify(verification)}`, async () => {
+			recordLoginRequests(verification);
+			await expect(loginPerplexity(otpController())).rejects.toThrow(
+				"Perplexity OTP verification response missing token",
+			);
+		});
+	}
+
 	it("prefers token when both fields are present", async () => {
-		recordLoginRequests({ token: "session-jwt-fixture", challenge_token: "challenge-fixture" });
+		recordLoginRequests({ token: " session-jwt-fixture ", challenge_token: "challenge-fixture" });
 		const credentials = await loginPerplexity(otpController());
 		expect(credentials.access).toBe("session-jwt-fixture");
 	});
