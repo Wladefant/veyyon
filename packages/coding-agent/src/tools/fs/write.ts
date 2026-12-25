@@ -1060,37 +1060,50 @@ export class WriteTool implements AgentTool<typeof writeSchema.value, WriteToolD
 			// Try ACP bridge first for editor-visible filesystem paths. Internal
 			// artifacts such as local:// plans are owned by veyyon, not the editor.
 			if (await routeWriteThroughBridge(this.session, path, absolutePath, writeContent, signal)) {
-				const { resultText, madeExecutable } = await this.#formatSuccessfulWriteResult(
+				const madeExecutable = await maybeMarkExecutableForShebang(absolutePath, writeContent);
+				const { resultText, madeExecutable: flaggedExecutable } = await this.#formatSuccessfulWriteResult(
 					absolutePath,
 					displayPath,
 					writeContent,
 					appliedConventions,
 					true,
+					madeExecutable,
 				);
 				return {
 					content: [{ type: "text", text: resultText }],
-					details: { resolvedPath: absolutePath, madeExecutable },
+					details: { resolvedPath: absolutePath, madeExecutable: flaggedExecutable },
 				};
 			}
 
-			const diagnostics = await this.#writethrough(absolutePath, writeContent, signal, batchRequest, dst =>
-				this.#deferredDiagnostics?.begin(dst),
+			let madeExecutable = false;
+			const diagnostics = await this.#writethrough(
+				absolutePath,
+				writeContent,
+				signal,
+				batchRequest,
+				dst => this.#deferredDiagnostics?.begin(dst),
+				async () => {
+					if (await maybeMarkExecutableForShebang(absolutePath, writeContent)) {
+						madeExecutable = true;
+					}
+				},
 			);
 			invalidateFsScanAfterWrite(absolutePath);
 			if (!this.#deferredDiagnostics || batchRequest?.flush === false) {
 				this.session.bumpFileMutationVersion?.(absolutePath);
 			}
-			const { resultText, madeExecutable } = await this.#formatSuccessfulWriteResult(
+			const { resultText, madeExecutable: flaggedExecutable } = await this.#formatSuccessfulWriteResult(
 				absolutePath,
 				displayPath,
 				writeContent,
 				appliedConventions,
 				false,
+				madeExecutable,
 			);
 			if (!diagnostics) {
 				return {
 					content: [{ type: "text", text: resultText }],
-					details: { resolvedPath: absolutePath, madeExecutable },
+					details: { resolvedPath: absolutePath, madeExecutable: flaggedExecutable },
 				};
 			}
 
@@ -1099,7 +1112,7 @@ export class WriteTool implements AgentTool<typeof writeSchema.value, WriteToolD
 				details: {
 					resolvedPath: absolutePath,
 					diagnostics,
-					madeExecutable,
+					madeExecutable: flaggedExecutable,
 					meta: outputMeta()
 						.diagnostics(diagnostics.summary, diagnostics.messages ?? [])
 						.get(),
@@ -1114,8 +1127,8 @@ export class WriteTool implements AgentTool<typeof writeSchema.value, WriteToolD
 		content: string,
 		appliedConventions: AppliedTextConventions,
 		routedThroughBridge: boolean,
+		madeExecutable: boolean,
 	): Promise<{ resultText: string; madeExecutable?: boolean }> {
-		const madeExecutable = await maybeMarkExecutableForShebang(absolutePath, content);
 		const header = maybeWriteSnapshotHeader(this.session, absolutePath, content);
 		const writeBytes = Buffer.byteLength(content, "utf8");
 		const conventionText =
