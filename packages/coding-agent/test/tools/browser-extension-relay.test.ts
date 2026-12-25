@@ -12,6 +12,7 @@ import {
 import { writeExtensionToken } from "@veyyon/coding-agent/tools/web/browser/extension-policy";
 import {
 	buildConnectUrl,
+	type ConnectUrlOptions,
 	ExtensionRelay,
 	type NavigationAudit,
 } from "@veyyon/coding-agent/tools/web/browser/extension-relay";
@@ -246,6 +247,119 @@ describe("owned connect bootstrap", () => {
 		expect(ext.callsOf("chrome.tabs.remove")[0]?.params).toEqual([42]);
 		cdp.close();
 		ext.close();
+	});
+
+	test.each([
+		{
+			label: "token",
+			mutate: (base: ConnectUrlOptions): ConnectUrlOptions => ({ ...base, token: "wrong-extension-token" }),
+		},
+		{
+			label: "endpoint",
+			mutate: (base: ConnectUrlOptions): ConnectUrlOptions => ({
+				...base,
+				relayUrl: base.relayUrl.replace(/\/[^/]+$/, "/wrong-relay-secret"),
+			}),
+		},
+		{
+			label: "protocolVersion",
+			mutate: (base: ConnectUrlOptions): ConnectUrlOptions => ({
+				...base,
+				protocolVersion: base.protocolVersion + 1,
+			}),
+		},
+		{
+			label: "extensionId",
+			mutate: (base: ConnectUrlOptions): ConnectUrlOptions => ({
+				...base,
+				extensionId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			}),
+		},
+		{
+			label: "clientName",
+			mutate: (base: ConnectUrlOptions): ConnectUrlOptions => ({
+				...base,
+				clientName: "other-client",
+			}),
+		},
+	])("rejects connect URL with wrong $label without reusing or removing unrelated tabs", async ({ mutate }) => {
+		const bootstrap = {
+			extensionId: "mmlmfjhmonkocbjadbfplnigmagldckm",
+			protocolVersion: 2,
+			token: EXTENSION_TOKEN,
+			clientName: "veyyon",
+		};
+		relay = ExtensionRelay.start({ instance: "test", bootstrap });
+		const r = relay;
+		const ext = await FakeExtension.connect(r.extensionUrl);
+		const exactOptions: ConnectUrlOptions = { ...bootstrap, relayUrl: r.extensionUrl };
+		const exactUrl = buildConnectUrl(exactOptions);
+		const mismatchedUrl = buildConnectUrl(mutate(exactOptions));
+		expect(mismatchedUrl).not.toBe(exactUrl);
+
+		ext.emit("chrome.tabs.onCreated", [{ id: 41, url: mismatchedUrl }]);
+		await expect(r.waitForExtension(50)).rejects.toThrow("did not connect");
+		expect(r.tabCount).toBe(0);
+		expect(r.getTrackedTabs()).toEqual([]);
+		expect(ext.callsOf("chrome.debugger.attach")).toHaveLength(0);
+		expect(ext.callsOf("chrome.tabs.remove")).toHaveLength(0);
+		expect(ext.callsOf("chrome.tabs.create")).toHaveLength(0);
+
+		ext.emit("chrome.tabs.onCreated", [{ id: 42, url: exactUrl }]);
+		await r.waitForExtension(2000);
+		const cdp = await CdpTestClient.connect(r.cdpUrl);
+		await until(() => r.tabCount === 1, "exact bootstrap ownership");
+		const created = await cdp.send("Target.createTarget", { url: "about:blank" });
+		expect(created.result?.targetId).toBe("ext-42");
+		expect(ext.callsOf("chrome.tabs.create")).toHaveLength(0);
+		expect(ext.callsOf("chrome.debugger.attach").map(call => call.params[0])).toEqual([{ tabId: 42 }]);
+		await cdp.send("Target.closeTarget", { targetId: "ext-42" });
+		await until(() => ext.callsOf("chrome.tabs.remove").length === 1, "exact bootstrap removal");
+		expect(ext.callsOf("chrome.tabs.remove").map(call => call.params)).toEqual([[42]]);
+		cdp.close();
+		ext.close();
+	});
+
+	test("fails closed and removes the bootstrap tab when Fetch.enable errors during registration", async () => {
+		const bootstrap = {
+			extensionId: "mmlmfjhmonkocbjadbfplnigmagldckm",
+			protocolVersion: 2,
+			token: EXTENSION_TOKEN,
+			clientName: "veyyon",
+		};
+		relay = ExtensionRelay.start({ instance: "test", bootstrap });
+		const r = relay;
+		const ext = await FakeExtension.connect(r.extensionUrl);
+		const cdp = await CdpTestClient.connect(r.cdpUrl);
+		await cdp.send("Target.setDiscoverTargets", { discover: true });
+		await cdp.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+		ext.failNext("Fetch.enable");
+		const url = buildConnectUrl({ ...bootstrap, relayUrl: r.extensionUrl });
+		ext.emit("chrome.tabs.onCreated", [{ id: 41, url: `${url}&unrelated=1` }]);
+		ext.emit("chrome.tabs.onCreated", [{ id: 42, url }]);
+		await until(() => ext.callsOf("chrome.tabs.remove").length === 1, "failed bootstrap tab removal");
+		await until(() => ext.callsOf("chrome.debugger.detach").length === 1, "failed bootstrap tab detach");
+		expect(ext.callsOf("chrome.tabs.remove").map(call => call.params)).toEqual([[42]]);
+		expect(ext.callsOf("chrome.debugger.detach").map(call => call.params)).toEqual([[{ tabId: 42 }]]);
+		const removal = ext.calls.findIndex(call => call.method === "chrome.tabs.remove");
+		const detach = ext.calls.findIndex(call => call.method === "chrome.debugger.detach");
+		expect(removal).toBeLessThan(detach);
+		expect(r.tabCount).toBe(0);
+		expect(r.getTrackedTabs()).toEqual([]);
+		expect(ext.callsOf("chrome.tabs.create")).toHaveLength(0);
+		expect(ext.callsOf("chrome.debugger.sendCommand").map(call => call.params[1])).toEqual(["Fetch.enable"]);
+		expect(cdp.events.some(event => event.params?.targetInfo !== undefined)).toBe(false);
+		expect(cdp.events.some(event => event.method === "Target.attachedToTarget")).toBe(false);
+		await expect(r.waitForExtension(50)).rejects.toThrow("did not connect");
+		const createReply = await cdp.send("Target.createTarget", { url: "about:blank" });
+		expect(createReply.error?.message).toContain("Fetch.enable refused by the fake");
+		expect(r.tabCount).toBe(0);
+		expect(ext.callsOf("chrome.tabs.create")).toHaveLength(0);
+		expect(ext.callsOf("chrome.debugger.attach").map(call => call.params[0])).toEqual([{ tabId: 42 }]);
+		await r.close();
+		await until(() => !ext.open, "extension transport closure");
+		expect(ext.callsOf("chrome.tabs.remove").map(call => call.params)).toEqual([[42]]);
+		cdp.close();
 	});
 
 	for (const failure of ["cancellation", "timeout"] as const) {
