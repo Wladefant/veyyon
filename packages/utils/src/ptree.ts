@@ -250,14 +250,24 @@ export class ChildProcess<In extends InMask = InMask> {
 		if (this.proc.killed) return;
 		const handle = processHandle(this.proc.pid);
 		if (handle) {
-			void handle.terminate()?.catch(e => void e);
-			return;
+			try {
+				const pending = handle.terminate();
+				void pending?.catch(() => this.#killDirect());
+				return;
+			} catch {
+				// Handle became unusable (e.g. exited pid or napi realm mismatch); fall through to direct kill.
+			}
 		}
-		// No addon means no tree walk, so a descendant that outlived its parent
-		// is not reached. Ending the direct child is what the runtime still
-		// offers, and it is what the exit handlers below wait on. `terminate()`
-		// hard-kills after its grace; the runtime kill does not, so a child that
-		// ignores SIGTERM would hold every wait on `exited` open.
+		this.#killDirect();
+	}
+
+	#killDirect(): void {
+		if (this.proc.killed || this.proc.exitCode !== null || this.proc.signalCode !== null) return;
+		// No usable native handle means no tree walk, so a descendant that outlived
+		// its parent is not reached. Ending the direct child is what the runtime
+		// still offers, and it is what the exit handlers below wait on.
+		// `terminate()` hard-kills after its grace; the runtime kill does not, so a
+		// child that ignores SIGTERM would hold every wait on `exited` open.
 		try {
 			this.proc.kill();
 		} catch {
