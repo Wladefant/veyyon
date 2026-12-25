@@ -438,9 +438,7 @@ function handleUninstall(manager: PluginManager, packages: string[], flags: Plug
 		flags,
 		PLUGIN_LIFECYCLE_VERBS.uninstall,
 		(marketplace, name) => marketplace.uninstallPlugin(name, flags.scope, { dryRun: flags.dryRun }),
-		async name => {
-			if (!flags.dryRun) await manager.uninstall(name);
-		},
+		name => manager.uninstall(name, { dryRun: flags.dryRun }),
 	);
 }
 

@@ -456,9 +456,9 @@ export class PluginManager {
 	 * its tools loaded, while `uninstall` answered "is not installed" and `disable`
 	 * was the only recourse.
 	 */
-	async uninstall(name: string): Promise<void> {
+	async uninstall(name: string, options: { dryRun?: boolean } = {}): Promise<void> {
 		validatePackageName(name);
-		await ensurePackageJson();
+		if (!options.dryRun) await ensurePackageJson();
 
 		// `bun uninstall` exits 0 even when the package was never a dependency,
 		// which would report success for a plugin that was never installed.
@@ -468,6 +468,7 @@ export class PluginManager {
 		if (!(name in deps) && !(name in config.plugins)) {
 			throw new Error(`Plugin ${name} is not installed. Run \`veyyon plugin list\` to see installed plugins.`);
 		}
+		if (options.dryRun) return;
 
 		// A linked plugin has no dependency entry for bun to remove: the install is
 		// the symlink itself, so drop that and the runtime state directly. Running

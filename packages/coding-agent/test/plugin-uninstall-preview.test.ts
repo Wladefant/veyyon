@@ -87,6 +87,22 @@ test("JSON previews preserve the linked plugin, runtime configuration, registry 
 	expect(await fs.readFile(path.join(cached, "index.js"), "utf8")).toBe("export {};");
 });
 
+for (const [name, reason] of [
+	["never-installed", "is not installed"],
+	["missing@market", "is not installed"],
+	["../escape", "is not a valid npm package name"],
+] as const) {
+	test(`dry-run rejects ${name} without printing a preview or creating files`, async () => {
+		const before = (await fs.readdir(root, { recursive: true })).sort();
+		await expect(runPluginCommand({ action: "uninstall", args: [name], flags: { dryRun: true } })).rejects.toThrow(
+			"exit 1",
+		);
+		expect(errors.join(" ")).toContain(reason);
+		expect(output).toEqual([]);
+		expect((await fs.readdir(root, { recursive: true })).sort()).toEqual(before);
+	});
+}
+
 test("a missing scope fails before printing a preview", async () => {
 	await expect(
 		runPluginCommand({ action: "uninstall", args: [id], flags: { dryRun: true, scope: "project" } }),
