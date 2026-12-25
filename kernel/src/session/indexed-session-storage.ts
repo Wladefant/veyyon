@@ -8,6 +8,7 @@ import {
 	type SessionStorage,
 	type SessionStorageStat,
 	type SessionStorageWriter,
+	SessionWriteConflictError,
 	sessionBodyToString,
 	type WriteTextAtomicOptions,
 } from "./session-storage";
@@ -82,6 +83,14 @@ export class IndexedSessionStorage implements SessionStorage {
 	#nextMtimeMs = 0;
 	#firstDrainError: Error | undefined;
 
+	#assertExpectedDiskSize(path: string, expectedDiskSize: number | null | undefined): void {
+		if (expectedDiskSize === undefined) return;
+		const actualSize = this.#index.get(path)?.size ?? null;
+		if (actualSize !== expectedDiskSize) {
+			throw new SessionWriteConflictError(path, expectedDiskSize, actualSize);
+		}
+	}
+
 	constructor(backend: SessionStorageBackend) {
 		this.#backend = backend;
 	}
@@ -131,7 +140,11 @@ export class IndexedSessionStorage implements SessionStorage {
 		return this.#index.has(path) ? "present" : "absent";
 	}
 
-	writeTextSync(path: string, body: SessionFileBody): void {
+	writeTextSync(path: string, body: SessionFileBody, options?: WriteTextAtomicOptions): void {
+		if (options?.commitGuard && !options.commitGuard()) {
+			throw new Error("Original journal changed before synchronous publication");
+		}
+		this.#assertExpectedDiskSize(path, options?.expectedDiskSize);
 		const content = sessionBodyToString(body);
 		const mtimeMs = this.#allocMtimeMs();
 		const title = titleUpdateFromSlot(parseTitleSlotFromContent(content));
@@ -238,6 +251,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		// awaitPath yield and bumped the epoch. Re-check before touching the
 		// index or enqueueing the backend publish.
 		if (commitGuard && !commitGuard()) return;
+		this.#assertExpectedDiskSize(path, options?.expectedDiskSize);
 		// Only now: this backend keeps the whole text (it indexes the byte length and
 		// the title slot), but an abandoned write should not pay to build it.
 		const content = sessionBodyToString(body);

@@ -828,6 +828,8 @@ export interface LoadedSessionFile {
 	 * and a byte appended to the file would continue that line instead of starting one.
 	 */
 	endsMidLine: boolean;
+	/** Byte length observed before loading, or `null` when the path did not exist. */
+	sourceSize?: number | null;
 }
 
 /** Exported for testing */
@@ -867,7 +869,14 @@ export async function loadSessionFile(
 		}
 	} catch (err) {
 		if (isEnoent(err)) {
-			return { entries: [], layout: undefined, endsMidLine: false, receiptLines: [], invalidReceiptEncoding: false };
+			return {
+				entries: [],
+				layout: undefined,
+				endsMidLine: false,
+				receiptLines: [],
+				invalidReceiptEncoding: false,
+				sourceSize: null,
+			};
 		}
 		throw err;
 	}
@@ -875,7 +884,14 @@ export async function loadSessionFile(
 	const { entries } = loaded;
 
 	if (before.size === 0) {
-		return { entries: [], layout: undefined, endsMidLine: false, receiptLines: [], invalidReceiptEncoding: false };
+		return {
+			entries: [],
+			layout: undefined,
+			endsMidLine: false,
+			receiptLines: [],
+			invalidReceiptEncoding: false,
+			sourceSize: 0,
+		};
 	}
 	if (entries.length === 0) {
 		throw new CorruptSessionFileError(filePath, "the non-empty file has no readable session header");
@@ -897,6 +913,7 @@ export async function loadSessionFile(
 		endsMidLine,
 		receiptLines: loaded.receiptLines,
 		invalidReceiptEncoding: loaded.invalidReceiptEncoding,
+		sourceSize: before.size,
 	};
 }
 
