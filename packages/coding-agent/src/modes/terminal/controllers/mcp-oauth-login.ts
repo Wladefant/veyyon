@@ -12,6 +12,7 @@ import {
 	discoverOAuthEndpoints,
 	fetchResourceMetadataScopes,
 	type OAuthEndpoints,
+	OAuthIssuerMismatchError,
 	resolveOAuthScopes,
 } from "../../../mcp";
 import { MCPOAuthFlow, type MCPStoredOAuthCredential, mcpOAuthCredentialId } from "../../../mcp/oauth-flow";
@@ -418,7 +419,8 @@ export function oauthRedirectOptions(oauth: MCPServerConfig["oauth"]): McpOAuthL
  * documents advertise. Configured scopes override discovery. Otherwise, scopes
  * from protected-resource metadata take precedence over a supported-set fallback.
  * A failed well-known discovery rejects unless `ignoreDiscoveryFailure` is set,
- * which reads it as no endpoints.
+ * which reads generic failures as no endpoints while still surfacing an
+ * {@link OAuthIssuerMismatchError}.
  */
 export async function oauthEndpointsForAuthFailure(
 	authResult: AuthDetectionResult,
@@ -432,7 +434,12 @@ export async function oauthEndpointsForAuthFailure(
 			protectedScopes: authResult.scopes,
 			scopes: options.configuredScopes,
 		});
-		return options.ignoreDiscoveryFailure ? await discovery.catch(() => null) : await discovery;
+		return options.ignoreDiscoveryFailure
+			? await discovery.catch(error => {
+					if (error instanceof OAuthIssuerMismatchError) throw error;
+					return null;
+				})
+			: await discovery;
 	}
 
 	const requested = resolveOAuthScopes(options.configuredScopes, oauth.explicitScopes ? oauth.scopes : undefined);

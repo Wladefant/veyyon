@@ -5,6 +5,7 @@ import {
 	extractMcpAuthServerUrl,
 	extractOAuthChallengeScopes,
 	fetchResourceMetadataScopes,
+	OAuthIssuerMismatchError,
 } from "@veyyon/coding-agent/mcp/oauth-discovery";
 import { mcpHttpFailure } from "@veyyon/coding-agent/mcp/transports/http-failure";
 import { type FetchInput, mockFetch } from "./helpers/fetch-mock";
@@ -763,6 +764,387 @@ describe("resource_metadata chain", () => {
 			resource: "https://gateway.example.com/my-service/custom-resource",
 		});
 		expect(calls).toContain("https://gateway.example.com/my-service/.well-known/oauth-protected-resource");
+	});
+
+	it("prefers the RFC 9728 protected-resource audience over the auth server's own resource field", async () => {
+		const fetchImpl = mockFetch((input: FetchInput) => {
+			const url = String(input);
+
+			if (url === "https://mcp.firecrawl.dev/.well-known/oauth-protected-resource/v2/mcp-oauth") {
+				return Response.json({
+					resource: "https://mcp.firecrawl.dev/v2/mcp-oauth",
+					authorization_servers: ["https://www.firecrawl.dev"],
+				});
+			}
+
+			if (url === "https://www.firecrawl.dev/.well-known/oauth-authorization-server") {
+				return Response.json({
+					issuer: "https://www.firecrawl.dev",
+					// The issuer's default audience (its REST API), not this MCP server.
+					resource: "https://api.firecrawl.dev/",
+					authorization_endpoint: "https://www.firecrawl.dev/api/oauth/authorize",
+					token_endpoint: "https://www.firecrawl.dev/api/oauth/token",
+				});
+			}
+
+			return new Response("not found", { status: 404 });
+		});
+
+		for (const resourceMetadataUrl of [
+			"https://mcp.firecrawl.dev/.well-known/oauth-protected-resource/v2/mcp-oauth",
+			undefined,
+		]) {
+			const oauth = await discoverOAuthEndpoints(
+				"https://mcp.firecrawl.dev/v2/mcp-oauth",
+				undefined,
+				resourceMetadataUrl,
+				{ fetch: fetchImpl },
+			);
+			expect(oauth).toMatchObject({
+				authorizationUrl: "https://www.firecrawl.dev/api/oauth/authorize",
+				tokenUrl: "https://www.firecrawl.dev/api/oauth/token",
+				resource: "https://mcp.firecrawl.dev/v2/mcp-oauth",
+			});
+		}
+	});
+
+	it("preserves protected-resource audience over nested oauth metadata resource and falls back when PRM omits resource", async () => {
+		const fetchWithResource = mockFetch((input: FetchInput) => {
+			const url = String(input);
+
+			if (url === "https://mcp.example.com/.well-known/oauth-protected-resource/svc") {
+				return Response.json({
+					resource: "https://mcp.example.com/svc",
+					authorization_servers: ["https://auth.example.com"],
+				});
+			}
+
+			if (url === "https://auth.example.com/.well-known/oauth-authorization-server") {
+				return Response.json({
+					issuer: "https://auth.example.com",
+					oauth: {
+						authorization_url: "https://auth.example.com/authorize",
+						token_url: "https://auth.example.com/token",
+						resource: "https://api.example.com/",
+					},
+				});
+			}
+
+			return new Response("not found", { status: 404 });
+		});
+
+		const preserved = await discoverOAuthEndpoints(
+			"https://mcp.example.com/svc",
+			undefined,
+			"https://mcp.example.com/.well-known/oauth-protected-resource/svc",
+			{ fetch: fetchWithResource },
+		);
+		expect(preserved?.resource).toBe("https://mcp.example.com/svc");
+
+		const fetchWithoutResource = mockFetch((input: FetchInput) => {
+			const url = String(input);
+
+			if (url === "https://mcp.example.com/.well-known/oauth-protected-resource/svc") {
+				return Response.json({
+					authorization_servers: ["https://auth.example.com"],
+				});
+			}
+
+			if (url === "https://auth.example.com/.well-known/oauth-authorization-server") {
+				return Response.json({
+					issuer: "https://auth.example.com",
+					resource: "https://api.example.com/",
+					authorization_endpoint: "https://auth.example.com/authorize",
+					token_endpoint: "https://auth.example.com/token",
+				});
+			}
+
+			return new Response("not found", { status: 404 });
+		});
+
+		const fallback = await discoverOAuthEndpoints(
+			"https://mcp.example.com/svc",
+			undefined,
+			"https://mcp.example.com/.well-known/oauth-protected-resource/svc",
+			{ fetch: fetchWithoutResource },
+		);
+		expect(fallback?.resource).toBe("https://api.example.com/");
+	});
+
+	it("reports advertised AS issuer mismatch instead of falling back to unadvertised origin-root, hint, or resource servers", async () => {
+		const gw = "https://gw.example";
+		const unadvertisedHint = "https://hint.example";
+		const serverUrl = `${gw}/slack/mcp`;
+		const resourceMetadataUrl = `${gw}/.well-known/oauth-protected-resource/slack/mcp`;
+		const slackAs = {
+			issuer: gw,
+			authorization_endpoint: `${gw}/slack/authorize`,
+			token_endpoint: `${gw}/slack/token`,
+		};
+		const rootAs = {
+			issuer: gw,
+			authorization_endpoint: `${gw}/v1/mcp/oauth/authorize`,
+			token_endpoint: `${gw}/v1/mcp/oauth/token`,
+		};
+		const hintAs = {
+			issuer: unadvertisedHint,
+			authorization_endpoint: `${unadvertisedHint}/authorize`,
+			token_endpoint: `${unadvertisedHint}/token`,
+		};
+		const routes: Record<string, unknown> = {
+			[resourceMetadataUrl]: { resource: serverUrl, authorization_servers: [`${gw}/slack`] },
+			[`${gw}/.well-known/oauth-authorization-server/slack`]: slackAs,
+			[`${gw}/slack/.well-known/oauth-authorization-server`]: slackAs,
+			[`${gw}/.well-known/oauth-protected-resource`]: { resource: gw, authorization_servers: [gw] },
+			[`${gw}/.well-known/oauth-authorization-server`]: rootAs,
+			[`${gw}/.well-known/openid-configuration`]: rootAs,
+			[`${gw}/slack/oauth/metadata`]: undefined,
+			[`${unadvertisedHint}/.well-known/oauth-authorization-server`]: hintAs,
+		};
+
+		const calls: string[] = [];
+		const fetchImpl = mockFetch((input: FetchInput) => {
+			const url = String(input);
+			calls.push(url);
+			const body = routes[url];
+			return body ? Response.json(body) : new Response("not found", { status: 404 });
+		});
+
+		const expectedError = new OAuthIssuerMismatchError([
+			{
+				authServer: `${gw}/slack`,
+				advertisedBy: resourceMetadataUrl,
+				issuer: gw,
+			},
+		]);
+
+		// Explicit resource_metadata hint without Mcp-Auth-Server
+		await expect(
+			discoverOAuthEndpoints(serverUrl, undefined, resourceMetadataUrl, { fetch: fetchImpl }),
+		).rejects.toThrow(expectedError);
+
+		// Explicit resource_metadata hint alongside an unadvertised Mcp-Auth-Server hint (same origin or distinct host)
+		calls.length = 0;
+		await expect(
+			discoverOAuthEndpoints(serverUrl, unadvertisedHint, resourceMetadataUrl, { fetch: fetchImpl }),
+		).rejects.toThrow(expectedError);
+		expect(calls.some(u => u.startsWith(unadvertisedHint))).toBe(false);
+		expect(calls).not.toContain(`${gw}/.well-known/oauth-protected-resource`);
+
+		await expect(discoverOAuthEndpoints(serverUrl, gw, resourceMetadataUrl, { fetch: fetchImpl })).rejects.toThrow(
+			expectedError,
+		);
+	});
+
+	it("does not fall back to unadvertised authServerUrl or serverUrl when advertised AS returns 404, but falls back when authorization_servers is omitted", async () => {
+		const serverUrl = "https://mcp.example/service/mcp";
+		const unadvertisedHint = "https://hint.example";
+		const advertisedAs = "https://advertised.example";
+		const metadataUrl = "https://mcp.example/.well-known/oauth-protected-resource/service/mcp";
+
+		const restrictedCalls: string[] = [];
+		const restrictedFetch = mockFetch((input: FetchInput) => {
+			const url = String(input);
+			restrictedCalls.push(url);
+			if (url === metadataUrl) {
+				return Response.json({
+					resource: serverUrl,
+					authorization_servers: [advertisedAs],
+				});
+			}
+			if (url === `${unadvertisedHint}/.well-known/oauth-authorization-server`) {
+				return Response.json({
+					issuer: unadvertisedHint,
+					authorization_endpoint: `${unadvertisedHint}/authorize`,
+					token_endpoint: `${unadvertisedHint}/token`,
+				});
+			}
+			if (url === "https://mcp.example/.well-known/oauth-authorization-server") {
+				return Response.json({
+					issuer: "https://mcp.example",
+					authorization_endpoint: "https://mcp.example/authorize",
+					token_endpoint: "https://mcp.example/token",
+				});
+			}
+			return new Response("not found", { status: 404 });
+		});
+
+		const rejected = await discoverOAuthEndpoints(serverUrl, unadvertisedHint, metadataUrl, {
+			fetch: restrictedFetch,
+		});
+		expect(rejected).toBeNull();
+		expect(restrictedCalls.some(u => u.startsWith(unadvertisedHint))).toBe(false);
+		expect(restrictedCalls).not.toContain("https://mcp.example/.well-known/oauth-authorization-server");
+
+		// Positive control: when authorization_servers is omitted or empty, fallback proceeds and keeps protectedResource.
+		for (const prmBody of [{ resource: serverUrl }, { resource: serverUrl, authorization_servers: [] }]) {
+			const fallbackFetch = mockFetch((input: FetchInput) => {
+				const url = String(input);
+				if (url === metadataUrl) return Response.json(prmBody);
+				if (url === `${unadvertisedHint}/.well-known/oauth-authorization-server`) {
+					return Response.json({
+						issuer: unadvertisedHint,
+						resource: "https://wrong-audience.example/",
+						authorization_endpoint: `${unadvertisedHint}/authorize`,
+						token_endpoint: `${unadvertisedHint}/token`,
+					});
+				}
+				return new Response("not found", { status: 404 });
+			});
+
+			const discovered = await discoverOAuthEndpoints(serverUrl, unadvertisedHint, metadataUrl, {
+				fetch: fallbackFetch,
+			});
+			expect(discovered).toMatchObject({
+				authorizationUrl: `${unadvertisedHint}/authorize`,
+				tokenUrl: `${unadvertisedHint}/token`,
+				resource: serverUrl,
+			});
+		}
+	});
+
+	it("stops probing resource-server fallbacks after fallback oauth-protected-resource advertises an invalid AS", async () => {
+		const gw = "https://gw.example";
+		const authHost = "https://auth.example";
+		const advertisedAs = `${authHost}/slack`;
+		const serverUrl = `${gw}/slack/mcp`;
+		const prmUrl = `${gw}/.well-known/oauth-protected-resource/slack/mcp`;
+		const calls: string[] = [];
+		const fetchImpl = mockFetch((input: FetchInput) => {
+			const url = String(input);
+			calls.push(url);
+			if (url === prmUrl) {
+				return Response.json({
+					resource: serverUrl,
+					authorization_servers: [advertisedAs],
+				});
+			}
+			if (url === `${advertisedAs}/.well-known/oauth-authorization-server`) {
+				return Response.json({
+					issuer: authHost,
+					authorization_endpoint: `${advertisedAs}/authorize`,
+					token_endpoint: `${advertisedAs}/token`,
+				});
+			}
+			// Unadvertised origin-root protected-resource metadata on the AS host must never be followed.
+			if (url === `${authHost}/.well-known/oauth-protected-resource`) {
+				return Response.json({ resource: authHost, authorization_servers: [authHost] });
+			}
+			if (url === `${authHost}/.well-known/oauth-authorization-server`) {
+				return Response.json({
+					issuer: authHost,
+					authorization_endpoint: `${authHost}/authorize`,
+					token_endpoint: `${authHost}/token`,
+				});
+			}
+			// Remaining resource-server fallback endpoints must not be probed after PRM advertises AS.
+			if (url === `${gw}/oauth/metadata` || url === `${gw}/slack/oauth/metadata`) {
+				return Response.json({
+					authorization_endpoint: `${gw}/fallback/authorize`,
+					token_endpoint: `${gw}/fallback/token`,
+				});
+			}
+			return new Response("not found", { status: 404 });
+		});
+
+		await expect(discoverOAuthEndpoints(serverUrl, undefined, undefined, { fetch: fetchImpl })).rejects.toThrow(
+			new OAuthIssuerMismatchError([
+				{
+					authServer: advertisedAs,
+					advertisedBy: prmUrl,
+					issuer: authHost,
+				},
+			]),
+		);
+		expect(calls).not.toContain(`${gw}/oauth/metadata`);
+		expect(calls).not.toContain(`${gw}/slack/oauth/metadata`);
+		expect(calls).not.toContain(`${authHost}/.well-known/oauth-protected-resource`);
+	});
+
+	it("uses a self-advertised authorization server at the resource's own URL", async () => {
+		const serverUrl = "https://host.example";
+		const metadataUrl = `${serverUrl}/.well-known/oauth-protected-resource`;
+
+		// Explicit resource_metadata hint pointing back to the resource server as AS
+		const hintFetch = mockFetch((input: FetchInput) => {
+			if (String(input) === metadataUrl) {
+				return Response.json({ resource: serverUrl, authorization_servers: [serverUrl] });
+			}
+			if (String(input) === `${serverUrl}/.well-known/oauth-authorization-server`) {
+				return Response.json({
+					issuer: serverUrl,
+					authorization_endpoint: `${serverUrl}/authorize`,
+					token_endpoint: `${serverUrl}/token`,
+				});
+			}
+			return new Response("not found", { status: 404 });
+		});
+		const fromHint = await discoverOAuthEndpoints(serverUrl, undefined, metadataUrl, { fetch: hintFetch });
+		expect(fromHint).toMatchObject({
+			authorizationUrl: `${serverUrl}/authorize`,
+			tokenUrl: `${serverUrl}/token`,
+			resource: serverUrl,
+		});
+
+		// Fallback probing without resource_metadata hint: resource server advertises itself as AS
+		// and exposes endpoints on /.mcp/auth (reached only after self-requeue as an issuer candidate).
+		const fallbackFetch = mockFetch((input: FetchInput) => {
+			if (String(input) === metadataUrl) {
+				return Response.json({ resource: serverUrl, authorization_servers: [serverUrl] });
+			}
+			if (String(input) === `${serverUrl}/.mcp/auth`) {
+				return Response.json({
+					authorization_endpoint: `${serverUrl}/authorize`,
+					token_endpoint: `${serverUrl}/token`,
+				});
+			}
+			return new Response("not found", { status: 404 });
+		});
+		const fromFallback = await discoverOAuthEndpoints(serverUrl, undefined, undefined, { fetch: fallbackFetch });
+		expect(fromFallback).toMatchObject({
+			authorizationUrl: `${serverUrl}/authorize`,
+			tokenUrl: `${serverUrl}/token`,
+			resource: serverUrl,
+		});
+	});
+
+	it("succeeds on a later advertised AS when an earlier advertised AS fails issuer validation", async () => {
+		const serverUrl = "https://mcp.example/svc";
+		const metadataUrl = "https://mcp.example/.well-known/oauth-protected-resource/svc";
+		const badAs = "https://bad.example/tenant";
+		const goodAs = "https://good.example/tenant";
+		const fetchImpl = mockFetch((input: FetchInput) => {
+			const url = String(input);
+			if (url === metadataUrl) {
+				return Response.json({
+					resource: serverUrl,
+					authorization_servers: [badAs, goodAs],
+				});
+			}
+			if (url === `${badAs}/.well-known/oauth-authorization-server`) {
+				return Response.json({
+					issuer: "https://bad.example",
+					authorization_endpoint: `${badAs}/authorize`,
+					token_endpoint: `${badAs}/token`,
+				});
+			}
+			if (url === `${goodAs}/.well-known/oauth-authorization-server`) {
+				return Response.json({
+					issuer: goodAs,
+					resource: "https://api.good.example/",
+					authorization_endpoint: `${goodAs}/authorize`,
+					token_endpoint: `${goodAs}/token`,
+				});
+			}
+			return new Response("not found", { status: 404 });
+		});
+
+		const oauth = await discoverOAuthEndpoints(serverUrl, undefined, metadataUrl, { fetch: fetchImpl });
+		expect(oauth).toMatchObject({
+			authorizationUrl: `${goodAs}/authorize`,
+			tokenUrl: `${goodAs}/token`,
+			resource: serverUrl,
+		});
 	});
 });
 
