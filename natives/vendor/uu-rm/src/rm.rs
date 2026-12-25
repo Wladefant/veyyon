@@ -14,7 +14,7 @@ use std::{
 	fs::{self, Metadata},
 	io::{self, Write},
 	ops::BitOr,
-	path::{MAIN_SEPARATOR, Path},
+	path::{Component, MAIN_SEPARATOR, Path, Prefix},
 };
 
 use clap::{
@@ -613,6 +613,17 @@ pub fn remove(files: &[&OsStr], options: &Options) -> bool {
 			continue;
 		}
 
+		// Refuse `.` / `..` operands (including Windows drive-relative forms
+		// like `C:`, `C:.`, `C:..`) before resolving or stat-ing, so they can
+		// never remove the scope working directory, its parent, or a symlinked
+		// working directory.
+		let cleaned = clean_trailing_slashes(file);
+		if path_is_current_or_parent_directory(cleaned) {
+			show_error!("{}", RmError::RefusingToRemoveDirectory(cleaned.as_os_str().to_os_string()));
+			had_err = true;
+			continue;
+		}
+
 		// Check if the path (potentially with trailing slash) resolves to root
 		// This needs to happen before symlink_metadata to catch cases like "rootlink/"
 		// where rootlink is a symlink to root.
@@ -982,21 +993,44 @@ fn prompt_file_permission_readonly(path: &Path, options: &Options, metadata: &Me
 	}
 }
 
+fn is_path_sep(byte: u8) -> bool {
+	byte == MAIN_SEPARATOR as u8 || (cfg!(windows) && byte == b'/')
+}
+
 /// Checks if the path is referring to current or parent directory , if it is
 /// referring to current or any parent directory in the file tree e.g  '/../..'
-/// , '../..'
+/// , '../..'. A Windows drive-relative operand counts by its remainder: `C:`
+/// alone names that drive's current directory, so it is refused like `.`.
 fn path_is_current_or_parent_directory(path: &Path) -> bool {
-	let path_str = os_str_as_bytes(path.as_os_str());
-	let dir_separator = MAIN_SEPARATOR as u8;
-	if let Ok(path_bytes) = path_str {
-		return path_bytes == *b"."
-			|| path_bytes == ([b'.', dir_separator])
-			|| path_bytes == *b".."
-			|| path_bytes == ([b'.', b'.', dir_separator])
-			|| path_bytes.ends_with(&[dir_separator, b'.'])
-			|| path_bytes.ends_with(&[dir_separator, b'.', b'.'])
-			|| path_bytes.ends_with(&[dir_separator, b'.', dir_separator])
-			|| path_bytes.ends_with(&[dir_separator, b'.', b'.', dir_separator]);
+	let mut components = path.components();
+	let is_drive_relative = matches!(
+		components.next(),
+		Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_))
+	) && !path.has_root();
+	if let Ok(mut path_bytes) = os_str_as_bytes(path.as_os_str()) {
+		if is_drive_relative {
+			// Strip the 2-byte ASCII drive prefix (`X:`) directly from the raw
+			// bytes rather than using `components.as_path()`, because Rust's
+			// `Components` normalizes away trailing `/.` segments.
+			path_bytes = &path_bytes[2..];
+			if path_bytes.is_empty() {
+				return true;
+			}
+		}
+		let mut end = path_bytes.len();
+		while end > 0 && is_path_sep(path_bytes[end - 1]) {
+			end -= 1;
+		}
+		let trimmed = &path_bytes[..end];
+		let last_segment = trimmed
+			.iter()
+			.rposition(|&b| is_path_sep(b))
+			.map_or(trimmed, |idx| &trimmed[idx + 1..]);
+		return last_segment == b"." || last_segment == b"..";
+	}
+	if is_drive_relative {
+		let rest = components.as_path();
+		return rest.as_os_str().is_empty() || path_is_current_or_parent_directory(rest);
 	}
 	false
 }
@@ -1184,5 +1218,158 @@ mod tests {
 		assert!(sentinel.is_file(), "sentinel must survive rm -rf \"\"");
 
 		std::fs::remove_dir_all(&cwd).ok();
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn drive_relative_current_and_parent_operands_are_detected() {
+		use std::path::Path;
+
+		use crate::path_is_current_or_parent_directory;
+
+		for refused in [
+			"C:",
+			"c:",
+			"C:.",
+			"C:..",
+			"C:./",
+			"C:../",
+			r"C:.\",
+			r"C:..\",
+			"C:sub/.",
+			"C:sub/..",
+			r"C:sub\.",
+			r"C:sub\..",
+		] {
+			assert!(
+				path_is_current_or_parent_directory(Path::new(refused)),
+				"expected {refused:?} to be refused",
+			);
+		}
+		for allowed in ["C:child", "c:child", "C:.hidden", "C:..hidden", r"C:\", "C:/"] {
+			assert!(
+				!path_is_current_or_parent_directory(Path::new(allowed)),
+				"expected {allowed:?} not to be treated as '.' or '..'",
+			);
+		}
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn drive_relative_operands_resolve_against_scope_cwd_and_refuse_cwd_or_parent() {
+		use std::{
+			collections::HashMap,
+			ffi::OsString,
+			io::{self, Write},
+			sync::{
+				Arc, Mutex,
+				atomic::{AtomicBool, AtomicU32, Ordering},
+			},
+			time::{SystemTime, UNIX_EPOCH},
+		};
+
+		use veyyon_uutils_ctx::{ScopeIo, scope};
+
+		struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+		impl Write for SharedBuf {
+			fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+				self.0.lock().unwrap().extend_from_slice(buf);
+				Ok(buf.len())
+			}
+
+			fn flush(&mut self) -> io::Result<()> {
+				Ok(())
+			}
+		}
+
+		fn run_rm(cwd: &std::path::Path, args: &[&str]) -> (i32, String) {
+			let stderr_buf = Arc::new(Mutex::new(Vec::new()));
+			let io = ScopeIo {
+				stdin:                 Box::new(io::empty()),
+				fds:                   Vec::new(),
+				stdin_is_search_input: false,
+				stdout:                Box::new(io::sink()),
+				stdout_is_terminal:    false,
+				stderr:                Box::new(SharedBuf(Arc::clone(&stderr_buf))),
+				cwd:                   cwd.to_path_buf(),
+				env:                   HashMap::new(),
+				cancel:                Arc::new(AtomicBool::new(false)),
+			};
+			let mut argv = vec![OsString::from("rm")];
+			argv.extend(args.iter().map(OsString::from));
+			let code = scope(io, || crate::run(argv));
+			let err = String::from_utf8_lossy(&stderr_buf.lock().unwrap()).into_owned();
+			(code, err)
+		}
+
+		static COUNTER: AtomicU32 = AtomicU32::new(0);
+		let nanos = SystemTime::now()
+			.duration_since(UNIX_EPOCH)
+			.unwrap()
+			.as_nanos();
+		let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+		let parent = std::env::temp_dir().join(format!(
+			"veyyon-rm-drive-rel-{}-{}-{}",
+			std::process::id(),
+			nanos,
+			seq
+		));
+		let cwd = parent.join("work");
+		std::fs::create_dir_all(cwd.join("child")).unwrap();
+		let parent_sentinel = parent.join("parent-sentinel");
+		let sentinel = cwd.join("sentinel");
+		let child_file = cwd.join("child").join("nested.txt");
+		let sibling_file = cwd.join("leaf.txt");
+		std::fs::write(&parent_sentinel, b"keep parent").unwrap();
+		std::fs::write(&sentinel, b"keep cwd").unwrap();
+		std::fs::write(&child_file, b"delete me").unwrap();
+		std::fs::write(&sibling_file, b"delete leaf").unwrap();
+
+		// Extract the drive prefix (e.g. `C:` or `G:`) from `cwd`.
+		let drive = cwd
+			.components()
+			.next()
+			.unwrap()
+			.as_os_str()
+			.to_str()
+			.unwrap()
+			.to_owned();
+		let drive_lower = drive.to_ascii_lowercase();
+
+		for operand in [
+			drive.clone(),
+			drive_lower.clone(),
+			format!("{drive}."),
+			format!("{drive}.."),
+			format!("{drive}./"),
+			format!("{drive}../"),
+			format!(r"{drive}.\"),
+			format!(r"{drive}..\"),
+		] {
+			let (code, err) = run_rm(&cwd, &["-rf", operand.as_str()]);
+			assert_eq!(code, 1, "expected refusal for {operand:?}, stderr: {err}");
+			assert!(
+				err.contains("refusing to remove '.' or '..' directory"),
+				"unexpected stderr for {operand:?}: {err}",
+			);
+			assert!(cwd.is_dir(), "cwd must survive rm -rf {operand:?}");
+			assert!(sentinel.is_file(), "sentinel must survive rm -rf {operand:?}");
+			assert!(parent_sentinel.is_file(), "parent sentinel must survive rm -rf {operand:?}");
+		}
+
+		let child = format!("{drive}child");
+		let (code, err) = run_rm(&cwd, &["-r", child.as_str()]);
+		assert_eq!(code, 0, "expected {child:?} removal to succeed, stderr: {err}");
+		assert!(!cwd.join("child").exists(), "cwd/child should be removed");
+		assert!(sentinel.is_file(), "sentinel must remain");
+
+		let leaf = format!("{drive_lower}leaf.txt");
+		let (code, err) = run_rm(&cwd, &[leaf.as_str()]);
+		assert_eq!(code, 0, "expected {leaf:?} removal to succeed, stderr: {err}");
+		assert!(!sibling_file.exists(), "cwd/leaf.txt should be removed");
+		assert!(sentinel.is_file(), "sentinel must remain");
+		assert!(parent_sentinel.is_file(), "parent sentinel must remain");
+
+		std::fs::remove_dir_all(&parent).ok();
 	}
 }
