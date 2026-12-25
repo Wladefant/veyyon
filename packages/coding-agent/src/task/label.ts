@@ -30,6 +30,7 @@ export async function generateTaskLabel(
 	obfuscateProviderText?: (text: string) => string,
 	completeImpl?: SideCompleteImpl,
 	liveModel?: Model<Api>,
+	signal?: AbortSignal,
 ): Promise<string | null> {
 	const trimmedAssignment = assignment.trim();
 	if (!trimmedAssignment) return null;
@@ -49,6 +50,7 @@ export async function generateTaskLabel(
 			TASK_LABEL_SYSTEM_PROMPT,
 			obfuscateProviderText,
 			completeImpl,
+			signal,
 		);
 	} catch {
 		logger.debug("task-label: generation failed", { sessionId });
