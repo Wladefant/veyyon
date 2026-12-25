@@ -36,7 +36,7 @@ export interface RuleFrontmatter {
 	/** Restrict matching to paths outside / inside the session working directory. */
 	pathScope?: "outside-cwd" | "inside-cwd";
 	/** Per-rule repeat policy, overriding `ttsr.repeatMode`. */
-	repeatMode?: "once" | "after-gap" | "per-compact";
+	repeatMode?: "once" | "after-gap" | "per-compact" | "always";
 	/** Messages before this rule may fire again, overriding `ttsr.repeatGap`. */
 	repeatGap?: number;
 	/** Transcript resets a `per-compact` rule waits out before firing again. */
@@ -85,9 +85,11 @@ export interface Rule {
 	 *
 	 * The global default retires a rule after one injection per session, which suits a rule stating
 	 * a convention and not one whose advice applies again to a different directory or file. A rule
-	 * author knows which kind theirs is; the global setting is a preference about noise.
+	 * author knows which kind theirs is; the global setting is a preference about noise. `always` is
+	 * a one-turn gap from the turn the reminder lands in, so the retry or continuation its own
+	 * reminder spawns cannot re-fire it.
 	 */
-	repeatMode?: "once" | "after-gap" | "per-compact";
+	repeatMode?: "once" | "after-gap" | "per-compact" | "always";
 	/** Messages before this rule may fire again, overriding the global `ttsr.repeatGap`. */
 	repeatGap?: number;
 	/**

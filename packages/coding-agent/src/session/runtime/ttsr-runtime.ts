@@ -497,14 +497,14 @@ export class TtsrRuntime {
 		this.#manager?.releaseInjectedByNames([...undelivered]);
 	}
 
-	#markInjected(ruleNames: string[]): void {
+	#markInjected(ruleNames: string[], deliveryTurn?: number): void {
 		const uniqueRuleNames = Array.from(
 			new Set(ruleNames.map(ruleName => ruleName.trim()).filter(ruleName => ruleName.length > 0)),
 		);
 		if (uniqueRuleNames.length === 0) {
 			return;
 		}
-		this.#manager?.markInjectedByNames(uniqueRuleNames);
+		this.#manager?.markInjectedByNames(uniqueRuleNames, deliveryTurn);
 		this.#host.sessionStore.appendTtsrInjection(uniqueRuleNames);
 	}
 
@@ -808,6 +808,10 @@ export class TtsrRuntime {
 		// Schedule retry after a short delay
 		const retryToken = ++this.#retryToken;
 		const generation = this.#host.promptGeneration();
+		// The aborted turn has not ended yet; its reminder lands in the retry, one turn later.
+		// Recording that turn now keeps the retry exempt even when this task runs before the
+		// aborted turn's turn_end.
+		const retryTurn = (this.#manager?.getMessageCount() ?? 0) + 1;
 		this.#host.schedulePostPromptTask(
 			async () => {
 				if (this.#retryToken !== retryToken) {
@@ -852,7 +856,7 @@ export class TtsrRuntime {
 						details,
 						"agent",
 					);
-					this.#markInjected(details.rules);
+					this.#markInjected(details.rules, retryTurn);
 				}
 				try {
 					await this.#host.agent.continue();

@@ -169,6 +169,16 @@ A rule can re-trigger only when:
 
 `messageCount` increments on `turn_end`, so gap is measured in completed turns, not stream chunks.
 
+### `repeatMode: "always"`
+
+`always` is rule-level only and applies a one-turn gap (`repeatGap = 1`) measured from the turn the reminder landed in, never earlier than the current turn (`Math.max(deliveryTurn, messageCount)`), and never lowering an existing record:
+
+- An interrupt reminder lands in the retry turn (`messageCount + 1`), captured when `TtsrRuntime` aborts so the retry stays exempt even if the timer-driven retry task runs before the aborted turn's `turn_end` is processed.
+- Deferred prose reminders and tool-scoped aside reminders are recorded via `onInjectionPersisted` when their `ttsr-injection` message is delivered at the start of the turn they land in, so that continuation or aside turn cannot re-fire the same rule.
+- On session resume, `restoreInjected()` records each restored rule at message count `0`, so a resumed `repeatMode: "always"` rule sits out the first turn after resume and is eligible from the second.
+
+Each firing therefore triggers at most once on the turn its reminder lands in, preventing same-turn re-trigger loops while firing again once that turn ends.
+
 ### `repeatMode: "per-compact"`
 
 A rule re-arms when the transcript is replaced, and `repeatCompactions` says how many replacements it waits out first (default 1). `resetForCompaction()` counts the event and drops the injection record only once `transcriptResets - resetAt >= repeatCompactions`.

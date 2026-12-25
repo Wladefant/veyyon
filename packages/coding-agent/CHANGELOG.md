@@ -23,6 +23,7 @@
 - Reject empty or malformed non-compact handoff documents lacking a `## Goal` heading before replacing session history, while allowing leading preamble text before `## Goal` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Keep isolated task capture and sandbox teardown alive across signal exits with a 120-second exit-only postmortem hold that unregisters once teardown settles ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Set `#!` shebang execute bits via an `onCommitted` writethrough hook before LSP `didSave` and diagnostics inspect newly written scripts ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
+- Gate per-rule TTSR `repeatMode: "always"` rules to a one-turn gap from the turn their reminder lands in so interrupt retries, deferred continuations, and tool asides cannot re-trigger the same rule on the same turn ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Advance empty regex matches by full Unicode code point in secret obfuscation so surrogate pairs are not split during global scanning ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Honor `mcp.startupTimeoutMs` when connecting client-declared MCP servers in ACP sessions while preserving per-server timeout and connection-abort bounds ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Fall back to `/v1/models` when LiteLLM rich-metadata discovery fails or times out instead of aborting discovery ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
