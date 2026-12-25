@@ -1,4 +1,5 @@
 import * as fs from "node:fs/promises";
+import * as http from "node:http";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -18,7 +19,7 @@ import {
 	sanitizeText,
 } from "@veyyon/utils";
 import { processHandle } from "@veyyon/utils/native-process";
-import { getProcessStartIdentity, isProcessInstanceAlive } from "@veyyon/utils/process-liveness";
+import { getProcessStartIdentity, isToolCallProcessAlive } from "@veyyon/utils/process-liveness";
 import { truncateHead, truncateHeadBytes, truncateTail, truncateTailBytes } from "../session/streaming-output";
 import { workerEnvFromParent } from "../subprocess/worker-client";
 import { acquireBrokerLease, releaseBrokerLease } from "./broker-lease";
@@ -37,12 +38,14 @@ import {
 	DAEMON_BROKER_RETIRING_ERROR,
 	DAEMON_CLEANUP_WAIT_ENV,
 	DAEMON_IDLE_GRACE_ENV,
+	DAEMON_NONCE_ENV,
 	DAEMON_PROJECT_DIR_ENV,
 	DAEMON_PTY_COLUMNS,
 	DAEMON_PTY_ROWS,
 	DAEMON_RUNTIME_DIR_ENV,
 	type DaemonCompletionRecord,
 	type DaemonOperation,
+	type DaemonReadyCondition,
 	type DaemonReadySpec,
 	type DaemonRpcResult,
 	type DaemonSignal,
@@ -64,7 +67,16 @@ const MAX_REQUEST_BYTES = 1024 * 1024;
 const LOG_ROTATE_BYTES = 25 * 1024 * 1024;
 const LOG_READ_BYTES = 2 * 1024 * 1024;
 const READINESS_BUFFER_CHARS = 64 * 1024;
+const RESTART_BASE_DELAY_MS = 1_000;
 const RESTART_MAX_DELAY_MS = 30_000;
+const RESTART_RESET_HEALTHY_MS = 30_000;
+/** Default maximum automatic restarts per consecutive failure episode before entering terminal failed state. */
+export const DEFAULT_MAX_CONSECUTIVE_RESTARTS = 5;
+const DEFAULT_HEALTH_TIMEOUT_MS = 2_000;
+const MAX_HEALTH_BODY_BYTES = 16 * 1024;
+const PORT_PROBE_TIMEOUT_MS = 2_000;
+const HEALTH_POLL_INTERVAL_MS = 250;
+const ADOPTED_HEALTH_MONITOR_MS = 5_000;
 /** Output carried in a retained completion record, in lines and in bytes. */
 const COMPLETION_TAIL_LINES = 40;
 const COMPLETION_TAIL_BYTES = 4_000;
@@ -132,10 +144,15 @@ interface ManagedDaemon {
 	stopRequested: boolean;
 	logReady: boolean;
 	portReady: boolean;
+	healthReady: boolean;
+	/** Timestamp when continuous verified healthy service began for the current generation. */
+	healthySince?: number;
 	readinessBuffer: string;
 	outputOffset: number;
 	readyPattern?: RegExp;
 	restartTimer?: NodeJS.Timeout;
+	/** Periodic health check for daemons with `ready.healthPath` to maintain `healthySince` and detect orphan death. */
+	healthMonitor?: NodeJS.Timeout;
 	consecutiveFailures: number;
 	persistQueue: Promise<void>;
 	/** Attribution for the death of the CURRENT generation, set before the signal goes out. */
@@ -156,6 +173,8 @@ interface ManagedDaemon {
 	completedGeneration?: number;
 	/** Boot + start identity of `snapshot.pid`, persisted so recovery never mistakes a recycled PID for the original process. */
 	processIdentity?: string | null;
+	/** Per-launch secret nonce passed via `VEYYON_DAEMON_NONCE` and persisted so orphan adoption verifies ownership. */
+	launchNonce?: string;
 }
 
 interface DaemonLogRead {
@@ -182,9 +201,10 @@ function syncReadyPending(record: ManagedDaemon): void {
 		record.snapshot.readyPending = undefined;
 		return;
 	}
-	const pending: ("log" | "port")[] = [];
+	const pending: DaemonReadyCondition[] = [];
 	if (!record.logReady) pending.push("log");
 	if (!record.portReady) pending.push("port");
+	if (!record.healthReady) pending.push("health");
 	record.snapshot.readyPending = pending.length > 0 ? pending : undefined;
 }
 
@@ -342,20 +362,191 @@ class DaemonLog {
 	}
 }
 
-function connectPort(host: string, port: number): Promise<boolean> {
-	const { promise, resolve } = Promise.withResolvers<boolean>();
+type PortProbeOutcome = "open" | "refused" | "unknown";
+
+function probePort(host: string, port: number, timeoutMs = PORT_PROBE_TIMEOUT_MS): Promise<PortProbeOutcome> {
+	const { promise, resolve } = Promise.withResolvers<PortProbeOutcome>();
 	const socket = net.createConnection({ host, port });
 	let settled = false;
-	const finish = (connected: boolean): void => {
+	const finish = (outcome: PortProbeOutcome): void => {
 		if (settled) return;
 		settled = true;
 		socket.destroy();
-		resolve(connected);
+		resolve(outcome);
 	};
-	socket.once("connect", () => finish(true));
-	socket.once("error", () => finish(false));
-	socket.setTimeout(250, () => finish(false));
+	socket.once("connect", () => finish("open"));
+	socket.once("error", error => {
+		const code = (error as NodeJS.ErrnoException).code;
+		finish(code === "ECONNREFUSED" ? "refused" : "unknown");
+	});
+	socket.setTimeout(timeoutMs, () => finish("unknown"));
 	return promise;
+}
+
+async function connectPort(host: string, port: number): Promise<boolean> {
+	return (await probePort(host, port, 250)) === "open";
+}
+
+type HealthProbeOutcome = "healthy" | "unhealthy" | "no-listener" | "unknown";
+
+interface HealthProbeResult {
+	outcome: HealthProbeOutcome;
+	statusCode?: number;
+	pid?: number;
+	nonce?: string;
+	detail?: string;
+}
+
+function parseHealthIdentity(body: string): { pid?: number; nonce?: string } {
+	if (!body.trim()) return {};
+	try {
+		const parsed: unknown = JSON.parse(body);
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
+		const record = parsed as Record<string, unknown>;
+		const pid =
+			typeof record.pid === "number" && Number.isSafeInteger(record.pid) && record.pid > 0 ? record.pid : undefined;
+		const nonce = typeof record.nonce === "string" && record.nonce.length > 0 ? record.nonce : undefined;
+		return { pid, nonce };
+	} catch {
+		return {};
+	}
+}
+
+function probeHealth(
+	host: string,
+	port: number,
+	healthPath: string,
+	timeoutMs = DEFAULT_HEALTH_TIMEOUT_MS,
+): Promise<HealthProbeResult> {
+	const { promise, resolve } = Promise.withResolvers<HealthProbeResult>();
+	let settled = false;
+	const finish = (result: HealthProbeResult): void => {
+		if (settled) return;
+		settled = true;
+		clearTimeout(timer);
+		resolve(result);
+	};
+	// Never send the launch nonce in the probe request, so an endpoint cannot echo it back.
+	// node:http does not follow redirects; 3xx responses are treated directly as unhealthy.
+	const request = http.request(
+		{
+			host,
+			port,
+			path: healthPath,
+			method: "GET",
+			headers: {
+				accept: "application/json, text/plain;q=0.5",
+				connection: "close",
+			},
+		},
+		response => {
+			const statusCode = response.statusCode ?? 0;
+			const chunks: Buffer[] = [];
+			let totalBytes = 0;
+			response.on("data", chunk => {
+				if (settled) return;
+				const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+				if (totalBytes + buf.byteLength > MAX_HEALTH_BODY_BYTES) {
+					response.destroy();
+					finish({
+						outcome: "unhealthy",
+						statusCode,
+						detail: `health response exceeded ${MAX_HEALTH_BODY_BYTES}-byte limit`,
+					});
+					return;
+				}
+				chunks.push(buf);
+				totalBytes += buf.byteLength;
+			});
+			response.once("end", () => {
+				if (statusCode >= 200 && statusCode < 300) {
+					const body = Buffer.concat(chunks).toString("utf8");
+					const identity = parseHealthIdentity(body);
+					finish({ outcome: "healthy", statusCode, ...identity });
+				} else {
+					finish({ outcome: "unhealthy", statusCode, detail: `HTTP ${statusCode}` });
+				}
+			});
+			response.once("close", () => {
+				if (settled) return;
+				finish({ outcome: "unhealthy", statusCode, detail: "response closed before completing" });
+			});
+			response.once("error", error => {
+				finish({ outcome: "unhealthy", statusCode, detail: errorMessage(error) });
+			});
+		},
+	);
+	const timer = setTimeout(() => {
+		request.destroy();
+		finish({ outcome: "unknown", detail: `health probe timed out after ${timeoutMs}ms` });
+	}, timeoutMs);
+	request.once("error", error => {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ECONNREFUSED") {
+			finish({ outcome: "no-listener", detail: "ECONNREFUSED" });
+		} else {
+			finish({ outcome: "unknown", detail: errorMessage(error) });
+		}
+	});
+	request.end();
+	return promise;
+}
+
+type ProcessIdentityOutcome = "same" | "gone-or-reused" | "unknown";
+
+interface VerifiedProcessIdentity {
+	outcome: ProcessIdentityOutcome;
+	handle: Process | null;
+}
+
+function verifyProcessIdentity(pid: number | undefined, persistedIdentity: string | null): VerifiedProcessIdentity {
+	if (pid === undefined) return { outcome: "unknown", handle: null };
+	if (!isProcessAlive(pid)) return { outcome: "gone-or-reused", handle: null };
+	if (persistedIdentity === null) return { outcome: "unknown", handle: null };
+	const actualBefore = getProcessStartIdentity(pid);
+	if (actualBefore === null) {
+		return { outcome: isProcessAlive(pid) ? "unknown" : "gone-or-reused", handle: null };
+	}
+	if (actualBefore !== persistedIdentity) return { outcome: "gone-or-reused", handle: null };
+	if (!isToolCallProcessAlive(pid, persistedIdentity)) return { outcome: "gone-or-reused", handle: null };
+	const handle = processHandle(pid);
+	const actualAfter = getProcessStartIdentity(pid);
+	if (actualAfter !== persistedIdentity) {
+		return { outcome: actualAfter === null && isProcessAlive(pid) ? "unknown" : "gone-or-reused", handle: null };
+	}
+	if (handle !== null && handle.status() !== "running") {
+		return { outcome: "gone-or-reused", handle: null };
+	}
+	return { outcome: "same", handle };
+}
+
+interface AdoptedOrphan {
+	pid: number;
+	identity: string;
+	handle: Process;
+}
+
+function verifyHealthyOrphan(
+	health: HealthProbeResult,
+	expectedNonce: string | undefined,
+	recordedPid?: number,
+	recordedIdentity?: string | null,
+): AdoptedOrphan | null {
+	if (health.outcome !== "healthy") return null;
+	if (!expectedNonce || health.nonce !== expectedNonce) return null;
+	const pid = health.pid;
+	if (pid === undefined) return null;
+	if (!isProcessAlive(pid)) return null;
+	const actualIdentity = getProcessStartIdentity(pid);
+	if (actualIdentity === null) return null;
+	if (recordedPid !== undefined && pid === recordedPid && recordedIdentity && actualIdentity !== recordedIdentity) {
+		return null;
+	}
+	if (!isToolCallProcessAlive(pid, actualIdentity)) return null;
+	const handle = processHandle(pid);
+	if (handle === null || handle.status() !== "running") return null;
+	if (getProcessStartIdentity(pid) !== actualIdentity) return null;
+	return { pid, identity: actualIdentity, handle };
 }
 
 type TreeState = "alive" | "dead" | "unknown";
@@ -468,6 +659,18 @@ class ProcessTree {
 	}
 }
 
+/** Optional policy overrides for `DaemonBroker`, used by deterministic lifecycle tests. */
+export interface DaemonBrokerOptions {
+	/** Maximum consecutive automatic restarts per failure episode (default 5). */
+	maxConsecutiveRestarts?: number;
+	/** Base delay for exponential restart backoff in milliseconds (default 1000). */
+	restartBaseDelayMs?: number;
+	/** Maximum delay for exponential restart backoff in milliseconds (default 30000). */
+	restartMaxDelayMs?: number;
+	/** Continuous verified healthy duration in milliseconds required to reset a failure episode (default 30000). */
+	restartResetHealthyMs?: number;
+}
+
 export class DaemonBroker {
 	readonly #projectDir: string;
 	readonly #runtimeDir: string;
@@ -475,6 +678,10 @@ export class DaemonBroker {
 	readonly #token: string;
 	readonly #idleGraceMs: number;
 	readonly #cleanupWaitMs: number;
+	readonly #maxConsecutiveRestarts: number;
+	readonly #restartBaseDelayMs: number;
+	readonly #restartMaxDelayMs: number;
+	readonly #restartResetHealthyMs: number;
 	readonly #cleanupTimers = new Map<string, NodeJS.Timeout>();
 	readonly #records = new Map<string, ManagedDaemon>();
 	/** Tail of the start, stop and restart chain per daemon name. A tail never rejects, so one failure cannot poison it. */
@@ -498,6 +705,7 @@ export class DaemonBroker {
 		token: string,
 		idleGraceMs: number,
 		cleanupWaitMs = DEFAULT_CLEANUP_WAIT_MS,
+		options: DaemonBrokerOptions = {},
 	) {
 		this.#projectDir = projectDir;
 		this.#runtimeDir = runtimeDir;
@@ -506,6 +714,30 @@ export class DaemonBroker {
 		this.#idleGraceMs = Number.isFinite(idleGraceMs) && idleGraceMs >= 0 ? idleGraceMs : DEFAULT_IDLE_GRACE_MS;
 		this.#cleanupWaitMs =
 			Number.isFinite(cleanupWaitMs) && cleanupWaitMs >= 0 ? cleanupWaitMs : DEFAULT_CLEANUP_WAIT_MS;
+		this.#maxConsecutiveRestarts =
+			typeof options.maxConsecutiveRestarts === "number" &&
+			Number.isSafeInteger(options.maxConsecutiveRestarts) &&
+			options.maxConsecutiveRestarts >= 0
+				? options.maxConsecutiveRestarts
+				: DEFAULT_MAX_CONSECUTIVE_RESTARTS;
+		this.#restartBaseDelayMs =
+			typeof options.restartBaseDelayMs === "number" &&
+			Number.isFinite(options.restartBaseDelayMs) &&
+			options.restartBaseDelayMs > 0
+				? options.restartBaseDelayMs
+				: RESTART_BASE_DELAY_MS;
+		this.#restartMaxDelayMs =
+			typeof options.restartMaxDelayMs === "number" &&
+			Number.isFinite(options.restartMaxDelayMs) &&
+			options.restartMaxDelayMs >= this.#restartBaseDelayMs
+				? options.restartMaxDelayMs
+				: Math.max(this.#restartBaseDelayMs, RESTART_MAX_DELAY_MS);
+		this.#restartResetHealthyMs =
+			typeof options.restartResetHealthyMs === "number" &&
+			Number.isFinite(options.restartResetHealthyMs) &&
+			options.restartResetHealthyMs > 0
+				? options.restartResetHealthyMs
+				: RESTART_RESET_HEALTHY_MS;
 	}
 
 	async run(): Promise<void> {
@@ -553,6 +785,7 @@ export class DaemonBroker {
 			clearTimeout(record.restartTimer);
 			clearTimeout(record.holdTimer);
 			this.#stopSampler(record);
+			this.#stopHealthMonitor(record);
 			await record.log?.close();
 			await record.persistQueue;
 		}
@@ -814,6 +1047,8 @@ export class DaemonBroker {
 			stopRequested: false,
 			logReady: !spec.ready?.log,
 			portReady: spec.ready?.port === undefined,
+			healthReady: spec.ready?.healthPath === undefined,
+			healthySince: spec.ready ? undefined : now,
 			readinessBuffer: "",
 			outputOffset: 0,
 			readyPattern: spec.ready?.log ? new RegExp(spec.ready.log, "u") : undefined,
@@ -840,9 +1075,13 @@ export class DaemonBroker {
 		record.stopRequested = false;
 		record.termination = undefined;
 		record.tree = undefined;
+		this.#stopHealthMonitor(record);
+		const now = Date.now();
 		record.snapshot.state = record.spec.ready ? "starting" : "running";
 		record.snapshot.ownershipUncertain = undefined;
-		record.snapshot.startedAt = Date.now();
+		record.snapshot.nextRestartAt = undefined;
+		record.snapshot.restartBudgetExhausted = undefined;
+		record.snapshot.startedAt = now;
 		record.snapshot.readyAt = undefined;
 		record.snapshot.exitedAt = undefined;
 		record.snapshot.exitCode = undefined;
@@ -851,9 +1090,12 @@ export class DaemonBroker {
 		record.snapshot.terminatedBy = undefined;
 		record.snapshot.pid = undefined;
 		record.processIdentity = undefined;
+		record.launchNonce = crypto.randomUUID();
 		record.snapshot.readyMatch = undefined;
 		record.logReady = !record.spec.ready?.log;
 		record.portReady = record.spec.ready?.port === undefined;
+		record.healthReady = record.spec.ready?.healthPath === undefined;
+		record.healthySince = record.spec.ready ? undefined : now;
 		syncReadyPending(record);
 		record.readinessBuffer = "";
 		record.outputOffset = 0;
@@ -865,6 +1107,9 @@ export class DaemonBroker {
 			if (record.snapshot.ownershipUncertain) return;
 			if (terminalState(record.snapshot.state)) return;
 			if (record.spec.ready?.port !== undefined) void this.#pollPort(record, generation, record.spec.ready);
+			if (record.spec.ready?.port !== undefined && record.spec.ready.healthPath !== undefined) {
+				void this.#pollHealth(record, generation, record.spec.ready);
+			}
 			this.#markReady(record);
 		} catch (error) {
 			const message = errorMessage(error);
@@ -883,7 +1128,11 @@ export class DaemonBroker {
 		record.pty = session;
 		const options = {
 			cwd: record.spec.cwd,
-			env: workerEnvFromParent({ TERM: "xterm-256color", ...record.spec.env }),
+			env: workerEnvFromParent({
+				TERM: "xterm-256color",
+				...record.spec.env,
+				...(record.launchNonce ? { [DAEMON_NONCE_ENV]: record.launchNonce } : {}),
+			}),
 			cols: DAEMON_PTY_COLUMNS,
 			rows: DAEMON_PTY_ROWS,
 		};
@@ -966,7 +1215,10 @@ export class DaemonBroker {
 	#launchPipe(record: ManagedDaemon, generation: number): void {
 		const process = Bun.spawn([record.spec.application, ...record.spec.args], {
 			cwd: record.spec.cwd,
-			env: workerEnvFromParent(record.spec.env),
+			env: workerEnvFromParent({
+				...record.spec.env,
+				...(record.launchNonce ? { [DAEMON_NONCE_ENV]: record.launchNonce } : {}),
+			}),
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",
@@ -1003,7 +1255,10 @@ export class DaemonBroker {
 		try {
 			const process = Bun.spawn([record.spec.application, ...record.spec.args], {
 				cwd: record.spec.cwd,
-				env: workerEnvFromParent(record.spec.env),
+				env: workerEnvFromParent({
+					...record.spec.env,
+					...(record.launchNonce ? { [DAEMON_NONCE_ENV]: record.launchNonce } : {}),
+				}),
 				stdio: ["ignore", output.fd, output.fd],
 				...ptree.detachedSpawnOptions(),
 			});
@@ -1093,10 +1348,14 @@ export class DaemonBroker {
 	}
 
 	async #refreshDetached(record: ManagedDaemon): Promise<void> {
-		if (!record.spec.detached || terminalState(record.snapshot.state)) return;
+		if (terminalState(record.snapshot.state)) return;
 		const generation = record.generation;
-		await this.#readDetachedOutput(record, generation);
-		if (generation !== record.generation || record.process) return;
+		if (record.spec.detached) {
+			await this.#readDetachedOutput(record, generation);
+		}
+		if (generation !== record.generation || record.process || record.pty || record.snapshot.state === "restarting") {
+			return;
+		}
 		// Only a positive observation of the tree's death settles. An unavailable handle is not a death.
 		if (record.tree?.state() !== "dead") return;
 		await this.#settle(record, generation);
@@ -1106,8 +1365,9 @@ export class DaemonBroker {
 		const host = ready.host ?? "127.0.0.1";
 		const port = ready.port;
 		if (port === undefined) return;
-		while (generation === record.generation && !terminalState(record.snapshot.state)) {
+		while (generation === record.generation && !terminalState(record.snapshot.state) && !this.#shuttingDown) {
 			if (await connectPort(host, port)) {
+				if (generation !== record.generation || terminalState(record.snapshot.state) || this.#shuttingDown) return;
 				record.portReady = true;
 				syncReadyPending(record);
 				this.#markReady(record);
@@ -1117,12 +1377,89 @@ export class DaemonBroker {
 		}
 	}
 
+	async #pollHealth(record: ManagedDaemon, generation: number, ready: DaemonReadySpec): Promise<void> {
+		const host = ready.host ?? "127.0.0.1";
+		const port = ready.port;
+		const healthPath = ready.healthPath;
+		if (port === undefined || healthPath === undefined) return;
+		const timeoutMs = ready.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS;
+		while (generation === record.generation && !terminalState(record.snapshot.state) && !this.#shuttingDown) {
+			const result = await probeHealth(host, port, healthPath, timeoutMs);
+			if (generation !== record.generation || terminalState(record.snapshot.state) || this.#shuttingDown) return;
+			if (result.outcome === "healthy") {
+				record.healthReady = true;
+				syncReadyPending(record);
+				this.#markReady(record);
+				return;
+			}
+			await sleep(HEALTH_POLL_INTERVAL_MS);
+		}
+	}
+
 	#markReady(record: ManagedDaemon): void {
 		if (!record.spec.ready || record.snapshot.state !== "starting") return;
-		if (!record.logReady || !record.portReady) return;
+		if (!record.logReady || !record.portReady || !record.healthReady) return;
+		const now = Date.now();
 		record.snapshot.state = "ready";
-		record.snapshot.readyAt = Date.now();
+		record.snapshot.readyAt = now;
+		record.healthySince = now;
 		persist(record);
+		if (record.spec.ready.healthPath !== undefined) {
+			this.#startHealthMonitor(record, record.generation);
+		}
+	}
+
+	#startHealthMonitor(record: ManagedDaemon, generation: number): void {
+		this.#stopHealthMonitor(record);
+		const ready = record.spec.ready;
+		if (ready?.port === undefined || ready.healthPath === undefined) return;
+		const host = ready.host ?? "127.0.0.1";
+		const port = ready.port;
+		const healthPath = ready.healthPath;
+		const timeoutMs = ready.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS;
+		const intervalMs = Math.min(
+			ADOPTED_HEALTH_MONITOR_MS,
+			Math.max(250, Math.floor(this.#restartResetHealthyMs / 3)),
+		);
+		let inFlight = false;
+		const monitor = setInterval(() => {
+			if (inFlight) return;
+			if (
+				generation !== record.generation ||
+				terminalState(record.snapshot.state) ||
+				record.snapshot.state === "restarting" ||
+				this.#shuttingDown
+			) {
+				this.#stopHealthMonitor(record);
+				return;
+			}
+			inFlight = true;
+			void (async () => {
+				try {
+					if (!record.process && !record.pty && record.tree?.state() === "dead") {
+						await this.#settle(record, generation);
+						return;
+					}
+					const result = await probeHealth(host, port, healthPath, timeoutMs);
+					if (generation !== record.generation || terminalState(record.snapshot.state) || this.#shuttingDown)
+						return;
+					if (result.outcome === "healthy") {
+						if (record.healthySince === undefined) record.healthySince = Date.now();
+					} else {
+						record.healthySince = undefined;
+					}
+				} finally {
+					inFlight = false;
+				}
+			})();
+		}, intervalMs);
+		monitor.unref();
+		record.healthMonitor = monitor;
+	}
+
+	#stopHealthMonitor(record: ManagedDaemon): void {
+		clearInterval(record.healthMonitor);
+		record.healthMonitor = undefined;
 	}
 
 	async #onPtyExit(record: ManagedDaemon, generation: number, result: PtyRunResult): Promise<void> {
@@ -1180,14 +1517,18 @@ export class DaemonBroker {
 		}
 		clearTimeout(record.holdTimer);
 		record.holdTimer = undefined;
+		this.#stopHealthMonitor(record);
 		await this.#readDetachedOutput(record, generation);
 		if (generation !== record.generation) return;
+		const settledAt = Date.now();
+		const healthyDuration = record.healthySince === undefined ? 0 : settledAt - record.healthySince;
+		record.healthySince = undefined;
 		// Capture the terminating signal BEFORE clearing record.process below, so a signal-killed process
 		// reports the signal rather than a misleading numeric exit code (DOG-2). A PTY-run daemon carries its
 		// signal in `ptySignal`. An operator stop goes through #stopRecord, which attributes SIGTERM.
 		// Name the killer. An operator-signal attribution expires: a trapped signal does not kill.
 		let attribution = record.termination;
-		if (attribution?.owner === "operator-signal" && Date.now() - attribution.at > SIGNAL_ATTRIBUTION_WINDOW_MS) {
+		if (attribution?.owner === "operator-signal" && settledAt - attribution.at > SIGNAL_ATTRIBUTION_WINDOW_MS) {
 			attribution = undefined;
 		}
 		record.termination = undefined;
@@ -1198,10 +1539,11 @@ export class DaemonBroker {
 		record.pty = undefined;
 		record.snapshot.pid = undefined;
 		record.processIdentity = undefined;
-		record.snapshot.exitedAt = Date.now();
+		record.snapshot.exitedAt = settledAt;
 		record.snapshot.exitCode = signal ? undefined : exitCode;
 		record.snapshot.signal = signal ?? undefined;
 		record.snapshot.readyPending = undefined;
+		record.snapshot.nextRestartAt = undefined;
 		if (attribution) {
 			record.snapshot.terminatedBy = attribution.owner;
 			record.snapshot.exitReason = attribution.reason;
@@ -1221,51 +1563,182 @@ export class DaemonBroker {
 			!record.stopRequested &&
 			(record.spec.restart === "always" || (record.spec.restart === "on-failure" && failed));
 		if (shouldRestart && !this.#shuttingDown) {
-			this.#queueCompletion(record, failed ? "failed" : "exited");
-			const uptime = Date.now() - record.snapshot.startedAt;
-			record.consecutiveFailures = uptime >= 30_000 ? 0 : record.consecutiveFailures + 1;
-			record.snapshot.restartCount++;
-			record.snapshot.state = "restarting";
-			const delay = exponentialBackoffDelay(record.consecutiveFailures, {
-				baseMs: 1_000,
-				maxMs: RESTART_MAX_DELAY_MS,
-				jitter: 0,
-			});
-			record.log?.append(
-				`\n[daemon exited${exitCode === undefined ? "" : ` with code ${exitCode}`}; restarting in ${delay}ms]\n`,
-			);
-			persist(record);
-			clearTimeout(record.restartTimer);
-			record.restartTimer = setTimeout(() => {
-				record.restartTimer = undefined;
-				void this.#serialized(record.snapshot.name, async () => {
-					if (
-						generation !== record.generation ||
-						record.stopRequested ||
-						this.#shuttingDown ||
-						this.#records.get(record.snapshot.name) !== record ||
-						record.snapshot.state !== "restarting"
-					) {
-						return;
-					}
-					await this.#launch(record);
+			const nextConsecutiveFailures =
+				healthyDuration >= this.#restartResetHealthyMs ? 0 : record.consecutiveFailures + 1;
+			if (nextConsecutiveFailures > this.#maxConsecutiveRestarts) {
+				record.consecutiveFailures = nextConsecutiveFailures;
+				record.snapshot.restartBudgetExhausted = true;
+				const baseReason = record.snapshot.exitReason ?? "process exited";
+				record.snapshot.exitReason = `${baseReason}; restart budget exhausted after ${this.#maxConsecutiveRestarts} consecutive automatic restarts`;
+				record.log?.append(
+					`\n[daemon restart budget exhausted after ${this.#maxConsecutiveRestarts} consecutive automatic restarts; stopped retrying]\n`,
+				);
+			} else {
+				if (record.completedGeneration !== generation) {
+					record.completedGeneration = generation;
+					this.#queueCompletion(record, failed ? "failed" : "exited");
+				}
+				record.consecutiveFailures = nextConsecutiveFailures;
+				record.snapshot.restartCount++;
+				record.snapshot.state = "restarting";
+				const delay = exponentialBackoffDelay(record.consecutiveFailures, {
+					baseMs: this.#restartBaseDelayMs,
+					maxMs: this.#restartMaxDelayMs,
+					jitter: 0,
 				});
-			}, delay);
-			return;
+				record.snapshot.nextRestartAt = settledAt + delay;
+				record.log?.append(
+					`\n[daemon exited${exitCode === undefined ? "" : ` with code ${exitCode}`}; restarting in ${delay}ms]\n`,
+				);
+				persist(record);
+				clearTimeout(record.restartTimer);
+				record.restartTimer = setTimeout(() => {
+					record.restartTimer = undefined;
+					void this.#serialized(record.snapshot.name, () => this.#runScheduledRestart(record, generation));
+				}, delay);
+				return;
+			}
 		}
 		// Close the log and queue the completion record BEFORE the terminal state becomes visible.
 		// Bounded final drain: bytes the child already wrote reach the log. An inherited pipe cannot block settle.
 		await Promise.race([record.drained, sleep(250)]);
 		await record.log?.close();
 		record.log = undefined;
-		const state = failed && !record.stopRequested ? "failed" : "exited";
-		this.#queueCompletion(record, state);
+		const state = (failed || record.snapshot.restartBudgetExhausted) && !record.stopRequested ? "failed" : "exited";
+		if (record.completedGeneration !== generation) {
+			record.completedGeneration = generation;
+			this.#queueCompletion(record, state);
+		}
 		record.snapshot.state = state;
 		persist(record);
 		this.#scheduleCleanup(record);
 		// The process that ended may have been the last thing this broker supervised, or the persistent
 		// daemon that held it up past the last client, so the idle reaper is re-armed here rather than
 		// only on client close.
+		this.#scheduleIdleShutdown();
+	}
+
+	async #runScheduledRestart(record: ManagedDaemon, generation: number): Promise<void> {
+		if (
+			generation !== record.generation ||
+			record.stopRequested ||
+			this.#shuttingDown ||
+			this.#records.get(record.snapshot.name) !== record ||
+			record.snapshot.state !== "restarting"
+		) {
+			return;
+		}
+		const ready = record.spec.ready;
+		if (ready?.port !== undefined) {
+			const host = ready.host ?? "127.0.0.1";
+			const port = ready.port;
+			if (ready.healthPath !== undefined) {
+				const health = await probeHealth(
+					host,
+					port,
+					ready.healthPath,
+					ready.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS,
+				);
+				if (
+					generation !== record.generation ||
+					record.stopRequested ||
+					this.#shuttingDown ||
+					this.#records.get(record.snapshot.name) !== record ||
+					record.snapshot.state !== "restarting"
+				) {
+					return;
+				}
+				if (health.outcome !== "no-listener") {
+					const adopted = verifyHealthyOrphan(health, record.launchNonce);
+					if (adopted) {
+						this.#adoptHealthyOrphan(record, adopted, host, port, ready.healthPath);
+						return;
+					}
+					const reason =
+						health.outcome === "healthy"
+							? `refused automatic restart because http://${host}:${port}${ready.healthPath} answered 2xx without verified launch identity; stop the existing listener before restarting`
+							: health.outcome === "unhealthy"
+								? `refused automatic restart because http://${host}:${port}${ready.healthPath} is occupied and unhealthy (${health.detail ?? "non-2xx"}); stop the existing listener before restarting`
+								: `refused automatic restart because probing http://${host}:${port}${ready.healthPath} was indeterminate (${health.detail ?? "unknown"}); verify the port is free before restarting`;
+					await this.#blockScheduledRestart(record, reason);
+					return;
+				}
+			} else {
+				const portState = await probePort(host, port);
+				if (
+					generation !== record.generation ||
+					record.stopRequested ||
+					this.#shuttingDown ||
+					this.#records.get(record.snapshot.name) !== record ||
+					record.snapshot.state !== "restarting"
+				) {
+					return;
+				}
+				if (portState !== "refused") {
+					const reason =
+						portState === "open"
+							? `refused automatic restart because ${host}:${port} is already in use; stop the existing listener before restarting`
+							: `refused automatic restart because probing ${host}:${port} was indeterminate; verify the port is free before restarting`;
+					await this.#blockScheduledRestart(record, reason);
+					return;
+				}
+			}
+		}
+		await this.#launch(record);
+	}
+
+	#adoptHealthyOrphan(
+		record: ManagedDaemon,
+		adopted: AdoptedOrphan,
+		host: string,
+		port: number,
+		healthPath: string,
+	): void {
+		const now = Date.now();
+		record.generation++;
+		record.snapshot.generation = record.generation;
+		record.stopRequested = false;
+		record.termination = undefined;
+		record.process = undefined;
+		record.input = undefined;
+		record.pty = undefined;
+		record.snapshot.pid = adopted.pid;
+		record.processIdentity = adopted.identity;
+		record.tree = new ProcessTree(adopted.pid, adopted.handle);
+		record.snapshot.state = "ready";
+		record.snapshot.ownershipUncertain = undefined;
+		record.snapshot.restartBudgetExhausted = undefined;
+		record.snapshot.nextRestartAt = undefined;
+		record.snapshot.readyAt = now;
+		record.snapshot.exitedAt = undefined;
+		record.snapshot.exitCode = undefined;
+		record.snapshot.signal = undefined;
+		record.snapshot.exitReason = undefined;
+		record.snapshot.terminatedBy = undefined;
+		record.logReady = true;
+		record.portReady = true;
+		record.healthReady = true;
+		record.healthySince = now;
+		syncReadyPending(record);
+		record.log?.append(
+			`\n[adopted verified healthy instance pid=${adopted.pid} on http://${host}:${port}${healthPath}; skipped respawn]\n`,
+		);
+		this.#startSampler(record, record.generation);
+		this.#startHealthMonitor(record, record.generation);
+		persist(record);
+	}
+
+	async #blockScheduledRestart(record: ManagedDaemon, reason: string): Promise<void> {
+		record.snapshot.state = "failed";
+		record.snapshot.ownershipUncertain = true;
+		record.snapshot.nextRestartAt = undefined;
+		record.snapshot.terminatedBy = "launch-failure";
+		record.snapshot.exitReason = reason;
+		record.snapshot.exitedAt = Date.now();
+		record.log?.append(`\n[${reason}]\n`);
+		await record.log?.close();
+		record.log = undefined;
+		persist(record);
 		this.#scheduleIdleShutdown();
 	}
 
@@ -1318,6 +1791,15 @@ export class DaemonBroker {
 				return;
 			}
 			record.tree?.sample();
+			if (
+				!record.process &&
+				!record.pty &&
+				!terminalState(record.snapshot.state) &&
+				record.snapshot.state !== "restarting" &&
+				record.tree?.state() === "dead"
+			) {
+				void this.#settle(record, generation);
+			}
 		}, TREE_SAMPLE_MS);
 		sampler.unref();
 		record.sampler = sampler;
@@ -1362,6 +1844,7 @@ export class DaemonBroker {
 		if (this.#records.get(name) !== record || !terminalState(record.snapshot.state)) return;
 		this.#records.delete(name);
 		clearTimeout(record.restartTimer);
+		this.#stopHealthMonitor(record);
 		await record.log?.close();
 		record.log = undefined;
 		await fs.rm(record.dir, { recursive: true, force: true }).catch(error => {
@@ -1532,6 +2015,7 @@ export class DaemonBroker {
 		if (record.restartTimer) {
 			clearTimeout(record.restartTimer);
 			record.restartTimer = undefined;
+			record.snapshot.nextRestartAt = undefined;
 			record.snapshot.terminatedBy = termination.owner;
 			record.snapshot.exitReason = `${termination.reason}; the pending restart is cancelled`;
 			record.snapshot.state = "exited";
@@ -1600,6 +2084,9 @@ export class DaemonBroker {
 			}
 		}
 		record.stopRequested = false;
+		record.consecutiveFailures = 0;
+		record.snapshot.restartBudgetExhausted = undefined;
+		record.snapshot.nextRestartAt = undefined;
 		if (this.#shuttingDown) {
 			await record.log?.close();
 			record.log = undefined;
@@ -1623,9 +2110,15 @@ export class DaemonBroker {
 				`Daemon ${spec.name}'s previous process tree is unaccounted for and names no ready port to prove free; refusing to replace it. Stop the old process by hand first.`,
 			);
 		}
-		if (await connectPort(host, port)) {
+		const portState = await probePort(host, port, PORT_PROBE_TIMEOUT_MS);
+		if (portState === "open") {
 			throw new Error(
 				`Daemon ${spec.name}'s previous process tree is unaccounted for and ${host}:${port} is in use; refusing to start a second process on it.`,
+			);
+		}
+		if (portState === "unknown") {
+			throw new Error(
+				`Daemon ${spec.name}'s previous process tree is unaccounted for and probing ${host}:${port} was indeterminate; refusing to start a second process on it.`,
 			);
 		}
 	}
@@ -1742,34 +2235,79 @@ export class DaemonBroker {
 					"processIdentity" in decoded && typeof decoded.processIdentity === "string"
 						? decoded.processIdentity
 						: null;
+				const persistedConsecutiveFailures =
+					"consecutiveFailures" in decoded &&
+					typeof decoded.consecutiveFailures === "number" &&
+					Number.isSafeInteger(decoded.consecutiveFailures) &&
+					decoded.consecutiveFailures >= 0
+						? decoded.consecutiveFailures
+						: 0;
+				const persistedNonce =
+					"launchNonce" in decoded && typeof decoded.launchNonce === "string" && decoded.launchNonce.length > 0
+						? decoded.launchNonce
+						: undefined;
 				const wasTerminal = terminalState(snapshot.state);
+				snapshot.nextRestartAt = undefined;
 				let processRef: Process | null = null;
-				let verifiedIdentity = false;
-				if (!wasTerminal && snapshot.pid !== undefined) {
-					if (persistedIdentity !== null) {
-						if (getProcessStartIdentity(snapshot.pid) === persistedIdentity) {
-							processRef = processHandle(snapshot.pid);
-							verifiedIdentity = getProcessStartIdentity(snapshot.pid) === persistedIdentity;
-							if (!verifiedIdentity) processRef = null;
+				let recoveredIdentity: string | null = null;
+				let recoveredHealthySince: number | undefined;
+				let adoptedLive = false;
+				const identityCheck = !wasTerminal
+					? verifyProcessIdentity(snapshot.pid, persistedIdentity)
+					: { outcome: "gone-or-reused" as const, handle: null };
+
+				if (!wasTerminal && spec.detached && snapshot.state !== "stopping" && snapshot.state !== "restarting") {
+					if (spec.ready?.port !== undefined && spec.ready.healthPath !== undefined) {
+						const host = spec.ready.host ?? "127.0.0.1";
+						const health = await probeHealth(
+							host,
+							spec.ready.port,
+							spec.ready.healthPath,
+							spec.ready.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS,
+						);
+						const adopted = verifyHealthyOrphan(health, persistedNonce, snapshot.pid, persistedIdentity);
+						if (adopted) {
+							adoptedLive = true;
+							snapshot.pid = adopted.pid;
+							snapshot.state = "ready";
+							snapshot.readyAt = snapshot.readyAt ?? Date.now();
+							snapshot.ownershipUncertain = undefined;
+							recoveredIdentity = adopted.identity;
+							processRef = adopted.handle;
+							recoveredHealthySince = Date.now();
+						} else if (
+							identityCheck.outcome === "same" &&
+							health.outcome === "no-listener" &&
+							snapshot.state === "starting"
+						) {
+							adoptedLive = true;
+							recoveredIdentity = persistedIdentity;
+							processRef = identityCheck.handle;
+						} else if (identityCheck.outcome === "gone-or-reused") {
+							snapshot.pid = undefined;
+							snapshot.exitedAt = Date.now();
+							snapshot.state = "exited";
+							snapshot.terminatedBy = "process-exit";
+							snapshot.exitReason = "exited while no broker was supervising it";
+							snapshot.ownershipUncertain = health.outcome === "no-listener" ? undefined : true;
+						} else {
+							snapshot.exitedAt = Date.now();
+							snapshot.state = "failed";
+							snapshot.terminatedBy = "broker-recovery";
+							snapshot.ownershipUncertain = true;
+							snapshot.exitReason =
+								identityCheck.outcome === "unknown"
+									? "the previous broker exited and the detached process identity could not be verified, so it is not adopted or signalled"
+									: health.outcome === "healthy"
+										? `the previous broker exited and http://${host}:${spec.ready.port}${spec.ready.healthPath} answered 2xx without verified launch identity, so adoption is blocked`
+										: `the previous broker exited and http://${host}:${spec.ready.port}${spec.ready.healthPath} failed health verification (${health.detail ?? health.outcome}), so adoption is blocked`;
 						}
-					} else if (spec.detached && snapshot.state !== "stopping") {
-						processRef = processHandle(snapshot.pid);
-					}
-				}
-				const detachedIdentityAlive =
-					snapshot.pid !== undefined &&
-					(persistedIdentity === null
-						? isProcessAlive(snapshot.pid)
-						: isProcessInstanceAlive(snapshot.pid, persistedIdentity));
-				const detached =
-					spec.detached &&
-					!wasTerminal &&
-					snapshot.state !== "stopping" &&
-					snapshot.pid !== undefined &&
-					detachedIdentityAlive &&
-					(processRef ? processRef.status() === "running" : true);
-				if (!detached && !wasTerminal) {
-					if (spec.detached && snapshot.state !== "stopping" && snapshot.pid !== undefined) {
+					} else if (identityCheck.outcome === "same") {
+						adoptedLive = true;
+						recoveredIdentity = persistedIdentity;
+						processRef = identityCheck.handle;
+						recoveredHealthySince = snapshot.readyAt ?? (spec.ready ? undefined : snapshot.startedAt);
+					} else if (identityCheck.outcome === "gone-or-reused") {
 						// A detached daemon outlives its broker by design, so one that has
 						// already exited was not terminated by this replacement.
 						snapshot.pid = undefined;
@@ -1781,42 +2319,56 @@ export class DaemonBroker {
 						// is the proof a replacement needs, so the guard stays until a probe finds it free.
 						snapshot.ownershipUncertain = spec.ready?.port === undefined ? undefined : true;
 					} else {
-						let reaped = false;
-						if (verifiedIdentity && processRef !== null && processRef.status() === "running") {
-							try {
-								const tree = new ProcessTree(snapshot.pid, processRef);
-								const port = spec.ready?.port;
-								// Reaping the observed handles does not account for descendants that escaped before sampling.
-								reaped =
-									(await tree.terminate(500, 2_000)) === "dead" &&
-									(port === undefined || !(await connectPort(spec.ready?.host ?? "127.0.0.1", port)));
-							} catch (error) {
-								logger.debug("Failed to terminate unmanaged daemon process during recovery", {
-									name: snapshot.name,
-									pid: snapshot.pid,
-									error: errorMessage(error),
-								});
-							}
-						}
 						snapshot.exitedAt = Date.now();
-						if (reaped) {
-							snapshot.pid = undefined;
-							snapshot.state = "exited";
-							snapshot.terminatedBy = "broker-recovery";
-							snapshot.exitReason = spec.detached
-								? "the previous broker exited while stopping this detached daemon; its replacement terminated it"
-								: "the previous broker exited; its replacement terminated this non-detached daemon";
-							snapshot.ownershipUncertain = undefined;
-						} else {
-							snapshot.state = "failed";
-							snapshot.terminatedBy = "broker-recovery";
-							snapshot.exitReason = verifiedIdentity
-								? "the previous broker exited and the recovered process tree could not be proven gone, so it is not restarted and a replacement needs its ready port free"
-								: "the previous broker exited and the recovered process tree may still have descendants; no persisted process identity exists to prove ownership or that holders are gone, so it is not restarted and a replacement needs its ready port free";
-							snapshot.ownershipUncertain = true;
+						snapshot.state = "failed";
+						snapshot.terminatedBy = "broker-recovery";
+						snapshot.ownershipUncertain = true;
+						snapshot.exitReason =
+							"the previous broker exited and the detached process identity could not be verified, so it is not adopted or signalled";
+					}
+				} else if (!wasTerminal) {
+					let reaped = false;
+					if (
+						identityCheck.outcome === "same" &&
+						identityCheck.handle !== null &&
+						identityCheck.handle.status() === "running"
+					) {
+						try {
+							const tree = new ProcessTree(snapshot.pid, identityCheck.handle);
+							const port = spec.ready?.port;
+							// Reaping the observed handles does not account for descendants that escaped before sampling.
+							reaped =
+								(await tree.terminate(500, 2_000)) === "dead" &&
+								(port === undefined ||
+									(await probePort(spec.ready?.host ?? "127.0.0.1", port, PORT_PROBE_TIMEOUT_MS)) ===
+										"refused");
+						} catch (error) {
+							logger.debug("Failed to terminate unmanaged daemon process during recovery", {
+								name: snapshot.name,
+								pid: snapshot.pid,
+								error: errorMessage(error),
+							});
 						}
 					}
-				} else if (wasTerminal) {
+					snapshot.exitedAt = Date.now();
+					if (reaped) {
+						snapshot.pid = undefined;
+						snapshot.state = "exited";
+						snapshot.terminatedBy = "broker-recovery";
+						snapshot.exitReason = spec.detached
+							? "the previous broker exited while stopping this detached daemon; its replacement terminated it"
+							: "the previous broker exited; its replacement terminated this non-detached daemon";
+						snapshot.ownershipUncertain = undefined;
+					} else {
+						snapshot.state = "failed";
+						snapshot.terminatedBy = "broker-recovery";
+						snapshot.exitReason =
+							identityCheck.outcome === "same"
+								? "the previous broker exited and the recovered process tree could not be proven gone, so it is not restarted and a replacement needs its ready port free"
+								: "the previous broker exited and the recovered process tree may still have descendants; no persisted process identity exists to prove ownership or that holders are gone, so it is not restarted and a replacement needs its ready port free";
+						snapshot.ownershipUncertain = true;
+					}
+				} else {
 					snapshot.pid = undefined;
 				}
 				snapshot.persist = spec.persist;
@@ -1831,26 +2383,35 @@ export class DaemonBroker {
 				const record: ManagedDaemon = {
 					spec,
 					snapshot,
-					processIdentity: detached ? persistedIdentity : undefined,
-					tree: detached ? new ProcessTree(snapshot.pid, processRef) : undefined,
+					processIdentity: adoptedLive ? recoveredIdentity : undefined,
+					launchNonce: persistedNonce,
+					tree: adoptedLive ? new ProcessTree(snapshot.pid, processRef) : undefined,
 					dir,
 					generation: snapshot.generation ?? 0,
-					stopRequested: !detached || snapshot.state === "stopping",
-					logReady: detached && (!spec.ready?.log || snapshot.state === "ready"),
-					portReady: detached && (spec.ready?.port === undefined || snapshot.state === "ready"),
+					stopRequested: !adoptedLive || snapshot.state === "stopping",
+					logReady: adoptedLive && (!spec.ready?.log || snapshot.state === "ready"),
+					portReady: adoptedLive && (spec.ready?.port === undefined || snapshot.state === "ready"),
+					healthReady: adoptedLive && (spec.ready?.healthPath === undefined || snapshot.state === "ready"),
+					healthySince: adoptedLive ? recoveredHealthySince : undefined,
 					readinessBuffer: "",
-					outputOffset: detached ? snapshot.outputBytes : 0,
+					outputOffset: adoptedLive ? snapshot.outputBytes : 0,
 					readyPattern: spec.ready?.log ? new RegExp(spec.ready.log, "u") : undefined,
-					consecutiveFailures: 0,
+					consecutiveFailures: persistedConsecutiveFailures,
 					persistQueue: Promise.resolve(),
 				};
 				syncReadyPending(record);
 				this.#records.set(snapshot.name, record);
 				if (record.tree && !terminalState(snapshot.state)) this.#startSampler(record, record.generation);
-				if (detached && spec.ready?.port !== undefined && snapshot.state !== "ready") {
-					void this.#pollPort(record, record.generation, spec.ready);
+				if (adoptedLive && snapshot.state === "ready" && spec.ready?.healthPath !== undefined) {
+					this.#startHealthMonitor(record, record.generation);
 				}
-				if (!detached && !wasTerminal) {
+				if (adoptedLive && snapshot.state !== "ready") {
+					if (spec.ready?.port !== undefined) void this.#pollPort(record, record.generation, spec.ready);
+					if (spec.ready?.port !== undefined && spec.ready.healthPath !== undefined) {
+						void this.#pollHealth(record, record.generation, spec.ready);
+					}
+				}
+				if (!adoptedLive && !wasTerminal) {
 					this.#queueCompletion(record, snapshot.state === "failed" ? "failed" : "exited");
 				}
 				if (terminalState(snapshot.state) && !snapshot.ownershipUncertain) {
@@ -1948,6 +2509,8 @@ function persist(record: ManagedDaemon): void {
 					daemon: record.snapshot,
 					spec: record.spec,
 					...(record.processIdentity ? { processIdentity: record.processIdentity } : {}),
+					...(record.consecutiveFailures > 0 ? { consecutiveFailures: record.consecutiveFailures } : {}),
+					...(record.launchNonce ? { launchNonce: record.launchNonce } : {}),
 				}),
 				{
 					requireAtomicReplace: true,

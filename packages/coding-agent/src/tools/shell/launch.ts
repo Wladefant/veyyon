@@ -54,6 +54,8 @@ const launchSchema = toolSchema("launch", () =>
 			"log?": type("string > 0").describe("regex matched against output"),
 			"port?": type("number").describe("TCP port that must accept connections"),
 			"host?": type("string > 0").describe("TCP readiness host; default 127.0.0.1"),
+			"healthPath?": type("string > 0").describe("HTTP path starting with '/' that must return 2xx (requires port)"),
+			"healthTimeout?": type("number > 0").describe("seconds per HTTP health probe; default 2"),
 			"timeout?": type("number > 0").describe("seconds to wait; default 30"),
 		}).describe("start: readiness conditions; all supplied conditions must pass"),
 		"restart?": type("'no' | 'on-failure' | 'always'").describe("start: restart policy; default no"),
@@ -131,6 +133,19 @@ function commandSpec(params: LaunchParams, session: ToolSession): DaemonSpec {
 	if (ready?.port !== undefined && (!Number.isInteger(ready.port) || ready.port < 1 || ready.port > 65_535)) {
 		throw new ToolError("ready.port must be an integer from 1 to 65535");
 	}
+	if (ready?.healthPath !== undefined) {
+		if (ready.port === undefined) throw new ToolError("ready.healthPath requires ready.port");
+		if (
+			!ready.healthPath.startsWith("/") ||
+			ready.healthPath.startsWith("//") ||
+			/[\s\u0000-\u001f\u007f]/.test(ready.healthPath)
+		) {
+			throw new ToolError("ready.healthPath must be a local path starting with '/' without whitespace");
+		}
+	}
+	if (ready?.healthTimeout !== undefined && ready.healthPath === undefined) {
+		throw new ToolError("ready.healthTimeout requires ready.healthPath");
+	}
 	if (ready && !ready.log && ready.port === undefined) throw new ToolError("ready requires log or port");
 	return {
 		name,
@@ -144,6 +159,8 @@ function commandSpec(params: LaunchParams, session: ToolSession): DaemonSpec {
 					log: ready.log,
 					port: ready.port,
 					host: ready.host,
+					...(ready.healthPath !== undefined ? { healthPath: ready.healthPath } : {}),
+					...(ready.healthTimeout !== undefined ? { healthTimeoutMs: timeoutMs(ready.healthTimeout, 2) } : {}),
 					timeoutMs: timeoutMs(ready.timeout, 30),
 				}
 			: undefined,
@@ -253,7 +270,7 @@ export function daemonLabel(daemon: DaemonSnapshot): string {
 			: ` terminated-by=${daemon.terminatedBy}${daemon.exitReason ? ` — ${daemon.exitReason}` : ""}`;
 	return `${daemon.name}: ${daemon.state}${pid}${exit} uptime=${formatDuration(
 		(daemon.exitedAt ?? Date.now()) - daemon.startedAt,
-	)} restarts=${daemon.restartCount} lifetime=${daemonLifetime(daemon)}${termination}${daemon.ownershipUncertain ? " ownership=uncertain" : ""}`;
+	)} restarts=${daemon.restartCount} lifetime=${daemonLifetime(daemon)}${termination}${daemon.ownershipUncertain ? " ownership=uncertain" : ""}${daemon.restartBudgetExhausted ? " restart-budget=exhausted" : ""}`;
 }
 
 /**

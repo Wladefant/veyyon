@@ -79,6 +79,43 @@ describe("parseDaemonSpec", () => {
 		expect(() => parseDaemonSpec({ ...baseSpec, ready: { timeoutMs: 5000 } })).toThrow("ready requires log or port");
 	});
 
+	it("validates ready.healthPath and ready.healthTimeoutMs", () => {
+		expect(
+			parseDaemonSpec({
+				...baseSpec,
+				ready: { port: 45123, host: "127.0.0.1", healthPath: "/health", healthTimeoutMs: 1500, timeoutMs: 5000 },
+			}).ready,
+		).toEqual({
+			log: undefined,
+			port: 45123,
+			host: "127.0.0.1",
+			healthPath: "/health",
+			healthTimeoutMs: 1500,
+			timeoutMs: 5000,
+		});
+		expect(() =>
+			parseDaemonSpec({ ...baseSpec, ready: { log: "ok", healthPath: "/health", timeoutMs: 5000 } }),
+		).toThrow("ready.healthPath requires ready.port");
+		expect(() =>
+			parseDaemonSpec({ ...baseSpec, ready: { port: 45123, healthPath: "health", timeoutMs: 5000 } }),
+		).toThrow("ready.healthPath must be a local path");
+		expect(() =>
+			parseDaemonSpec({ ...baseSpec, ready: { port: 45123, healthPath: "//evil/health", timeoutMs: 5000 } }),
+		).toThrow("ready.healthPath must be a local path");
+		expect(() =>
+			parseDaemonSpec({ ...baseSpec, ready: { port: 45123, healthPath: "/health check", timeoutMs: 5000 } }),
+		).toThrow("ready.healthPath must be a local path");
+		expect(() =>
+			parseDaemonSpec({ ...baseSpec, ready: { port: 45123, healthTimeoutMs: 1500, timeoutMs: 5000 } }),
+		).toThrow("ready.healthTimeoutMs requires ready.healthPath");
+		expect(() =>
+			parseDaemonSpec({
+				...baseSpec,
+				ready: { port: 45123, healthPath: "/health", healthTimeoutMs: 0, timeoutMs: 5000 },
+			}),
+		).toThrow("ready.healthTimeoutMs must be a positive finite number");
+	});
+
 	it("rejects an unknown restart policy, an empty name, and a non-string arg", () => {
 		expect(() => parseDaemonSpec({ ...baseSpec, restart: "sometimes" })).toThrow("Unknown restart policy: sometimes");
 		expect(() => parseDaemonSpec({ ...baseSpec, name: "" })).toThrow("spec.name must be a non-empty string");
@@ -103,11 +140,29 @@ describe("parseDaemonSnapshot", () => {
 		expect(parsed.readyPending).toBeUndefined();
 	});
 
-	it("keeps a valid readyPending list", () => {
-		expect(parseDaemonSnapshot({ ...baseSnapshot, readyPending: ["log", "port"] }).readyPending).toEqual([
+	it("keeps a valid readyPending list including health", () => {
+		expect(parseDaemonSnapshot({ ...baseSnapshot, readyPending: ["log", "port", "health"] }).readyPending).toEqual([
 			"log",
 			"port",
+			"health",
 		]);
+	});
+	it("preserves nextRestartAt and restartBudgetExhausted and rejects invalid types", () => {
+		const parsed = parseDaemonSnapshot({
+			...baseSnapshot,
+			nextRestartAt: 12345,
+			restartBudgetExhausted: true,
+		});
+		expect(parsed.nextRestartAt).toBe(12345);
+		expect(parsed.restartBudgetExhausted).toBeTrue();
+		expect(parseDaemonSnapshot(baseSnapshot).nextRestartAt).toBeUndefined();
+		expect(parseDaemonSnapshot(baseSnapshot).restartBudgetExhausted).toBeUndefined();
+		expect(() => parseDaemonSnapshot({ ...baseSnapshot, nextRestartAt: "soon" })).toThrow(
+			"daemon.nextRestartAt must be a finite number",
+		);
+		expect(() => parseDaemonSnapshot({ ...baseSnapshot, restartBudgetExhausted: "yes" })).toThrow(
+			"daemon.restartBudgetExhausted must be a boolean",
+		);
 	});
 	it("preserves ownership uncertainty and rejects non-boolean metadata", () => {
 		expect(parseDaemonSnapshot({ ...baseSnapshot, ownershipUncertain: true }).ownershipUncertain).toBeTrue();
