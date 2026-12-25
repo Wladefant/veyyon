@@ -531,4 +531,156 @@ describe("withEmptyCompletionRetry", () => {
 		expect(events.map(event => event.type)).toEqual(["start"]);
 		expect(error).toBe(failure);
 	});
+
+	it("retries when toolcall_start fires with no argument delta before a stall error", async () => {
+		let attempts = 0;
+		const stream = withEmptyCompletionRetry(MODEL, CTX, { providerRetryWait: async () => {} }, () => {
+			attempts++;
+			if (attempts > 1) return contentAttempt();
+			const message = assistant();
+			message.stopReason = "error";
+			message.errorMessage = "stream timed out while waiting for the first event";
+			return streamFromEvents([
+				{ type: "start", partial: message },
+				{ type: "toolcall_start", contentIndex: 0, partial: message },
+				{ type: "toolcall_delta", contentIndex: 0, delta: "", partial: message },
+				{ type: "error", reason: "error", error: message },
+			] as unknown as AssistantMessageEvent[]);
+		});
+
+		const events = await drain(stream);
+		const result = await stream.result();
+
+		expect(attempts).toBe(2);
+		expect(events.some(e => e.type === "toolcall_start")).toBe(false);
+		expect(result.content).toEqual([{ type: "text", text: "hello" }]);
+	});
+
+	it("retries when toolcall_end with empty arguments precedes a stall error", async () => {
+		let attempts = 0;
+		const stream = withEmptyCompletionRetry(MODEL, CTX, { providerRetryWait: async () => {} }, () => {
+			attempts++;
+			if (attempts > 1) return contentAttempt();
+			const toolCall = { type: "toolCall" as const, id: "call-1", name: "read", arguments: {} };
+			const message = assistant();
+			message.content = [toolCall];
+			message.stopReason = "error";
+			message.errorMessage = "stream stall detected";
+			return streamFromEvents([
+				{ type: "start", partial: message },
+				{ type: "toolcall_start", contentIndex: 0, partial: message },
+				{ type: "toolcall_end", contentIndex: 0, toolCall, partial: message },
+				{ type: "error", reason: "error", error: message },
+			] as unknown as AssistantMessageEvent[]);
+		});
+
+		const events = await drain(stream);
+		const result = await stream.result();
+
+		expect(attempts).toBe(2);
+		expect(events.some(e => e.type === "toolcall_start")).toBe(false);
+		expect(events.some(e => e.type === "toolcall_end")).toBe(false);
+		expect(result.content).toEqual([{ type: "text", text: "hello" }]);
+	});
+
+	it("retries when toolcall_end with missing arguments precedes an empty stop", async () => {
+		let attempts = 0;
+		const stream = withEmptyCompletionRetry(MODEL, CTX, { providerRetryWait: async () => {} }, () => {
+			attempts++;
+			if (attempts > 1) return contentAttempt();
+			const message = assistant();
+			return streamFromEvents([
+				{ type: "start", partial: message },
+				{ type: "toolcall_start", contentIndex: 0, partial: message },
+				{
+					type: "toolcall_end",
+					contentIndex: 0,
+					toolCall: { type: "toolCall", id: "call-1", name: "read" },
+					partial: message,
+				},
+				{ type: "done", reason: "stop", message },
+			] as unknown as AssistantMessageEvent[]);
+		});
+
+		const events = await drain(stream);
+		const result = await stream.result();
+
+		expect(attempts).toBe(2);
+		expect(events.some(e => e.type === "toolcall_start")).toBe(false);
+		expect(events.some(e => e.type === "toolcall_end")).toBe(false);
+		expect(result.content).toEqual([{ type: "text", text: "hello" }]);
+	});
+
+	it("commits on a non-empty toolcall_delta and does not retry on a later stall error", async () => {
+		let attempts = 0;
+		const toolCall = { type: "toolCall" as const, id: "call-1", name: "read", arguments: { path: "/x" } };
+		const message = assistant();
+		message.content = [toolCall];
+		message.stopReason = "error";
+		message.errorMessage = "stream timed out while waiting for the first event";
+		const stream = withEmptyCompletionRetry(MODEL, CTX, { providerRetryWait: async () => {} }, () => {
+			attempts++;
+			return streamFromEvents([
+				{ type: "start", partial: message },
+				{ type: "toolcall_start", contentIndex: 0, partial: message },
+				{ type: "toolcall_delta", contentIndex: 0, delta: '{"path":"/x"}', partial: message },
+				{ type: "toolcall_end", contentIndex: 0, toolCall, partial: message },
+				{ type: "error", reason: "error", error: message },
+			] as unknown as AssistantMessageEvent[]);
+		});
+
+		const events = await drain(stream);
+
+		expect(attempts).toBe(1);
+		expect(events.some(e => e.type === "toolcall_delta")).toBe(true);
+		expect(events.some(e => e.type === "toolcall_end")).toBe(true);
+	});
+
+	it("commits on toolcall_end with non-empty arguments even without a toolcall_delta", async () => {
+		let attempts = 0;
+		const toolCall = { type: "toolCall" as const, id: "call-1", name: "read", arguments: { path: "/x" } };
+		const message = assistant();
+		message.content = [toolCall];
+		message.stopReason = "error";
+		message.errorMessage = "stream timed out while waiting for the first event";
+		const stream = withEmptyCompletionRetry(MODEL, CTX, { providerRetryWait: async () => {} }, () => {
+			attempts++;
+			return streamFromEvents([
+				{ type: "start", partial: message },
+				{ type: "toolcall_start", contentIndex: 0, partial: message },
+				{ type: "toolcall_end", contentIndex: 0, toolCall, partial: message },
+				{ type: "error", reason: "error", error: message },
+			] as unknown as AssistantMessageEvent[]);
+		});
+
+		const events = await drain(stream);
+
+		expect(attempts).toBe(1);
+		expect(events.some(e => e.type === "toolcall_end")).toBe(true);
+	});
+
+	it("preserves a legitimate zero-arg tool call without retrying", async () => {
+		let attempts = 0;
+		const toolCall = { type: "toolCall" as const, id: "call-1", name: "list_tasks", arguments: {} };
+		const message = assistant();
+		message.content = [toolCall];
+		message.stopReason = "toolUse";
+		const stream = withEmptyCompletionRetry(MODEL, CTX, { providerRetryWait: async () => {} }, () => {
+			attempts++;
+			return streamFromEvents([
+				{ type: "start", partial: message },
+				{ type: "toolcall_start", contentIndex: 0, partial: message },
+				{ type: "toolcall_end", contentIndex: 0, toolCall, partial: message },
+				{ type: "done", reason: "toolUse", message },
+			] as unknown as AssistantMessageEvent[]);
+		});
+
+		const events = await drain(stream);
+		const result = await stream.result();
+
+		expect(attempts).toBe(1);
+		expect(events.some(e => e.type === "toolcall_start")).toBe(true);
+		expect(events.some(e => e.type === "toolcall_end")).toBe(true);
+		expect(result.content).toEqual([toolCall]);
+	});
 });
