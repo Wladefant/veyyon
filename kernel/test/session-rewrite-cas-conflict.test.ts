@@ -689,8 +689,10 @@ describe("session rewrite CAS conflict protection", () => {
 			expect(caught.actualDiskSize).toBe(Buffer.byteLength(foreignContent, "utf8"));
 
 			// When the path stays absent after dropSession, flushSync succeeds without a false conflict.
+			// The failed flushSync above already armed #rewriteRequired and cleared #fileIsCurrent, so
+			// avoid restoreState({ ...captureState() }) here (onDisk: false would clear #forceFileCreation).
 			await manager.dropSession(sessionFile);
-			manager.restoreState({ ...manager.captureState(), needsRewrite: true });
+			expect(storage.existsSync(sessionFile)).toBe(false);
 			manager.flushSync();
 			expect(storage.existsSync(sessionFile)).toBe(true);
 
