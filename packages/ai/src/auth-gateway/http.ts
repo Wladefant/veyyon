@@ -2,8 +2,9 @@
  * HTTP helpers for the auth-gateway routes: response diagnostic headers,
  * passthrough header capture, prompt-cache identity, and CORS.
  */
-import type { Api, AssistantMessage, Model } from "../types";
+
 import { timingSafeEqual as nodeTimingSafeEqual } from "node:crypto";
+import type { Api, AssistantMessage, Model } from "../types";
 import { GatewaySemanticRedactor } from "./semantic-redaction";
 
 /**
@@ -180,7 +181,7 @@ const CORS_HEADERS: Record<string, string> = {
 	"Access-Control-Allow-Origin": "*",
 	"Access-Control-Allow-Methods": "GET, POST, OPTIONS",
 	"Access-Control-Allow-Headers":
-		"authorization, content-type, anthropic-version, anthropic-beta, openai-organization, openai-project, x-stainless-*, x-api-key",
+		"authorization, content-type, anthropic-version, anthropic-beta, openai-organization, openai-project, x-stainless-*, x-api-key, traceparent, tracestate",
 	"Access-Control-Expose-Headers":
 		"x-request-id, request-id, x-litellm-model-id, x-litellm-model-api-base, x-litellm-response-cost, x-litellm-response-duration-ms, openai-processing-ms",
 	"Access-Control-Max-Age": "86400",
@@ -258,7 +259,9 @@ export function redactResponse(response: Response, secrets: readonly string[]): 
 				controller.error(new Error("Gateway response stream failed"));
 			}
 		},
-		cancel(reason) { return reader.cancel(reason); },
+		cancel(reason) {
+			return reader.cancel(reason);
+		},
 	});
 	return new Response(body, { status: response.status, headers });
 }

@@ -31,6 +31,7 @@
     "fmt": "biome format --write ."
   },
   "dependencies": {
+    "@opentelemetry/api": "catalog:",
     "@veyyon/host": "workspace:*",
     "@veyyon/natives": "workspace:*",
     "handlebars": "catalog:",
@@ -39,6 +40,8 @@
     "yaml": "catalog:"
   },
   "devDependencies": {
+    "@opentelemetry/context-async-hooks": "catalog:",
+    "@opentelemetry/sdk-trace-base": "catalog:",
     "@types/bun": "catalog:",
     "@types/turndown": "catalog:",
     "fast-check": "catalog:"

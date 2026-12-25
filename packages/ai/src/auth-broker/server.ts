@@ -11,6 +11,12 @@
  */
 import * as logger from "@veyyon/utils/logger";
 import { clampLow } from "@veyyon/utils/math";
+import {
+	type HostTelemetryOptions,
+	type ResolvedHttpRoute,
+	recordRequestContext,
+	traceHttpRequest,
+} from "@veyyon/utils/request-telemetry";
 import { errorMessage } from "@veyyon/utils/type-guards";
 import type { Type } from "arktype";
 import type { AuthStorage, StoredCredentialBlock } from "../auth-storage";
@@ -64,6 +70,8 @@ export interface AuthBrokerServerOptions {
 	 * without long sleeps. Default {@link DEFAULT_STREAM_KEEPALIVE_MS}.
 	 */
 	streamKeepaliveMs?: number;
+	/** Optional host request tracing and wide-event configuration. */
+	telemetry?: HostTelemetryOptions;
 }
 
 export interface AuthBrokerServerHandle {
@@ -526,6 +534,7 @@ interface BrokerContext {
 	bearer: BearerAllowList;
 	version: string | undefined;
 	streamKeepaliveMs: number;
+	telemetry?: HostTelemetryOptions;
 }
 
 /** One broker request: the request, its parsed URL, and the client address for logs. */
@@ -725,6 +734,24 @@ export const AUTH_BROKER_AUTHORIZED_ROUTES: readonly string[] = [
 	}),
 ];
 
+function resolveBrokerRoute(method: string, pathname: string): ResolvedHttpRoute {
+	if (pathname === "/v1/healthz") return { route: "/v1/healthz", routeKind: "health" };
+	if (pathname === "/v1/snapshot/stream") return { route: "/v1/snapshot/stream", routeKind: "snapshot_stream" };
+	if (pathname === "/v1/snapshot") return { route: "/v1/snapshot", routeKind: "snapshot" };
+	if (pathname === "/v1/usage") return { route: "/v1/usage", routeKind: "usage" };
+	if (pathname === "/v1/usage/stale") return { route: "/v1/usage/stale", routeKind: "usage_stale" };
+	if (pathname === "/v1/credential") return { route: "/v1/credential", routeKind: "credential" };
+	const credential = CREDENTIAL_ROUTE.exec(pathname);
+	if (credential) {
+		const action = credential[2];
+		if (Object.hasOwn(CREDENTIAL_ROUTES, `${method} ${action}`)) {
+			return { route: `/v1/credential/:id/${action}`, routeKind: "credential_action" };
+		}
+		return { route: "/v1/credential/:id/*", routeKind: "not_found" };
+	}
+	return { route: "/*", routeKind: "not_found" };
+}
+
 function dispatch(ctx: BrokerContext, request: BrokerRequest): Promise<Response> | Response {
 	const { req, peer } = request;
 	const pathname = request.url.pathname;
@@ -733,9 +760,11 @@ function dispatch(ctx: BrokerContext, request: BrokerRequest): Promise<Response>
 		return json(200, body);
 	}
 	if (!ctx.bearer.authorizes(req)) {
+		recordRequestContext({ authenticated: false });
 		logger.info("auth-broker request unauthorized", { method: req.method, path: pathname, peer });
 		return json(401, { error: "unauthorized" });
 	}
+	recordRequestContext({ authenticated: true });
 	const route: BrokerHandler | undefined = ROUTES[`${req.method} ${pathname}`];
 	if (route) return route(ctx, request);
 	const credential = CREDENTIAL_ROUTE.exec(pathname);
@@ -747,20 +776,34 @@ function dispatch(ctx: BrokerContext, request: BrokerRequest): Promise<Response>
 }
 
 /** Answer one request. A handler that throws answers a logged JSON 500. */
-async function handleBrokerRequest(ctx: BrokerContext, req: Request): Promise<Response> {
-	const url = new URL(req.url);
-	const request: BrokerRequest = { req, url, peer: resolvePeer(req) };
-	try {
-		return await dispatch(ctx, request);
-	} catch (error) {
-		logger.error("auth-broker handler crashed", {
-			method: req.method,
-			path: url.pathname,
-			peer: request.peer,
-			error: String(error),
-		});
-		return json(500, { error: "internal error" });
-	}
+function handleBrokerRequest(ctx: BrokerContext, req: Request): Promise<Response> {
+	return traceHttpRequest(
+		{
+			service: ctx.telemetry?.service ?? "auth-broker",
+			serviceVersion: ctx.telemetry?.serviceVersion ?? ctx.version,
+			environment: ctx.telemetry?.environment,
+			tracerName: ctx.telemetry?.tracerName,
+			tracer: ctx.telemetry?.tracer,
+			onRequestComplete: ctx.telemetry?.onRequestComplete,
+			resolveRoute: (request, url) => resolveBrokerRoute(request.method, url.pathname),
+		},
+		req,
+		async () => {
+			const url = new URL(req.url);
+			const request: BrokerRequest = { req, url, peer: resolvePeer(req) };
+			try {
+				return await dispatch(ctx, request);
+			} catch (error) {
+				logger.error("auth-broker handler crashed", {
+					method: req.method,
+					path: url.pathname,
+					peer: request.peer,
+					error: String(error),
+				});
+				return json(500, { error: "internal error" });
+			}
+		},
+	);
 }
 
 /** Boot the broker. Caller owns lifecycle; `handle.close()` to stop. */
@@ -781,6 +824,7 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 		bearer: new BearerAllowList(opts.bearerTokens),
 		version: opts.version,
 		streamKeepaliveMs: opts.streamKeepaliveMs ?? DEFAULT_STREAM_KEEPALIVE_MS,
+		telemetry: opts.telemetry,
 	};
 
 	const server = Bun.serve({

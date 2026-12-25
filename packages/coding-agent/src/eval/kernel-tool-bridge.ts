@@ -11,6 +11,7 @@
  * than under any one language's directory.
  */
 import { errorMessage, logger } from "@veyyon/utils";
+import { recordRequestContext, traceHttpRequest } from "@veyyon/utils/request-telemetry";
 import type { ToolSession } from "../tools";
 import { callSessionTool, type JsStatusEvent } from "./js/tool-bridge";
 
@@ -82,49 +83,65 @@ async function callSessionToolPromptOnAbort(
 
 async function startServer(): Promise<BridgeServer> {
 	const token = crypto.randomUUID();
+	const handleBridgeRequest = (req: Request): Promise<Response> =>
+		traceHttpRequest(
+			{
+				service: "kernel-tool-bridge",
+				resolveRoute: (_request, url) => ({
+					route: url.pathname === "/v1/tool" ? "/v1/tool" : "/*",
+					routeKind: url.pathname === "/v1/tool" ? "kernel_tool" : "not_found",
+				}),
+			},
+			req,
+			async () => {
+				const url = new URL(req.url);
+				if (req.method !== "POST" || url.pathname !== "/v1/tool") {
+					return new Response("Not Found", { status: 404 });
+				}
+				if (req.headers.get("authorization") !== `Bearer ${token}`) {
+					recordRequestContext({ authenticated: false });
+					return new Response("Forbidden", { status: 403 });
+				}
+				recordRequestContext({ authenticated: true });
+
+				let body: { session?: unknown; run?: unknown; name?: unknown; args?: unknown };
+				try {
+					body = (await req.json()) as { session?: unknown; run?: unknown; name?: unknown; args?: unknown };
+				} catch {
+					return Response.json({ ok: false, error: "Invalid JSON body" }, { status: 400 });
+				}
+				const sessionId = typeof body.session === "string" ? body.session : "";
+				const runId = typeof body.run === "string" ? body.run : "";
+				const name = typeof body.name === "string" ? body.name : "";
+				if (!sessionId || !runId || !name) {
+					return Response.json({ ok: false, error: "Missing session/run/name" }, { status: 400 });
+				}
+				recordRequestContext({ sessionId, action: name });
+				const registrationKey = bridgeRegistrationKey(sessionId, runId);
+				const entry = registrations.get(registrationKey) ?? registrations.get(sessionId);
+				if (!entry) {
+					return Response.json(
+						{ ok: false, error: `No active kernel tool bridge session: ${registrationKey}` },
+						{ status: 200 },
+					);
+				}
+
+				try {
+					const value = await callSessionToolPromptOnAbort(name, body.args, entry);
+					return Response.json({ ok: true, value });
+				} catch (err) {
+					return Response.json({
+						ok: false,
+						error: errorMessage(err),
+					});
+				}
+			},
+		);
+
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
-		async fetch(req) {
-			const url = new URL(req.url);
-			if (req.method !== "POST" || url.pathname !== "/v1/tool") {
-				return new Response("Not Found", { status: 404 });
-			}
-			if (req.headers.get("authorization") !== `Bearer ${token}`) {
-				return new Response("Forbidden", { status: 403 });
-			}
-
-			let body: { session?: unknown; run?: unknown; name?: unknown; args?: unknown };
-			try {
-				body = (await req.json()) as { session?: unknown; run?: unknown; name?: unknown; args?: unknown };
-			} catch {
-				return Response.json({ ok: false, error: "Invalid JSON body" }, { status: 400 });
-			}
-			const sessionId = typeof body.session === "string" ? body.session : "";
-			const runId = typeof body.run === "string" ? body.run : "";
-			const name = typeof body.name === "string" ? body.name : "";
-			if (!sessionId || !runId || !name) {
-				return Response.json({ ok: false, error: "Missing session/run/name" }, { status: 400 });
-			}
-			const registrationKey = bridgeRegistrationKey(sessionId, runId);
-			const entry = registrations.get(registrationKey) ?? registrations.get(sessionId);
-			if (!entry) {
-				return Response.json(
-					{ ok: false, error: `No active kernel tool bridge session: ${registrationKey}` },
-					{ status: 200 },
-				);
-			}
-
-			try {
-				const value = await callSessionToolPromptOnAbort(name, body.args, entry);
-				return Response.json({ ok: true, value });
-			} catch (err) {
-				return Response.json({
-					ok: false,
-					error: errorMessage(err),
-				});
-			}
-		},
+		fetch: handleBridgeRequest,
 	});
 
 	const info: KernelToolBridgeInfo = {

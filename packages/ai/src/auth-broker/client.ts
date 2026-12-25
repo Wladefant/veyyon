@@ -5,6 +5,7 @@
  * `veyyon auth-broker status` (liveness checks). All endpoints except
  * `/v1/healthz` require a bearer token.
  */
+import { injectTraceHeaders, traceAsyncOperation } from "@veyyon/utils/request-telemetry";
 import { scopedTimeoutSignal } from "@veyyon/utils/scoped-timeout";
 import { readSseEvents } from "@veyyon/utils/stream";
 import { trimTrailingSlashes } from "@veyyon/utils/url";
@@ -54,6 +55,80 @@ export type FetchSnapshotResult =
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_RETRIES = 1;
+
+/** Normalize a broker client path into a low-cardinality route template for span attributes. */
+function brokerClientRouteTemplate(requestPath: string): string {
+	const pathname = requestPath.split(/[?#]/, 1)[0] ?? "/";
+	return pathname.replace(/^\/v1\/credential\/\d+\//, "/v1/credential/:id/");
+}
+
+interface BrokerFetchAttemptInput {
+	readonly fetchImpl: typeof fetch;
+	readonly url: string;
+	readonly method: string;
+	readonly routePath: string;
+	readonly headers: Record<string, string>;
+	readonly body: string | undefined;
+	readonly timeoutMs: number;
+	readonly signal: AbortSignal | undefined;
+}
+
+interface BrokerStreamOpenInput {
+	readonly fetchImpl: typeof fetch;
+	readonly url: string;
+	readonly token: string;
+	readonly signal: AbortSignal | undefined;
+}
+
+const tracedBrokerFetchAttempt = traceAsyncOperation(
+	"auth-broker.client.request",
+	{
+		kind: "client",
+		attributes: (input: BrokerFetchAttemptInput) => ({
+			"http.request.method": input.method,
+			"http.route": brokerClientRouteTemplate(input.routePath),
+		}),
+	},
+	async (input: BrokerFetchAttemptInput): Promise<BrokerResponse> => {
+		const requestTimeout = scopedTimeoutSignal(input.timeoutMs, input.signal);
+		try {
+			const response = await input.fetchImpl(input.url, {
+				method: input.method,
+				headers: injectTraceHeaders(input.headers),
+				body: input.body,
+				signal: requestTimeout.signal,
+			});
+			const text = await response.text();
+			if (!response.ok && response.status !== 304) {
+				throw new AuthBrokerError(`Auth broker request failed: ${response.status} ${response.statusText}`, {
+					status: response.status,
+					body: text,
+				});
+			}
+			return { status: response.status, headers: response.headers, text };
+		} finally {
+			requestTimeout.cancel();
+		}
+	},
+);
+
+const tracedBrokerStreamOpen = traceAsyncOperation(
+	"auth-broker.client.stream",
+	{
+		kind: "client",
+		attributes: () => ({
+			"http.request.method": "GET",
+			"http.route": "/v1/snapshot/stream",
+		}),
+	},
+	async (input: BrokerStreamOpenInput): Promise<Response> => {
+		return input.fetchImpl(input.url, {
+			method: "GET",
+			headers: injectTraceHeaders({ Accept: "text/event-stream", Authorization: `Bearer ${input.token}` }),
+			signal: input.signal,
+		});
+	},
+);
 
 export class AuthBrokerClient {
 	readonly #baseUrl: string;
@@ -151,9 +226,10 @@ export class AuthBrokerClient {
 		}
 		// No timeout: this connection is intentionally long-lived. Caller's signal
 		// is the only cancel path.
-		const response = await this.#fetch(`${this.#baseUrl}/v1/snapshot/stream`, {
-			method: "GET",
-			headers: { Accept: "text/event-stream", Authorization: `Bearer ${this.#token}` },
+		const response = await tracedBrokerStreamOpen({
+			fetchImpl: this.#fetch,
+			url: `${this.#baseUrl}/v1/snapshot/stream`,
+			token: this.#token,
 			signal,
 		});
 		if (response.status === 404) {
@@ -295,7 +371,16 @@ export class AuthBrokerClient {
 		let lastError: unknown;
 		for (let attempt = 0; attempt <= this.#maxRetries; attempt += 1) {
 			try {
-				return await this.#attempt(url, { method, headers, body }, timeoutMs, opts.signal);
+				return await tracedBrokerFetchAttempt({
+					fetchImpl: this.#fetch,
+					url,
+					method,
+					routePath: path,
+					headers,
+					body,
+					timeoutMs,
+					signal: opts.signal,
+				});
 			} catch (error) {
 				// Caller-driven abort wins over retry — the caller said stop.
 				if (opts.signal?.aborted) {
@@ -309,32 +394,6 @@ export class AuthBrokerClient {
 		throw new AuthBrokerError(`Auth broker request failed after ${this.#maxRetries + 1} attempt(s)`, {
 			cause: lastError,
 		});
-	}
-
-	/** One request under its own deadline; a status other than 2xx or 304 throws with the status and body. */
-	async #attempt(
-		url: string,
-		init: { method: string; headers: Record<string, string>; body: string | undefined },
-		timeoutMs: number,
-		signal: AbortSignal | undefined,
-	): Promise<BrokerResponse> {
-		// The scoped handle clears its timer on settle (a bare AbortSignal.timeout
-		// stays armed), and the fence spans the body read — a stalled stream is
-		// only interrupted by the armed signal.
-		const requestTimeout = scopedTimeoutSignal(timeoutMs, signal);
-		try {
-			const response = await this.#fetch(url, { ...init, signal: requestTimeout.signal });
-			const text = await response.text();
-			if (!response.ok && response.status !== 304) {
-				throw new AuthBrokerError(`Auth broker request failed: ${response.status} ${response.statusText}`, {
-					status: response.status,
-					body: text,
-				});
-			}
-			return { status: response.status, headers: response.headers, text };
-		} finally {
-			requestTimeout.cancel();
-		}
 	}
 }
 

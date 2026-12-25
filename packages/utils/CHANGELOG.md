@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Add host-boundary OpenTelemetry tracing (`traceHttpRequest`, `traceHostAction`, `traceAsyncOperation`), W3C `traceparent`/`tracestate` propagation, and single-shot sanitized `request.complete` wide events in `@veyyon/utils/request-telemetry` ([Refs #979](https://github.com/Wladefant/veyyon/issues/979)).
+
 ### Changed
 
 - Reduced memory use and repeated work when comparing edits and suggesting mistyped settings or commands ([#1441](https://github.com/Wladefant/veyyon/issues/1441)).

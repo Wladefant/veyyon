@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Wire W3C `traceparent`/`tracestate` propagation and single-shot `request.complete` wide events into the stats HTTP server ([Refs #979](https://github.com/Wladefant/veyyon/issues/979)).
+
 ### Changed
 
 - Stats sync skips unrelated history when reading new session entries and uses less memory during full imports.

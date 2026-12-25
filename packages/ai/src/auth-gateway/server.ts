@@ -20,6 +20,12 @@
 
 import { Effort } from "@veyyon/catalog/effort";
 import * as logger from "@veyyon/utils/logger";
+import {
+	injectTraceHeaders,
+	type ResolvedHttpRoute,
+	recordRequestContext,
+	traceHttpRequest,
+} from "@veyyon/utils/request-telemetry";
 import { errorMessage, isRecord } from "@veyyon/utils/type-guards";
 import type { ApiKeyResolver } from "../auth-retry";
 import type { AuthStorage } from "../auth-storage";
@@ -374,6 +380,15 @@ class GatewayExchange<O> {
 
 	/** Run the turn and answer with the finished message or, when the client asked for one, an event stream. */
 	async complete(model: Model<Api>, request: CompletionRequest<O>, options: SimpleStreamOptions): Promise<Response> {
+		recordRequestContext({
+			requestId: this.requestId,
+			provider: model.provider,
+			model: model.id,
+		});
+		const propagatedOptions: SimpleStreamOptions = {
+			...options,
+			headers: injectTraceHeaders(options.headers),
+		};
 		logger.info("auth-gateway request", {
 			requestId: this.requestId,
 			format: this.#label,
@@ -383,7 +398,9 @@ class GatewayExchange<O> {
 			stream: request.stream,
 			peer: this.#peer,
 		});
-		return request.stream ? this.#stream(model, request, options) : this.#finish(model, request, options);
+		return request.stream
+			? this.#stream(model, request, propagatedOptions)
+			: this.#finish(model, request, propagatedOptions);
 	}
 
 	async #finish(model: Model<Api>, request: CompletionRequest<O>, options: SimpleStreamOptions): Promise<Response> {
@@ -661,6 +678,16 @@ function handleModelsList(opts: AuthGatewayBootOptions): Response {
 	return json(200, { object: "list", data });
 }
 
+function resolveGatewayRoute(method: string, pathname: string): ResolvedHttpRoute {
+	if (method === "OPTIONS") return { route: "/*", routeKind: "preflight" };
+	if (pathname === "/healthz") return { route: "/healthz", routeKind: "health" };
+	if (pathname === "/v1/usage") return { route: "/v1/usage", routeKind: "usage" };
+	if (pathname === "/v1/credentials/check") return { route: "/v1/credentials/check", routeKind: "credentials_check" };
+	if (pathname === "/v1/models") return { route: "/v1/models", routeKind: "models" };
+	if (Object.hasOwn(COMPLETION_ROUTES, pathname)) return { route: pathname, routeKind: "completion" };
+	return { route: "/*", routeKind: "not_found" };
+}
+
 export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServerHandle {
 	const bind = parseBind(opts.bind ?? DEFAULT_AUTH_GATEWAY_BIND);
 	const tokens = async (): Promise<ReadonlySet<string>> => {
@@ -671,91 +698,112 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 		}
 	};
 	const version = opts.version;
+	const telemetry = opts.telemetry;
+
+	const handleGatewayRequest = (req: Request): Promise<Response> =>
+		traceHttpRequest(
+			{
+				service: telemetry?.service ?? "auth-gateway",
+				serviceVersion: telemetry?.serviceVersion ?? version,
+				environment: telemetry?.environment,
+				tracerName: telemetry?.tracerName,
+				tracer: telemetry?.tracer,
+				onRequestComplete: telemetry?.onRequestComplete,
+				resolveRoute: (request, url) => resolveGatewayRoute(request.method, url.pathname),
+			},
+			req,
+			() =>
+				logger.withLogRedaction(
+					() => '{"message":"auth-gateway provider activity; private diagnostics withheld"}\n',
+					async () => {
+						const secrets: string[] = [];
+						const collect = (value: unknown): void => {
+							if (typeof value === "string" && value.length > 0)
+								secrets.push(value, JSON.stringify(value).slice(1, -1));
+							else if (value && typeof value === "object") {
+								for (const [key, child] of Object.entries(value)) {
+									if (typeof child === "object" || /key|access|refresh|token|secret|password/i.test(key))
+										collect(child);
+								}
+							}
+						};
+						const requestOpts: AuthGatewayBootOptions = {
+							...opts,
+							rememberCredential: credential => {
+								collect(credential);
+								try {
+									collect(JSON.parse(credential));
+								} catch {
+									/* Raw bearer, not a structured OAuth credential. */
+								}
+							},
+						};
+						const url = new URL(req.url);
+						const pathname = url.pathname;
+						const peer = "authenticated-device";
+						// CORS preflight is the only credential-free request.
+						if (req.method === "OPTIONS") {
+							return new Response(null, { status: 204, headers: corsHeaders(req) });
+						}
+						try {
+							if (!isAuthorized(req, await tokens())) {
+								recordRequestContext({ authenticated: false });
+								logger.info("auth-gateway request unauthorized", { method: req.method });
+								return withCors(json(401, { error: "unauthorized" }), req);
+							}
+							recordRequestContext({ authenticated: true });
+							collect(opts.storage.exportSnapshot?.().credentials);
+							if (req.method === "GET" && pathname === "/healthz") {
+								return withCors(json(200, { ok: true, version }), req);
+							}
+
+							if (
+								opts.resolveBearerTokens &&
+								(pathname === "/v1/usage" || pathname === "/v1/credentials/check")
+							) {
+								return withCors(json(404, { error: "not found" }), req);
+							}
+							// Aggregated usage — backed by AuthStorage's 5-min per-credential cache.
+							// Same shape as the broker's `/v1/usage`, so widget/llm-git speak to either with the
+							// same client struct.
+							if (req.method === "GET" && pathname === "/v1/usage") {
+								return redactResponse(withCors(await handleUsage(opts.storage, req.signal), req), secrets);
+							}
+
+							// Per-credential auth probe — diagnoses which row in a multi-account
+							// pool is producing 401s. Aggregated `/v1/usage` silently drops failed
+							// credentials, so we need a separate endpoint that captures errors.
+							if (req.method === "GET" && pathname === "/v1/credentials/check") {
+								return redactResponse(
+									withCors(await handleCredentialsCheck(opts.storage, req.signal), req),
+									secrets,
+								);
+							}
+
+							// All completion routes, including pi-native, use the shared exchange.
+							const completion = COMPLETION_ROUTES[pathname as AuthGatewayCompletionPath];
+							if (completion && req.method === "POST") {
+								return redactResponse(withCors(await completion(requestOpts, req, peer), req), secrets);
+							}
+
+							// Model catalog.
+							if (req.method === "GET" && pathname === "/v1/models") {
+								return redactResponse(withCors(handleModelsList(opts), req), secrets);
+							}
+
+							return withCors(json(404, { error: "not found" }), req);
+						} catch {
+							logger.error("auth-gateway handler crashed", { method: req.method });
+							return withCors(json(500, { error: "internal error" }), req);
+						}
+					},
+				),
+		);
 
 	const server = Bun.serve({
 		hostname: bind.hostname,
 		port: bind.port,
-		fetch: async (req): Promise<Response> =>
-			logger.withLogRedaction(
-				() => '{"message":"auth-gateway provider activity; private diagnostics withheld"}\n',
-				async () => {
-					const secrets: string[] = [];
-					const collect = (value: unknown): void => {
-						if (typeof value === "string" && value.length > 0)
-							secrets.push(value, JSON.stringify(value).slice(1, -1));
-						else if (value && typeof value === "object") {
-							for (const [key, child] of Object.entries(value)) {
-								if (typeof child === "object" || /key|access|refresh|token|secret|password/i.test(key))
-									collect(child);
-							}
-						}
-					};
-					const requestOpts: AuthGatewayBootOptions = {
-						...opts,
-						rememberCredential: credential => {
-							collect(credential);
-							try {
-								collect(JSON.parse(credential));
-							} catch {
-								/* Raw bearer, not a structured OAuth credential. */
-							}
-						},
-					};
-					const url = new URL(req.url);
-					const pathname = url.pathname;
-					const peer = "authenticated-device";
-					// CORS preflight is the only credential-free request.
-					if (req.method === "OPTIONS") {
-						return new Response(null, { status: 204, headers: corsHeaders(req) });
-					}
-					try {
-						if (!isAuthorized(req, await tokens())) {
-							logger.info("auth-gateway request unauthorized", { method: req.method });
-							return withCors(json(401, { error: "unauthorized" }), req);
-						}
-						collect(opts.storage.exportSnapshot?.().credentials);
-						if (req.method === "GET" && pathname === "/healthz") {
-							return withCors(json(200, { ok: true, version }), req);
-						}
-
-						if (opts.resolveBearerTokens && (pathname === "/v1/usage" || pathname === "/v1/credentials/check")) {
-							return withCors(json(404, { error: "not found" }), req);
-						}
-						// Aggregated usage — backed by AuthStorage's 5-min per-credential cache.
-						// Same shape as the broker's `/v1/usage`, so widget/llm-git speak to either with the
-						// same client struct.
-						if (req.method === "GET" && pathname === "/v1/usage") {
-							return redactResponse(withCors(await handleUsage(opts.storage, req.signal), req), secrets);
-						}
-
-						// Per-credential auth probe — diagnoses which row in a multi-account
-						// pool is producing 401s. Aggregated `/v1/usage` silently drops failed
-						// credentials, so we need a separate endpoint that captures errors.
-						if (req.method === "GET" && pathname === "/v1/credentials/check") {
-							return redactResponse(
-								withCors(await handleCredentialsCheck(opts.storage, req.signal), req),
-								secrets,
-							);
-						}
-
-						// All completion routes, including pi-native, use the shared exchange.
-						const completion = COMPLETION_ROUTES[pathname as AuthGatewayCompletionPath];
-						if (completion && req.method === "POST") {
-							return redactResponse(withCors(await completion(requestOpts, req, peer), req), secrets);
-						}
-
-						// Model catalog.
-						if (req.method === "GET" && pathname === "/v1/models") {
-							return redactResponse(withCors(handleModelsList(opts), req), secrets);
-						}
-
-						return withCors(json(404, { error: "not found" }), req);
-					} catch {
-						logger.error("auth-gateway handler crashed", { method: req.method });
-						return withCors(json(500, { error: "internal error" }), req);
-					}
-				},
-			),
+		fetch: handleGatewayRequest,
 		// Max-out Bun's idle timeout. Long thinking-budget calls can sit idle
 		// for minutes before the first token arrives; the default kills them.
 		idleTimeout: 255,
