@@ -848,7 +848,9 @@ export async function verifyBinaryVersion(
 		}
 		const output = result.text().trim();
 		// Keep prerelease identifiers so a canary cannot pass as the stable release.
-		const match = output.match(/\/(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)/);
+		const match = output.match(
+			/\/(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?=\s|$)/,
+		);
 		const actual = match?.[1];
 		if (actual === undefined) {
 			// It ran and said something we cannot read a version out of. Quoting it is

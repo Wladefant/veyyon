@@ -44,18 +44,46 @@ afterEach(async () => {
 });
 
 describe("verifyBinaryVersion", () => {
-	it.each([
-		["15.1.8-canary.1", "15.1.8-canary.1", true],
-		["15.1.8-rc.2", "15.1.8-rc.1", false],
-		["15.1.8-alpha.0", "15.1.8", false],
-		["15.1.8", "15.1.8", true],
-	] as const)("checks launcher version %s against %s", async (reported, expected, ok) => {
+	async function makeLauncher(reported: string): Promise<string> {
 		const windows = process.platform === "win32";
 		const launcher = path.join(await makeTempDir(), windows ? "veyyon.cmd" : "veyyon");
 		const header = windows ? "@echo off\r\n" : "#!/bin/sh\n";
 		await fs.writeFile(launcher, `${header}echo veyyon/${reported}\n`, { mode: 0o755 });
+		return launcher;
+	}
 
+	it.each([
+		["15.1.8-canary.1", "15.1.8-canary.1", true],
+		["15.1.8-rc.2+build.7", "15.1.8-rc.2+build.7", true],
+		["15.1.8+build.7", "15.1.8+build.7", true],
+		["15.1.8-rc.2", "15.1.8-rc.1", false],
+		["15.1.8-alpha.0", "15.1.8", false],
+		["15.1.8", "15.1.8", true],
+	] as const)("checks launcher version %s against %s", async (reported, expected, ok) => {
+		const launcher = await makeLauncher(reported);
 		expect(await updateCli.verifyBinaryVersion(launcher, expected)).toEqual({ ok, actual: reported, path: launcher });
+	});
+
+	it("accepts platform details after the version", async () => {
+		const launcher = await makeLauncher("15.1.8 (linux-x64)");
+		expect(await updateCli.verifyBinaryVersion(launcher, "15.1.8")).toEqual({
+			ok: true,
+			actual: "15.1.8",
+			path: launcher,
+		});
+	});
+
+	it.each([
+		["15.1.8-", "15.1.8"],
+		["15.1.8-rc..1", "15.1.8-rc"],
+		["15.1.8+build.", "15.1.8"],
+	] as const)("rejects malformed launcher version %s", async (reported, expected) => {
+		const launcher = await makeLauncher(reported);
+		expect(await updateCli.verifyBinaryVersion(launcher, expected)).toEqual({
+			ok: false,
+			path: launcher,
+			reason: expect.stringContaining("did not report a version"),
+		});
 	});
 });
 
