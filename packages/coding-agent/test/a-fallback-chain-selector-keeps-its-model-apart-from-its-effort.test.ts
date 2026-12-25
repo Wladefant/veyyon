@@ -17,11 +17,14 @@ import { describe, expect, it } from "bun:test";
 import { ThinkingLevel } from "@veyyon/agent-core";
 import type { Model } from "@veyyon/ai";
 import {
+	findRetryFallbackCandidates,
 	formatRetryFallbackBaseSelector,
 	formatRetryFallbackSelector,
 	isRetryFallbackModelKey,
 	isRetryFallbackWildcardKey,
 	parseRetryFallbackSelector,
+	type RetryFallbackChainSource,
+	resolveRetryFallbackKey,
 } from "@veyyon/coding-agent/session/agent-session-retry-fallback";
 
 function model(provider: string, id: string): Model {
@@ -157,5 +160,134 @@ describe("a fallback chain selector keeps its model apart from its effort", () =
 
 		expect(parsed?.provider).toBe("openrouter");
 		expect(parsed?.id).toBe("meta-llama/llama-3.1-70b");
+	});
+});
+
+describe("fallback chain canonicalization and deduplication by catalog identity", () => {
+	const canonicalPrimary = model("anthropic", "claude-sonnet-5-5");
+	const secondary = model("openai", "gpt-4o-mini");
+	const tertiary = model("google", "gemini-2.5-pro");
+	const allModels = [canonicalPrimary, secondary, tertiary];
+	const aliases = new Map<string, Model>([["anthropic/claude-sonnet-5.5", canonicalPrimary]]);
+
+	const catalogLookup = {
+		find(provider: string, id: string): Model | undefined {
+			return allModels.find(m => m.provider === provider && m.id === id) ?? aliases.get(`${provider}/${id}`);
+		},
+		getAll(): readonly Model[] {
+			return allModels;
+		},
+	};
+
+	function chainSource(
+		chains: Record<string, string[]>,
+		activeModel: Model | undefined = canonicalPrimary,
+		defaultModel?: string,
+	): RetryFallbackChainSource {
+		return {
+			chains,
+			defaultModel: () => defaultModel,
+			models: catalogLookup,
+			activeModel,
+		};
+	}
+
+	it("canonicalizes selector ids via modelLookup while preserving raw text", () => {
+		const parsed = parseRetryFallbackSelector("anthropic/claude-sonnet-5.5:high", catalogLookup);
+		expect(parsed).toEqual({
+			raw: "anthropic/claude-sonnet-5.5:high",
+			provider: "anthropic",
+			id: "claude-sonnet-5-5",
+			thinkingLevel: ThinkingLevel.High,
+		});
+		expect(formatRetryFallbackBaseSelector(parsed!)).toBe("anthropic/claude-sonnet-5-5");
+	});
+
+	it("falls back to the parsed id when modelLookup finds no catalog match", () => {
+		const parsed = parseRetryFallbackSelector("anthropic/unknown-alias:low", catalogLookup);
+		expect(parsed).toEqual({
+			raw: "anthropic/unknown-alias:low",
+			provider: "anthropic",
+			id: "unknown-alias",
+			thinkingLevel: ThinkingLevel.Low,
+		});
+	});
+
+	it("deduplicates chain entries by canonical catalog identity across aliases and effort suffixes", () => {
+		const source = chainSource(
+			{
+				"openai/gpt-4o-mini": [
+					"anthropic/claude-sonnet-5.5",
+					"anthropic/claude-sonnet-5-5",
+					"anthropic/claude-sonnet-5.5:high",
+					"google/gemini-2.5-pro",
+					"google/gemini-2.5-pro:low",
+				],
+			},
+			secondary,
+		);
+
+		const candidates = findRetryFallbackCandidates(source, "openai/gpt-4o-mini", "openai/gpt-4o-mini");
+		expect(candidates.map(candidate => formatRetryFallbackBaseSelector(candidate))).toEqual([
+			"anthropic/claude-sonnet-5-5",
+			"google/gemini-2.5-pro",
+		]);
+		expect(candidates.map(candidate => candidate.raw)).toEqual([
+			"anthropic/claude-sonnet-5.5",
+			"google/gemini-2.5-pro",
+		]);
+	});
+
+	it("skips self-retry when a model-keyed or wildcard chain repeats the active model via alias", () => {
+		const modelKeySource = chainSource({
+			"anthropic/claude-sonnet-5-5": ["anthropic/claude-sonnet-5.5", "openai/gpt-4o-mini"],
+		});
+		expect(
+			findRetryFallbackCandidates(modelKeySource, "anthropic/claude-sonnet-5-5", "anthropic/claude-sonnet-5-5").map(
+				candidate => formatRetryFallbackBaseSelector(candidate),
+			),
+		).toEqual(["openai/gpt-4o-mini"]);
+
+		const wildcardSource = chainSource({
+			"anthropic/*": ["anthropic/claude-sonnet-5.5", "openai/gpt-4o-mini"],
+		});
+		expect(
+			findRetryFallbackCandidates(wildcardSource, "anthropic/*", "anthropic/claude-sonnet-5-5").map(candidate =>
+				formatRetryFallbackBaseSelector(candidate),
+			),
+		).toEqual(["openai/gpt-4o-mini"]);
+	});
+
+	it("matches an alias-keyed chain for the canonical active model and skips self-retry", () => {
+		const source = chainSource({
+			"anthropic/claude-sonnet-5.5": ["anthropic/claude-sonnet-5-5", "openai/gpt-4o-mini"],
+		});
+		const key = resolveRetryFallbackKey(source, "anthropic/claude-sonnet-5-5");
+		expect(key).toBe("anthropic/claude-sonnet-5.5");
+		expect(
+			findRetryFallbackCandidates(source, key!, "anthropic/claude-sonnet-5-5").map(candidate =>
+				formatRetryFallbackBaseSelector(candidate),
+			),
+		).toEqual(["openai/gpt-4o-mini"]);
+	});
+
+	it("advances past a canonicalized alias entry when the active model is already on that model", () => {
+		const source = chainSource({
+			"openai/gpt-4o-mini": ["anthropic/claude-sonnet-5.5", "google/gemini-2.5-pro"],
+		});
+		expect(
+			findRetryFallbackCandidates(source, "openai/gpt-4o-mini", "anthropic/claude-sonnet-5-5").map(candidate =>
+				formatRetryFallbackBaseSelector(candidate),
+			),
+		).toEqual(["google/gemini-2.5-pro"]);
+	});
+
+	it("returns no candidates when a chain only repeats the active model via alias", () => {
+		const source = chainSource({
+			"anthropic/claude-sonnet-5-5": ["anthropic/claude-sonnet-5.5"],
+		});
+		expect(findRetryFallbackCandidates(source, "anthropic/claude-sonnet-5-5", "anthropic/claude-sonnet-5-5")).toEqual(
+			[],
+		);
 	});
 });

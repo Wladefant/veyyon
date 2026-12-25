@@ -47,10 +47,11 @@ export function parseRetryFallbackSelector(
 		isLiteralModelId: (provider, id) => modelLookup?.find(provider, id) !== undefined,
 	});
 	if (!parsed) return undefined;
+	const canonicalId = modelLookup?.find(parsed.provider, parsed.id)?.id ?? parsed.id;
 	return {
 		raw: trimmed,
 		provider: parsed.provider,
-		id: parsed.id,
+		id: canonicalId,
 		thinkingLevel: concreteThinkingLevel(parsed.thinkingLevel),
 	};
 }
@@ -228,19 +229,21 @@ function parseChainEntry(
 	return parseRetryFallbackSelector(entry, source.models);
 }
 
-/** `head` followed by the parsed entries of `entries`, each selector once. */
+/** `head` followed by the parsed entries of `entries`, each canonical model once. */
 function chainFrom(
 	source: RetryFallbackChainSource,
 	head: RetryFallbackSelector,
 	entries: readonly string[],
 	current: RetryFallbackSelector | undefined,
 ): RetryFallbackSelector[] {
-	const seen = new Set<string>([head.raw]);
+	const seen = new Set<string>([formatRetryFallbackBaseSelector(head)]);
 	const chain = [head];
 	for (const entry of entries) {
 		const parsed = parseChainEntry(source, entry, current);
-		if (!parsed || seen.has(parsed.raw)) continue;
-		seen.add(parsed.raw);
+		if (!parsed) continue;
+		const canonicalKey = formatRetryFallbackBaseSelector(parsed);
+		if (seen.has(canonicalKey)) continue;
+		seen.add(canonicalKey);
 		chain.push(parsed);
 	}
 	return chain;
