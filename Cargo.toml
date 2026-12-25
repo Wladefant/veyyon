@@ -454,7 +454,7 @@ tree-sitter-just = "0.2.0"
 tree-sitter-kotlin = { version = "0.4", package = "tree-sitter-kotlin-sg" }
 tree-sitter-lua = "0.5"
 tree-sitter-make = "1.1"
-tree-sitter-md = "0.5"
+tree-sitter-md = "0.5.4"
 tree-sitter-nix = "0.3"
 tree-sitter-objc = "3.0"
 tree-sitter-ocaml = "0.24.2"
