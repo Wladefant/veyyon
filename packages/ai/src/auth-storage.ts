@@ -71,6 +71,7 @@ import type { OpenAICodexPlanRequirement } from "./auth-storage/openai-codex-pla
 import { getOpenAICodexPlanEligibility, resolveOpenAICodexPlanRequirement } from "./auth-storage/openai-codex-plan";
 import { spendAnthropicReset, spendCodexReset } from "./auth-storage/reset-credits";
 import type {
+	ActiveCredentialBlock,
 	ApiKeyCredential,
 	AuthCredential,
 	AuthCredentialEntry,
@@ -817,6 +818,14 @@ export class AuthStorage {
 		blockScope?: string,
 	): number | undefined {
 		return this.#blocks.getCredentialBlockedUntil(provider, providerKey, credentialIndex, blockScope);
+	}
+
+	/**
+	 * Active rate-limit/quota blocks for one credential across all scopes (unscoped, per-counter,
+	 * per-tier, and active predicted holds), excluding plan-restriction scopes and reconciled holds.
+	 */
+	activeCredentialBlocks(provider: string, providerKey: string, credentialIndex: number): ActiveCredentialBlock[] {
+		return this.#blocks.listActiveCredentialBlocks(provider, providerKey, credentialIndex);
 	}
 
 	/** Records which credential was used for a session (for rate-limit switching). */

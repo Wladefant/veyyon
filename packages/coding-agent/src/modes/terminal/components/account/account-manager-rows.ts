@@ -25,6 +25,7 @@ import { formatDurationCoarse } from "../../../../session/account-format";
 import {
 	type AccountInventory,
 	type AccountRow,
+	accountBlockNoticeLines,
 	accountCredentialStatus,
 	accountDisplayLabel,
 	accountIdentityDetail,
@@ -370,8 +371,8 @@ export function accountUsageLines(row: AccountRow, nowMs: number): string[] {
 export function accountNoticeLines(row: AccountRow, nowMs: number): string[] {
 	const lines: string[] = [];
 	if (row.health === "failed" && row.healthReason) lines.push(sanitizeAccountText(row.healthReason));
-	if (row.blockedUntilMs !== undefined && row.blockedUntilMs > nowMs) {
-		lines.push(`rate limited · unblocks in ${formatDurationCoarse(row.blockedUntilMs - nowMs)}`);
+	for (const notice of accountBlockNoticeLines(row, nowMs, "unblocks-in")) {
+		lines.push(sanitizeAccountText(notice));
 	}
 	const credential = credentialStateNote(row, nowMs);
 	if (credential) lines.push(`${credential} · press a to sign in again`);

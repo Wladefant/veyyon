@@ -650,4 +650,100 @@ describe("AuthStorage google-antigravity oauth ranking", () => {
 		await shortRefusal;
 		expect(await authStorage.getApiKey(provider, sessionId, { modelId: "gemini-3.8-flash" })).toBe("api-acct-b");
 	});
+
+	test("preserves observed daily-429 counter:google block alongside healthy 5h/weekly summary and lists active scopes", async () => {
+		if (!authStorage || !store) throw new Error("test setup failed");
+		const provider = "google-antigravity";
+		const providerKey = `${provider}:oauth`;
+		const dailyRetryMs = (53 * 60 + 26) * 60 * 1000;
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+
+		await authStorage.set(provider, [
+			{ type: "oauth", ...createCredential("acct-a", "aicode-consumers", "first@example.test") },
+			{ type: "oauth", ...createCredential("acct-b", "aicode-consumers", "second@example.test") },
+		]);
+		const [credA, credB] = authStorage.listStoredCredentials(provider);
+		if (!credA || !credB) throw new Error("credentials missing");
+
+		const healthySummary = (accountId: string): UsageReport => {
+			const limits = [
+				createAntigravityLimit(
+					{ counter: "google", usedFraction: 0.006, resetInMs: 4 * HOUR_MS, windowId: "5h" },
+					"aicode-consumers",
+				),
+				createAntigravityLimit(
+					{ counter: "google", usedFraction: 0.002, resetInMs: 5 * 24 * HOUR_MS, windowId: "weekly" },
+					"aicode-consumers",
+				),
+				createAntigravityLimit(
+					{ counter: "claude-gpt", usedFraction: 0.0, resetInMs: 4 * HOUR_MS, windowId: "5h" },
+					"aicode-consumers",
+				),
+				createAntigravityLimit(
+					{ counter: "claude-gpt", usedFraction: 0.0, resetInMs: 5 * 24 * HOUR_MS, windowId: "weekly" },
+					"aicode-consumers",
+				),
+			];
+			return {
+				provider,
+				fetchedAt: now,
+				limits,
+				metadata: {
+					accountId,
+					projectId: "aicode-consumers",
+					authoritativeLimitIds: limits.map(limit => limit.id),
+				},
+			};
+		};
+		usageByAccount.set("acct-a", healthySummary("acct-a"));
+		usageByAccount.set("acct-b", healthySummary("acct-b"));
+
+		// Replay a genuine daily-429 QUOTA_EXHAUSTED refusal on Gemini while 5h/weekly windows look healthy.
+		await authStorage.markUsageLimitReached(provider, "daily-429-replay", {
+			credentialId: credA.id,
+			modelId: "gemini-3.8-flash",
+			retryAfterMs: dailyRetryMs,
+		});
+		const expectedUnblockAt = now + dailyRetryMs;
+
+		// Add a plan-restriction scope and verify activeCredentialBlocks excludes non-quota plan holds.
+		store.upsertCredentialBlock?.({
+			credentialId: credA.id,
+			providerKey,
+			blockScope: "model-not-in-plan:gemini-ultra",
+			blockedUntilMs: now + HOUR_MS,
+		});
+
+		// Advance past usage cache TTL and re-check with a fresh healthy 5h/weekly summary.
+		now += 10 * 60 * 1000;
+		usageByAccount.set("acct-a", healthySummary("acct-a"));
+		usageByAccount.set("acct-b", healthySummary("acct-b"));
+
+		// Genuine observed daily-429 block must NOT be cleared by healthy 5h/weekly windows.
+		expect(await authStorage.getApiKey(provider, "after-healthy-summary", { modelId: "gemini-3.8-flash" })).toBe(
+			"api-acct-b",
+		);
+		expect(authStorage.activeCredentialBlocks(provider, providerKey, 0)).toEqual([
+			{ blockScope: "counter:google", blockedUntilMs: expectedUnblockAt, predicted: false },
+		]);
+		expect(authStorage.activeCredentialBlocks(provider, providerKey, 1)).toEqual([]);
+
+		// Sibling counter (Claude/GPT) remains selectable on acct-a.
+		expect(authStorage.pinSessionCredential(provider, "claude-still-usable", credA.id)).toBe(true);
+		expect(await authStorage.getApiKey(provider, "claude-still-usable", { modelId: "claude-sonnet-4-5" })).toBe(
+			"api-acct-a",
+		);
+
+		// A second per-counter block on Claude/GPT surfaces beside counter:google.
+		await authStorage.markUsageLimitReached(provider, "claude-refusal", {
+			credentialId: credA.id,
+			modelId: "claude-sonnet-4-5",
+			retryAfterMs: 4 * HOUR_MS,
+		});
+		expect(authStorage.activeCredentialBlocks(provider, providerKey, 0)).toEqual([
+			{ blockScope: "counter:claude-gpt", blockedUntilMs: now + 4 * HOUR_MS, predicted: false },
+			{ blockScope: "counter:google", blockedUntilMs: expectedUnblockAt, predicted: false },
+		]);
+	});
 });

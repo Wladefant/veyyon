@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Expose active per-scope credential quota blocks across in-memory and persisted stores while excluding plan restrictions and reconciled predictions ([Refs #611](https://github.com/Wladefant/veyyon/issues/611)).
 - Send the runtime-resolved Codex client version in OpenAI Codex Responses requests so GPT-6.3 Astra and newer Codex SKUs are not gated behind a stale client version ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
 
 ## [1.12.5] - 2026-12-03
