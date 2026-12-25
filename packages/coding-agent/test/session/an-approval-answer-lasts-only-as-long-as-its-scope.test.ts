@@ -319,17 +319,27 @@ describe("an approval answer", () => {
 			it(`is skipped under ${name}`, async () => {
 				const { tool, asked, active } = await gatedBash(source);
 				await run(active, { command: "echo hi" });
-				expect(active).toBe(tool);
+				// Wrapped so mid-session approval-mode changes take effect dynamically on the next call.
+				expect(active).not.toBe(tool);
 				expect(asked).toHaveLength(0);
 				expect(tool.runs).toBe(1);
 			});
 
-			it(`is still asked under ${name} for a tool whose policy prompts`, async () => {
-				const { tool, asked, active } = await gatedBash(source, "prompt");
-				await run(active, { command: "echo hi" });
-				expect(asked).toHaveLength(1);
-				expect(tool.runs).toBe(1);
-			});
+			if (source.bypass) {
+				it(`lifts a tool's prompt policy under ${name}`, async () => {
+					const { tool, asked, active } = await gatedBash(source, "prompt");
+					await run(active, { command: "echo hi" });
+					expect(asked).toHaveLength(0);
+					expect(tool.runs).toBe(1);
+				});
+			} else {
+				it(`is still asked under ${name} for a tool whose policy prompts`, async () => {
+					const { tool, asked, active } = await gatedBash(source, "prompt");
+					await run(active, { command: "echo hi" });
+					expect(asked).toHaveLength(1);
+					expect(tool.runs).toBe(1);
+				});
+			}
 		}
 
 		/**

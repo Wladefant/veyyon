@@ -156,10 +156,9 @@ export class SessionApprovals {
 					onUpdate: never,
 					ctx: never,
 				) => {
-					if (this.#shouldBypassClientGate(target.name)) {
-						return await target.execute(toolCallId, args as never, signal, onUpdate, ctx);
-					}
-					const permissionIntent = getPermissionIntent(target.name, args);
+					const permissionIntent = this.#shouldBypassClientGate(target.name)
+						? undefined
+						: getPermissionIntent(target.name, args);
 					if (!permissionIntent) {
 						return await target.execute(toolCallId, args as never, signal, onUpdate, ctx);
 					}
