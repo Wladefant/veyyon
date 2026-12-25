@@ -56,6 +56,8 @@ Sessions with an explicit agent directory use that profile's installed plugin ro
 | `~/.veyyon/profiles/<profile>/plugins/veyyon-plugins.lock.json` | Enabled state, selected features and stored settings for every npm, git and linked plugin |
 | Project `.veyyon/plugins/installed_plugins.json` | Project-scope marketplace installs |
 
+The runtime lockfile also holds plugin settings, including values a plugin marks `secret`, so each write publishes a fresh owner-only (`0600`) file via atomic rename.
+
 ## Command Line Interface
 
 You can manage plugins and marketplaces using the `veyyon plugin` and `veyyon plugin marketplace` command groups.

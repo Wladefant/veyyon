@@ -9,7 +9,7 @@ import {
 } from "@veyyon/kernel/loader/plugins/installed-registry";
 import { extractPackageName, type ParsedPluginSpec, parsePluginSpec } from "@veyyon/kernel/loader/plugins/parser";
 import { parsePluginId } from "@veyyon/kernel/loader/plugins/plugin-id";
-import { normalizePluginRuntimeConfig } from "@veyyon/kernel/loader/plugins/runtime-config";
+import { normalizePluginRuntimeConfig, writePluginRuntimeConfig } from "@veyyon/kernel/loader/plugins/runtime-config";
 import type {
 	DoctorCheck,
 	DoctorOptions,
@@ -205,8 +205,8 @@ export class PluginManager {
 	}
 
 	async #saveRuntimeConfig(): Promise<void> {
-		await this.#ensureConfigLoaded();
-		await Bun.write(getPluginsLockfile(), JSON.stringify(this.#runtimeConfig, null, 2));
+		const config = await this.#ensureConfigLoaded();
+		await writePluginRuntimeConfig(getPluginsLockfile(), config);
 	}
 
 	async #loadProjectOverrides(): Promise<ProjectPluginOverrides> {

@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- Write plugin runtime lockfiles (`veyyon-plugins.lock.json`) to a fresh owner-only (`0600`) file via atomic rename so plugin settings marked `secret` never land in an older, wider-mode inode ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Surface active per-scope credential quota blocks (including Antigravity `counter:google` and `counter:claude-gpt` observed 429 holds) in account inventory, account status surfaces, and `veyyon usage` text and JSON output ([Refs #611](https://github.com/Wladefant/veyyon/issues/611)).
 - Withhold numeric, JSON-escaped, and prepared outbound MCP argument echoes on tool errors, and preserve ACP session transcripts, extensions, background turns, OAuth credentials, bounded startup waits, and live MCP managers when ACP MCP setup fails ([Refs #775](https://github.com/Wladefant/veyyon/issues/775)).
 - Enforce a finite persisted restart budget on the launch broker, recheck configured ready ports before delayed automatic respawns, and add `ready.healthPath` HTTP readiness with nonce-verified healthy-orphan adoption ([Refs #530](https://github.com/Wladefant/veyyon/issues/530)).
