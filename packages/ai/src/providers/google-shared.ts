@@ -319,8 +319,10 @@ class GoogleContentWriter {
 	}
 
 	#thinkingPart(block: ThinkingContent, messageIndex: number, sameModel: boolean): Part | undefined {
-		if (!block.thinking || block.thinking.trim() === "") return undefined;
 		const thoughtSignature = resolveThoughtSignature(sameModel, block.thinkingSignature);
+		if (!block.thinking || block.thinking.trim() === "") {
+			return thoughtSignature ? { thought: true, text: "", thoughtSignature } : undefined;
+		}
 		if (thoughtSignature) return { thought: true, text: block.thinking.toWellFormed(), thoughtSignature };
 		// An UNSIGNED thinking block older than the window is dropped outright. Gemini puts
 		// the signature on the function call, never on the thought summary, so an unsigned
@@ -631,6 +633,20 @@ export class GoogleResponseBlocks {
 		} else if (this.retainTextSignature) {
 			block.textSignature = retainThoughtSignature(block.textSignature, thoughtSignature);
 		}
+	}
+
+	/**
+	 * A signature-only `thought: true` part signs thinking of its own: it keeps
+	 * the signature on the open thinking block, or opens an empty thinking block
+	 * so it neither attaches to a text block nor vanishes when nothing is open.
+	 */
+	retainThinkingSignature(thoughtSignature: string): void {
+		let block = this.#current;
+		if (block?.type !== "thinking") {
+			block = { type: "thinking", thinking: "", thinkingSignature: undefined };
+			this.#open(block);
+		}
+		block.thinkingSignature = retainThoughtSignature(block.thinkingSignature, thoughtSignature);
 	}
 
 	/** Google delivers a function call whole in one part, so it opens and closes at once. */

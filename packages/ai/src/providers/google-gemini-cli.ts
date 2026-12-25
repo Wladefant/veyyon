@@ -617,8 +617,13 @@ class CloudCodeAssistResponseDecoder {
 			} else {
 				this.#applyText(part.text, part.thoughtSignature);
 			}
-		} else if (part.text === "" && part.thoughtSignature && !part.functionCall) {
-			this.#blocks.retainSignature(part.thoughtSignature);
+		} else if (part.thoughtSignature && !part.functionCall) {
+			if (isThinkingPart(part)) {
+				this.#emitHealingEvents(this.#healing.flushEvents());
+				this.#blocks.retainThinkingSignature(part.thoughtSignature);
+			} else if (part.text === "") {
+				this.#blocks.retainSignature(part.thoughtSignature);
+			}
 		}
 
 		if (part.functionCall) {
