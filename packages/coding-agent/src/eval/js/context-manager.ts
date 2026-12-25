@@ -675,7 +675,7 @@ function spawnBunWorker(): WorkerHandle {
 
 function spawnJsProcess(): WorkerHandle {
 	const spawned = createWorkerSubprocess<EvalWorkerOutbound>({
-		spawnCommand: resolveWorkerSpawnCmd(JS_EVAL_PROCESS_ARG),
+		spawnCommand: resolveWorkerSpawnCmd(JS_EVAL_PROCESS_ARG, { sameBuild: true }),
 		env: workerEnvFromParent(),
 		exitLabel: "JS eval worker",
 		detached: shouldDetachKernel(process.platform),
