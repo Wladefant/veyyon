@@ -259,6 +259,7 @@ The bash execution block (`bash-execution.ts`) shares all three of those limits,
 - **No Python on PATH**: Install a system Python 3.8+ or place a venv at `~/.veyyon/python-env`. `veyyon setup python --check` reports the resolved interpreter.
 - **Execution hangs then times out**: Increase tool `timeout` (max 3600s) if workload is legitimate. For stuck native code, cancellation triggers `SIGINT` first then escalates; the session restarts on the next request.
 - **`Python kernel init failed: Python kernel exited with code N`**: The interpreter exited before it answered the init request. The interpreter's stderr is in the log as `Python runner stderr`.
+- **`Python kernel exited during execution (pid=..., exitCode=... | signal=..., reason=..., kernelId=..., exitedAt=...)`**: The runner subprocess ended while a cell was in flight (without a caller abort or timeout). Each subprocess exit is also logged as `eval kernel subprocess exited` (at `warn` for unexpected exits, `info` for deliberate shutdown or stream read errors) with `language`, `kernelId`, `pid`, `exitCode`, `signal`, `exitedAt`, `reason`, `pendingRequestIds`, `sessionId`, and `ownerId`. In `session` mode, the executor replaces a dead kernel and retries the cell once; if the retry also dies (or in `per-call` mode), the correlated error surfaces to the caller.
 - **stdin/input prompts in Python code**: `input()` is not supported; pass data programmatically.
 - **Working directory errors**: Tool validates `cwd` exists and is a directory before execution.
 

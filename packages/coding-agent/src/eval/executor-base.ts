@@ -27,9 +27,11 @@ import { resolveAttestedBashCaller } from "../tools/shell/bash-caller-attestatio
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP, isEvalTimeoutControlEvent } from "./bridge-timeout";
 import type { JsStatusEvent } from "./js/shared/types";
 import {
+	formatKernelExitSummary,
 	KERNEL_SHUTDOWN_GRACE_MS,
 	type KernelEnvPatch,
 	type KernelExecutor,
+	type KernelExitInfo,
 	type KernelStartOptions,
 	releaseKernel,
 	type SessionKernel,
@@ -53,6 +55,40 @@ export class KernelExecutionCancelledError extends Error {
 		super(timedOut ? "Command timed out" : "Command aborted");
 		this.name = timedOut ? "TimeoutError" : "AbortError";
 		this.timedOut = timedOut;
+	}
+}
+
+/**
+ * Thrown when a kernel subprocess terminates while a cell is executing (and neither
+ * caller abort nor timeout requested cancellation). Always carries process correlation
+ * metadata (`pid`, `exitCode` / `signal`, `exitedAt`, `reason`, `kernelId`) in both
+ * its message and structured fields so logs and transcripts can trace the exit.
+ */
+export class KernelExitedDuringExecutionError extends Error {
+	readonly kernelExit: KernelExitInfo;
+	readonly runId: string | undefined;
+	readonly sessionId: string | undefined;
+	readonly ownerId: string | undefined;
+
+	constructor(
+		language: string,
+		kernelExit: KernelExitInfo | undefined,
+		context?: { runId?: string; sessionId?: string; ownerId?: string; pid?: number },
+	) {
+		const resolvedExit: KernelExitInfo = kernelExit ?? {
+			language,
+			pid: context?.pid,
+			exitCode: null,
+			signal: null,
+			exitedAt: new Date().toISOString(),
+			reason: "unknown",
+		};
+		super(`${language} kernel exited during execution (${formatKernelExitSummary(resolvedExit)})`);
+		this.name = "KernelExitedDuringExecutionError";
+		this.kernelExit = resolvedExit;
+		this.runId = context?.runId;
+		this.sessionId = context?.sessionId;
+		this.ownerId = context?.ownerId;
 	}
 }
 
@@ -620,7 +656,13 @@ export async function executeWithKernelBase<
 		});
 
 		if (result.cancelled && result.kernelKilled && !result.timedOut && !abortShield.abortRequested) {
-			throw new Error(`${errorLogLabel} kernel exited during execution`);
+			const kernelMeta = kernel as Partial<Pick<SessionKernel, "processId" | "lastExit">>;
+			throw new KernelExitedDuringExecutionError(errorLogLabel, result.kernelExit ?? kernelMeta.lastExit, {
+				runId,
+				sessionId: options?.sessionId,
+				ownerId: options?.kernelOwnerId,
+				pid: kernelMeta.processId,
+			});
 		}
 
 		if (result.cancelled || abortShield.abortRequested) {
@@ -713,7 +755,28 @@ export async function executeWithKernelBase<
 			};
 		}
 		const error = toError(err);
-		logger.error(`${errorLogLabel} execution failed`, { error: error.message });
+		if (error instanceof KernelExitedDuringExecutionError) {
+			logger.error(`${errorLogLabel} execution failed`, {
+				error: error.message,
+				runId: error.runId,
+				sessionId: error.sessionId,
+				ownerId: error.ownerId,
+				kernelId: error.kernelExit.kernelId,
+				pid: error.kernelExit.pid,
+				exitCode: error.kernelExit.exitCode,
+				signal: error.kernelExit.signal,
+				exitedAt: error.kernelExit.exitedAt,
+				reason: error.kernelExit.reason,
+				...(error.kernelExit.detail ? { detail: error.kernelExit.detail } : {}),
+			});
+		} else {
+			logger.error(`${errorLogLabel} execution failed`, {
+				error: error.message,
+				runId,
+				sessionId: options?.sessionId,
+				ownerId: options?.kernelOwnerId,
+			});
+		}
 		throw error;
 	} finally {
 		unregisterBridge?.();
@@ -1355,6 +1418,20 @@ export function createKernelExecutionDriver<
 			if (session.kernel.isAlive()) throw err;
 			if (!pool.hasSession(session.sessionKey, session)) {
 				throw new cancelledErrorClass(false);
+			}
+			if (err instanceof KernelExitedDuringExecutionError) {
+				logger.warn("eval kernel exited during execution; replacing session kernel and retrying", {
+					language: languageName,
+					sessionId,
+					ownerId: options.kernelOwnerId,
+					runId: err.runId,
+					kernelId: err.kernelExit.kernelId,
+					pid: err.kernelExit.pid,
+					exitCode: err.kernelExit.exitCode,
+					signal: err.kernelExit.signal,
+					exitedAt: err.kernelExit.exitedAt,
+					reason: err.kernelExit.reason,
+				});
 			}
 			await pool.replaceSessionKernel(session, cwd, options);
 			if (!pool.hasSession(session.sessionKey, session)) {

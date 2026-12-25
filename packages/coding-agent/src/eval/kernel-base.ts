@@ -55,6 +55,33 @@ export interface KernelExecuteOptions {
 	storeHistory?: boolean;
 }
 
+export type KernelExitReason = "unexpected-exit" | "shutdown" | "stdout-read-error" | "unknown";
+
+/** Process correlation metadata captured when a kernel subprocess exits or aborts execution. */
+export interface KernelExitInfo {
+	language: string;
+	kernelId?: string;
+	pid?: number;
+	exitCode: number | null;
+	signal: string | null;
+	exitedAt: string;
+	reason: KernelExitReason;
+	detail?: string;
+}
+
+/** Format {@link KernelExitInfo} as compact key=value correlation fields for error messages. */
+export function formatKernelExitSummary(info: KernelExitInfo): string {
+	const parts: string[] = [`pid=${info.pid ?? "unknown"}`];
+	if (info.signal !== null) parts.push(`signal=${info.signal}`);
+	if (info.exitCode !== null) parts.push(`exitCode=${info.exitCode}`);
+	if (info.signal === null && info.exitCode === null) parts.push("status=unknown");
+	parts.push(`reason=${info.reason}`);
+	if (info.detail) parts.push(`detail=${info.detail}`);
+	if (info.kernelId) parts.push(`kernelId=${info.kernelId}`);
+	parts.push(`exitedAt=${info.exitedAt}`);
+	return parts.join(", ");
+}
+
 export interface KernelExecuteResult {
 	status: "ok" | "error";
 	executionCount?: number;
@@ -70,6 +97,8 @@ export interface KernelExecuteResult {
 	kernelKilled?: boolean;
 	/** Cancellation was sent, but this request has not acknowledged it yet. */
 	cancellationPending?: boolean;
+	/** Process correlation metadata when the kernel subprocess exited or shut down during execution. */
+	kernelExit?: KernelExitInfo;
 }
 
 export interface KernelShutdownResult {
@@ -168,6 +197,7 @@ interface PendingExecution {
 	kernelKilled: boolean;
 	settled: boolean;
 	escalationTimer?: NodeJS.Timeout;
+	cleanup?: () => void;
 	finalize?: () => void;
 }
 
@@ -527,7 +557,10 @@ export async function launchKernelSubprocess<
 	});
 	// Only this real spawn site opens an OS handle. Test process seams never
 	// turn an arbitrary numeric fixture PID into permission to kill a process.
-	kernel.setProcess(proc, process.platform === "win32" ? processHandle(proc.pid) : undefined);
+	kernel.setProcess(proc, process.platform === "win32" ? processHandle(proc.pid) : undefined, {
+		sessionId: options.sessionId,
+		ownerId: options.kernelOwnerId,
+	});
 	options.adoptPid?.(proc.pid);
 	logger.info("eval kernel subprocess started", {
 		language: languageName,
@@ -618,6 +651,7 @@ export interface SessionKernel<TExecuteOptions extends KernelExecuteOptions = Ke
 	// contract that demands members its consumers never touch pushes busywork into every
 	// implementation (including every fake) without checking anything.
 	readonly processId?: number;
+	readonly lastExit?: KernelExitInfo;
 	isAlive(): boolean;
 	shutdown(options?: KernelShutdownOptions): Promise<KernelShutdownResult>;
 }
@@ -665,8 +699,12 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 	#stdin: Bun.FileSink | null = null;
 	#alive = true;
 	#disposed = false;
+	#shuttingDown = false;
 	#shutdownConfirmed = false;
+	#stdoutReadError: string | undefined;
 	#stopReason: string | undefined;
+	#lastExit: KernelExitInfo | undefined;
+	#sessionContext: { sessionId?: string; ownerId?: string } | undefined;
 	#exitedPromise: Promise<number> | null = null;
 	#shutdownPromise: Promise<KernelShutdownResult> | null = null;
 	readonly #pendingTreeExitWaits = new Map<number, Promise<boolean>>();
@@ -689,16 +727,71 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 		};
 	}
 
-	setProcess(proc: Subprocess<"pipe", "pipe", "pipe">, ownedProcess?: Process | null) {
+	setProcess(
+		proc: Subprocess<"pipe", "pipe", "pipe">,
+		ownedProcess?: Process | null,
+		context?: { sessionId?: string; ownerId?: string },
+	) {
 		this.#proc = proc;
 		this.#stdin = proc.stdin;
 		this.#exitedPromise = proc.exited;
 		this.#ownedProcess = ownedProcess;
+		this.#sessionContext = context;
 		if (ownedProcess) this.#ownedTree.set(ownedProcess.pid, ownedProcess);
 		void this.#exitedPromise.then(code => {
 			this.#alive = false;
-			this.#stopReason = `${this.#options.languageName} kernel exited with code ${code}`;
-			this.#abortPendingExecutions(this.#stopReason, { kernelKilled: true });
+			const exitedAt = new Date().toISOString();
+			const pid = typeof proc.pid === "number" && proc.pid > 0 ? proc.pid : undefined;
+			const signal = typeof proc.signalCode === "string" ? proc.signalCode : null;
+			const exitCode =
+				signal !== null
+					? typeof proc.exitCode === "number"
+						? proc.exitCode
+						: null
+					: typeof proc.exitCode === "number"
+						? proc.exitCode
+						: typeof code === "number"
+							? code
+							: null;
+			const reason: KernelExitReason = this.#stdoutReadError
+				? "stdout-read-error"
+				: this.#shuttingDown
+					? "shutdown"
+					: "unexpected-exit";
+			const exitInfo: KernelExitInfo = {
+				language: this.#options.languageName,
+				kernelId: this.id,
+				pid,
+				exitCode,
+				signal,
+				exitedAt,
+				reason,
+				...(this.#stdoutReadError ? { detail: this.#stdoutReadError } : {}),
+			};
+			this.#lastExit = exitInfo;
+			const pendingRequestIds = Array.from(this.#pending.keys());
+			const logPayload = {
+				language: this.#options.languageName,
+				kernelId: this.id,
+				pid,
+				exitCode,
+				signal,
+				exitedAt,
+				reason,
+				pendingRequestIds,
+				sessionId: this.#sessionContext?.sessionId,
+				ownerId: this.#sessionContext?.ownerId,
+			};
+			if (reason === "unexpected-exit") {
+				logger.warn("eval kernel subprocess exited", logPayload);
+			} else {
+				logger.info("eval kernel subprocess exited", logPayload);
+			}
+			this.#stopReason =
+				signal !== null
+					? `${this.#options.languageName} kernel exited with signal ${signal}`
+					: `${this.#options.languageName} kernel exited with code ${exitCode}`;
+			this.#abortPendingExecutions(this.#stopReason, { kernelKilled: true, kernelExit: exitInfo });
 		});
 
 		this.#startReader(proc.stdout as ReadableStream<Uint8Array>);
@@ -709,13 +802,18 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 		return this.#proc?.pid;
 	}
 
+	get lastExit(): KernelExitInfo | undefined {
+		return this.#lastExit;
+	}
+
 	isAlive(): boolean {
 		return this.#alive && !this.#disposed;
 	}
 
 	async execute(code: string, options?: TExecuteOptions): Promise<KernelExecuteResult> {
 		if (!this.isAlive()) {
-			throw new Error(`${this.#options.languageName} kernel is not running`);
+			const detail = this.#lastExit ? ` (${formatKernelExitSummary(this.#lastExit)})` : "";
+			throw new Error(`${this.#options.languageName} kernel is not running${detail}`);
 		}
 
 		const msgId = options?.id ?? Snowflake.next();
@@ -817,6 +915,7 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 			}
 		}
 
+		pending.cleanup = cleanup;
 		pending.finalize = finalize;
 
 		const payload = this.#options.buildPayload(code, msgId, options);
@@ -872,11 +971,26 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 	async #shutdown(options?: KernelShutdownOptions): Promise<KernelShutdownResult> {
 		if (this.#shutdownConfirmed) return { confirmed: true };
 
+		this.#shuttingDown = true;
 		this.#alive = false;
-		this.#abortPendingExecutions(`${this.#options.languageName} kernel shutdown`, { kernelKilled: true });
+		const proc = this.#proc;
+		const pid = proc && typeof proc.pid === "number" && proc.pid > 0 ? proc.pid : undefined;
+		const shutdownExit: KernelExitInfo = this.#lastExit ?? {
+			language: this.#options.languageName,
+			kernelId: this.id,
+			pid,
+			exitCode: proc && typeof proc.exitCode === "number" ? proc.exitCode : null,
+			signal: proc && typeof proc.signalCode === "string" ? proc.signalCode : null,
+			exitedAt: new Date().toISOString(),
+			reason: this.#stdoutReadError ? "stdout-read-error" : "shutdown",
+			...(this.#stdoutReadError ? { detail: this.#stdoutReadError } : {}),
+		};
+		this.#abortPendingExecutions(`${this.#options.languageName} kernel shutdown`, {
+			kernelKilled: true,
+			kernelExit: shutdownExit,
+		});
 
 		const timeoutMs = options?.timeoutMs ?? this.#options.shutdownGraceMs;
-		const proc = this.#proc;
 		if (!proc) {
 			this.#shutdownConfirmed = true;
 			this.#disposed = true;
@@ -977,11 +1091,18 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 		const confirmed = !!result && treeExited;
 		this.#shutdownConfirmed = confirmed;
 		this.#disposed = true;
-		logger.info("eval kernel subprocess shutdown", { pid: proc.pid, confirmed });
+		logger.info("eval kernel subprocess shutdown", {
+			language: this.#options.languageName,
+			kernelId: this.id,
+			pid: proc.pid,
+			exitCode: this.#lastExit?.exitCode ?? (typeof proc.exitCode === "number" ? proc.exitCode : null),
+			signal: this.#lastExit?.signal ?? (typeof proc.signalCode === "string" ? proc.signalCode : null),
+			confirmed,
+		});
 		return { confirmed };
 	}
 
-	#abortPendingExecutions(reason: string, options?: { kernelKilled?: boolean }): void {
+	#abortPendingExecutions(reason: string, options?: { kernelKilled?: boolean; kernelExit?: KernelExitInfo }): void {
 		if (this.#pending.size === 0) return;
 		const pending = Array.from(this.#pending.values());
 		this.#pending.clear();
@@ -989,6 +1110,7 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 		for (const entry of pending) {
 			if (entry.settled) continue;
 			entry.settled = true;
+			entry.cleanup?.();
 			void entry.options?.onChunk?.(`[kernel] ${reason}\n`);
 			entry.resolve({
 				status: "error",
@@ -998,6 +1120,7 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 				executionCount: entry.executionCount,
 				error: entry.error,
 				kernelKilled: entry.kernelKilled || kernelKilledDefault,
+				kernelExit: options?.kernelExit,
 			});
 		}
 	}
@@ -1027,10 +1150,30 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 					await this.#handleLine(decoder.decode(line));
 				}
 			} catch (err) {
-				this.#stopReason = `${this.#options.languageName} kernel output could not be read: ${errorMessage(err)}`;
-				logger.warn(this.#stopReason);
+				const detail = errorMessage(err);
+				this.#stdoutReadError = detail;
+				this.#stopReason = `${this.#options.languageName} kernel output could not be read: ${detail}`;
+				const proc = this.#proc;
+				const pid = proc && typeof proc.pid === "number" && proc.pid > 0 ? proc.pid : undefined;
+				const readExit: KernelExitInfo = {
+					language: this.#options.languageName,
+					kernelId: this.id,
+					pid,
+					exitCode: proc && typeof proc.exitCode === "number" ? proc.exitCode : null,
+					signal: proc && typeof proc.signalCode === "string" ? proc.signalCode : null,
+					exitedAt: new Date().toISOString(),
+					reason: "stdout-read-error",
+					detail,
+				};
+				logger.warn(this.#stopReason, {
+					language: this.#options.languageName,
+					kernelId: this.id,
+					pid,
+					exitedAt: readExit.exitedAt,
+					reason: readExit.reason,
+				});
 				// No later frame can arrive, so nothing pending can finish and nothing new can run.
-				this.#abortPendingExecutions(this.#stopReason, { kernelKilled: true });
+				this.#abortPendingExecutions(this.#stopReason, { kernelKilled: true, kernelExit: readExit });
 				void this.shutdown();
 			}
 		};
