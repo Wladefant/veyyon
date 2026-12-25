@@ -19,6 +19,7 @@ import { processHandle } from "@veyyon/utils/native-process";
 import { sanitizeText } from "@veyyon/utils/sanitize-text";
 import { readLines } from "@veyyon/utils/stream";
 import { isRecord } from "@veyyon/utils/type-guards";
+import { adoptIntoPrimarySessionCpuBudget } from "../session/cpu-limit";
 import { EXIT_FAILURE, EXIT_INTERRUPTED, EXIT_OK } from "./exit-codes";
 
 // Keep native runtime paths, not Veyyon's provider keys or profile overrides.
@@ -352,6 +353,7 @@ export async function runAntigravityCliTurn({
 		windowsHide: true,
 		detached: process.platform !== "win32",
 	});
+	if (child.pid !== undefined) adoptIntoPrimarySessionCpuBudget(child.pid);
 	const root = child.pid === undefined ? null : processHandle(child.pid);
 	// A failed spawn still closes its pipes and rejects the pending ACP request.
 	child.on("error", () => {});
