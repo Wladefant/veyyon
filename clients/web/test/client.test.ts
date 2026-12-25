@@ -311,4 +311,131 @@ describe("GuestClient frame apply", () => {
 		expect(after.agents).not.toBe(before.agents);
 		expect(after.entries).toBe(before.entries);
 	});
+
+	it("preserves prior client state when a welcome frame throws while reading agents or state", () => {
+		const cases: { name: string; buildFrame: () => HostFrame }[] = [
+			{
+				name: "agents getter throws",
+				buildFrame: () => {
+					const frame = welcomeFrame(0, true);
+					Object.defineProperty(frame, "agents", {
+						enumerable: true,
+						get() {
+							throw new Error("boom reading agents");
+						},
+					});
+					return frame;
+				},
+			},
+			{
+				name: "state.isStreaming getter throws",
+				buildFrame: () => {
+					const badState: SessionState = { ...STATE };
+					Object.defineProperty(badState, "isStreaming", {
+						enumerable: true,
+						get() {
+							throw new Error("boom reading isStreaming");
+						},
+					});
+					return {
+						t: "welcome",
+						proto: COLLAB_PROTO,
+						header: HEADER,
+						state: badState,
+						agents: AGENTS,
+						entryCount: 0,
+						readOnly: true,
+					};
+				},
+			},
+			{
+				name: "state getter throws",
+				buildFrame: () => {
+					const frame = welcomeFrame(0, true);
+					Object.defineProperty(frame, "state", {
+						enumerable: true,
+						get() {
+							throw new Error("boom reading state");
+						},
+					});
+					return frame;
+				},
+			},
+			{
+				name: "entryCount getter throws",
+				buildFrame: () => {
+					const frame = welcomeFrame(0, true);
+					Object.defineProperty(frame, "entryCount", {
+						enumerable: true,
+						get() {
+							throw new Error("boom reading entryCount");
+						},
+					});
+					return frame;
+				},
+			},
+		];
+
+		for (const testCase of cases) {
+			const userEntry = messageEntry("e1", { role: "user", content: "hi", timestamp: 1 });
+			const client = liveClient([userEntry]);
+			const partial = assistantMessage("draft");
+			client.applyFrameForTest({ t: "event", event: { type: "agent_start" } });
+			client.applyFrameForTest({ t: "event", event: { type: "message_update", message: partial } });
+			client.applyFrameForTest({
+				t: "event",
+				event: { type: "tool_execution_start", toolCallId: "tc1", toolName: "bash", args: { command: "ls" } },
+			});
+			client.applyFrameForTest({
+				t: "ui-request",
+				request: { reqId: 5, kind: "editor", title: "Draft?", prefill: "keep" },
+			});
+			const before = client.getSnapshot();
+
+			client.applyFrameForTest(testCase.buildFrame());
+
+			const after = client.getSnapshot();
+			expect(after.phase, testCase.name).toBe("live");
+			expect(after.endedReason, testCase.name).toBeNull();
+			expect(after.header, testCase.name).toBe(before.header);
+			expect(after.entries, testCase.name).toBe(before.entries);
+			expect(after.state, testCase.name).toBe(before.state);
+			expect(after.agents, testCase.name).toBe(before.agents);
+			expect(after.stream, testCase.name).toBe(before.stream);
+			expect(after.streamDone, testCase.name).toBe(before.streamDone);
+			expect(after.activeTools, testCase.name).toBe(before.activeTools);
+			expect(after.progress, testCase.name).toBe(before.progress);
+			expect(after.lifecycle, testCase.name).toBe(before.lifecycle);
+			expect(after.working, testCase.name).toBe(before.working);
+			expect(after.readOnly, testCase.name).toBe(before.readOnly);
+			expect(after.uiRequest, testCase.name).toBe(before.uiRequest);
+			expect(after.notices, testCase.name).toHaveLength(before.notices.length + 1);
+			expect(after.notices.at(-1), testCase.name).toMatchObject({
+				level: "error",
+				message: "failed to apply welcome frame",
+			});
+		}
+	});
+
+	it("ends cleanly without populating partial state when an initial welcome frame throws", () => {
+		const client = new GuestClient(LINK, "tester");
+		const frame = welcomeFrame(0, true);
+		Object.defineProperty(frame, "agents", {
+			enumerable: true,
+			get() {
+				throw new Error("boom reading initial agents");
+			},
+		});
+
+		client.applyFrameForTest(frame);
+
+		const snap = client.getSnapshot();
+		expect(snap.phase).toBe("ended");
+		expect(snap.endedReason).toBe("failed to apply session snapshot: boom reading initial agents");
+		expect(snap.header).toBeNull();
+		expect(snap.entries).toEqual([]);
+		expect(snap.state).toBeNull();
+		expect(snap.agents).toEqual([]);
+		expect(snap.readOnly).toBe(false);
+	});
 });
