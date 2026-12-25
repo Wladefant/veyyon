@@ -13,6 +13,7 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 
 export type OsEvidenceScope = "linux-only" | "windows-only" | "darwin-only" | "other-os-only";
 
@@ -259,7 +260,8 @@ export function measureAllocatedBytes(rootDir: string, options: MeasureAllocated
 export function inspectNativeAddon(options: InspectNativeAddonOptions = {}): NativeAddonStatus {
 	const platform = options.platform ?? process.platform;
 	const arch = options.arch ?? process.arch;
-	const nativeDir = options.nativeDir ?? path.resolve(import.meta.dir, "../../../../natives/bridge/bindings/native");
+	const currentDir = path.dirname(fileURLToPath(import.meta.url));
+	const nativeDir = options.nativeDir ?? path.resolve(currentDir, "../../../../natives/bridge/bindings/native");
 	const missing: NativeAddonStatus = {
 		platform,
 		arch,

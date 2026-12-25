@@ -12,8 +12,9 @@
  *   2. End-to-end task result delivery through the real SDK, `TaskTool`, child executor, `read`,
  *      `yield`, `runPrintMode`, and journal flush with sibling history files.
  *   3. Same-session `AgentSession.reload()` while child jobs are running, verifying child
- *      continuity, exact `toolCallId` attachment, ordering and error preservation, and contrast
- *      with leaving a conversation via `newSession()`.
+ *      continuity, reload stripping and queued fallback for pre-reload dangling calls, exact
+ *      `toolCallId` attachment for a live pending call, ordering and error preservation, and
+ *      contrast with leaving a conversation via `newSession()`.
  *
  * All workloads emit a single-line `VEYYON_MEASURE_1431 <json>` record for offline comparison.
  * There are no wall-clock timing assertions here so shared CI runners stay deterministic.
@@ -34,8 +35,9 @@ import { Settings } from "@veyyon/coding-agent/config/settings";
 import { runPrintMode } from "@veyyon/coding-agent/modes/print-mode";
 import { createAgentSession } from "@veyyon/coding-agent/sdk";
 import { AgentSession } from "@veyyon/coding-agent/session/agent-session";
+import { AgentStorage } from "@veyyon/kernel/session/agent-storage";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
-import { setAgentDir, TempDir } from "@veyyon/utils";
+import { getAgentDir, setAgentDir, TempDir } from "@veyyon/utils";
 import { useIsolatedAgentDir } from "../helpers/isolated-agent-dir";
 import {
 	beginWorkloadMeasurement,
@@ -276,6 +278,7 @@ describe("task result delivery end-to-end (offline)", () => {
 		fs.mkdirSync(sessionsDir, { recursive: true });
 
 		const previousCwd = process.cwd();
+		const previousAgentDir = getAgentDir();
 		const authStorage = await AuthStorage.create(path.join(root, "qa.db"));
 		let sessionToDispose: { dispose(): Promise<void> } | undefined;
 
@@ -522,10 +525,10 @@ describe("task result delivery end-to-end (offline)", () => {
 				await manager.flush();
 
 				const record = measurement.finish({ digest, correct: failures === 0 });
-				console.error(`VEYYON_MEASURE_1431 ${JSON.stringify(record)}`);
 
 				expect(guardErrors).toEqual([]);
 				expect(failures).toBe(0);
+				expect(record.correct).toBe(true);
 				expect(calls).toBe(reads + 3);
 				expect(record.crossOsComparable).toBe(false);
 				expect(record.osEvidenceScope).toBe(osEvidenceScopeFor(process.platform));
@@ -575,11 +578,14 @@ describe("task result delivery end-to-end (offline)", () => {
 						),
 				);
 				expect(finalMessages).toHaveLength(1);
+				console.error(`VEYYON_MEASURE_1431 ${JSON.stringify(record)}`);
 			});
 		} finally {
 			process.chdir(previousCwd);
 			await sessionToDispose?.dispose();
 			authStorage.close();
+			AgentStorage.resetInstance();
+			setAgentDir(previousAgentDir);
 			await profileDir.remove();
 		}
 	}, 60_000);
@@ -659,11 +665,11 @@ describe("reload with running children (offline)", () => {
 					[
 						{
 							type: "toolCall",
-							id: "call-attach-1",
+							id: "call-stripped-on-reload",
 							name: "task",
 							arguments: {
-								context: "Attach across reload",
-								tasks: [{ name: "ChildA", task: "Complete later" }],
+								context: "Pre-reload dangling call",
+								tasks: [{ name: "ChildA", task: "Complete after reload" }],
 							},
 						},
 					],
@@ -675,19 +681,19 @@ describe("reload with running children (offline)", () => {
 			expect(sessionFile).toBeDefined();
 			if (!sessionFile) return;
 
-			const attachGate = Promise.withResolvers<string>();
+			const strippedGate = Promise.withResolvers<string>();
 			const orderOkGate = Promise.withResolvers<string>();
 			const orderErrGate = Promise.withResolvers<string>();
 			const cancelledSignals: string[] = [];
 
-			const attachJobId = manager.register(
+			const strippedJobId = manager.register(
 				"task",
 				"ChildA",
 				async ({ signal }) => {
-					signal.addEventListener("abort", () => cancelledSignals.push("attach"), { once: true });
-					return attachGate.promise;
+					signal.addEventListener("abort", () => cancelledSignals.push("stripped"), { once: true });
+					return strippedGate.promise;
 				},
-				{ id: "job-attach-1", ownerId: "Main", agentId: "ChildA", toolCallId: "call-attach-1" },
+				{ id: "job-stripped-1", ownerId: "Main", agentId: "ChildA", toolCallId: "call-stripped-on-reload" },
 			);
 			const okJobId = manager.register(
 				"task",
@@ -715,13 +721,21 @@ describe("reload with running children (offline)", () => {
 
 			await session.reload();
 
-			// Same-session reload must leave owned running child jobs alive.
+			// Same-session reload must leave owned running child jobs alive while
+			// `buildDisplaySessionContext()` strips unpaired dangling toolCalls from live context.
 			expect(cancelledSignals).toEqual([]);
 			const runningAfterReload = manager.getRunningJobs({ ownerId: "Main" }).map(job => job.id);
-			expect(runningAfterReload).toEqual([attachJobId, okJobId, errJobId]);
+			expect(runningAfterReload).toEqual([strippedJobId, okJobId, errJobId]);
+			expect(
+				agent.state.messages.some(
+					message =>
+						message.role === "assistant" &&
+						message.content.some(block => block.type === "toolCall" && block.id === "call-stripped-on-reload"),
+				),
+			).toBe(false);
 
-			attachGate.resolve("CHILD_A_ATTACHED_PAYLOAD");
-			await manager.getJob(attachJobId)?.promise;
+			strippedGate.resolve("CHILD_A_FALLBACK_PAYLOAD");
+			await manager.getJob(strippedJobId)?.promise;
 			await manager.drainDeliveries();
 
 			orderOkGate.resolve("CHILD_B_OK_PAYLOAD");
@@ -731,7 +745,40 @@ describe("reload with running children (offline)", () => {
 			await manager.getJob(errJobId)?.promise;
 			await manager.drainDeliveries();
 
-			// Wait for the late tool result persistence to settle before reopening.
+			// A pending toolCall that remains in the live context after reload attaches directly
+			// to its toolCallId and persists exactly one toolResult.
+			const livePendingCall = makeOfflineAssistantMessage(
+				api,
+				provider,
+				modelId,
+				[
+					{
+						type: "toolCall",
+						id: "call-attach-live",
+						name: "task",
+						arguments: {
+							context: "Attach to live pending call",
+							tasks: [{ name: "ChildLive", task: "Complete and attach" }],
+						},
+					},
+				],
+				"toolUse",
+			);
+			sessionManager.appendMessage(livePendingCall);
+			agent.appendMessage(livePendingCall);
+
+			const liveAttachGate = Promise.withResolvers<string>();
+			const liveAttachJobId = manager.register("task", "ChildLive", async () => liveAttachGate.promise, {
+				id: "job-attach-live",
+				ownerId: "Main",
+				agentId: "ChildLive",
+				toolCallId: "call-attach-live",
+			});
+			liveAttachGate.resolve("CHILD_LIVE_ATTACHED_PAYLOAD");
+			await manager.getJob(liveAttachJobId)?.promise;
+			await manager.drainDeliveries();
+
+			// Wait for late tool result persistence to settle before reopening.
 			await sessionManager.flush();
 
 			const digest = crypto
@@ -739,34 +786,46 @@ describe("reload with running children (offline)", () => {
 				.update(delivered.map(entry => `${entry.jobId}:${entry.mode}:${entry.isError}:${entry.text}`).join("\n"))
 				.digest("hex");
 			const record = measurement.finish({ digest, correct: true });
-			console.error(`VEYYON_MEASURE_1431 ${JSON.stringify(record)}`);
 
 			expect(delivered.map(entry => ({ jobId: entry.jobId, mode: entry.mode, isError: entry.isError }))).toEqual([
-				{ jobId: "job-attach-1", mode: "attached", isError: false },
+				{ jobId: "job-stripped-1", mode: "queued", isError: false },
 				{ jobId: "job-order-ok", mode: "queued", isError: false },
 				{ jobId: "job-order-err", mode: "queued", isError: true },
+				{ jobId: "job-attach-live", mode: "attached", isError: false },
 			]);
-			expect(delivered[0]!.text).toBe("CHILD_A_ATTACHED_PAYLOAD");
+			expect(delivered[0]!.text).toBe("CHILD_A_FALLBACK_PAYLOAD");
 			expect(delivered[1]!.text).toBe("CHILD_B_OK_PAYLOAD");
 			expect(delivered[2]!.text).toContain("CHILD_C_BOOM");
+			expect(delivered[3]!.text).toBe("CHILD_LIVE_ATTACHED_PAYLOAD");
 
-			// Re-verify persisted late toolResult identity and absence of duplicates.
+			// Re-verify persisted late toolResult identity and absence of orphaned/duplicate results.
 			const reopened = await SessionManager.open(sessionFile, path.join(root.path(), "sessions"), undefined, {
 				suppressBreadcrumb: true,
 			});
 			try {
+				const strippedResults = reopened
+					.getEntries()
+					.flatMap(entry =>
+						entry.type === "message" &&
+						entry.message.role === "toolResult" &&
+						entry.message.toolCallId === "call-stripped-on-reload"
+							? [entry.message as ToolResultMessage]
+							: [],
+					);
+				expect(strippedResults).toHaveLength(0);
+
 				const persistedResults = reopened
 					.getEntries()
 					.flatMap(entry =>
 						entry.type === "message" &&
 						entry.message.role === "toolResult" &&
-						entry.message.toolCallId === "call-attach-1"
+						entry.message.toolCallId === "call-attach-live"
 							? [entry.message as ToolResultMessage]
 							: [],
 					);
 				expect(persistedResults).toHaveLength(1);
 				expect(persistedResults[0]!.isError).toBe(false);
-				expect(JSON.stringify(persistedResults[0]!.content)).toContain("CHILD_A_ATTACHED_PAYLOAD");
+				expect(JSON.stringify(persistedResults[0]!.content)).toContain("CHILD_LIVE_ATTACHED_PAYLOAD");
 			} finally {
 				await reopened.close();
 			}
@@ -787,6 +846,8 @@ describe("reload with running children (offline)", () => {
 			await leavingCancelled.promise;
 			await manager.getJob(leavingJobId)?.promise;
 			expect(manager.getJob(leavingJobId)?.status).toBe("cancelled");
+
+			console.error(`VEYYON_MEASURE_1431 ${JSON.stringify(record)}`);
 		} finally {
 			await session?.dispose();
 			manager.dispose();
