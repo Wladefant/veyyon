@@ -35,6 +35,7 @@ import { Settings } from "@veyyon/coding-agent/config/settings";
 import type { SettingPath } from "@veyyon/coding-agent/config/settings-schema";
 import { AgentSession } from "@veyyon/coding-agent/session/agent-session";
 import { convertToLlm } from "@veyyon/coding-agent/session/messages";
+import { SCREENSHOT_COMPACTION_ENTRY_TYPE } from "@veyyon/coding-agent/session/screenshot-compaction";
 import { canonicalizeImageContent, resizeImage } from "@veyyon/coding-agent/utils/image-resize";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { TempDir } from "@veyyon/utils";
@@ -238,7 +239,7 @@ describe("automatic user screenshot compaction", () => {
 		expect(
 			sessionManager
 				.getBranch()
-				.some(entry => entry.type === "custom" && entry.customType === "screenshot-compaction-summary"),
+				.some(entry => entry.type === "custom" && entry.customType === SCREENSHOT_COMPACTION_ENTRY_TYPE),
 		).toBe(false);
 	});
 
@@ -300,7 +301,7 @@ describe("automatic user screenshot compaction", () => {
 			.getBranch()
 			.filter(entry => entry.type === "custom")
 			.map(entry => entry.customType);
-		expect(branchCustomTypes).toContain("screenshot-compaction-summary");
+		expect(branchCustomTypes).toContain(SCREENSHOT_COMPACTION_ENTRY_TYPE);
 
 		// Turn 4 reuses cached summary with zero additional side-summary calls and identical bytes.
 		await session.prompt("follow-up 4");
