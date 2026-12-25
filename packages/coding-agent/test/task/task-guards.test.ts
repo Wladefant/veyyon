@@ -164,7 +164,7 @@ describe("runSubprocess request guards", () => {
 		expect(result.requests).toBe(5);
 		expect(result.aborted).toBe(false);
 		expect(handle.steerCalls.length).toBe(1);
-		expect(handle.steerCalls[0].content).toContain("[budget notice]");
+		expect(handle.steerCalls[0].content).toContain("[Veyyon harness budget notice]");
 		expect(handle.steerCalls[0].content).toContain("4 requests");
 		expect(handle.steerCalls[0].options?.deliverAs).toBe("steer");
 	});
@@ -193,7 +193,7 @@ describe("runSubprocess request guards", () => {
 		expect(result.requests).toBe(5);
 		expect(result.aborted).toBe(false);
 		expect(handle.steerCalls.length).toBe(1);
-		expect(handle.steerCalls[0].content).toContain("[budget notice]");
+		expect(handle.steerCalls[0].content).toContain("[Veyyon harness budget notice]");
 	});
 
 	it("still force-stops at 1.5x the soft budget when budget notices are disabled", async () => {
