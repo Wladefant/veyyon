@@ -14,13 +14,12 @@ import { SUB_CELL_BAR_RAMP, subCellBar } from "@veyyon/utils/bar";
 import chalk from "chalk";
 import { credentialRemedySentence } from "../config/missing-credentials";
 import { ModelRegistry } from "../config/model-registry";
-import { formatProviderName } from "../session/account-format";
+import { formatBlockScopeLabel, formatProviderName } from "../session/account-format";
 // `session/auth-broker-config`, which OWNS this, not the `sdk` barrel that re-exports it: the barrel is
 // the whole application and this file wants one function.
 import { discoverAuthStorage } from "../session/auth-broker-config";
-import { validateUsageResetOptions } from "./usage-reset-options";
 import { executeUsageResetCommand } from "./usage-reset-cli";
-
+import { validateUsageResetOptions } from "./usage-reset-options";
 
 const BAR_WIDTH = 28;
 
@@ -37,10 +36,23 @@ export interface UsageCommandArgs {
 	redeem?: string;
 }
 
+/** One active rate-limit or quota block from `auth_credential_blocks` for a stored account. */
+export interface UsageAccountBlock {
+	/** Raw block scope (`""`, `"counter:google"`, `"counter:claude-gpt"`, `"shared"`, `"tier:fable"`, ...). */
+	scope: string;
+	/** Human-readable scope label when scoped (e.g. `"Gemini"`, `"Claude/GPT"`). */
+	label?: string;
+	/** Epoch ms when the block expires. */
+	blockedUntilMs: number;
+	/** True for usage-predicted holds; false for observed provider 429/backoff blocks. */
+	predicted: boolean;
+}
+
 /** Identity slice of a stored credential, for "every account" coverage. */
 export interface UsageAccountIdentity {
 	provider: string;
 	type: "api_key" | "oauth";
+	credentialId?: number;
 	email?: string;
 	accountId?: string;
 	projectId?: string;
@@ -48,6 +60,8 @@ export interface UsageAccountIdentity {
 	/** Organization/workspace the credential is scoped to (Anthropic multi-subscription). */
 	orgId?: string;
 	orgName?: string;
+	/** Active rate-limit/quota blocks from `auth_credential_blocks` for this credential. */
+	activeBlocks?: UsageAccountBlock[];
 }
 
 /**
@@ -371,13 +385,96 @@ function accountIdentityLabel(account: UsageAccountIdentity, redaction?: Map<str
 	return `${masked} · ${redaction?.get(org) ?? org}`;
 }
 
+function accountMatchesReport(
+	account: UsageAccountIdentity,
+	report: UsageReport,
+	soleProviderAccount: boolean,
+): boolean {
+	if (account.provider !== report.provider) return false;
+	if (soleProviderAccount) return true;
+	if (account.type === "api_key") return false;
+	const accountOrg = account.orgId?.toLowerCase();
+	const rawReportOrg = report.metadata?.orgId;
+	const reportOrg = typeof rawReportOrg === "string" && rawReportOrg ? rawReportOrg.toLowerCase() : undefined;
+	const projectNamesAccount = !providerSharesProjectAcrossAccounts(account.provider);
+	const ids = [account.email, account.accountId, projectNamesAccount ? account.projectId : undefined]
+		.filter((value): value is string => typeof value === "string" && value.length > 0)
+		.map(value => value.toLowerCase());
+	const identifiers = reportIdentifiers(report);
+	if (accountOrg || reportOrg) {
+		if (!accountOrg || !reportOrg || accountOrg !== reportOrg) return false;
+		if (ids.length === 0) return true;
+		return ids.some(id => identifiers.has(id));
+	}
+	if (ids.length === 0) return false;
+	return ids.some(id => identifiers.has(id));
+}
+
+function normalizeActiveBlocks(blocks: readonly UsageAccountBlock[], nowMs: number): UsageAccountBlock[] {
+	const byScope = new Map<string, UsageAccountBlock>();
+	for (const block of blocks) {
+		if (block.blockedUntilMs <= nowMs) continue;
+		const existing = byScope.get(block.scope);
+		if (!existing || block.blockedUntilMs > existing.blockedUntilMs) {
+			byScope.set(block.scope, block);
+		}
+	}
+	return Array.from(byScope.values()).sort((left, right) => {
+		if (left.predicted !== right.predicted) return left.predicted ? 1 : -1;
+		return left.scope.localeCompare(right.scope);
+	});
+}
+
+function activeBlocksForReport(
+	report: UsageReport,
+	providerAccounts: readonly UsageAccountIdentity[],
+	providerReportCount: number,
+	nowMs: number,
+): UsageAccountBlock[] {
+	const soleProviderAccount = providerAccounts.length === 1 && providerReportCount === 1;
+	const matched: UsageAccountBlock[] = [];
+	for (const account of providerAccounts) {
+		if (!account.activeBlocks?.length) continue;
+		if (!accountMatchesReport(account, report, soleProviderAccount)) continue;
+		matched.push(...account.activeBlocks);
+	}
+	return normalizeActiveBlocks(matched, nowMs);
+}
+
+function formatBlockedHeaderBadge(blocks: readonly UsageAccountBlock[]): string {
+	if (blocks.length === 0) return "";
+	const labels = Array.from(
+		new Set(blocks.map(block => block.label).filter((label): label is string => Boolean(label))),
+	);
+	const scopeText = labels.length > 0 ? ` (${labels.join(", ")})` : "";
+	const hasObserved = blocks.some(block => !block.predicted);
+	return hasObserved ? chalk.red(` · blocked${scopeText}`) : chalk.yellow(` · held${scopeText}`);
+}
+
+function formatActiveBlockLine(block: UsageAccountBlock, nowMs: number): string {
+	const status: LimitStatus = block.predicted ? "warning" : "exhausted";
+	const scopeParts: string[] = [];
+	if (block.label) scopeParts.push(block.label);
+	if (block.scope && block.scope !== "shared") scopeParts.push(block.scope);
+	const scopeLabel = scopeParts.length > 0 ? ` (${scopeParts.join(" · ")})` : "";
+	const provenance = block.predicted ? "predicted quota hold" : "observed quota block";
+	const remaining = formatDuration(Math.max(0, block.blockedUntilMs - nowMs));
+	return `      ${STATUS_COLOR[status]("*")} active block${scopeLabel}  ${chalk.dim(`${provenance} · unblocks in ${remaining}`)}`;
+}
+
 function formatAccountHeader(
 	report: UsageReport,
 	index: number,
 	nowMs: number,
 	redaction?: Map<string, string>,
+	activeBlocks: readonly UsageAccountBlock[] = [],
 ): string {
-	const status = aggregateStatus(report.limits);
+	const baseStatus = aggregateStatus(report.limits);
+	const status: LimitStatus = activeBlocks.some(block => !block.predicted)
+		? "exhausted"
+		: activeBlocks.length > 0 && baseStatus !== "exhausted"
+			? "warning"
+			: baseStatus;
 	const icon = STATUS_COLOR[status]("*");
 	const label = reportAccountLabel(report, index);
 	let header = `${icon} ${chalk.bold(redaction?.get(label) ?? label)}`;
@@ -389,6 +486,7 @@ function formatAccountHeader(
 	}
 	const planType = report.metadata?.planType;
 	if (typeof planType === "string" && planType) header += chalk.dim(` · plan: ${planType}`);
+	header += formatBlockedHeaderBadge(activeBlocks);
 	const savedResets = report.resetCredits?.availableCount ?? 0;
 	if (savedResets > 0) {
 		header += chalk.cyan(` · * ${formatCount("saved reset", savedResets)}`);
@@ -553,6 +651,12 @@ export function formatUsageBreakdown(
 		list.push(report);
 		reportsByProvider.set(report.provider, list);
 	}
+	const accountsByProvider = new Map<string, UsageAccountIdentity[]>();
+	for (const account of accounts) {
+		const list = accountsByProvider.get(account.provider) ?? [];
+		list.push(account);
+		accountsByProvider.set(account.provider, list);
+	}
 	const unreported = collectUnreportedAccounts(reports, accounts);
 	const unreportedByProvider = new Map<string, UsageAccountIdentity[]>();
 	for (const account of unreported) {
@@ -572,6 +676,7 @@ export function formatUsageBreakdown(
 
 	for (const provider of providers) {
 		const providerReports = reportsByProvider.get(provider) ?? [];
+		const providerAccounts = accountsByProvider.get(provider) ?? [];
 		const providerUnreported = unreportedByProvider.get(provider) ?? [];
 		const accountCount = providerReports.length + providerUnreported.length;
 		lines.push("");
@@ -587,27 +692,37 @@ export function formatUsageBreakdown(
 		const labelWidth = providerLimitTemplates.reduce((max, template) => Math.max(max, template.title.length), 0);
 
 		providerReports.forEach((report, index) => {
-			lines.push(`  ${formatAccountHeader(report, index, nowMs, redaction)}`);
+			const activeBlocks = activeBlocksForReport(report, providerAccounts, providerReports.length, nowMs);
+			lines.push(`  ${formatAccountHeader(report, index, nowMs, redaction, activeBlocks)}`);
 			if (report.limits.length === 0) {
 				lines.push(`      ${chalk.dim("no limits reported")}`);
-				return;
-			}
-			const limitsById = new Map<string, UsageLimit>();
-			for (const limit of report.limits) limitsById.set(limit.id, limit);
-			for (const template of providerLimitTemplates) {
-				const limit = limitsById.get(template.id);
-				if (limit) {
-					const limitLines = formatLimitLine(limit, labelWidth, nowMs);
-					for (let li = 0; li < limitLines.length; li++) lines.push(limitLines[li]!);
-				} else {
-					lines.push(formatMissingLimitLine(template, labelWidth));
+			} else {
+				const limitsById = new Map<string, UsageLimit>();
+				for (const limit of report.limits) limitsById.set(limit.id, limit);
+				for (const template of providerLimitTemplates) {
+					const limit = limitsById.get(template.id);
+					if (limit) {
+						const limitLines = formatLimitLine(limit, labelWidth, nowMs);
+						for (let li = 0; li < limitLines.length; li++) lines.push(limitLines[li]!);
+					} else {
+						lines.push(formatMissingLimitLine(template, labelWidth));
+					}
 				}
+			}
+			for (const block of activeBlocks) {
+				lines.push(formatActiveBlockLine(block, nowMs));
 			}
 		});
 
 		for (const account of providerUnreported) {
 			const label = accountIdentityLabel(account, redaction);
-			lines.push(`  ${chalk.dim("-")} ${chalk.dim(`${label} — no usage data`)}`);
+			const activeBlocks = normalizeActiveBlocks(account.activeBlocks ?? [], nowMs);
+			lines.push(
+				`  ${chalk.dim("-")} ${chalk.dim(`${label} — no usage data`)}${formatBlockedHeaderBadge(activeBlocks)}`,
+			);
+			for (const block of activeBlocks) {
+				lines.push(formatActiveBlockLine(block, nowMs));
+			}
 		}
 
 		const stats = computeProviderWindowStats(providerReports);
@@ -764,27 +879,39 @@ export function formatUsageHistory(
 	return lines.join("\n");
 }
 
-function collectStoredAccounts(authStorage: AuthStorage): UsageAccountIdentity[] {
+export function collectStoredAccounts(authStorage: AuthStorage): UsageAccountIdentity[] {
 	const accounts: UsageAccountIdentity[] = [];
-	const all = authStorage.getAll();
-	for (const provider in all) {
-		const entry = all[provider];
-		const credentials = Array.isArray(entry) ? entry : [entry];
-		for (const credential of credentials) {
-			if (credential.type === "oauth") {
-				accounts.push({
-					provider,
-					type: "oauth",
-					email: credential.email,
-					accountId: credential.accountId,
-					projectId: credential.projectId,
-					enterpriseUrl: credential.enterpriseUrl,
-					orgId: credential.orgId,
-					orgName: credential.orgName,
-				});
-			} else {
-				accounts.push({ provider, type: "api_key" });
-			}
+	const indexByProvider = new Map<string, number>();
+	for (const stored of authStorage.listStoredCredentials()) {
+		const { provider, credential } = stored;
+		const index = indexByProvider.get(provider) ?? 0;
+		indexByProvider.set(provider, index + 1);
+		const activeBlocks =
+			authStorage.activeCredentialBlocks?.(provider, `${provider}:${credential.type}`, index).map(block => {
+				const label = formatBlockScopeLabel(block.blockScope);
+				return {
+					scope: block.blockScope,
+					...(label ? { label } : {}),
+					blockedUntilMs: block.blockedUntilMs,
+					predicted: block.predicted,
+				};
+			}) ?? [];
+		const blockField = activeBlocks.length > 0 ? { activeBlocks } : {};
+		if (credential.type === "oauth") {
+			accounts.push({
+				provider,
+				type: "oauth",
+				credentialId: stored.id,
+				email: credential.email,
+				accountId: credential.accountId,
+				projectId: credential.projectId,
+				enterpriseUrl: credential.enterpriseUrl,
+				orgId: credential.orgId,
+				orgName: credential.orgName,
+				...blockField,
+			});
+		} else {
+			accounts.push({ provider, type: "api_key", credentialId: stored.id, ...blockField });
 		}
 	}
 	return accounts;
@@ -842,6 +969,77 @@ function redactReportForJson(
 		},
 	}));
 	return { ...report, metadata, limits };
+}
+
+export interface UsageJsonReport extends Omit<UsageReport, "raw"> {
+	activeBlocks?: UsageAccountBlock[];
+}
+
+export interface UsageJsonPayload {
+	generatedAt: number;
+	reports: UsageJsonReport[];
+	accountsWithoutUsage: UsageAccountIdentity[];
+	capacity: Record<string, ProviderWindowStat[]>;
+}
+
+/** Build the `veyyon usage --json` payload, attaching active `auth_credential_blocks` to each matched report and account. */
+export function buildUsageJsonPayload(
+	reports: UsageReport[],
+	accounts: UsageAccountIdentity[],
+	nowMs: number,
+	redaction?: Map<string, string>,
+): UsageJsonPayload {
+	const accountsByProvider = new Map<string, UsageAccountIdentity[]>();
+	for (const account of accounts) {
+		const list = accountsByProvider.get(account.provider) ?? [];
+		list.push(account);
+		accountsByProvider.set(account.provider, list);
+	}
+	const reportCountByProvider = new Map<string, number>();
+	for (const report of reports) {
+		reportCountByProvider.set(report.provider, (reportCountByProvider.get(report.provider) ?? 0) + 1);
+	}
+	// Drop the heavy provider-specific `raw` payload — same shape as the
+	// broker/gateway `/v1/usage` endpoints.
+	const trimmed: UsageJsonReport[] = reports.map(report => {
+		const { raw: _raw, ...rest } = report;
+		const base = redaction ? redactReportForJson(rest, redaction) : rest;
+		const activeBlocks = activeBlocksForReport(
+			report,
+			accountsByProvider.get(report.provider) ?? [],
+			reportCountByProvider.get(report.provider) ?? 0,
+			nowMs,
+		);
+		return activeBlocks.length > 0 ? { ...base, activeBlocks } : base;
+	});
+	const unreportedAccounts = collectUnreportedAccounts(reports, accounts).map(account => {
+		const activeBlocks = normalizeActiveBlocks(account.activeBlocks ?? [], nowMs);
+		const { activeBlocks: _dropped, ...rest } = account;
+		const base: UsageAccountIdentity = redaction
+			? {
+					...rest,
+					email: maskIdentity(redaction, account.email),
+					accountId: maskIdentity(redaction, account.accountId),
+					projectId: maskIdentity(redaction, account.projectId),
+					enterpriseUrl: maskIdentity(redaction, account.enterpriseUrl),
+					orgId: maskIdentity(redaction, account.orgId),
+					orgName: maskIdentity(redaction, account.orgName),
+				}
+			: rest;
+		return activeBlocks.length > 0 ? { ...base, activeBlocks } : base;
+	});
+	const capacity: Record<string, ProviderWindowStat[]> = {};
+	for (const report of reports) {
+		if (capacity[report.provider]) continue;
+		const stats = computeProviderWindowStats(reports.filter(peer => peer.provider === report.provider));
+		if (stats.length > 0) capacity[report.provider] = stats;
+	}
+	return {
+		generatedAt: nowMs,
+		reports: trimmed,
+		accountsWithoutUsage: unreportedAccounts,
+		capacity,
+	};
 }
 
 export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
@@ -920,34 +1118,7 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 		const redaction = cmd.redact ? buildRedactionMap(collectIdentityStrings(filteredReports, accounts)) : undefined;
 
 		if (cmd.json) {
-			// Drop the heavy provider-specific `raw` payload — same shape as the
-			// broker/gateway `/v1/usage` endpoints.
-			let trimmed = filteredReports.map(({ raw: _raw, ...rest }) => rest);
-			let unreportedAccounts = collectUnreportedAccounts(filteredReports, accounts);
-			if (redaction) {
-				trimmed = trimmed.map(report => redactReportForJson(report, redaction));
-				unreportedAccounts = unreportedAccounts.map(account => ({
-					...account,
-					email: maskIdentity(redaction, account.email),
-					accountId: maskIdentity(redaction, account.accountId),
-					projectId: maskIdentity(redaction, account.projectId),
-					enterpriseUrl: maskIdentity(redaction, account.enterpriseUrl),
-					orgId: maskIdentity(redaction, account.orgId),
-					orgName: maskIdentity(redaction, account.orgName),
-				}));
-			}
-			const capacity: Record<string, ProviderWindowStat[]> = {};
-			for (const report of filteredReports) {
-				if (capacity[report.provider]) continue;
-				const stats = computeProviderWindowStats(filteredReports.filter(peer => peer.provider === report.provider));
-				if (stats.length > 0) capacity[report.provider] = stats;
-			}
-			const payload = {
-				generatedAt: Date.now(),
-				reports: trimmed,
-				accountsWithoutUsage: unreportedAccounts,
-				capacity,
-			};
+			const payload = buildUsageJsonPayload(filteredReports, accounts, Date.now(), redaction);
 			process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
 			return;
 		}

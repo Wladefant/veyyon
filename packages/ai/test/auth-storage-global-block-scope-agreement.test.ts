@@ -168,4 +168,41 @@ describe("credential block visibility across scopes", () => {
 			await blockedUntilAfterRestart("anthropic", "anthropic:oauth", "", undefined, Date.now() - 1_000),
 		).toBeUndefined();
 	});
+
+	it("omits a persisted unscoped openai-codex block from activeCredentialBlocks while keeping non-Codex global rows", async () => {
+		const store = await SqliteAuthCredentialStore.open(dbPath);
+		store.saveOAuth("openai-codex", oauthCredential("codex-1"));
+		store.saveOAuth("anthropic", oauthCredential("anthropic-1"));
+		const [codexRow] = store.listAuthCredentials("openai-codex");
+		const [anthropicRow] = store.listAuthCredentials("anthropic");
+		if (!codexRow || !anthropicRow) throw new Error("expected credential rows");
+
+		const writer = new AuthStorage(store);
+		await writer.reload();
+		writer.upsertCredentialBlock({
+			credentialId: codexRow.id,
+			providerKey: "openai-codex:oauth",
+			blockScope: "",
+			blockedUntilMs: FUTURE_BLOCK_MS,
+		});
+		writer.upsertCredentialBlock({
+			credentialId: anthropicRow.id,
+			providerKey: "anthropic:oauth",
+			blockScope: "",
+			blockedUntilMs: FUTURE_BLOCK_MS,
+		});
+		writer.close();
+
+		const reopened = await SqliteAuthCredentialStore.open(dbPath);
+		const reader = new AuthStorage(reopened);
+		await reader.reload();
+		try {
+			expect(reader.activeCredentialBlocks("openai-codex", "openai-codex:oauth", 0)).toEqual([]);
+			expect(reader.activeCredentialBlocks("anthropic", "anthropic:oauth", 0)).toEqual([
+				{ blockScope: "", blockedUntilMs: FUTURE_BLOCK_MS, predicted: false },
+			]);
+		} finally {
+			reader.close();
+		}
+	});
 });

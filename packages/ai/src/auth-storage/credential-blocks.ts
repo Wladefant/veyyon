@@ -9,11 +9,13 @@ import { USAGE_REPORT_TTL_MS } from "../auth-credential-rows";
 import { isRecordFromFutureClock } from "../credential-clock";
 import type { StoredCredential } from "./credentials";
 import { toScopedBackoffKey } from "./credentials";
-import type { AuthCredentialStore } from "./types";
+import type { ActiveCredentialBlock, AuthCredentialStore } from "./types";
 
 /** How long a credential stays blocked when the provider names no reset time. */
 export const DEFAULT_CREDENTIAL_BACKOFF_MS = 60_000;
 const ANTIGRAVITY_PREDICTION_WINDOWS = ["5h", "weekly", "daily"];
+const MODEL_NOT_IN_PLAN_SCOPE_PREFIX = "model-not-in-plan:";
+const PREDICTED_SCOPE_PREFIX = "predicted:";
 
 /** Old untagged counter blocks may be provider refusals and must not be reconciled. */
 function predictionScope(providerKey: string, blockScope: string | undefined): string | undefined {
@@ -225,6 +227,100 @@ export class CredentialBlocks {
 		const cutoff = fetchedAt - USAGE_REPORT_TTL_MS;
 		const key = `${credentialId}\0${scope}:${window}`;
 		this.#predictionCutoff.set(key, Math.max(this.#predictionCutoff.get(key) ?? 0, cutoff));
+	}
+
+	/**
+	 * Lists every active rate-limit/quota block for one credential (unscoped and scoped, in-memory
+	 * and persisted), excluding expired entries, future-clock jumps, reconciled predictions, and
+	 * plan-restriction (`model-not-in-plan:*`) scopes.
+	 */
+	listActiveCredentialBlocks(provider: string, providerKey: string, credentialIndex: number): ActiveCredentialBlock[] {
+		const nowMs = Date.now();
+		const credentialId = this.#rows(provider)[credentialIndex]?.id;
+		const byScope = new Map<string, number>();
+
+		const record = (blockScope: string, blockedUntilMs: number | undefined): void => {
+			if (blockedUntilMs === undefined || blockedUntilMs <= nowMs) return;
+			if (blockScope.startsWith(MODEL_NOT_IN_PLAN_SCOPE_PREFIX)) return;
+			const existing = byScope.get(blockScope);
+			if (existing === undefined || blockedUntilMs > existing) {
+				byScope.set(blockScope, blockedUntilMs);
+			}
+		};
+
+		const predictionCutoffFor = (blockScope: string): number | undefined => {
+			if (credentialId === undefined || !blockScope.startsWith(PREDICTED_SCOPE_PREFIX)) return undefined;
+			const cutoff = this.#predictionCutoff.get(`${credentialId}\0${blockScope}`);
+			return cutoff !== undefined && cutoff <= nowMs - USAGE_REPORT_TTL_MS ? cutoff : undefined;
+		};
+
+		record("", this.#getCredentialBlockedUntilForKey(providerKey, credentialIndex, nowMs));
+		const scopedPrefix = `${providerKey}\0`;
+		for (const key of Array.from(this.#credentialBackoff.keys())) {
+			if (!key.startsWith(scopedPrefix)) continue;
+			const blockScope = key.slice(scopedPrefix.length);
+			if (blockScope.startsWith(MODEL_NOT_IN_PLAN_SCOPE_PREFIX)) continue;
+			record(
+				blockScope,
+				this.#getCredentialBlockedUntilForKey(key, credentialIndex, nowMs, predictionCutoffFor(blockScope)),
+			);
+		}
+
+		if (credentialId !== undefined) {
+			const listCredentialBlocks = this.#store.listCredentialBlocks?.bind(this.#store);
+			if (listCredentialBlocks) {
+				try {
+					for (const block of listCredentialBlocks([credentialId])) {
+						if (block.providerKey !== providerKey) continue;
+						// Mirror `getCredentialBlockedUntil`: a persisted unscoped `openai-codex` row may be
+						// legacy pre-scoping quota data rather than a real credential-wide hold, so surface
+						// only scoped persisted rows for Codex (in-memory unscoped holds are still recorded above).
+						if (provider === "openai-codex" && block.blockScope === "") continue;
+						if (block.blockScope.startsWith(MODEL_NOT_IN_PLAN_SCOPE_PREFIX)) continue;
+						if (block.blockedUntilMs <= nowMs) continue;
+						if (isRecordFromFutureClock(block.updatedAtMs, nowMs)) continue;
+						// Match `getCredentialBlock` in SqliteAuthCredentialStore and RemoteAuthCredentialStore:
+						// an active cutoff supersedes persisted prediction rows only when `updatedAtMs` is known
+						// to precede it; rows with missing `updatedAtMs` are retained rather than dropped.
+						const cutoff = predictionCutoffFor(block.blockScope);
+						if (cutoff !== undefined && block.updatedAtMs !== undefined && block.updatedAtMs < cutoff) continue;
+						record(block.blockScope, block.blockedUntilMs);
+					}
+				} catch (err) {
+					logger.debug("Failed to list credential blocks from persistent store", {
+						err,
+						credentialId,
+						providerKey,
+					});
+				}
+			} else if (provider !== "openai-codex") {
+				record("", this.#readPersistedCredentialBlock(credentialId, providerKey, ""));
+			}
+		}
+
+		// Suppress a predicted counter hold when an observed refusal for that same counter
+		// already covers at least the same deadline.
+		for (const [blockScope, blockedUntilMs] of Array.from(byScope.entries())) {
+			if (!blockScope.startsWith(PREDICTED_SCOPE_PREFIX)) continue;
+			const lastColon = blockScope.lastIndexOf(":");
+			if (lastColon <= PREDICTED_SCOPE_PREFIX.length) continue;
+			const baseScope = blockScope.slice(PREDICTED_SCOPE_PREFIX.length, lastColon);
+			const observedUntil = byScope.get(baseScope);
+			if (observedUntil !== undefined && observedUntil >= blockedUntilMs) {
+				byScope.delete(blockScope);
+			}
+		}
+
+		return Array.from(byScope.entries())
+			.map(([blockScope, blockedUntilMs]) => ({
+				blockScope,
+				blockedUntilMs,
+				predicted: blockScope.startsWith(PREDICTED_SCOPE_PREFIX),
+			}))
+			.sort((left, right) => {
+				if (left.predicted !== right.predicted) return left.predicted ? 1 : -1;
+				return left.blockScope.localeCompare(right.blockScope);
+			});
 	}
 
 	/** Checks if a credential is temporarily blocked due to usage limits. */

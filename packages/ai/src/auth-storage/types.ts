@@ -134,6 +134,16 @@ export interface StoredCredentialBlock {
 	updatedAtMs?: number;
 }
 
+/** One active rate-limit or quota block on a credential (excluding plan-restriction scopes). */
+export interface ActiveCredentialBlock {
+	/** Block scope (`""` for credential-wide, `"counter:google"`, `"counter:claude-gpt"`, `"shared"`, `"tier:fable"`, `"predicted:counter:google:5h"`, ...). */
+	blockScope: string;
+	/** Epoch milliseconds the block expires. */
+	blockedUntilMs: number;
+	/** True when this block is a usage-predicted hold rather than an observed provider refusal or backoff. */
+	predicted: boolean;
+}
+
 /**
  * Per-credential health record returned by {@link AuthStorage.checkCredentials}.
  *

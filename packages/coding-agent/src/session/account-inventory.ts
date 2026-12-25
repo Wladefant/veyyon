@@ -29,7 +29,19 @@ import type {
 } from "@veyyon/ai";
 import { OAUTH_REFRESH_FAILURE_DISABLE_PREFIX } from "@veyyon/ai/auth-credential-rows";
 import { limitMatchesActiveAccount } from "../slash-commands/helpers/active-oauth-account";
-import { formatDurationCoarse, formatProviderName } from "./account-format";
+import { formatBlockScopeLabel, formatDurationCoarse, formatProviderName } from "./account-format";
+
+/** One active rate-limit or quota block on a stored credential. */
+export interface AccountCredentialBlock {
+	/** Raw block scope (`""` for account-wide, `"counter:google"`, `"counter:claude-gpt"`, `"shared"`, `"tier:fable"`, ...). */
+	scope: string;
+	/** Human-readable scope label when scoped (e.g. `"Gemini"`, `"Claude/GPT"`, `"Fable"`), absent when account-wide. */
+	label?: string;
+	/** Epoch ms when this block expires. */
+	blockedUntilMs: number;
+	/** True when this block came from a usage prediction rather than an observed provider refusal. */
+	predicted: boolean;
+}
 
 /** One usage window as an account row shows it. */
 export interface AccountUsageWindow {
@@ -74,6 +86,8 @@ export interface AccountRow {
 	healthReason?: string;
 	/** Epoch ms this credential becomes usable again while rate-limit blocked. */
 	blockedUntilMs?: number;
+	/** Active rate-limit/quota blocks on this credential (including per-counter scopes such as `counter:google` and `counter:claude-gpt`). */
+	activeBlocks?: AccountCredentialBlock[];
 	/**
 	 * The plan this account is on ("Max 20x", "Pro"), when the provider says so.
 	 *
@@ -314,10 +328,31 @@ export function buildAccountInventory(
 				row.selectedForProvider = true;
 				if (routing.selectedBlockedUntilMs !== undefined) row.blockedUntilMs = routing.selectedBlockedUntilMs;
 			}
-			if (row.blockedUntilMs === undefined) {
+			const providerKey = `${provider}:${row.type}`;
+			const activeBlocksFn = authStorage.activeCredentialBlocks?.bind(authStorage);
+			if (activeBlocksFn) {
+				const activeBlocks = activeBlocksFn(provider, providerKey, index).map(block => {
+					const label = formatBlockScopeLabel(block.blockScope);
+					return {
+						scope: block.blockScope,
+						...(label ? { label } : {}),
+						blockedUntilMs: block.blockedUntilMs,
+						predicted: block.predicted,
+					};
+				});
+				if (activeBlocks.length > 0) {
+					row.activeBlocks = activeBlocks;
+					const latestActiveUntil = activeBlocks.reduce(
+						(latest, block) => Math.max(latest, block.blockedUntilMs),
+						row.blockedUntilMs ?? 0,
+					);
+					if (latestActiveUntil > 0) row.blockedUntilMs = latestActiveUntil;
+				}
+			} else if (row.blockedUntilMs === undefined) {
+				// Fallback for test doubles that expose only `credentialBlockedUntil`.
 				// `${provider}:${type}` is the block key AuthStorage writes; the bare type matches
 				// no row, so the rate-limit glyph and its countdown never appeared.
-				const blockedUntil = authStorage.credentialBlockedUntil(provider, `${provider}:${row.type}`, index);
+				const blockedUntil = authStorage.credentialBlockedUntil(provider, providerKey, index);
 				if (blockedUntil !== undefined) row.blockedUntilMs = blockedUntil;
 			}
 		}
@@ -442,6 +477,39 @@ export function credentialStateNote(row: AccountRow, nowMs: number): string | un
 		return `the access token expires in ${left} and no refresh token is stored`;
 	}
 	return undefined;
+}
+
+/**
+ * Rate-limit/quota block notice lines for one row, shared by the account manager card and
+ * `/account status`. Scoped blocks (e.g. Antigravity `counter:google` / `counter:claude-gpt`)
+ * name their scope so a healthy sibling counter is not confused with an account-wide hold.
+ */
+export function accountBlockNoticeLines(
+	row: AccountRow,
+	nowMs: number,
+	countdownStyle: "unblocks-in" | "until-unblocks",
+): string[] {
+	const formatCountdown = (untilMs: number): string => {
+		const duration = formatDurationCoarse(untilMs - nowMs);
+		return countdownStyle === "unblocks-in" ? `unblocks in ${duration}` : `${duration} until it unblocks`;
+	};
+	const active = (row.activeBlocks ?? []).filter(block => block.blockedUntilMs > nowMs);
+	if (active.length > 0) {
+		return active.map(block => {
+			const qualifier = block.label
+				? block.predicted
+					? ` (${block.label}, predicted)`
+					: ` (${block.label})`
+				: block.predicted
+					? " (predicted)"
+					: "";
+			return `rate limited${qualifier} · ${formatCountdown(block.blockedUntilMs)}`;
+		});
+	}
+	if (row.blockedUntilMs !== undefined && row.blockedUntilMs > nowMs) {
+		return [`rate limited · ${formatCountdown(row.blockedUntilMs)}`];
+	}
+	return [];
 }
 
 /**

@@ -90,3 +90,46 @@ export function formatProviderName(provider: string): string {
 		)
 		.join(" ");
 }
+
+function formatCounterScopeName(counter: string): string {
+	switch (counter.toLowerCase()) {
+		case "google":
+			return "Gemini";
+		case "claude-gpt":
+			return "Claude/GPT";
+		case "unknown":
+			return "unknown counter";
+		default:
+			return counter;
+	}
+}
+
+/**
+ * Human-readable scope label for an `auth_credential_blocks.block_scope` value, or `undefined`
+ * when the block applies to the whole account (unscoped `""` or Codex `"shared"`).
+ */
+export function formatBlockScopeLabel(scope: string): string | undefined {
+	const trimmed = scope.trim();
+	if (!trimmed || trimmed === "shared") return undefined;
+	if (trimmed.startsWith("counter:")) {
+		return formatCounterScopeName(trimmed.slice("counter:".length));
+	}
+	if (trimmed.startsWith("predicted:counter:")) {
+		const rest = trimmed.slice("predicted:counter:".length);
+		const colon = rest.lastIndexOf(":");
+		if (colon > 0 && colon < rest.length - 1) {
+			const counter = formatCounterScopeName(rest.slice(0, colon));
+			const window = rest.slice(colon + 1);
+			return `${counter} ${window}`;
+		}
+		return formatCounterScopeName(rest);
+	}
+	if (trimmed.startsWith("predicted:")) {
+		return trimmed.slice("predicted:".length);
+	}
+	if (trimmed.startsWith("tier:")) {
+		const tier = trimmed.slice("tier:".length).trim();
+		return tier ? `${tier[0]!.toUpperCase()}${tier.slice(1)}` : undefined;
+	}
+	return trimmed;
+}

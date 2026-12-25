@@ -27,6 +27,7 @@ import { formatDurationCoarse } from "../../session/account-format";
 import {
 	type AccountInventory,
 	type AccountRow,
+	accountBlockNoticeLines,
 	accountDisplayLabel,
 	accountIdentityDetail,
 	activeSessionAccounts,
@@ -274,9 +275,10 @@ export function renderAccountStatus(
 		if (row.health === "failed" && row.healthReason) {
 			lines.push(line(DETAIL_INDENT, style.warn(cell(row.healthReason, TRUNCATE_LENGTHS.CONTENT))));
 		}
-		if (!rotated && row.blockedUntilMs !== undefined && row.blockedUntilMs > now) {
-			const unblocks = formatDurationCoarse(row.blockedUntilMs - now);
-			lines.push(line(DETAIL_INDENT, style.warn(`rate limited · ${unblocks} until it unblocks`)));
+		if (!rotated) {
+			for (const notice of accountBlockNoticeLines(row, now, "until-unblocks")) {
+				lines.push(line(DETAIL_INDENT, style.warn(notice)));
+			}
 		}
 		// The same sentence the card prints, with this surface's own remedy: a text client has no
 		// `a` key to press. The fact is one owner's, the offer is the surface's.
