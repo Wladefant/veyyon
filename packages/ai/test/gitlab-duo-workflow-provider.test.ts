@@ -290,6 +290,15 @@ describe("GitLab Duo Workflow provider protocol", () => {
 		expect(payload.goal).toBe("Inspect [gitlab_token_redacted] please");
 	});
 
+	it("masks quoted GitLab session cookies and preserves adjacent cookie fields", () => {
+		const value = "ab12".repeat(8);
+		const content = `Cookie: _gitlab_session="${value}"; locale=en`;
+		const payload = buildGitLabDuoWorkflowStartRequest("workflow-1", model, {
+			messages: [{ role: "user", content, timestamp: 1 }],
+		});
+		expect(payload.goal).toBe('Cookie: _gitlab_session="[gitlab_session_redacted]"; locale=en');
+	});
+
 	it("builds startRequest goal as a bare ChatML transcript with tool-run linkage", () => {
 		const patToken = `${"glpat"}-abcdefgh12345678ijkl`;
 		const sessionCookie = `_gitlab_session=${"ab12".repeat(8)}`;

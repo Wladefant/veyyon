@@ -65,7 +65,7 @@ export function buildGitLabDuoWorkflowGoal(context: Context): string {
 	// The shared redactor covers provider tokens. GitLab session cookies can also
 	// appear in pasted headers, serialized tool arguments and tool output.
 	return redactSensitiveCredentials(goal).replace(
-		/(\b_gitlab_session=)[^\s;"'<>\\,]+/gi,
+		/(\b_gitlab_session=(?:\\?["'])?)[^\s;"'<>\\,]+/gi,
 		"$1[gitlab_session_redacted]",
 	);
 }
