@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- Keep abort listeners and timeout deadlines active in `ChildProcess` until inherited stdout and stderr pipe collection finishes, cancelling active pipe readers and terminating detached or Windows descendants after root exit ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Route native `handle.terminate()` synchronous throws and asynchronous rejections in `ChildProcess.kill()` through the direct `proc.kill()` fallback and grace-period `SIGKILL` escalation ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 
 ## [1.12.5] - 2026-12-03

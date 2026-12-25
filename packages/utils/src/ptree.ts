@@ -7,9 +7,9 @@
  * - Convenience helpers: captureText / execText, AbortSignal, timeouts.
  */
 
+import type { Process, ProcessTerminateOptions } from "@veyyon/natives";
 import type { Spawn, Subprocess } from "bun";
 import { processHandle } from "./native-process";
-import { readPipeText } from "./stream";
 import { errorMessage } from "./type-guards";
 
 type InMask = "pipe" | "ignore" | Buffer | Uint8Array | null;
@@ -125,12 +125,35 @@ export class ChildProcess<In extends InMask = InMask> {
 	#exitReasonPending?: Exception;
 	#stderrDone: Promise<void>;
 	#exited: Promise<number>;
+	#rootExited = false;
+	#openPipeReaders = 1;
+	#stdoutReadDone = false;
+	// Set at the command deadline or on abort; otherwise commands keep complete
+	// EOF-based capture. Active pipe readers are cancelled at cutoff so their
+	// pending read() settles as done and partial output is kept.
+	#cutoff = false;
+	/** Readers of piped stdio; timeout and abort cancel them so pending reads settle. */
+	#pipeReaders = new Set<{ cancel(reason?: unknown): Promise<void> }>();
+	// Each registration reconciles its listener with root-exit and reader activity.
+	// Keeping the registration after idle lets a later output read re-arm the signal.
+	#abortRegistrations?: Set<() => void>;
+	#timeoutTimer?: NodeJS.Timeout;
 	#stderrStream?: ReadableStream<Uint8Array>;
+	// Termination in flight after kill(); aborted exits await it before reporting.
+	#terminating?: Promise<void>;
+	#terminateGroup: boolean;
+	// Windows has no process groups. Retaining the root's native handle pins
+	// its PID after exit so killTree() can still enumerate its original children.
+	#windowsRootProcess?: Process;
 
 	constructor(
 		readonly proc: PipedSubprocess<In>,
 		readonly exposeStderr: boolean,
+		terminateGroup = false,
 	) {
+		this.#terminateGroup = terminateGroup;
+		this.#windowsRootProcess =
+			process.platform === "win32" && proc.pid > 0 ? (processHandle(proc.pid) ?? undefined) : undefined;
 		// Eagerly drain stderr into a truncated tail string + raw chunks.
 		const dec = new TextDecoder();
 		const trim = () => {
@@ -143,33 +166,53 @@ export class ChildProcess<In extends InMask = InMask> {
 			this.#stderrStream = teeStream;
 			stderrStream = drainStream;
 		}
-		this.#stderrDone = (async () => {
-			try {
-				for await (const chunk of stderrStream) {
-					this.#stderrChunks.push(chunk);
-					this.#stderrTail += dec.decode(chunk, { stream: true });
-					trim();
-				}
-			} catch (error) {
-				// The tail is not a debug convenience: it IS the diagnostic
-				// `NonZeroExitError` shows when a child fails. A drain that stopped early
-				// used to leave a tail that looked complete, so the reader saw a truncated
-				// trace and concluded the child said nothing more. The marker goes into the
-				// tail itself rather than a log, because the tail is the surface the reader
-				// is already looking at.
-				this.#stderrTail += `\n[stderr capture stopped early: ${errorMessage(error)}]`;
-			}
-			this.#stderrTail += dec.decode();
-			trim();
-		})();
 
 		// Normalize Bun's exited promise into our exitReason / exitedCleanly model.
 		const { promise, resolve, reject } = Promise.withResolvers<number>();
 		this.#exited = promise;
 
+		this.#stderrDone = (async () => {
+			const reader = stderrStream.getReader();
+			this.#pipeReaders.add(reader);
+			try {
+				for (;;) {
+					if (this.#cutoff) {
+						await reader.cancel().catch(() => {});
+						break;
+					}
+					const r = await reader.read();
+					if (r.done) break;
+					this.#stderrChunks.push(r.value);
+					this.#stderrTail += dec.decode(r.value, { stream: true });
+					trim();
+				}
+			} catch (error) {
+				if (!this.#cutoff) {
+					// The tail is not a debug convenience: it IS the diagnostic
+					// `NonZeroExitError` shows when a child fails. A drain that stopped early
+					// used to leave a tail that looked complete, so the reader saw a truncated
+					// trace and concluded the child said nothing more. The marker goes into the
+					// tail itself rather than a log, because the tail is the surface the reader
+					// is already looking at.
+					this.#stderrTail += `\n[stderr capture stopped early: ${errorMessage(error)}]`;
+				}
+			} finally {
+				this.#pipeReaders.delete(reader);
+				this.#openPipeReaders--;
+				reader.releaseLock();
+			}
+			this.#stderrTail += dec.decode();
+			trim();
+			this.#syncAbortListeners();
+			this.#clearTimeoutIfFinished();
+		})();
+
 		proc.exited
 			.catch(() => null)
 			.then(async exitCode => {
+				this.#rootExited = true;
+				this.#syncAbortListeners();
+				this.#clearTimeoutIfFinished();
 				if (this.#exitReasonPending) {
 					this.#exitReason = this.#exitReasonPending;
 					reject(this.#exitReasonPending);
@@ -181,6 +224,11 @@ export class ChildProcess<In extends InMask = InMask> {
 				}
 
 				await this.#stderrDone;
+				if (this.#exitReasonPending) {
+					this.#exitReason = this.#exitReasonPending;
+					reject(this.#exitReasonPending);
+					return;
+				}
 
 				if (exitCode !== null) {
 					this.#exitReason = new NonZeroExitError(exitCode, this.#stderrTail);
@@ -245,85 +293,228 @@ export class ChildProcess<In extends InMask = InMask> {
 		return this;
 	}
 
-	kill(reason?: Exception) {
-		if (reason && !this.#exitReasonPending) this.#exitReasonPending = reason;
-		if (this.proc.killed) return;
-		const handle = processHandle(this.proc.pid);
+	#isRootRunning(): boolean {
+		return !this.#rootExited && this.proc.exitCode === null && this.proc.signalCode == null;
+	}
+
+	kill(reason?: Exception, gracefulMs?: number) {
+		if (reason && !this.#exitReasonPending) {
+			this.#exitReasonPending = reason;
+			// The normalized exit promise may already have resolved from a dead
+			// root process; wait() and output readers still need to see the later
+			// abort or timeout reason.
+			if (!this.#isRootRunning()) this.#exitReason = reason;
+		}
+		if (!this.#isRootRunning() && this.#terminateGroup && this.#openPipeReaders > 0 && process.platform !== "win32") {
+			// Bun detached children are POSIX session/process-group leaders. If
+			// the leader has exited, the native Process handle cannot rediscover
+			// its PGID, but a pipe-holding descendant keeps that exact group alive.
+			try {
+				process.kill(-this.proc.pid, "SIGKILL");
+			} catch {
+				// Process group already exited.
+			}
+			this.#terminating = Promise.resolve();
+			return;
+		}
+		if (!this.#isRootRunning() && this.#windowsRootProcess && this.#openPipeReaders > 0) {
+			// The retained handle keeps the dead root PID reserved, making the
+			// Windows Toolhelp descendant walk identity-safe after root exit.
+			try {
+				this.#windowsRootProcess.killTree();
+			} catch {
+				// Handle already unusable or descendants exited.
+			}
+			this.#terminating = Promise.resolve();
+			return;
+		}
+		if (!this.proc.killed) {
+			const options: ProcessTerminateOptions | undefined =
+				gracefulMs === undefined
+					? this.#terminateGroup
+						? { group: true }
+						: undefined
+					: { gracefulMs, group: this.#terminateGroup };
+			this.#terminating = this.#terminateTree(options);
+		} else if (gracefulMs !== undefined && gracefulMs < 0 && this.#isRootRunning()) {
+			// A prior polite direct kill already marked `proc.killed`, while the
+			// child is still alive in its grace window; escalate immediately.
+			this.#terminating = this.#killDirect(-1);
+		}
+	}
+
+	#terminateTree(options: ProcessTerminateOptions | undefined): Promise<void> {
+		const gracefulMs = options?.gracefulMs ?? KILL_GRACE_MS;
+		const handle = this.#windowsRootProcess ?? processHandle(this.proc.pid);
 		if (handle) {
 			try {
-				const pending = handle.terminate();
-				void pending?.catch(() => this.#killDirect());
-				return;
+				const pending = options === undefined ? handle.terminate() : handle.terminate(options);
+				if (pending) {
+					return pending.then(
+						() => undefined,
+						() => this.#killDirect(gracefulMs),
+					);
+				}
+				return Promise.resolve();
 			} catch {
 				// Handle became unusable (e.g. exited pid or napi realm mismatch); fall through to direct kill.
 			}
 		}
-		this.#killDirect();
+		return this.#killDirect(gracefulMs);
 	}
 
-	#killDirect(): void {
-		if (this.proc.killed || this.proc.exitCode !== null || this.proc.signalCode !== null) return;
+	async #killDirect(gracefulMs = KILL_GRACE_MS): Promise<void> {
+		if (!this.#isRootRunning() || (gracefulMs >= 0 && this.proc.killed)) return;
 		// No usable native handle means no tree walk, so a descendant that outlived
-		// its parent is not reached. Ending the direct child is what the runtime
-		// still offers, and it is what the exit handlers below wait on.
-		// `terminate()` hard-kills after its grace; the runtime kill does not, so a
-		// child that ignores SIGTERM would hold every wait on `exited` open.
-		try {
-			this.proc.kill();
-		} catch {
-			// Already gone, which is the state this asked for.
+		// its parent is not reached (except a POSIX process group this child leads).
+		// Ending the direct child is what the runtime still offers, and it is what
+		// the exit handlers below wait on. `terminate()` hard-kills after its grace;
+		// the runtime kill does not, so a child that ignores SIGTERM would hold every
+		// wait on `exited` open.
+		const signal = (name: NodeJS.Signals): boolean => {
+			if (this.#terminateGroup && process.platform !== "win32") {
+				try {
+					process.kill(-this.proc.pid, name);
+					return true;
+				} catch {
+					// Fall through to direct child signal if the group is not addressable.
+				}
+			}
+			try {
+				this.proc.kill(name);
+				return true;
+			} catch {
+				// Already gone, which is the state this asked for.
+				return false;
+			}
+		};
+		if (gracefulMs < 0) {
+			signal("SIGKILL");
 			return;
 		}
-		const escalate = setTimeout(() => {
-			if (this.proc.exitCode !== null || this.proc.signalCode !== null) return;
-			try {
-				this.proc.kill("SIGKILL");
-			} catch {
-				// Exited between the check and the signal.
-			}
-		}, KILL_GRACE_MS);
-		escalate.unref();
-		const clear = () => clearTimeout(escalate);
-		void this.proc.exited.then(clear, clear);
+		if (!signal("SIGTERM")) return;
+		const { promise: graceOver, resolve: endGrace } = Promise.withResolvers<void>();
+		const escalate = setTimeout(endGrace, gracefulMs);
+		escalate.unref?.();
+		try {
+			await Promise.race([this.proc.exited.catch(() => null), graceOver]);
+		} finally {
+			clearTimeout(escalate);
+		}
+		if (this.#isRootRunning()) signal("SIGKILL");
 	}
 
 	// ── Output helpers ───────────────────────────────────────────────────
 
+	async #throwIfAborted(): Promise<void> {
+		// A kill() issued before Bun reports the root's exit only records the
+		// reason as pending; output readers that do not wait for exit must still see it.
+		const exitReason = this.#exitReason ?? this.#exitReasonPending;
+		if (!exitReason?.aborted) return;
+		if (this.#terminating) await this.#terminating;
+		throw exitReason;
+	}
+
 	async text(): Promise<string> {
-		const p = readPipeText(this.stdout);
+		const p = this.#readStream(this.proc.stdout);
 		if (this.#nothrow) return p;
 		const [text] = await Promise.all([p, this.exitedCleanly]);
+		await this.#throwIfAborted();
 		return text;
 	}
 
-	async blob(): Promise<Blob> {
-		const p = new Response(this.stdout).blob();
+	/**
+	 * Read a pipe fully, stopping early only at an explicit command deadline or abort.
+	 */
+	async #readStream(stream: ReadableStream<Uint8Array>): Promise<string> {
+		const reader = stream.getReader();
+		this.#openPipeReaders++;
+		this.#pipeReaders.add(reader);
+		this.#syncAbortListeners();
+		const dec = new TextDecoder();
+		let out = "";
+		try {
+			for (;;) {
+				if (this.#cutoff) {
+					await reader.cancel().catch(() => {});
+					break;
+				}
+				const r = await reader.read();
+				if (r.done) break;
+				out += dec.decode(r.value, { stream: true });
+			}
+		} catch {
+			// A cancelled or failed read keeps whatever was already collected.
+		} finally {
+			this.#pipeReaders.delete(reader);
+			this.#openPipeReaders--;
+			reader.releaseLock();
+			this.#stdoutReadDone = true;
+			this.#syncAbortListeners();
+			this.#clearTimeoutIfFinished();
+		}
+		return out + dec.decode();
+	}
+
+	async #readBytes(): Promise<Uint8Array<ArrayBuffer>> {
+		const reader = this.proc.stdout.getReader();
+		this.#openPipeReaders++;
+		this.#pipeReaders.add(reader);
+		this.#syncAbortListeners();
+		const chunks: Uint8Array[] = [];
+		let length = 0;
+		try {
+			for (;;) {
+				if (this.#cutoff) {
+					await reader.cancel().catch(() => {});
+					break;
+				}
+				const r = await reader.read();
+				if (r.done) break;
+				chunks.push(r.value);
+				length += r.value.byteLength;
+			}
+		} catch {
+			// A cancelled or failed read keeps whatever was already collected.
+		} finally {
+			this.#pipeReaders.delete(reader);
+			this.#openPipeReaders--;
+			reader.releaseLock();
+			this.#stdoutReadDone = true;
+			this.#syncAbortListeners();
+			this.#clearTimeoutIfFinished();
+		}
+		const bytes = new Uint8Array(length);
+		let offset = 0;
+		for (const chunk of chunks) {
+			bytes.set(chunk, offset);
+			offset += chunk.byteLength;
+		}
+		return bytes;
+	}
+
+	async #readOutputBytes(waitForCleanExit = false): Promise<Uint8Array<ArrayBuffer>> {
+		const p = this.#readBytes();
 		if (this.#nothrow) return p;
-		const [blob] = await Promise.all([p, this.exitedCleanly]);
-		return blob;
+		const bytes = waitForCleanExit ? (await Promise.all([p, this.exitedCleanly]))[0] : await p;
+		await this.#throwIfAborted();
+		return bytes;
+	}
+
+	async blob(): Promise<Blob> {
+		return new Blob([await this.#readOutputBytes(true)]);
 	}
 
 	async json(): Promise<unknown> {
-		return new Response(this.stdout).json();
+		return JSON.parse(new TextDecoder().decode(await this.#readOutputBytes()));
 	}
 
 	async arrayBuffer(): Promise<ArrayBuffer> {
-		return new Response(this.stdout).arrayBuffer();
+		return (await this.#readOutputBytes()).buffer;
 	}
 
 	async bytes(): Promise<Uint8Array> {
-		// Bun's `Response(stream).bytes()` returns the raw `ArrayBuffer` once the
-		// stream emits more than one chunk (subprocess stdout chunks past ~128 KB).
-		// Normalize at the contract boundary so every caller — SSH read,
-		// `decodeUtf8Text`, callers slicing with `.subarray` — sees a `Uint8Array`.
-		// `Response.bytes()` exists at runtime (Bun) but is absent from the
-		// constructor's DOM-lib type here (unlike a `fetch()` result, which types
-		// it), so annotate the call. The union return is the Bun quirk the comment
-		// above describes; the cast carries no runtime effect.
-		const body = await (
-			new Response(this.stdout) as Response & { bytes(): Promise<Uint8Array | ArrayBuffer> }
-		).bytes();
-		return body instanceof Uint8Array ? body : new Uint8Array(body);
+		return this.#readOutputBytes();
 	}
 
 	// ── Wait ─────────────────────────────────────────────────────────────
@@ -351,21 +542,31 @@ export class ChildProcess<In extends InMask = InMask> {
 			},
 		);
 
-		const stdoutP = readPipeText(this.stdout);
+		const stdoutP = this.#readStream(this.proc.stdout);
 		const stderrP =
 			stderrMode === "full"
 				? this.#stderrDone.then(() => new TextDecoder().decode(Buffer.concat(this.#stderrChunks)))
 				: this.#stderrDone.then(() => this.#stderrTail);
 
-		const [stdout, stderr] = await Promise.all([stdoutP, stderrP]);
-
-		await exitSettled;
+		let stdout: string;
+		let stderr: string;
+		try {
+			[stdout, stderr] = await Promise.all([stdoutP, stderrP]);
+			await exitSettled;
+		} finally {
+			this.#clearTimeout();
+		}
 		if (hasFatal) throw fatalError;
 
 		if (!exitError) exitError = this.exitReason;
 		if (!exitError && this.exitCode !== null && this.exitCode !== 0) {
 			exitError = new NonZeroExitError(this.exitCode, this.#stderrTail);
 		}
+
+		// On abort/timeout, hold the result until the tree is actually gone: the
+		// native terminate() is graceful-first, and reporting before it finishes
+		// would leave timed-out descendants alive past the caller's budget.
+		if (exitError?.aborted && this.#terminating) await this.#terminating;
 
 		const exitCode = exitError?.aborted ? null : (this.exitCode ?? exitError?.exitCode ?? null);
 		const ok = exitCode === 0;
@@ -380,27 +581,93 @@ export class ChildProcess<In extends InMask = InMask> {
 	// ── Signal / timeout ─────────────────────────────────────────────────
 
 	attachSignal(signal: AbortSignal): void {
-		const onAbort = () => this.kill(new ProcessAbortError(signal.reason, "<cancelled>"));
-		if (signal.aborted) return void onAbort();
-		signal.addEventListener("abort", onAbort, { once: true });
-		// The `catch` is here to attach the `finally` without creating an unhandled rejection, not to handle
-		// anything: whoever awaits `#exited` still gets the exit failure in full. Removing it would make every
-		// aborted or failed process log an unhandled rejection for a promise that IS being awaited elsewhere.
-		this.#exited.catch(() => {}).finally(() => signal.removeEventListener("abort", onAbort));
+		this.#exited.catch(() => {});
+		let attached = false;
+		const onAbort = () => {
+			// The { once: true } listener has removed itself at this point.
+			attached = false;
+			if (this.#isRootRunning() || this.#openPipeReaders > 0) {
+				this.#abortRegistrations?.delete(sync);
+			}
+			this.kill(new ProcessAbortError(signal.reason, "<cancelled>"));
+			this.#cutoffOutput();
+		};
+		const sync = () => {
+			const active = this.#isRootRunning() || this.#openPipeReaders > 0;
+			if (signal.aborted) {
+				if (active) onAbort();
+				return;
+			}
+			if (active === attached) return;
+			if (active) signal.addEventListener("abort", onAbort, { once: true });
+			else signal.removeEventListener("abort", onAbort);
+			attached = active;
+		};
+		if (!this.#abortRegistrations) this.#abortRegistrations = new Set();
+		this.#abortRegistrations.add(sync);
+		if (signal.aborted) onAbort();
+		else sync();
+	}
+
+	#syncAbortListeners(): void {
+		if (!this.#abortRegistrations) return;
+		for (const sync of this.#abortRegistrations) sync();
+		if (!this.#isRootRunning() && this.#openPipeReaders === 0 && this.#stdoutReadDone) {
+			this.#abortRegistrations.clear();
+		}
+	}
+
+	#cutoffOutput(): void {
+		this.#cutoff = true;
+		for (const reader of this.#pipeReaders) reader.cancel().catch(() => {});
+	}
+
+	#clearTimeout(): void {
+		if (!this.#timeoutTimer) return;
+		clearTimeout(this.#timeoutTimer);
+		this.#timeoutTimer = undefined;
+	}
+
+	#clearTimeoutIfFinished(): void {
+		if (!this.#isRootRunning() && this.#openPipeReaders === 0 && this.#stdoutReadDone) {
+			this.#clearTimeout();
+		}
 	}
 
 	attachTimeout(ms: number): void {
-		if (ms <= 0 || this.proc.killed) return;
-		// Cleared on exit: a pending timer would hold the event loop, and the
-		// process with it, for the rest of `ms` after the child is gone.
-		const timer = setTimeout(() => this.kill(new TimeoutError(ms, this.#stderrTail)), ms);
-		const clear = () => clearTimeout(timer);
-		this.proc.exited.then(clear, clear);
+		// Not skipped for a root Bun already reports as exited (`proc.killed`): it can
+		// exit before spawn() returns, while a descendant still holds its pipes.
+		if (ms <= 0) return;
+		this.#exited.catch(() => {});
+		this.#clearTimeout();
+		// One unref'd deadline controls both termination and pipe collection.
+		// A clean command clears it once wait() or full pipe collection completes,
+		// so fast invocations do not hold a timer or the event loop for the remainder.
+		const timer = setTimeout(() => {
+			if (this.#timeoutTimer === timer) this.#timeoutTimer = undefined;
+			// A detached group (or Windows tree via retained root handle) can remain
+			// alive after its leader exits. Only use the dead-leader kill path while
+			// an inherited pipe proves a member is still holding output open; this
+			// avoids stale-PGID reuse on POSIX.
+			if (
+				this.#isRootRunning() ||
+				(this.#openPipeReaders > 0 && (this.#terminateGroup || this.#windowsRootProcess))
+			) {
+				this.kill(new TimeoutError(ms, this.#stderrTail), -1);
+			}
+			this.#cutoffOutput();
+		}, ms);
+		timer.unref?.();
+		this.#timeoutTimer = timer;
 	}
 
 	[Symbol.dispose](): void {
-		if (this.proc.exitCode !== null) return;
-		this.kill(new ProcessAbortError("process disposed", this.#stderrTail));
+		this.#clearTimeout();
+		if (this.#isRootRunning() || this.#openPipeReaders > 0) {
+			this.kill(new ProcessAbortError("process disposed", this.#stderrTail));
+		}
+		this.#cutoffOutput();
+		this.#windowsRootProcess = undefined;
 	}
 }
 
@@ -447,7 +714,7 @@ export function spawn<In extends InMask = InMask>(cmd: string[], opts?: ChildSpa
 		...(detached ? detachedSpawnOptions() : {}),
 	});
 	onSpawnPid?.(child.pid);
-	const cp = new ChildProcess(child, stderr === "full");
+	const cp = new ChildProcess(child, stderr === "full", detached === true);
 	if (signal) cp.attachSignal(signal);
 	if (timeout > 0) cp.attachTimeout(timeout);
 	return cp;
