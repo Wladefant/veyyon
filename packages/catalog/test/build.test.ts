@@ -692,7 +692,8 @@ describe("model cache spec round trip", () => {
 
 			currentTime += 5 * 60 * 1_000;
 			discoveredModels = null;
-			const failedRefresh = await resolveProviderModels(options, "online-if-uncached");
+			// Force a refresh while the authoritative empty row is still within its 2h TTL.
+			const failedRefresh = await resolveProviderModels(options, "online");
 			expect(failedRefresh.models).toEqual([]);
 			expect(failedRefresh.stale).toBe(true);
 			expect(fetches).toBe(2);
@@ -741,7 +742,8 @@ describe("model cache spec round trip", () => {
 
 			currentTime += 5 * 60 * 1_000;
 			discoveredModels = null;
-			const failedRefresh = await resolveProviderModels(options, "online-if-uncached");
+			// Force a refresh while the authoritative cached row is still within its 2h TTL.
+			const failedRefresh = await resolveProviderModels(options, "online");
 			expect(failedRefresh.models.map(model => model.id)).toEqual([cachedModel.id]);
 			expect(failedRefresh.stale).toBe(true);
 			expect(fetches).toBe(2);
