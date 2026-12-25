@@ -155,12 +155,25 @@ export function rowToTsv(r: Row): string {
 		.join("\t");
 }
 
+export interface MergeTreeResult {
+	tree: string;
+	conflicts: string[];
+}
+
+export interface InnerMergeConflict {
+	sha: string;
+	subject: string;
+	parents: string[];
+	conflicts: string[];
+}
+
 export interface SyncPlan {
 	tip: string;
 	behind: number;
 	ahead: number;
 	tree: string;
 	conflicts: string[];
+	innerMergeConflicts?: InnerMergeConflict[];
 }
 
 export interface SyncExisting {
@@ -168,9 +181,31 @@ export interface SyncExisting {
 	branchExists: boolean;
 }
 
-/** Open a sync PR only when the merge is clean and no sync PR is open or was already made for this tip. */
+/**
+ * Open a sync PR only when the tip merge and every inner merge in the incoming range are clean,
+ * and no sync PR is open or was already made for this tip.
+ */
 export function shouldOpenSync(plan: SyncPlan | null, existing: SyncExisting): boolean {
-	return plan !== null && plan.conflicts.length === 0 && existing.openPr === null && !existing.branchExists;
+	return (
+		plan !== null &&
+		plan.conflicts.length === 0 &&
+		(plan.innerMergeConflicts?.length ?? 0) === 0 &&
+		existing.openPr === null &&
+		!existing.branchExists
+	);
+}
+
+function formatPathPreview(paths: readonly string[], limit = 8): string {
+	return `${paths.slice(0, limit).join(", ")}${paths.length > limit ? ", ..." : ""}`;
+}
+
+export function formatInnerMergeConflicts(innerConflicts: readonly InnerMergeConflict[], limit = 4): string {
+	const summary = innerConflicts
+		.slice(0, limit)
+		.map(merge => `${merge.sha.slice(0, 12)} (${formatPathPreview(merge.conflicts, 4)})`)
+		.join("; ");
+	const extra = innerConflicts.length > limit ? `; and ${innerConflicts.length - limit} more` : "";
+	return `${innerConflicts.length} inner merge${innerConflicts.length === 1 ? "" : "s"} conflicted (${summary}${extra})`;
 }
 
 export interface Digest {
@@ -269,8 +304,13 @@ export async function run(ports: Ports, policy: PortPolicy, live: boolean): Prom
 	let sync = upstreamFailure ? `santhreal/veyyon unavailable; ${upstreamFailure}` : "in step with origin/main";
 	if (plan) {
 		const existing = await ports.syncExisting(plan);
-		sync = plan.conflicts.length
-			? `${plan.behind} commits behind; the merge conflicts in ${plan.conflicts.slice(0, 8).join(", ")}${plan.conflicts.length > 8 ? ", ..." : ""}: resolve by hand`
+		const innerConflicts = plan.innerMergeConflicts ?? [];
+		const conflictReasons = [
+			plan.conflicts.length > 0 ? `the merge conflicts in ${formatPathPreview(plan.conflicts)}` : "",
+			innerConflicts.length > 0 ? formatInnerMergeConflicts(innerConflicts) : "",
+		].filter(Boolean);
+		sync = conflictReasons.length
+			? `${plan.behind} commits behind; ${conflictReasons.join("; ")}: resolve by hand`
 			: existing.openPr
 				? `${plan.behind} commits behind; sync PR already open: ${existing.openPr}`
 				: existing.branchExists
@@ -300,8 +340,9 @@ export async function run(ports: Ports, policy: PortPolicy, live: boolean): Prom
 	return { ...out, watermark: tip };
 }
 
-async function exec(cmd: string, args: string[], input?: string, okCodes: number[] = [0]) {
+async function exec(cmd: string, args: string[], input?: string, okCodes: number[] = [0], cwd?: string) {
 	const child = execFileAsync(cmd, args, {
+		cwd,
 		maxBuffer: 1 << 30,
 		timeout: 25 * 60_000,
 		encoding: "utf8",
@@ -316,8 +357,109 @@ async function exec(cmd: string, args: string[], input?: string, okCodes: number
 		throw new Error(`${cmd} ${args.join(" ")} failed: ${e.stderr ?? String(err)}`);
 	}
 }
-const git = async (args: string[], input?: string) => (await exec("git", args, input)).stdout.trimEnd();
+const git = async (args: string[], input?: string, cwd?: string) =>
+	(await exec("git", args, input, [0], cwd)).stdout.trimEnd();
 const gh = async (args: string[]) => (await exec("gh", ["--repo", REPO, ...args])).stdout.trim();
+
+/** Parse `git merge-tree --write-tree --name-only --no-messages -z` output. */
+export function parseMergeTreeOutput(stdout: string, code: number): MergeTreeResult {
+	const parts = stdout.split("\0");
+	const tree = parts[0] ?? "";
+	if (code === 0) return { tree, conflicts: [] };
+	const rest = parts.slice(1);
+	const blank = rest.indexOf("");
+	const paths = rest.slice(0, blank < 0 ? rest.length : blank).filter(Boolean);
+	return { tree, conflicts: paths.length > 0 ? paths : ["(unresolved conflict)"] };
+}
+
+/** Run an in-memory 3-way merge of two commits via `git merge-tree --write-tree`. */
+export async function mergeTree(
+	left: string,
+	right: string,
+	options: { cwd?: string; allowUnrelatedHistories?: boolean } = {},
+): Promise<MergeTreeResult> {
+	const args = ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z"];
+	if (options.allowUnrelatedHistories) args.push("--allow-unrelated-histories");
+	args.push(left, right);
+	const merged = await exec("git", args, undefined, [0, 1], options.cwd);
+	return parseMergeTreeOutput(merged.stdout, merged.code);
+}
+
+/**
+ * Inspect every merge commit in `baseRef..headRef` beyond the tip-to-tip merge.
+ * An outer merge or fast-forward can look clean at the tips while hiding a conflicted
+ * inner integration merge whose resolution needs human review.
+ */
+export async function findInnerMergeConflicts(
+	baseRef: string,
+	headRef: string,
+	options: { cwd?: string } = {},
+): Promise<InnerMergeConflict[]> {
+	const log = await git(
+		["log", "--merges", "--reverse", "--format=%H%x09%P%x09%s", `${baseRef}..${headRef}`],
+		undefined,
+		options.cwd,
+	);
+	const merges = log
+		.split(/\r?\n/)
+		.filter(Boolean)
+		.map(line => {
+			const [sha, parentField, ...subjectParts] = line.split("\t");
+			return {
+				sha,
+				parents: (parentField ?? "").split(" ").filter(Boolean),
+				subject: subjectParts.join("\t"),
+			};
+		});
+
+	const innerConflicts: InnerMergeConflict[] = [];
+	for (const merge of merges) {
+		if (merge.parents.length < 2) continue;
+		const conflictSet = new Set<string>();
+		for (let i = 0; i < merge.parents.length; i++) {
+			for (let j = i + 1; j < merge.parents.length; j++) {
+				const result = await mergeTree(merge.parents[i], merge.parents[j], {
+					cwd: options.cwd,
+					allowUnrelatedHistories: true,
+				});
+				for (const file of result.conflicts) conflictSet.add(file);
+			}
+		}
+		if (conflictSet.size > 0) {
+			innerConflicts.push({
+				sha: merge.sha,
+				subject: merge.subject,
+				parents: merge.parents,
+				conflicts: [...conflictSet].sort(),
+			});
+		}
+	}
+	return innerConflicts;
+}
+
+/** Compute the sync plan from `baseRef` to `headRef`, guarding both tips and inner merges. */
+export async function buildSyncPlan(
+	baseRef: string,
+	headRef: string,
+	options: { cwd?: string } = {},
+): Promise<SyncPlan | null> {
+	const [behind, ahead] = (
+		await git(["rev-list", "--left-right", "--count", `${headRef}...${baseRef}`], undefined, options.cwd)
+	)
+		.split(/\s+/)
+		.map(Number);
+	if (behind === 0) return null;
+	const merged = await mergeTree(baseRef, headRef, { cwd: options.cwd });
+	const innerMergeConflicts = await findInnerMergeConflicts(baseRef, headRef, options);
+	return {
+		tip: await git(["rev-parse", headRef], undefined, options.cwd),
+		behind,
+		ahead,
+		tree: merged.tree,
+		conflicts: merged.conflicts,
+		innerMergeConflicts,
+	};
+}
 
 function parseFacts(log: string): Facts[] {
 	return log
@@ -406,22 +548,7 @@ function gitPorts(issue: string, upstreamFailure: string | null = null): Ports {
 			await git(["push", "origin", `${commit}:refs/heads/${DATA_BRANCH}`]);
 			return commit;
 		},
-		async syncPlan() {
-			const [behind, ahead] = (await git(["rev-list", "--left-right", "--count", "upstream/main...origin/main"]))
-				.split(/\s+/)
-				.map(Number);
-			if (behind === 0) return null;
-			const merged = await exec(
-				"git",
-				["merge-tree", "--write-tree", "--name-only", "origin/main", "upstream/main"],
-				undefined,
-				[0, 1],
-			);
-			const [tree, ...rest] = merged.stdout.split("\n");
-			const blank = rest.indexOf("");
-			const conflicts = merged.code === 1 ? rest.slice(0, blank < 0 ? rest.length : blank).filter(Boolean) : [];
-			return { tip: await git(["rev-parse", "upstream/main"]), behind, ahead, tree, conflicts };
-		},
+		syncPlan: () => buildSyncPlan("origin/main", "upstream/main"),
 		async syncExisting(plan) {
 			const open = JSON.parse(
 				await gh(["pr", "list", "--state", "open", "--limit", "100", "--json", "url,headRefName"]),
