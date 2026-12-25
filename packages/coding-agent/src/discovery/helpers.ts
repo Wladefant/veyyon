@@ -18,6 +18,7 @@ import {
 	tryParseJson,
 } from "@veyyon/utils";
 import { readFileText } from "@veyyon/utils/fs-io";
+import { describeProjectPluginRegistry } from "../config/project-plugin-registry-trust";
 import {
 	canonicalProjectRoot,
 	describeRefusal,
@@ -25,7 +26,6 @@ import {
 	ProjectTrust,
 	realProjectPath,
 } from "../config/project-trust";
-import { describeProjectPluginRegistry } from "../config/project-plugin-registry-trust";
 import { type ConfiguredThinkingLevel, parseConfiguredThinkingLevel } from "../thinking";
 import { normalizeToolNames, TOOL } from "../tools/core/builtin-names";
 import { isForeignConfigImportEnabled, registerProvider } from "./capability";
@@ -271,7 +271,10 @@ export function buildRuleFromMarkdown(
 		rawPathScope === "outside-cwd" || rawPathScope === "inside-cwd" ? rawPathScope : undefined;
 	const rawRepeatMode = frontmatter.repeatMode;
 	const repeatMode: Rule["repeatMode"] =
-		rawRepeatMode === "once" || rawRepeatMode === "after-gap" || rawRepeatMode === "per-compact"
+		rawRepeatMode === "once" ||
+		rawRepeatMode === "after-gap" ||
+		rawRepeatMode === "per-compact" ||
+		rawRepeatMode === "always"
 			? rawRepeatMode
 			: undefined;
 	const rawRepeatGap = frontmatter.repeatGap;

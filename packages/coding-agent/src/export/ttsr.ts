@@ -183,8 +183,11 @@ export class TtsrManager {
 			return false;
 		}
 
-		const gap = this.#messageCount - record.lastInjectedAt;
-		return gap >= (rule?.repeatGap ?? this.#settings.repeatGap);
+		// `always` is the minimal gap: eligible again once a turn ends after the turn the reminder
+		// landed in. Interrupt and deferred reminders land in the turn they spawn, so that turn
+		// cannot re-fire the rule and feed itself another retry or continuation.
+		const repeatGap = repeatMode === "always" ? 1 : (rule?.repeatGap ?? this.#settings.repeatGap);
+		return this.#messageCount - record.lastInjectedAt >= repeatGap;
 	}
 
 	#bufferKey(context: TtsrMatchContext): string {
@@ -531,22 +534,34 @@ export class TtsrManager {
 	}
 
 	/** Mark rules as injected (won't trigger again until conditions allow). */
-	markInjected(rulesToMark: Rule[]): void {
-		this.markInjectedByNames(rulesToMark.map(rule => rule.name));
+	markInjected(rulesToMark: Rule[], deliveryTurn?: number): void {
+		this.markInjectedByNames(
+			rulesToMark.map(rule => rule.name),
+			deliveryTurn,
+		);
 	}
 
-	/** Mark rule names as injected (won't trigger again until conditions allow). */
-	markInjectedByNames(ruleNames: string[]): void {
+	/**
+	 * Mark rule names as injected (won't trigger again until conditions allow).
+	 * `deliveryTurn` is the turn the reminder lands in when that is a later turn than the
+	 * current one (an interrupt's retry).
+	 */
+	markInjectedByNames(ruleNames: string[], deliveryTurn = this.#messageCount): void {
+		const lastInjectedAt = Math.max(deliveryTurn, this.#messageCount);
 		for (const rawName of ruleNames) {
 			const ruleName = rawName.trim();
 			if (ruleName.length === 0) {
 				continue;
 			}
+			const existing = this.#injectionRecords.get(ruleName);
+			// Never lower a record: a later-landing reminder (an interrupt's retry) must keep its
+			// exemption even if another write arrives on the current turn.
+			const nextInjectedAt = existing ? Math.max(existing.lastInjectedAt, lastInjectedAt) : lastInjectedAt;
 			// One write rather than create-or-update: the record IS the last injection,
 			// on both fields, and a branch that updated only one of them was a way for the
 			// message stamp and the reset stamp to describe different moments.
 			this.#injectionRecords.set(ruleName, {
-				lastInjectedAt: this.#messageCount,
+				lastInjectedAt: nextInjectedAt,
 				resetAt: this.#transcriptResets,
 			});
 			// The pattern has to be established again before the rule says it again, which
@@ -560,7 +575,7 @@ export class TtsrManager {
 			}
 			logger.debug("TTSR rule marked as injected", {
 				ruleName,
-				messageCount: this.#messageCount,
+				lastInjectedAt: nextInjectedAt,
 				// The EFFECTIVE mode, since a rule may override the global one; logging the global
 				// setting here reported a suppression that was not going to happen.
 				repeatMode: this.#rules.get(ruleName)?.rule.repeatMode ?? this.#settings.repeatMode,
