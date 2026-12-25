@@ -249,18 +249,46 @@ export interface JournalSnapshot {
 }
 
 /**
- * Optional guard applied by {@link SessionStorage.writeTextAtomic}. The
- * backend MUST call `commitGuard()` synchronously immediately before it makes
- * the staged content visible at `path`. If it returns `false`, the staged
- * write is discarded and the target is left untouched. Backends MUST NOT
- * yield between calling the guard and publishing the write, so a concurrent
- * synchronous rewrite that took over cannot be overwritten by a stale body.
+ * The session changed after a writer loaded or observed it, so replacing it
+ * would discard another writer's durable entries.
+ */
+export class SessionWriteConflictError extends Error {
+	readonly path: string;
+	readonly expectedDiskSize: number | null;
+	readonly actualDiskSize: number | null;
+
+	constructor(path: string, expectedDiskSize: number | null, actualDiskSize: number | null) {
+		const expected = expectedDiskSize === null ? "missing" : `${expectedDiskSize} bytes`;
+		const actual = actualDiskSize === null ? "missing" : `${actualDiskSize} bytes`;
+		super(`Session file changed before rewrite: ${path} (expected ${expected}, found ${actual}).`);
+		this.name = "SessionWriteConflictError";
+		this.path = path;
+		this.expectedDiskSize = expectedDiskSize;
+		this.actualDiskSize = actualDiskSize;
+	}
+}
+
+/**
+ * Optional guards applied by {@link SessionStorage.writeTextAtomic},
+ * {@link SessionStorage.rewriteTailAtomic}, and {@link SessionStorage.writeTextSync}.
+ * The backend MUST check `commitGuard()` and `expectedDiskSize` synchronously
+ * immediately before it makes the staged content visible at `path`. If
+ * `commitGuard()` returns `false`, the staged write is discarded and the target
+ * is left untouched. If `expectedDiskSize` does not match the target's current
+ * UTF-8 byte length (`null` when absent), the backend throws
+ * {@link SessionWriteConflictError} and leaves the target untouched. Backends
+ * MUST NOT yield between checking the guards and publishing the write.
  */
 export interface WriteTextAtomicOptions {
 	/** The EPERM move-aside path, when a backend has renamed the original there. */
 	commitGuard?: (sourcePath?: string) => boolean;
 	/** Replay growth beyond this snapshot. `null` means the refresh saw no journal. */
 	sourceSnapshot?: JournalSnapshot | null;
+	/**
+	 * Optimistic CAS precondition: expected UTF-8 byte length of the target
+	 * immediately before publication, or `null` when the target must not exist.
+	 */
+	expectedDiskSize?: number | null;
 }
 
 /**
@@ -939,6 +967,7 @@ interface StagedPublishScope {
 	readonly tempPath: string;
 	readonly targetPath: string;
 	readonly identity: string | undefined;
+	readonly expectedDiskSize: number | null | undefined;
 	/**
 	 * Byte offset in the original inode already accounted for by staging or a
 	 * previous replay pass, preventing double-replay across EPERM retries.
@@ -1016,6 +1045,20 @@ export class FileSessionStorage implements SessionStorage {
 		if (state === "present") this.#reportedUnreachable.delete(path);
 		return state;
 	}
+	#assertExpectedDiskSize(fpath: string, expectedDiskSize: number | null | undefined, statPath = fpath): void {
+		if (expectedDiskSize === undefined) return;
+		let actualSize: number | null;
+		try {
+			actualSize = fs.statSync(statPath).size;
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+			actualSize = null;
+		}
+		if (actualSize !== expectedDiskSize) {
+			throw new SessionWriteConflictError(fpath, expectedDiskSize, actualSize);
+		}
+	}
+
 	writeTextSync(fpath: string, body: SessionFileBody, options?: WriteTextAtomicOptions): void {
 		withJournalLockSync(fpath, () => {
 			const dir = path.dirname(fpath);
@@ -1028,9 +1071,22 @@ export class FileSessionStorage implements SessionStorage {
 				return allowed;
 			};
 			try {
-				const publishScope = this.#captureStagedPublishScope(fpath, tempPath, options?.sourceSnapshot);
+				const publishScope = this.#captureStagedPublishScope(
+					fpath,
+					tempPath,
+					options?.sourceSnapshot,
+					options?.expectedDiskSize,
+				);
+				const strictExpectedDiskSize =
+					options?.expectedDiskSize !== undefined &&
+					(options.sourceSnapshot === undefined || publishScope === undefined)
+						? options.expectedDiskSize
+						: undefined;
 				writeChunksSync(tempPath, body);
 				if (!commitGuard()) throw new Error("Original journal changed before synchronous publication");
+				if (strictExpectedDiskSize !== undefined) {
+					this.#assertExpectedDiskSize(fpath, strictExpectedDiskSize);
+				}
 				this.#withStagedPublishScope(publishScope, () => {
 					try {
 						this.renameSync(tempPath, fpath);
@@ -1043,6 +1099,7 @@ export class FileSessionStorage implements SessionStorage {
 							fpath,
 							renameError,
 							options?.commitGuard ? commitGuard : undefined,
+							strictExpectedDiskSize,
 						);
 						if (guardRejected) throw new Error("Original journal changed before synchronous publication");
 					}
@@ -1206,7 +1263,12 @@ export class FileSessionStorage implements SessionStorage {
 			await fs.promises.mkdir(dir, { recursive: true });
 			let publishScope: StagedPublishScope | undefined;
 			try {
-				publishScope = this.#captureStagedPublishScope(fpath, tempPath, options?.sourceSnapshot);
+				publishScope = this.#captureStagedPublishScope(
+					fpath,
+					tempPath,
+					options?.sourceSnapshot,
+					options?.expectedDiskSize,
+				);
 				await writeChunks(tempPath, body);
 			} catch (err) {
 				discardTemp(tempPath, fpath);
@@ -1237,14 +1299,32 @@ export class FileSessionStorage implements SessionStorage {
 			const headLength = Buffer.byteLength(head, "utf-8");
 			let publishScope: StagedPublishScope | undefined;
 			try {
-				publishScope = this.#captureStagedPublishScope(fpath, tempPath, options?.sourceSnapshot);
+				publishScope = this.#captureStagedPublishScope(
+					fpath,
+					tempPath,
+					options?.sourceSnapshot,
+					options?.expectedDiskSize,
+				);
+				const strictExpectedDiskSize =
+					options?.expectedDiskSize !== undefined &&
+					(options.sourceSnapshot === undefined || publishScope === undefined)
+						? options.expectedDiskSize
+						: undefined;
+				if (strictExpectedDiskSize !== undefined && (!options?.commitGuard || options.commitGuard())) {
+					this.#assertExpectedDiskSize(fpath, strictExpectedDiskSize);
+				}
 				const inPlace = headLength === headBytes;
 				if (inPlace) await fs.promises.copyFile(fpath, tempPath, fs.constants.COPYFILE_FICLONE);
 				const handle = await fs.promises.open(tempPath, inPlace ? "r+" : "w");
 				try {
 					if (inPlace) {
 						const { size } = await handle.stat();
-						if (size < keepBytes) throw keptBytesMissing(size, keepBytes);
+						if (size < keepBytes) {
+							if (options?.expectedDiskSize !== undefined) {
+								throw new SessionWriteConflictError(fpath, options.expectedDiskSize, size);
+							}
+							throw keptBytesMissing(size, keepBytes);
+						}
 						await handle.truncate(keepBytes);
 					} else {
 						await copyRange(fpath, handle, headBytes, keepBytes, headLength);
@@ -1278,6 +1358,7 @@ export class FileSessionStorage implements SessionStorage {
 		targetPath: string,
 		tempPath: string,
 		sourceSnapshot: JournalSnapshot | null | undefined,
+		expectedDiskSize: number | null | undefined,
 	): StagedPublishScope | undefined {
 		if (!isSessionFileName(targetPath)) return undefined;
 		const snapshot = sourceSnapshot === undefined ? this.snapshotJournal(targetPath) : sourceSnapshot;
@@ -1285,6 +1366,7 @@ export class FileSessionStorage implements SessionStorage {
 			tempPath,
 			targetPath,
 			identity: snapshot?.identity,
+			expectedDiskSize,
 			nextOffset: snapshot?.size ?? 0,
 		};
 	}
@@ -1308,12 +1390,19 @@ export class FileSessionStorage implements SessionStorage {
 		publishScope?: StagedPublishScope,
 	): Promise<void> {
 		const guard = options?.commitGuard;
+		const strictExpectedDiskSize =
+			options?.expectedDiskSize !== undefined && (options.sourceSnapshot === undefined || publishScope === undefined)
+				? options.expectedDiskSize
+				: undefined;
 		let published: boolean;
 		try {
 			try {
 				published = await retryWindowsRename(() => {
 					// Never yield between checking the guard and renaming.
 					if (guard && !guard()) return false;
+					if (strictExpectedDiskSize !== undefined) {
+						this.#assertExpectedDiskSize(fpath, strictExpectedDiskSize);
+					}
 					this.#withStagedPublishScope(publishScope, () => this.renameSync(tempPath, fpath));
 					return true;
 				});
@@ -1322,7 +1411,7 @@ export class FileSessionStorage implements SessionStorage {
 				published =
 					(!guard || guard()) &&
 					this.#withStagedPublishScope(publishScope, () =>
-						this.#replaceSessionFileAfterEpermSync(tempPath, fpath, error, guard),
+						this.#replaceSessionFileAfterEpermSync(tempPath, fpath, error, guard, strictExpectedDiskSize),
 					);
 			}
 		} catch (error) {
@@ -1374,6 +1463,13 @@ export class FileSessionStorage implements SessionStorage {
 		const stats = fs.lstatSync(original, { throwIfNoEntry: false });
 		if (!stats && !scope.identity) return;
 		if (!stats?.isFile() || fileObjectIdentity(stats) !== scope.identity || stats.size < scope.nextOffset) {
+			if (scope.expectedDiskSize !== undefined) {
+				throw new SessionWriteConflictError(
+					scope.targetPath,
+					scope.expectedDiskSize,
+					stats?.isFile() ? stats.size : null,
+				);
+			}
 			throw new Error(`Session journal was replaced or truncated during publication: ${original}`);
 		}
 		if (stats.size === scope.nextOffset) return;
@@ -1462,6 +1558,7 @@ export class FileSessionStorage implements SessionStorage {
 		targetPath: string,
 		renameError: unknown,
 		commitGuard?: (sourcePath?: string) => boolean,
+		strictExpectedDiskSize?: number | null,
 	): boolean {
 		// If replacement consumed the staged name before reporting failure, leave the target alone.
 		if (this.existsStateSync(tempPath) !== "present") throw toError(renameError);
@@ -1474,6 +1571,10 @@ export class FileSessionStorage implements SessionStorage {
 				if (commitGuard && !commitGuard()) {
 					discardTemp(tempPath, targetPath);
 					return false;
+				}
+				if (strictExpectedDiskSize !== undefined && strictExpectedDiskSize !== null) {
+					discardTemp(tempPath, targetPath);
+					throw new SessionWriteConflictError(targetPath, strictExpectedDiskSize, null);
 				}
 				this.renameSync(tempPath, targetPath);
 				return true;
@@ -1513,6 +1614,31 @@ export class FileSessionStorage implements SessionStorage {
 			}
 			discardTemp(tempPath, targetPath);
 			return false;
+		}
+		if (strictExpectedDiskSize !== undefined) {
+			let actualSize: number | null;
+			try {
+				actualSize = fs.statSync(backupPath).size;
+			} catch (error) {
+				if (!isEnoent(error)) throw error;
+				actualSize = null;
+			}
+			if (actualSize !== strictExpectedDiskSize) {
+				if (this.existsStateSync(targetPath) !== "absent") {
+					throw new Error(`Session journal reappeared during EPERM rollback; original retained at ${backupPath}`);
+				}
+				try {
+					this.renameSync(backupPath, targetPath);
+				} catch (restoreErr) {
+					logger.warn("Failed to restore backup after expectedDiskSize rejection", {
+						sessionFile: targetPath,
+						backupPath,
+						error: toError(restoreErr).message,
+					});
+				}
+				discardTemp(tempPath, targetPath);
+				throw new SessionWriteConflictError(targetPath, strictExpectedDiskSize, actualSize);
+			}
 		}
 		try {
 			this.renameSync(tempPath, targetPath);
@@ -1881,10 +2007,19 @@ export class MemorySessionStorage implements SessionStorage {
 		return this.#files.has(path) ? "present" : "absent";
 	}
 
+	#assertExpectedDiskSize(path: string, expectedDiskSize: number | null | undefined): void {
+		if (expectedDiskSize === undefined) return;
+		const actualSize = this.#files.get(path)?.size ?? null;
+		if (actualSize !== expectedDiskSize) {
+			throw new SessionWriteConflictError(path, expectedDiskSize, actualSize);
+		}
+	}
+
 	writeTextSync(path: string, body: SessionFileBody, options?: WriteTextAtomicOptions): void {
 		if (options?.commitGuard && !options.commitGuard()) {
 			throw new Error("Original journal changed before synchronous publication");
 		}
+		this.#assertExpectedDiskSize(path, options?.expectedDiskSize);
 		this.#files.set(path, createMemoryFileEntry(sessionBodyToString(body), Date.now()));
 	}
 
@@ -1978,10 +2113,9 @@ export class MemorySessionStorage implements SessionStorage {
 		return Promise.resolve();
 	}
 
-	writeTextAtomic(path: string, body: SessionFileBody, options?: WriteTextAtomicOptions): Promise<void> {
-		if (options?.commitGuard && !options.commitGuard()) return Promise.resolve();
-		this.writeTextSync(path, body);
-		return Promise.resolve();
+	async writeTextAtomic(path: string, body: SessionFileBody, options?: WriteTextAtomicOptions): Promise<void> {
+		if (options?.commitGuard && !options.commitGuard()) return;
+		this.writeTextSync(path, body, { expectedDiskSize: options?.expectedDiskSize });
 	}
 
 	rename(path: string, nextPath: string): Promise<void> {

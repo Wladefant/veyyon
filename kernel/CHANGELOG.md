@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Reject stale session rewrites with `SessionWriteConflictError` when the journal byte length changes before publication, preserving concurrent durable turns ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Stream branch transcript replay one entry at a time without warming cold compaction or custom-message entries ([Refs #1019](https://github.com/Wladefant/veyyon/issues/1019)).
 - Treat a missing session journal as empty with no malformed launch receipts, matching the other session readers.
 

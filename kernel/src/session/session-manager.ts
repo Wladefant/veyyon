@@ -71,8 +71,8 @@ import {
 } from "./session-entries";
 import { SessionEntryIndex } from "./session-entry-index";
 import {
-	hasInvalidLaunchGrantEncoding,
 	hasDuplicateJsonMemberNames,
+	hasInvalidLaunchGrantEncoding,
 	parseSubagentLaunchGrantLine,
 	serializeSubagentLaunchGrant,
 	validateSubagentLaunchGrant,
@@ -114,6 +114,8 @@ import {
 	type SessionStorage,
 	type SessionStorageStat,
 	type SessionStorageWriter,
+	SessionWriteConflictError,
+	type WriteTextAtomicOptions,
 } from "./session-storage";
 import { type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import { assertNotTerminalOwned } from "./terminal-ownership";
@@ -454,7 +456,13 @@ export interface SessionManagerStateSnapshot {
 	invalidReceiptEncoding: boolean;
 	grants: SubagentLaunchGrant[];
 	grantsAmbiguous: string | undefined;
+	expectedDiskSize?: number | null;
 	publishedFileState?: { size: number; identity?: string; lines?: PublishedLines; ownedIds?: Set<string> } | null;
+}
+
+interface ForeignLineRefreshResult {
+	sourceSnapshot?: JournalSnapshot | null;
+	expectedDiskSize: number | null;
 }
 
 interface DiskQueueOptions {
@@ -543,6 +551,8 @@ export class SessionManager {
 	#fileIsCurrent = false;
 	/** In-memory entries diverged from disk (load-migration/sanitize) → next persist must full-rewrite. */
 	#rewriteRequired = false;
+	/** UTF-8 byte length this manager last loaded, refreshed, or durably wrote; `null` means absent. */
+	#expectedDiskSize: number | null = null;
 	/** Structural load migrations wait for a writable publish; ordinary dirty state does not. */
 	#deferredLegacyRewrite = false;
 	/** Lazy gate crossed (ensureOnDisk / loaded file): every entry must persist from now on. */
@@ -1050,13 +1060,14 @@ export class SessionManager {
 		sessionFile: string,
 		epoch: number,
 		updatedFrom: number,
-		sourceSnapshot: JournalSnapshot | null | undefined,
+		refresh: ForeignLineRefreshResult,
 		canPublishSource?: (sourcePath?: string) => boolean,
 	): Promise<number> {
 		this.#assertCanPublishReceiptLines();
-		const options = {
+		const options: WriteTextAtomicOptions = {
 			commitGuard: (sourcePath?: string) => this.#diskEpoch === epoch && (canPublishSource?.(sourcePath) ?? true),
-			sourceSnapshot,
+			sourceSnapshot: refresh.sourceSnapshot,
+			expectedDiskSize: refresh.expectedDiskSize,
 		};
 		const plan = this.#tailRewritePlan(updatedFrom);
 		if (!plan || !this.#storage.rewriteTailAtomic) {
@@ -1115,6 +1126,7 @@ export class SessionManager {
 		// A different file: how many bytes are at the new path is not known until we
 		// publish it.
 		this.#publishedFileState = null;
+		this.#expectedDiskSize = null;
 	}
 
 	/**
@@ -1152,23 +1164,39 @@ export class SessionManager {
 	 * a large transcript back to learn nothing is the single most expensive step
 	 * of a rewrite (246ms and 322MiB of a 253MiB session's 778ms and 1056MiB).
 	 */
-	async #refreshForeignLines(requireReadable = false): Promise<JournalSnapshot | null | undefined> {
-		if (!this.#persist || !this.#sessionFile) return;
+	async #refreshForeignLines(requireReadable = false): Promise<ForeignLineRefreshResult> {
+		if (!this.#persist || !this.#sessionFile) return { expectedDiskSize: this.#expectedDiskSize };
 		if (!requireReadable && this.#storage instanceof FileSessionStorage) {
 			const snapshot = this.#storage.snapshotJournal(this.#sessionFile);
 			if (snapshot && !this.#fileIsExactlyAsPublished(snapshot)) {
 				await this.#refreshFileForeignLines(this.#sessionFile, snapshot);
 			}
-			return snapshot;
+			const expectedDiskSize = snapshot?.size ?? null;
+			this.#expectedDiskSize = expectedDiskSize;
+			return { sourceSnapshot: snapshot, expectedDiskSize };
 		}
 		// A fixed-width title update writes in place: inode and byte count stay the
 		// same. Strict failed-fork recovery must inspect its actual contents.
-		if (!requireReadable && this.#fileIsExactlyAsPublished()) return;
+		if (!requireReadable && this.#fileIsExactlyAsPublished()) {
+			return { expectedDiskSize: this.#expectedDiskSize };
+		}
 		if (requireReadable) {
 			const state = this.#storage.existsStateSync(this.#sessionFile);
-			if (state === "absent" && !this.#forceFileCreation && this.#publishedFileState === null) return;
+			if (state === "absent" && !this.#forceFileCreation && this.#publishedFileState === null) {
+				this.#expectedDiskSize = null;
+				return { expectedDiskSize: null };
+			}
 			if (state !== "present") throw new Error("Cannot verify current session journal");
-		} else if (!(await this.#storage.exists(this.#sessionFile))) return;
+		} else if (!(await this.#storage.exists(this.#sessionFile))) {
+			this.#expectedDiskSize = null;
+			return { expectedDiskSize: null };
+		}
+		let expectedDiskSize = this.#expectedDiskSize;
+		try {
+			expectedDiskSize = this.#storage.statSync(this.#sessionFile).size;
+		} catch {
+			if (requireReadable) throw new Error("Cannot verify current session journal");
+		}
 		let text: string;
 		try {
 			// Strict failed-fork recovery may not fall back to a lossy text reader:
@@ -1182,9 +1210,11 @@ export class SessionManager {
 			}
 		} catch {
 			if (requireReadable) throw new Error("Cannot verify current session journal");
-			return;
+			return { expectedDiskSize: this.#expectedDiskSize };
 		}
 		this.#adoptForeignLines(text, requireReadable);
+		this.#expectedDiskSize = expectedDiskSize;
+		return { expectedDiskSize };
 	}
 
 	async #refreshFileForeignLines(file: string, snapshot: JournalSnapshot): Promise<void> {
@@ -1199,7 +1229,7 @@ export class SessionManager {
 		try {
 			const stats = await handle.stat();
 			if (!stats.isFile() || fileObjectIdentity(stats) !== snapshot.identity || stats.size < snapshot.size) {
-				throw new Error(`Session journal was replaced or truncated during refresh: ${file}`);
+				throw new SessionWriteConflictError(file, snapshot.size, stats.isFile() ? stats.size : null);
 			}
 			await forEachFileLine(
 				handle,
@@ -1251,15 +1281,36 @@ export class SessionManager {
 	 * cannot leaves the previous knowledge in place, which is all this path could
 	 * ever do.
 	 */
-	#refreshForeignLinesSync(): void {
-		if (!this.#persist || !this.#sessionFile) return;
+	#refreshForeignLinesSync(sourceSnapshot?: JournalSnapshot | null): number | null {
+		if (!this.#persist || !this.#sessionFile) return this.#expectedDiskSize;
 		const repairingFailedFork = this.#abortedForkLifecycleLinesByFile.has(this.#sessionFile);
-		if (!repairingFailedFork && this.#fileIsExactlyAsPublished()) return;
+		if (!repairingFailedFork && this.#fileIsExactlyAsPublished(sourceSnapshot ?? undefined)) {
+			return sourceSnapshot !== undefined ? (sourceSnapshot?.size ?? null) : this.#expectedDiskSize;
+		}
 		if (repairingFailedFork && this.#storage.existsStateSync(this.#sessionFile) !== "present") {
 			throw new Error("Cannot verify current session journal");
 		}
-		let text: string | undefined;
 		const fileStorage = this.#storage instanceof FileSessionStorage ? this.#storage : undefined;
+		if (!repairingFailedFork && !this.#storage.readTextSync) {
+			// Backend cannot read synchronously (e.g. IndexedSessionStorage): preserve
+			// our last known disk size so writeTextSync's CAS check rejects concurrent
+			// appends instead of silently overwriting durable turns.
+			return this.#expectedDiskSize;
+		}
+		let observedSize: number | null;
+		if (sourceSnapshot !== undefined) {
+			observedSize = sourceSnapshot?.size ?? null;
+		} else if (this.#storage.existsStateSync(this.#sessionFile) === "absent") {
+			observedSize = null;
+		} else {
+			try {
+				observedSize = this.#storage.statSync(this.#sessionFile).size;
+			} catch {
+				if (repairingFailedFork || fileStorage) throw new Error("Cannot verify current session journal");
+				return this.#expectedDiskSize;
+			}
+		}
+		let text: string | undefined;
 		try {
 			if (repairingFailedFork) {
 				if (!this.#storage.readTextSyncStrict) throw new Error("Cannot verify current session journal");
@@ -1269,17 +1320,22 @@ export class SessionManager {
 			}
 		} catch {
 			if (repairingFailedFork || fileStorage) throw new Error("Cannot verify current session journal");
-			return;
+			return this.#expectedDiskSize;
 		}
 		if (text === undefined) {
 			if (repairingFailedFork) throw new Error("Cannot verify current session journal");
-			return;
+			this.#expectedDiskSize = null;
+			return null;
 		}
 		this.#adoptForeignLines(
 			text,
 			repairingFailedFork,
-			fileStorage && !repairingFailedFork ? () => fileStorage.readTextSyncStrict(this.#sessionFile!) === text : undefined,
+			fileStorage && !repairingFailedFork
+				? () => fileStorage.readTextSyncStrict(this.#sessionFile!) === text
+				: undefined,
 		);
+		this.#expectedDiskSize = observedSize;
+		return observedSize;
 	}
 
 	#assertCanPublishReceiptLines(): void {
@@ -1573,10 +1629,10 @@ export class SessionManager {
 						throw new Error("Cannot verify original journal before synchronous failed-fork repair");
 					}
 				}
-				this.#refreshForeignLinesSync();
+				const expectedDiskSize = this.#refreshForeignLinesSync(sourceSnapshot);
 				const refreshed = fileStorage?.snapshotJournal(sessionFile);
 				if (sourceSnapshot?.identity !== refreshed?.identity || sourceSnapshot?.size !== refreshed?.size) {
-					throw new Error("Session journal changed during synchronous refresh");
+					throw new SessionWriteConflictError(sessionFile, sourceSnapshot?.size ?? null, refreshed?.size ?? null);
 				}
 				const sourceUnchanged = (sourcePath = sessionFile): boolean => {
 					if (!originalState) return true;
@@ -1604,6 +1660,7 @@ export class SessionManager {
 				this.#firstUpdatedEntry = Number.POSITIVE_INFINITY;
 				this.#storage.writeTextSync(sessionFile, body, {
 					sourceSnapshot,
+					expectedDiskSize,
 					commitGuard: repairingFailedFork ? sourceUnchanged : undefined,
 				});
 				this.#notePublishedFile();
@@ -1738,7 +1795,7 @@ export class SessionManager {
 							return false;
 						}
 					};
-					const sourceSnapshot = await this.#refreshForeignLines(repairingFailedFork);
+					const refresh = await this.#refreshForeignLines(repairingFailedFork);
 					if (repairingFailedFork && !sourceUnchanged()) {
 						throw new Error("Original journal changed during failed-fork repair");
 					}
@@ -1754,7 +1811,7 @@ export class SessionManager {
 							sessionFile,
 							epoch,
 							updatedFrom,
-							sourceSnapshot,
+							refresh,
 							repairingFailedFork
 								? (sourcePath?: string) => {
 										const unchanged = sourceUnchanged(sourcePath);
@@ -1929,10 +1986,13 @@ export class SessionManager {
 	 * queue in call order, so the line starts where the file ended when `append` was called.
 	 */
 	#notePublishedAppend(entry: SessionEntry, line: string): void {
+		const length = Buffer.byteLength(line, "utf-8");
+		if (this.#expectedDiskSize !== null) {
+			this.#expectedDiskSize += length;
+		}
 		const state = this.#publishedFileState;
 		if (state === null) return;
 		const offset = state.size;
-		const length = Buffer.byteLength(line, "utf-8");
 		state.lines?.appended.push(entry);
 		state.lines?.entryOffsets.push(offset);
 		state.ownedIds?.add(entry.id);
@@ -1988,6 +2048,7 @@ export class SessionManager {
 			lines: this.#lastBodyLines,
 			ownedIds: this.#lastBodyOwnedIds,
 		};
+		this.#expectedDiskSize = this.#lastBodyBytes;
 		// The old file has now been durably republished without our cancelled
 		// lifecycle marker; later genuine foreign entries still remain intact.
 		this.#abortedForkLifecycleLinesByFile.delete(this.#sessionFile);
@@ -2304,7 +2365,10 @@ export class SessionManager {
 	 * Count exact copies of a verified receipt once. If decoding was lossy, the decoded
 	 * text is not evidence of equality and must never be published back to disk.
 	 */
-	#adoptSubagentLaunchGrants({ receiptLines: lines, invalidReceiptEncoding }: LoadedSessionFile, rootSessionId: string): void {
+	#adoptSubagentLaunchGrants(
+		{ receiptLines: lines, invalidReceiptEncoding }: LoadedSessionFile,
+		rootSessionId: string,
+	): void {
 		const grants: SubagentLaunchGrant[] = [];
 		const verifiedLines = new Set<string>();
 		let problem = invalidReceiptEncoding ? "a receipt has invalid encoding" : undefined;
@@ -2534,6 +2598,7 @@ export class SessionManager {
 			invalidReceiptEncoding: this.#invalidReceiptEncoding,
 			grants: this.#grants.slice(),
 			grantsAmbiguous: this.#grantsAmbiguous,
+			expectedDiskSize: this.#expectedDiskSize,
 			publishedFileState: this.#publishedFileState
 				? {
 						size: this.#publishedFileState.size,
@@ -2591,6 +2656,11 @@ export class SessionManager {
 					}
 				: null;
 		}
+		if (snapshot.expectedDiskSize !== undefined) {
+			this.#expectedDiskSize = snapshot.expectedDiskSize;
+		} else if (snapshot.publishedFileState) {
+			this.#expectedDiskSize = snapshot.publishedFileState.size;
+		}
 		this.#nextSequence = snapshot.nextSequence;
 		this.#lifecycleStarted = snapshot.lifecycleStarted;
 		this.#lifecycleEnded = snapshot.lifecycleEnded;
@@ -2633,6 +2703,12 @@ export class SessionManager {
 	 */
 	async #switchToLoadedFile(resolvedSessionFile: string, loaded: LoadedSessionFile): Promise<void> {
 		const { entries: fileEntries, layout, cold, endsMidLine } = loaded;
+		const sourceSize =
+			loaded.sourceSize !== undefined
+				? loaded.sourceSize
+				: this.#storage.existsSync(resolvedSessionFile)
+					? this.#storage.statSync(resolvedSessionFile).size
+					: null;
 		const titleSlot = await readTitleSlotFromFile(resolvedSessionFile, this.#storage);
 		let migrated = false;
 		let header: SessionHeader | undefined;
@@ -2669,6 +2745,7 @@ export class SessionManager {
 			// Explicit but empty/missing path (e.g. --session flag): start fresh but
 			// keep the requested path and materialize the header immediately.
 			this.#resetToNewSession(undefined, resolvedSessionFile);
+			this.#expectedDiskSize = sourceSize;
 			this.#startLifecycle("created");
 			this.#forceFileCreation = true;
 			await this.#rewriteAtomically();
@@ -2686,6 +2763,7 @@ export class SessionManager {
 
 		if (cold !== undefined) this.#cold = cold.payloads;
 		this.#applyEntries(header, fileEntries.slice(1) as SessionEntry[], cold?.usage);
+		this.#expectedDiskSize = sourceSize;
 		this.#adoptSubagentLaunchGrants(loaded, header.id);
 		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
 		this.#hasTitleSlot = titleSlot !== undefined;
@@ -3535,6 +3613,7 @@ export class SessionManager {
 		const previousForceFileCreation = this.#forceFileCreation;
 		const previousFileIsCurrent = this.#fileIsCurrent;
 		const previousRewriteRequired = this.#rewriteRequired;
+		const previousExpectedDiskSize = this.#expectedDiskSize;
 		const previousDiskFailure = this.#diskFailure;
 		const previousDiskFailureLogged = this.#diskFailureLogged;
 		let oldSessionFile: string | undefined;
@@ -3591,6 +3670,7 @@ export class SessionManager {
 			this.#forceFileCreation = previousForceFileCreation;
 			this.#fileIsCurrent = previousFileIsCurrent;
 			this.#rewriteRequired = previousRewriteRequired;
+			this.#expectedDiskSize = previousExpectedDiskSize;
 			this.#diskFailure = previousDiskFailure;
 			this.#diskFailureLogged = previousDiskFailureLogged;
 			this.#diskTail = Promise.resolve();
@@ -3803,6 +3883,12 @@ export class SessionManager {
 		if (this.#index.leafId() !== capturedLeafId) return [];
 		if (loaded.cold !== undefined) this.#cold = loaded.cold.payloads;
 		this.#applyEntries(header, entries, loaded.cold?.usage);
+		this.#expectedDiskSize =
+			loaded.sourceSize !== undefined
+				? loaded.sourceSize
+				: this.#storage.existsSync(resolvedSessionFile)
+					? this.#storage.statSync(resolvedSessionFile).size
+					: null;
 		this.#adoptSubagentLaunchGrants(loaded, header.id);
 		this.#lifecycleStarted = lifecycleStarted;
 		this.#lifecycleEnded = lifecycleEnded;
@@ -3916,6 +4002,8 @@ export class SessionManager {
 			this.#forceFileCreation = false;
 			this.#hasTitleSlot = false;
 			this.#draftOnlySessionCleanupArmed = false;
+			this.#publishedFileState = null;
+			this.#expectedDiskSize = null;
 		} catch (err) {
 			if (!isEnoent(err)) {
 				logger.warn("Failed to drop empty session on close", { sessionFile, error: String(err) });
@@ -4066,6 +4154,7 @@ export class SessionManager {
 		const previousForceFileCreation = this.#forceFileCreation;
 		const previousFileIsCurrent = this.#fileIsCurrent;
 		const previousRewriteRequired = this.#rewriteRequired;
+		const previousExpectedDiskSize = this.#expectedDiskSize;
 		const previousDiskFailure = this.#diskFailure;
 		const previousDiskFailureLogged = this.#diskFailureLogged;
 		this.#cwd = resolvedCwd;
@@ -4088,6 +4177,7 @@ export class SessionManager {
 			this.#forceFileCreation = previousForceFileCreation;
 			this.#fileIsCurrent = previousFileIsCurrent;
 			this.#rewriteRequired = previousRewriteRequired;
+			this.#expectedDiskSize = previousExpectedDiskSize;
 			this.#diskFailure = previousDiskFailure;
 			this.#diskFailureLogged = previousDiskFailureLogged;
 			throw error;
@@ -4513,8 +4603,10 @@ export class SessionManager {
 					appendAttempted = true;
 					for (const line of appendedLines) {
 						await writer.append(line);
+						const lineBytes = Buffer.byteLength(line, "utf8");
 						if (entryCount > 0) published.firstNonHeadReceiptOffset ??= published.size;
-						published.size += Buffer.byteLength(line, "utf8");
+						published.size += lineBytes;
+						if (this.#expectedDiskSize !== null) this.#expectedDiskSize += lineBytes;
 					}
 					// Drain entries that arrive during sync under the same journal lock.
 					do {
