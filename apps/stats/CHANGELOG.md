@@ -6,6 +6,10 @@
 
 - Stats sync skips unrelated history when reading new session entries and uses less memory during full imports.
 
+### Fixed
+
+- `closeDb()` now forces immediate SQLite handle teardown so Windows releases `stats.db-wal`/`-shm` locks before test cleanup removes the temp directory (Refs #1450).
+
 ## [1.12.5] - 2026-12-03
 
 ### Fixed

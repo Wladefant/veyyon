@@ -794,7 +794,10 @@ export function getMessageCount(): number {
  */
 export function closeDb(): void {
 	if (db) {
-		db.close();
+		// Force immediate teardown instead of deferring handle release until
+		// prepared statements are GC'd; otherwise Windows keeps stats.db-wal/-shm
+		// locked after closeDb() and immediate directory removal fails with EBUSY.
+		db.close(true);
 		db = null;
 	}
 }

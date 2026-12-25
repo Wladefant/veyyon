@@ -31,6 +31,29 @@ export interface StatsTestIsolation {
 	current(): TempDir | null;
 }
 
+function isRetryableWindowsRemoveError(error: unknown): boolean {
+	return (
+		process.platform === "win32" &&
+		typeof error === "object" &&
+		error !== null &&
+		"code" in error &&
+		(error.code === "EBUSY" || error.code === "EPERM")
+	);
+}
+
+function removeTempDirAfterClose(tempDir: TempDir): void {
+	try {
+		tempDir.removeSync();
+	} catch (error) {
+		if (!isRetryableWindowsRemoveError(error)) throw error;
+		// A test that opened its own `new Database(getStatsDbPath())` may still
+		// hold a deferred SQLite handle until GC runs. `removeSync()` retries
+		// with `sleepSync()`, which blocks GC, so collect once before retrying.
+		Bun.gc(true);
+		tempDir.removeSync();
+	}
+}
+
 export function installStatsTestIsolation(prefix: string): StatsTestIsolation {
 	const originalConfigDirs: Record<string, string | undefined> = {};
 	let dirOverrides: DirOverridesSnapshot | undefined;
@@ -75,8 +98,9 @@ export function installStatsTestIsolation(prefix: string): StatsTestIsolation {
 		// resolver FROM the environment.
 		if (dirOverrides) restoreDirOverrides(dirOverrides);
 		dirOverrides = undefined;
-		tempDir?.removeSync();
+		const dirToRemove = tempDir;
 		tempDir = null;
+		if (dirToRemove) removeTempDirAfterClose(dirToRemove);
 	});
 
 	return {
