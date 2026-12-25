@@ -27,6 +27,8 @@ export interface SpawnCall {
 	signal?: AbortSignal;
 	onUpdate?: AgentToolUpdateCallback<TaskToolDetails>;
 	grantRootSessionId?: string;
+	/** Whether plan mode was active when Gate A admitted this call, latched before async scheduling. */
+	admittedInPlanMode?: boolean;
 }
 
 /** A spawn of the call with the agent it resolved to. */
@@ -498,9 +500,9 @@ export class SpawnScheduler {
 	async runInline(call: SpawnCall, items: TaskItem[]): Promise<AgentToolResult<TaskToolDetails>> {
 		if (items.length === 1) {
 			const params = spawnParamsFor(call.params, items[0], call.defaultAgent);
-			const { toolCallId, signal, onUpdate, grantRootSessionId } = call;
+			const { toolCallId, signal, onUpdate, grantRootSessionId, admittedInPlanMode } = call;
 			return this.#runAdmitted(
-				{ toolCallId, params, signal, onUpdate, grantRootSessionId, index: 0, detached: false },
+				{ toolCallId, params, signal, onUpdate, grantRootSessionId, admittedInPlanMode, index: 0, detached: false },
 				observeInlineQueue(call, 1),
 			);
 		}
@@ -677,6 +679,7 @@ export class SpawnScheduler {
 					{
 						toolCallId: call.toolCallId,
 						grantRootSessionId: call.grantRootSessionId,
+						admittedInPlanMode: call.admittedInPlanMode,
 						params: spawnParamsFor(call.params, spawn.item, call.defaultAgent),
 						signal: workerSignal,
 						onUpdate: onItemProgress
@@ -831,6 +834,7 @@ export class SpawnScheduler {
 					const result = await runSpawn(this.#session, this.#parentApprovalBypassed, {
 						toolCallId: call.toolCallId,
 						grantRootSessionId: call.grantRootSessionId,
+						admittedInPlanMode: call.admittedInPlanMode,
 						params,
 						signal,
 						preAllocatedId: agentId,

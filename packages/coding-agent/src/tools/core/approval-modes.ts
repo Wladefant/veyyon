@@ -86,6 +86,20 @@ export const AUTONOMY_LABEL: Record<AutonomyLevel, string> = {
 	yolo: "Yolo",
 };
 
+/**
+ * Concise description for each rung, shared by `tools.approvalMode` settings UI
+ * options, ACP `approval_mode` config options, and other surfaces that explain
+ * what a rung allows and stops for.
+ */
+export const AUTONOMY_DESCRIPTION: Record<AutonomyLevel, string> = {
+	plan: "Read-only planning: reads run, writes ask only inside an active plan-mode session, execution is blocked.",
+	ask: "Every tool call prompts for approval, reads included.",
+	"ask-command":
+		"Reads and workspace edits run unasked; anything that executes (bash, eval, browser, task, ssh) asks.",
+	auto: "Every tier runs unasked, with the guards on: per-tool policies, the working-directory boundary, credential use, and a tool's own critical calls still ask.",
+	yolo: "No prompts. Only blatantly destructive commands (rm -rf / and its expansions) and an explicit deny policy still stop a call.",
+};
+
 const APPROVAL_MODE_SET: ReadonlySet<string> = new Set(APPROVAL_MODE_VALUES);
 
 /** True when `mode` is one of the accepted approval-mode strings (not a typo). */

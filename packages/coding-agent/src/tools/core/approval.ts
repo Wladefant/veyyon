@@ -7,6 +7,7 @@
  * - format the generic approval prompt body.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { AgentTool, ToolApprovalDecision, ToolTier } from "@veyyon/agent-core";
 import { truncate } from "@veyyon/utils/format";
 import { isRecord } from "@veyyon/utils/type-guards";
@@ -118,7 +119,7 @@ const DEFAULT_PROMPT_TRUNCATE_CHARS = 2000;
  * is safe to guess. The value is named loudly at startup by
  * {@link validateApprovalPolicySettings}, so this is a fail-closed default, not a silent one.
  */
-function normalizePolicy(value: unknown): ApprovalPolicy | undefined {
+export function normalizeApprovalPolicy(value: unknown): ApprovalPolicy | undefined {
 	if (value === undefined) return undefined;
 	if (typeof value === "string") {
 		const lowered = value.trim().toLowerCase();
@@ -262,7 +263,7 @@ function resolveApprovalInner(
 ): ResolvedApproval {
 	const level = normalizeApprovalMode(mode);
 	const decision = getToolDecision(tool, args);
-	const userPolicy = Object.hasOwn(userConfig, tool.name) ? normalizePolicy(userConfig[tool.name]) : undefined;
+	const userPolicy = Object.hasOwn(userConfig, tool.name) ? normalizeApprovalPolicy(userConfig[tool.name]) : undefined;
 	if (decision.deny) {
 		return {
 			policy: "deny",
@@ -470,4 +471,25 @@ function approvalDetailLines(tool: ApprovalSubject, args: unknown): string[] {
 	if (typeof details === "string") return details.length > 0 ? [details] : [];
 	if (Array.isArray(details)) return details.filter(detail => detail.length > 0);
 	return [];
+}
+
+/**
+ * Async-scoped Gate A plan-mode admission flag.
+ *
+ * `ExtensionToolWrapper.execute` evaluates Gate A before awaiting interactive approval and
+ * `vetToolCall` extension hooks. If plan mode exits during those awaits, the tool's `execute`
+ * still needs to see the Gate A admission snapshot so it preserves plan-mode restrictions
+ * (for example, `TaskTool` keeping spawned children read-only).
+ *
+ * Using `AsyncLocalStorage` scopes the snapshot to each invocation's async context so concurrent
+ * sessions or overlapping calls sharing the same `toolCallId` cannot leak admission state.
+ */
+const planModeAdmissionStorage = new AsyncLocalStorage<boolean>();
+
+export function withPlanModeAdmission<T>(admitted: boolean, fn: () => T): T {
+	return planModeAdmissionStorage.run(admitted, fn);
+}
+
+export function wasAdmittedInPlanMode(): boolean {
+	return planModeAdmissionStorage.getStore() === true;
 }

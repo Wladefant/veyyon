@@ -99,6 +99,12 @@ import {
 } from "../../thinking";
 import { type ResolveParams, runResolveInvocation } from "../../tools/agent/resolve";
 import { getLatestTodoPhasesSnapshotFromEntries, type TodoPhase } from "../../tools/agent/todo";
+import {
+	AUTONOMY_DESCRIPTION,
+	AUTONOMY_LABEL,
+	type AutonomyLevel,
+	normalizeApprovalMode,
+} from "../../tools/core/approval-modes";
 import { ToolError } from "../../tools/core/tool-errors";
 import { canonicalizeMessage } from "../../utils/thinking-display";
 import { createAcpClientBridge } from "./acp-client-bridge";
@@ -116,7 +122,11 @@ const ACP_PLAN_MODE_ID = "plan";
 const APPROVE_OPTION = "Approve and execute";
 const REFINE_OPTION = "Refine plan";
 const MODE_CONFIG_ID = "mode";
+const APPROVAL_MODE_CONFIG_ID = "approval_mode";
 const MODEL_CONFIG_ID = "model";
+type AcpApprovalMode = Exclude<AutonomyLevel, "plan">;
+const ACP_APPROVAL_MODES: readonly AcpApprovalMode[] = ["ask", "ask-command", "auto", "yolo"];
+const ACP_APPROVAL_MODE_SET: ReadonlySet<string> = new Set(ACP_APPROVAL_MODES);
 const ACP_MODEL_PROVIDER_PRIORITY: Readonly<Record<string, number>> = {
 	"openai-codex": 0,
 	anthropic: 1,
@@ -672,28 +682,36 @@ export class AcpAgent implements Agent {
 
 	async setSessionConfigOption(params: SetSessionConfigOptionRequest): Promise<SetSessionConfigOptionResponse> {
 		const record = this.#getSessionRecord(params.sessionId);
-		if (typeof params.value === "boolean") {
-			throw new Error(`Unsupported boolean ACP config option: ${params.configId}`);
+		const configId = params.configId;
+		const value: unknown = params.value;
+		if (typeof value === "boolean") {
+			throw new Error(`Unsupported boolean ACP config option: ${configId}`);
+		}
+		if (typeof value !== "string") {
+			throw new Error(`Invalid ACP config option value for ${configId}: expected string`);
 		}
 
-		switch (params.configId) {
+		switch (configId) {
 			case MODE_CONFIG_ID:
-				this.#applyModeChange(record.session, params.value);
+				this.#applyModeChange(record.session, value);
+				break;
+			case APPROVAL_MODE_CONFIG_ID:
+				setApprovalModeById(record.session, value);
 				break;
 			case MODEL_CONFIG_ID:
-				await this.#setModelById(record.session, params.value);
+				await this.#setModelById(record.session, value);
 				break;
 			case THINKING_CONFIG_ID:
-				setThinkingLevelById(record.session, params.value);
+				setThinkingLevelById(record.session, value);
 				break;
 			default:
-				throw new Error(`Unknown ACP config option: ${params.configId}`);
+				throw new Error(`Unknown ACP config option: ${configId}`);
 		}
 
 		// When mode is changed via the generic config-option API, mirror the
 		// `current_mode_update` notification that `setSessionMode` emits so
 		// ACP clients tracking session-mode state see a consistent transition.
-		if (params.configId === MODE_CONFIG_ID) {
+		if (configId === MODE_CONFIG_ID) {
 			await this.#connection.sessionUpdate({
 				sessionId: record.session.sessionId,
 				update: this.#buildCurrentModeUpdate(record.session),
@@ -703,8 +721,7 @@ export class AcpAgent implements Agent {
 		// For `thinking` the lifetime subscription pushes post-bootstrap; only
 		// push here when it's not yet installed so pre-bootstrap callers still
 		// see the change without a post-bootstrap duplicate.
-		const thinkingHandledBySubscription =
-			params.configId === THINKING_CONFIG_ID && record.lifetimeUnsubscribe !== undefined;
+		const thinkingHandledBySubscription = configId === THINKING_CONFIG_ID && record.lifetimeUnsubscribe !== undefined;
 		if (!thinkingHandledBySubscription) {
 			await this.#pushConfigOptionUpdate(record);
 		}
@@ -1445,6 +1462,14 @@ export class AcpAgent implements Agent {
 				type: "select",
 				currentValue: currentModeId,
 				options: modeOptions,
+			},
+			{
+				id: APPROVAL_MODE_CONFIG_ID,
+				name: "Approval mode",
+				description: "Controls when tool calls require approval for this session",
+				type: "select",
+				currentValue: getCurrentApprovalModeValue(session),
+				options: buildApprovalModeOptions(),
 			},
 		];
 
@@ -2497,6 +2522,40 @@ function convertPromptBlocks(blocks: PromptRequest["prompt"]): { text: string; i
 		text: textParts.join("\n\n").trim(),
 		images,
 	};
+}
+
+function buildApprovalModeOptions(): Array<{ value: AcpApprovalMode; name: string; description: string }> {
+	return ACP_APPROVAL_MODES.map(value => ({
+		value,
+		name: AUTONOMY_LABEL[value],
+		description: AUTONOMY_DESCRIPTION[value],
+	}));
+}
+
+function getCurrentApprovalModeValue(session: AgentSession): AcpApprovalMode {
+	if (session.isApprovalBypassed?.()) {
+		return "yolo";
+	}
+	const effective = session.effectiveApprovalMode?.();
+	if (effective !== undefined && normalizeApprovalMode(effective) === "yolo") {
+		return "yolo";
+	}
+	const configured = normalizeApprovalMode(session.settings.get("tools.approvalMode"));
+	return configured === "plan" ? "ask" : configured;
+}
+
+function isAcpApprovalMode(value: unknown): value is AcpApprovalMode {
+	return typeof value === "string" && ACP_APPROVAL_MODE_SET.has(value);
+}
+
+function setApprovalModeById(session: AgentSession, value: string): void {
+	if (!isAcpApprovalMode(value)) {
+		throw new Error(`Unsupported ACP approval_mode: ${value}. Expected one of: ${ACP_APPROVAL_MODES.join(", ")}`);
+	}
+	if (value !== "yolo") {
+		session.setApprovalBypass?.(false);
+	}
+	session.settings.override("tools.approvalMode", value);
 }
 
 function buildThinkingOptions(session: AgentSession): Array<{ value: string; name: string; description?: string }> {

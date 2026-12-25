@@ -15,15 +15,15 @@
  */
 
 import path from "node:path";
-import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "@veyyon/agent-core";
+import type { AgentTool, AgentToolResult, AgentToolUpdateCallback, ToolTier } from "@veyyon/agent-core";
 import type { ToolSchema } from "@veyyon/ai/utils/schema/tool-schema";
 import { isSubagentRepoGrants } from "@veyyon/kernel/session/session-launch-grants";
-import { $env, prompt } from "@veyyon/utils";
+import { $env, isRecord, prompt } from "@veyyon/utils";
 import type { ToolSession } from "..";
 import { toolsPrompts } from "../prompts/tools/rows";
 import type { Theme } from "../theme/theme";
 import { isIrcEnabled } from "../tools/agent/irc-enabled";
-import { truncateForPrompt } from "../tools/core/approval";
+import { truncateForPrompt, wasAdmittedInPlanMode } from "../tools/core/approval";
 import {
 	agentsEnabled,
 	type EnabledAgentCatalog,
@@ -361,6 +361,17 @@ function discoverAgentsForCreate(cwd: string): Promise<DiscoveryResult> {
 	return pending;
 }
 
+function itemRequestsMutatingSpawn(item: unknown): boolean {
+	if (!isRecord(item)) return false;
+	return item.isolated === true || item.grants !== undefined || item.ownershipLease !== undefined;
+}
+
+function requestsMutatingSpawn(args: unknown): boolean {
+	if (!isRecord(args)) return false;
+	if (itemRequestsMutatingSpawn(args)) return true;
+	return Array.isArray(args.tasks) && args.tasks.some(itemRequestsMutatingSpawn);
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Tool Class
 // ═══════════════════════════════════════════════════════════════════════════
@@ -374,10 +385,21 @@ function discoverAgentsForCreate(cwd: string): Promise<DiscoveryResult> {
  */
 export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetails, Theme>, EnabledAgentSource {
 	readonly name = "task";
-	// A delegated agent runs its own tool loop, so the parent cannot bound what
-	// this call touches. A refusal the parent is under must fence the delegation
-	// too, or the refused work simply moves one level down.
-	readonly approval = "exec" as const;
+	// Normally a delegated agent runs its own tool loop, so the parent cannot
+	// bound what this call touches and a refusal the parent is under must fence
+	// the delegation too. While plan mode is active, however, `spawn-run.ts`
+	// strips every child to read-only planning tools (`planModeAgent`) and
+	// disables nested spawns, and `plan-mode-runtime.ts` / `plan-mode/active.md`
+	// advertise `task` delegation for research. Classify non-mutating plan-mode
+	// spawns as `"read"` so Gate A admits them under the active `plan` cap while
+	// keeping explicit `tools.approval.task: "deny"` and mutating spawn options
+	// (`isolated`, `grants`, `ownershipLease`) enforced.
+	readonly approval = (args: unknown): ToolTier => {
+		if (this.session.getPlanModeState?.()?.enabled === true && !requestsMutatingSpawn(args)) {
+			return "read";
+		}
+		return "exec";
+	};
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const params = args as Partial<TaskParams>;
 		const lines: string[] = [];
@@ -492,6 +514,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		const params = rawParams as TaskParams;
 		const grantRootSessionId = this.session.getSessionId?.() ?? undefined;
+		// Latch plan mode from Gate A's admission snapshot (or live state for direct calls) so
+		// exiting plan mode during `vetToolCall` or while queued cannot drop read-only restrictions.
+		const admittedInPlanMode = wasAdmittedInPlanMode() || this.session.getPlanModeState?.()?.enabled === true;
 		const batchEnabled = this.#isBatchEnabled();
 		const validationError = validateShapeParams(batchEnabled, params) ?? validateSpawnParams(params, batchEnabled);
 		if (validationError) {
@@ -552,6 +577,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			signal,
 			onUpdate,
 			grantRootSessionId,
+			admittedInPlanMode,
 		};
 		if (!manager || detachable.length === 0) {
 			// Synchronous execution was explicitly selected, or every item's

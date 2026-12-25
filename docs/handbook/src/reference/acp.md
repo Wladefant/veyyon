@@ -183,11 +183,12 @@ The session's MCP servers, approval mode and settings come from the active profi
 
 ### Config options
 
-`session/set_config_option` accepts three string-valued options; a boolean value fails.
+`session/set_config_option` accepts four string-valued options; a boolean or non-string value fails.
 
 | `configId` | Value |
 | --- | --- |
 | `mode` | A mode id from the table above. |
+| `approval_mode` | `ask`, `ask-command`, `auto`, or `yolo`. Applies a session-scoped runtime override to `tools.approvalMode` without persisting to disk. |
 | `model` | `provider/model`, chosen from the models the session lists. |
 | `thinking` | A thinking level the current model accepts, or `off`. |
 

@@ -1224,7 +1224,7 @@ class SessionStartup {
 
 	/**
 	 * The session state every tool execution context is built from, read per build so a mid-session
-	 * `/yolo` toggle applies to the next tool call.
+	 * `/yolo` or plan-mode toggle applies to the next tool call.
 	 */
 	#toolExecutionContext(): CustomToolContext {
 		const session = this.#session;
@@ -1246,6 +1246,7 @@ class SessionStartup {
 				currentProducerSecretOwner()?.redact(text) ?? this.#secretRuntime.obfuscateText(text),
 			localProtocolOptions: this.#localProtocolOptions,
 			autoApprove: this.#options.autoApprove ?? false,
+			planModeActive: session.getPlanModeState()?.enabled === true,
 			bypassAllApprovals: session.isApprovalBypassed(),
 			sessionApprovals: session.sessionToolApprovals(),
 		};
