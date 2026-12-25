@@ -36,9 +36,9 @@ import { ProviderHttpError } from "./error";
 import { isAuthRetryableError } from "./error/auth-classify";
 import { AUTHENTICATED_API_KEY_SENTINEL } from "./provider-env-keys";
 import { resolveProviderInFlightLimit } from "./provider-inflight-limits";
-import { OUTPUT_FALLBACK_BUFFER } from "./providers/anthropic";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
 import type { AnthropicOptions } from "./providers/anthropic";
+import { OUTPUT_FALLBACK_BUFFER } from "./providers/anthropic";
 import { mapAnthropicToolChoice } from "./providers/anthropic-tool-choice";
 import type { CursorOptions } from "./providers/cursor";
 import type { DevinOptions } from "./providers/devin";
@@ -1624,7 +1624,9 @@ function sharedStreamOptions(
 		topK: options.topK,
 		minP: options.minP,
 		presencePenalty: options.presencePenalty,
+		frequencyPenalty: options.frequencyPenalty,
 		repetitionPenalty: options.repetitionPenalty,
+		stopSequences: options.stopSequences,
 		maxTokens: options.maxTokens ?? model.maxTokens ?? undefined,
 		signal: options.signal,
 		apiKey: apiKey ?? (typeof options.apiKey === "string" ? options.apiKey : undefined),
