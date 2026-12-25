@@ -3,15 +3,15 @@
  * rules for "the same call" are not the obvious ones.
  *
  * WHY THIS FILE EXISTS. The guard (`ai/utils/tool-call-loop-guard.ts`) hashes the
- * one tool call of a turn and counts consecutive matches, and the session turns a
+ * canonical tool calls of a turn and counts consecutive matches, and the session turns a
  * threshold hit into a hidden redirect turn the next request carries. Every part
  * of that has a quiet edge:
  *
  *   - the intent field is excluded from the hash, so a model that only rewrites
  *     its own explanation is still repeating itself;
- *   - a turn with TWO calls is not a repetition of anything and resets the run,
- *     which means a looping model that pairs its call with a second one is
- *     invisible to the guard by construction;
+ *   - a repeated turn with TWO identical calls is also a repetition, so a
+ *     looping model that pairs its call with a second one cannot bypass the
+ *     guard;
  *   - the redirect fires when the count EQUALS the threshold, so it is one
  *     redirect per uninterrupted run rather than one per turn after the
  *     threshold, and a different call in between starts a new run that can fire
@@ -39,7 +39,7 @@
  *   - firing on every count at or past the threshold (`<` for `!==`): both
  *     threshold rows red on a second and third redirect.
  *   - the intent field left in the hash: only the intent row reds.
- *   - a multi-call turn counted as a repetition: only the two-calls row reds.
+ *   - a multi-call turn dropped from batch hashing: only the two-calls row reds.
  *   - the exempt list ignored: only the exempt row reds.
  *   - the enabled setting ignored: only the off row reds.
  *   - the threshold hardcoded to its default of five: the threshold-3 row reds
@@ -196,14 +196,14 @@ it("starts a new run after a different call, so a second loop is steered again",
 	expect(redirects(sim.session.messages).length).toBe(2);
 });
 
-it("never counts a turn that made two calls", async () => {
+it("redirects once for repeated identical two-call batches", async () => {
 	sim = await createSimulation({
 		settings: { "model.toolCallLoopGuard.threshold": 3 },
 		tools: [loopTool(), loopTool("other")],
 		script: turn => {
 			if (turn.call <= 6) {
-				// Byte-identical pairs, six turns running. The guard only hashes a
-				// turn that made exactly one call, so this run never counts.
+				// Byte-identical pairs, six turns running. The guard hashes the
+				// canonical batch and redirects once on the threshold turn.
 				turn.toolCall("work", { path: "same.ts" }, `call-${turn.call}-a`);
 				turn.toolCall("other", { path: "same.ts" }, `call-${turn.call}-b`);
 				turn.finish();
@@ -216,7 +216,13 @@ it("never counts a turn that made two calls", async () => {
 
 	await sim.session.prompt("go");
 
-	expect(redirects(sim.session.messages)).toEqual([]);
+	expect(redirects(sim.session.messages)).toHaveLength(1);
+	expect(
+		(redirects(sim.session.messages)[0] as { details?: { toolName?: string; count?: number } }).details,
+	).toMatchObject({
+		toolName: "work",
+		count: 3,
+	});
 });
 
 it("never counts an exempt tool", async () => {

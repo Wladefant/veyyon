@@ -70,18 +70,7 @@ function summarizeToolResult(toolResults: readonly ToolResultMessage[], toolCall
 	return summarizeText(textParts.join("\n"), RESULT_SUMMARY_LIMIT);
 }
 
-/** The message's only tool call, or undefined when it made none or several. */
-function soleToolCall(message: AssistantMessage): ToolCall | undefined {
-	let found: ToolCall | undefined;
-	for (const part of message.content) {
-		if (part.type !== "toolCall") continue;
-		if (found) return undefined;
-		found = part;
-	}
-	return found;
-}
-
-/** Detects consecutive identical assistant tool calls across model turns. */
+/** Detects consecutive identical assistant tool calls or tool-call batches across model turns. */
 export class ToolCallLoopGuard {
 	#threshold: number;
 	#exemptTools: ReadonlySet<string>;
@@ -95,15 +84,19 @@ export class ToolCallLoopGuard {
 
 	/** Records one completed turn and returns the threshold hit, if any. */
 	recordTurn(turn: ToolCallLoopTurn): RepeatedToolCallDetection | null {
-		const toolCall = soleToolCall(turn.message);
-		if (!toolCall || this.#exemptTools.has(toolCall.name)) {
+		const toolCalls = turn.message.content.filter((part): part is ToolCall => part.type === "toolCall");
+		const firstNonExemptIndex = toolCalls.findIndex(toolCall => !this.#exemptTools.has(toolCall.name));
+		if (firstNonExemptIndex === -1) {
 			this.#lastHash = undefined;
 			this.#count = 0;
 			return null;
 		}
 
-		const canonicalArgs = JSON.stringify(canonicalizeToolCallValue(toolCall.arguments));
-		const hash = `${toolCall.name}:${canonicalArgs}`;
+		const entries = toolCalls.map(toolCall => ({
+			toolCall,
+			canonicalArgs: JSON.stringify(canonicalizeToolCallValue(toolCall.arguments)),
+		}));
+		const hash = JSON.stringify(entries.map(entry => [entry.toolCall.name, entry.canonicalArgs]));
 		this.#count = hash === this.#lastHash ? this.#count + 1 : 1;
 		this.#lastHash = hash;
 
@@ -111,12 +104,14 @@ export class ToolCallLoopGuard {
 		// steering, and a steer repeated on every subsequent call is noise the
 		// model pays for on each request.
 		if (this.#count !== this.#threshold) return null;
+		const reportEntry = entries[firstNonExemptIndex];
+		if (!reportEntry) return null;
 		return {
 			kind: "repeated_tool_call",
-			toolName: toolCall.name,
+			toolName: reportEntry.toolCall.name,
 			count: this.#count,
-			resultSummary: summarizeToolResult(turn.toolResults, toolCall.id),
-			argumentsSummary: summarizeText(canonicalArgs, ARGUMENT_SUMMARY_LIMIT),
+			resultSummary: summarizeToolResult(turn.toolResults, reportEntry.toolCall.id),
+			argumentsSummary: summarizeText(reportEntry.canonicalArgs, ARGUMENT_SUMMARY_LIMIT),
 		};
 	}
 }
