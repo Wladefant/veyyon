@@ -62,6 +62,12 @@ export function readyPendingSummary(daemon: DaemonSnapshot, ready?: LaunchParams
 	for (const condition of daemon.readyPending ?? []) {
 		if (condition === "log") {
 			parts.push(ready?.log ? `log pattern /${ready.log}/ never matched` : "the log pattern never matched");
+		} else if (condition === "health") {
+			parts.push(
+				ready?.healthPath !== undefined && ready.port !== undefined
+					? `health check http://${ready.host ?? "127.0.0.1"}:${ready.port}${ready.healthPath} never returned 2xx`
+					: "the HTTP health check never returned 2xx",
+			);
 		} else {
 			parts.push(
 				ready?.port !== undefined

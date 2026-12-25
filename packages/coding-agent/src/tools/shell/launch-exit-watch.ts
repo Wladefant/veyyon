@@ -76,7 +76,12 @@ async function exitNotice(client: DaemonBrokerClient, daemon: DaemonSnapshot, si
 		lines.push(`Reason: ${daemon.exitReason}`);
 	}
 	if (daemon.ownershipUncertain) {
-		lines.push("Ownership: uncertain; its process tree was not proven gone, so a replacement needs its ready port free.");
+		lines.push(
+			"Ownership: uncertain; its process tree was not proven gone, so a replacement needs its ready port free.",
+		);
+	}
+	if (daemon.restartBudgetExhausted) {
+		lines.push("Restart budget: exhausted; automatic restarts stopped after consecutive failures.");
 	}
 	let output = "";
 	try {
@@ -182,7 +187,7 @@ export function watchLaunchedProcessExit(options: {
  * Captures matching watch identity and registers a pending gate. Returns a resume callback.
  */
 export function pauseLaunchExitWatch(
-	session: ToolSession,
+	_session: ToolSession,
 	projectDir: string,
 	name: string,
 	expected?: { expectedId?: string; expectedGeneration?: number },

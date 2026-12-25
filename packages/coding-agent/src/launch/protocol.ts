@@ -23,6 +23,9 @@ export const DAEMON_IDLE_GRACE_ENV = "VEYYON_DAEMON_IDLE_GRACE_MS";
 /** Optional environment key overriding exited daemon cleanup TTL. */
 export const DAEMON_CLEANUP_WAIT_ENV = "VEYYON_DAEMON_CLEANUP_WAIT_MS";
 
+/** Environment key carrying the broker-generated per-launch nonce for verified health-endpoint adoption. */
+export const DAEMON_NONCE_ENV = "VEYYON_DAEMON_NONCE";
+
 /** Default post-exit retention before an exited daemon is purged (15 minutes). */
 export const DEFAULT_CLEANUP_WAIT_MS = 15 * 60 * 1000;
 
@@ -33,11 +36,18 @@ export type DaemonState = (typeof DAEMON_STATES)[number];
 /** Restart behavior applied after an unexpected daemon exit. */
 export const DAEMON_RESTART_POLICIES = ["no", "on-failure", "always"] as const;
 export type DaemonRestartPolicy = (typeof DAEMON_RESTART_POLICIES)[number];
+/** Individual readiness conditions reported while a daemon is starting. */
+export type DaemonReadyCondition = "log" | "port" | "health";
+
 /** Readiness conditions; every configured condition must pass. */
 export interface DaemonReadySpec {
 	log?: string;
 	port?: number;
 	host?: string;
+	/** Local HTTP path (starting with `/`) that must return 2xx; requires `port`. */
+	healthPath?: string;
+	/** Bounded per-probe HTTP health timeout in milliseconds. */
+	healthTimeoutMs?: number;
 	timeoutMs: number;
 }
 
@@ -78,7 +88,11 @@ export interface DaemonSnapshot {
 	terminatedBy?: DaemonTerminationOwner;
 	readyMatch?: string;
 	/** Readiness conditions still unmet while `state` is `starting`; absent once ready or without a ready spec. */
-	readyPending?: ("log" | "port")[];
+	readyPending?: DaemonReadyCondition[];
+	/** Timestamp (ms) when a scheduled automatic restart will run while `state` is `restarting`. */
+	nextRestartAt?: number;
+	/** Set when automatic restarts reached the finite per-episode budget and stopped retrying. */
+	restartBudgetExhausted?: boolean;
 	/** Set when recovery could not prove the previous process tree gone. Such a record is `failed`, never restarted, and gates a replacement. */
 	ownershipUncertain?: boolean;
 	persist: boolean;
@@ -388,11 +402,13 @@ function terminationOwner(value: unknown): DaemonTerminationOwner {
 	throw new Error(`Unknown daemon termination owner: ${owner}`);
 }
 
-function readyPendingList(value: unknown): ("log" | "port")[] {
+function readyPendingList(value: unknown): DaemonReadyCondition[] {
 	if (!Array.isArray(value)) throw new Error("daemon.readyPending must be an array");
-	const result: ("log" | "port")[] = [];
+	const result: DaemonReadyCondition[] = [];
 	for (const item of value) {
-		if (item !== "log" && item !== "port") throw new Error(`Unknown readiness condition: ${String(item)}`);
+		if (item !== "log" && item !== "port" && item !== "health") {
+			throw new Error(`Unknown readiness condition: ${String(item)}`);
+		}
 		result.push(item);
 	}
 	return result;
@@ -403,9 +419,28 @@ function readySpec(value: unknown): DaemonReadySpec {
 	const log = optionalString(source.log, "ready.log");
 	const port = optionalNumber(source.port, "ready.port");
 	const host = optionalString(source.host, "ready.host");
+	const healthPath = optionalString(source.healthPath, "ready.healthPath");
+	const healthTimeoutMs = optionalNumber(source.healthTimeoutMs, "ready.healthTimeoutMs");
 	const timeoutMs = numberValue(source.timeoutMs, "ready.timeoutMs");
+	if (healthPath !== undefined) {
+		if (port === undefined) throw new Error("ready.healthPath requires ready.port");
+		if (!healthPath.startsWith("/") || healthPath.startsWith("//") || /[\s\u0000-\u001f\u007f]/.test(healthPath)) {
+			throw new Error("ready.healthPath must be a local path starting with '/' without whitespace");
+		}
+	}
+	if (healthTimeoutMs !== undefined) {
+		if (healthPath === undefined) throw new Error("ready.healthTimeoutMs requires ready.healthPath");
+		if (healthTimeoutMs <= 0) throw new Error("ready.healthTimeoutMs must be a positive finite number");
+	}
 	if (!log && port === undefined) throw new Error("ready requires log or port");
-	return { log, port, host, timeoutMs };
+	return {
+		log,
+		port,
+		host,
+		...(healthPath !== undefined ? { healthPath } : {}),
+		...(healthTimeoutMs !== undefined ? { healthTimeoutMs } : {}),
+		timeoutMs,
+	};
 }
 
 /** Decode and validate a daemon launch specification. */
@@ -433,6 +468,11 @@ export function parseDaemonSnapshot(value: unknown): DaemonSnapshot {
 	if (generation !== undefined && (!Number.isSafeInteger(generation) || generation <= 0)) {
 		throw new Error("daemon.generation must be a positive safe integer");
 	}
+	const nextRestartAt = optionalNumber(source.nextRestartAt, "daemon.nextRestartAt");
+	const restartBudgetExhausted =
+		source.restartBudgetExhausted === undefined
+			? undefined
+			: booleanValue(source.restartBudgetExhausted, "daemon.restartBudgetExhausted");
 	return {
 		name: stringValue(source.name, "daemon.name"),
 		id: stringValue(source.id, "daemon.id"),
@@ -452,6 +492,8 @@ export function parseDaemonSnapshot(value: unknown): DaemonSnapshot {
 		terminatedBy: source.terminatedBy === undefined ? undefined : terminationOwner(source.terminatedBy),
 		readyMatch: optionalString(source.readyMatch, "daemon.readyMatch"),
 		readyPending: source.readyPending === undefined ? undefined : readyPendingList(source.readyPending),
+		...(nextRestartAt !== undefined ? { nextRestartAt } : {}),
+		...(restartBudgetExhausted !== undefined ? { restartBudgetExhausted } : {}),
 		persist: booleanValue(source.persist, "daemon.persist"),
 		detached: source.detached === undefined ? false : booleanValue(source.detached, "daemon.detached"),
 		ownershipUncertain:
