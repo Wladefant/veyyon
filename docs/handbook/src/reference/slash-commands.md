@@ -167,9 +167,58 @@ act on a bare invocation: `/yolo`, `/fast`, and `/browser` flip a switch, `/goal
 | --- | --- |
 | `/login [provider\|url]` | OAuth / API key login |
 | `/logout [provider]` | Log out |
-| `/usage show\|reset` | Provider rate limits |
+| `/usage show\|reset` | Provider rate limits (see [Non-interactive reset-credit listing](#non-interactive-reset-credit-listing)) |
 | `/stats [<port>]` | Open the usage dashboard in a browser. The port is a plain integer and defaults to 3847; `veyyon stats` opens the same dashboard from a shell |
 | `/changelog` | Open the release notes on the web |
+
+### Non-interactive reset-credit listing
+
+To inspect saved rate-limit resets without opening the terminal UI or starting a model turn, run the
+bare `/usage reset` command in print mode with `--no-session`:
+
+```sh
+veyyon -p "/usage reset" --no-session
+```
+
+This read-only invocation queries OpenAI Codex and Anthropic accounts and consumes the input locally
+without prompting the model. Passing an account selector after `reset` (an email, account ID, or
+`active`, optionally prefixed with `openai-codex` or `anthropic`) attempts to **spend** a saved
+reset credit instead of listing; keep scheduled read-only checks strictly bare.
+
+For structured parsing, add `--mode json` to emit newline-delimited JSON (JSONL) on stdout:
+
+```sh
+veyyon -p "/usage reset" --no-session --mode json | jq -r 'select(.type == "command_output") | .text'
+```
+
+In `--mode json`, print mode may emit a session header line first (when the session manager has one)
+and emits the slash command result as a single `{ "type": "command_output", "text": "..." }` record.
+Text in `--mode json` passes through the provider payload redaction scrubber before it is written.
+Because the command is consumed locally, no `agent_end` event is emitted.
+
+Do not rely on exit code `0` alone in scripts or scheduled watchers: load failures, missing
+accounts, and per-account lookup errors are all reported inside `command_output` text while the
+command still returns consumed. Inspect `text` explicitly for:
+
+- `Saved rate-limit resets:` followed by `- <Provider> <label>: <N> available` (or `unavailable (<error>)`), with ` (active)` on the session's active account
+- `No OpenAI Codex or Anthropic accounts found. Sign in with /login in an interactive veyyon session to add one.`
+- `Could not load saved resets: <reason>`
+
+For OpenAI Codex accounts specifically, the `veyyon usage` subcommand also exposes JSON-formatted
+reset-credit flags (`{ "accounts": [...] }` on list):
+
+```sh
+veyyon usage --reset-credits --provider openai-codex --json
+```
+
+Those subcommand flags reject other providers (only `openai-codex` is accepted) and cannot be
+combined with `invalidate`, `--history`, or `--redeem`.
+
+> **Redemption policy disclaimer:** This documentation describes CLI syntax and output handling
+> only; it does not authorize spending or redeeming saved rate-limit resets. Earlier redemption
+> thresholds or rules mentioned in historical issue text (including the original body of issue #974)
+> are **not** current authorization for automated or scheduled redemption. Confirm current operator
+> policy and obtain explicit authorization before enabling any redemption path.
 
 ## Extensions
 
