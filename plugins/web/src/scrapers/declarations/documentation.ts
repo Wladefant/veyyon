@@ -587,14 +587,28 @@ function readTheDocsMainContent(root: ReadTheDocsDocument, notes: string[]): Rea
 	return main;
 }
 
-/** The raw URL behind the first GitHub or GitLab link whose text mentions editing or the source. */
+/** Only a page edit or source link can substitute a repository file for the rendered documentation. */
 function readTheDocsSourceUrl(root: ReadTheDocsDocument): string | null {
-	for (const link of root.querySelectorAll('a[href*="github.com"], a[href*="gitlab.com"]')) {
+	for (const link of root.querySelectorAll("a[href]")) {
+		const label = collapseWhitespace(link.textContent);
+		if (!/^(?:edit on github|edit on gitlab|edit this page|view page source)$/i.test(label)) continue;
 		const href = link.getAttribute("href");
-		const text = link.textContent?.toLowerCase() || "";
-		if (href && (text.includes("edit") || text.includes("source"))) {
-			return href.replace("/blob/", "/raw/").replace("/edit/", "/raw/");
+		if (!href) continue;
+		let url: URL;
+		try {
+			url = new URL(href);
+		} catch {
+			continue;
 		}
+		if (url.protocol !== "https:" && url.protocol !== "http:") continue;
+		if (url.host !== "github.com" && url.host !== "gitlab.com") continue;
+		const fileRoute =
+			url.host === "github.com"
+				? /^(\/[^/]+\/[^/]+)\/(?:blob|edit)\/(?=[^/]+\/[^/])/
+				: /^(\/[^/]+\/[^/]+(?:\/[^/]+)*?)\/(?:blob|edit)\/(?=[^/]+\/[^/])/;
+		if (!fileRoute.test(url.pathname)) continue;
+		url.pathname = url.pathname.replace(fileRoute, "$1/raw/");
+		return url.href;
 	}
 	return null;
 }
