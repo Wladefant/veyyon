@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Web scrapers keep response bodies in one buffer within the byte limit and read meta charset declarations only for HTML and XHTML.
+
 ## [1.8.0] - 2026-11-05
 
 ### Changed
