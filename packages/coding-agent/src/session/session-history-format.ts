@@ -60,6 +60,7 @@ export interface HistoryFormatOptions {
 
 /** Max length of the primary-arg summary inside `→ tool(...)` lines. */
 const PRIMARY_ARG_MAX = 120;
+const SKILL_PROMPT_ARGS_MAX = 500;
 
 /** Per-tool preference order for the most informative scalar argument. */
 const PRIMARY_ARG_KEYS = [
@@ -465,6 +466,15 @@ function customOneLiner(msg: CustomMessage | HookMessage): string {
 				})
 				.join(", ");
 			return `[async-result] ${oneLine(labels)}`;
+		}
+		case "skill-prompt": {
+			// The rendered skill body precedes the request and can consume the entire preview.
+			const name = str("name").trim();
+			const label = name ? `skill:${name}` : "skill-prompt";
+			const args = str("args").trim();
+			const request = str("prompt").trim() || (args ? `User: ${args}` : "");
+			const preview = request ? oneLine(request, SKILL_PROMPT_ARGS_MAX) : oneLine(contentToText(msg.content));
+			return `[${label}] ${preview}`;
 		}
 		default:
 			return `[${msg.customType}] ${oneLine(contentToText(msg.content))}`;
