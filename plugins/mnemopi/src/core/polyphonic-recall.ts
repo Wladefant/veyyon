@@ -7,6 +7,7 @@ import { closeQuietly, type DatabasePath, openDatabase } from "../db";
 import { unicodeWordTokens, WORD_TOKEN_HYPHEN_RE } from "../util/regex";
 import type { BeamMemoryState, JsonValue, Metadata, RecallResult } from "./beam/types";
 import { EpisodicGraph } from "./episodic-graph";
+import { CONTENT_STOPWORDS } from "./stopwords";
 import { type ConsolidatedFact, VeracityConsolidator } from "./veracity-consolidation";
 
 export type PolyphonicVoice = "vector" | "graph" | "fact" | "temporal";
@@ -347,6 +348,8 @@ export class PolyphonicRecallEngine {
 		if (envDisabled("MNEMOPI_VOICE_FACT")) return [];
 		const byId = new Map<string, VoiceRecallResult>();
 		for (const word of queryWords(query)) {
+			// The shared content list omits these common question words.
+			if (CONTENT_STOPWORDS.has(word) || word === "what" || word === "when" || word === "does") continue;
 			const subject = word[0] === undefined ? word : word[0].toUpperCase() + word.slice(1);
 			for (const fact of this.consolidator.getConsolidatedFacts(subject, 0.5)) recordFactSources(byId, fact);
 		}
