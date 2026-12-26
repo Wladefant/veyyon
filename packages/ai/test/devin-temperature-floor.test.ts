@@ -11,6 +11,7 @@ for (const [temperature, floor, expected] of [
 	[undefined, undefined, 0.4],
 	[0.1, 0.2, 0.2],
 	[0, 0, 0.0001],
+	[0, Number.NaN, 0.0001],
 ] as const) {
 	test(`Devin sends ${expected} for temperature ${temperature} and floor ${floor}`, async () => {
 		const model = buildModel({
@@ -26,10 +27,14 @@ for (const [temperature, floor, expected] of [
 			maxTokens: 1024,
 			compat: { temperatureFloor: floor },
 		});
+		if (Number.isNaN(floor)) {
+			expect(model.compat.temperatureFloor).toBe(0.0001);
+		}
 		const auth = create(GetUserJwtResponseSchema, { userJwt: crypto.randomUUID() });
 		let payload: unknown;
 		await streamDevin(
-			model,
+			// Exercise the transport independently of catalog normalization.
+			Number.isNaN(floor) ? { ...model, compat: { ...model.compat, temperatureFloor: Number.NaN } } : model,
 			{ messages: [{ role: "user", content: "Hello", timestamp: 1 }] },
 			{
 				apiKey: crypto.randomUUID(),

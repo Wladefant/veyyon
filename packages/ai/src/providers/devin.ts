@@ -647,8 +647,11 @@ function buildDevinChatRequest(
 	apiKey: string,
 	userJwt: string,
 ) {
-	const temperature =
-		options?.temperature === undefined ? 0.4 : Math.max(options.temperature, model.compat.temperatureFloor);
+	const floor =
+		typeof model.compat?.temperatureFloor === "number" && Number.isFinite(model.compat.temperatureFloor)
+			? model.compat.temperatureFloor
+			: 0.0001;
+	const temperature = options?.temperature === undefined ? 0.4 : Math.max(options.temperature, floor);
 	const cascadeId = options?.conversationId ?? options?.sessionId ?? crypto.randomUUID();
 	const stopPatterns =
 		options?.stopSequences && options.stopSequences.length > 0

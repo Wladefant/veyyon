@@ -37,7 +37,7 @@ import { createEnrichedRegistrySnapshotStore } from "../src/registry-snapshot";
 import type { Api, Model } from "../src/types";
 
 /** Pinned so an unrecorded format change cannot silently reuse old snapshots. */
-const FORMAT_VERSION_PREFIX = "v5:";
+const FORMAT_VERSION_PREFIX = "v6:";
 
 function writeEnrichedRegistrySnapshot(
 	registry: Map<string, Map<string, Model<Api>>>,

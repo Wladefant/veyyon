@@ -44,7 +44,7 @@ const modelsPath = path.resolve(import.meta.dirname, modelsJsonAsset as unknown 
  * Bump this version whenever the resolved record's contract changes, the same
  * way `CACHE_SCHEMA_VERSION` is bumped in `model-cache.ts` for cached specs.
  */
-const ENRICHED_REGISTRY_FORMAT_VERSION = 5;
+const ENRICHED_REGISTRY_FORMAT_VERSION = 6;
 let fullRegistry: Map<string, Map<string, Model<Api>>> | undefined;
 const lazyProviderModels: Map<string, Map<string, Model<Api>>> = new Map();
 let parsedModels: BundledModelsJson | undefined;

@@ -29,7 +29,7 @@ const PROVIDER_DISCOVERY_STATUSES: ReadonlySet<string> = new Set<ProviderDiscove
  * serving state produced under retired rules — the same discipline as
  * `CACHE_SCHEMA_VERSION` in `@veyyon/catalog/model-cache`.
  */
-export const REGISTRY_SNAPSHOT_VERSION = 10;
+export const REGISTRY_SNAPSHOT_VERSION = 11;
 
 /** The resolved layers the registry's model load hands the writer, before compat is tabled. */
 export interface StaticModelLayers {

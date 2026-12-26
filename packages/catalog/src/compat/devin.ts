@@ -8,8 +8,9 @@ import type { ModelSpec, ResolvedDevinCompat } from "../types";
  * only explicit routed metadata counts.
  */
 export function buildDevinCompat(spec: ModelSpec<"devin-agent">): ResolvedDevinCompat {
+	const floor = spec.compat?.temperatureFloor;
 	return {
 		trustExplicitThinkingOnly: true,
-		temperatureFloor: Math.max(0.0001, spec.compat?.temperatureFloor ?? 0),
+		temperatureFloor: typeof floor === "number" && Number.isFinite(floor) ? Math.max(0.0001, floor) : 0.0001,
 	};
 }
