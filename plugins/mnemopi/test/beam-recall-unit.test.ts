@@ -51,10 +51,10 @@ function insertWorking(
 	beam: TestBeam,
 	id: string,
 	content: string,
-	options: { timestamp?: string; importance?: number; sessionId?: string; scope?: string } = {},
+	options: { timestamp?: string; importance?: number; sessionId?: string; scope?: string; channelId?: string } = {},
 ): void {
 	beam.db.run(
-		"INSERT INTO working_memory (id, content, source, timestamp, session_id, importance, scope, veracity, memory_type) VALUES (?, ?, 'test', ?, ?, ?, ?, 'unknown', 'general')",
+		"INSERT INTO working_memory (id, content, source, timestamp, session_id, importance, scope, channel_id, veracity, memory_type) VALUES (?, ?, 'test', ?, ?, ?, ?, ?, 'unknown', 'general')",
 		[
 			id,
 			content,
@@ -62,6 +62,7 @@ function insertWorking(
 			options.sessionId ?? beam.sessionId,
 			options.importance ?? 0.5,
 			options.scope ?? "global",
+			options.channelId ?? null,
 		],
 	);
 }
@@ -541,23 +542,17 @@ describe("beam recall free functions", () => {
 		expect(ids).not.toContain("bot");
 	});
 
-	it("scopes recall to the requested channel id", async () => {
+	it("recalls global and matching channel memories across sessions with a channel filter", async () => {
 		const beam = makeBeam();
-		const insertChanneled = (id: string, content: string, channelId: string): void => {
-			beam.db.run(
-				`INSERT INTO working_memory
-					(id, content, source, timestamp, session_id, importance, scope, veracity, memory_type, channel_id)
-					VALUES (?, ?, 'test', '2026-05-30T12:00:00.000Z', ?, 0.5, 'private', 'unknown', 'general', ?)`,
-				[id, content, beam.sessionId, channelId],
-			);
-		};
-		insertChanneled("ch1", "coffee in channel one", "ch1");
-		insertChanneled("ch2", "coffee in channel two", "ch2");
+		insertWorking(beam, "global-unassigned", "orchard notes", { sessionId: "s2", scope: "global" });
+		insertWorking(beam, "global-b", "orchard plan", { sessionId: "s2", scope: "global", channelId: "ch-b" });
+		insertWorking(beam, "session-b", "orchard map", { sessionId: "s2", scope: "session", channelId: "ch-b" });
+		insertWorking(beam, "channel-a", "orchard tasks", { sessionId: "s2", scope: "channel", channelId: "ch-a" });
+		insertWorking(beam, "channel-b", "orchard list", { sessionId: "s2", scope: "channel", channelId: "ch-b" });
 
-		const results = await recall(beam, "coffee", 10, { channelId: "ch1" });
-		const ids = results.map(row => row.id);
-		expect(ids).toContain("ch1");
-		expect(ids).not.toContain("ch2");
+		const results = await recall(beam, "orchard", 5, { channelId: "ch-a", queryTime: "2026-05-30T12:00:00.000Z" });
+
+		expect(results.map(result => result.id).sort()).toEqual(["channel-a", "global-b", "global-unassigned"]);
 	});
 
 	it("boosts a single-token query when the token repeats in the content", async () => {

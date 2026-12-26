@@ -324,7 +324,6 @@ const RECALL_FILTERS: readonly (readonly [string, (options: RecallOptionsInterna
 	["memory_type = ?", options => options.memoryType ?? null],
 	["author_id = ?", options => options.authorId ?? null],
 	["author_type = ?", options => options.authorType ?? null],
-	["channel_id = ?", options => options.channelId || null],
 ];
 
 function buildWhere(
