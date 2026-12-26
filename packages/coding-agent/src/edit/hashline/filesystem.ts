@@ -36,7 +36,7 @@ import { isInternalUrlPath } from "../../tools/core/path-utils";
 import { enforcePlanModeWrite, resolvePlanPath, targetsLocalSandbox } from "../../tools/core/plan-mode-guard";
 import type { LspBatchRequest } from "../../tools/core/render-utils";
 import { assertEditableFileContent } from "../../tools/fs/auto-generated-guard";
-import { canonicalSnapshotKey } from "../file-snapshot-store";
+import { canonicalSnapshotKey, stripWindowsVerbatimPrefix } from "../file-snapshot-store";
 import { isNotebookPath } from "../notebook";
 import { readEditFileText, serializeEditFileText } from "../read-file";
 
@@ -111,8 +111,9 @@ export class HashlineFilesystem extends Filesystem {
 		//     session, so a bare `plan.md#tag` should land on `local://plan.md`.
 		// The secret vault and any other out-of-tree path stay refused.
 		const root = canonicalSnapshotKey(this.session.cwd);
-		if (resolvedPath === root || resolvedPath.startsWith(`${root}${path.sep}`)) return true;
-		return targetsLocalSandbox(this.session, resolvedPath);
+		const target = path.normalize(stripWindowsVerbatimPrefix(resolvedPath));
+		if (target === root || target.startsWith(`${root}${path.sep}`)) return true;
+		return targetsLocalSandbox(this.session, target);
 	}
 
 	async readText(relativePath: string): Promise<string> {

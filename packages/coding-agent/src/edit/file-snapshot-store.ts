@@ -36,6 +36,13 @@ export function getFileSnapshotStore(session: FileSnapshotStoreOwner): InMemoryS
 	return session.fileSnapshotStore;
 }
 
+/** Keep drive and UNC snapshot keys stable across Windows realpath spellings. */
+export function stripWindowsVerbatimPrefix(filePath: string): string {
+	if (/^\\\\\?\\UNC\\/i.test(filePath)) return `\\\\${filePath.slice(8)}`;
+	if (/^\\\\\?\\[A-Za-z]:(?:\\|$)/.test(filePath)) return filePath.slice(4);
+	return filePath;
+}
+
 /**
  * Canonicalize an absolute path into the stable key the snapshot store uses.
  *
@@ -55,13 +62,13 @@ export function getFileSnapshotStore(session: FileSnapshotStoreOwner): InMemoryS
  */
 export function canonicalSnapshotKey(absolutePath: string): string {
 	try {
-		return fs.realpathSync.native(absolutePath);
+		return stripWindowsVerbatimPrefix(fs.realpathSync.native(absolutePath));
 	} catch {
 		try {
 			const parent = fs.realpathSync.native(path.dirname(absolutePath));
-			return path.join(parent, path.basename(absolutePath));
+			return stripWindowsVerbatimPrefix(path.join(parent, path.basename(absolutePath)));
 		} catch {
-			return absolutePath;
+			return stripWindowsVerbatimPrefix(absolutePath);
 		}
 	}
 }
