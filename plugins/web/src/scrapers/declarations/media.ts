@@ -1,5 +1,6 @@
 import { errorMessage, isCancellation } from "@veyyon/utils";
 import { htmlToBasicMarkdown } from "@veyyon/utils/html-markdown";
+import { throwIfCancelled } from "../../abort";
 import { markdownLink } from "../../markdown-link";
 import { loadJson } from "../engine/declarative";
 import type { MediaContext, MediaDeclaration } from "../engine/media";
@@ -759,9 +760,13 @@ export const spotifyDeclaration: MediaDeclaration = {
 		const contentType = match.kind ?? getSpotifyContentType(ctx.url);
 		if (!contentType) return null;
 
-		const notes: string[] = [];
-		const oEmbedData = await loadSpotifyOEmbed(ctx, notes);
-		const ogData = await loadSpotifyOpenGraph(ctx, notes);
+		const oEmbedNotes: string[] = [];
+		const ogNotes: string[] = [];
+		const [oEmbedData, ogData] = await Promise.all([
+			loadSpotifyOEmbed(ctx, oEmbedNotes),
+			loadSpotifyOpenGraph(ctx, ogNotes),
+		]);
+		const notes = [...oEmbedNotes, ...ogNotes];
 		if (!oEmbedData.title && !ogData.title) {
 			return ctx.scraperDegrade("spotify", "could not retrieve metadata");
 		}
@@ -829,6 +834,27 @@ function extractVimeoVideoId(url: URL): string | null {
 	return null;
 }
 
+async function loadVimeoQualities(ctx: MediaContext, videoId: string): Promise<string> {
+	try {
+		const configUrl = `https://player.vimeo.com/video/${videoId}/config`;
+		const result = await ctx.loadPage(configUrl, { timeout: Math.min(ctx.timeout, 5), signal: ctx.signal });
+		if (!result.ok) return "";
+		const config = ctx.tryParseJson<VimeoVideoConfig>(result.content);
+		const progressive = config?.request?.files?.progressive;
+		if (!progressive?.length) return "";
+
+		let md = "\n**Available Qualities:**\n";
+		for (const quality of progressive.slice(0, 5)) {
+			md += `- ${quality.quality}: ${quality.width}x${quality.height} @ ${quality.fps}fps\n`;
+		}
+		return md;
+	} catch (error) {
+		if (isCancellation(error)) throw error;
+		throwIfCancelled(ctx.signal);
+		return "";
+	}
+}
+
 export const vimeoDeclaration: MediaDeclaration = {
 	site: "vimeo",
 	method: "vimeo",
@@ -847,7 +873,11 @@ export const vimeoDeclaration: MediaDeclaration = {
 		const videoId = match.id;
 		const canonicalUrl = `https://vimeo.com/${videoId}`;
 		const oembedUrl = `https://vimeo.com/api/oembed.json?url=${encodeURIComponent(canonicalUrl)}`;
-		const oembed = await loadJson<VimeoOEmbed>(ctx, oembedUrl, "vimeo");
+		const [oembed, qualities] = await Promise.all([
+			loadJson<VimeoOEmbed>(ctx, oembedUrl, "vimeo"),
+			loadVimeoQualities(ctx, videoId),
+		]);
+		throwIfCancelled(ctx.signal);
 		if (isScraperDegrade(oembed)) return oembed;
 		if (!oembed?.title) return ctx.scraperDegrade("vimeo", "unexpected response shape");
 		let md = `# ${oembed.title}\n\n`;
@@ -866,25 +896,7 @@ export const vimeoDeclaration: MediaDeclaration = {
 
 		md += `---\n\n**Thumbnail:** ${oembed.thumbnail_url}\n`;
 
-		try {
-			const configUrl = `https://player.vimeo.com/video/${videoId}/config`;
-			const configResult = await ctx.loadPage(configUrl, { timeout: Math.min(ctx.timeout, 5), signal: ctx.signal });
-
-			if (configResult.ok) {
-				const config = ctx.tryParseJson<VimeoVideoConfig>(configResult.content);
-				const progressive = config?.request?.files?.progressive;
-				if (progressive && progressive.length > 0) {
-					md += `\n**Available Qualities:**\n`;
-					for (const quality of progressive.slice(0, 5)) {
-						md += `- ${quality.quality}: ${quality.width}x${quality.height} @ ${quality.fps}fps\n`;
-					}
-				}
-			}
-		} catch {
-			// Config fetch is optional
-		}
-
-		return md;
+		return md + qualities;
 	},
 };
 
