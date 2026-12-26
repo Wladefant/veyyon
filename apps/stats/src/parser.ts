@@ -195,8 +195,16 @@ function extractStats(entry: SessionMessageEntry, context: SessionParseContext):
 	};
 }
 
+function isFiniteCount(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value);
+}
+
+function finiteTokenCount(value: unknown): number {
+	return isFiniteCount(value) ? value : 0;
+}
+
 /**
- * `usage` as a `messages` row stores it: every token count a number, a missing cost as zero cost.
+ * `usage` as a `messages` row stores it: every token count finite, a missing cost as zero cost.
  *
  * Backfill: when the session recorded `priority` as the active service tier
  * at this point but the AI usage payload was captured before priority
@@ -205,7 +213,7 @@ function extractStats(entry: SessionMessageEntry, context: SessionParseContext):
  * non-zero value already in `usage.premiumRequests` (Copilot multipliers or
  * the new AI code path) and only synthesise when the field is missing/zero.
  */
-function rowUsage(
+export function rowUsage(
 	rawUsage: Partial<Usage>,
 	model: { provider: string; api: string; id: string },
 	currentServiceTier: ServiceTierByFamily | undefined,
@@ -214,19 +222,24 @@ function rowUsage(
 	const derived =
 		recorded > 0 ? recorded : getPriorityPremiumRequests(resolveModelServiceTier(currentServiceTier, model), model);
 	const wellFormed =
-		typeof rawUsage.input === "number" &&
-		typeof rawUsage.output === "number" &&
-		typeof rawUsage.cacheRead === "number" &&
-		typeof rawUsage.cacheWrite === "number" &&
-		typeof rawUsage.totalTokens === "number";
+		isFiniteCount(rawUsage.input) &&
+		isFiniteCount(rawUsage.output) &&
+		isFiniteCount(rawUsage.cacheRead) &&
+		isFiniteCount(rawUsage.cacheWrite) &&
+		isFiniteCount(rawUsage.totalTokens) &&
+		rawUsage.cost !== undefined;
 	if (wellFormed && derived === recorded) return rawUsage as Usage;
+	const input = finiteTokenCount(rawUsage.input);
+	const output = finiteTokenCount(rawUsage.output);
+	const cacheRead = finiteTokenCount(rawUsage.cacheRead);
+	const cacheWrite = finiteTokenCount(rawUsage.cacheWrite);
 	return {
 		...rawUsage,
-		input: rawUsage.input ?? 0,
-		output: rawUsage.output ?? 0,
-		cacheRead: rawUsage.cacheRead ?? 0,
-		cacheWrite: rawUsage.cacheWrite ?? 0,
-		totalTokens: rawUsage.totalTokens ?? 0,
+		input,
+		output,
+		cacheRead,
+		cacheWrite,
+		totalTokens: isFiniteCount(rawUsage.totalTokens) ? rawUsage.totalTokens : input + output + cacheRead + cacheWrite,
 		cost: rawUsage.cost ?? emptyCost(),
 		premiumRequests: derived,
 	};
