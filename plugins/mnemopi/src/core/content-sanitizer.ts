@@ -8,7 +8,7 @@ export const SIZE_HARD_CAP = 1_000_000;
 export const SIZE_BASE64_CHECK = 100_000;
 export const ENTROPY_THRESHOLD = 5.0;
 
-const DATA_URI_RE = /^data:(?<mime>[^;,]+)?(?:;[^;,]+=[^;,]+)*;base64,(?<payload>[\s\S]*)$/i;
+const DATA_URI_RE = /^data:(?<mime>[^;,]+)?(?:;[^;,=\s]+=[^;,]+)*;base64,(?<payload>[\s\S]*)$/i;
 const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 export interface BlobMetadata {

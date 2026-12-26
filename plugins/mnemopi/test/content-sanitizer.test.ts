@@ -54,6 +54,16 @@ describe("content sanitizer data URI parsing", () => {
 		expect(parseDataUri("data:text/plain,extra;base64,AAAA")).toBeNull();
 	});
 
+	it("rejects malformed MIME parameters without quadratic backtracking", () => {
+		const input = `data:a;${"a=b=".repeat(10_000)};`;
+		const start = performance.now();
+		const result = parseDataUri(input);
+		const elapsed = performance.now() - start;
+
+		expect(result).toBeNull();
+		expect(elapsed).toBeLessThan(50);
+	});
+
 	it("accepts MIME parameters and uppercase schemes", () => {
 		expect(parseDataUri("data:text/plain;charset=utf-8;base64,SGVsbG8=")).toEqual([
 			"text/plain",
