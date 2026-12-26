@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- Prefer meaningful proxy-reported model names over bundled names ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Allow custom models on OAuth providers without an API key ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Preserve user instructions in advisor summaries of skill prompts ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Preserve focus, selection markers and checked options in RPC select dialogs ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
