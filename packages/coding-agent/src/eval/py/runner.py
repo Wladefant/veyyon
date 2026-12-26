@@ -36,6 +36,7 @@ import contextvars
 import inspect
 import io
 import json
+import linecache
 import locale
 import os
 import re
@@ -48,6 +49,7 @@ import sys
 import threading
 import time
 import traceback
+import types
 from pathlib import Path
 from typing import Any, Callable
 
@@ -288,6 +290,8 @@ def _flush_stream_proxies(rid: str) -> None:
 class _RunnerState:
     def __init__(self) -> None:
         self.execution_count: int = 0
+        self.cell_serial = 0
+        self.cell_files: set[str] = set()
         self.cancel_requested: bool = False
         # User globals — kept across requests when running in session mode.
         self.user_ns: dict[str, Any] = {
@@ -822,6 +826,10 @@ def _magic_whos(_args: str) -> list[tuple[str, str]]:
 
 @line_magic("reset")
 def _magic_reset(_args: str) -> None:
+    for filename in _STATE.cell_files:
+        linecache.cache.pop(filename, None)
+        sys.modules.pop(filename, None)
+    _STATE.cell_files.clear()
     _STATE.user_ns.clear()
     _STATE.user_ns.update(
         {"__name__": "__main__", "__doc__": None, "__builtins__": builtins}
@@ -1174,21 +1182,61 @@ async def _run_compiled_async(code, ns: dict, *, want_value: bool) -> Any:
     return None
 
 
+class _CellModule(types.ModuleType):
+    """Expose live globals for class annotations without copying the session."""
+
+    @property
+    def __dict__(self):
+        return _STATE.user_ns
+
+    def __getattr__(self, name):
+        try:
+            return _STATE.user_ns[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+
 def _compile_source(source: str) -> tuple[Any, Any | None, bool]:
     module = ast.parse(source, filename="<cell>", mode="exec")
     if not module.body:
         return None, None, False
+
+    # Magics can compile more than once per request. Never recycle a filename,
+    # even after reset, since an earlier coroutine may still be running.
+    _STATE.cell_serial += 1
+    filename = f"<cell-{_STATE.cell_serial}>"
+    _STATE.cell_files.add(filename)
+    lines = source.splitlines(keepends=True)
+    if not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    linecache.cache[filename] = (len(source), None, lines, filename)
+
+    # inspect finds classes through their module's __file__, not co_filename.
+    # Give only class bodies a cell module, leaving the shared __main__ intact.
+    classes = [node for node in ast.walk(module) if isinstance(node, ast.ClassDef)] if "class" in source else []
+    if classes:
+        cell = _CellModule(filename)
+        cell.__file__ = filename
+        sys.modules[filename] = cell
+        for node in classes:
+            assignment = ast.Assign(
+                targets=[ast.Name(id="__module__", ctx=ast.Store())],
+                value=ast.Constant(value=filename),
+            )
+            ast.copy_location(assignment, node)
+            node.body.insert(int(ast.get_docstring(node) is not None), assignment)
+        ast.fix_missing_locations(module)
 
     last = module.body[-1]
     if isinstance(last, ast.Expr):
         body_module = ast.Module(body=module.body[:-1], type_ignores=[])
         expr_module = ast.Expression(body=last.value)
         ast.copy_location(expr_module, last)
-        body_code = compile(body_module, "<cell>", "exec", flags=_TLA_FLAG)
-        expr_code = compile(expr_module, "<cell>", "eval", flags=_TLA_FLAG)
+        body_code = compile(body_module, filename, "exec", flags=_TLA_FLAG)
+        expr_code = compile(expr_module, filename, "eval", flags=_TLA_FLAG)
         return body_code, expr_code, True
 
-    return compile(module, "<cell>", "exec", flags=_TLA_FLAG), None, False
+    return compile(module, filename, "exec", flags=_TLA_FLAG), None, False
 
 
 def _exec_source(source: str, ns: dict) -> None:
@@ -1404,7 +1452,7 @@ def _cell_traceback(exc: BaseException):
     cell ran. An error with no cell frame at all, such as a cell that did not
     compile, is shown as the exception alone."""
     tb = exc.__traceback__
-    while tb is not None and tb.tb_frame.f_code.co_filename != "<cell>":
+    while tb is not None and not tb.tb_frame.f_code.co_filename.startswith("<cell-"):
         tb = tb.tb_next
     return tb
 
@@ -1412,7 +1460,18 @@ def _cell_traceback(exc: BaseException):
 def _emit_error(rid: str, exc: BaseException) -> None:
     # Joined before splitting: a chained exception's separator chunk ends in a
     # blank line, which a per-chunk rstrip removed.
-    text = "".join(traceback.format_exception(type(exc), exc, _cell_traceback(exc)))
+    error = traceback.TracebackException(type(exc), exc, _cell_traceback(exc), lookup_lines=False)
+    # Keep the host's compact <cell> frames. Python callers formatting their
+    # own tracebacks still see the distinct filenames and cached source.
+    pending = [error]
+    while pending:
+        current = pending.pop()
+        for frame in current.stack:
+            if frame.filename.startswith("<cell-"):
+                frame.filename = "<cell>"
+        pending.extend(e for e in (current.__cause__, current.__context__) if e)
+        pending.extend(getattr(current, "exceptions", None) or ())
+    text = "".join(error.format())
     _emit(
         {
             "type": "error",
