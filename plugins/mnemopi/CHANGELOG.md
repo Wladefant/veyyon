@@ -6,6 +6,7 @@
 
 ### Fixed
 
+- Invalidating a working memory retires its consolidated summaries and clears cached queries. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))
 - Episodic graph facts retain whole words and multi-word objects up to the next clause or punctuation mark. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))
 - The episodic graph no longer links unrelated memories solely because they share a time scope. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))
 - Tier 4 query cache matches require at least two distinct shared words covering at least 70% of each query, preventing false hits from long cached queries or repeated words. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))
