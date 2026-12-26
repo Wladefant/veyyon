@@ -162,8 +162,12 @@ describe("telegram delivery tracing end-to-end", () => {
 		auth.setRuntimeApiKey(provider.provider, crypto.randomUUID());
 		const storage = new FileSessionStorage();
 		const store = SessionManager.create(root, root, storage);
-		// Cross the large-journal threshold without sending the padding to the model.
-		store.appendCustomEntry("padding", "x".repeat(STREAM_LOAD_THRESHOLD_BYTES));
+		// Each string stays below the blob threshold so the bytes live in
+		// the journal itself. Custom records stay out of the model's input.
+		const padding = "x".repeat(256 * 1024);
+		for (let bytes = 0; bytes < STREAM_LOAD_THRESHOLD_BYTES; bytes += padding.length) {
+			store.appendCustomEntry("padding", { chunk: padding });
+		}
 		store.appendMessage({ role: "user", content: "previous question", timestamp: Date.now() });
 		store.appendMessage(createAssistantMessage("previous answer"));
 		store.appendMessage({ role: "user", content: "read the file", timestamp: Date.now() });
@@ -278,7 +282,7 @@ describe("telegram delivery tracing end-to-end", () => {
 			resumeWrite.resolve();
 			await compacting.catch(() => {});
 		}
-	}, 15_000);
+	}, 60_000);
 
 	it("traces all 5 delivery stages with fake provider and no prompt text leaked", async () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "trace-test-root-"));
