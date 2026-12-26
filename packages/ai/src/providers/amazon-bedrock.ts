@@ -151,18 +151,16 @@ function regionServesGeo(region: string, geo: string): boolean {
 	}
 }
 
-/**
- * Resolve the Bedrock runtime region for a request. An explicit per-request
- * region and an ARN-embedded region win outright. Otherwise, for a geo-prefixed
- * cross-region inference profile (`us.`/`eu.`/`apac.`/`au.`/`jp.`/`us-gov.`), an
- * ambient region (`AWS_REGION` / `AWS_DEFAULT_REGION`) is honored only when it
- * can serve the profile's geo; a mismatched or absent ambient region is
- * corrected to the geo default so an `eu.`/`apac.` profile never POSTs to a `us`
- * endpoint (and vice versa). `global.` profiles have no geo entry, so the
- * ambient region (or `us-east-1`) is used unchanged.
- */
-function resolveBedrockRegion(modelId: string, options: BedrockOptions): string {
-	const explicit = options.region || inferRegionFromBedrockArn(modelId);
+function inferRegionFromBedrockBaseUrl(baseUrl?: string): string | undefined {
+	const host = baseUrl && URL.parse(baseUrl)?.hostname;
+	// Bundled models share this placeholder, including profiles outside the US.
+	if (!host || host === "bedrock-runtime.us-east-1.amazonaws.com") return undefined;
+	return /^bedrock-runtime(?:-fips)?\.([a-z]+(?:-[a-z]+)+-\d+)\.amazonaws\.com(?:\.cn)?$/.exec(host)?.[1];
+}
+
+/** Explicit region, ARN and custom regional endpoints take precedence over geo-aware ambient routing. */
+function resolveBedrockRegion(modelId: string, options: BedrockOptions, endpointRegion?: string): string {
+	const explicit = options.region || inferRegionFromBedrockArn(modelId) || endpointRegion;
 	if (explicit) return explicit;
 	const ambient = $env.AWS_REGION || $env.AWS_DEFAULT_REGION;
 	const geo = inferenceProfileGeo(modelId);
@@ -298,6 +296,7 @@ const BEDROCK_REQUEST_HEADERS: Readonly<Record<string, string>> = {
 /** One Converse Stream turn: its signed request, its event stream and the assistant message they build. */
 class BedrockTurn {
 	readonly stream = new AssistantMessageEventStream();
+	readonly #host: string;
 	readonly #model: Model<"bedrock-converse-stream">;
 	readonly #context: Context;
 	readonly #options: BedrockOptions;
@@ -321,7 +320,12 @@ class BedrockTurn {
 		this.#options = options;
 		this.#output = createInitialResponsesAssistantMessage("bedrock-converse-stream" as Api, model.provider, model.id);
 		this.#blocks = this.#output.content as Block[];
-		this.#region = resolveBedrockRegion(model.id, options);
+		const endpointRegion = inferRegionFromBedrockBaseUrl(model.baseUrl);
+		this.#region = resolveBedrockRegion(model.id, options, endpointRegion);
+		this.#host =
+			endpointRegion === this.#region
+				? new URL(model.baseUrl).hostname
+				: `bedrock-runtime.${this.#region}.amazonaws.com${this.#region.startsWith("cn-") ? ".cn" : ""}`;
 	}
 
 	async run(): Promise<void> {
@@ -343,7 +347,7 @@ class BedrockTurn {
 
 	async #send(): Promise<Response> {
 		const options = this.#options;
-		const host = `bedrock-runtime.${this.#region}.amazonaws.com`;
+		const host = this.#host;
 		const path = `/model/${encodeURIComponent(this.#model.id)}/converse-stream`;
 		const url = `https://${host}${path}`;
 		// Bun's native fetch ceiling is disabled below (`timeout: false`) so
