@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
 import {
 	CompactionCancelledError,
+	compact,
+	createFileOps,
+	DEFAULT_COMPACTION_SETTINGS,
 	generateBranchSummary,
 	generateHandoffFromContext,
 	generateSummary,
@@ -30,6 +33,24 @@ function requests(stopReason: AssistantMessage["stopReason"]) {
 
 test("compaction rejects non-empty text cut short by the output limit", async () => {
 	await expect(requests("length").summary()).rejects.toThrow(`Summarization failed: ${incomplete}`);
+});
+
+test("split-turn compaction rejects a turn prefix cut short by the output limit", async () => {
+	const preparation = {
+		firstKeptEntryId: "kept-1",
+		messagesToSummarize: [],
+		turnPrefixMessages: [createUserMessage("Summarize the migration")],
+		recentMessages: [createUserMessage("Continue the migration")],
+		isSplitTurn: true,
+		tokensBefore: 221_568,
+		fileOps: createFileOps(),
+		settings: { ...DEFAULT_COMPACTION_SETTINGS },
+	};
+	await expect(
+		compact(preparation, model, "mock", undefined, undefined, {
+			completeImpl: async () => createAssistantMessage([{ type: "text", text }], "length"),
+		}),
+	).rejects.toThrow(`Turn prefix summarization failed: ${incomplete}`);
 });
 
 test("handoff rejects non-empty text cut short by the output limit", async () => {
