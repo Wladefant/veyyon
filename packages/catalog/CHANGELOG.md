@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Retry empty dynamic model discovery after five minutes instead of waiting for the full cache lifetime ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Clamp Anthropic adaptive `minimal` effort to `low` for custom providers ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Stop persisting an empty model cache row when a dynamic fetch fails with no prior cache so the next launch retries immediately, while preserving non-empty cached catalogs and retry backoff for existing cache rows ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Scope the OpenRouter model cache namespace by normalized base URL and a non-reversible SHA-256 API key hash (distinct from keyless) so a keyless or wider-key roster cannot serve workspace-guardrailed models to a restricted key ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
