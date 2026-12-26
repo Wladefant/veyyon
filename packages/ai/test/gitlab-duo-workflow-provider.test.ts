@@ -282,9 +282,26 @@ describe("GitLab Duo Workflow provider protocol", () => {
 		expect(payload).not.toHaveProperty("flowConfigId");
 	});
 
+	it("redacts credentials in a bare workflow goal without adding ChatML markers", () => {
+		const token = ["glpat", "aB12".repeat(5)].join("-");
+		const payload = buildGitLabDuoWorkflowStartRequest("workflow-1", model, {
+			messages: [{ role: "user", content: `Inspect ${token} please`, timestamp: 1 }],
+		});
+		expect(payload.goal).toBe("Inspect [gitlab_token_redacted] please");
+	});
+
+	it("masks quoted GitLab session cookies and preserves adjacent cookie fields", () => {
+		const value = "ab12".repeat(8);
+		const content = `Cookie: _gitlab_session="${value}"; locale=en`;
+		const payload = buildGitLabDuoWorkflowStartRequest("workflow-1", model, {
+			messages: [{ role: "user", content, timestamp: 1 }],
+		});
+		expect(payload.goal).toBe('Cookie: _gitlab_session="[gitlab_session_redacted]"; locale=en');
+	});
+
 	it("builds startRequest goal as a bare ChatML transcript with tool-run linkage", () => {
 		const patToken = `${"glpat"}-abcdefgh12345678ijkl`;
-		const sessionCookie = "_gitlab_session=0123456789abcdef0123456789abcdef";
+		const sessionCookie = `_gitlab_session=${"ab12".repeat(8)}`;
 		const credentialTokens = [patToken, sessionCookie];
 
 		const replayContext: Context = {
@@ -303,7 +320,7 @@ describe("GitLab Duo Workflow provider protocol", () => {
 							type: "toolCall",
 							id: "call-1",
 							name: "read",
-							arguments: { path: "src/main.ts" },
+							arguments: { path: "src/main.ts", token: patToken },
 						},
 					],
 					api: "gitlab-duo-agent",
@@ -358,19 +375,20 @@ describe("GitLab Duo Workflow provider protocol", () => {
 		// renders `<ran:result>`. The pair is linked by ADJACENCY (1 call/turn, result
 		// rides the very next turn), so the veyyon-internal call id is omitted from the
 		// transcript — it is dead weight the model never reads.
-		expect(payload.goal).toContain('<ran read>{"path":"src/main.ts"}</ran>');
+		expect(payload.goal).toContain('<ran read>{"path":"src/main.ts","token":"[gitlab_token_redacted]"}</ran>');
 		expect(payload.goal).not.toContain("<tool_call>");
 		expect(payload.goal).not.toContain('{"name":"read","arguments":');
 		expect(payload.goal).toContain("<ran:result>");
 		expect(payload.goal).not.toContain("call-1");
 		expect(payload.goal).not.toContain('"id":');
 		expect(payload.goal).not.toContain(" id=");
-		// Content is forwarded verbatim — the provider performs no credential redaction.
 		for (const token of credentialTokens) {
-			expect(payload.goal).toContain(token);
+			expect(payload.goal).not.toContain(token);
 		}
-		expect(payload.goal).not.toContain("[REDACTED]");
-		// Bare transcript: user content is emitted verbatim (no escaping, no boundary
+		expect(payload.goal).toContain(
+			"Synthetic tool result. token [gitlab_token_redacted] _gitlab_session=[gitlab_session_redacted]",
+		);
+		// ChatML markers in user content remain literal (no escaping, no boundary
 		// declaration — that was the agreed "完全裸转录" design). A ChatML-breakout
 		// attempt in content therefore appears literally inside its own turn body; it
 		// does NOT create a counterfeit leading turn because every turn the renderer

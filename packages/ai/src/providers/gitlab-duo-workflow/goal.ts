@@ -7,6 +7,7 @@ import { AI_PROMPTS } from "../../prompts/registry";
 import type { AssistantMessage, Context, Message } from "../../types";
 import { normalizeSystemPrompts } from "../../utils";
 import { messageContentText } from "../../utils/message-text";
+import { redactSensitiveCredentials } from "../transform-messages";
 
 interface GitLabDuoWorkflowReplayToolCall {
 	id: string;
@@ -49,7 +50,7 @@ function isGitLabDuoWorkflowChatMlGoal(context: Context): boolean {
 
 // The goal carries ONLY the conversation, rendered as a bare ChatML transcript. The
 // system prompt lives in the flow's system slot, so the goal needs no envelope, no
-// `<instructions>` section, and no preamble. A lone turn is sent verbatim; a real
+// `<instructions>` section, and no preamble. A lone turn is sent as bare text; a real
 // multi-turn session becomes the flat ChatML transcript, every turn equal-weight,
 // ending naturally on the last turn. ChatML markers are literal text here (DWS does
 // not tokenize the goal as a chat template), chosen because `<|im_start|>`/`<|im_end|>`
@@ -57,10 +58,16 @@ function isGitLabDuoWorkflowChatMlGoal(context: Context): boolean {
 // conversation sequences the way `Human:`/`Assistant:` are.
 export function buildGitLabDuoWorkflowGoal(context: Context): string {
 	const conversation = buildGitLabDuoWorkflowConversationHistory(context.messages);
-	if (conversation.length <= 1) {
-		return extractLatestUserPrompt(context.messages);
-	}
-	return renderGitLabDuoWorkflowChatMl(conversation);
+	const goal =
+		conversation.length <= 1
+			? extractLatestUserPrompt(context.messages)
+			: renderGitLabDuoWorkflowChatMl(conversation);
+	// The shared redactor covers provider tokens. GitLab session cookies can also
+	// appear in pasted headers, serialized tool arguments and tool output.
+	return redactSensitiveCredentials(goal).replace(
+		/(\b_gitlab_session=(?:\\?["'])?)[^\s;"'<>\\,]+/gi,
+		"$1[gitlab_session_redacted]",
+	);
 }
 
 const GITLAB_DUO_WORKFLOW_CHATML_START = "<|im_start|>";
