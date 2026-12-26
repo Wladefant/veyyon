@@ -97,3 +97,34 @@ it("confirms deferred publication only after the backend completes for this path
 	await confirmation;
 	expect(confirmed).toBe(true);
 });
+
+it("removes the optimistic entry when both queued publications fail", async () => {
+	const storage = storageWith({
+		async writeFull() {
+			throw failure;
+		},
+	});
+	storage.writeTextSync(path, "first");
+	storage.writeTextSync(path, "second");
+	expect(storage.statSync(path).size).toBe(6);
+	await expect(storage.confirmWrites(path)).rejects.toBe(failure);
+	expect(storage.existsSync(path)).toBe(false);
+});
+
+it("restores the durable stat when both pipelined appends fail", async () => {
+	const storage = storageWith({
+		async append() {
+			throw failure;
+		},
+	});
+	storage.writeTextSync(path, "old");
+	await storage.confirmWrites(path);
+	const before = storage.statSync(path);
+	const writer = storage.openWriter(path);
+	const first = writer.append("one\n");
+	const second = writer.append("two\n");
+	expect(storage.statSync(path).size).toBe(11);
+	await Promise.all([expect(first).rejects.toBe(failure), expect(second).rejects.toBe(failure)]);
+	await expect(writer.close()).rejects.toBe(failure);
+	expect(storage.statSync(path)).toEqual(before);
+});

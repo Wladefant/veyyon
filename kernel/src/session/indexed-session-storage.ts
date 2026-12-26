@@ -54,6 +54,7 @@ interface IndexEntry {
 interface PendingIndexUpdate {
 	mtimeMs: number;
 	previous: IndexEntry | undefined;
+	next?: PendingIndexUpdate;
 }
 
 interface EnqueueOptions {
@@ -84,6 +85,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	readonly #backend: SessionStorageBackend;
 	readonly #index = new Map<string, IndexEntry>();
 	readonly #writers = new Set<IndexedSessionStorageWriter>();
+	readonly #indexUpdateTails = new Map<string, PendingIndexUpdate>();
 	readonly #pathTails = new Map<string, Promise<void>>();
 	readonly #pathPending = new Map<string, Promise<void>>();
 	readonly #drainPending = new Set<Promise<void>>();
@@ -464,20 +466,27 @@ export class IndexedSessionStorage implements SessionStorage {
 		});
 	}
 
-	#queueIndexUpdate(
-		path: string,
-		{ mtimeMs, previous }: PendingIndexUpdate,
-		task: () => Promise<void>,
-	): Promise<void> {
+	#queueIndexUpdate(path: string, update: PendingIndexUpdate, task: () => Promise<void>): Promise<void> {
+		// Operations settle in path order, so only the tail needs to be retained here.
+		const tail = this.#indexUpdateTails.get(path);
+		if (tail) tail.next = update;
+		this.#indexUpdateTails.set(path, update);
 		return this.#enqueuePath(
 			path,
 			async () => {
 				try {
 					await task();
 				} catch (error) {
-					// A later queued write may already own the visible entry.
-					if (this.#index.get(path)?.mtimeMs === mtimeMs) this.#restoreIndex(path, previous);
+					if (this.#index.get(path)?.mtimeMs === update.mtimeMs) {
+						this.#restoreIndex(path, update.previous);
+					} else if (update.next?.previous?.mtimeMs === update.mtimeMs) {
+						// The successor must never roll back to an entry that failed to persist.
+						update.next.previous = update.previous;
+					}
 					throw error;
+				} finally {
+					if (this.#indexUpdateTails.get(path) === update) this.#indexUpdateTails.delete(path);
+					delete update.next;
 				}
 			},
 			{ trackDrain: true },
