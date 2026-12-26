@@ -2207,7 +2207,7 @@ function handleAnthropicContentBlockStart(
 		state.streamedReplayUnsafeContent = true;
 		const block: AnthropicStreamBlock = {
 			type: "thinking",
-			thinking: "",
+			thinking: event.content_block.thinking ?? "",
 			thinkingSignature: "",
 			[kStreamingBlockIndex]: event.index,
 		};
