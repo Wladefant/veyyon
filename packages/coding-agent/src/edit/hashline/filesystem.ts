@@ -26,6 +26,7 @@ import {
 	type WriteResult,
 } from "@veyyon/hashline";
 import { atomicWriteFilePreservingMode, isEnoent } from "@veyyon/utils";
+import { stripWindowsExtendedLengthPathPrefix } from "@veyyon/utils/path";
 import { FileChangeType, notifyWorkspaceWatchedFiles } from "../../lsp/client";
 import type { FileDiagnosticsResult } from "../../lsp/diagnostics";
 import type { WritethroughCallback, WritethroughDeferredHandle } from "../../lsp/writethrough";
@@ -36,7 +37,7 @@ import { isInternalUrlPath } from "../../tools/core/path-utils";
 import { enforcePlanModeWrite, resolvePlanPath, targetsLocalSandbox } from "../../tools/core/plan-mode-guard";
 import type { LspBatchRequest } from "../../tools/core/render-utils";
 import { assertEditableFileContent } from "../../tools/fs/auto-generated-guard";
-import { canonicalSnapshotKey, stripWindowsVerbatimPrefix } from "../file-snapshot-store";
+import { canonicalSnapshotKey } from "../file-snapshot-store";
 import { isNotebookPath } from "../notebook";
 import { readEditFileText, serializeEditFileText } from "../read-file";
 
@@ -111,7 +112,10 @@ export class HashlineFilesystem extends Filesystem {
 		//     session, so a bare `plan.md#tag` should land on `local://plan.md`.
 		// The secret vault and any other out-of-tree path stay refused.
 		const root = canonicalSnapshotKey(this.session.cwd);
-		const target = path.normalize(stripWindowsVerbatimPrefix(resolvedPath));
+		const stripped = stripWindowsExtendedLengthPathPrefix(resolvedPath);
+		// Normalizing an incomplete namespace can turn a bare drive into a drive root.
+		if (process.platform === "win32" && /^[/\\]{2}\?\??[/\\]/.test(stripped)) return false;
+		const target = path.normalize(stripped);
 		if (target === root || target.startsWith(`${root}${path.sep}`)) return true;
 		return targetsLocalSandbox(this.session, target);
 	}
