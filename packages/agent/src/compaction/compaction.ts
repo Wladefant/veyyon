@@ -1069,6 +1069,10 @@ function measureSpan(
 
 /** The text of a completed summarization response, refused when it is unusable. */
 function usableSummaryText(response: AssistantMessage, what: string): string {
+	if (response.stopReason === "length") {
+		throw new Error(`${what} failed: model output ended incomplete (stopReason: length)`);
+	}
+
 	const textContent = response.content
 		.filter((c): c is { type: "text"; text: string } => c.type === "text")
 		.map(c => c.text)
@@ -1744,6 +1748,9 @@ export async function generateHandoffFromContext(
 	throwIfCompactionCancelled(response);
 	if (response.stopReason === "error") {
 		throw createSummarizationError("Handoff generation failed", response);
+	}
+	if (response.stopReason === "length") {
+		throw new Error("Handoff generation failed: model output ended incomplete (stopReason: length)");
 	}
 
 	const document = response.content
@@ -2874,7 +2881,7 @@ async function generateTurnPrefixSummary(
 	// Smaller budget for a turn prefix, bounded by the window like the main summary.
 	const maxTokens = summaryOutputBudget(model, reserveTokens, 0.5);
 	const promptText = buildTurnPrefixPrompt(messages, model, options);
-	const response = await sendSummaryRequest(
+	return requestSummary(
 		model,
 		() => buildCompactionProviderContext(SUMMARIZATION_SYSTEM_PROMPT, promptText, options),
 		maxTokens,
@@ -2883,8 +2890,4 @@ async function generateTurnPrefixSummary(
 		options,
 		{ what: "Turn prefix summarization", oneshotKind: "compaction_turn_prefix", replaysSessionPrefix: false },
 	);
-	return response.content
-		.filter((c): c is { type: "text"; text: string } => c.type === "text")
-		.map(c => c.text)
-		.join("\n");
 }

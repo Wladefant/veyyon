@@ -745,12 +745,14 @@ export async function generateBranchSummary(
 		{ telemetry: options.telemetry, oneshotKind: "branch_summary", completeImpl: options.completeImpl },
 	);
 
-	// Check if aborted or errored
 	if (response.stopReason === "aborted") {
 		return { aborted: true };
 	}
 	if (response.stopReason === "error") {
 		return { error: response.errorMessage || "Summarization failed" };
+	}
+	if (response.stopReason === "length") {
+		return { error: "Summarization failed: model output ended incomplete (stopReason: length)" };
 	}
 
 	const generatedSummary = response.content
