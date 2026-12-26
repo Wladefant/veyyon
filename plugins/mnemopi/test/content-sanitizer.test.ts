@@ -46,6 +46,38 @@ describe("content sanitizer data URI parsing", () => {
 		expect(parseDataUri("data:;base64,SGVsbG8=")).toEqual(["application/octet-stream", Buffer.from("Hello")]);
 	});
 
+	it("leaves non-base64 data URIs intact even when the text looks like base64", () => {
+		useTempBlobDir();
+		const content = "data:text/plain,AAAA";
+		expect(parseDataUri(content)).toBeNull();
+		expect(sanitizeContent(content)).toEqual([content, {}]);
+		expect(parseDataUri("data:text/plain,extra;base64,AAAA")).toBeNull();
+	});
+
+	it("rejects malformed MIME parameters without quadratic backtracking", () => {
+		const input = `data:a;${"a=b=".repeat(10_000)};`;
+		const start = performance.now();
+		const result = parseDataUri(input);
+		const elapsed = performance.now() - start;
+
+		expect(result).toBeNull();
+		expect(elapsed).toBeLessThan(50);
+	});
+
+	it("accepts MIME parameters and uppercase schemes", () => {
+		expect(parseDataUri("data:text/plain;charset=utf-8;base64,SGVsbG8=")).toEqual([
+			"text/plain",
+			Buffer.from("Hello"),
+		]);
+		const png = "DATA:image/png;base64,iVBORw0KGgo=";
+		expect(isDataUri(png)).toBe(true);
+		expect(parseDataUri(png)).toEqual(["image/png", Buffer.from("89504e470d0a1a0a", "hex")]);
+	});
+
+	it("decodes the entire payload across line breaks", () => {
+		expect(parseDataUri("data:text/plain;base64,SGVs\r\n bG8=")).toEqual(["text/plain", Buffer.from("Hello")]);
+	});
+
 	it("rejects invalid base64 and missing schemes", () => {
 		expect(parseDataUri("data:image/png;base64,!!!not-valid!!!")).toBeNull();
 		expect(parseDataUri("just text")).toBeNull();
@@ -53,6 +85,11 @@ describe("content sanitizer data URI parsing", () => {
 });
 
 describe("content sanitizer entropy heuristic", () => {
+	it("computes entropy per Unicode code point", () => {
+		expect(shannonEntropy("😀😎😀😎")).toBe(1);
+		expect(shannonEntropy("😀😀")).toBe(0);
+	});
+
 	it("separates uniform random-looking text from prose and repeated characters", () => {
 		const uniform = "abcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZ".repeat(2000);
 		const prose = "hello world this is normal english text with common letters and patterns ".repeat(1000);
