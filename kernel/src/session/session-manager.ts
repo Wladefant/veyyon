@@ -1786,10 +1786,12 @@ export class SessionManager {
 		const currentBeforeStage = this.#fileIsCurrent && !this.#rewriteRequired;
 		const originalTitle = stagingSignal ? this.#titleSlotLine() : "";
 		const repairingFailedFork = this.#abortedForkLifecycleLinesByFile.has(sessionFile);
+		let publishedAny = false;
 		const runRewrite = async (): Promise<boolean> => {
 			try {
 				do {
 					stagingSignal?.throwIfAborted();
+					const dirtyBeforePass = this.#atomicRewriteDirty;
 					this.#atomicRewriteDirty = false;
 					if (this.#writer) await this.#closeWriterHandle();
 					if (!this.#sessionFile || this.#sessionFile !== sessionFile) return false;
@@ -1854,6 +1856,7 @@ export class SessionManager {
 						if (this.#diskEpoch !== epoch) return false;
 						// The first publish commits the caller's edits. Any remaining
 						// passes must finish the appends absorbed under this fence.
+						publishedAny = true;
 						stagingSignal = undefined;
 						stagedFrom = Number.POSITIVE_INFINITY;
 						this.#notePublishedFile();
@@ -1869,6 +1872,7 @@ export class SessionManager {
 						}
 					} finally {
 						// Not written, so the next rewrite still owes these entries.
+						if (!published && dirtyBeforePass) this.#atomicRewriteDirty = true;
 						if (!published)
 							this.#firstUpdatedEntry = Math.min(
 								this.#firstUpdatedEntry,
@@ -1902,9 +1906,9 @@ export class SessionManager {
 			return await runRewrite();
 		} catch (error) {
 			try {
+				// Restore edited entries before any queued ensureOnDisk can serialize them.
+				if (!publishedAny) rollback?.();
 				if (stagingSignal?.aborted && Object.is(error, stagingSignal.reason) && this.#diskEpoch === epoch) {
-					// Restore edited entries before any queued ensureOnDisk can serialize them.
-					rollback?.();
 					if (this.#atomicRewriteDirty) {
 						const drain = async () => {
 							if (this.#diskEpoch !== epoch) return;
