@@ -172,9 +172,16 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 		: (getBundledModels(options.providerId as GeneratedProvider) as Model<TApi>[]);
 	const cache = readModelCache<TApi>(cacheProviderId, ttlMs, now, dbPath);
 	const dynamicModelsAuthoritative = options.dynamicModelsAuthoritative ?? false;
-	const staticFingerprint = fingerprintStatic(staticModels, dynamicModelsAuthoritative);
-	const cacheFingerprintMatches = cache?.staticFingerprint === staticFingerprint && staticFingerprint.length > 0;
-	const hasUsableFreshCache = (cache?.fresh ?? false) && (!dynamicModelsAuthoritative || cacheFingerprintMatches);
+	const modelsDev = options.modelsDev ?? defaultModelsDevFallback<TApi>(options.providerId, options.cacheDbPath);
+	// Both policies can prune ids even when discovery supplies the entire catalog.
+	const policy = dynamicModelsAuthoritative ? "authoritative" : "merged";
+	const overlay = modelsDev?.enrichOnly ? "enrich" : "add";
+	const prefix = `${MODEL_CACHE_FINGERPRINT_VERSION}:${policy}:${overlay}:`;
+	const staticFingerprint = prefix + fingerprintStatic(staticModels);
+	const cacheFingerprintMatches = cache?.staticFingerprint === staticFingerprint;
+	const hasUsableFreshCache =
+		cache?.fresh === true &&
+		(cacheFingerprintMatches || (!dynamicModelsAuthoritative && cache.staticFingerprint.startsWith(prefix)));
 	const dynamicFetcher = options.fetchDynamicModels;
 	const hasDynamicFetcher = typeof dynamicFetcher === "function";
 	const hasAuthoritativeCache = ((cache?.authoritative ?? false) && hasUsableFreshCache) || !hasDynamicFetcher;
@@ -198,7 +205,6 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 		};
 	}
 
-	const modelsDev = options.modelsDev ?? defaultModelsDevFallback<TApi>(options.providerId, options.cacheDbPath);
 	const [fetchedModelsDevModels, fetchedDynamicModels] = shouldFetchFromNetwork
 		? await Promise.all([
 				fetchModelsDev(options, modelsDev),
@@ -478,24 +484,19 @@ function retainModelIds<TApi extends Api>(
  * arms calling `resolveProviderModels` with the same `staticModels` array)
  * skip the JSON+hash work after the first call.
  */
-const MODEL_CACHE_FINGERPRINT_VERSION = "merge-v4";
+const MODEL_CACHE_FINGERPRINT_VERSION = "merge-v5";
 const kStaticFingerprint = Symbol("model-manager.staticFingerprint");
 type ModelArrayWithFingerprint = readonly Model<Api>[] & {
 	[kStaticFingerprint]?: string;
 };
-function fingerprintStatic<TApi extends Api>(
-	models: readonly Model<TApi>[],
-	dynamicModelsAuthoritative = false,
-): string {
-	if (models.length === 0) return `${MODEL_CACHE_FINGERPRINT_VERSION}:empty`;
-	if (dynamicModelsAuthoritative)
-		return `${MODEL_CACHE_FINGERPRINT_VERSION}:authoritative:${fingerprintStatic(models)}`;
+function fingerprintStatic<TApi extends Api>(models: readonly Model<TApi>[]): string {
+	if (models.length === 0) return "empty";
 	const tagged = models as ModelArrayWithFingerprint;
 	const cached = tagged[kStaticFingerprint];
 	if (cached !== undefined) return cached;
 	// `Bun.hash` returns a `bigint`; base36 keeps the string short for the
 	// SQLite column without sacrificing distinguishability.
-	const fingerprint = `${MODEL_CACHE_FINGERPRINT_VERSION}:${Bun.hash(JSON.stringify(models)).toString(36)}`;
+	const fingerprint = Bun.hash(JSON.stringify(models)).toString(36);
 	tagged[kStaticFingerprint] = fingerprint;
 	return fingerprint;
 }
