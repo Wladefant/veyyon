@@ -3,7 +3,7 @@ import { buildModel } from "@veyyon/catalog/build";
 import { Effort } from "@veyyon/catalog/effort";
 import { mapEffortToAnthropicAdaptiveEffort, requireSupportedEffort } from "@veyyon/catalog/model-thinking";
 
-const higher = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max];
+const higher = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max] as const;
 
 function customModel(mode: "anthropic-adaptive" | "effort", effortMap?: Partial<Record<Effort, string>>) {
 	return buildModel({
