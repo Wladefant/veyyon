@@ -175,7 +175,7 @@ function applyGenerationOptions(data: RequestBody, options: ParsedRequest["optio
 
 /**
  * Copies the request's identity, output-shape and routing fields onto `options`, setting only the
- * fields the request names. An effort or service tier outside the known set is dropped.
+ * fields the request names. The schema rejects unknown efforts before this step.
  */
 function applyRequestOptions(
 	data: RequestBody,
@@ -185,7 +185,8 @@ function applyRequestOptions(
 	if (data.user !== undefined) options.user = data.user;
 	if (data.response_format !== undefined) options.responseFormat = data.response_format;
 	if (data.parallel_tool_calls !== undefined) options.parallelToolCalls = data.parallel_tool_calls;
-	if (isEffort(data.reasoning_effort)) options.reasoning = data.reasoning_effort;
+	if (data.reasoning_effort === "none") options.disableReasoning = true;
+	else if (isEffort(data.reasoning_effort)) options.reasoning = data.reasoning_effort;
 	if (isServiceTier(data.service_tier)) options.serviceTier = data.service_tier;
 	if (data.metadata !== undefined) options.metadata = data.metadata;
 	if (promptCacheKey !== undefined) options.promptCacheKey = promptCacheKey;

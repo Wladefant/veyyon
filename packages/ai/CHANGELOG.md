@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Honor `reasoning_effort: "none"` in the Chat Completions auth gateway by disabling reasoning ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Include Devin cache reads and writes in total token usage ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Keep paid xAI API keys from making SuperGrok appear signed in ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Notify Gemini CLI and Antigravity observers before reading each stream and recognize Google and proxy request ID headers across Google providers ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
