@@ -318,23 +318,40 @@ export interface EmbedItem {
 	readonly content: string;
 }
 
+interface EmbeddedItem extends EmbedItem {
+	readonly embeddingJson: string;
+}
+
+// The source can change while the provider runs. Check it in the write itself.
+function insertLiveEmbeddings(db: Database, rows: readonly EmbeddedItem[], model: string): void {
+	const insert = db.prepare(`
+		INSERT OR REPLACE INTO memory_embeddings (memory_id, embedding_json, model)
+		SELECT ?, ?, ?
+		WHERE EXISTS (
+			SELECT 1 FROM working_memory
+			WHERE id = ? AND superseded_by IS NULL AND COALESCE(embed_text, content) = ?
+		) OR EXISTS (
+			SELECT 1 FROM episodic_memory
+			WHERE id = ? AND superseded_by IS NULL AND content = ?
+		)
+	`);
+	db.transaction(() => {
+		for (const { memoryId, content, embeddingJson } of rows) {
+			insert.run(memoryId, embeddingJson, model, memoryId, content, memoryId, content);
+		}
+	})();
+}
+
 async function runEmbedding(beam: BeamMemoryState, items: readonly EmbedItem[]): Promise<void> {
 	try {
 		const matrix = await embed(items.map(item => item.content));
 		if (matrix === null) return;
-		const model = currentEmbeddingModel();
-		const insertEmbedding = beam.db.prepare(
-			"INSERT OR REPLACE INTO memory_embeddings(memory_id, embedding_json, model) VALUES (?, ?, ?)",
-		);
-		const insertMany = beam.db.transaction((rows: readonly EmbedItem[]) => {
-			for (let i = 0; i < rows.length; i += 1) {
-				const vector = matrix[i];
-				const item = rows[i];
-				if (vector === undefined || item === undefined) continue;
-				insertEmbedding.run(item.memoryId, JSON.stringify(Array.from(vector)), model);
-			}
-		});
-		insertMany(items);
+		const rows: EmbeddedItem[] = [];
+		for (const [i, item] of items.entries()) {
+			const vector = matrix[i];
+			if (vector !== undefined) rows.push({ ...item, embeddingJson: encodeEmbeddingJson(Array.from(vector)) });
+		}
+		insertLiveEmbeddings(beam.db, rows, currentEmbeddingModel());
 	} catch (error) {
 		// Background embedding generation is best-effort: a failing provider, a closed DB
 		// during shutdown, or a transient API error must never disrupt the synchronous
