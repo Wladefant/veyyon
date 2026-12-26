@@ -47,17 +47,25 @@ export function sanitizeAssistantForReparentedHistory(message: AssistantMessage)
 const NON_WHITESPACE_RE = /\S/;
 
 /**
- * Whether an assistant turn stopped with nothing a turn can use: no tool call and no text beyond
- * whitespace. A "stop" that only reasons does not answer the user and gives the agent loop no tool
- * call to run. An orphaned toolUse stop (no tool_use block) corrupts Anthropic history: a later
- * tool_result has nothing to anchor to, and thinking alone cannot anchor one.
+ * Signed and redacted thinking carry provider state across normal stops.
+ * A toolUse stop still needs a tool call to anchor a later tool result.
  */
 export function isEmptyAssistantStop(assistantMessage: AssistantMessage): boolean {
 	const { stopReason } = assistantMessage;
 	if (stopReason !== "stop" && stopReason !== "toolUse") return false;
 	for (const content of assistantMessage.content) {
 		if (content.type === "toolCall") return false;
+		if (stopReason === "toolUse") continue;
 		if (content.type === "text" && NON_WHITESPACE_RE.test(content.text)) return false;
+		if (
+			content.type === "thinking" &&
+			typeof content.thinkingSignature === "string" &&
+			content.thinkingSignature.trim().length > 0
+		)
+			return false;
+		if (content.type === "redactedThinking" && typeof content.data === "string" && content.data.trim().length > 0) {
+			return false;
+		}
 	}
 	return true;
 }
