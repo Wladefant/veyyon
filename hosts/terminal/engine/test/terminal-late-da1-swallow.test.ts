@@ -95,6 +95,13 @@ describe("DA1 replies after startup", () => {
 		});
 	}
 
+	it("preserves a printable key that invalidates a flushed reply", () => {
+		process.stdin.emit("data", "\x1b[?62");
+		vi.advanceTimersByTime(100);
+		process.stdin.emit("data", ":c");
+		expect(received).toEqual([":", "c"]);
+	});
+
 	it("starts a fresh deadline for a second split reply", () => {
 		process.stdin.emit("data", "\x1b[?62");
 		vi.advanceTimersByTime(400);

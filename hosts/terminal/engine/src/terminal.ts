@@ -622,6 +622,7 @@ const PRIVATE_CSI_REASSEMBLY_TTL_MS = 500;
  * its terminator arrived (split across stdin reads). Reassembles DA1, kitty and Mode 2031 replies.
  */
 const PRIVATE_CSI_PARTIAL = /^\x1b\[\?[\d;]*[\x20-\x2f]*$/;
+const PRIVATE_CSI_COMPLETE = /^\x1b\[\?[\d;]*[\x20-\x2f]*[\x40-\x7e]$/;
 
 /** DECRPM private-mode report (DECRQM reply): `\x1b[?<mode>;<status>$y`. */
 const DECRPM_RESPONSE = /^\x1b\[\?(\d+);(\d+)\$y$/;
@@ -1132,11 +1133,9 @@ export class ProcessTerminal implements Terminal {
 		this.#privateCsiResponseBuffer = "";
 		// A runaway partial whose terminator never arrives is dropped.
 		if (buffered.length > REPLY_REASSEMBLY_MAX) return undefined;
-		// The terminator arrived: the reassembled reply goes to the reply handlers.
-		if (endsWithCsiFinalByte(buffered)) return buffered;
-		// Still a valid private CSI prefix: keep accumulating. A partial that diverged
-		// from one is probe noise and is dropped, never forwarded as input.
-		if (PRIVATE_CSI_PARTIAL.test(buffered)) this.#privateCsiResponseBuffer = buffered;
+		if (PRIVATE_CSI_COMPLETE.test(buffered)) return buffered;
+		if (!PRIVATE_CSI_PARTIAL.test(buffered)) return sequence;
+		this.#privateCsiResponseBuffer = buffered;
 		return undefined;
 	}
 
