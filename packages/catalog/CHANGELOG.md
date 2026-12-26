@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Send string `tool_choice` values to LM Studio by default ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Retry empty dynamic model discovery after five minutes instead of waiting for the full cache lifetime ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Clamp Anthropic adaptive `minimal` effort to `low` for custom providers ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Set the Devin runtime temperature floor to `0.0001` and honor higher model overrides ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
