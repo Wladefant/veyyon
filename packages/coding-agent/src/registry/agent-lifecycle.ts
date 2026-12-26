@@ -875,6 +875,7 @@ export class AgentLifecycleManager {
 
 	/** Teardown everything (process exit / main session dispose). */
 	async dispose(): Promise<void> {
+		if (AgentLifecycleManager.#global === this) AgentLifecycleManager.#global = undefined;
 		this.#disposed = true;
 		this.#orphanCleanupPending = false;
 		this.#unsubscribe?.();
