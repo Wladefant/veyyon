@@ -2473,10 +2473,45 @@ export interface MistralModelManagerConfig {
 	fetch?: FetchImpl;
 }
 
+function mapMistralModel(
+	entry: OpenAICompatibleModelRecord,
+	defaults: ModelSpec<"openai-completions">,
+	reference: ModelSpec<"openai-completions"> | undefined,
+): ModelSpec<"openai-completions"> | null {
+	// OpenAI-compatible gateways may omit Mistral's capability record.
+	const capabilities = isRecord(entry.capabilities) ? entry.capabilities : undefined;
+	if (capabilities && capabilities.completion_chat !== true) return null;
+
+	const model = mapWithBundledReference(entry, defaults, reference);
+	return {
+		...model,
+		input: capabilities?.vision === true && !model.input.includes("image") ? [...model.input, "image"] : model.input,
+		reasoning: model.reasoning || capabilities?.reasoning === true,
+		contextWindow: toPositiveNumber(entry.max_context_length, model.contextWindow),
+	};
+}
+
 export function mistralModelManagerOptions(
 	config?: MistralModelManagerConfig,
 ): ModelManagerOptions<"openai-completions"> {
-	return createSimpleOpenAICompletionsOptions("mistral", "https://api.mistral.ai/v1", config);
+	const providerId = "mistral";
+	const apiKey = config?.apiKey;
+	const references = createBundledReferenceMap<"openai-completions">(providerId);
+	return {
+		providerId,
+		...(apiKey && {
+			fetchDynamicModels: hooks =>
+				fetchOpenAICompatibleModels({
+					onFailure: hooks?.onFailure,
+					api: "openai-completions",
+					provider: providerId,
+					baseUrl: config?.baseUrl ?? "https://api.mistral.ai/v1",
+					apiKey,
+					mapModel: (entry, defaults) => mapMistralModel(entry, defaults, references.get(defaults.id)),
+					fetch: config?.fetch,
+				}),
+		}),
+	};
 }
 
 // ---------------------------------------------------------------------------

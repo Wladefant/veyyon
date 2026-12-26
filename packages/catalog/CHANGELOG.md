@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Mistral discovery filters non-chat models when capabilities are supplied and reads vision, reasoning, and context limits (Refs #107).
 - GitHub Copilot infers reasoning for Claude 3.7 and later on the Anthropic Messages API when no bundled reference exists (Refs #107).
 - Model discovery refreshes cached catalogs when authoritative discovery or enrichment-only mode changes, even with no static models (Refs #107).
 - Authenticated OpenRouter discovery excludes models prohibited by workspace guardrails ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi e81da9ed06f8).
