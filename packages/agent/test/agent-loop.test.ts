@@ -1026,7 +1026,7 @@ describe("agentLoop with AgentMessage", () => {
 		expect(toolCall?.type === "toolCall" ? toolCall.intent : "missing").toBeUndefined();
 	});
 
-	it.each([false, true])("bounds harness intent before execution (repaired: %s)", async repaired => {
+	it.each([false, true])("executes calls with 200- and 201-character intents (repaired: %s)", async repaired => {
 		const toolSchema = type({ value: "string" });
 		const executed: string[] = [];
 		const tool: AgentTool<typeof toolSchema> = {
@@ -1072,13 +1072,11 @@ describe("agentLoop with AgentMessage", () => {
 			undefined,
 			mock.stream,
 		).result();
-		expect(executed).toEqual(["200"]);
-		const rejection = messages.find(message => message.role === "toolResult" && message.toolCallId === "intent-201");
-		expect(rejection?.role === "toolResult" && rejection.isError).toBe(true);
-		expect(rejection?.role === "toolResult" && rejection.content).toContainEqual({
-			type: "text",
-			text: "`i` is a short intent label (at most 200 chars); the value you sent is 201 chars. The tool was not run. Put that content in the tool's own parameters and retry with a brief `i`.",
-		});
+		expect(executed).toEqual(["200", "201"]);
+		for (const call of calls) {
+			const result = messages.find(message => message.role === "toolResult" && message.toolCallId === call.id);
+			expect(result).toMatchObject({ role: "toolResult", isError: false });
+		}
 	});
 
 	it("repairs malformed JSON then strips intent before tool execution", async () => {
@@ -1146,7 +1144,7 @@ describe("agentLoop with AgentMessage", () => {
 		}
 	});
 
-	it("rejects a tool call whose intent field carries the payload instead of a label", async () => {
+	it("requires write content even when the intent field carries the payload", async () => {
 		const writeSchema = type({ path: "string", content: "string" });
 		const written: Record<string, unknown>[] = [];
 		const writeTool: AgentTool<typeof writeSchema> = {
@@ -1161,7 +1159,7 @@ describe("agentLoop with AgentMessage", () => {
 		};
 
 		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [writeTool] };
-		const oversizedPayload = "const a = 1;\n".repeat(30); // > 200 chars
+		const misplacedPayload = "const a = 1;\n".repeat(30);
 
 		const mock = createMockModel({
 			responses: [
@@ -1171,7 +1169,7 @@ describe("agentLoop with AgentMessage", () => {
 							type: "toolCall",
 							id: "call-1",
 							name: "write",
-							arguments: { path: "src/main.ts", [INTENT_FIELD]: oversizedPayload },
+							arguments: { path: "src/main.ts", [INTENT_FIELD]: misplacedPayload },
 						},
 					],
 				},
@@ -1196,7 +1194,9 @@ describe("agentLoop with AgentMessage", () => {
 		expect(toolResult).toBeDefined();
 		expect(toolResult?.details).toMatchObject({ isError: true });
 		const firstContent = toolResult?.content[0];
-		expect(firstContent && "text" in firstContent ? firstContent.text : "").toContain("is a short intent label");
+		const error = firstContent && "text" in firstContent ? firstContent.text : "";
+		expect(error).toMatch(/content[^\n]*(?:missing|required)/i);
+		expect(error).not.toContain("is a short intent label");
 	});
 
 	it("permits tools that legitimately declare an 'i' parameter to accept long values", async () => {
