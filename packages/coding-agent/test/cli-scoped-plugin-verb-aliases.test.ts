@@ -13,12 +13,26 @@ describe("scoped plugin verb aliases", () => {
 		});
 	}
 
-	test("install redirects scoped IDs but keeps the bare command", () => {
+	test("install accepts scoped IDs, versioned packages and Git URLs", () => {
 		expect(resolveCliArgv(["install"])).toEqual({ argv: ["install"] });
-		expect(resolveCliArgv(["install", "review@official"])).toEqual({
-			error: expect.stringContaining("veyyon plugin install"),
-		});
+		for (const source of ["review@official", "my-pkg@1.2.3", "git@github.com:user/repo.git"]) {
+			expect(resolveCliArgv(["install", source])).toEqual({ argv: ["install", source] });
+		}
 	});
+
+	for (const [verb, flag] of [
+		["uninstall", "--force"],
+		["uninstall", "--dry-run"],
+		["enable", "--local"],
+		["enable", "--json"],
+		["enable", "--fix"],
+	]) {
+		test(`${verb} ${flag} preserves the scoped plugin ID`, () => {
+			expect(resolveCliArgv([verb, flag, "review@official"])).toEqual({
+				error: expect.stringContaining(`veyyon plugin ${verb}`),
+			});
+		});
+	}
 
 	test("ordinary prompts, file references and flag values still launch", () => {
 		for (const args of [

@@ -275,24 +275,25 @@ const RESERVED_TOP_LEVEL_WORDS = new Map<string, string>([
 	],
 ]);
 
-for (const verb of ["install", "uninstall", "upgrade", "enable", "disable"]) {
+for (const verb of ["uninstall", "upgrade", "enable", "disable"]) {
 	RESERVED_TOP_LEVEL_WORDS.set(
 		verb,
 		`Use \`veyyon plugin ${verb} <name@marketplace>\` to manage plugins, or \`veyyon launch ${verb}\` to send a prompt.`,
 	);
 }
 
+const PLUGIN_BOOLEAN_FLAGS = new Set(["--json", "--fix", "--force", "--dry-run", "--local"]);
+
 export function reservedTopLevelWordMessage(argv: readonly string[]): string | undefined {
 	const verb = argv[0];
 	const hint = RESERVED_TOP_LEVEL_WORDS.get(verb);
-	// Bare install is a registered command.
-	if (argv.length === 1) return verb === "install" ? undefined : hint;
+	if (argv.length === 1) return hint;
 	if (!hint || verb === "list" || verb === "extensions") return undefined;
 	for (let index = 1; index < argv.length; index += 1) {
 		const arg = argv[index];
 		if (arg === "--") break;
 		if (arg.startsWith("-")) {
-			if (flagConsumesValue(arg, argv[index + 1])) index += 1;
+			if (!PLUGIN_BOOLEAN_FLAGS.has(arg) && flagConsumesValue(arg, argv[index + 1])) index += 1;
 			continue;
 		}
 		if (/^[^@\s]+@[^@\s]+$/.test(arg)) return hint;
