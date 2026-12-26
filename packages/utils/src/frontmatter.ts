@@ -135,7 +135,7 @@ export interface FrontmatterOptions {
 	source?: unknown;
 	/** Fallback frontmatter values */
 	fallback?: Record<string, unknown>;
-	/** Normalize the content */
+	/** Normalize line endings and ignore HTML comments in frontmatter */
 	normalize?: boolean;
 	/** Level of error handling */
 	level?: "off" | "warn" | "fatal";
@@ -153,17 +153,25 @@ export function parseFrontmatter(
 	const loc = location ?? source;
 	const frontmatter: Record<string, unknown> = { ...fallback };
 
-	const normalized = normalize ? stripHtmlComments(content.replace(/\r\n?/g, "\n")) : content;
-	if (!normalized.startsWith("---")) {
+	const normalized = normalize ? content.replace(/\r\n?/g, "\n") : content;
+	let start = 0;
+	while (normalize && normalized.startsWith("<!--", start)) {
+		const end = normalized.indexOf("-->", start + 4);
+		if (end === -1) break;
+		start = end + 3;
+		while (/\s/.test(normalized.charAt(start))) start++;
+	}
+	if (!normalized.startsWith("---", start)) {
 		return { frontmatter, body: normalized };
 	}
 
-	const endIndex = normalized.indexOf("\n---", 3);
+	const endIndex = normalized.indexOf("\n---", start + 3);
 	if (endIndex === -1) {
 		return { frontmatter, body: normalized };
 	}
 
-	const metadata = normalized.slice(4, endIndex);
+	const rawMetadata = normalized.slice(start + 4, endIndex);
+	const metadata = normalize ? stripHtmlComments(rawMetadata) : rawMetadata;
 	const body = normalized.slice(endIndex + 4).trim();
 
 	try {
