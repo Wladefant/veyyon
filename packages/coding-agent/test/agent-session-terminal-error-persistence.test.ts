@@ -78,6 +78,27 @@ afterEach(async () => {
 });
 
 describe("AgentSession terminal error persistence", () => {
+	async function persistWithPriorError(errorMessage: string) {
+		const { session, sessionManager } = await createHarness([{ content: [], stopReason: "error", errorMessage }]);
+		session.subscribe(event => {
+			if (event.type !== "message_end" || event.message.role !== "assistant") return;
+			// Seed a turn with the exact timestamp and content before terminal persistence runs.
+			sessionManager.appendMessage({ ...event.message, errorMessage: "first failure" });
+		});
+
+		await session.prompt("fail immediately");
+		await session.waitForIdle();
+		return persistedErrorTurns(sessionManager).map(turn => turn.errorMessage);
+	}
+
+	it("keeps distinct terminal errors in the same millisecond", async () => {
+		expect(await persistWithPriorError("second failure")).toEqual(["first failure", "second failure"]);
+	});
+
+	it("deduplicates a replayed terminal error in the same millisecond", async () => {
+		expect(await persistWithPriorError("first failure")).toEqual(["first failure"]);
+	});
+
 	// #6249: a non-retriable provider error on the continuation turn after a failed
 	// tool result ended the run, but #persistSessionMessageIfMissing dropped the
 	// empty error turn, so the session JSONL stopped at the tool result and the

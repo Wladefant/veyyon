@@ -343,7 +343,16 @@ export class MessagePersistence {
 			const other = entry.message.timestamp;
 			if (finite && other !== timestamp && Number.isFinite(other)) continue;
 			if (sessionMessagePersistenceKey(entry.message) !== key) continue;
-			if (!sameContent || sameMessageContent(entry.message, message)) return true;
+			if (!sameContent) return true;
+			if (!sameMessageContent(entry.message, message)) continue;
+			if (
+				entry.message.role === "assistant" &&
+				message.role === "assistant" &&
+				entry.message.errorMessage !== message.errorMessage
+			) {
+				continue;
+			}
+			return true;
 		}
 		return false;
 	}
