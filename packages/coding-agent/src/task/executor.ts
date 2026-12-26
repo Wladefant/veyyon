@@ -1438,7 +1438,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		error: resolveSubagentErrorText(exitCode, stderr, rawOutput, wasAborted),
 		terminalOutcome,
 		aborted: wasAborted,
-		cancellationAcknowledged: wasAborted ? monitor.abortCleanupSettled() : true,
+		cancellationAcknowledged: wasAborted ? !monitor.hadActiveSession() || monitor.abortCleanupSettled() : true,
 		abortReason: finalAbortReason,
 		usage: monitor.hasUsage() ? monitor.accumulatedUsage : undefined,
 		outputPath,
@@ -1743,10 +1743,13 @@ export async function runSubagentFollowUpTurn(options: FollowUpTurnOptions): Pro
 
 		monitor.setActiveSession(session);
 		const unsubscribe = monitor.attach(session);
-		let outcome: DriveOutcome;
+		let outcome: DriveOutcome = { turnCutShort: false, turnAborted: false };
 		try {
 			outcome = await driveSessionToYield(session, monitor, message, agent.output);
 		} finally {
+			if ((outcome.turnAborted || monitor.abortSignal.aborted) && monitor.getActiveSession()) {
+				void monitor.abortActiveSession();
+			}
 			await settleActiveSessionAbort(monitor);
 			unsubscribe();
 			const active = monitor.getActiveSession();
@@ -2553,6 +2556,15 @@ async function settleActiveSessionAbort(
  */
 async function releaseRunSession(release: RunRelease): Promise<AgentRef | undefined> {
 	const { options, monitor } = release;
+	const activeSession = monitor.getActiveSession();
+	const isTerminalCancellation =
+		(release.turnAborted || monitor.drainingCallerCancellation()) && monitor.abortKind() !== "budget";
+	if (activeSession && (isTerminalCancellation || release.turnAborted || monitor.abortSignal.aborted)) {
+		if (isTerminalCancellation) {
+			activeSession.fenceTurnsForCancellation?.();
+		}
+		void monitor.abortActiveSession();
+	}
 	let abortSettlement = await settleActiveSessionAbort(monitor, options);
 	if (abortSettlement !== "caller-drained" && monitor.drainingCallerCancellation()) {
 		abortSettlement = await settleActiveSessionAbort(monitor, options);

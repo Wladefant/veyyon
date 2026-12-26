@@ -343,6 +343,7 @@ export interface AgentRunMonitor {
 	watchdogPhase(): WatchdogPhase;
 	stallRecoveryCount(): number;
 	prepareStallRecovery(): boolean;
+	hadActiveSession(): boolean;
 	abortCleanupSettled(): boolean;
 	finish(): void;
 }
@@ -420,6 +421,7 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 	let abortController = new AbortController();
 	let abortSignal = abortController.signal;
 	let activeSession: AgentSession | null = null;
+	let hadActiveSession = false;
 	let yieldCalled = false;
 	let watchdogPhase: WatchdogPhase = "startup";
 	let lastProgressEventAt = Date.now();
@@ -486,7 +488,7 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 		if (!session) return Promise.resolve();
 		activeSessionAbortPromise ??= session.abort().then(
 			() => {
-				abortCleanupSettled = true;
+				abortCleanupSettled = !session.isStreaming;
 			},
 			error => {
 				abortCleanupSettled = false;
@@ -1430,11 +1432,14 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 		setActiveSession: session => {
 			if (session !== activeSession) clearWaitHints();
 			activeSession = session;
+			if (session) hadActiveSession = true;
 			if (session && drainingCallerCancellation) {
 				markAbortSettling(true);
 				session.fenceTurnsForCancellation();
 				void abortActiveSession();
-			} else if (session && !resolved && !abortSignal.aborted) {
+			} else if (session && abortSignal.aborted) {
+				void abortActiveSession();
+			} else if (session && !resolved) {
 				armPhaseWatchdog();
 			}
 		},
@@ -1448,6 +1453,7 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 		watchdogPhase: () => watchdogPhase,
 		stallRecoveryCount: () => stallRecoveries,
 		prepareStallRecovery,
+		hadActiveSession: () => hadActiveSession,
 		abortCleanupSettled: () => abortCleanupSettled,
 		finish: () => {
 			clearTimeout(watchdogTimer);
