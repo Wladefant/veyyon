@@ -814,6 +814,7 @@ export function closeDb(): void {
 		db.close(true);
 		db = null;
 	}
+	catalogCostsRepairedSince = undefined;
 }
 
 function rowToMessageStats(row: MessageRow): MessageStats {
