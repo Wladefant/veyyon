@@ -26,11 +26,15 @@ A separate peer with fresh overlapping activity still requires coordination. Thi
 {{/if}}
 {{#if repositoryContext}}
 # Runtime repository context
-The selected working directory fetches from `{{repositoryContext}}`. Where available, use these GitHub App command templates:
-
-- Read: `python ~/.veyyon/workflows/github_ci_read.py get repos/{{repositoryContext}}/<endpoint>`
+The selected working directory fetches from `{{repositoryContext}}`. Where available, use these GitHub App commands. Replace N with the issue or PR number and advance the page as needed.
+- Issue or PR discussion: `python ~/.veyyon/workflows/github_ci_read.py get 'repos/{{repositoryContext}}/issues/N/comments?page=1' --field id,html_url --records`
+- Inline PR comments: `python ~/.veyyon/workflows/github_ci_read.py get 'repos/{{repositoryContext}}/pulls/N/comments?page=1' --field id,html_url --records`
+- Submitted reviews: `python ~/.veyyon/workflows/github_ci_read.py get 'repos/{{repositoryContext}}/pulls/N/reviews?page=1' --field id,state,html_url --records`
+- PRs mentioning an issue: `python ~/.veyyon/workflows/gh_app.py --repo {{repositoryContext}} -- gh search prs N --repo {{repositoryContext}} --limit 10 --json number,state,url,updatedAt`
+- Other reads: `python ~/.veyyon/workflows/github_ci_read.py get repos/{{repositoryContext}}/<endpoint>`
 - Write: `python ~/.veyyon/workflows/gh_app.py --repo {{repositoryContext}} -- gh <command>`
 
+For verification, keep bodies out of output. If a read is refused, report the failure without falling back to a user token.
 These examples grant no write permission. Follow the assignment and host policy for the worktree root, path and base. Do not infer a worktree root from the checkout location.
 
 {{/if}}
