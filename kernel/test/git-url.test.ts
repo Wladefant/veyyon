@@ -28,7 +28,18 @@ describe("parseGitUrl", () => {
 		expect(parseGitUrl("https://gitlab.com/group/sub/plugin/")?.path).toBe("group/sub/plugin");
 	});
 
-	test("rejects a project consisting only of the .git suffix", () => {
-		expect(parseGitUrl("https://github.com/user/.git")).toBeNull();
+	test.each([
+		"https://github.com/user/.git",
+		"https://github.com/user/.git/",
+		"https://gitlab.com/group/sub/.git/",
+		"https://git.internal.example/org/.git/",
+		"https://github.com/user/",
+		"https://git.internal.example/org//plugin/",
+	])("rejects an empty repository path segment in %s", url => {
+		expect(parseGitUrl(url)).toBeNull();
+	});
+
+	test("normalizes a generic project with a trailing slash after .git", () => {
+		expect(parseGitUrl("https://git.internal.example/org/plugin.git/")?.path).toBe("org/plugin");
 	});
 });

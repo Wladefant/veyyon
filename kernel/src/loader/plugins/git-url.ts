@@ -234,9 +234,10 @@ function parseGenericGitUrl(url: string): GitSource | null {
 	}
 
 	// A rejected known-host URL can reach this fallback with an empty project.
-	if (repoPath.endsWith("/.git")) return null;
-	const normalizedPath = repoPath.replace(/\.git$/, "").replace(/^\/+/, "");
-	if (!host || !normalizedPath || normalizedPath.split("/").length < 2) return null;
+	const trimmedPath = repoPath.replace(/\/+$/, "");
+	const normalizedPath = trimmedPath.replace(/^\/+/, "").replace(/\.git$/, "");
+	const segments = normalizedPath.split("/");
+	if (!host || segments.length < 2 || segments.includes("")) return null;
 
 	const effectiveRef = ref || hashRef || undefined;
 	return { type: "git", repo, host, path: normalizedPath, ref: effectiveRef, pinned: Boolean(effectiveRef) };
