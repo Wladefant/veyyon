@@ -247,7 +247,7 @@ const MAX_REPLAY_RAW_JSON_LENGTH = 512;
 const replayArgumentsCache = new WeakMap<object, { raw: unknown; replay: string }>();
 
 /**
- * `arguments` to replay for a native `function_call`: the stored string when it parses, `{}` when it is
+ * `arguments` to replay for a native `function_call`: the stored string when it encodes an object, `{}` when it is
  * absent or blank, else the `{__parseError, __rawJson}` diagnostic the stream paths already record.
  *
  * Unparsable text (a stream cut off mid-JSON) 400s the whole request, and dropping the call instead
@@ -258,15 +258,24 @@ function replayFunctionCallArguments(item: Record<string, unknown>): string {
 	const cached = replayArgumentsCache.get(item);
 	if (cached && cached.raw === raw) return cached.replay;
 	let replay = "{}";
-	if (typeof raw === "string" && raw.trim().length > 0) {
+	if (raw !== undefined && (typeof raw !== "string" || raw.trim().length > 0)) {
+		let text = "";
 		try {
-			JSON.parse(raw);
+			if (typeof raw !== "string") {
+				text = JSON.stringify(raw) ?? String(raw);
+				throw new TypeError("Expected a JSON object string");
+			}
+			text = raw;
+			const parsed: unknown = JSON.parse(raw);
+			if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+				throw new TypeError("Expected a JSON object");
+			}
 			replay = raw;
 		} catch (error) {
 			const rawJson =
-				raw.length <= MAX_REPLAY_RAW_JSON_LENGTH
-					? raw
-					: `${raw.slice(0, MAX_REPLAY_RAW_JSON_LENGTH)}… [truncated ${raw.length - MAX_REPLAY_RAW_JSON_LENGTH} chars]`;
+				text.length <= MAX_REPLAY_RAW_JSON_LENGTH
+					? text
+					: `${text.slice(0, MAX_REPLAY_RAW_JSON_LENGTH)}… [truncated ${text.length - MAX_REPLAY_RAW_JSON_LENGTH} chars]`;
 			replay = JSON.stringify({
 				__parseError: error instanceof Error ? error.message : String(error),
 				__rawJson: rawJson,
