@@ -21,6 +21,7 @@
  * The public types, the sqlite store and the row predicates are re-exported from this module.
  */
 
+import { $pickenv } from "@veyyon/utils/env";
 import * as logger from "@veyyon/utils/logger";
 import { clamp } from "@veyyon/utils/math";
 import { errorMessage } from "@veyyon/utils/type-guards";
@@ -1994,6 +1995,12 @@ export class AuthStorage {
 		return forgotten;
 	}
 
+	// Explicit xai-oauth requests can borrow XAI_API_KEY, but only a dedicated
+	// token makes SuperGrok available for automatic model selection.
+	#dedicatedEnvKey(provider: string): string | undefined {
+		return provider === "xai-oauth" ? $pickenv("XAI_OAUTH_TOKEN") : getEnvApiKey(provider);
+	}
+
 	/**
 	 * Check if any form of auth is configured for a provider.
 	 * Unlike getApiKey(), this doesn't refresh OAuth tokens.
@@ -2003,7 +2010,7 @@ export class AuthStorage {
 		if (this.#configOverrides.has(provider)) return true;
 		if (this.#getCredentialsForProvider(provider).length > 0) return true;
 		if (this.#configFallbacks.has(provider)) return true;
-		if (getEnvApiKey(provider)) return true;
+		if (this.#dedicatedEnvKey(provider)) return true;
 		if (this.#chatgptWebOAuthFallback(provider)) return true;
 		if (this.#fallbackResolver?.(provider)) return true;
 		return false;
@@ -2016,7 +2023,7 @@ export class AuthStorage {
 		if (this.#getCredentialsForProvider(provider).length > 0) return true;
 		if (this.#configFallbacks.has(provider)) return true;
 		if (this.#chatgptWebOAuthFallback(provider)) return true;
-		const envKey = getEnvApiKey(provider);
+		const envKey = this.#dedicatedEnvKey(provider);
 		if (envKey && envKey !== AUTHENTICATED_API_KEY_SENTINEL) return true;
 		const fallback = this.#fallbackResolver?.(provider);
 		return Boolean(fallback && fallback !== AUTHENTICATED_API_KEY_SENTINEL);
@@ -2060,7 +2067,7 @@ export class AuthStorage {
 			return { kind: "api_key" };
 		}
 		if (this.#configFallbacks.has(provider)) return { kind: "config" };
-		if (getEnvApiKey(provider)) return { kind: "env", envVar: getEnvApiKeyName(provider) };
+		if (this.#dedicatedEnvKey(provider)) return { kind: "env", envVar: getEnvApiKeyName(provider) };
 		if (stored.some(credential => credential.type === "api_key")) return { kind: "api_key" };
 		if (this.#fallbackResolver?.(provider)) return { kind: "fallback" };
 		return undefined;
