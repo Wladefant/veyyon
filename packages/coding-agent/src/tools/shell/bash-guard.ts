@@ -624,6 +624,12 @@ function endOfCommandSubstitution(line: string, open: number, syntax: ShellSynta
 			if (ch === frame.quote) delete frame.quote;
 			continue;
 		}
+		if (ch === "#" && /[\s();|&]/.test(line[index - 1]!)) {
+			const newline = line.indexOf("\n", index);
+			if (newline < 0) return line.length;
+			index = newline;
+			continue;
+		}
 		if (ch === "'" || ch === '"') frame.quote = ch;
 		else if (ch === "(") stack.push({ cases: 0 });
 		else if (ch === ")" && !frame.cases) {
@@ -1260,7 +1266,7 @@ function instantiateExpansions(text: string, value: string): string | undefined 
 		}
 		if (character === "$" && text[index + 1] === "(") {
 			result += value;
-			index = endOfCommandSubstitution(text, index + 1);
+			index = endOfCommandSubstitution(text, index + 1, "posix");
 			continue;
 		}
 		if (character === "$" && text[index + 1] === "{") {
@@ -1536,7 +1542,7 @@ export function hostReachableCommand(
 	return result;
 }
 
-const PROCESS_STOP_PREFIX = /^(?:command|exec|then|do|else|if|elif|while|until|!|\{)$/;
+const PROCESS_STOP_PREFIX = /^(?:command|exec|builtin|then|do|else|if|elif|while|until|!|\{)$/;
 const CMD_SCRIPT_FLAG = /^\/{1,2}[ck]$/i;
 const POWERSHELL_SCRIPT_FLAG = /^[-/](?:c|co|com|comm|comma|comman|command)$/i;
 const SLOT_RUNNERS: Record<string, true> = { vitest: true, jest: true, pytest: true, tsc: true };
@@ -1679,6 +1685,17 @@ const RECURSIVE_DELETE_DENIAL =
 const OPAQUE_SHELL_DENIAL =
 	"Cannot check this shell command for recursive deletion. Supply a complete, readable command or use an approved cleanup operation.";
 
+function powerShellValueFlag(text: string): boolean {
+	if (!/^[-/]./.test(text)) return false;
+	const flag = text.slice(1).toLowerCase();
+	return (
+		["ep", "in", "out", "v"].includes(flag) ||
+		["executionpolicy", "windowstyle", "inputformat", "outputformat", "version", "configurationname"].some(name =>
+			name.startsWith(flag),
+		)
+	);
+}
+
 function isEncodedCommand({ text }: CommandWord): boolean {
 	if (!text.startsWith("-") && !text.startsWith("/")) return false;
 	const flag = text.slice(1).toLowerCase();
@@ -1740,7 +1757,8 @@ function isDirectRecursiveDelete(name: string, args: readonly CommandWord[], syn
 
 // Consume only options belonging to this wrapper. Its operand may itself be a wrapper.
 const WRAPPER_VALUES = new Map<string, RegExp>([
-	["env", /^(?:-[uC]|--unset|--chdir)$/],
+	["env", /^(?:-[uCS]|--unset|--chdir|--split-string)$/],
+	["exec", /^-a$/],
 	["sudo", /^(?:-[ughorptCDRTU]|--user|--group|--host|--prompt|--chdir|--chroot|--role|--type|--command-timeout)$/],
 	["doas", /^-[uC]$/],
 	["nice", /^(?:-n|--adjustment)$/],
@@ -1751,7 +1769,22 @@ const WRAPPER_VALUES = new Map<string, RegExp>([
 	["nohup", /^$/],
 ]);
 
-function commandPosition(words: readonly CommandWord[], syntax: ShellSyntax): number {
+function wrapperValueOption(option: string, takesValue: RegExp): string | undefined {
+	if (option.startsWith("--")) {
+		const name = option.split("=", 1)[0]!;
+		return takesValue.test(name) ? name : undefined;
+	}
+	// The first value-taking flag consumes the rest of the bundle, if present.
+	for (const flag of option.slice(1)) {
+		const name = `-${flag}`;
+		if (takesValue.test(name)) return name;
+	}
+	return undefined;
+}
+
+function commandWords(input: readonly CommandWord[], syntax: ShellSyntax): CommandWord[] | undefined {
+	const words = input.slice();
+	let splits = 0;
 	let start = 0;
 	while (start < words.length) {
 		const word = words[start]!.text;
@@ -1762,7 +1795,7 @@ function commandPosition(words: readonly CommandWord[], syntax: ShellSyntax): nu
 				continue;
 			}
 		}
-		if (word === "command" && /^-[vV]$/.test(words[start + 1]?.text ?? "")) return words.length;
+		if (word === "command" && /^-[vV]$/.test(words[start + 1]?.text ?? "")) return [];
 		if (syntax === "cmd" && word.toLowerCase() === "call") {
 			start += 1;
 			continue;
@@ -1780,7 +1813,16 @@ function commandPosition(words: readonly CommandWord[], syntax: ShellSyntax): nu
 				if (!option.startsWith("-")) break;
 				start++;
 				if (option === "--") break;
-				if (takesValue.test(option)) start++;
+				const flag = wrapperValueOption(option, takesValue);
+				if (!flag) continue;
+				const attached = flag.startsWith("--")
+					? option.slice(flag.length + 1)
+					: option.slice(option.indexOf(flag[1]!) + 1);
+				const value = attached || option.includes("=") ? attached : words[start++]?.text;
+				if (wrapper === "env" && (flag === "-S" || flag === "--split-string") && value) {
+					if (++splits > MAX_INTERPRETED_SHELL_DEPTH) return undefined;
+					words.splice(start, 0, ...splitWords(value));
+				}
 			}
 			if (wrapper === "timeout") start++;
 			continue;
@@ -1788,13 +1830,15 @@ function commandPosition(words: readonly CommandWord[], syntax: ShellSyntax): nu
 		if (!PROCESS_STOP_PREFIX.test(word) && !isPrefixCommand(word) && !(start > 0 && word.startsWith("-"))) break;
 		start += 1;
 	}
-	return start;
+	return words.slice(start);
 }
 
 /** A broker write has no command boundary, even if the caller appended Enter. */
 export function isShellLaunch(application: string, args: readonly string[]): boolean {
 	const words = [application, ...args].map(text => ({ text }));
-	const name = processCommandName(words[commandPosition(words, "posix")]?.text ?? "");
+	const command = commandWords(words, "posix");
+	if (!command) return true;
+	const name = processCommandName(command[0]?.text ?? "");
 	return INTERPRETED_SCRIPT_COMMANDS.get(name) === "afterScriptFlag" || ["cmd", "powershell", "pwsh"].includes(name);
 }
 
@@ -1806,11 +1850,13 @@ function recursiveDeleteInArgv(
 	findAction = false,
 ): string | undefined {
 	if (depth > MAX_INTERPRETED_SHELL_DEPTH) return OPAQUE_SHELL_DENIAL;
-	const start = commandPosition(words, syntax);
-	const executable = (words[start]?.text ?? "").replace(/^@/, "");
+	const command = commandWords(words, syntax);
+	if (!command) return OPAQUE_SHELL_DENIAL;
+	const executable = (command[0]?.text ?? "").replace(/^@/, "");
 	const attached = syntax === "cmd" ? /^(rd|rmdir|del|erase)(\/.*)$/i.exec(executable) : undefined;
 	const name = processCommandName(attached?.[1] ?? executable);
-	const args = words.slice(start + 1);
+	const args = command.slice(1);
+	if (syntax === "cmd" && /%[^%]+%|![^!]+!/.test(executable)) return OPAQUE_SHELL_DENIAL;
 	if (attached) args.unshift({ text: attached[2]! });
 	if (/^[$`]/.test(executable) && args[0]?.text !== "=") return OPAQUE_SHELL_DENIAL;
 	if (findAction && (RECURSIVE_DELETE_COMMANDS.has(name) || Object.hasOwn(POWERSHELL_REMOVE, name)))
@@ -1830,7 +1876,7 @@ function recursiveDeleteInArgv(
 	let script: string | undefined;
 	if (innerSyntax === "cmd") {
 		for (const [i, arg] of args.entries()) {
-			const flag = /^\/(?:\/|(?:[adqsu]|[efv]:(?:on|off))\/)*[ck]/i.exec(arg.text);
+			const flag = /^\/(?:\/|(?:[adqsuxy]|t:[0-9a-f]{1,2}|[efv](?::(?:on|off))?)\/)*[ck]/i.exec(arg.text);
 			if (!flag) continue;
 			const inline = arg.text.slice(flag[0].length);
 			script = (inline ? `${inline} ` : "") + tail(i + 1);
@@ -1847,12 +1893,7 @@ function recursiveDeleteInArgv(
 				break;
 			}
 			if (/^[-/]file$/i.test(arg.text)) break;
-			if (
-				/^[-/](?:executionpolicy|ep|windowstyle|inputformat|outputformat|version|configurationname)$/i.test(
-					arg.text,
-				)
-			)
-				i++;
+			if (powerShellValueFlag(arg.text)) i++;
 			else if (name === "powershell" && !/^[-/]/.test(arg.text)) {
 				script = tail(i);
 				break;
@@ -1865,11 +1906,12 @@ function recursiveDeleteInArgv(
 		const flag = args.findIndex(arg => SCRIPT_FLAG.test(arg.text));
 		if (flag < 0) return undefined;
 		let first = flag + 1;
+		if (/[oO]$/.test(args[flag]!.text)) first++;
 		while (first < args.length && /^[-+][a-zA-Z]+$/.test(args[first]!.text)) {
-			if (/^[-+][oO]$/.test(args[first]!.text)) first++;
+			if (/^[-+][a-zA-Z]*[oO]$/.test(args[first]!.text)) first++;
 			first++;
 		}
-		if (args[first]?.text === "--") first++;
+		if (args[first]?.text === "--" || args[first]?.text === "-") first++;
 		script = args[first]?.text;
 	}
 	if (!script) return undefined;
@@ -1896,7 +1938,7 @@ function recursiveDeleteInText(
 		if (
 			syntax === "powershell" &&
 			command[start - 1] === "(" &&
-			/(?:^|[\s;|])&\s*$/.test(command.slice(0, start - 1))
+			/(?:^|[\s;|])[&.]\s*$/.test(command.slice(0, start - 1))
 		)
 			return OPAQUE_SHELL_DENIAL;
 		const raw = splitWords(text, syntax);
