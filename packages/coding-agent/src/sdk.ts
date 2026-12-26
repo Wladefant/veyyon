@@ -1536,6 +1536,7 @@ class SessionStartup {
 			displayName,
 			kind,
 			parentId,
+			coldRestoredFromDisk: this.#options.coldRestoredFromDisk,
 			session: null,
 			sessionFile: sessionManager.getSessionFile() ?? null,
 			scope: parentId ? undefined : (sessionManager.getSessionId?.() ?? undefined),

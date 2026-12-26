@@ -1,7 +1,8 @@
 /** A real helper must prove its own process and the exact grant, even with fabricated caller records. */
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { type ChildProcess, spawn } from "node:child_process";
-import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import { once } from "node:events";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -9,18 +10,29 @@ import { createInterface } from "node:readline";
 import { AgentRegistry } from "../src/registry/agent-registry";
 import type { AgentSession } from "../src/session/agent-session";
 import { createMergeGateGrant } from "../src/session/merge-gate";
-import { createMergeGateVerifier, type MergeGateTarget, type MergeGateTicket } from "../src/session/merge-gate-ticket";
+import {
+	createMergeGateVerifier,
+	MERGE_GATE_LIFETIME_MS,
+	MERGE_GATE_PURPOSE,
+	type MergeGateTarget,
+	type MergeGateTicket,
+} from "../src/session/merge-gate-ticket";
 
 const { privateKey, publicKey } = generateKeyPairSync("ed25519");
 const pin = publicKey.export({ type: "spki", format: "der" }).toString("hex");
 const target = { repository: "Wladefant/veyyon", matchHeadCommit: "a".repeat(40) };
 
-function register(id: string, parentId?: string): AgentSession {
-	const session = {
+function makeSession(id: string): AgentSession {
+	return {
 		getAgentId: () => id,
 		sessionManager: { getSessionId: () => `session-${id}` },
 	} as unknown as AgentSession;
+}
+
+function register(id: string, parentId?: string, coldRestoredFromDisk = false): AgentSession {
+	const session = makeSession(id);
 	AgentRegistry.global().register({
+		coldRestoredFromDisk,
 		id,
 		displayName: id,
 		kind: parentId ? "sub" : "main",
@@ -73,7 +85,114 @@ async function handoff(
 
 afterEach(() => AgentRegistry.resetGlobalForTests());
 
+function verifySigned(change: { purpose?: string; ppid?: number; pid?: number; issuedAt?: number }, elapsed = 0) {
+	const started = 100_000;
+	const clock = spyOn(Date, "now").mockReturnValue(started);
+	try {
+		const verifier = createMergeGateVerifier(publicKey, target);
+		const payload = JSON.stringify({
+			...target,
+			purpose: MERGE_GATE_PURPOSE,
+			pid: process.pid,
+			ppid: process.ppid,
+			challenge: verifier.challenge,
+			issuedAt: started + elapsed,
+			landingOwnerId: "root",
+			lineage: [{ agentId: "root", sessionId: "session-root" }],
+			...change,
+		});
+		clock.mockReturnValue(started + elapsed);
+		return verifier.verify({ payload, signature: sign(null, Buffer.from(payload), privateKey).toString("hex") });
+	} finally {
+		clock.mockRestore();
+	}
+}
+
+describe("merge-gate verifier", () => {
+	it("accepts issuance at challenge creation and through the last valid millisecond", () => {
+		expect(verifySigned({})).toBeDefined();
+		expect(verifySigned({}, MERGE_GATE_LIFETIME_MS - 1)).toBeDefined();
+	});
+
+	it("rejects issuance before the challenge", () => {
+		expect(verifySigned({ issuedAt: 99_999 })).toBeUndefined();
+	});
+
+	it("rejects future issuance", () => {
+		expect(verifySigned({ issuedAt: 100_001 })).toBeUndefined();
+	});
+
+	it("expires at the verifier deadline even for a newly issued ticket", () => {
+		expect(verifySigned({}, MERGE_GATE_LIFETIME_MS)).toBeUndefined();
+	});
+
+	it("rejects a different parent process", () => {
+		expect(verifySigned({ ppid: process.ppid + 1 })).toBeUndefined();
+	});
+
+	it("rejects a different process", () => {
+		expect(verifySigned({ pid: process.pid + 1 })).toBeUndefined();
+	});
+
+	it("rejects a different purpose", () => {
+		expect(verifySigned({ purpose: "other" })).toBeUndefined();
+	});
+});
+
 describe("merge-gate subprocess", () => {
+	for (const repository of ["Wladefant/.", "Wladefant/..", "-owner/repo", "owner-/repo", "bad_owner/repo"]) {
+		it(`rejects repository ${repository}`, () => {
+			const { lane, policy } = tree();
+			expect(createMergeGateGrant(lane, { ...policy, repository }, privateKey)).toBeUndefined();
+		});
+	}
+
+	for (const removed of [false, true]) {
+		it(`denies a disk revival after ${removed ? "removal" : "displacement"} and a running turn`, () => {
+			const registry = AgentRegistry.global();
+			const root = register("root");
+			const policy = { ...target, root, landingOwnerId: "lane" };
+			register("lane", "root", true);
+			if (removed) registry.unregister("lane");
+			const revived = register("lane", "root", removed);
+			registry.setStatus("lane", "idle");
+			registry.setStatus("lane", "running");
+			expect(registry.get("lane")?.coldRestoredFromDisk).toBe(false);
+			expect(createMergeGateGrant(revived, policy, privateKey)).toBeUndefined();
+			expect(createMergeGateGrant(register("lane", "root"), policy, privateKey)).toBeUndefined();
+		});
+	}
+
+	it("rejects a replacement session on the same parent ref", () => {
+		const { lane, policy } = tree();
+		const registry = AgentRegistry.global();
+		const parent = registry.get("parent");
+		registry.detachSession("parent");
+		registry.attachSession("parent", makeSession("parent"));
+		expect(registry.get("parent")).toBe(parent);
+		expect(createMergeGateGrant(lane, policy, privateKey)).toBeUndefined();
+	});
+
+	for (const state of ["coldRestoredFromDisk", "abortSettling", "aborted", "isDisposed"] as const) {
+		it(`denies a lane with ${state}`, () => {
+			const { lane, policy } = tree();
+			const registry = AgentRegistry.global();
+			if (state === "aborted") registry.setStatus("lane", state);
+			else if (state === "isDisposed") Object.defineProperty(lane, state, { value: true });
+			else registry.get("lane")![state] = true;
+			expect(createMergeGateGrant(lane, policy, privateKey)).toBeUndefined();
+		});
+	}
+
+	it("refuses a normally exited helper", async () => {
+		const { lane, policy } = tree();
+		const grant = createMergeGateGrant(lane, policy, privateKey)!;
+		const child = spawn(process.execPath, ["-e", "process.exit(0)"]);
+		await once(child, "exit");
+		expect(child.exitCode).toBe(0);
+		expect(grant.issue(child, randomBytes(32).toString("hex"))).toBeUndefined();
+	});
+
 	it("proves every registered hop and consumes both grant and challenge once", async () => {
 		const { lane, policy } = tree();
 		const grant = createMergeGateGrant(lane, policy, privateKey)!;

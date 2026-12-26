@@ -109,6 +109,7 @@ export function createPersistedAgentReviverFactory(ctx: PersistedAgentReviveCont
 					agentDisplayName: ref.displayName,
 					parentTaskPrefix: ref.id,
 					parentAgentId: ref.parentId,
+					coldRestoredFromDisk: true,
 					taskDepth,
 					// Older files did not persist the resolved per-agent cap. Revive
 					// them as leaves rather than silently granting new spawn capacity.

@@ -126,6 +126,7 @@ to the document that owns it.
 
 | Doc | Covers |
 | --- | --- |
+| [merge-gate.md](merge-gate.md) | Verify session lineage and signed tickets in a merge helper. |
 | [session.md](session.md) | Session storage and the entry model. |
 | [session-tree-architecture.md](session-tree-architecture.md) | The session-tree architecture. |
 | [session-operations-export-share-fork-resume.md](session-operations-export-share-fork-resume.md) | export / dump / share / fresh / fork / resume. |

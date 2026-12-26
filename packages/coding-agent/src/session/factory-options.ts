@@ -257,6 +257,8 @@ export interface CreateAgentSessionOptions {
 	 * top-level "Main" session, which has no parent.
 	 */
 	parentAgentId?: string;
+	/** Reopening a persisted transcript does not establish a live spawn edge. */
+	coldRestoredFromDisk?: boolean;
 	/** Let the initial task prompt own IRC received before it starts. Set only for a fresh child run. */
 	holdIrcUntilFirstPrompt?: boolean;
 	/** Inherited eval executor session id for agents sharing parent eval state. */

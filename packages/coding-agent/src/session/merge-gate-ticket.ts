@@ -31,7 +31,7 @@ export interface MergeGateClaims extends MergeGateTarget {
 export function isMergeGateTarget(target: MergeGateTarget): boolean {
 	return (
 		typeof target.repository === "string" &&
-		/^[\w-]+\/[\w.-]+$/.test(target.repository) &&
+		/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\/(?!\.\.?$)[A-Za-z0-9._-]+$/.test(target.repository) &&
 		typeof target.matchHeadCommit === "string" &&
 		/^[0-9a-f]{40}$/.test(target.matchHeadCommit)
 	);

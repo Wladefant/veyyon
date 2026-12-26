@@ -39,7 +39,8 @@ For a non-JavaScript verifier, the envelope contains `payload` (a UTF-8 JSON
 string) and `signature` (lowercase hex Ed25519 signature over those exact bytes).
 Verify before parsing the payload. Require purpose `veyyon.merge.v1`, the local
 challenge, own `pid`, direct parent `ppid`, exact `repository` and `matchHeadCommit`,
-and `issuedAt <= now < issuedAt + 30000` in Unix milliseconds. The first
+and `started <= issuedAt <= now` with `now - started < 30000` in Unix milliseconds.
+Record `started` locally when the verifier creates the challenge. The first
 `lineage` entry names the `landingOwnerId`, the last names the registered main.
 Each entry carries `agentId` and `sessionId`.
 

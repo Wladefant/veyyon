@@ -368,7 +368,13 @@ export class AgentRegistry {
 			}
 		}
 		const parent = input.parentId ? this.#refs.get(input.parentId) : undefined;
-		if (parent?.session && !input.coldRestoredFromDisk) {
+		// A running turn clears the cold flag, but cannot create missing spawn authority.
+		// A replacement must still prove the original parent and its original session.
+		if (
+			parent?.session &&
+			!input.coldRestoredFromDisk &&
+			(!displaced || (!displaced.coldRestoredFromDisk && this.registeredParent(displaced) === parent))
+		) {
 			this.#spawnParents.set(ref, { ref: new WeakRef(parent), session: new WeakRef(parent.session) });
 		}
 		this.#refs.set(ref.id, ref);
