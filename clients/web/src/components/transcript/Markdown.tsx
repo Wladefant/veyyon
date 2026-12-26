@@ -32,9 +32,10 @@ const md = new Marked({
 });
 
 export function splitMarkdownStablePrefix(text: string): { stable: string; tail: string } {
+	if (/\r(?!\n)/.test(text)) return { stable: "", tail: text };
 	// Definitions can change the rendering of earlier paragraphs.
 	// Disjoint prefix tokens and escapes keep the scan linear. A new unescaped [ ends a multiline label.
-	if (/^(?:[ \t>]|(?:[-+*]|\d+[.)])[ \t])*\[(?:\\.|[^[\]\\])+\]:/m.test(text)) return { stable: "", tail: text };
+	if (/^(?:[ \t>]|(?:[-+*]|\d+[.)])[ \t])*\[(?:\\[\s\S]|[^[\]\\])+\]:/m.test(text)) return { stable: "", tail: text };
 
 	let boundary = 0;
 	let fence = "";
@@ -45,7 +46,7 @@ export function splitMarkdownStablePrefix(text: string): { stable: string; tail:
 		const line = text.slice(start, end).replace(/\r$/, "");
 		start = end + 1;
 		if (fence) {
-			const closer = /^ {0,3}(`+|~+)[ \t]*$/.exec(line);
+			const closer = /^ {0,3}(`+|~+) *$/.exec(line);
 			if (closer?.[1].startsWith(fence)) fence = "";
 			continue;
 		}

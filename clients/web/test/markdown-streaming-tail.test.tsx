@@ -30,7 +30,17 @@ describe("streaming Markdown", () => {
 		expect(splitMarkdownStablePrefix(note)).toEqual({ stable: "", tail: note });
 	});
 
+	it("keeps a fence followed by a tab in the streaming tail", () => {
+		const stable = "Intro\n\n";
+		const tail = "```\na\n\nb\n```\t\n\nAfter";
+		expect(splitMarkdownStablePrefix(stable + tail)).toEqual({ stable, tail });
+		expect(render(stable + tail)).toBe('<div class="tr-md">' + parseMarkdown(stable + tail) + "</div>");
+	});
+
 	for (const [name, text] of [
+		["escaped LF in a label", "See [a\\\nb]\n\n[a\\\nb]: https://example.com"],
+		["escaped CRLF in a label", "See [a\\\r\nb]\r\n\r\n[a\\\r\nb]: https://example.com"],
+		["bare carriage return", "Intro\r```\n\nAfter"],
 		["quoted definition", "See [a]\n\n> [a]: https://example.com"],
 		["list definition", "See [a]\n\n- [a]: https://example.com"],
 		["nested definition", "See [a]\n\n> 1. + [a]: https://example.com"],
