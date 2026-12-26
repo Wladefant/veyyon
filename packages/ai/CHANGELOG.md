@@ -18,6 +18,7 @@
 - Redact provider tokens and GitLab session cookies from single-turn and replayed GitLab Duo workflow goals ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 5f46138c4d24).
 - Count Antigravity `tab_` models against Google quota alongside Gemini and Gemma when ranking credentials and checking exhaustion ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi cb36a162e7f6).
 - Preserve initial Anthropic thinking text when subsequent deltas arrive ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
+- Validate custom Alibaba Coding Plan endpoints by listing models so proxies can offer a different model selection ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Calculate Ollama usage costs from the model's rates and final token counts, keeping zero-priced local models free ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi e61049c53b4e).
 - Retry with a supported reasoning effort when OpenAI-compatible providers reject camelCase `reasoningEffort` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 695833ae6851).
 - Keep Kimi requests working with a stable per-process device ID when the ID cannot be read or saved ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 3fdd85ab6c6b).
