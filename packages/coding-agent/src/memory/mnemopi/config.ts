@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { MnemopiOptions } from "@veyyon/mnemopi";
 import { getMemoriesDir, logger } from "@veyyon/utils";
@@ -70,11 +71,20 @@ export interface MnemopiBackendConfig {
 	llm: MnemopiLlmRequest;
 }
 
+function expandMnemopiDbPath(input: string): string {
+	const normalized = input.replaceAll("\\", "/");
+	if (normalized === "~") return os.homedir();
+	return normalized.startsWith("~/") ? path.join(os.homedir(), normalized.slice(2)) : normalized;
+}
+
 export function loadMnemopiConfig(settings: Settings, agentDir: string): MnemopiBackendConfig {
 	const configuredDbPath = settings.get("mnemopi.dbPath");
 	const cwd = settings.getCwd();
 	const scoping = settings.get("mnemopi.scoping");
-	const dbPath = configuredDbPath ?? path.join(getMemoriesDir(agentDir), "mnemopi", "mnemopi.db");
+	const dbPath =
+		configuredDbPath == null
+			? path.join(getMemoriesDir(agentDir), "mnemopi", "mnemopi.db")
+			: expandMnemopiDbPath(configuredDbPath);
 	const scope = computeMnemopiBankScope(settings.get("mnemopi.bank"), cwd, scoping);
 	const recallBanks =
 		scoping === "global" ? scope.recallBanks : extendRecallWithLegacyBanks(scope.recallBanks, dbPath, cwd);
