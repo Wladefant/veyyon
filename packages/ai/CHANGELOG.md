@@ -10,6 +10,7 @@
 ### Fixed
 
 - Gemini now interrupts reasoning at 36 summary headers instead of 24, allowing longer productive reasoning blocks ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
+- Moonshot tool schemas now represent boolean subschemas as empty objects while preserving boolean `additionalProperties` flags ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi d4a9d50a5b3a).
 - Simplified Chinese quota and balance exhaustion errors now trigger credential rotation while transient frequency limits remain excluded ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi e8e3fbc4c81c).
 - Honor custom regional AWS Bedrock base URLs for request routing and SigV4 signing while retaining geo routing for bundled models ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi dc0709337ae5).
 - AWS credential lookup skips unreachable shared credentials and config files so other credential sources remain available ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi a2eb8f141404).
