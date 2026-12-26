@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Spotify and Vimeo fetch oEmbed metadata in parallel with Spotify page HTML and Vimeo player configuration, respectively (Refs #107).
 - `loadPage` preserves the HTTP success status for responses without a body (Refs #107).
 - GitHub fetches repository metadata, files and README in parallel, and fetches Actions runs alongside their jobs (Refs #107).
 - Read the Docs keeps the rendered page when the repository ref does not match the documentation version (Refs #107).
