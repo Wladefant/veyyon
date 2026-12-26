@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- Keep cancelled background jobs visible until their execution ends ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Recreate the global agent lifecycle manager after disposal so later sessions can clean up parked agents ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Prefer meaningful proxy-reported model names over bundled names ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Allow custom models on OAuth providers without an API key ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
