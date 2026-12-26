@@ -1,3 +1,4 @@
+import { calculateCost } from "@veyyon/catalog/models";
 import { normalizeOllamaCloudBaseUrl } from "@veyyon/catalog/provider-models/ollama";
 import { parseStreamingJson } from "@veyyon/utils/json-parse";
 import { getEnvApiKey } from "../env-api-key";
@@ -608,6 +609,7 @@ class OllamaTurn {
 		this.output.usage.input = chunk.prompt_eval_count ?? 0;
 		this.output.usage.output = chunk.eval_count ?? 0;
 		this.output.usage.totalTokens = this.output.usage.input + this.output.usage.output;
+		calculateCost(this.#model, this.output.usage);
 	}
 
 	/** The stop reason the turn ends on, from what the response said and what it streamed. */
