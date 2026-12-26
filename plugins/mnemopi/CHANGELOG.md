@@ -6,6 +6,7 @@
 
 ### Fixed
 
+- Polyphonic fact recall skips stopwords when matching query words to fact subjects. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))
 - Invalidating a working memory retires its consolidated summaries and clears cached queries. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))
 - Episodic graph facts retain whole words and multi-word objects up to the next clause or punctuation mark. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))
 - The episodic graph no longer links unrelated memories solely because they share a time scope. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))
