@@ -671,7 +671,7 @@ export class Patcher {
 		if (expected === undefined || liveMatches) {
 			// The line numbers in `resolved` index the exact content the tag names.
 			if (expected !== undefined)
-				assertSeenLines(section.path, resolved, expected, matchedSnapshot, this.snapshots, !this.inheritSeenLines);
+				assertSeenLines(section, resolved, expected, matchedSnapshot, this.snapshots, !this.inheritSeenLines);
 			const result = applyEdits(normalized, resolved);
 			return withResolveWarnings(blockResolutions.length > 0 ? { ...result, blockResolutions } : result);
 		}
@@ -758,7 +758,7 @@ export class Patcher {
  * prefix there is nothing to identify.
  */
 function assertSeenLines(
-	sectionPath: string,
+	section: PatchSection,
 	resolved: readonly Edit[],
 	expected: string,
 	matchedSnapshot: Snapshot | null,
@@ -768,12 +768,17 @@ function assertSeenLines(
 	if (!matchedSnapshot) return;
 	const seen = enforcedSeenLines(matchedSnapshot, strict);
 	if (!seen) return;
-	const rewritten = collectRewrittenAnchorLines(resolved);
+	// Lowering INS.BLK.POST moves the insertion to the block end. Keep the opener
+	// and its original rewrite classification even when lowering yields a plain insertion.
+	const anchors = new Set(section.collectAnchorLines());
+	for (const line of collectEditAnchorLines(resolved)) anchors.add(line);
+	const rewritten = collectRewrittenAnchorLines(section.edits);
+	for (const line of collectRewrittenAnchorLines(resolved)) rewritten.add(line);
 	const unseenOf = (lines: readonly number[]): number[] =>
 		lines.filter(
 			line => !seen.has(line) && !(matchedSnapshot.clippedLines?.has(line) === true && !rewritten.has(line)),
 		);
-	let unseen = unseenOf(Array.from(new Set(collectEditAnchorLines(resolved))).sort((a, b) => a - b));
+	let unseen = unseenOf(Array.from(anchors).sort((a, b) => a - b));
 	if (unseen.length === 0) return;
 	if (!strict) {
 		snapshots.mergeDisplayedCopies(matchedSnapshot);
@@ -807,7 +812,7 @@ function assertSeenLines(
 	// both and a plain ranged read clears only the second. See
 	// `UnseenLinesReveal`.
 	throw new Error(
-		unseenLinesMessage(sectionPath, unseen, expected, {
+		unseenLinesMessage(section.path, unseen, expected, {
 			lines: revealed,
 			truncated,
 			overCap,

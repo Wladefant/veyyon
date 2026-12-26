@@ -36,10 +36,11 @@ describe("seen lines for resolved block edits", () => {
 		});
 	}
 
-	it("INS.BLK.POST requires only the landing line", async () => {
+	it("INS.BLK.POST requires both the opener and the landing line", async () => {
 		const edit = "INS.BLK.POST 2:\n+newCall();";
 		await expect(fixture([2]).apply(edit)).rejects.toThrow("lines 6 of x.ts");
-		const { apply, fs, text } = fixture([6]);
+		await expect(fixture([6]).apply(edit)).rejects.toThrow("lines 2 of x.ts");
+		const { apply, fs, text } = fixture([2, 6]);
 		await apply(edit);
 		expect(fs.get(file)).toBe(text.replace("after();", "newCall();\nafter();"));
 	});
