@@ -315,8 +315,11 @@ function scopeClause(
 	return { clause: `(${prefix}session_id = ? OR ${prefix}scope = 'global')`, params: [beam.sessionId] };
 }
 
-/** Each optional recall filter: its condition on one column and the bound value, null when the filter is unset. */
-const RECALL_FILTERS: readonly (readonly [string, (options: RecallOptionsInternal) => string | null])[] = [
+/** Each optional recall filter: its single-column condition or qualified predicate and the bound value, null when the filter is unset. */
+const RECALL_FILTERS: readonly (readonly [
+	string | ((prefix: string) => string),
+	(options: RecallOptionsInternal) => string | null,
+])[] = [
 	["timestamp >= ?", options => (options.fromDate == null ? null : `${options.fromDate}T00:00:00`)],
 	["timestamp <= ?", options => (options.toDate == null ? null : `${options.toDate}T23:59:59`)],
 	["source = ?", options => options.source || null],
@@ -324,6 +327,7 @@ const RECALL_FILTERS: readonly (readonly [string, (options: RecallOptionsInterna
 	["memory_type = ?", options => options.memoryType ?? null],
 	["author_id = ?", options => options.authorId ?? null],
 	["author_type = ?", options => options.authorType ?? null],
+	[prefix => `(${prefix}scope = 'global' OR ${prefix}channel_id = ?)`, options => options.channelId || null],
 ];
 
 function buildWhere(
@@ -357,7 +361,7 @@ function buildWhere(
 	for (const [condition, read] of RECALL_FILTERS) {
 		const value = read(options);
 		if (value === null) continue;
-		clauses.push(`${prefix}${condition}`);
+		clauses.push(typeof condition === "string" ? `${prefix}${condition}` : condition(prefix));
 		params.push(value);
 	}
 	return { where: clauses.join(" AND "), params };

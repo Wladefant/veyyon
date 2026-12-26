@@ -542,6 +542,25 @@ describe("beam recall free functions", () => {
 		expect(ids).not.toContain("bot");
 	});
 
+	it("scopes recall to the requested channel id", async () => {
+		const beam = makeBeam();
+		const insertChanneled = (id: string, content: string, channelId: string): void => {
+			beam.db.run(
+				`INSERT INTO working_memory
+					(id, content, source, timestamp, session_id, importance, scope, veracity, memory_type, channel_id)
+					VALUES (?, ?, 'test', '2026-05-30T12:00:00.000Z', ?, 0.5, 'private', 'unknown', 'general', ?)`,
+				[id, content, beam.sessionId, channelId],
+			);
+		};
+		insertChanneled("ch1", "coffee in channel one", "ch1");
+		insertChanneled("ch2", "coffee in channel two", "ch2");
+
+		const results = await recall(beam, "coffee", 10, { channelId: "ch1" });
+		const ids = results.map(row => row.id);
+		expect(ids).toContain("ch1");
+		expect(ids).not.toContain("ch2");
+	});
+
 	it("recalls global and matching channel memories across sessions with a channel filter", async () => {
 		const beam = makeBeam();
 		insertWorking(beam, "global-unassigned", "orchard notes", { sessionId: "s2", scope: "global" });
@@ -553,6 +572,17 @@ describe("beam recall free functions", () => {
 		const results = await recall(beam, "orchard", 5, { channelId: "ch-a", queryTime: "2026-05-30T12:00:00.000Z" });
 
 		expect(results.map(result => result.id).sort()).toEqual(["channel-a", "global-b", "global-unassigned"]);
+	});
+
+	it("keeps the channel filter when ignoring session scope", async () => {
+		const beam = makeBeam();
+		insertWorking(beam, "global", "orchard notes", { sessionId: "s2", scope: "global", channelId: "ch-b" });
+		insertWorking(beam, "a", "orchard map", { sessionId: "s2", scope: "private", channelId: "ch-a" });
+		insertWorking(beam, "b", "orchard list", { sessionId: "s2", scope: "private", channelId: "ch-b" });
+
+		const results = await recall(beam, "orchard", 5, { channelId: "ch-a", ignoreSessionScope: true });
+
+		expect(results.map(result => result.id).sort()).toEqual(["a", "global"]);
 	});
 
 	it("boosts a single-token query when the token repeats in the content", async () => {
