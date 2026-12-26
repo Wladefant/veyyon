@@ -51,6 +51,12 @@ interface IndexEntry {
 	titleUpdatedAt?: string;
 }
 
+interface PendingIndexUpdate {
+	mtimeMs: number;
+	previous: IndexEntry | undefined;
+	next?: PendingIndexUpdate;
+}
+
 interface EnqueueOptions {
 	trackDrain: boolean;
 }
@@ -75,9 +81,11 @@ function titleUpdateForIndex(entry: IndexEntry): SessionTitleUpdate | undefined 
 }
 
 export class IndexedSessionStorage implements SessionStorage {
+	readonly defersSyncPublish = true;
 	readonly #backend: SessionStorageBackend;
 	readonly #index = new Map<string, IndexEntry>();
 	readonly #writers = new Set<IndexedSessionStorageWriter>();
+	readonly #indexUpdateTails = new Map<string, PendingIndexUpdate>();
 	readonly #pathTails = new Map<string, Promise<void>>();
 	readonly #pathPending = new Map<string, Promise<void>>();
 	readonly #drainPending = new Set<Promise<void>>();
@@ -141,16 +149,21 @@ export class IndexedSessionStorage implements SessionStorage {
 		return this.#index.has(path) ? "present" : "absent";
 	}
 
+	confirmWrites(path: string): Promise<void> {
+		return this.#awaitPath(path);
+	}
+
 	writeTextSync(path: string, body: SessionFileBody, options?: WriteTextAtomicOptions): void {
 		if (options?.commitGuard && !options.commitGuard()) {
 			throw new Error("Original journal changed before synchronous publication");
 		}
 		this.#assertExpectedDiskSize(path, options?.expectedDiskSize);
+		const previous = this.#index.get(path);
 		const content = sessionBodyToString(body);
 		const mtimeMs = this.#allocMtimeMs();
 		const title = titleUpdateFromSlot(parseTitleSlotFromContent(content));
 		this.#setIndex(path, byteLength(content), mtimeMs, title ?? null);
-		this.#enqueuePath(path, () => this.#backend.writeFull(path, content, mtimeMs, title), { trackDrain: true });
+		this.#queueIndexUpdate(path, { mtimeMs, previous }, () => this.#backend.writeFull(path, content, mtimeMs, title));
 	}
 
 	async updateSessionTitle(path: string, title: SessionTitleUpdate): Promise<void> {
@@ -433,21 +446,48 @@ export class IndexedSessionStorage implements SessionStorage {
 		);
 	}
 
-	_appendForWriter(path: string, line: string): number {
+	_appendForWriter(path: string, line: string): PendingIndexUpdate {
 		const mtimeMs = this.#allocMtimeMs();
-		const existing = this.#index.get(path);
-		const size = (existing?.size ?? 0) + byteLength(line);
-		this.#setIndex(path, size, mtimeMs);
-		return mtimeMs;
+		const previous = this.#index.get(path);
+		this.#setIndex(path, (previous?.size ?? 0) + byteLength(line), mtimeMs);
+		return { mtimeMs, previous };
 	}
 
-	_queueAppend(path: string, line: string, mtimeMs: number, getError?: () => Error | undefined): Promise<void> {
+	_queueAppend(
+		path: string,
+		line: string,
+		update: PendingIndexUpdate,
+		getError?: () => Error | undefined,
+	): Promise<void> {
+		return this.#queueIndexUpdate(path, update, async () => {
+			const error = getError?.();
+			if (error) throw error;
+			await this.#backend.append(path, line, update.mtimeMs);
+		});
+	}
+
+	#queueIndexUpdate(path: string, update: PendingIndexUpdate, task: () => Promise<void>): Promise<void> {
+		// Operations settle in path order, so only the tail needs to be retained here.
+		const tail = this.#indexUpdateTails.get(path);
+		if (tail) tail.next = update;
+		this.#indexUpdateTails.set(path, update);
 		return this.#enqueuePath(
 			path,
 			async () => {
-				const error = getError?.();
-				if (error) throw error;
-				await this.#backend.append(path, line, mtimeMs);
+				try {
+					await task();
+				} catch (error) {
+					if (this.#index.get(path)?.mtimeMs === update.mtimeMs) {
+						this.#restoreIndex(path, update.previous);
+					} else if (update.next?.previous?.mtimeMs === update.mtimeMs) {
+						// The successor must never roll back to an entry that failed to persist.
+						update.next.previous = update.previous;
+					}
+					throw error;
+				} finally {
+					if (this.#indexUpdateTails.get(path) === update) this.#indexUpdateTails.delete(path);
+					delete update.next;
+				}
 			},
 			{ trackDrain: true },
 		);
@@ -559,6 +599,8 @@ class IndexedSessionStorageWriter extends BaseSessionStorageWriter {
 
 	#trackPromise(promise: Promise<void>): Promise<void> {
 		const next = this.#pendingChain.then(async () => {
+			// Even after an earlier failure, this update must finish rolling back its optimistic stat.
+			if (this.getError()) await promise.catch(() => {});
 			this.ensureNoError();
 			try {
 				await promise;
@@ -575,12 +617,11 @@ class IndexedSessionStorageWriter extends BaseSessionStorageWriter {
 
 	async append(line: string): Promise<void> {
 		this.ensureOpen();
-		const mtimeMs = this.#storage._appendForWriter(this.#path, line);
-		await this.#trackPromise(this.#storage._queueAppend(this.#path, line, mtimeMs, () => this.getError()));
+		const update = this.#storage._appendForWriter(this.#path, line);
+		await this.#trackPromise(this.#storage._queueAppend(this.#path, line, update, () => this.getError()));
 	}
 
 	async flush(): Promise<void> {
-		this.ensureNoError();
 		await this.#pendingChain;
 		this.ensureNoError();
 	}

@@ -468,6 +468,10 @@ async function copyRange(
 }
 
 export interface SessionStorage {
+	/** True when writeTextSync returns before the backend publishes the write. */
+	readonly defersSyncPublish?: boolean;
+	/** Await the current pending write for this path and propagate its failure. */
+	confirmWrites?(path: string): Promise<void>;
 	ensureDirSync(dir: string): void;
 	existsSync(path: string): boolean;
 	/**
