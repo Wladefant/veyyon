@@ -1149,16 +1149,21 @@ function planFamily<TSpec extends VariantSpecLike>(
 		return;
 	}
 
+	const memberSpecs = rawPresent.map(id => byId.get(id) as TSpec);
 	for (const id of rawPresent) plan.familyIdBySpecId.set(id, family.id);
 	if (existing !== undefined) plan.familyIdBySpecId.set(family.id, family.id);
 	plan.replacement.set(
 		family.id,
-		// Mixed input: the collapsed entry (live truth) wins; stale raw members
-		// are deduped away. Retired targets are re-pointed first.
+		// Keep snapshot routing after retiring stale targets, but allow live tiers to add Max Mode.
 		snapshot !== undefined && !family.liveTiersOnly
-			? reconcileRetiredRouting(snapshot, family, retired)
-			: buildCollapsedSpec(family, rawPresent, byId, retired),
+			? reconcileCursorMaxMode(reconcileRetiredRouting(snapshot, family, retired), memberSpecs)
+			: buildCollapsedSpec(family, rawPresent, memberSpecs, retired),
 	);
+}
+
+function reconcileCursorMaxMode<TSpec extends VariantSpecLike>(spec: TSpec, memberSpecs: readonly TSpec[]): TSpec {
+	if (spec.cursorMaxMode === true || !memberSpecs.some(member => member.cursorMaxMode === true)) return spec;
+	return { ...spec, cursorMaxMode: true };
 }
 
 /** Hand-table routing filtered to live targets, plus what that filtering implies. */
@@ -1197,10 +1202,9 @@ function routeLiveMembers(
 function buildCollapsedSpec<TSpec extends VariantSpecLike>(
 	family: EffortVariantFamily,
 	rawPresent: readonly string[],
-	byId: ReadonlyMap<string, TSpec>,
+	memberSpecs: readonly TSpec[],
 	retired: ReadonlySet<string> | undefined,
 ): TSpec {
-	const memberSpecs = rawPresent.map(id => byId.get(id) as TSpec);
 	const { routing, hasEffortRoute, usedAbsentEffortRoute } = routeLiveMembers(family, new Set(rawPresent), retired);
 	// A family that routes efforts to a live thinking backing id reasons
 	// even when upstream metadata forgot to mark the members.
@@ -1234,7 +1238,7 @@ function buildCollapsedSpec<TSpec extends VariantSpecLike>(
 	} else {
 		delete collapsed.thinking;
 	}
-	return collapsed;
+	return reconcileCursorMaxMode(collapsed, memberSpecs);
 }
 
 /**
