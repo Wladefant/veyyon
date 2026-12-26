@@ -6,6 +6,7 @@ import { type Env, envDisabled, polyphonicRecallEnabled } from "../config";
 import { closeQuietly, type DatabasePath, openDatabase } from "../db";
 import { unicodeWordTokens, WORD_TOKEN_HYPHEN_RE } from "../util/regex";
 import type { BeamMemoryState, JsonValue, Metadata, RecallResult } from "./beam/types";
+import { currentEmbeddingModel } from "./embeddings";
 import { EpisodicGraph } from "./episodic-graph";
 import { CONTENT_STOPWORDS } from "./stopwords";
 import { type ConsolidatedFact, VeracityConsolidator } from "./veracity-consolidation";
@@ -235,6 +236,8 @@ export class PolyphonicRecallEngine {
 
 	vectorVoice(queryEmbedding: readonly number[] | Float32Array | null): VoiceRecallResult[] {
 		if (envDisabled("MNEMOPI_VOICE_VECTOR") || queryEmbedding === null) return [];
+		const model = currentEmbeddingModel().trim();
+		if (!model) return [];
 		const queryUnit = normalizeVector(queryEmbedding);
 		if (queryUnit === null) return [];
 		const now = new Date().toISOString();
@@ -251,6 +254,7 @@ export class PolyphonicRecallEngine {
 					FROM memory_embeddings me
 					JOIN working_memory wm ON wm.id = me.memory_id
 					WHERE wm.superseded_by IS NULL
+						AND me.model = ?
 						AND (wm.valid_until IS NULL OR wm.valid_until > ?)
 						AND (wm.session_id = ? OR wm.scope = 'global')
 					UNION ALL
@@ -258,11 +262,12 @@ export class PolyphonicRecallEngine {
 					FROM memory_embeddings me
 					JOIN episodic_memory em ON em.id = me.memory_id
 					WHERE em.superseded_by IS NULL
+						AND me.model = ?
 						AND (em.valid_until IS NULL OR em.valid_until > ?)
 						AND (em.session_id = ? OR em.scope = 'global')
 					LIMIT 50000
 				`)
-			.all(now, this.sessionId, now, this.sessionId) as EmbeddingRow[];
+			.all(model, now, this.sessionId, model, now, this.sessionId) as EmbeddingRow[];
 
 		const byId = new Map<string, VoiceRecallResult>();
 		for (const row of rows) {

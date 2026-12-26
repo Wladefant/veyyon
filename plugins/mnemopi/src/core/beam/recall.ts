@@ -5,7 +5,7 @@ import { type HybridWeights, normalizedRecallWeights, temporalHalflifeHours } fr
 import { parseQueryTime, recencyDecay, temporalBoost, toUtcIso } from "../../util/datetime";
 import { unicodeWordTokens } from "../../util/regex";
 import { SQLITE_IN_CLAUSE_BATCH } from "../../util/sqlite";
-import { embedQuery } from "../embeddings";
+import { currentEmbeddingModel, embedQuery } from "../embeddings";
 import { mmrRerank } from "../mmr";
 import { adjustWeights, classifyIntent } from "../query-intent";
 import { CORE_QUERY_STOP_WORDS, getSynonyms, normalizeQuery, STOP_WORDS as QUERY_STOP_WORDS } from "../synonyms";
@@ -424,6 +424,8 @@ function vectorSimilarities(
 	) {
 		return out;
 	}
+	const model = currentEmbeddingModel().trim();
+	if (!model) return out;
 	// One scorer for the whole sweep: the query norm and finite-value check are
 	// computed once here, not per candidate. cosineScorer is byte-identical to
 	// cosineSimilarity(queryEmbedding, vector).
@@ -431,8 +433,8 @@ function vectorSimilarities(
 	for (const chunk of batched(memoryIds, SQLITE_IN_CLAUSE_BATCH)) {
 		const rows = queryAll(
 			beam,
-			`SELECT memory_id, embedding_json FROM memory_embeddings WHERE memory_id IN (${sqlPlaceholders(chunk.length)})`,
-			chunk,
+			`SELECT memory_id, embedding_json FROM memory_embeddings WHERE memory_id IN (${sqlPlaceholders(chunk.length)}) AND model = ?`,
+			[...chunk, model],
 		);
 		for (const row of rows) {
 			const vector = decodeEmbeddingJson(row.embedding_json);
