@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Preserve RPC status and bounded details on in-band Google stream errors so retry delays remain available ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi e2f9f9b9145b).
 - Preserve opaque tool-call IDs and their paired results during same-model replay on non-official Anthropic Messages endpoints ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Record time to first token for OpenAI Chat Completions streams that begin with structured tool calls ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi acbb42093430).
 - Retry provider lock acquisition when the directory disappears during identity lookup or metadata publication ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
