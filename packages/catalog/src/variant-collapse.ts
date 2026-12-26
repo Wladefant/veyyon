@@ -67,6 +67,8 @@ export interface EffortVariantFamily {
 	 * so the raw upstream spec is still consumed and aliased.
 	 */
 	retiredMembers?: readonly string[];
+	/** Raw discovery determines both the available efforts and the default, even alongside a cached row. */
+	liveTiersOnly?: boolean;
 	/**
 	 * Per-effort upstream wire id; `"off"` applies when thinking is disabled.
 	 * Entries whose target member is absent from the input are dropped — those
@@ -751,6 +753,19 @@ export const DEVIN_VARIANT_COLLAPSE_TABLE: VariantCollapseTable = {
 	],
 };
 
+function cursorGrokFamilies(version: "4.5" | "4.6"): EffortVariantFamily[] {
+	const efforts = version === "4.5" ? [Effort.Low, Effort.Medium, Effort.High] : DEVIN_FOUR_TIER_EFFORTS;
+	return ["", "-fast"].map(suffix => {
+		const base = `cursor-grok-${version}`;
+		const routes: DevinTierRoutes = {};
+		for (const effort of efforts) routes[effort] = `${base}-${effort}${suffix}`;
+		const family = devinTierFamily(`${base}${suffix}`, `Grok ${version}${suffix ? " Fast" : ""}`, routes, efforts);
+		// Prefer medium for requests without an effort, then the first available tier.
+		const medium = `${base}-medium${suffix}`;
+		return { ...family, members: [medium, ...family.members.filter(id => id !== medium)], liveTiersOnly: true };
+	});
+}
+
 /**
  * Cursor serves reasoning effort as tier-suffixed sibling model ids (its wire
  * carries no effort param — see `buildGrpcRequest` in pi-ai/providers/cursor).
@@ -763,6 +778,8 @@ export const DEVIN_VARIANT_COLLAPSE_TABLE: VariantCollapseTable = {
  */
 export const CURSOR_VARIANT_COLLAPSE_TABLE: VariantCollapseTable = {
 	families: [
+		...cursorGrokFamilies("4.5"),
+		...cursorGrokFamilies("4.6"),
 		devinTierFamily(
 			"gpt-5.4",
 			"GPT-5.4",
@@ -1056,7 +1073,11 @@ function familyThinkingConfig(
 	effortRouting: Partial<Record<Effort | "off", string>> | undefined,
 ): ThinkingConfig {
 	const thinking: ThinkingConfig = { ...family.thinking };
-	if (effortRouting !== undefined) thinking.effortRouting = effortRouting;
+	if (effortRouting !== undefined) {
+		thinking.effortRouting = effortRouting;
+		if (family.liveTiersOnly)
+			thinking.efforts = thinking.efforts?.filter(effort => effortRouting[effort] !== undefined);
+	}
 	if (family.suppressWhenOff) thinking.suppressWhenOff = true;
 	return thinking;
 }
@@ -1134,7 +1155,7 @@ function planFamily<TSpec extends VariantSpecLike>(
 		family.id,
 		// Mixed input: the collapsed entry (live truth) wins; stale raw members
 		// are deduped away. Retired targets are re-pointed first.
-		snapshot !== undefined
+		snapshot !== undefined && !family.liveTiersOnly
 			? reconcileRetiredRouting(snapshot, family, retired)
 			: buildCollapsedSpec(family, rawPresent, byId, retired),
 	);
