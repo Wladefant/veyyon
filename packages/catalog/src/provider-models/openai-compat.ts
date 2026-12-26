@@ -2772,6 +2772,7 @@ export function openrouterModelManagerOptions(
 				provider: "openrouter",
 				baseUrl,
 				apiKey,
+				modelsPath: apiKey && URL.parse(baseUrl)?.hostname === "openrouter.ai" ? "/models/user" : undefined,
 				filterModel: (entry: OpenAICompatibleModelRecord) => {
 					const params = entry.supported_parameters;
 					return Array.isArray(params) && params.includes("tools");
