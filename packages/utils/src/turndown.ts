@@ -22,6 +22,36 @@ export function createTurndown(): TurndownService {
 		bulletListMarker: "-",
 	});
 	turndown.use(gfm);
+	// Turndown preserves blank inline text as flanking whitespace, but treats
+	// <wbr> as visible and restarts whitespace collapsing on the other side.
+	turndown.addRule("wordBreakOpportunity", {
+		filter: "wbr",
+		replacement(_content, node) {
+			const previous = node.previousSibling;
+			const next = node.nextSibling;
+			if (
+				next?.nodeType === 3 &&
+				(!previous || ("isBlock" in previous && previous.isBlock) || previous.textContent?.endsWith(" "))
+			) {
+				next.nodeValue = next.nodeValue?.replace(/^ /, "") ?? "";
+			}
+			return "";
+		},
+	});
+	// Read highlighted text before Markdown escaping and newline joining.
+	// Leave <pre><code> to the built-in language-aware fence rule.
+	turndown.addRule("preformattedText", {
+		filter: node => node.nodeName === "PRE" && node.firstChild?.nodeName !== "CODE",
+		replacement(_content, node) {
+			const breaks = node.querySelectorAll("br");
+			// Domino returns a live collection, so replace from the end.
+			for (let index = breaks.length - 1; index >= 0; index--) {
+				const br = breaks[index];
+				br.parentNode?.replaceChild(node.ownerDocument.createTextNode("\n"), br);
+			}
+			return `\n\n${node.textContent}\n\n`;
+		},
+	});
 	// turndown-plugin-gfm's tableCell rule emits `content` verbatim: it does not
 	// escape a literal `|` (which would open a phantom column and shift every
 	// later cell) and does not collapse a `<br>`-derived newline (which breaks the
