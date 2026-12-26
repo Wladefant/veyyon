@@ -380,6 +380,8 @@ async function probeOneModel(
 	model: Model<Api>,
 	apiKey: string,
 	outerSignal: AbortSignal,
+	accountId: string | undefined,
+	complete: typeof completeSimple,
 ): Promise<CredentialCompletionResult> {
 	const start = Date.now();
 	const attemptTimeout = scopedTimeoutSignal(STRICT_PROBE_PER_ATTEMPT_TIMEOUT_MS, outerSignal);
@@ -389,7 +391,7 @@ async function probeOneModel(
 	// rather burn 16 reasoning tokens than misdiagnose a healthy credential.
 	let response: AssistantMessage;
 	try {
-		response = await completeSimple(
+		response = await complete(
 			model,
 			{
 				systemPrompt: ["Connectivity check. Reply with the single word 'pong'."],
@@ -399,6 +401,7 @@ async function probeOneModel(
 				apiKey,
 				maxTokens: 32,
 				signal: attemptTimeout.signal,
+				...(accountId ? { metadata: { accountId } } : {}),
 			},
 		);
 	} finally {
@@ -424,13 +427,14 @@ async function probeOneModel(
  * Stops as soon as one model returns a successful response (the credential
  * authenticated against at least one model in the catalog).
  */
-function createStrictCompletionProbe(): CompletionProbe {
+export function createStrictCompletionProbe(complete: typeof completeSimple = completeSimple): CompletionProbe {
 	return async (input: CompletionProbeInput): Promise<CredentialCompletionResult> => {
 		const candidates = pickProbeCandidates(input.provider).slice(0, STRICT_PROBE_MAX_CANDIDATES);
 		if (candidates.length === 0) {
 			return { ok: null, reason: `no bearer-compatible probe model bundled for provider ${input.provider}` };
 		}
 		const apiKey = composeProbeApiKey(input.provider, input.credential);
+		const accountId = input.credential.type === "oauth" ? input.credential.accountId : undefined;
 		let lastFailure: CredentialCompletionResult | undefined;
 		for (const model of candidates) {
 			if (input.signal.aborted) {
@@ -440,7 +444,7 @@ function createStrictCompletionProbe(): CompletionProbe {
 					modelId: model.id,
 				};
 			}
-			const result = await probeOneModel(model, apiKey, input.signal);
+			const result = await probeOneModel(model, apiKey, input.signal, accountId, complete);
 			if (result.ok === true) return result;
 			lastFailure = result;
 			if (!RETRYABLE_MODEL_ERROR_RE.test(result.reason ?? "")) {
