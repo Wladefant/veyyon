@@ -40,6 +40,12 @@ function decodeHtmlText(value: string): string {
 		.trim();
 }
 
+function isDuckDuckGoAdUrl(href: string): boolean {
+	const url = URL.parse(href, DUCKDUCKGO_HTML_URL);
+	if (!url || (url.hostname !== "duckduckgo.com" && !url.hostname.endsWith(".duckduckgo.com"))) return false;
+	return url.pathname === "/y.js" || url.searchParams.has("ad_domain") || url.searchParams.has("ad_provider");
+}
+
 /**
  * Resolve a DDG result href back to the underlying target URL.
  *
@@ -51,10 +57,12 @@ function decodeHtmlText(value: string): string {
 function unwrapResultUrl(href: string): string | undefined {
 	if (!href) return undefined;
 	const decoded = href.replace(/&amp;/gi, "&");
+	if (isDuckDuckGoAdUrl(decoded)) return undefined;
 	const wrapMatch = decoded.match(/[?&]uddg=([^&]+)/);
 	if (wrapMatch) {
 		try {
-			return decodeURIComponent(wrapMatch[1]);
+			const target = decodeURIComponent(wrapMatch[1]);
+			return isDuckDuckGoAdUrl(target) ? undefined : target;
 		} catch {
 			// A `uddg` payload whose percent-escapes are not valid UTF-8 is a row this scraper cannot read, and
 			// there is nothing to fall back on: half a decoded URL would be worse than no result at all.
@@ -78,11 +86,13 @@ function unwrapResultUrl(href: string): string | undefined {
 function parseHtmlResults(html: string): ParsedResult[] {
 	const results: ParsedResult[] = [];
 	const blockRe =
-		/<div\b[^>]*\bclass="[^"]*\bresult\b[^"]*"[^>]*>([\s\S]*?)(?=<div\b[^>]*\bclass="[^"]*\bresult\b|<div\b[^>]*\bclass="[^"]*\bnav-link\b|$)/g;
+		/<div\b[^>]*\bclass="([^"]*\bresult\b[^"]*)"[^>]*>([\s\S]*?)(?=<div\b[^>]*\bclass="[^"]*\bresult\b|<div\b[^>]*\bclass="[^"]*\bnav-link\b|$)/g;
 	const titleRe = /<a\b[^>]*\bclass="[^"]*\bresult__a\b[^"]*"[^>]*\bhref="([^"]+)"[^>]*>([\s\S]*?)<\/a>/;
 	const snippetRe = /<(?:a|div|span)\b[^>]*\bclass="[^"]*\bresult__snippet\b[^"]*"[^>]*>([\s\S]*?)<\/(?:a|div|span)>/;
 	for (const match of html.matchAll(blockRe)) {
-		const block = match[1];
+		const classes = match[1].split(/\s+/);
+		if (classes.includes("result--ad") || classes.includes("badge--ad")) continue;
+		const block = match[2];
 		const title = titleRe.exec(block);
 		if (!title) continue;
 		const url = unwrapResultUrl(title[1]);
