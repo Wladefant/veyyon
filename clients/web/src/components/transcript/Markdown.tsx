@@ -61,7 +61,7 @@ export function splitMarkdownStablePrefix(text: string): { stable: string; tail:
 		}
 		// Containers and raw HTML can span blank lines. Keep ambiguous blocks together.
 		const container = /^ {0,3}(?:>|(?:[-+*]|\d+[.)])(?:[ \t]|$))|^(?: {4}| {0,3}\t)/;
-		const rawHtml = /^ {0,3}<(?:script\b|pre\b|style\b|textarea\b|!|\?)/i;
+		const rawHtml = /^ {0,3}<(?:\/?[a-z][\w-]*(?:[\s/>]|$)|!|\?)/i;
 		if (container.test(line) || rawHtml.test(line)) break;
 	}
 	return { stable: text.slice(0, boundary), tail: text.slice(boundary) };

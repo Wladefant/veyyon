@@ -55,6 +55,24 @@ describe("streaming Markdown", () => {
 		});
 	}
 
+	it("matches a single parse for fence markers inside HTML blocks", () => {
+		for (const text of [
+			"<div>\n```\nhello\n\nworld\n```\n\nAfter",
+			"<advisory>\n```\nhello\n\nworld\n```\n\nAfter",
+			"<details>\n```ts\na\n\nb\n```\n\nAfter",
+		]) {
+			const { stable, tail } = splitMarkdownStablePrefix(text);
+			expect(parseMarkdown(stable) + parseMarkdown(tail)).toBe(parseMarkdown(text));
+		}
+	});
+
+	it("retains a completed autolink paragraph in the stable prefix", () => {
+		const text = "<https://example.com>\n\nAfter";
+		const { stable, tail } = splitMarkdownStablePrefix(text);
+		expect(stable).toBe("<https://example.com>\n\n");
+		expect(parseMarkdown(stable) + parseMarkdown(tail)).toBe(parseMarkdown(text));
+	});
+
 	it("preserves loose lists and multiline HTML", () => {
 		for (const tail of ["- one\n\n- two", "<pre>\nfirst\n\nsecond\n</pre>"]) {
 			expect(splitMarkdownStablePrefix("Intro\n\n" + tail)).toEqual({ stable: "Intro\n\n", tail });
