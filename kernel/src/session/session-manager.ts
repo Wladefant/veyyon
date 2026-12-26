@@ -5259,6 +5259,7 @@ export class SessionManager {
 	#repairInterruptedTail(): void {
 		const paired = new Set<string>();
 		for (const entry of this.getBranch().reverse()) {
+			if (entry.type === "compaction" || entry.type === "branch_summary") return;
 			if (entry.type !== "message") continue;
 			const { message } = entry;
 			if (message.role === "toolResult") {

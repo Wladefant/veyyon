@@ -95,6 +95,18 @@ describe("SessionManager.forkFrom interrupted tail", () => {
 		expect(branch.slice(2)).toMatchObject([aborted("b", "list")]);
 	});
 
+	it.each(["branch_summary", "compaction", "user"])("leaves unanswered calls before a %s leaf alone", async leaf => {
+		const source = liveSession();
+		const turn = source.getLeafId()!;
+		if (leaf === "branch_summary") source.branchWithSummary(turn, "Summary");
+		else if (leaf === "compaction") source.appendCompaction("Summary", undefined, turn, 100);
+		else source.appendMessage({ role: "user", content: "Continue", timestamp: 2 });
+
+		expect(await fork(source, { repairInterruptedTail: true })).toEqual(
+			source.getBranch().filter(entry => entry.type === "message"),
+		);
+	});
+
 	it("leaves paired and empty histories alone", async () => {
 		const source = liveSession();
 		answer(source, "a");
