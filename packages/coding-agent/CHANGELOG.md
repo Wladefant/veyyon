@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- `veyyon stats --summary` now uses the bounded 24-hour summary sync path without counting all historical messages or scanning older rows for catalog cost repair ([Refs #1338](https://github.com/Wladefant/veyyon/issues/1338)).
 - MCP discovery ignores non-object user `mcp.json` files and non-string server toggle entries while preserving servers from other sources ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Retry fallback skips candidates that keep the failing model, upstream route and effective thinking level unchanged ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Preserve distinct terminal errors that occur in the same millisecond ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).

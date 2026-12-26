@@ -20,6 +20,7 @@
 - User message counts and frustration scores exclude messages attributed to agents ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Tool error counts exclude synthetic and skipped calls that never ran.
 - `closeDb()` now forces immediate SQLite handle teardown so Windows releases `stats.db-wal`/`-shm` locks before test cleanup removes the temp directory (Refs #1450).
+- Text summaries still sync session files, but no longer scan older messages to repair costs or print an all-time count ([Refs #1338](https://github.com/Wladefant/veyyon/issues/1338)).
 
 ## [1.12.5] - 2026-12-03
 
