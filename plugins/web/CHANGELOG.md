@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Read the Docs keeps the rendered page when the repository ref does not match the documentation version (Refs #107).
 - Reddit scraping retries JSON on old.reddit.com and falls back to RSS when JSON yields no usable posts.
 - YouTube fetches video metadata and English subtitles in one `yt-dlp` invocation.
 - Read the Docs fetches raw source only from the page’s GitHub or GitLab edit or source link.
