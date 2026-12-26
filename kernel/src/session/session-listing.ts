@@ -408,16 +408,29 @@ function walkListEntries(entries: Record<string, unknown>[]): {
 	/** Message texts in file order, stopped once they reach {@link SESSION_LIST_TEXT_CHARS}. */
 	allMessages: string[];
 	shortSummary: string | undefined;
+	compactionSummary: string;
+	firstAssistant: string;
 } {
 	let parsedMessageCount = 0;
 	let firstMessage = "";
 	const allMessages: string[] = [];
 	let textChars = 0;
 	let shortSummary: string | undefined;
+	let compactionSummary = "";
+	let firstAssistant = "";
 	for (let i = 1; i < entries.length; i++) {
-		const entry = entries[i] as { type?: string; message?: Message; shortSummary?: string };
-		if (entry.type === "compaction" && typeof entry.shortSummary === "string") {
-			shortSummary = entry.shortSummary;
+		const entry = entries[i] as { type?: string; message?: Message; shortSummary?: string; summary?: string };
+		if (entry.type === "compaction") {
+			if (typeof entry.shortSummary === "string" && entry.shortSummary.trim()) {
+				shortSummary = boundListText(entry.shortSummary.trim());
+			}
+			if (typeof entry.summary === "string") {
+				const line = entry.summary
+					.trim()
+					.split(/[\r\n]/, 1)[0]
+					.trim();
+				if (line) compactionSummary = boundListText(line);
+			}
 		}
 		if (entry.type === "message" && entry.message) {
 			parsedMessageCount++;
@@ -431,12 +444,14 @@ function walkListEntries(entries: Record<string, unknown>[]): {
 					}
 					if (!firstMessage && entry.message.role === "user") {
 						firstMessage = textContent;
+					} else if (!firstMessage && !firstAssistant && entry.message.role === "assistant") {
+						firstAssistant = boundListText(textContent.trim());
 					}
 				}
 			}
 		}
 	}
-	return { parsedMessageCount, firstMessage, allMessages, shortSummary };
+	return { parsedMessageCount, firstMessage, allMessages, shortSummary, compactionSummary, firstAssistant };
 }
 
 /**
@@ -565,7 +580,13 @@ async function scanSessionFile(
 			walked = walkListEntries(parseJsonlLenient<Record<string, unknown>>(wide));
 		}
 		const { parsedMessageCount, allMessages, shortSummary } = walked;
-		const firstMessage = boundListText(walked.firstMessage || (extractFirstDisplayMessageFromPrefix(scanned) ?? ""));
+		const firstMessage = boundListText(
+			walked.firstMessage ||
+				shortSummary ||
+				walked.compactionSummary ||
+				walked.firstAssistant ||
+				(extractFirstDisplayMessageFromPrefix(scanned) ?? ""),
+		);
 		const messageCount = Math.max(parsedMessageCount, countMessageMarkers(scanned));
 		const info: SessionInfo = {
 			path: file,
@@ -943,7 +964,7 @@ export async function findMostRecentSession(
 	return newest?.path ?? null;
 }
 
-/** True when a session has neither a title nor any user message — nothing a
+/** True when a session has neither a title nor displayable conversation text — nothing a
  * human could recognize or want to continue. Every launch creates one such
  * empty file, so without this filter the welcome hero's "continue where you
  * left off" line pointed at the CURRENT launch's own blank session

@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Keep conversations visible in recent sessions after compaction removes the first user prompt ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Preserve session entries when a property getter throws ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Preserve the session title and its source when branching ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Show only the replacement divider when a legacy snapcompact frame rescue rewrote the same span ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
