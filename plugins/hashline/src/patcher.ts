@@ -322,17 +322,9 @@ export class Patcher {
 		const lineEnding = detectLineEnding(text);
 		const normalized = normalizeToLF(text);
 
-		// Deleting a whole file is irreversible, so REM must be the STRICTEST op about
-		// the content tag, not the most lenient. Without this check a REM whose live
-		// content no longer hashes to its tag (the file changed since the model read
-		// it — an external edit, or a stale/fabricated tag) slips through
-		// #applyWithRecovery: empty edits carry no anchor, so the "head/tail inserts
-		// are position-stable" branch treats the drift as non-fatal and returns with a
-		// soft warning, and commit then deletes the drifted file — destroying content
-		// the model never saw. Reject on drift and force a re-read, exactly as an
-		// anchored edit on a drifted file does. A 16-bit tag match (liveMatches) is the
-		// same trust boundary every other op uses.
-		if (fileOp?.kind === "rem") {
+		// REM and bare MV have no anchors to recover. Require a live tag before
+		// empty edits can take the permissive head/tail recovery path.
+		if (fileOp?.kind === "rem" || (fileOp?.kind === "move" && parsed.edits.length === 0)) {
 			const expected = target.fileHash as string;
 			if (computeFileHash(normalized) !== expected) {
 				const hashRecognized = this.snapshots.byHash(canonicalPath, expected) !== null;
@@ -522,7 +514,10 @@ export class Patcher {
 	 * narrow it.
 	 */
 	recordPreviewLines(result: PatchSectionResult, preview: string): void {
-		const seen = enforcedSeenLines(this.snapshots.byContent(result.canonicalPath, result.after), !this.inheritSeenLines);
+		const seen = enforcedSeenLines(
+			this.snapshots.byContent(result.canonicalPath, result.after),
+			!this.inheritSeenLines,
+		);
 		if (!seen) return;
 		const text = result.after;
 		let line = 1;
@@ -675,7 +670,8 @@ export class Patcher {
 		// recovery below, where line numbers shift, so resolutions are dropped.)
 		if (expected === undefined || liveMatches) {
 			// The line numbers in `edits` index the exact content the tag names.
-			if (expected !== undefined) assertSeenLines(section, expected, matchedSnapshot, this.snapshots, !this.inheritSeenLines);
+			if (expected !== undefined)
+				assertSeenLines(section, expected, matchedSnapshot, this.snapshots, !this.inheritSeenLines);
 			const result = applyEdits(normalized, resolved);
 			return withResolveWarnings(blockResolutions.length > 0 ? { ...result, blockResolutions } : result);
 		}
