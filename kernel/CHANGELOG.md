@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Git plugin URLs preserve fragment refs on custom hosts, accept trailing slashes on GitLab, and reject empty project names ending in `.git` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Draft cleanup preserves unreadable or malformed session journals and journals containing non-draft entries ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Custom sessions and nested artifacts move across filesystems without leaving partial copies after a copy failure ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Session forks can record aborted results for unanswered tool calls from a live parent with `repairInterruptedTail` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
