@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { tryParseJson } from "@veyyon/utils";
+import { isCancellation } from "@veyyon/utils/abortable";
 import { redditDeclaration } from "../../src/scrapers/declarations/discussions";
 import { loadFailure, scraperDegrade } from "../../src/scrapers/types";
 
@@ -23,7 +24,7 @@ async function scrape(base: string, replies: (number | string)[], abort = false)
 	const requests: string[] = [];
 	const controller = new AbortController();
 	const result = await redditDeclaration.fetch(
-		{ id: "/r/typescript/", parsedUrl: new URL(url) },
+		{ id: new URL(url).pathname, parsedUrl: new URL(url) },
 		{
 			url,
 			timeout: 10,
@@ -80,10 +81,33 @@ describe("Reddit fallback", () => {
 		const { result } = await scrape(www, ["<html/>", '{"data":{"children":[]}}', feed]);
 		expect(result).toMatchObject({ notes: [expect.stringContaining("RSS")] });
 	});
-	it("stops when aborted during the primary request", async () => {
-		const { requests, result } = await scrape(www, [403], true);
-		expect(requests).toEqual([`${www}.json`]);
-		expect(result).toBeNull();
+	it("retries malformed listing children on old Reddit and then RSS", async () => {
+		const malformed = '{"data":{"children":[null,{"kind":"t3"}]}}';
+		const { requests, result } = await scrape(www, [malformed, malformed, feed]);
+		expect(requests).toEqual([`${www}.json`, `${old}.json`, `${old}.rss`]);
+		expect(result).toMatchObject({ notes: [expect.stringContaining("RSS")] });
+	});
+	it("keeps the homepage slash before each suffix", async () => {
+		const { requests } = await scrape("https://www.reddit.com", [403, 403, feed]);
+		expect(requests).toEqual([
+			"https://www.reddit.com/.json",
+			"https://old.reddit.com/.json",
+			"https://old.reddit.com/.rss",
+		]);
+	});
+	it("renders a single plain heading for a non-HTTP feed link", async () => {
+		const xml = `<rss><item><title>Two\nlines</title><link>javascript:void(0)</link></item></rss>`;
+		const { result } = await scrape(old, [403, xml]);
+		expect(result).toMatchObject({ content: "## Two lines" });
+	});
+	it("propagates cancellation during the primary request", async () => {
+		let cancelled = false;
+		try {
+			await scrape(www, [listing], true);
+		} catch (error) {
+			cancelled = isCancellation(error);
+		}
+		expect(cancelled).toBe(true);
 	});
 	it("degrades after every endpoint fails", async () => {
 		const { requests, result } = await scrape(www, [403, 429, 503]);

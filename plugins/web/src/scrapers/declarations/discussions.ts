@@ -2,6 +2,7 @@ import { formatNumber } from "@veyyon/utils/format";
 import { htmlToBasicMarkdown } from "@veyyon/utils/html-markdown";
 import { trimTrailingSlashes } from "@veyyon/utils/url";
 import { DOMParser } from "linkedom";
+import { throwIfCancelled } from "../../abort";
 import { markdownLink } from "../../markdown-link";
 import type { DiscussionContext, DiscussionDeclaration, DiscussionMatch } from "../engine/discussion";
 import { buildResult, decodeHtmlEntities, formatIsoDate } from "../types";
@@ -237,9 +238,11 @@ interface RedditListing<T> {
 /** A post page: the post as a one-item listing, then its comments. */
 type RedditPostPage = [RedditListing<RedditPost>?, RedditListing<RedditComment>?];
 
-function redditJsonUrl(url: string, search: string): string {
-	const base = url.replace(/\/$/, "");
-	return search ? `${base.replace(search, "")}.json${search}` : `${base}.json`;
+function redditEndpoint(url: URL, suffix: ".json" | ".rss"): string {
+	const endpoint = new URL(url);
+	endpoint.hash = "";
+	endpoint.pathname = (trimTrailingSlashes(endpoint.pathname) || "/") + suffix;
+	return endpoint.href;
 }
 
 function renderRedditPost(page: RedditPostPage): string {
@@ -263,9 +266,11 @@ function renderRedditPost(page: RedditPostPage): string {
 function renderRedditListing(listing: RedditListing<RedditPost>): string {
 	const children = listing.data?.children;
 	if (!children?.length) return "";
-	const posts = children.slice(0, 20);
-	let md = `# r/${posts[0]?.data?.subreddit || "Reddit"}\n\n`;
-	for (const { data: post } of posts) {
+	let md = "";
+	for (const child of children.slice(0, 20)) {
+		if (!child?.data) continue;
+		const post = child.data;
+		if (!md) md = `# r/${post.subreddit || "Reddit"}\n\n`;
 		md += `- **${post.title}** (${post.score} pts, ${post.num_comments} comments)\n  by u/${post.author}\n\n`;
 	}
 	return md;
@@ -278,13 +283,13 @@ async function renderRedditFeed(xml: string): Promise<string> {
 		0,
 		20,
 	)) {
-		const title = entry.querySelector("title")?.textContent?.trim();
+		const title = entry.querySelector("title")?.textContent?.trim().replace(/\s+/g, " ");
 		if (!title) continue;
 		const link = entry.querySelector("link");
 		const href = link?.getAttribute("href") || link?.textContent?.trim();
 		const author = (entry.querySelector("author name") ?? entry.querySelector("author"))?.textContent?.trim();
 		const html = entry.querySelector("content, description")?.textContent?.trim();
-		const heading = href ? markdownLink(title, href) : title;
+		const heading = href && /^https?:/i.test(href) ? markdownLink(title, href) : title;
 		posts.push([`## ${heading}`, author, html && (await htmlToBasicMarkdown(html))].filter(Boolean).join("\n\n"));
 	}
 	return posts.join("\n\n---\n\n");
@@ -301,27 +306,24 @@ export const redditDeclaration: DiscussionDeclaration = {
 	},
 	notes: ["Fetched via Reddit JSON API"],
 	fetch: async (match, ctx) => {
-		const jsonUrl = redditJsonUrl(ctx.url, match.parsedUrl.search);
+		const jsonUrl = redditEndpoint(match.parsedUrl, ".json");
 		const old = new URL(match.parsedUrl);
 		old.hostname = "old.reddit.com";
-		old.hash = "";
-		old.pathname = trimTrailingSlashes(old.pathname);
 		const attempts = [{ url: jsonUrl, note: "Fetched via Reddit JSON API", feed: false }];
 		if (match.parsedUrl.hostname !== old.hostname) {
 			attempts.push({
-				url: redditJsonUrl(old.href, old.search),
+				url: redditEndpoint(old, ".json"),
 				note: "Fetched via old.reddit.com JSON fallback",
 				feed: false,
 			});
 		}
-		old.pathname += ".rss";
-		attempts.push({ url: old.href, note: "Fetched via Reddit RSS fallback", feed: true });
+		attempts.push({ url: redditEndpoint(old, ".rss"), note: "Fetched via Reddit RSS fallback", feed: true });
 
 		let reason = "unexpected response shape";
 		for (const attempt of attempts) {
-			if (ctx.signal?.aborted) return null;
+			throwIfCancelled(ctx.signal);
 			const result = await ctx.loadPage(attempt.url, { timeout: ctx.timeout, signal: ctx.signal });
-			if (ctx.signal?.aborted) return null;
+			throwIfCancelled(ctx.signal);
 			if (!result.ok) {
 				reason = ctx.loadFailure(result);
 				continue;
