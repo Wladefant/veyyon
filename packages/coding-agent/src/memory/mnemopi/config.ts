@@ -76,6 +76,7 @@ function expandMnemopiDbPath(input: string): string {
 	const shorthand = input.startsWith("~\\") ? input.replaceAll("\\", "/") : input;
 	const homeRelative = shorthand === "~" || shorthand.startsWith("~/");
 	const expanded = stripWindowsExtendedLengthPathPrefix(homeRelative ? expandTilde(shorthand) : shorthand);
+	if (!homeRelative && shorthand.startsWith("~")) return expanded;
 	// Normalizing would collapse ".." even when it follows a symlink.
 	return path.sep === "\\" ? expanded.replaceAll("/", "\\") : expanded;
 }
