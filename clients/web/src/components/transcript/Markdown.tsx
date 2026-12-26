@@ -4,11 +4,16 @@ import { Marked } from "marked";
 import type { ReactNode } from "react";
 import { memo, useMemo } from "react";
 
-function safeHref(href: string): string | null {
+const PLACEHOLDER_BASE = "https://placeholder.invalid/";
+
+export function safeHref(href: string): string | null {
 	const trimmed = href.trim();
-	if (/^(?:https?:|mailto:)/i.test(trimmed)) return trimmed;
-	if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return null; // unknown scheme (javascript:, data:, …)
-	return trimmed; // relative / fragment
+	try {
+		const { protocol } = new URL(trimmed, PLACEHOLDER_BASE);
+		return protocol === "http:" || protocol === "https:" || protocol === "mailto:" ? trimmed : null;
+	} catch {
+		return null;
+	}
 }
 
 const md = new Marked({

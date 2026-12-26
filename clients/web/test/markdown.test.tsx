@@ -1,12 +1,38 @@
 import { describe, expect, it } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { Markdown } from "../src/components/transcript/Markdown";
+import { Markdown, safeHref } from "../src/components/transcript/Markdown";
 
 function renderMarkdown(text: string): string {
 	return renderToStaticMarkup(<Markdown text={text} />);
 }
 
 describe("Transcript Markdown", () => {
+	it.each([
+		"<java\tscript:alert(1)>",
+		"<\u0001javascript:alert(1)>",
+		"javascript:alert(1)",
+		"data:text/html,<script>alert(1)</script>",
+		"https://[invalid",
+	])("renders only the label for %s", destination => {
+		const html = renderMarkdown(`[label](${destination})`);
+
+		expect(html).toContain("<p>label</p>");
+		expect(html).not.toContain("<a ");
+	});
+
+	it("rejects a newline inside a scheme", () => {
+		// Marked treats multiline destinations as literal text before the renderer runs.
+		expect(safeHref("java\nscript:alert(1)")).toBeNull();
+		expect(renderMarkdown("[label](java\nscript:alert(1))")).not.toContain("<a ");
+	});
+
+	it.each(["https://example.com", "http://example.com", "mailto:user@example.com", "/docs/readme", "#section"])(
+		"preserves the original href for %s",
+		href => {
+			expect(renderMarkdown(`[label](${href})`)).toContain(`<a href="${href}"`);
+		},
+	);
+
 	it("preserves assistant soft line breaks for tree-shaped prose", () => {
 		const html = renderMarkdown("요청 요지\n├── 현재 collab guest는 텍스트 prompt는 보낼 수 있음\n└── 빠진 것은 guest → host 방향의 이미지 업로드/첨부 입력 경로임");
 
