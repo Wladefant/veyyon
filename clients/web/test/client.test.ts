@@ -87,6 +87,56 @@ describe("GuestClient frame apply", () => {
 		expect(snap.activeTools.size).toBe(0);
 	});
 
+	it("appends live entries after all snapshot chunks and skips IDs already in the snapshot", () => {
+		const client = new GuestClient(LINK, "tester");
+		const first = messageEntry("e1", { role: "user", content: "first", timestamp: 1 });
+		const last = messageEntry("e2", { role: "user", content: "last", timestamp: 2 });
+		const live = messageEntry("e3", { role: "user", content: "live", timestamp: 3 });
+		client.applyFrameForTest(welcomeFrame(2));
+		client.applyFrameForTest(snapshotChunk([first], false));
+		client.applyFrameForTest({ t: "entry", entry: live });
+		client.applyFrameForTest({ t: "entry", entry: { ...first } });
+		client.applyFrameForTest({ t: "entry", entry: { ...last } });
+		expect(client.getSnapshot().entries).toEqual([first]);
+		client.applyFrameForTest(snapshotChunk([last]));
+		expect(client.getSnapshot().entries).toEqual([first, last, live]);
+	});
+
+	it("drops the finished stream immediately while its assistant entry waits for the snapshot", () => {
+		const client = new GuestClient(LINK, "tester");
+		const first = messageEntry("e1", { role: "user", content: "hi", timestamp: 1 });
+		const message = assistantMessage("hello");
+		const entry = messageEntry("e2", message);
+		client.applyFrameForTest(welcomeFrame(1));
+		client.applyFrameForTest({ t: "event", event: { type: "message_end", message } });
+		expect(client.getSnapshot().streamDone).toBe(true);
+		expect(client.getSnapshot().stream).toEqual(message);
+		client.applyFrameForTest({ t: "entry", entry });
+		expect(client.getSnapshot().stream).toBeNull();
+		expect(client.getSnapshot().streamDone).toBe(false);
+		expect(client.getSnapshot().entries).toEqual([]);
+		client.applyFrameForTest(snapshotChunk([first]));
+		expect(client.getSnapshot().entries).toEqual([first, entry]);
+	});
+
+	it("ignores entries after a rejected welcome until a fresh welcome arrives", () => {
+		const client = liveClient();
+		const entry = messageEntry("e1", { role: "user", content: "hi", timestamp: 1 });
+		client.applyFrameForTest(
+			Object.defineProperty(welcomeFrame(), "entryCount", {
+				get() {
+					throw new Error("invalid entry count");
+				},
+			}),
+		);
+		const rejected = client.getSnapshot();
+		client.applyFrameForTest({ t: "entry", entry });
+		expect(client.getSnapshot()).toBe(rejected);
+		client.applyFrameForTest(welcomeFrame());
+		client.applyFrameForTest({ t: "entry", entry });
+		expect(client.getSnapshot().entries).toEqual([entry]);
+	});
+
 	it("welcome readOnly flag lands in the snapshot", () => {
 		const client = new GuestClient(LINK, "tester");
 		expect(client.getSnapshot().readOnly).toBe(false);

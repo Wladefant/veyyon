@@ -119,6 +119,7 @@ export class GuestClient {
 	#endedReason: string | null = null;
 	#header: WireSessionHeader | null = null;
 	#entries: readonly WireSessionEntry[] = [];
+	#pendingSnapshotLive: WireSessionEntry[] | null = null;
 	#state: SessionState | null = null;
 	#agents: readonly AgentSnapshot[] = [];
 	#progress: ReadonlyMap<string, AgentProgressPayload> = new Map();
@@ -244,6 +245,7 @@ export class GuestClient {
 
 	#rejoin(): void {
 		if (this.#rejoinTimer !== null || this.#phase === "ended") return;
+		this.#pendingSnapshotLive = null;
 		this.#clearSnapshotProgressTimer();
 		this.#phase = "reconnecting";
 		const attempt = this.#rejoinAttempts++;
@@ -276,6 +278,7 @@ export class GuestClient {
 		if (this.#phase === "ended") return;
 		this.#resetRejoin();
 		this.#clearWelcomeTimer();
+		this.#pendingSnapshotLive = null;
 		this.#clearSnapshotProgressTimer();
 		this.#phase = "ended";
 		this.#endedReason = reason;
@@ -332,18 +335,33 @@ export class GuestClient {
 			case "welcome":
 				this.#applyWelcome(frame);
 				break;
-			case "snapshot-chunk":
+			case "snapshot-chunk": {
 				// Chunks from a rejected welcome cannot complete the prior replica.
 				if (this.#rejoinAttempts > 0) return;
 				// Stream transcript fragments into the live snapshot. The host
 				// always closes the train with `final: true`; that flip is what
 				// moves the guest from "waiting" to "live".
-				this.#entries = this.#entries.concat(frame.entries);
+				const entries = this.#entries.concat(frame.entries);
+				if (frame.final && this.#pendingSnapshotLive !== null) {
+					if (this.#pendingSnapshotLive.length > 0) {
+						const seen = new Set(entries.map(entry => entry.id));
+						for (const entry of this.#pendingSnapshotLive) {
+							if (seen.has(entry.id)) continue;
+							seen.add(entry.id);
+							entries.push(entry);
+						}
+					}
+					this.#pendingSnapshotLive = null;
+				}
+				this.#entries = entries;
 				this.#settleSnapshotProgress(frame.final);
 				break;
+			}
 			case "entry":
-				this.#entries = this.#entries.concat([frame.entry]);
+				if (this.#rejoinAttempts > 0) return;
 				if (frame.entry.type === "message" && frame.entry.message.role === "assistant") this.#dropFinishedStream();
+				if (this.#pendingSnapshotLive !== null) this.#pendingSnapshotLive.push(frame.entry);
+				else this.#entries = this.#entries.concat([frame.entry]);
 				break;
 			case "event":
 				this.#applyEvent(frame.event);
@@ -410,6 +428,7 @@ export class GuestClient {
 
 		this.#header = header;
 		this.#entries = [];
+		this.#pendingSnapshotLive = snapshotComplete ? null : [];
 		this.#state = state;
 		this.#agents = agents;
 		this.#stream = null;
