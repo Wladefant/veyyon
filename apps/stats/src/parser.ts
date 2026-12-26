@@ -555,7 +555,13 @@ export async function listSessionFolders(): Promise<string[]> {
 export async function listSessionFiles(folderPath: string): Promise<string[]> {
 	try {
 		const entries = await fs.readdir(folderPath, { recursive: true, withFileTypes: true });
-		return entries.filter(e => e.isFile() && isSessionFileName(e.name)).map(e => path.join(e.parentPath, e.name));
+		return entries
+			.filter(e => {
+				if (!e.isFile() || !isSessionFileName(e.name)) return false;
+				const directory = path.relative(folderPath, e.parentPath);
+				return !directory.split(path.sep).some(part => part.length > 0 && part.startsWith("."));
+			})
+			.map(e => path.join(e.parentPath, e.name));
 	} catch (err) {
 		if (isEnoent(err)) return [];
 		logger.warn("Session folder could not be read; its sessions are missing from every statistic", {
