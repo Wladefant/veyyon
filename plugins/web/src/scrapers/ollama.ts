@@ -26,6 +26,7 @@ interface OllamaTagsResponse {
 
 const VALID_HOSTNAMES = new Set(["ollama.com", "www.ollama.com"]);
 const RESERVED_ROOTS = new Set([
+	"library",
 	"models",
 	"blog",
 	"docs",
@@ -113,23 +114,24 @@ function parseOllamaUrl(url: string): OllamaModelRef | null {
 		const parts = parsed.pathname.split("/").filter(Boolean);
 		if (parts.length === 0) return null;
 
-		const isShorthand = parts.length === 1 && !RESERVED_ROOTS.has(parts[0].toLowerCase());
-		if (isShorthand || (parts[0] === "library" && parts.length >= 2)) {
-			const modelRef = decodeURIComponent(isShorthand ? parts[0] : parts[1]);
+		const first = decodeURIComponent(parts[0]);
+		const isLibrary = parts[0] === "library" && parts.length >= 2;
+		if (!isLibrary && RESERVED_ROOTS.has(first.toLowerCase())) return null;
+
+		const isShorthand = parts.length === 1;
+		if (isShorthand || isLibrary) {
+			const modelRef = isShorthand ? first : decodeURIComponent(parts[1]);
 			const baseRef = modelRef.split(":")[0] ?? modelRef;
 			const pageUrl = `${parsed.origin}/${buildModelPath(["library", baseRef])}`;
 			return { modelRef, baseRef, pageUrl, isShorthand };
 		}
 
-		if (parts.length >= 2 && !RESERVED_ROOTS.has(parts[0].toLowerCase())) {
-			const namespace = decodeURIComponent(parts[0]);
-			const model = decodeURIComponent(parts[1]);
-			const modelBase = model.split(":")[0] ?? model;
-			const modelRef = `${namespace}/${model}`;
-			const baseRef = `${namespace}/${modelBase}`;
-			const pageUrl = `${parsed.origin}/${buildModelPath([namespace, modelBase])}`;
-			return { modelRef, baseRef, pageUrl, isShorthand: false };
-		}
+		const model = decodeURIComponent(parts[1]);
+		const modelBase = model.split(":")[0] ?? model;
+		const modelRef = `${first}/${model}`;
+		const baseRef = `${first}/${modelBase}`;
+		const pageUrl = `${parsed.origin}/${buildModelPath([first, modelBase])}`;
+		return { modelRef, baseRef, pageUrl, isShorthand: false };
 	} catch {
 		// `new URL` / `decodeURIComponent` on operator-supplied text: a malformed
 		// URL is simply not an Ollama model link, which is the `null` below.

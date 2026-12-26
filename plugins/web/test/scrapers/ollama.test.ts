@@ -25,7 +25,18 @@ async function scrape(path: string, listing: unknown) {
 const listing = { models: [{ name: "llama3:8b" }, { model: "llama3:latest" }] };
 
 it("skips reserved roots even without a listing", async () => {
-	for (const path of ["pricing/team", "account/billing", "Pricing", "ACCOUNT"]) {
+	for (const path of [
+		"pricing/team",
+		"account/billing",
+		"Pricing",
+		"ACCOUNT",
+		"library",
+		"Library/foo",
+		"%70ricing",
+		"%70ricing/team",
+		"%61ccount",
+		"%ZZ",
+	]) {
 		expect(await scrape(path, null)).toBeNull();
 	}
 });
