@@ -18,6 +18,7 @@
 
 - Show the storage error when a Mnemopi write fails ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Reject marketplace plugin source paths that escape their root during install and dry runs ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
+- Redirect top-level plugin verbs with scoped plugin IDs to the plugin command instead of sending them as prompts ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Prefer image-capable models when `inspect_image` falls back from a text-only model ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Preserve non-throwing tool errors when `tool_result` extensions inspect or rewrite content unless a handler explicitly clears `isError` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Report UTF-8 byte counts in write progress and in archive and internal URL write results ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
