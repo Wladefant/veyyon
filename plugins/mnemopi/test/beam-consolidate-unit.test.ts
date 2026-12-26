@@ -321,6 +321,24 @@ describe("beam consolidation free functions", () => {
 		]);
 	});
 
+	it.each([
+		["| Previous column | Latency 42ms |", "latency_ms"],
+		["Earlier sentence. Latency 42ms", "latency_ms"],
+		["Ready yet? Latency 42ms", "latency_ms"],
+		["Good news! Latency 42ms", "latency_ms"],
+		["Previous line\nLatency 42ms", "latency_ms"],
+		["Previous clause; Latency 42ms", "latency_ms"],
+		["Earlier label `code span` Latency 42ms", "latency_ms"],
+		["v1.2 latency 42ms", "v12_latency_ms"],
+		["3.14 ratio 95%", "314_ratio_pct"],
+		["Released v1.2. Latency 42ms", "latency_ms"],
+		["Dashboard API latency is 250ms", "dashboard_api_latency_ms"],
+	])("stores the metric key for %s", (text, key) => {
+		const beam = trackedState();
+		extractAndStoreFacts(beam, text);
+		expect(beam.db.query("SELECT key FROM memoria_facts WHERE fact_type = 'metric'").all()).toEqual([{ key }]);
+	});
+
 	it("extracts/stores MEMORIA facts and retrieves them with stats", () => {
 		const beam = trackedState();
 		const counts = extractAndStoreFacts(
