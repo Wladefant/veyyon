@@ -101,6 +101,10 @@ interface SpawnSiteEntry {
  * single session to charge, and leaving them out is how a cap leaks.
  */
 const SPAWN_SITES: Record<string, SpawnSiteEntry> = {
+	"packages/coding-agent/src/session/merge-gate.ts": {
+		wired: false,
+		reason: "checks the trusted host's existing ChildProcess handle and never launches a process",
+	},
 	// Wired to ONE session: the spawn carries that session's id or budget name.
 	"packages/coding-agent/src/exec/bash-executor.ts": {
 		wired: true,

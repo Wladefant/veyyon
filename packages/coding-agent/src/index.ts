@@ -116,6 +116,8 @@ export * from "./session/factory-notices";
 export * from "./session/factory-options";
 export * from "./session/factory-prompt";
 export * from "./session/factory-tools";
+export * from "./session/merge-gate";
+export * from "./session/merge-gate-ticket";
 export * from "./session/messages";
 export * from "./session/nudges";
 export { buildMCPPromptCommands, type ReactiveMCPInputs, wireReactiveMCPManager } from "./session/reactive-mcp";
