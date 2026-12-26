@@ -10,7 +10,7 @@ import type {
 	OpenAICompatibleModelRecord,
 } from "../discovery/openai-compatible";
 
-import { canonicalizeEfforts, Effort, isEffort } from "../effort";
+import { canonicalizeEfforts, Effort, isEffort, THINKING_EFFORTS } from "../effort";
 import {
 	FIREPASS_WIRE_PREFIX,
 	FIREWORKS_FAST_SUFFIX,
@@ -1031,6 +1031,17 @@ export interface StepfunModelManagerConfig {
 	fetch?: FetchImpl;
 }
 
+interface StepfunModelRecord extends OpenAICompatibleModelRecord {
+	reasoning_effort_support_list?: unknown;
+}
+
+function mapStepfunThinking(entry: StepfunModelRecord): ThinkingConfig | undefined {
+	const advertised = entry.reasoning_effort_support_list;
+	if (!Array.isArray(advertised)) return undefined;
+	const efforts = THINKING_EFFORTS.filter(effort => advertised.includes(effort));
+	return efforts.length ? { mode: "effort", efforts } : undefined;
+}
+
 export function stepfunModelManagerOptions(
 	config?: StepfunModelManagerConfig,
 ): ModelManagerOptions<"openai-completions"> {
@@ -1039,6 +1050,7 @@ export function stepfunModelManagerOptions(
 	const references = createBundledReferenceMap<"openai-completions">("stepfun");
 	return {
 		providerId: "stepfun",
+		dynamicModelsAuthoritative: true,
 		...(apiKey && {
 			fetchDynamicModels: hooks =>
 				fetchOpenAICompatibleModels({
@@ -1050,7 +1062,10 @@ export function stepfunModelManagerOptions(
 					filterModel: (_entry, model) => isStepfunChatModelId(model.id),
 					mapModel: (entry, defaults) => {
 						const reference = references.get(defaults.id);
-						return mapWithBundledReference(entry, defaults, reference);
+						const model = mapWithBundledReference(entry, defaults, reference);
+						if (reference) return model;
+						const thinking = mapStepfunThinking(entry);
+						return thinking ? { ...model, reasoning: true, thinking } : model;
 					},
 					fetch: config?.fetch,
 				}),
