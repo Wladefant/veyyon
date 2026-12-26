@@ -268,6 +268,8 @@ export class AgentRegistry {
 	}
 
 	readonly #refs = new Map<string, AgentRef>();
+	// A reused ID must never make an old child inherit a replacement parent's authority.
+	readonly #spawnParents = new WeakMap<AgentRef, { ref: WeakRef<AgentRef>; session: WeakRef<AgentSession> }>();
 	readonly #listeners = new Set<RegistryListener>();
 	/** Every approval wait open on an agent, oldest first. Absent while it has none. */
 	readonly #approvalWaits = new WeakMap<AgentRef, PendingApproval[]>();
@@ -365,9 +367,21 @@ export class AgentRegistry {
 				});
 			}
 		}
+		const parent = input.parentId ? this.#refs.get(input.parentId) : undefined;
+		if (parent?.session && !input.coldRestoredFromDisk) {
+			this.#spawnParents.set(ref, { ref: new WeakRef(parent), session: new WeakRef(parent.session) });
+		}
 		this.#refs.set(ref.id, ref);
 		this.#emit({ type: "registered", ref });
 		return ref;
+	}
+
+	/** Only an unbroken live registration can prove a spawn edge. Roster names alone cannot. */
+	registeredParent(child: AgentRef): AgentRef | undefined {
+		const binding = this.#spawnParents.get(child);
+		const parent = child.parentId && this.#refs.get(child.parentId);
+		if (!parent || !binding || this.#refs.get(child.id) !== child) return undefined;
+		return parent === binding.ref.deref() && parent.session === binding.session.deref() ? parent : undefined;
 	}
 
 	actorContext(id: string): AgentActorContext {
