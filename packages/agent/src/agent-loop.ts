@@ -36,6 +36,7 @@ import {
 	captureAssistantTurnRequest,
 	captureToolCallMetrics,
 } from "@veyyon/ai/instrumentation";
+import { appendDuplicateSuffix, MAX_TOOL_CALL_ID_LENGTH } from "@veyyon/ai/providers/transform-messages";
 import { streamSimple } from "@veyyon/ai/stream";
 // The deep path, not the package entry point: this is one string beside the type it
 // fills in, and the entry point re-exports the whole of `@veyyon/ai`.
@@ -1111,7 +1112,9 @@ async function sampleTurn(run: LoopRun, state: LoopState): Promise<AssistantMess
 		// resets like the normal success path (the truncate-resume counter
 		// keeps accumulating for its cross-turn cap).
 		state.harmonyRetryAttempt = 0;
-		const message = snapshotAssistantMessage(err.recovered.message);
+		const message = snapshotAssistantMessage(
+			ensureUniqueToolCallIds(err.recovered.message, storedToolCallIds(run.context.messages, false)),
+		);
 		run.context.messages.push(message);
 		run.stream.push({ type: "message_start", message: snapshotAssistantMessage(message) });
 		run.stream.push({ type: "message_end", message: snapshotAssistantMessage(message) });
@@ -1869,21 +1872,19 @@ class AssistantTurnStream {
 	/** Commit the message the provider's `done` or `error` event finished the turn with. */
 	async #commitFinal(response: AssistantMessageEventStream, eventType: "done" | "error"): Promise<AssistantMessage> {
 		const { context, config, stream } = this.#run;
-		const result = disambiguateToolCallIds(
-			recoverTransientErrorToolTurn(
-				retainCompletedToolCalls(await response.result(), this.#completedToolCallIds),
-				context.tools ?? [],
-			),
-			storedToolCallIds(context.messages, this.#addedPartial),
+		const result = recoverTransientErrorToolTurn(
+			retainCompletedToolCalls(await response.result(), this.#completedToolCallIds),
+			context.tools ?? [],
 		);
 		this.#rejectHarmonyLeak(result);
-		const finalMessage = snapshotAssistantMessage(result);
+		let finalMessage = snapshotAssistantMessage(result);
 		this.#stampInstrumentation(finalMessage, eventType === "error" || finalMessage.errorMessage ? "error" : "ok");
 		// Expand inline macros (and any other registered rewrite) on the finalized message before it reaches the
 		// context, the UI, or tool dispatch — so a single mutation is the source of truth for all three.
 		if (config.transformAssistantMessage) {
 			await config.transformAssistantMessage(finalMessage, this.#run.signal);
 		}
+		finalMessage = ensureUniqueToolCallIds(finalMessage, storedToolCallIds(context.messages, this.#addedPartial));
 		if (this.#addedPartial) {
 			context.messages[context.messages.length - 1] = finalMessage;
 		} else {
@@ -1899,7 +1900,9 @@ class AssistantTurnStream {
 	async #commitTrailing(response: AssistantMessageEventStream): Promise<AssistantMessage> {
 		const result = await response.result();
 		this.#rejectHarmonyLeak(result);
-		const trailing = snapshotAssistantMessage(result);
+		const trailing = snapshotAssistantMessage(
+			ensureUniqueToolCallIds(result, storedToolCallIds(this.#run.context.messages, this.#addedPartial)),
+		);
 		const { context, stream } = this.#run;
 		if (this.#addedPartial) {
 			context.messages[context.messages.length - 1] = trailing;
@@ -2164,12 +2167,19 @@ function retainCompletedToolCalls(
  * not counted either: that ledger names a call that was never run and has no
  * result, so nothing pairs against it.
  */
-function disambiguateToolCallIds(message: AssistantMessage, takenIds: ReadonlySet<string>): AssistantMessage {
+function ensureUniqueToolCallIds(message: AssistantMessage, takenIds: ReadonlySet<string>): AssistantMessage {
 	const seen = new Set<string>();
+	// Cursor pairs these calls out of band, so reserve their original IDs first.
+	for (const block of message.content) {
+		if (block.type === "toolCall" && (block as CursorExecResolvedCarrier)[kCursorExecResolved]) seen.add(block.id);
+	}
+	let mint = 1;
 	let content: AssistantMessage["content"] | undefined;
 	for (const [index, block] of message.content.entries()) {
 		if (block.type !== "toolCall") continue;
-		if (!seen.has(block.id) && !takenIds.has(block.id)) {
+		if ((block as CursorExecResolvedCarrier)[kCursorExecResolved]) continue;
+		const blank = !block.id.trim();
+		if (!blank && !seen.has(block.id) && !takenIds.has(block.id)) {
 			seen.add(block.id);
 			continue;
 		}
@@ -2178,8 +2188,10 @@ function disambiguateToolCallIds(message: AssistantMessage, takenIds: ReadonlySe
 			takenIds.has(candidate) ||
 			message.content.some(other => other.type === "toolCall" && other.id === candidate);
 		let suffix = 2;
-		while (taken(`${block.id}_${suffix}`)) suffix += 1;
-		const unique = `${block.id}_${suffix}`;
+		let unique: string;
+		do {
+			unique = blank ? `call_${mint++}` : appendDuplicateSuffix(block.id, `_${suffix++}`, MAX_TOOL_CALL_ID_LENGTH);
+		} while (taken(unique));
 		seen.add(unique);
 		content ??= message.content.slice();
 		content[index] = { ...block, id: unique };
@@ -2188,7 +2200,7 @@ function disambiguateToolCallIds(message: AssistantMessage, takenIds: ReadonlySe
 }
 
 /**
- * Every tool-call id already stored on this branch, for {@link disambiguateToolCallIds}.
+ * Every tool-call id already stored on this branch, for {@link ensureUniqueToolCallIds}.
  *
  * `skipTrailing` drops the last message, which is the in-flight partial of the
  * message being finalized (the loop appends it and then replaces it in place).
@@ -2336,7 +2348,7 @@ function emitAbortedAssistantMessage(
 	// Only tool calls that reached `toolcall_end` survive abort/error replay. A
 	// labeled user interrupt still surfaces through `errorMessage`, but partial
 	// tool arguments are unsafe to keep and can carry incomplete provider IDs.
-	const retained = disambiguateToolCallIds(
+	const retained = ensureUniqueToolCallIds(
 		retainCompletedToolCalls(base, completedToolCallIds),
 		storedToolCallIds(context.messages, addedPartial),
 	);
