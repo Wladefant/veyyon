@@ -82,35 +82,42 @@ describe("alibaba-coding-plan endpoint selection", () => {
 		});
 	});
 
-	it("option 3 prompts for custom URL and uses it", async () => {
+	async function checkCustomEndpoint(baseUrl: string) {
+		const key = crypto.randomUUID();
+		const requests: { url: string; method?: string; headers: Headers }[] = [];
 		let capturedAuth: { url: string; instructions?: string } | undefined;
 		const options: OAuthController = {
+			fetch: async (url, init) => {
+				requests.push({ url: String(url), method: init?.method, headers: new Headers(init?.headers) });
+				return Response.json({ data: [{ id: "proxy-model" }] });
+			},
 			onAuth: info => {
 				capturedAuth = info;
 			},
 			onProgress: () => {},
 			onPrompt: async prompt => {
 				if (prompt.message.includes("Select Alibaba")) return "3";
-				if (prompt.message.includes("custom base URL")) return "https://my-proxy.com/v1";
-				if (prompt.message.includes("Paste your")) return "sk-custom-key";
+				if (prompt.message.includes("custom base URL")) return baseUrl;
+				if (prompt.message.includes("Paste your")) return key;
 				return "";
 			},
 		};
 
 		const result = await loginAlibabaCodingPlan(options);
 
-		expect(result.access).toBe("sk-custom-key");
-		expect(result.refresh).toBe("sk-custom-key");
+		expect(result.access).toBe(key);
+		expect(result.refresh).toBe(key);
 		expect(result.enterpriseUrl).toBe("https://my-proxy.com/v1");
 		expect(capturedAuth?.url).toBe("https://modelstudio.console.alibabacloud.com/");
 
-		expect(validateSpy).toHaveBeenCalledWith({
-			provider: "Alibaba Coding Plan",
-			apiKey: "sk-custom-key",
-			baseUrl: "https://my-proxy.com/v1",
-			model: "qwen3.5-plus",
-			signal: undefined,
-		});
+		expect(requests).toHaveLength(1);
+		expect(requests[0].url).toBe("https://my-proxy.com/v1/models");
+		expect(requests[0].method).toBe("GET");
+		expect(requests[0].headers.get("Authorization")).toBe(`Bearer ${key}`);
+	}
+
+	it("option 3 prompts for custom URL and uses it", async () => {
+		await checkCustomEndpoint("https://my-proxy.com/v1");
 	});
 
 	it("empty input defaults to international endpoint and auth URL", async () => {
@@ -130,20 +137,7 @@ describe("alibaba-coding-plan endpoint selection", () => {
 	});
 
 	it("strips trailing slashes from custom URL", async () => {
-		const options: OAuthController = {
-			onAuth: () => {},
-			onProgress: () => {},
-			onPrompt: async prompt => {
-				if (prompt.message.includes("Select Alibaba")) return "3";
-				if (prompt.message.includes("custom base URL")) return "https://my-proxy.com/v1///";
-				if (prompt.message.includes("Paste your")) return "sk-test-key";
-				return "";
-			},
-		};
-
-		const result = await loginAlibabaCodingPlan(options);
-
-		expect(result.enterpriseUrl).toBe("https://my-proxy.com/v1");
+		await checkCustomEndpoint("https://my-proxy.com/v1///");
 	});
 
 	it("throws error when custom URL is empty", async () => {
