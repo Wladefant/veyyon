@@ -1499,6 +1499,65 @@ describe("agentLoop with AgentMessage", () => {
 		expect(assistantEnd.message.content.some(block => block.type === "toolCall")).toBe(false);
 	});
 
+	for (const probe of ["hasSteeringMessages", "hasIrcInterrupts"] as const) {
+		it(`runs both exclusive tools when ${probe} fails after the first tool`, async () => {
+			const toolSchema = type({ value: "string" });
+			const executed: string[] = [];
+			const tool: AgentTool<typeof toolSchema, { value: string }> = {
+				name: "echo",
+				label: "Echo",
+				description: "Echo tool",
+				parameters: toolSchema,
+				concurrency: "exclusive",
+				async execute(_toolCallId, params) {
+					executed.push(params.value);
+					return {
+						content: [{ type: "text", text: `ok:${params.value}` }],
+						details: { value: params.value },
+					};
+				},
+			};
+
+			const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+
+			let failed = false;
+			const check = () => {
+				if (executed.length !== 1 || failed) return false;
+				failed = true;
+				throw new Error("probe failed");
+			};
+			const mock = createMockModel({
+				responses: [
+					{
+						content: [
+							{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } },
+							{ type: "toolCall", id: "tool-2", name: "echo", arguments: { value: "second" } },
+						],
+					},
+					{ content: ["done"] },
+				],
+			});
+
+			const config: AgentLoopConfig = {
+				model: mock.model,
+				convertToLlm: identityConverter,
+				interruptMode: "immediate",
+				[probe]: probe === "hasSteeringMessages" ? check : async () => check(),
+			};
+
+			const results = [];
+			for await (const event of agentLoop([createUserMessage("start")], context, config, undefined, mock.stream)) {
+				if (event.type === "tool_execution_end") results.push([event.isError, event.result.content]);
+			}
+			expect(failed).toBe(true);
+			expect(executed).toEqual(["first", "second"]);
+			expect(results).toEqual([
+				[false, [{ type: "text", text: "ok:first" }]],
+				[false, [{ type: "text", text: "ok:second" }]],
+			]);
+		});
+	}
+
 	it("should skip remaining tool calls when steering is queued", async () => {
 		const toolSchema = type({ value: "string" });
 		const executed: string[] = [];
