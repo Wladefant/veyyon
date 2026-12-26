@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- Stats link user messages to the replying model and provider across intervening session changes ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Historical tool error counts exclude synthetic results for tools that never ran ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Stats exclude session files in hidden scratch directories ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - User message counts and frustration scores exclude messages attributed to agents ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).

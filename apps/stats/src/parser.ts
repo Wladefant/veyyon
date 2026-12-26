@@ -413,6 +413,7 @@ interface SessionParseContext {
 	readonly sessionFile: string;
 	readonly folder: string;
 	readonly agentType: AgentType;
+	readonly nonMessageParents: Map<string, string | null>;
 	serviceTier: ServiceTierByFamily | undefined;
 }
 
@@ -442,6 +443,7 @@ export async function parseSessionFile(sessionPath: string, fromOffset = 0): Pro
 			sessionFile: sessionPath,
 			folder: extractFolderFromPath(sessionPath),
 			agentType: classifyAgentType(sessionPath),
+			nonMessageParents: new Map(),
 			serviceTier: undefined,
 		};
 		let inheritedCount: number | undefined;
@@ -485,6 +487,9 @@ export async function parseSessionFile(sessionPath: string, fromOffset = 0): Pro
 
 /** Add the rows one session entry produces to `result`; a service-tier change updates `context` instead. */
 function addEntryStats(entry: SessionLogEntry, context: SessionParseContext, result: ParseSessionResult): void {
+	if (entry.type !== "message" && "id" in entry && typeof entry.id === "string" && entry.id.length > 0) {
+		context.nonMessageParents.set(entry.id, entryParentId(entry));
+	}
 	if (isServiceTierChange(entry)) {
 		context.serviceTier = coerceServiceTierByFamily(entry.serviceTier);
 	} else if (isUserMessage(entry)) {
@@ -496,6 +501,19 @@ function addEntryStats(entry: SessionLogEntry, context: SessionParseContext, res
 	} else if (isLinkableAssistantEntry(entry)) {
 		addAssistantStats(entry, context, result);
 	}
+}
+
+/** Stop at a message or an ID from an earlier incremental pass. Cycles have no link target. */
+function replyParentId(entry: SessionMessageEntry, parents: ReadonlyMap<string, string | null>): string | null {
+	let id = entryParentId(entry);
+	if (id === null || !parents.has(id)) return id;
+	const visited = new Set<string>();
+	while (id !== null && parents.has(id)) {
+		if (visited.has(id)) return null;
+		visited.add(id);
+		id = parents.get(id) ?? null;
+	}
+	return id;
 }
 
 /** Add an assistant entry's message row, its tool-call rows, and the link from the user message it answered. */
@@ -510,10 +528,11 @@ function addAssistantStats(entry: SessionMessageEntry, context: SessionParseCont
 	// because the user row is recorded before its reply lands) and
 	// for cross-pass orphans whose parent was committed by an
 	// earlier incremental sync.
-	if (entry.parentId && msg.model && msg.provider) {
+	const parentId = replyParentId(entry, context.nonMessageParents);
+	if (parentId && msg.model && msg.provider) {
 		result.userLinks.push({
 			sessionFile: context.sessionFile,
-			entryId: entry.parentId,
+			entryId: parentId,
 			model: msg.model,
 			provider: msg.provider,
 		});
