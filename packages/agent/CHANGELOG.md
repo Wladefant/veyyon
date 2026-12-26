@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Split-turn prefix summaries now include extra context supplied by `session.compacting` hooks ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Tool calls now run when their intent labels exceed 200 characters, including after argument repair ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Tool calls matched by wire alias now use the canonical tool name in execution events, results, and telemetry ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Allow `Agent` callers to coalesce consecutive steering messages under `one-at-a-time` mode via `shouldCoalesceSteering` so newer parent instructions are not delayed behind earlier queued steering ([Refs #1101](https://github.com/Wladefant/veyyon/issues/1101)).

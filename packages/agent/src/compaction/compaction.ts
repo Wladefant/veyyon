@@ -2857,7 +2857,7 @@ function buildTurnPrefixPrompt(messages: AgentMessage[], model: Model, options: 
 		transformSummarySourceMessages(llmMessages, options),
 		preferredDialect(model.id),
 	);
-	return `<conversation>\n${conversationText}\n</conversation>\n\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
+	return `<conversation>\n${conversationText}\n</conversation>\n\n${formatAdditionalContext(options?.extraContext)}${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
 }
 
 /**
