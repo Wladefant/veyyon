@@ -7,6 +7,7 @@ import {
 	readSseEvents,
 	readSseJson,
 	type ServerSentEvent,
+	StreamFrameLimitError,
 } from "@veyyon/utils/stream";
 import { mulberry32 } from "./helpers/mulberry32";
 
@@ -529,6 +530,58 @@ function bytesStreamFromChunks(chunks: Uint8Array[]): ReadableStream<Uint8Array>
 }
 
 describe("readSseEvents", () => {
+	it("dispatches a CR-delimited event before reading again", async () => {
+		const stream = new ReadableStream<Uint8Array>(
+			{
+				start(controller) {
+					controller.enqueue(encoder.encode("data: live\r\r"));
+				},
+				pull() {
+					throw new Error("Requested more bytes before dispatch");
+				},
+			},
+			{ highWaterMark: 0 },
+		);
+		const events = readSseEvents(stream);
+		expect((await events.next()).value).toEqual({ event: null, data: "live", raw: ["data: live"] });
+		await events.return(undefined);
+	});
+
+	it("treats split CRLF pairs as single delimiters", async () => {
+		const stream = bytesStreamFromChunks(["data: a\r", "\n\r", "\n"].map(chunk => encoder.encode(chunk)));
+		expect(await collectAsync(readSseEvents(stream))).toEqual([{ event: null, data: "a", raw: ["data: a"] }]);
+	});
+
+	it("mixes LF, CRLF and CR across fields and events", async () => {
+		const stream = bytesStreamFromChunks([encoder.encode("event: tick\ndata: a\r\ndata: b\r\rdata: c\r\n\n")]);
+		expect(await collectAsync(readSseEvents(stream))).toEqual([
+			{ event: "tick", data: "a\nb", raw: ["event: tick", "data: a", "data: b"] },
+			{ event: null, data: "c", raw: ["data: c"] },
+		]);
+	});
+
+	it("decodes split UTF-8 fields with CR and CRLF delimiters", async () => {
+		const bytes = encoder.encode("data: \u20ac\rdata: \ud83c\udf0d\r\ndata: z\r\r");
+		const stream = bytesStreamFromChunks(Array.from(bytes, byte => Uint8Array.of(byte)));
+		const events = await collectAsync(readSseEvents(stream));
+		expect(events.map(event => event.data)).toEqual(["\u20ac\n\ud83c\udf0d\nz"]);
+	});
+
+	it("bounds CR-delimited lines in one or multiple chunks", async () => {
+		for (const chunks of [["data: ab\r\r"], ["data: ", "ab\r\r"]]) {
+			const stream = bytesStreamFromChunks(chunks.map(chunk => encoder.encode(chunk)));
+			const events = readSseEvents(stream, undefined, { maxFrameBytes: 7, maxEventBytes: 64 });
+			await expect(collectAsync(events)).rejects.toThrow(StreamFrameLimitError);
+		}
+	});
+
+	it("counts both bytes of split CRLF in the event budget", async () => {
+		const stream = bytesStreamFromChunks([encoder.encode("data: a\r"), encoder.encode("\n\r\n")]);
+		await expect(collectAsync(readSseEvents(stream, undefined, { maxEventBytes: 8 }))).rejects.toThrow(
+			StreamFrameLimitError,
+		);
+	});
+
 	it("dispatches events on blank-line boundaries", async () => {
 		const stream = bytesStreamFromChunks([
 			encoder.encode('event: message_start\ndata: {"id":1}\n\n'),

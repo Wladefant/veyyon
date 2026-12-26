@@ -6,6 +6,7 @@ import type { JsonlSkip } from "./jsonl-incremental";
 import { DEFAULT_MAX_STREAM_FRAME_BYTES, type StreamFrameKind, StreamFrameLimitError } from "./stream-frame-limit";
 
 const LF = 0x0a;
+const CR = 0x0d;
 
 /**
  * How many bytes one frame may occupy before the reader stops trusting the peer.
@@ -112,6 +113,7 @@ export async function* readJsonl<T>(
 class ConcatSink {
 	#space?: Buffer;
 	#length = 0;
+	#skipLeadingLf = false;
 	readonly #limit: number;
 	readonly #frame: StreamFrameKind;
 
@@ -188,23 +190,43 @@ class ConcatSink {
 			}
 			const suffix = chunk.subarray(pos, nl);
 			pos = nl + 1;
-			if (this.isEmpty) {
-				// A complete line inside one chunk skips the buffer, so it skips `append`'s
-				// guard with it. Bound it here too: one delivered chunk is as large as the
-				// transport chose to make it, and a peer that sends its whole hostile frame
-				// in a single chunk is the same attack arriving faster.
-				this.#guard(suffix.length);
-				yield suffix;
-			} else {
-				this.append(suffix);
-				const payload = this.flush();
-				if (payload) {
-					yield payload;
-					this.clear();
-				}
-			}
+			yield this.#finishLine(suffix);
 		}
 	}
+
+	#finishLine(suffix: Uint8Array): Uint8Array {
+		if (this.isEmpty) {
+			// A line delivered in one chunk bypasses the guard in append.
+			this.#guard(suffix.length);
+			return suffix;
+		}
+		this.append(suffix);
+		const line = this.flush()!;
+		this.clear();
+		return line;
+	}
+
+	*appendAndFlushSseLines(chunk: Uint8Array) {
+		let start = 0;
+		for (let i = 0; i < chunk.length; i++) {
+			const byte = chunk[i];
+			if (this.#skipLeadingLf) {
+				this.#skipLeadingLf = false;
+				if (byte === LF) {
+					start = i + 1;
+					// Charge the second byte of CRLF without dispatching another line.
+					yield null;
+					continue;
+				}
+			}
+			if (byte !== CR && byte !== LF) continue;
+			this.#skipLeadingLf = byte === CR;
+			yield this.#finishLine(chunk.subarray(start, i));
+			start = i + 1;
+		}
+		if (start < chunk.length) this.append(chunk.subarray(start));
+	}
+
 	*pullJSONL<T>(chunk: Uint8Array, beg: number, end: number) {
 		if (this.isEmpty) {
 			const { values, error, read, done } = Bun.JSONL.parseChunk(chunk, beg, end);
@@ -359,14 +381,8 @@ interface SseEventState {
 	bytes: number;
 }
 
-// Single decoder reused for all line decodes. Safe because lines are split on
-// LF (0x0a) which is always a single-byte ASCII char in UTF-8 and never appears
-// inside a multi-byte sequence — so each line is itself a complete UTF-8 run.
+// CR and LF never occur inside a multi-byte UTF-8 sequence.
 const SSE_LINE_DECODER = new TextDecoder("utf-8");
-
-function decodeSseLineBytes(line: Uint8Array, end: number): string {
-	return end === line.length ? SSE_LINE_DECODER.decode(line) : SSE_LINE_DECODER.decode(line.subarray(0, end));
-}
 
 function flushSseEvent(state: SseEventState): ServerSentEvent | null {
 	state.bytes = 0;
@@ -385,27 +401,18 @@ function flushSseEvent(state: SseEventState): ServerSentEvent | null {
 	return event;
 }
 
-function pushSseLine(line: Uint8Array, state: SseEventState, maxEventBytes: number): ServerSentEvent | null {
-	// `appendAndFlushLines` splits on LF only; strip a trailing CR so CRLF sources
-	// don't leak `\r` into field values.
-	let end = line.length;
-	if (end > 0 && line[end - 1] === 0x0d /* '\r' */) end--;
-	if (end === 0) return flushSseEvent(state);
+function pushSseLine(line: Uint8Array | null, state: SseEventState, maxEventBytes: number): ServerSentEvent | null {
+	if (line?.length === 0) return flushSseEvent(state);
 
-	// The line's own bytes plus the LF that delimited it: what the peer spent on this
-	// event so far. Checked before the line is retained, so the refusal happens instead
-	// of the growth rather than after it.
-	state.bytes += line.length + 1;
+	// A continuation LF belongs to the preceding line. Blank lines are outside the event budget.
+	if (line === null && state.bytes === 0) return null;
+	state.bytes += (line?.length ?? 0) + 1;
 	if (state.bytes > maxEventBytes) throw new StreamFrameLimitError("sse-event", state.bytes, maxEventBytes);
+	if (line === null) return null;
 
-	// Comment line: keep in `raw` for diagnostic context, skip parsing.
-	if (line[0] === 0x3a /* ':' */) {
-		state.raw.push(decodeSseLineBytes(line, end));
-		return null;
-	}
-
-	const text = decodeSseLineBytes(line, end);
+	const text = SSE_LINE_DECODER.decode(line);
 	state.raw.push(text);
+	if (line[0] === 0x3a /* ':' */) return null;
 
 	const colon = text.indexOf(":");
 	const fieldName = colon === -1 ? text : text.slice(0, colon);
@@ -428,7 +435,7 @@ function pushSseLine(line: Uint8Array, state: SseEventState, maxEventBytes: numb
 }
 
 /**
- * The event a stream leaves pending when it ends: a last line with no terminating LF counts as a
+ * The event a stream leaves pending when it ends: a last line with no terminator counts as a
  * complete line, and an event no blank line dispatched is dispatched anyway, since real services do not
  * always close on one. A last line that dispatches leaves nothing pending, so there is at most one.
  */
@@ -473,7 +480,7 @@ export async function* readSseEvents(
 	const source = abortableSource(stream, signal);
 	try {
 		for await (const chunk of source) {
-			for (const line of lineBuffer.appendAndFlushLines(chunk)) {
+			for (const line of lineBuffer.appendAndFlushSseLines(chunk)) {
 				const event = pushSseLine(line, state, maxEventBytes);
 				if (event) yield event;
 			}
