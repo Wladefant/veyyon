@@ -5,7 +5,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { atomicWriteFile, isEnoent, withFileLock } from "@veyyon/utils";
+import { atomicWriteFile, isEnoent, logger, withFileLock } from "@veyyon/utils";
 import { invalidate as invalidateFsCache } from "../discovery/capability/fs";
 import { MCP_CONFIG_SCHEMA_URL, type MCPConfigFile, type MCPServerConfig } from "./types";
 import { validateServerConfig } from "./validate";
@@ -224,11 +224,18 @@ export async function listMCPServers(filePath: string): Promise<string[]> {
  */
 async function readMCPConfigFileForQuery(filePath: string): Promise<MCPConfigFile> {
 	try {
-		return await readMCPConfigFile(filePath);
+		const parsed = await readMCPConfigFile(filePath);
+		if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+		logger.warn("Ignoring MCP toggle lists because the config root is not an object", { filePath });
+		return { mcpServers: {} };
 	} catch (error) {
 		if (error instanceof SyntaxError) return { mcpServers: {} };
 		throw error;
 	}
+}
+
+function serverNames(value: unknown): string[] {
+	return Array.isArray(value) ? value.filter(name => typeof name === "string") : [];
 }
 
 /**
@@ -236,7 +243,7 @@ async function readMCPConfigFileForQuery(filePath: string): Promise<MCPConfigFil
  */
 export async function readDisabledServers(filePath: string): Promise<string[]> {
 	const config = await readMCPConfigFileForQuery(filePath);
-	return Array.isArray(config.disabledServers) ? config.disabledServers : [];
+	return serverNames(config.disabledServers);
 }
 
 async function mutateServerToggleList(
@@ -280,7 +287,7 @@ export async function setServerDisabled(filePath: string, name: string, disabled
  */
 export async function readEnabledServers(filePath: string): Promise<string[]> {
 	const config = await readMCPConfigFileForQuery(filePath);
-	return Array.isArray(config.enabledServers) ? config.enabledServers : [];
+	return serverNames(config.enabledServers);
 }
 
 /**

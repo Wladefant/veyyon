@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- MCP discovery ignores non-object user `mcp.json` files and non-string server toggle entries while preserving servers from other sources ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Preserve distinct terminal errors that occur in the same millisecond ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Reject CLI model pins to disabled providers and prefer enabled providers for shared model IDs ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Preserve assistant stops containing only signed or redacted thinking in session history ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
