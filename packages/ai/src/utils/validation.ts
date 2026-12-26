@@ -663,14 +663,16 @@ function rewriteThroughCombinators<C>(
 	return next;
 }
 
+type PlaceholderMode = "root" | "nested" | "preserveExtras";
+
 /**
  * Strips "no value" placeholders LLMs emit on optional properties (null,
  * `"null"`, and an empty string the property schema rejects), substitutes the
  * declared default for a nullish required property, and parses a numeric
- * string where a number-typed node expects one. `isRoot` marks the argument
- * object itself.
+ * string where a number-typed node expects one. Only the nested wire-schema
+ * pass may omit undeclared placeholders.
  */
-function normalizeOptionalNullsForSchema(schema: unknown, value: unknown, isRoot: boolean): unknown {
+function normalizeOptionalNullsForSchema(schema: unknown, value: unknown, mode: PlaceholderMode): unknown {
 	if (value === null || value === undefined) return value;
 	if (schema === null || typeof schema !== "object") return value;
 	const schemaObject = schema as Record<string, unknown>;
@@ -680,14 +682,20 @@ function normalizeOptionalNullsForSchema(schema: unknown, value: unknown, isRoot
 		value,
 		normalizeOptionalNullsInUnion,
 		normalizeOptionalNullsForSchema,
-		isRoot,
+		mode,
 	);
 	if (combined !== value) return combined;
 
 	if (Array.isArray(value)) {
 		const itemSchema = schemaObject.items;
 		if (!isRecord(itemSchema)) return value;
-		return rewriteArrayItems(EMPTY_LIST, itemSchema, value, normalizeOptionalNullsForSchema, false);
+		return rewriteArrayItems(
+			EMPTY_LIST,
+			itemSchema,
+			value,
+			normalizeOptionalNullsForSchema,
+			mode === "root" ? "nested" : mode,
+		);
 	}
 
 	// Coerce string → number/integer when the schema branch declares those types.
@@ -705,7 +713,7 @@ function normalizeOptionalNullsForSchema(schema: unknown, value: unknown, isRoot
 		schemaObject,
 		properties as Record<string, unknown>,
 		value as Record<string, unknown>,
-		isRoot,
+		mode,
 	);
 }
 
@@ -723,18 +731,19 @@ function normalizeOptionalNullsForSchema(schema: unknown, value: unknown, isRoot
  * `number | null` receiving "123", matches NEITHER branch raw, so the guard
  * leaves it to the rewrite.
  */
-function normalizeOptionalNullsInUnion(branches: unknown[], value: unknown, isRoot: boolean): unknown {
+function normalizeOptionalNullsInUnion(branches: unknown[], value: unknown, mode: PlaceholderMode): unknown {
 	for (const branch of branches) {
 		if (isJsonSchemaValueValid(branch, value)) return value;
 	}
 	let candidate = value;
 	for (const branch of branches) {
-		const normalized = normalizeOptionalNullsForSchema(branch, value, isRoot);
+		const normalized = normalizeOptionalNullsForSchema(branch, value, mode);
 		if (normalized === value) continue;
 		if (isJsonSchemaValueValid(branch, normalized)) return normalized;
 		if (candidate === value) candidate = normalized;
 	}
-	return candidate;
+	// A failed branch must not erase a key that its successful sibling forbids.
+	return mode === "preserveExtras" ? value : candidate;
 }
 
 /** The property rewrite that leaves the property as it is. */
@@ -746,20 +755,21 @@ function normalizeOptionalNullProperties(
 	schema: Record<string, unknown>,
 	properties: Record<string, unknown>,
 	value: Record<string, unknown>,
-	isRoot: boolean,
+	mode: PlaceholderMode,
 ): Record<string, unknown> {
 	const required: readonly unknown[] = Array.isArray(schema.required) ? schema.required : EMPTY_LIST;
 	let next = value;
 	for (const key of Object.keys(properties)) {
 		if (!(key in next)) continue;
-		const replacement = optionalNullPropertyReplacement(properties[key], next[key], required, key);
+		const replacement = optionalNullPropertyReplacement(properties[key], next[key], required, key, mode);
 		if (replacement === PROPERTY_UNCHANGED) continue;
 		if (next === value) next = { ...value };
 		if (replacement === PROPERTY_OMITTED) delete next[key];
 		else next[key] = replacement;
 	}
 	// Keep root extras for callers. Pattern-matched properties are not extras.
-	if (isRoot || schema.additionalProperties !== false || schema.patternProperties !== undefined) return next;
+	if (mode !== "nested" || schema.additionalProperties !== false || schema.patternProperties !== undefined)
+		return next;
 	return dropUndeclaredNullKeys(properties, next, value);
 }
 
@@ -776,6 +786,7 @@ function optionalNullPropertyReplacement(
 	current: unknown,
 	required: readonly unknown[],
 	key: string,
+	mode: PlaceholderMode,
 ): unknown {
 	const nullish = current === null || current === "null";
 	if (
@@ -788,7 +799,7 @@ function optionalNullPropertyReplacement(
 	if (nullish && typeof propertySchema === "object" && propertySchema !== null && "default" in propertySchema) {
 		return structuredCloneJSON(propertySchema.default);
 	}
-	const normalized = normalizeOptionalNullsForSchema(propertySchema, current, false);
+	const normalized = normalizeOptionalNullsForSchema(propertySchema, current, mode === "root" ? "nested" : mode);
 	return normalized === current ? PROPERTY_UNCHANGED : normalized;
 }
 
@@ -1547,7 +1558,7 @@ function validateContext(ctx: ValidationContext, value: unknown): ContextValidat
 		};
 	}
 
-	const result = validateJsonSchemaValue(ctx.json, value);
+	const result = validateJsonSchemaValue(ctx.json, value, true);
 	if (result.success) return { success: true, value };
 	return {
 		success: false,
@@ -1936,7 +1947,14 @@ const SCHEMA_NORMALIZATION_PASSES: readonly SchemaNormalizationPass[] = [
 	// strings only when their property schema rejects the explicit value, and
 	// substitute defaults. Handles LLM outputting placeholders for "no value"
 	// even when validation would otherwise pass.
-	({ input, json }, value) => guardRawKeys(input, value, normalizeOptionalNullsForSchema(json, value, true)),
+	({ input, json }, value) => {
+		const candidate = normalizeOptionalNullsForSchema(json, value, "root");
+		if (guardRawKeys(input, value, candidate) === candidate) return candidate;
+		// A sibling branch can report a declared placeholder as an extra.
+		// Retry without dropping undeclared keys, including those in nested objects.
+		const strict = normalizeOptionalNullsForSchema(json, value, "preserveExtras");
+		return isJsonSchemaValueValid(input, strict) ? strict : value;
+	},
 	({ json }, value) => normalizeEnumStringWhitespace(json, value, { root: json, refs: NO_REFS }),
 	// Strip trailing whitespace from string values on well-known
 	// identifier-like property names (paths, URLs, titles). Some models tack

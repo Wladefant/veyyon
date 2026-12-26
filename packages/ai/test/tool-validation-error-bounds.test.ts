@@ -100,9 +100,8 @@ describe("closed JSON Schema objects", () => {
 
 	it("does not rename keys to make a later closed union branch pass", () => {
 		const union = { ...tool, parameters: { anyOf: [{ type: "null" }, selector] } } as Tool;
-		expect(failureFor(union, { [JSON.stringify("application")]: "fixture" })).toContain(
-			'Validation failed for tool "select"',
-		);
+		const message = failureFor(union, { [JSON.stringify("application")]: "fixture" });
+		expect(issuesOf(message, union.name)).toContain('"application"');
 	});
 
 	it("preserves declared selectors and extras on open objects", () => {
