@@ -66,14 +66,17 @@ export async function loginAlibabaCodingPlan(options: OAuthController): Promise<
 	});
 
 	options.onProgress?.("Validating API key...");
-	await apiKeyValidation.validateOpenAICompatibleApiKey({
+	const validation = {
 		provider: "Alibaba Coding Plan",
 		apiKey: trimmed,
-		baseUrl,
-		model: VALIDATION_MODEL,
 		signal: options.signal,
 		fetch: options.fetch,
-	});
+	};
+	if (choice === "3") {
+		await apiKeyValidation.validateApiKeyAgainstModelsEndpoint({ ...validation, modelsUrl: `${baseUrl}/models` });
+	} else {
+		await apiKeyValidation.validateOpenAICompatibleApiKey({ ...validation, baseUrl, model: VALIDATION_MODEL });
+	}
 
 	return {
 		access: trimmed,
