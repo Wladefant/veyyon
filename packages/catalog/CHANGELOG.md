@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Synthetic model discovery honors image and video inputs advertised in `input_modalities` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Cap fallback output tokens at the model context window during dynamic discovery ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Prune stale CoreWeave models after non-empty discovery and keep bundled models when discovery fails or returns nothing ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Keep the static Devin catalog when discovery returns no usable models ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
