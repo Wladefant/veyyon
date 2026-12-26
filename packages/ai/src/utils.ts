@@ -224,13 +224,12 @@ function sanitizeOpenAIResponsesHistoryItemForReplay(
 	if (item.type === "image_generation_call") return sanitizeOpenAIResponsesImageGenerationCallForReplay(item);
 	if (item.type === "reasoning") return sanitizeOpenAIResponsesReasoningItemForReplay(item);
 
-	if (item.type === "function_call" && !hasReplayableFunctionArguments(item)) return undefined;
-
 	// providerPayload stores raw output items; replay strips item ids and keeps only normalized call_id.
 	const { id: _id, ...sanitizedItem } = item;
 	if (typeof item.call_id === "string") {
 		sanitizedItem.call_id = normalizeReplayedResponsesHistoryCallId(item.call_id, normalizedCallIds);
 	}
+	if (item.type === "function_call") sanitizedItem.arguments = replayFunctionCallArguments(item);
 
 	return clampReplayItemImageDetail(
 		sanitizedItem,
@@ -238,22 +237,53 @@ function sanitizeOpenAIResponsesHistoryItemForReplay(
 	) as unknown as OpenAIResponsesReplayItem;
 }
 
-// History is replayed on every request. Avoid parsing large write/edit payloads repeatedly.
-const replayArgumentsCache = new WeakMap<object, { raw: string; valid: boolean }>();
+/** Cap on the unparsable text a replayed diagnostic echoes, the same cap the stream paths apply. */
+const MAX_REPLAY_RAW_JSON_LENGTH = 512;
 
-function hasReplayableFunctionArguments(item: Record<string, unknown>): boolean {
+/**
+ * Replay history is immutable and re-sanitized on every request, so each item remembers the replay
+ * `arguments` derived from its stored value instead of re-parsing large write/edit payloads per request.
+ */
+const replayArgumentsCache = new WeakMap<object, { raw: unknown; replay: string }>();
+
+/**
+ * `arguments` to replay for a native `function_call`: the stored string when it encodes an object, `{}` when it is
+ * absent or blank, else the `{__parseError, __rawJson}` diagnostic the stream paths already record.
+ *
+ * Unparsable text (a stream cut off mid-JSON) 400s the whole request, and dropping the call instead
+ * orphans its recorded tool result.
+ */
+function replayFunctionCallArguments(item: Record<string, unknown>): string {
 	const raw = item.arguments;
-	if (typeof raw !== "string") return false;
 	const cached = replayArgumentsCache.get(item);
-	if (cached?.raw === raw) return cached.valid;
-	let valid = false;
-	try {
-		valid = isRecord(JSON.parse(raw));
-	} catch {
-		// An interrupted stream can leave a partial JSON object in history.
+	if (cached && cached.raw === raw) return cached.replay;
+	let replay = "{}";
+	if (raw !== undefined && (typeof raw !== "string" || raw.trim().length > 0)) {
+		let text = "";
+		try {
+			if (typeof raw !== "string") {
+				text = JSON.stringify(raw) ?? String(raw);
+				throw new TypeError("Expected a JSON object string");
+			}
+			text = raw;
+			const parsed: unknown = JSON.parse(raw);
+			if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+				throw new TypeError("Expected a JSON object");
+			}
+			replay = raw;
+		} catch (error) {
+			const rawJson =
+				text.length <= MAX_REPLAY_RAW_JSON_LENGTH
+					? text
+					: `${text.slice(0, MAX_REPLAY_RAW_JSON_LENGTH)}… [truncated ${text.length - MAX_REPLAY_RAW_JSON_LENGTH} chars]`;
+			replay = JSON.stringify({
+				__parseError: error instanceof Error ? error.message : String(error),
+				__rawJson: rawJson,
+			});
+		}
 	}
-	replayArgumentsCache.set(item, { raw, valid });
-	return valid;
+	replayArgumentsCache.set(item, { raw, replay });
+	return replay;
 }
 
 function sanitizeOpenAIResponsesReasoningItemForReplay(item: Record<string, unknown>): OpenAIResponsesReplayItem {
