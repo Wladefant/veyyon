@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- `web_search` names failed providers and their reasons when a later provider returns results ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi bdfbdb0afa27).
 - MCP OAuth token exchanges and refreshes request JSON responses from providers such as GitHub ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi bb41bb5e42b0).
 - Marketplace preview and installation accept bare relative plugin paths under a configured `pluginRoot` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi e6da95e3abf5).
 - DuckDuckGo search sources exclude sponsored results and advertising redirects ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi ad4744d69435).

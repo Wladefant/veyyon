@@ -214,7 +214,10 @@ async function executeSearch(
 				throw new SearchProviderError(provider.id, `${provider.label} found no results for this query.`, 204);
 			}
 
-			const text = formatForLLM(response);
+			let text = formatForLLM(response);
+			if (failures.length > 0) {
+				text += `\n\nSearch fallback to ${provider.label}. Earlier failures: ${formatSearchProviderFailures(failures)}`;
+			}
 
 			return {
 				content: [{ type: "text" as const, text }],
