@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { MnemopiOptions } from "@veyyon/mnemopi";
 import { getMemoriesDir, logger } from "@veyyon/utils";
+import { expandTilde, stripWindowsExtendedLengthPathPrefix } from "@veyyon/utils/path";
 import type { Settings } from "../../config/settings";
 import { parseEmbedIdleUnloadMs } from "./embed-client";
 
@@ -70,11 +71,23 @@ export interface MnemopiBackendConfig {
 	llm: MnemopiLlmRequest;
 }
 
+function expandMnemopiDbPath(input: string): string {
+	// Accept Windows home shorthand on POSIX without rewriting literal backslashes elsewhere.
+	const shorthand = input.startsWith("~\\") ? input.replaceAll("\\", "/") : input;
+	const homeRelative = shorthand === "~" || shorthand.startsWith("~/");
+	const expanded = stripWindowsExtendedLengthPathPrefix(homeRelative ? expandTilde(shorthand) : shorthand);
+	if (!homeRelative && shorthand.startsWith("~")) return expanded;
+	// Normalizing would collapse ".." even when it follows a symlink.
+	return path.sep === "\\" ? expanded.replaceAll("/", "\\") : expanded;
+}
+
 export function loadMnemopiConfig(settings: Settings, agentDir: string): MnemopiBackendConfig {
-	const configuredDbPath = settings.get("mnemopi.dbPath");
+	const configuredDbPath = settings.get("mnemopi.dbPath")?.trim();
 	const cwd = settings.getCwd();
 	const scoping = settings.get("mnemopi.scoping");
-	const dbPath = configuredDbPath ?? path.join(getMemoriesDir(agentDir), "mnemopi", "mnemopi.db");
+	const dbPath = !configuredDbPath
+		? path.join(getMemoriesDir(agentDir), "mnemopi", "mnemopi.db")
+		: expandMnemopiDbPath(configuredDbPath);
 	const scope = computeMnemopiBankScope(settings.get("mnemopi.bank"), cwd, scoping);
 	const recallBanks =
 		scoping === "global" ? scope.recallBanks : extendRecallWithLegacyBanks(scope.recallBanks, dbPath, cwd);
