@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- Bracketed paste buffering enforces its limit in UTF-8 bytes for multibyte text ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - SIGTERM and SIGHUP print registered recovery hints after session cleanup settles ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Windows temp cleanup forces garbage collection before the first removal retry to release lingering SQLite handles ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - The prompt cache retains up to 256 recently used templates, and `fetchWithRetry` cancels unread response bodies before retrying ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
