@@ -49,8 +49,18 @@ describe("Google billing limits", () => {
 	});
 
 	it("distinguishes a spending cap from transient capacity", () => {
-		expect(parseRateLimitReason("monthly spending cap")).toBe("QUOTA_EXHAUSTED");
-		expect(matchesUsageLimitText("monthly spending cap")).toBe(true);
+		for (const terminal of [
+			"monthly spending cap",
+			"spend_limit_exceeded",
+			"spending_limit_exceeded",
+			"SPENDING_LIMIT_EXCEEDED",
+			"SPENDING_CAP_EXCEEDED",
+			"SPENDING_CAP_REACHED",
+			"spending limits exceeded",
+		]) {
+			expect(parseRateLimitReason(terminal)).toBe("QUOTA_EXHAUSTED");
+			expect(matchesUsageLimitText(terminal)).toBe(true);
+		}
 		const transient = "spending capacity exceeded";
 		expect(parseRateLimitReason(transient)).toBe("MODEL_CAPACITY_EXHAUSTED");
 		expect(matchesUsageLimitText(transient)).toBe(false);
