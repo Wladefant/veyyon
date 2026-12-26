@@ -38,21 +38,44 @@ export async function resolvePluginSource(
 	entry: MarketplacePluginEntry,
 	context: ResolveContext,
 ): Promise<{ dir: string; tempCloneRoot?: string }> {
-	const { source } = entry;
-
-	if (typeof source === "string") {
-		return resolveRelativeSource(source, context);
+	if (typeof entry.source === "string") {
+		return { dir: await resolveRelativeSourcePath(entry.source, context) };
 	}
-
-	return resolveObjectSource(source, context);
+	return resolveObjectSource(validateObjectSource(entry.source), context);
 }
 
-// ── Relative string source ("./plugins/foo") ────────────────────────
+type ValidationContext = Pick<ResolveContext, "marketplaceClonePath" | "catalogMetadata">;
 
-async function resolveRelativeSource(
-	source: string,
-	context: ResolveContext,
-): Promise<{ dir: string; tempCloneRoot?: string }> {
+/** Check everything available before a download, without allocating a scratch directory. */
+export async function validatePluginSource(
+	entry: MarketplacePluginEntry,
+	context: ValidationContext,
+): Promise<string | undefined> {
+	const { source } = entry;
+	if (typeof source === "string") return resolveRelativeSourcePath(source, context);
+	validateObjectSource(source);
+}
+
+type RemoteSource = Exclude<PluginSource, string | { source: "npm" }>;
+
+function validateObjectSource(source: Exclude<PluginSource, string>): RemoteSource {
+	switch (source.source) {
+		case "url":
+		case "github":
+			return source;
+		case "git-subdir":
+			if (path.win32.parse(source.path).root || source.path.split(/[\\/]/).includes("..")) {
+				throw new Error(`git-subdir path "${source.path}" escapes the cloned repository`);
+			}
+			return source;
+		case "npm":
+			throw new Error("npm plugin sources are not yet supported. Use git-based sources instead.");
+		default:
+			throw new Error(`Unknown plugin source type: "${(source as { source: string }).source}"`);
+	}
+}
+
+async function resolveRelativeSourcePath(source: string, context: ValidationContext): Promise<string> {
 	if (!source.startsWith("./")) {
 		throw new Error(`Relative plugin source paths must start with "./" — got: "${source}"`);
 	}
@@ -61,27 +84,32 @@ async function resolveRelativeSource(
 		throw new Error(`Cannot resolve relative source "${source}": marketplaceClonePath is required`);
 	}
 
-	// If pluginRoot is set, prepend it to the path segment after "./"
-	const pluginRoot = context.catalogMetadata?.pluginRoot;
-	const relativePath = pluginRoot ? `./${path.join(pluginRoot, source.slice(2))}` : source;
-
-	// Resolve against marketplace root (not the .claude-plugin/ catalog subdirectory)
-	const resolved = path.resolve(context.marketplaceClonePath, relativePath);
-
-	if (!pathIsWithin(context.marketplaceClonePath, resolved)) {
+	const root = context.marketplaceClonePath;
+	const pluginRoot = context.catalogMetadata?.pluginRoot ?? "";
+	const subpath = source.slice(2);
+	const relativePath = path.posix.join(pluginRoot.replaceAll("\\", "/"), subpath.replaceAll("\\", "/"));
+	const resolved = path.resolve(root, relativePath);
+	// Check the catalog spelling before pathIsWithin follows existing symlinks.
+	if (
+		path.win32.parse(pluginRoot).root ||
+		path.win32.parse(subpath).root ||
+		relativePath === ".." ||
+		relativePath.startsWith("../") ||
+		!pathIsWithin(root, resolved)
+	) {
 		throw new Error(
 			`Plugin source "${source}" resolves outside marketplace root ("${context.marketplaceClonePath}")`,
 		);
 	}
 
 	await verifyDirExists(resolved, `Plugin source directory does not exist: "${resolved}"`);
-	return { dir: resolved };
+	return resolved;
 }
 
 // ── Object source variants ──────────────────────────────────────────
 
 async function resolveObjectSource(
-	source: Exclude<PluginSource, string>,
+	source: RemoteSource,
 	context: ResolveContext,
 ): Promise<{ dir: string; tempCloneRoot?: string }> {
 	switch (source.source) {
@@ -123,12 +151,6 @@ async function resolveObjectSource(
 			}
 			return { dir: subdirPath, tempCloneRoot: cloneDir };
 		}
-
-		case "npm":
-			throw new Error("npm plugin sources are not yet supported. Use git-based sources instead.");
-
-		default:
-			throw new Error(`Unknown plugin source type: "${(source as { source: string }).source}"`);
 	}
 }
 
