@@ -21,15 +21,18 @@ const preferred = { ...image, id: "preferred" };
 
 function inspect(models: (typeof text)[], defaultModel = text, active = text, vision?: typeof text) {
 	const settings = Settings.isolated();
-	settings.setDefaultModel(`openai/${defaultModel.id}`);
+	settings.setDefaultModel(`${defaultModel.provider}/${defaultModel.id}`);
 	if (vision)
-		settings.set("agent.helpers", { ...settings.get("agent.helpers"), vision: { model: `openai/${vision.id}` } });
+		settings.set("agent.helpers", {
+			...settings.get("agent.helpers"),
+			vision: { model: `${vision.provider}/${vision.id}` },
+		});
 	const tool = new InspectImageTool({
 		cwd: process.cwd(),
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
-		getActiveModelString: () => `openai/${active.id}`,
+		getActiveModelString: () => `${active.provider}/${active.id}`,
 		settings,
 		// The credential error identifies the selected model before file or network access.
 		modelRegistry: {
@@ -43,6 +46,15 @@ function inspect(models: (typeof text)[], defaultModel = text, active = text, vi
 describe("inspect_image model selection", () => {
 	it("skips a text-only default and active model", async () => {
 		await expect(inspect([text, image])).rejects.toThrow("No API key available for openai/image.");
+	});
+
+	it("skips an exact text-only default before considering fuzzy vision siblings", async () => {
+		const gpt4 = { ...text, id: "gpt-4" };
+		const gpt4o = { ...image, id: "gpt-4o" };
+		const sonnet: typeof text = { ...image, provider: "anthropic", id: "claude-sonnet-4" };
+		await expect(inspect([gpt4, gpt4o, sonnet], gpt4, sonnet)).rejects.toThrow(
+			"No API key available for anthropic/claude-sonnet-4.",
+		);
 	});
 
 	it("prefers the explicit vision helper over the default and active model", async () => {
