@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Export `MAX_TOOL_CALL_ID_LENGTH` and `appendDuplicateSuffix` from `transform-messages` so the agent loop can keep duplicate tool-call IDs within provider limits (Refs #107).
 - OpenAI Chat Completions now keeps parallel tool calls separate when providers reuse a stream index for different call IDs ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 88e19a564d72).
 - Gemini sends parallel function responses in call order even when tools finish out of order ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Gemini now interrupts reasoning at 36 summary headers instead of 24, allowing longer productive reasoning blocks ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
