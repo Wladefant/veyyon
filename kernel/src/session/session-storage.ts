@@ -1784,12 +1784,13 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Delete a session file and its artifacts directory.
+	 * Delete a session file, its optional backup, and its artifacts directory.
 	 * Artifacts are stored in a sibling directory with the same name minus .jsonl extension.
 	 */
 	async deleteSessionWithArtifacts(sessionPath: string): Promise<void> {
 		// Delete the session file itself
 		await this.unlink(sessionPath);
+		await fsp.rm(`${sessionPath}.bak`, { force: true });
 
 		// Compute artifacts directory: /path/to/session.jsonl -> /path/to/session
 		const artifactsDir = sessionFileStem(sessionPath);
@@ -2188,6 +2189,7 @@ export class MemorySessionStorage implements SessionStorage {
 
 	deleteSessionWithArtifacts(sessionPath: string): Promise<void> {
 		this.#files.delete(sessionPath);
+		this.#files.delete(`${sessionPath}.bak`);
 		const artifactsDir = sessionFileStem(sessionPath);
 		const prefix = `${artifactsDir}/`;
 		for (const key of Array.from(this.#files.keys())) {
