@@ -19,6 +19,7 @@ import * as utils from "@veyyon/utils";
 import { type as arkType } from "arktype";
 import { ModelRegistry } from "../src/config/model-registry";
 import { resetSettingsForTest, Settings } from "../src/config/settings";
+import * as terminalControl from "../src/launch/terminal-control";
 import { serveTerminalControl, type TerminalOwner } from "../src/launch/terminal-control";
 import { startTerminalControl } from "../src/launch/terminal-control-session";
 import { submitInteractiveInput } from "../src/main";
@@ -151,8 +152,50 @@ async function journalUserMessages(store: SessionManager) {
 		.map(row => row.message);
 }
 
+async function compactionClient(mode: InteractiveMode, root: string) {
+	// AppContainer denies Get-Acl on the broker's owner record. Exercise the
+	// real terminal handlers in process there and the socket protocol on POSIX.
+	if (process.platform === "win32") {
+		const binding = Promise.withResolvers<terminalControl.TerminalControlTarget>();
+		spyOn(terminalControl, "serveTerminalControl").mockImplementationOnce(async target => {
+			binding.resolve(target);
+			return Object.assign(() => {}, { refreshIdentity: () => undefined });
+		});
+		cleanup.push(await startTerminalControl(mode));
+		const target = await binding.promise;
+		return {
+			async steer(text: string, messageId: string, telegramTrace: utils.TelegramDeliveryTraceData) {
+				const sessionId = target.identity().sessionId;
+				expect(await target.recordSteering?.(sessionId, messageId, text, "steer", { telegramTrace })).toBe(
+					"recorded",
+				);
+				expect(await target.deliver(text, "steer", { telegramTrace })).toBe("queued");
+			},
+			async abort() {
+				expect(await target.abort()).toBe(true);
+			},
+		};
+	}
+	cleanup.push(await startTerminalControl(mode));
+	const client = connect(await readOwner(root));
+	return {
+		async steer(text: string, messageId: string, telegramTrace: utils.TelegramDeliveryTraceData) {
+			client.send({ id: "steer", op: "deliver", mode: "steer", text, messageId, ack: true, telegramTrace });
+			expect(await client.next(frame => frame.id === "steer")).toMatchObject({
+				ok: true,
+				result: { accepted: true },
+			});
+			await client.next(frame => client.isDeliveryEvent(frame, messageId));
+		},
+		async abort() {
+			client.send({ id: "stop", op: "abort" });
+			expect(await client.next(frame => frame.id === "stop")).toMatchObject({ ok: true, result: true });
+		},
+	};
+}
+
 describe("telegram delivery tracing end-to-end", () => {
-	it("cancels a locked large journal rewrite over IPC before draining Telegram steering", async () => {
+	it("cancels a locked large journal rewrite before draining Telegram steering", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "steer-compact-"));
 		cleanup.push(() => fs.rm(root, { recursive: true, force: true }));
 		spyOn(utils, "getConfigRootDir").mockReturnValue(root);
@@ -209,9 +252,9 @@ describe("telegram delivery tracing end-to-end", () => {
 			modelRegistry: new ModelRegistry(auth, path.join(root, "models.yml")),
 		});
 		cleanup.push(() => session.dispose());
-		const mode = await createInteractiveMode(session, root);
-		cleanup.push(await startTerminalControl(mode));
-		const client = connect(await readOwner(root));
+		// During standalone compaction there is no idle REPL callback.
+		const mode = { session, sessionManager: store, isInitialized: true } as InteractiveMode;
+		const client = await compactionClient(mode, root);
 		const summarizing = Promise.withResolvers<void>();
 		const finishSummary = Promise.withResolvers<void>();
 		const locked = Promise.withResolvers<void>();
@@ -229,26 +272,13 @@ describe("telegram delivery tracing end-to-end", () => {
 			await Promise.race([summarizing.promise, unexpectedEnd]);
 			const messageId = `telegram-${"a".repeat(64)}`;
 			const text = `change direction\n[telegram-delivery id=${messageId}]`;
-			client.send({
-				id: "steer",
-				op: "deliver",
-				mode: "steer",
-				text,
-				messageId,
-				ack: true,
-				telegramTrace: {
-					updateId: 9001,
-					messageId: 42,
-					chatId: "-1001999888",
-					topicId: 10,
-					sourceTimestampMs: 1700000010000,
-				},
+			await client.steer(text, messageId, {
+				updateId: 9001,
+				messageId: 42,
+				chatId: "-1001999888",
+				topicId: 10,
+				sourceTimestampMs: 1700000010000,
 			});
-			expect(await client.next(frame => frame.id === "steer")).toMatchObject({
-				ok: true,
-				result: { accepted: true },
-			});
-			await client.next(frame => client.isDeliveryEvent(frame, messageId));
 			expect(session.getQueuedMessages().steering).toEqual([text]);
 			const before = await fs.readFile(file);
 			// Pause inside the real journal lock before the tail is published.
@@ -261,8 +291,7 @@ describe("telegram delivery tracing end-to-end", () => {
 			finishSummary.resolve();
 			await Promise.race([locked.promise, unexpectedEnd]);
 			expect((await fs.stat(`${file}.lock`)).isDirectory()).toBe(true);
-			client.send({ id: "stop", op: "abort" });
-			expect(await client.next(frame => frame.id === "stop")).toMatchObject({ ok: true, result: true });
+			await client.abort();
 			expect(session.isCompacting).toBe(true);
 			expect(provider.calls).toHaveLength(0);
 			resumeWrite.resolve();
