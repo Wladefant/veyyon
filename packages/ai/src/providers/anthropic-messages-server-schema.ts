@@ -227,6 +227,8 @@ export const anthropicMessagesRequestSchema = type({
 	"stream?": "boolean",
 	"thinking?": thinkingConfigSchema,
 	"output_config?": outputConfigSchema,
+	// Keep the legacy spelling visible so parseRequest can reject both formats.
+	"output_format?": "unknown",
 	// Anthropic clients commonly send `metadata: { user_id }`; the walker
 	// surfaces it on `options.metadata` for downstream provider forwarding.
 	"metadata?": { "[string]": "unknown" },
