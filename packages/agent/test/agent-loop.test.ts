@@ -1026,7 +1026,7 @@ describe("agentLoop with AgentMessage", () => {
 		expect(toolCall?.type === "toolCall" ? toolCall.intent : "missing").toBeUndefined();
 	});
 
-	it.each([false, true])("bounds harness intent before execution (repaired: %s)", async repaired => {
+	it.each([false, true])("executes calls with 200- and 201-character intents (repaired: %s)", async repaired => {
 		const toolSchema = type({ value: "string" });
 		const executed: string[] = [];
 		const tool: AgentTool<typeof toolSchema> = {
@@ -1072,13 +1072,11 @@ describe("agentLoop with AgentMessage", () => {
 			undefined,
 			mock.stream,
 		).result();
-		expect(executed).toEqual(["200"]);
-		const rejection = messages.find(message => message.role === "toolResult" && message.toolCallId === "intent-201");
-		expect(rejection?.role === "toolResult" && rejection.isError).toBe(true);
-		expect(rejection?.role === "toolResult" && rejection.content).toContainEqual({
-			type: "text",
-			text: "`i` is a short intent label (at most 200 chars); the value you sent is 201 chars. The tool was not run. Put that content in the tool's own parameters and retry with a brief `i`.",
-		});
+		expect(executed).toEqual(["200", "201"]);
+		for (const call of calls) {
+			const result = messages.find(message => message.role === "toolResult" && message.toolCallId === call.id);
+			expect(result).toMatchObject({ role: "toolResult", isError: false });
+		}
 	});
 
 	it("repairs malformed JSON then strips intent before tool execution", async () => {

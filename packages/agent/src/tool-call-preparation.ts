@@ -8,9 +8,9 @@
 import * as AIError from "@veyyon/ai/error";
 import { toolWireSchema } from "@veyyon/ai/utils/schema/wire";
 import { validateToolArguments } from "@veyyon/ai/utils/validation";
-import { INTENT_FIELD } from "@veyyon/wire";
 import { errorMessage, logger } from "@veyyon/utils";
-import { extractIntent, MAX_INTENT_LENGTH, schemaDefinesProperty } from "./tool-normalization";
+import { INTENT_FIELD } from "@veyyon/wire";
+import { extractIntent, schemaDefinesProperty } from "./tool-normalization";
 import type { AgentContext, AgentLoopConfig, AgentToolCall, AnyAgentTool, ToolCallRepairResult } from "./types";
 
 /** The hooks {@link prepareToolCall} applies, as the agent loop is configured with them. */
@@ -100,14 +100,6 @@ export function prepareToolCall(
 			).message,
 		);
 	}
-	const oversizedIntent = (): RejectedToolCall | undefined =>
-		intent !== undefined && intent.length > MAX_INTENT_LENGTH
-			? rejected(
-					`\`${INTENT_FIELD}\` is a short intent label (at most ${MAX_INTENT_LENGTH} chars); the value you sent is ${intent.length} chars. The tool was not run. Put that content in the tool's own parameters and retry with a brief \`${INTENT_FIELD}\`.`,
-				)
-			: undefined;
-	const intentRejection = oversizedIntent();
-	if (intentRejection) return intentRejection;
 	let execution: Record<string, unknown>;
 	try {
 		const repair = config.repairToolCallArguments;
@@ -121,8 +113,6 @@ export function prepareToolCall(
 				const extracted = extractIntent(args);
 				args = extracted.strippedArgs;
 				intent = extracted.intent ?? intent;
-				const repairedIntentRejection = oversizedIntent();
-				if (repairedIntentRejection) return repairedIntentRejection;
 			}
 		}
 		execution = validateToolArguments(tool, { ...toolCall, arguments: args });
