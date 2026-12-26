@@ -233,16 +233,17 @@ export class QueryCache {
 		return best;
 	}
 
-	/** The first unexpired entry holding at least two of the query's words and 70% of them. */
+	/** The first unexpired entry sharing at least two distinct words covering 70% or more of each set. */
 	#wordOverlapMatch(normalized: string, now: number): CacheMatch | null {
 		let queryWords: Set<string> | null = null;
 		for (const [key, results] of this.#tier4) {
 			if (this.#isExpired(key, now)) continue;
-			queryWords ??= new Set(normalized.split(/\s+/));
-			if (queryWords.size === 0) continue;
+			queryWords ??= new Set(normalized.split(/\s+/).filter(Boolean));
+			if (queryWords.size < 2) return null;
+			const cachedWords = new Set(key.split(/\s+/).filter(Boolean));
 			let overlap = 0;
-			for (const cachedWord of key.split(/\s+/)) if (queryWords.has(cachedWord)) overlap += 1;
-			if (overlap >= queryWords.size * 0.7 && overlap >= 2) return { key, results };
+			for (const cachedWord of cachedWords) if (queryWords.has(cachedWord)) overlap += 1;
+			if (overlap >= 2 && overlap >= Math.max(queryWords.size, cachedWords.size) * 0.7) return { key, results };
 		}
 		return null;
 	}
