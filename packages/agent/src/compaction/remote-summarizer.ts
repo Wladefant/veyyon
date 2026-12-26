@@ -126,14 +126,13 @@ function isChatCompletionsEndpoint(endpoint: string): boolean {
 	return /\/chat\/completions\/?$/.test(endpointPath);
 }
 
-function remoteCompactionHeaders(
-	isChatCompletions: boolean,
-	opts: RemoteCompactionOptions | undefined,
-): Record<string, string> {
-	const headers: Record<string, string> = { "content-type": "application/json" };
+function remoteCompactionHeaders(isChatCompletions: boolean, opts: RemoteCompactionOptions | undefined): Headers {
+	const headers = new Headers({ "content-type": "application/json" });
 	if (isChatCompletions) {
-		if (opts?.apiKey) headers.Authorization = `Bearer ${opts.apiKey}`;
-		if (opts?.model?.headers) Object.assign(headers, opts.model.headers);
+		if (opts?.apiKey) headers.set("Authorization", `Bearer ${opts.apiKey}`);
+		if (opts?.model?.headers) {
+			for (const [name, value] of Object.entries(opts.model.headers)) headers.set(name, value);
+		}
 	}
 	return headers;
 }
