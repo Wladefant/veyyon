@@ -40,6 +40,7 @@ import { extractGoogleValidationUrl, formatGoogleValidationRequiredMessage } fro
 import { eventStreamBody, materializeDumpBody, type RawHttpRequestDump } from "../utils/http-inspector";
 import { armPreResponseTimeout, getStreamFirstEventTimeoutMs } from "../utils/idle-iterator";
 import { fetchProviderWithRetry } from "../utils/provider-fetch";
+import { notifyProviderResponse } from "../utils/provider-response";
 // Refresh is the sole responsibility of AuthStorage (broker-aware, single-flighted);
 // the stream provider trusts the access token threaded through `options.apiKey`.
 import { normalizeSchemaForCCA } from "../utils/schema";
@@ -59,6 +60,7 @@ import {
 	GoogleResponseBlocks,
 	type GoogleThinkingLevel,
 	googleDoneReason,
+	googleStreamRequestId,
 	hasMeaningfulGoogleContent,
 	isThinkingPart,
 	MAX_EMPTY_STREAM_RETRIES,
@@ -999,6 +1001,8 @@ class GeminiCliStreamRun {
 	}
 
 	async #decode(response: Response, plan: CloudCodeAssistPlan): Promise<CloudCodeAssistResponseDecoder> {
+		const { model, options } = this;
+		await notifyProviderResponse(options, response, model, googleStreamRequestId(response));
 		const body = response.body;
 		if (!body) {
 			throw new AIError.ProviderResponseError("No response body", {
@@ -1006,7 +1010,6 @@ class GeminiCliStreamRun {
 				kind: "empty-body",
 			});
 		}
-		const { model, options } = this;
 		const decoder = new CloudCodeAssistResponseDecoder(
 			model,
 			plan.requestModelId,

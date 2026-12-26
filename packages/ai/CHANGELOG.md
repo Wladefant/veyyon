@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Notify Gemini CLI and Antigravity observers before reading each stream and recognize Google and proxy request ID headers across Google providers ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Replay original cross-model thinking in required OpenAI Responses reasoning items when available ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Reject unsupported Anthropic gateway `output_config.format` and legacy `output_format` requests with HTTP 400 instead of returning unconstrained text ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Accept `challenge_token` when Perplexity email OTP verification omits `token` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 8d34d1bc2e86).

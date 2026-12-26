@@ -1029,6 +1029,14 @@ export interface GoogleGenAIRequestPlan {
 	fallbackUrl?: string;
 }
 
+export function googleStreamRequestId(response: Response): string | null {
+	return (
+		response.headers.get("x-goog-request-id") ??
+		response.headers.get("x-request-id") ??
+		response.headers.get("request-id")
+	);
+}
+
 export function streamGoogleGenAI<T extends "google-generative-ai" | "google-vertex">(args: {
 	model: Model<T>;
 	options: GoogleSharedStreamOptions | undefined;
@@ -1085,7 +1093,7 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 					body: bodyJson,
 					signal: options?.signal,
 				});
-				await notifyProviderResponse(options, response, model, response.headers.get("x-request-id"));
+				await notifyProviderResponse(options, response, model, googleStreamRequestId(response));
 				if (!response.ok) {
 					// The STATUS is the failure; the body is the detail. An unreadable body degrades to empty rather than
 					// replacing the status with a read error, and the read is bounded because the HTML-page case has no
