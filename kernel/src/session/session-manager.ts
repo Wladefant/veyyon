@@ -5171,6 +5171,8 @@ export class SessionManager {
 		storage: SessionStorage = new FileSessionStorage(),
 		options?: {
 			suppressBreadcrumb?: boolean;
+			/** Pair outstanding calls from a live parent with aborted results in the fork. */
+			repairInterruptedTail?: boolean;
 			sessionFile?: string;
 			operatorNotices?: OperatorNotices;
 			instrumentation?: InstrumentationLevel;
@@ -5244,6 +5246,7 @@ export class SessionManager {
 		manager.#titleUpdatedAt = nowIso();
 		manager.#hasTitleSlot = true;
 		manager.#applyEntries(manager.#header, history);
+		if (options?.repairInterruptedTail) manager.#repairInterruptedTail();
 		manager.sanitizeLoadedOpenAIResponsesReplayMetadata();
 		manager.#startLifecycle("created");
 		manager.#forceFileCreation = true;
@@ -5251,6 +5254,40 @@ export class SessionManager {
 		manager.#suppressBreadcrumb = suppressBreadcrumb;
 		manager.#rememberBreadcrumb(manager.#cwd, nextSessionFile);
 		return manager;
+	}
+
+	#repairInterruptedTail(): void {
+		const paired = new Set<string>();
+		for (const entry of this.getBranch().reverse()) {
+			if (entry.type !== "message") continue;
+			const { message } = entry;
+			if (message.role === "toolResult") {
+				paired.add(message.toolCallId);
+				continue;
+			}
+			if (message.role !== "assistant") return;
+			for (const call of message.content) {
+				if (call.type !== "toolCall" || paired.has(call.id)) continue;
+				paired.add(call.id);
+				const result: SessionEntry = {
+					...this.#freshEntryFields(),
+					type: "message",
+					message: {
+						role: "toolResult",
+						toolCallId: call.id,
+						toolName: call.name,
+						content: [{ type: "text", text: "Tool execution was aborted." }],
+						details: { __synthetic: true, source: "assistant_stop_aborted", executed: false },
+						isError: true,
+						timestamp: Date.now(),
+					},
+				};
+				// Stage the entire batch for the fork's atomic write without opening an append writer.
+				this.#entries.push(result);
+				this.#index.insert(result);
+			}
+			return;
+		}
 	}
 
 	/**
