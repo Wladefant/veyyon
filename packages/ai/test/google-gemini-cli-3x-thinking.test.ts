@@ -6,6 +6,7 @@ import { buildModel } from "@veyyon/catalog/build";
 import { fetchAntigravityDiscoveryModels } from "@veyyon/catalog/discovery/antigravity";
 import { Effort } from "@veyyon/catalog/effort";
 import type { ThinkingConfig } from "@veyyon/catalog/types";
+import { GEMINI_CLI_VARIANT_COLLAPSE_TABLE } from "@veyyon/catalog/variant-collapse";
 
 // Declared thinking surfaces per fixture id. models.dev does not catalog the
 // cloudcode-pa endpoint, so these mirror the endpoint-verified CCA collapse
@@ -374,7 +375,7 @@ describe("google-gemini-cli Gemini 3.x thinking mapping", () => {
 		);
 		const discovered = await fetchAntigravityDiscoveryModels({
 			token: "token",
-			endpoint: "https://daily-cloudcode-pa.googleapis.com",
+			endpoint: "https://cloudcode.invalid",
 			fetcher: discoveryFetcher,
 		});
 		const byId = new Map(discovered?.map(spec => [spec.id, buildModel(spec)]) ?? []);
@@ -446,6 +447,67 @@ describe("google-gemini-cli Gemini 3.x thinking mapping", () => {
 				expect(thinking?.thinkingBudget).toBeUndefined();
 			}
 		}
+	});
+
+	it("omits thinkingConfig for google-gemini-cli when Hydrogen xhigh is discovered and selected", async () => {
+		const discoveryPayload = {
+			models: {
+				"gemini-4-hydrogen-medium": {
+					displayName: "Gemini 4 Hydrogen (Medium)",
+					supportsThinking: true,
+					supportsImages: true,
+				},
+				"gemini-4-hydrogen-xhigh": {
+					displayName: "Gemini 4 Hydrogen (XHigh)",
+					supportsThinking: true,
+					supportsImages: true,
+				},
+			},
+		};
+		const discoveryFetcher: FetchImpl = Object.assign(
+			() => Promise.resolve(new Response(JSON.stringify(discoveryPayload), { status: 200 })),
+			{ preconnect: fetch.preconnect },
+		);
+		const discovered = await fetchAntigravityDiscoveryModels({
+			token: "token",
+			endpoint: "https://cloudcode.invalid",
+			fetcher: discoveryFetcher,
+			collapseTable: GEMINI_CLI_VARIANT_COLLAPSE_TABLE,
+		});
+		const hydrogenSpec = discovered?.find(spec => spec.id === "gemini-4-hydrogen");
+		expect(hydrogenSpec).toBeDefined();
+		const hydrogenCli = buildModel({
+			...hydrogenSpec!,
+			provider: "google-gemini-cli",
+			baseUrl: "https://cloudcode.invalid",
+		});
+
+		let xhighBody: string | undefined;
+		await streamSimple(hydrogenCli, context, {
+			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
+			reasoning: Effort.XHigh,
+			fetch: createFetchMock(body => {
+				xhighBody = body;
+			}),
+		}).result();
+
+		const parsedXHigh = JSON.parse(xhighBody ?? "{}") as CapturedRequestBody;
+		expect(parsedXHigh.model).toBe("gemini-4-hydrogen-xhigh");
+		expect(parsedXHigh.request?.generationConfig?.thinkingConfig).toBeUndefined();
+
+		let mediumBody: string | undefined;
+		await streamSimple(hydrogenCli, context, {
+			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
+			reasoning: Effort.Medium,
+			fetch: createFetchMock(body => {
+				mediumBody = body;
+			}),
+		}).result();
+
+		const parsedMedium = JSON.parse(mediumBody ?? "{}") as CapturedRequestBody;
+		expect(parsedMedium.model).toBe("gemini-4-hydrogen-medium");
+		expect(parsedMedium.request?.generationConfig?.thinkingConfig?.thinkingLevel).toBe("MEDIUM");
+		expect(parsedMedium.request?.generationConfig?.thinkingConfig?.thinkingBudget).toBeUndefined();
 	});
 
 	it("accepts the canonical logical modelVersion on non-default effort-routed Gemini 4 tiers and rejects other models", async () => {

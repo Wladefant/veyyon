@@ -829,7 +829,7 @@ class GeminiCliStreamRun {
 			bodyJson,
 			requestModelId: requestBody.model,
 			canonicalModelId:
-				isAntigravity && requestBody.model === "gemini-4-hydrogen-xhigh"
+				requestBody.model === "gemini-4-hydrogen-xhigh"
 					? "gemini-4-hydrogen"
 					: isRoutedWireModelId(model, requestBody.model)
 						? model.id
@@ -1178,7 +1178,7 @@ function buildAntigravityRequestEnvelope(
 	return { sessionId, requestId, labels };
 }
 
-/** True when `wireModelId` is the model's default wire id or any effort-routed wire id. */
+/** True when `wireModelId` matches the model's default wire id or one of its effort-routed wire ids. */
 function isRoutedWireModelId(model: Model<"google-gemini-cli">, wireModelId: string): boolean {
 	if (wireModelId === model.requestModelId) return true;
 	const routing = model.thinking?.effortRouting;
@@ -1201,7 +1201,7 @@ export function buildRequest(
 	const wireModelId = options.requestModelId ?? model.requestModelId ?? model.id;
 	// Extra High is encoded in this fixed SKU. A second thinking control conflicts
 	// with it: the endpoint rejects explicit XHIGH and legacy budget overrides.
-	const variantSelectsThinking = isAntigravity && wireModelId === "gemini-4-hydrogen-xhigh";
+	const variantSelectsThinking = wireModelId === "gemini-4-hydrogen-xhigh";
 	const contents = convertMessages(
 		model,
 		// Claude on Antigravity runs in VALIDATED mode whatever the request asks (below), so a

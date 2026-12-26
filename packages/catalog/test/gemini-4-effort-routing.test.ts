@@ -21,7 +21,7 @@ function ccaSpec(id: string, overrides: Partial<ModelSpec<"google-gemini-cli">> 
 		name: id,
 		api: "google-gemini-cli",
 		provider: "google-antigravity",
-		baseUrl: "https://daily-cloudcode-pa.googleapis.com",
+		baseUrl: "https://cloudcode.invalid",
 		reasoning: true,
 		input: ["text", "image"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -138,7 +138,7 @@ describe("Gemini 4 classification and CCA effort routing", () => {
 
 		const discovered = await fetchAntigravityDiscoveryModels({
 			token: "test-token",
-			endpoint: "https://cca.test",
+			endpoint: "https://cloudcode.invalid",
 			fetcher,
 		});
 		expect(discovered?.map(model => model.id)).toEqual([
