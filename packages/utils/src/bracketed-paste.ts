@@ -109,11 +109,19 @@ export const PASTE_MAX_BYTES = 64 * 1024 * 1024;
  */
 export class BracketedPasteHandler {
 	#buffer = "";
+	#bufferBytes = 0;
 	#active = false;
 	readonly #byteLimit: number;
 
 	constructor(options: BracketedPasteHandlerOptions = {}) {
 		this.#byteLimit = options.byteLimit ?? PASTE_MAX_BYTES;
+	}
+
+	/** Discard an unfinished paste and return to ordinary input. */
+	reset(): void {
+		this.#buffer = "";
+		this.#bufferBytes = 0;
+		this.#active = false;
 	}
 
 	/**
@@ -136,8 +144,8 @@ export class BracketedPasteHandler {
 			// Replacing only the marker, as the previous code did, folded the
 			// pre-marker bytes into the paste payload.
 			if (startIndex > 0) prefix = data.slice(0, startIndex);
+			this.reset();
 			this.#active = true;
-			this.#buffer = "";
 			data = data.slice(startIndex + PASTE_START.length);
 		}
 
@@ -150,8 +158,7 @@ export class BracketedPasteHandler {
 			const pasteContent = this.#buffer.substring(0, endIndex);
 			const remaining = this.#buffer.substring(endIndex + PASTE_END.length);
 
-			this.#buffer = "";
-			this.#active = false;
+			this.reset();
 
 			return { handled: true, prefix, pasteContent, remaining };
 		}
@@ -161,10 +168,10 @@ export class BracketedPasteHandler {
 		// neither lost nor held forever, and reset paste mode so subsequent
 		// input recovers. See `StdinBuffer#abortPaste` for the sibling recovery
 		// semantics inside `StdinBuffer`.
-		if (this.#buffer.length > this.#byteLimit) {
+		this.#bufferBytes += Buffer.byteLength(data, "utf8");
+		if (this.#bufferBytes > this.#byteLimit) {
 			const pasteContent = this.#buffer;
-			this.#buffer = "";
-			this.#active = false;
+			this.reset();
 			return { handled: true, prefix, pasteContent, remaining: "" };
 		}
 
