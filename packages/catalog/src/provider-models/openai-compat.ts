@@ -3384,19 +3384,20 @@ export function syntheticModelManagerOptions(
 						_context: OpenAICompatibleModelMapperContext<"openai-completions">,
 					): ModelSpec<"openai-completions"> => {
 						const reference = references.get(defaults.id);
-						const referenceSupportsImage = reference?.input.includes("image") ?? false;
+						const modalities = entry.input_modalities;
+						const wireInputs =
+							Array.isArray(modalities) && modalities.every(item => typeof item === "string")
+								? modalities.map(item => item.toLowerCase())
+								: [];
 						return {
 							...(reference ? { ...reference, id: defaults.id, baseUrl } : defaults),
 							name: toModelName(entry.name, reference?.name ?? defaults.name),
 							reasoning: entry.supports_reasoning === true || (reference?.reasoning ?? false),
-							input:
-								entry.supports_vision === true || referenceSupportsImage
-									? (reference?.input.includes("video") ?? false)
-										? ["text", "image", "video"]
-										: ["text", "image"]
-									: (reference?.input.includes("video") ?? false)
-										? ["text", "video"]
-										: ["text"],
+							input: toInputCapabilities([
+								...(reference?.input ?? []),
+								...wireInputs,
+								...(entry.supports_vision === true ? ["image"] : []),
+							]),
 							contextWindow: toPositiveNumber(
 								entry.context_length,
 								reference?.contextWindow ?? defaults.contextWindow,
