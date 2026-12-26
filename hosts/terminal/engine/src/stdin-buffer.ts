@@ -61,6 +61,19 @@ const MAX_STRING_SEQ_BYTES = 16 * 1024 * 1024;
 // runs at most once per resolved report — never inside the growth loop.
 const SGR_MOUSE_COMPLETE = /^<\d+;\d+;\d+[Mm]$/;
 
+// Only hold possible report or end-marker prefixes. A fresh ESC must always
+// get its own scan, even after a malformed mouse report.
+function pasteCsiEnd(buffer: string, pos: number): number {
+	const limit = Math.min(buffer.length, pos + MAX_CSI_BYTES);
+	for (let i = pos + 2; i < limit; i++) {
+		const code = buffer.charCodeAt(i);
+		if (code >= 0x20 && code <= 0x3f) continue;
+		const body = buffer.slice(pos + 2, i + 1);
+		return /^(?:[IO]|[?>]\d[\d;]*c|\d+;\d+R|\?\d+;\d+\$y)$/.test(body) || SGR_MOUSE_COMPLETE.test(body) ? i + 1 : 0;
+	}
+	return limit - pos < MAX_CSI_BYTES ? -1 : 0;
+}
+
 /**
  * Resolve the exclusive-end index of the escape sequence starting at `pos`
  * (`buffer.charCodeAt(pos)` must be ESC). `resumeSearchFrom` is honored only
@@ -452,44 +465,96 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 		this.#pasteChunks = [];
 		this.#pasteOverlap = "";
 		this.#pasteBytes = 0;
+		this.#pasteString = undefined;
 		this.#consumePasteChunk(firstChunk);
 	}
 
-	/**
-	 * Consume one chunk of paste-mode input. Chunks are accumulated in an array
-	 * and only joined once the end marker arrives, so a large paste delivered in
-	 * many small terminal reads stays O(total) instead of the O(total^2) cost of
-	 * re-concatenating and rescanning the whole buffer on every chunk. A short
-	 * overlap tail (end-marker length - 1) is carried across chunk boundaries so
-	 * a marker split between two reads is still detected without rescanning.
-	 */
+	// Keep string reports in the paste array until their terminator arrives.
+	// An unrelated ESC cancels the candidate, leaving its bytes as literal text.
+	#pasteString?: { start: number; offset: number; osc: boolean };
+
 	#consumePasteChunk(chunk: string): void {
 		const probe = this.#pasteOverlap + chunk;
-		if (probe.indexOf(PASTE_END) === -1) {
-			this.#pasteChunks.push(chunk);
-			this.#pasteBytes += chunk.length;
-			const keep = PASTE_END.length - 1;
-			this.#pasteOverlap = probe.length > keep ? probe.slice(probe.length - keep) : probe;
-			if (this.#pasteBytes > this.#pasteByteLimit) {
-				this.#abortPaste();
-				return;
+		this.#pasteOverlap = "";
+		let pos = 0;
+		while (pos < probe.length) {
+			const pending = this.#pasteString;
+			if (pending) {
+				const limit = Math.min(probe.length, pos + MAX_STRING_SEQ_BYTES - (this.#pasteBytes - pending.offset));
+				let end = pos;
+				while (end < limit && probe[end] !== "\x1b" && !(pending.osc && probe[end] === "\x07")) end++;
+				this.#appendPaste(probe.slice(pos, end));
+				pos = end;
+				if (end === limit) {
+					if (this.#pasteBytes - pending.offset >= MAX_STRING_SEQ_BYTES) this.#pasteString = undefined;
+					continue;
+				}
+				if (probe[pos] === "\x1b" && pos + 1 === probe.length) break;
+				this.#pasteString = undefined;
+				if (probe[pos] === "\x07" || probe[pos + 1] === "\\") {
+					const next = pos + (probe[pos] === "\x07" ? 1 : 2);
+					const report = this.#pasteChunks.splice(pending.start).join("") + probe.slice(pos, next);
+					this.#pasteBytes = pending.offset;
+					this.#emitDataSequence(report);
+					if (!this.#pasteMode) return;
+					pos = next;
+				}
+				continue;
 			}
-			this.#armPasteWatchdog();
-			return;
-		}
 
-		// End marker arrived: join once and split at its first occurrence,
-		// matching the prior indexOf-from-start semantics exactly.
-		const flat = this.#pasteChunks.length > 0 ? `${this.#pasteChunks.join("")}${chunk}` : chunk;
-		const endIndex = flat.indexOf(PASTE_END);
-		const pastedContent = flat.slice(0, endIndex);
-		const remaining = flat.slice(endIndex + PASTE_END.length);
+			const esc = probe.indexOf("\x1b", pos);
+			if (esc < 0) {
+				this.#appendPaste(probe.slice(pos));
+				pos = probe.length;
+				break;
+			}
+			this.#appendPaste(probe.slice(pos, esc));
+			pos = esc;
+			if (pos + 1 === probe.length) break;
+			const kind = probe[pos + 1];
+			if (kind === "]" || kind === "P" || kind === "_") {
+				this.#pasteString = { start: this.#pasteChunks.length, offset: this.#pasteBytes, osc: kind === "]" };
+				this.#appendPaste(probe.slice(pos, pos + 2));
+				pos += 2;
+				continue;
+			}
+			if (kind === "[") {
+				if (probe.startsWith(PASTE_END, pos)) {
+					this.#finishPaste(probe.slice(pos + PASTE_END.length));
+					return;
+				}
+				const end = pasteCsiEnd(probe, pos);
+				if (end === -1) break;
+				if (end > pos) {
+					this.#emitDataSequence(probe.slice(pos, end));
+					if (!this.#pasteMode) return;
+					pos = end;
+					continue;
+				}
+			}
+			this.#appendPaste("\x1b");
+			pos++;
+		}
+		this.#pasteOverlap = probe.slice(pos);
+		if (this.#pasteBytes + this.#pasteOverlap.length > this.#pasteByteLimit) this.#abortPaste();
+		else this.#armPasteWatchdog();
+	}
+
+	#appendPaste(text: string): void {
+		if (!text) return;
+		this.#pasteChunks.push(text);
+		this.#pasteBytes += text.length;
+	}
+
+	#finishPaste(remaining: string): void {
+		const pastedContent = this.#pasteChunks.join("");
 
 		this.#clearPasteWatchdog();
 		this.#pasteMode = false;
 		this.#pasteChunks = [];
 		this.#pasteOverlap = "";
 		this.#pasteBytes = 0;
+		this.#pasteString = undefined;
 		this.#pendingKittyPrintableCodepoint = undefined;
 
 		this.emit("paste", pastedContent);
@@ -523,11 +588,12 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 	 */
 	#abortPaste(): void {
 		this.#clearPasteWatchdog();
-		const content = this.#pasteChunks.join("");
+		const content = this.#pasteChunks.join("") + this.#pasteOverlap;
 		this.#pasteMode = false;
 		this.#pasteChunks = [];
 		this.#pasteOverlap = "";
 		this.#pasteBytes = 0;
+		this.#pasteString = undefined;
 		this.emit("paste", content);
 	}
 
@@ -659,6 +725,7 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 		this.#pasteChunks = [];
 		this.#pasteOverlap = "";
 		this.#pasteBytes = 0;
+		this.#pasteString = undefined;
 		this.#pendingKittyPrintableCodepoint = undefined;
 		this.#partialHoldStartMs = 0;
 		this.#escapeSearchOffset = 0;
