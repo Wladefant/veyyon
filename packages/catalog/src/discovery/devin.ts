@@ -92,8 +92,7 @@ export interface DevinModelDiscoveryOptions {
 	 *
 	 * The same channel every reader in this package uses, for the same reason: `null` alone cannot be
 	 * explained, so a token this endpoint rejects and a network that never answered present identically,
-	 * and the user sees a picker with no Devin models and nothing saying why. Never called on success,
-	 * including a success with no models.
+	 * and the user sees a picker with no Devin models and nothing saying why. Never called on success.
 	 */
 	onFailure?: DiscoveryHooks["onFailure"];
 }
@@ -102,8 +101,7 @@ export interface DevinModelDiscoveryOptions {
  * Fetches Devin models through the `GetCliModelConfigs` unary Connect RPC and
  * normalizes them into canonical model entries.
  *
- * Returns `null` on request/decode failures.
- * Returns `[]` only when the endpoint responds successfully with no usable models.
+ * Returns `null` on request or decode failure or when no usable models remain, so callers keep the seed.
  */
 export async function fetchDevinModels(
 	options: DevinModelDiscoveryOptions,
@@ -153,11 +151,13 @@ export async function fetchDevinModels(
 			return null;
 		}
 
-		return normalizeDevinModels(decoded.clientModelConfigs, options.baseUrl);
+		const models = normalizeDevinModels(decoded.clientModelConfigs, options.baseUrl);
+		if (models.length === 0) {
+			options.onFailure?.({ stage: "payload", url: requestUrl, detail: "Devin returned no usable models" });
+			return null;
+		}
+		return models;
 	} catch (error) {
-		// Null is 'no catalog from this provider', distinct from the `[]` an endpoint with no models returns,
-		// and the caller reports the provider as unavailable. The throw covers the request itself and the body
-		// read, both of which point at the network rather than at the protocol.
 		options.onFailure?.({ stage: "request", url: requestUrl, detail: errorMessage(error) });
 		return null;
 	} finally {

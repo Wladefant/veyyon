@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Keep the static Devin catalog when discovery returns no usable models ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Send string `tool_choice` values to LM Studio by default ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Retry empty dynamic model discovery after five minutes instead of waiting for the full cache lifetime ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Clamp Anthropic adaptive `minimal` effort to `low` for custom providers ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
