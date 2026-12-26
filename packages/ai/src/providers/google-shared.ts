@@ -243,6 +243,25 @@ function userParts(content: UserMessage["content"], traits: GoogleWireTraits): P
 	return parts;
 }
 
+// Gemini pairs parallel results by position even when the transport omits call IDs.
+export function orderFunctionResponsesByCall(contents: Content[], callOrdinalByPart: WeakMap<Part, number>): void {
+	for (const { parts } of contents) {
+		if (!parts || parts.length < 2) continue;
+		const slots: number[] = [];
+		const responses: { part: Part; ordinal: number }[] = [];
+		for (const [index, part] of parts.entries()) {
+			if (!part.functionResponse) continue;
+			const ordinal = callOrdinalByPart.get(part);
+			if (ordinal === undefined) continue;
+			slots.push(index);
+			responses.push({ part, ordinal });
+		}
+		if (responses.length < 2) continue;
+		responses.sort((a, b) => a.ordinal - b.ordinal);
+		for (const [index, slot] of slots.entries()) parts[slot] = responses[index].part;
+	}
+}
+
 /**
  * Builds the Gemini `Content[]` for one request, one transformed message at a time.
  *
@@ -253,7 +272,9 @@ function userParts(content: UserMessage["content"], traits: GoogleWireTraits): P
  */
 class GoogleContentWriter {
 	readonly #contents: Content[] = [];
-	readonly #emittedToolCallNames = new Map<string, string>();
+	readonly #emittedToolCalls = new Map<string, { name: string; ordinal: number }>();
+	readonly #responseCallOrdinal = new WeakMap<Part, number>();
+	#callOrdinal = 0;
 	#pendingToolImageParts: Part[] = [];
 
 	constructor(
@@ -281,6 +302,7 @@ class GoogleContentWriter {
 
 	finish(): Content[] {
 		this.#flushToolImages();
+		orderFunctionResponsesByCall(this.#contents, this.#responseCallOrdinal);
 		return this.#contents;
 	}
 
@@ -335,7 +357,7 @@ class GoogleContentWriter {
 	}
 
 	#functionCallPart(block: ToolCall, messageIndex: number, sameModel: boolean, firstFunctionCall: boolean): Part {
-		this.#emittedToolCallNames.set(block.id, block.name);
+		this.#emittedToolCalls.set(block.id, { name: block.name, ordinal: this.#callOrdinal++ });
 		// Elided by either signature rule means the call falls through the same path as one
 		// that never had a signature: it sends the transport's unsigned-call signature.
 		const thoughtSignature =
@@ -388,13 +410,15 @@ class GoogleContentWriter {
 			responseValue = hasText ? textResult : hasImages ? "(see attached image)" : "";
 		}
 
+		const call = this.#emittedToolCalls.get(message.toolCallId);
 		const functionResponse: FunctionResponsePart = {
-			name: this.#emittedToolCallNames.get(message.toolCallId) ?? message.toolName,
+			name: call?.name ?? message.toolName,
 			response: message.isError ? { error: responseValue } : { output: responseValue },
 		};
 		if (hasImages && multimodalFunctionResponse) functionResponse.parts = imageParts;
 		if (sendsPartId) functionResponse.id = message.toolCallId;
 		const part: Part = { functionResponse };
+		if (call) this.#responseCallOrdinal.set(part, call.ordinal);
 
 		// Cloud Code Assist requires every function response in a single user turn, so a
 		// response directly after another one joins that turn.
