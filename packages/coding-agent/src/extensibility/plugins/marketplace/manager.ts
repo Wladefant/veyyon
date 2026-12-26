@@ -38,7 +38,7 @@ import { normalizePluginRuntimeConfig, writePluginRuntimeConfig } from "@veyyon/
 import type { PluginRuntimeConfig } from "@veyyon/kernel/loader/plugins/types";
 import { DAY_MS, errorMessage, isEnoent, logger, pathIsWithin, removeTempPath } from "@veyyon/utils";
 import { classifySource, fetchMarketplace, parseMarketplaceCatalog, promoteCloneToCache } from "./fetcher";
-import { resolvePluginSource } from "./source-resolver";
+import { resolvePluginSource, validatePluginSource } from "./source-resolver";
 
 const RUNTIME_PACKAGE_NAME_RE = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/;
 const MAX_RUNTIME_PACKAGE_NAME_LENGTH = 214;
@@ -265,8 +265,36 @@ export class MarketplaceManager {
 	}
 
 	async getPluginInfo(name: string, marketplace: string): Promise<MarketplacePluginEntry | null> {
-		const plugins = await this.listAvailablePlugins(marketplace);
-		return plugins.find(p => p.name === name) ?? null;
+		// The CLI uses this lookup for install --dry-run. Never fetch or cache a source here.
+		const { pluginEntry, context } = await this.#lookupPlugin(name, marketplace);
+		if (!pluginEntry) return null;
+		await validatePluginSource(pluginEntry, context);
+		return pluginEntry;
+	}
+
+	async #lookupPlugin(name: string, marketplace: string) {
+		// 1. Find marketplace entry
+		const mktReg = await readMarketplacesRegistry(this.#opts.marketplacesRegistryPath);
+		const mktEntry = getMarketplaceEntry(mktReg, marketplace);
+		if (!mktEntry) {
+			throw new Error(marketplaceNotConfiguredMessage(marketplace));
+		}
+
+		// 2. Find plugin in catalog
+		const catalog = await readCatalog(mktEntry);
+		const pluginEntry = catalog.plugins.find(p => p.name === name);
+		const marketplaceClonePath = resolveMarketplaceRoot(mktEntry);
+
+		// URL-sourced marketplaces only cache marketplace.json, not the full plugin tree.
+		// Relative string sources ("./plugins/foo") cannot be resolved against the cache dir.
+		if (mktEntry.sourceType === "url" && typeof pluginEntry?.source === "string") {
+			throw new Error(
+				`Plugin "${name}" uses a relative source path but marketplace "${marketplace}" was added via URL. ` +
+					`Relative sources require a git or local marketplace. Re-add the marketplace using its git URL.`,
+			);
+		}
+
+		return { pluginEntry, context: { marketplaceClonePath, catalogMetadata: catalog.metadata } };
 	}
 
 	// ── Install / uninstall ───────────────────────────────────────────────────
@@ -280,16 +308,7 @@ export class MarketplaceManager {
 		const scope = options?.scope ?? "user";
 		const registryPath = this.#registryPath(scope);
 
-		// 1. Find marketplace entry
-		const mktReg = await readMarketplacesRegistry(this.#opts.marketplacesRegistryPath);
-		const mktEntry = getMarketplaceEntry(mktReg, marketplace);
-		if (!mktEntry) {
-			throw new Error(marketplaceNotConfiguredMessage(marketplace));
-		}
-
-		// 2. Find plugin in catalog
-		const catalog = await readCatalog(mktEntry);
-		const pluginEntry = catalog.plugins.find(p => p.name === name);
+		const { pluginEntry, context } = await this.#lookupPlugin(name, marketplace);
 		if (!pluginEntry) {
 			throw new Error(
 				`Marketplace "${marketplace}" has no plugin named "${name}", so nothing was installed. ` +
@@ -311,30 +330,8 @@ export class MarketplaceManager {
 		}
 
 		// 4. Resolve source path.
-		// marketplaceClonePath is the marketplace root — the directory containing .claude-plugin/
-		// catalogPath is <marketplacesCacheDir>/<name>/marketplace.json, so the root is two levels up.
-		// For local sources the content was fetched from a local path; the stored catalog is a copy
-		// under marketplacesCacheDir. We need the original source root for resolving relative paths.
-		// Use: path.dirname(catalogPath) is <cacheDir>/<name>/, and that IS the stored copy root,
-		// so `path.resolve(mktEntry.catalogPath, "../..")` = parent of <name>/ inside cacheDir
-		// which is wrong for local sources. Instead, derive from the stored catalog directory:
-		// stored at: <marketplacesCacheDir>/<catalogName>/marketplace.json
-		// The marketplace root for local sources should be the actual local path, but we only have
-		// sourceUri. For local sources, use path.resolve of sourceUri; for others use the cache dir.
-		const marketplaceClonePath = resolveMarketplaceRoot(mktEntry);
-
-		// URL-sourced marketplaces only cache marketplace.json, not the full plugin tree.
-		// Relative string sources ("./plugins/foo") cannot be resolved against the cache dir.
-		if (mktEntry.sourceType === "url" && typeof pluginEntry.source === "string") {
-			throw new Error(
-				`Plugin "${name}" uses a relative source path but marketplace "${marketplace}" was added via URL. ` +
-					`Relative sources require a git or local marketplace. Re-add the marketplace using its git URL.`,
-			);
-		}
-
 		const { dir: sourcePath, tempCloneRoot } = await resolvePluginSource(pluginEntry, {
-			marketplaceClonePath,
-			catalogMetadata: catalog.metadata,
+			...context,
 			tmpDir: os.tmpdir(),
 		});
 
