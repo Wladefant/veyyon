@@ -649,7 +649,7 @@ function buildDevinChatRequest(
 ) {
 	const floor =
 		typeof model.compat?.temperatureFloor === "number" && Number.isFinite(model.compat.temperatureFloor)
-			? model.compat.temperatureFloor
+			? Math.max(0.0001, model.compat.temperatureFloor)
 			: 0.0001;
 	const temperature = options?.temperature === undefined ? 0.4 : Math.max(options.temperature, floor);
 	const cascadeId = options?.conversationId ?? options?.sessionId ?? crypto.randomUUID();
