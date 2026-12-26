@@ -20,8 +20,24 @@ describe("episodic graph fact object boundaries", () => {
 		["Alice uses that router that handles traffic.", "that router"],
 		["Alice uses analytics tools.", "analytics tools"],
 		["Alice uses Bun and TypeScript.", "Bun and TypeScript"],
+		["Alice uses Bun and Windows services.", "Bun and Windows services"],
+		["Alice uses Docker and Kubernetes clusters.", "Docker and Kubernetes clusters"],
+		["Alice uses Git and GitHub actions.", "Git and GitHub actions"],
+		["Alice uses Bun and React hooks.", "Bun and React hooks"],
+		["Alice uses Rust and Cargo workspaces.", "Rust and Cargo workspaces"],
+		["Alice is a developer and that helps.", "developer"],
+		["Alice uses Bun and IS happy.", "Bun"],
+		["Alice uses Bun and Bob supports Rust.", "Bun"],
 	])("keeps the object in %s", (text, object) => {
 		expect(graph.extractFacts(text, "memory").map(fact => fact.object)).toEqual([object]);
+	});
+
+	it.each(["the team", "a team", "an engineer"])("extracts a second fact with subject %s", subject => {
+		const facts = graph.extractFacts(`The project uses Bun and ${subject} uses Rust.`, "memory");
+		expect(facts.map(fact => [fact.subject, fact.object])).toEqual([
+			["The project", "Bun"],
+			[subject, "Rust"],
+		]);
 	});
 
 	it.each([", and", " and", " but", " while", " when", " since", " where", " which", ":", ";", "!", "?"])(

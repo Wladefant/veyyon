@@ -113,18 +113,27 @@ const FACT_EXTRACTION_PATTERNS = [
 	{ re: /^works?$/, predicate: "works_at", conf: 0.7 },
 ] as const;
 
-function startsFactClause(words: string[], index: number, objectStart: number): boolean {
-	const word = words[index]?.toLowerCase();
-	if (word === "that") return index > objectStart;
-	if (word !== "and") return /^(?:but|because|which|while|when|since|where)$/.test(word ?? "");
-	// Keep coordinated nouns ("Bun and TypeScript") unless a verb starts another clause.
-	const next = words[index + 1] ?? "";
-	const following = words[index + 2] ?? "";
+const CLAUSE_STARTER = /^(?:that|but|because|which|while|when|since|where)$/;
+
+function isClausePredicate(word: string): boolean {
 	return (
-		FACT_EXTRACTION_PATTERNS.some(({ re }) => re.test(next) || re.test(following)) ||
-		/^(?:are|was|were|can|will|does|runs|supports|provides|needs|prefers)$/.test(next) ||
-		(/^[A-Z]/.test(next) && /^[a-z]+(?:s|ed)$/.test(following))
+		FACT_EXTRACTION_PATTERNS.some(({ re }) => re.test(word)) ||
+		/^(?:are|was|were|can|will|does|runs|supports|provides|needs|prefers)$/.test(word)
 	);
+}
+
+function startsCoordinatedSubject(words: string[], index: number): boolean {
+	const article = /^(?:a|an|the)$/i.test(words[index] ?? "");
+	return isClausePredicate(words[index + (article ? 2 : 1)]?.toLowerCase() ?? "");
+}
+
+function startsFactClause(words: string[], index: number, objectStart: number): boolean {
+	const word = words[index]?.toLowerCase() ?? "";
+	if (word === "that") return index > objectStart;
+	if (word !== "and") return CLAUSE_STARTER.test(word);
+	// Keep coordinated nouns unless a predicate or clause starter follows.
+	const next = words[index + 1]?.toLowerCase() ?? "";
+	return CLAUSE_STARTER.test(next) || isClausePredicate(next) || startsCoordinatedSubject(words, index + 1);
 }
 
 const TEMPORAL_SCOPE_PATTERNS: readonly [RegExp, string][] = [
@@ -307,7 +316,11 @@ export class EpisodicGraph {
 				let subject = -1;
 				for (let i = 0; i < words.length; i++) {
 					const word = words[i] ?? "";
-					if (subject < 0 && /^[A-Z]/.test(word)) subject = i;
+					if (
+						subject < 0 &&
+						(/^[A-Z]/.test(word) || (words[i - 1]?.toLowerCase() === "and" && startsCoordinatedSubject(words, i)))
+					)
+						subject = i;
 					if (subject < 0) continue;
 					if (startsFactClause(words, i, -1)) {
 						subject = -1;
