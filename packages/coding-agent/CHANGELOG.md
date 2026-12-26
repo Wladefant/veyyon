@@ -25,6 +25,7 @@
 - Clear the previous daemon's readiness timestamp and log match during automatic restart backoff ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Use exponential backoff with jitter and honor `Retry-After` hints (capped at 30 s) via `extractRetryHint` for advisor turn retries ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - On Linux, keep the JS eval worker subprocess on the running compiled image via `/proc/self/exe` when an in-place upgrade replaces or removes `process.execPath` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
+- Preview plugin removals with `plugin uninstall --dry-run` while preserving marketplace scope checks and installed files and settings ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Skip removed plugins left in the lockfile and node_modules while keeping locally linked plugins available ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Make session garbage collection retain the same sessions when modification times tie by sorting equal timestamps by path ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 
