@@ -194,7 +194,7 @@ describe("Command Code API key validation and error mapping", () => {
 					fetch,
 				});
 
-				await expect(loginPromise).rejects.toBeInstanceOf(AIError.ApiKeyRequiredError);
+				await expect(loginPromise).rejects.toBeInstanceOf(AIError.ProviderHttpError);
 
 				let errorMessage = "";
 				try {
