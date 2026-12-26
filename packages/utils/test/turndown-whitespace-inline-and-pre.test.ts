@@ -15,6 +15,19 @@ describe("Turndown whitespace", () => {
 		expect(td.turndown("x<wbr> y")).toBe("x y");
 	});
 
+	it("preserves literal spaces around word breaks inside preformatted text", () => {
+		expect(td.turndown("<pre>a <wbr> b</pre>")).toBe("a  b");
+		expect(td.turndown("<pre>  <wbr>  code</pre>")).toBe("    code");
+		expect(td.turndown("<pre><span>a <wbr> b</span></pre>")).toBe("a  b");
+	});
+
+	it("collapses separators across word breaks and inline descendants", () => {
+		expect(td.turndown("<p>x <wbr><span> y</span></p>")).toBe("x y");
+		expect(td.turndown("<p>x <wbr><wbr> y</p>")).toBe("x y");
+		expect(td.turndown("<div>a</div><wbr><span> b</span>")).toBe("a\n\nb");
+		expect(td.turndown("<p>x<wbr><wbr> y</p>")).toBe("x y");
+	});
+
 	it("keeps highlighted code literal, including nested indentation and blank lines", () => {
 		const html =
 			"<pre><span>def</span><span> </span>f():\n<span><em>    </em></span><b>return</b> x_y<br><br>\nend</pre>";

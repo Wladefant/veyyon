@@ -2,6 +2,9 @@ import TurndownService from "turndown";
 import { gfm } from "turndown-plugin-gfm";
 import { escapeMarkdownTableCell } from "./markdown-table";
 
+const inlineContainer =
+	/^(A|ABBR|B|BDI|BDO|CITE|CODE|DEL|EM|I|INS|KBD|MARK|Q|S|SAMP|SMALL|SPAN|STRONG|SUB|SUP|TIME|U|VAR)$/;
+
 type TurndownListParent = {
 	nodeName: string;
 	getAttribute(name: string): string | null;
@@ -27,13 +30,33 @@ export function createTurndown(): TurndownService {
 	turndown.addRule("wordBreakOpportunity", {
 		filter: "wbr",
 		replacement(_content, node) {
-			const previous = node.previousSibling;
-			const next = node.nextSibling;
-			if (
-				next?.nodeType === 3 &&
-				(!previous || ("isBlock" in previous && previous.isBlock) || previous.textContent?.endsWith(" "))
+			for (let parent = node.parentNode; parent; parent = parent.parentNode) {
+				if (parent.nodeName === "PRE") return "";
+			}
+			if (node.nextSibling?.nodeName === "WBR") return "";
+			let previous = node.previousSibling;
+			while (
+				previous &&
+				(previous.nodeName === "WBR" || (previous.textContent === "" && inlineContainer.test(previous.nodeName)))
 			) {
-				next.nodeValue = next.nodeValue?.replace(/^ /, "") ?? "";
+				previous = previous.previousSibling;
+			}
+			if (previous && !("isBlock" in previous && previous.isBlock) && !/[ \t]$/.test(previous.textContent ?? "")) {
+				return "";
+			}
+			let next = node.nextSibling;
+			while (next) {
+				if (next.nodeType === 3) {
+					next.nodeValue = next.nodeValue?.replace(/^[ \t]+/, "") ?? "";
+					break;
+				}
+				if (next.nodeName === "WBR") {
+					next = next.nextSibling;
+				} else if (inlineContainer.test(next.nodeName)) {
+					next = next.firstChild ?? next.nextSibling;
+				} else {
+					break;
+				}
 			}
 			return "";
 		},
