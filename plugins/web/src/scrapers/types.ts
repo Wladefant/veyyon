@@ -342,7 +342,7 @@ async function loadAttempt(
 
 	const reader = response.body?.getReader();
 	if (!reader) {
-		return { kind: "page", result: { content: "", contentType, finalUrl, ok: false, status } };
+		return { kind: "page", result: { content: "", contentType, finalUrl, ok: response.ok, status } };
 	}
 
 	const { bytes, truncated } = await readCappedBody(reader, maxBytes);
