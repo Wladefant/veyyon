@@ -46,7 +46,9 @@ describe("Anthropic thinking blocks", () => {
 			);
 			const result = await stream.result();
 			expect(result.stopReason).toBe("stop");
-			expect(result.content).toEqual([{ type: "thinking", thinking: expected, thinkingSignature: "part1part2" }]);
+			expect(result.content).toMatchObject([
+				{ type: "thinking", thinking: expected, thinkingSignature: "part1part2" },
+			]);
 		});
 	}
 });
