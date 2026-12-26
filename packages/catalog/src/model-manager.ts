@@ -105,7 +105,7 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
  * Resolution result.
  *
  * `stale` is false when the resolved catalog is authoritative for the selected provider:
- * - dynamic endpoint data was fetched in this call,
+ * - a non-empty dynamic catalog was fetched in this call,
  * - a still-fresh authoritative cache was reused in `online-if-uncached` mode, or
  * - the provider has no dynamic fetcher configured.
  */
@@ -217,6 +217,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				options.dropCachedModelIdsOnStaticMismatch,
 			);
 	const dynamicModels = fetchedDynamicModels?.models ?? [];
+	const dynamicResultAuthoritative = dynamicModels.length > 0;
 	// `fetchModelsDev` already built these rows. A second `buildModel` would read
 	// each row's resolved compat as its sparse override record.
 	const modelsDevModelsAll = fetchedModelsDevModels?.models ?? [];
@@ -242,7 +243,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	const models = collapseBuiltModelVariants(
 		dynamicModelsAuthoritative && dynamicFetchSucceeded ? retainModelIds(mergedModels, dynamicModels) : mergedModels,
 	);
-	const dynamicAuthoritative = !hasDynamicFetcher || dynamicFetchSucceeded || shouldUseFreshCacheAsAuthoritative;
+	const dynamicAuthoritative = !hasDynamicFetcher || dynamicResultAuthoritative || shouldUseFreshCacheAsAuthoritative;
 	if (shouldFetchFromNetwork) {
 		if (dynamicFetchSucceeded) {
 			const mergedSnapshot = mergeDynamicModels(
@@ -257,7 +258,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				cacheProviderId,
 				now(),
 				collapseBuiltModelVariants(snapshotModels),
-				true,
+				dynamicResultAuthoritative,
 				staticFingerprint,
 				dbPath,
 			);
@@ -394,7 +395,7 @@ function shouldFetchRemoteSources(
 		return true;
 	}
 	// online-if-uncached: skip fetch if cache is fresh.
-	// For non-authoritative caches (dynamic fetch previously failed),
+	// For non-authoritative caches (dynamic fetch failed or returned no models),
 	// use a shorter retry interval instead of retrying every startup.
 	if (!hasFreshCache) {
 		return true;
