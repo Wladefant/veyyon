@@ -702,7 +702,7 @@ describe("GeminiHeaderRunDetector", () => {
 	test("does not trip on a legitimate 10-header debugging block (regression)", () => {
 		// A real, productive debugging stretch emitted 10 distinct progressing headers; never interrupt that.
 		expect(feedHeaders(distinctPlanningRunaway(10))).toBe(false);
-		expect(feedHeaders(distinctPlanningRunaway(24))).toBe(true);
+		expect(feedHeaders(distinctPlanningRunaway(36))).toBe(true);
 	});
 
 	test("counts headers across intervening paragraphs (one summary = one header)", () => {
@@ -713,10 +713,10 @@ describe("GeminiHeaderRunDetector", () => {
 			if (tripped) break;
 		}
 		expect(tripped).toBe(true);
-		// Literal 24, not GEMINI_HEADER_RUNAWAY_THRESHOLD: the detector trips after
-		// 24 header-led paragraphs, and against the constant it stays green for a
+		// Literal 36, not GEMINI_HEADER_RUNAWAY_THRESHOLD: the detector trips after
+		// 36 header-led paragraphs, and against the constant it stays green for a
 		// threshold raised past the point where the runaway is worth catching.
-		expect(detector.count).toBe(24);
+		expect(detector.count).toBe(36);
 	});
 
 	test("does not trip below the threshold", () => {
