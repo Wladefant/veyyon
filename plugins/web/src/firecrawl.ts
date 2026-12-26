@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import type { FetchImpl } from "@veyyon/ai";
 import { getEnvApiKey } from "@veyyon/ai/env-api-key";
 import { isRecord } from "@veyyon/utils/type-guards";
@@ -72,6 +73,22 @@ export function normalizeFirecrawlSearchUrl(endpoint?: string): string {
 	return `${base}/v1/search`;
 }
 
+const SCRAPE_BACKOFF_MS = [250, 500];
+const MAX_RETRY_AFTER_MS = 2_000;
+
+function scrapeRetryDelay(response: Response, attempt: number): number | undefined {
+	const { status } = response;
+	if (status !== 408 && status !== 429 && (status < 500 || status >= 600)) return undefined;
+	const backoff = SCRAPE_BACKOFF_MS[attempt];
+	if (backoff === undefined) return undefined;
+
+	const value = response.headers.get("retry-after")?.trim();
+	if (!value) return backoff;
+	const delay = /^\d+(?:\.\d+)?$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+	if (delay > MAX_RETRY_AFTER_MS) return undefined;
+	return Number.isNaN(delay) ? backoff : Math.max(backoff, delay);
+}
+
 /**
  * Scrape a web page using Firecrawl API (cloud or self-hosted).
  */
@@ -99,18 +116,20 @@ export async function scrapeWithFirecrawl(
 			...(options.onlyMainContent !== undefined ? { onlyMainContent: options.onlyMainContent } : {}),
 		};
 
-		const response = await fetchImpl(scrapeUrl, {
-			method: "POST",
-			headers,
-			body: JSON.stringify(body),
-			signal: hardSignal,
-		});
+		const request = { method: "POST", headers, body: JSON.stringify(body), signal: hardSignal };
+		let response: Response;
+		for (let attempt = 0; ; attempt++) {
+			hardSignal.throwIfAborted();
+			response = await fetchImpl(scrapeUrl, request);
+			if (response.ok) break;
 
-		if (!response.ok) {
-			return {
-				success: false,
-				error: `Firecrawl scrape failed with HTTP ${response.status}`,
-			};
+			await response.body?.cancel().catch(() => undefined);
+			hardSignal.throwIfAborted();
+			const delay = scrapeRetryDelay(response, attempt);
+			if (delay === undefined) {
+				return { success: false, error: `Firecrawl scrape failed with HTTP ${response.status}` };
+			}
+			await sleep(delay, undefined, { signal: hardSignal });
 		}
 
 		const payload = await response.json();

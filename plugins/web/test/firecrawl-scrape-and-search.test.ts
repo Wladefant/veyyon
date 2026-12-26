@@ -87,19 +87,84 @@ describe("scrapeWithFirecrawl", () => {
 		expect(result.markdown).toBe("# Example Title\n\nExample content from page.");
 	});
 
-	it("returns error on HTTP failure", async () => {
-		const mockFetch = async () =>
-			new Response(JSON.stringify({ error: "Rate limit exceeded" }), {
-				status: 429,
-				headers: { "Content-Type": "application/json" },
+	for (const status of [408, 429, 503]) {
+		it(`retries HTTP ${status} after releasing the response body`, async () => {
+			let attempts = 0;
+			let cancelled = false;
+			const result = await scrapeWithFirecrawl("https://example.com", {
+				fetch: async () => {
+					if (++attempts === 1) {
+						const body = new ReadableStream<Uint8Array>({
+							cancel() {
+								cancelled = true;
+							},
+						});
+						return new Response(body, { status });
+					}
+					expect(cancelled).toBe(true);
+					return Response.json({ markdown: "Recovered" });
+				},
 			});
-
-		const result = await scrapeWithFirecrawl("https://example.com", {
-			apiKey: "fc_test",
-			fetch: mockFetch as unknown as FetchImpl,
+			expect(result.markdown).toBe("Recovered");
+			expect(attempts).toBe(2);
 		});
+	}
 
-		expect(result.success).toBe(false);
-		expect(result.error).toContain("429");
+	for (const status of [400, 401, 403, 404, 429]) {
+		it(`limits attempts for persistent HTTP ${status}`, async () => {
+			let attempts = 0;
+			const result = await scrapeWithFirecrawl("https://example.com", {
+				fetch: async () => {
+					attempts++;
+					return new Response(null, { status });
+				},
+			});
+			expect(result.success).toBe(false);
+			expect(result.error).toContain(String(status));
+			expect(attempts).toBe(status === 429 ? 3 : 1);
+		});
+	}
+
+	it("waits for a Retry-After within the budget", async () => {
+		let attempts = 0;
+		const start = performance.now();
+		const result = await scrapeWithFirecrawl("https://example.com", {
+			fetch: async () => {
+				if (++attempts === 1) return new Response(null, { status: 429, headers: { "Retry-After": "1" } });
+				return Response.json({ markdown: "Recovered" });
+			},
+		});
+		expect(result.success).toBe(true);
+		expect(performance.now() - start).toBeGreaterThanOrEqual(950);
 	});
+
+	for (const format of ["seconds", "HTTP-date"]) {
+		it(`stops immediately when Retry-After in ${format} exceeds two seconds`, async () => {
+			const retryAfter = format === "seconds" ? "60" : new Date(Date.now() + 60_000).toUTCString();
+			let attempts = 0;
+			const result = await scrapeWithFirecrawl("https://example.com", {
+				fetch: async () => {
+					attempts++;
+					return new Response(null, { status: 429, headers: { "Retry-After": retryAfter } });
+				},
+			});
+			expect(result.error).toContain("429");
+			expect(attempts).toBe(1);
+		}, 1_000);
+	}
+
+	it("aborts during the retry delay without another request", async () => {
+		const controller = new AbortController();
+		let attempts = 0;
+		const pending = scrapeWithFirecrawl("https://example.com", {
+			signal: controller.signal,
+			fetch: async () => {
+				attempts++;
+				setTimeout(() => controller.abort(), 25);
+				return new Response(null, { status: 503, headers: { "Retry-After": "2" } });
+			},
+		});
+		await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+		expect(attempts).toBe(1);
+	}, 1_000);
 });
