@@ -183,9 +183,12 @@ export class InspectImageTool implements AgentTool<typeof inspectImageSchema.val
 
 		const settings = this.session.settings;
 		const matchPreferences = getModelMatchPreferences(settings);
+		const visionModels = availableModels.filter(candidate => candidate.input.includes("image"));
+		// Keep the configured model in the diagnostic when no model accepts images.
+		const candidates = visionModels.length ? visionModels : availableModels;
 		const resolveChain = (patterns: readonly string[]): Model<Api> | undefined => {
 			for (const pattern of patterns) {
-				const model = resolveModelFromString(pattern, availableModels, matchPreferences);
+				const model = resolveModelFromString(pattern, candidates, matchPreferences);
 				if (model) return model;
 			}
 			return undefined;
@@ -196,7 +199,7 @@ export class InspectImageTool implements AgentTool<typeof inspectImageSchema.val
 			resolveChain(helperModelPatterns(settings, "vision")) ??
 			resolveChain(normalizeModelPatternList(settings.get("defaultModel"))) ??
 			resolveChain(normalizeModelPatternList(activeModelPattern)) ??
-			availableModels[0];
+			candidates[0];
 		if (!model) {
 			throw new ToolError("Unable to resolve a model for inspect_image.");
 		}
