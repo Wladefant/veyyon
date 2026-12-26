@@ -217,7 +217,7 @@ describe("a GitHub repository URL renders its summary, files and README", () => 
 				language: "TypeScript",
 				license: { name: "MIT License" },
 			},
-			"/repos/o/r/git/trees/main?recursive=1": { tree },
+			"/repos/o/r/git/trees/HEAD?recursive=1": { tree },
 			"/repos/o/r/readme": { content: Buffer.from("# Hello\n").toString("base64"), encoding: "base64" },
 		});
 

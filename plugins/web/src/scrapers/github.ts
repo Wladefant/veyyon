@@ -450,8 +450,12 @@ async function renderGitHubRepo(
 	timeout: number,
 	signal?: AbortSignal,
 ): Promise<{ content: string; ok: boolean }> {
-	// Fetch repo info
-	const repoResult = await fetchGitHubApi(`/repos/${gh.owner}/${gh.repo}`, timeout, signal);
+	const repoPath = `/repos/${gh.owner}/${gh.repo}`;
+	const [repoResult, treeResult, readmeResult] = await Promise.all([
+		fetchGitHubApi(repoPath, timeout, signal),
+		fetchGitHubApi(`${repoPath}/git/trees/HEAD?recursive=1`, timeout, signal),
+		fetchGitHubApi(`${repoPath}/readme`, timeout, signal),
+	]);
 	if (!repoResult.ok) return { content: "", ok: false };
 
 	const repo = repoResult.data as {
@@ -460,7 +464,6 @@ async function renderGitHubRepo(
 		stargazers_count: number;
 		forks_count: number;
 		open_issues_count: number;
-		default_branch: string;
 		language: string | null;
 		license: { name: string } | null;
 	};
@@ -472,16 +475,10 @@ async function renderGitHubRepo(
 	if (repo.license) md += `License: ${repo.license.name}\n`;
 	md += `\n---\n\n`;
 
-	const treeResult = await fetchGitHubApi(
-		`/repos/${gh.owner}/${gh.repo}/git/trees/${repo.default_branch}?recursive=1`,
-		timeout,
-		signal,
-	);
 	if (treeResult.ok && treeResult.data) {
 		md += formatRepoFiles((treeResult.data as { tree: Array<{ path: string; type: string }> }).tree);
 	}
 
-	const readmeResult = await fetchGitHubApi(`/repos/${gh.owner}/${gh.repo}/readme`, timeout, signal);
 	const readme = readmeResult.ok ? (readmeResult.data as { content: string; encoding: string } | null) : null;
 	if (readme?.encoding === "base64") {
 		md += `## README\n\n${Buffer.from(readme.content, "base64").toString("utf-8")}`;
@@ -636,7 +633,11 @@ async function renderGitHubActionsRun(
 	timeout: number,
 	signal?: AbortSignal,
 ): Promise<{ content: string; ok: boolean }> {
-	const runResult = await fetchGitHubApi(`/repos/${gh.owner}/${gh.repo}/actions/runs/${gh.runId}`, timeout, signal);
+	const runPath = `/repos/${gh.owner}/${gh.repo}/actions/runs/${gh.runId}`;
+	const [runResult, jobsResult] = await Promise.all([
+		fetchGitHubApi(runPath, timeout, signal),
+		fetchGitHubApi(`${runPath}/jobs?per_page=100`, timeout, signal),
+	]);
 	if (!runResult.ok || !runResult.data) return { content: "", ok: false };
 
 	const run = runResult.data as GitHubActionsRun;
@@ -644,11 +645,6 @@ async function renderGitHubActionsRun(
 	md += renderActionsRunMeta(run);
 	md += `\n---\n\n`;
 
-	const jobsResult = await fetchGitHubApi(
-		`/repos/${gh.owner}/${gh.repo}/actions/runs/${gh.runId}/jobs?per_page=100`,
-		timeout,
-		signal,
-	);
 	if (jobsResult.ok && jobsResult.data) {
 		const jobs = (jobsResult.data as { jobs?: GitHubActionsJob[] }).jobs ?? [];
 		md += `## Jobs (${jobs.length})\n\n`;

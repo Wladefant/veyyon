@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- GitHub fetches repository metadata, files and README in parallel, and fetches Actions runs alongside their jobs (Refs #107).
 - Read the Docs keeps the rendered page when the repository ref does not match the documentation version (Refs #107).
 - Reddit scraping retries JSON on old.reddit.com and falls back to RSS when JSON yields no usable posts.
 - YouTube fetches video metadata and English subtitles in one `yt-dlp` invocation.
