@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
@@ -1007,6 +1008,10 @@ interface StagedPublishScope {
 }
 
 interface ArtifactMerge {
+	staged: Array<{ from: string; to: string; removed: boolean }>;
+	created: string[];
+	directories: string[];
+	transcriptCopied: boolean;
 	moved: Array<{ from: string; to: string }>;
 	removed: string[];
 }
@@ -1727,13 +1732,58 @@ export class FileSessionStorage implements SessionStorage {
 		return true;
 	}
 
-	async rename(sourcePath: string, nextPath: string): Promise<void> {
+	renameEntry(from: string, to: string): Promise<void> {
+		return fsp.rename(from, to);
+	}
+
+	linkEntry(from: string, to: string): Promise<void> {
+		return fsp.link(from, to);
+	}
+
+	copyEntry(from: string, to: string): Promise<void> {
+		return fsp.copyFile(from, to, fs.constants.COPYFILE_EXCL);
+	}
+
+	async #publishTranscript(source: string, target: string): Promise<void> {
+		const temp = path.join(path.dirname(target), `.${randomUUID()}.tmp`);
+		await this.copyEntry(source, temp);
+		try {
+			const handle = await fsp.open(temp, "r+");
+			try {
+				await flushStaged(handle);
+			} finally {
+				await handle.close();
+			}
+			await this.renameEntry(temp, target);
+		} catch (error) {
+			await fsp.unlink(temp);
+			throw error;
+		}
+	}
+
+	async rename(sourcePath: string, nextPath: string, merge?: ArtifactMerge): Promise<void> {
 		try {
 			await withJournalLocks([sourcePath, nextPath], async () => {
-				await fs.promises.rename(sourcePath, nextPath);
+				try {
+					await this.renameEntry(sourcePath, nextPath);
+				} catch (error) {
+					if (!hasFsCode(error, "EXDEV") || !(await fsp.lstat(sourcePath)).isFile()) throw error;
+					await this.#publishTranscript(sourcePath, nextPath);
+					if (merge) merge.transcriptCopied = true;
+					else await fsp.unlink(sourcePath);
+				}
 			});
 		} catch (err) {
 			throw toError(err);
+		}
+	}
+
+	async #createArtifactDirectory(target: string, merge: ArtifactMerge): Promise<void> {
+		try {
+			await fsp.mkdir(target);
+			merge.created.push(target);
+		} catch (error) {
+			if (!hasFsCode(error, "EEXIST") || !(await fsp.lstat(target)).isDirectory()) throw error;
 		}
 	}
 
@@ -1743,7 +1793,11 @@ export class FileSessionStorage implements SessionStorage {
 			return;
 		} catch (error) {
 			if (isEnoent(error) && !fs.lstatSync(source, { throwIfNoEntry: false })) return;
-			if (!["EEXIST", "ENOTEMPTY", "EPERM", "EISDIR", "ENOTDIR", "EACCES"].some(code => hasFsCode(error, code))) {
+			if (hasFsCode(error, "EXDEV")) {
+				await this.#createArtifactDirectory(target, merge);
+			} else if (
+				!["EEXIST", "ENOTEMPTY", "EPERM", "EISDIR", "ENOTDIR", "EACCES"].some(code => hasFsCode(error, code))
+			) {
 				throw error;
 			}
 			if (!fs.lstatSync(target, { throwIfNoEntry: false })?.isDirectory()) throw error;
@@ -1775,40 +1829,56 @@ export class FileSessionStorage implements SessionStorage {
 			const from = path.join(source, name);
 			const to = path.join(target, name);
 			const destination = fs.lstatSync(to, { throwIfNoEntry: false });
-			if (destination?.isSymbolicLink()) throw new Error("Refusing to merge artifacts through a symlink");
-			if ((await fsp.lstat(from)).isDirectory()) {
+			const entry = await fsp.lstat(from);
+			if (destination?.isSymbolicLink() || entry.isSymbolicLink())
+				throw new Error("Refusing to merge artifacts through a symlink");
+			if (entry.isDirectory()) {
 				if (!destination) {
 					// Journal locks would claim a sibling artifact named <name>.lock.
-					await fsp.rename(from, to);
-					merge.moved.push({ from, to });
-				} else if (destination.isDirectory()) await this.#mergeDirectoryInto(from, to, merge);
+					try {
+						await this.renameEntry(from, to);
+						merge.moved.push({ from, to });
+						continue;
+					} catch (error) {
+						if (!hasFsCode(error, "EXDEV")) throw error;
+					}
+					await this.#createArtifactDirectory(to, merge);
+				} else if (!destination.isDirectory()) continue;
+				await this.#mergeDirectoryInto(from, to, merge);
 			} else if (!destination) {
-				// Unlike rename, link cannot overwrite a file created after the lookup.
+				if (!entry.isFile()) throw new Error("Expected a regular artifact file");
+				// Neither link nor exclusive copy can overwrite a concurrent arrival.
 				try {
-					await fsp.link(from, to);
+					try {
+						await this.linkEntry(from, to);
+					} catch (error) {
+						if (!hasFsCode(error, "EXDEV")) throw error;
+						await this.copyEntry(from, to);
+					}
 				} catch (error) {
 					if (hasFsCode(error, "EEXIST")) continue;
 					throw error;
 				}
-				try {
-					await fsp.unlink(from);
-				} catch (error) {
-					try {
-						await fsp.unlink(to);
-					} catch (cleanupError) {
-						throw new AggregateError([error, cleanupError], "Failed to undo artifact link");
-					}
-					throw error;
-				}
-				merge.moved.push({ from, to });
+				merge.staged.push({ from, to, removed: false });
 			}
 		}
-		try {
-			await fsp.rmdir(source);
-			merge.removed.push(source);
-		} catch (error) {
-			// A collision leaves both copies intact.
-			if (!hasFsCode(error, "ENOTEMPTY") && !hasFsCode(error, "EEXIST")) throw error;
+		merge.directories.push(source);
+	}
+
+	async #removeStagedSources(merge: ArtifactMerge): Promise<void> {
+		// All destination files exist before the first source file is removed.
+		for (const file of merge.staged) {
+			await fsp.unlink(file.from);
+			file.removed = true;
+		}
+		for (const directory of merge.directories) {
+			try {
+				await fsp.rmdir(directory);
+				merge.removed.push(directory);
+			} catch (error) {
+				// A collision leaves both copies intact.
+				if (!hasFsCode(error, "ENOTEMPTY") && !hasFsCode(error, "EEXIST")) throw error;
+			}
 		}
 	}
 
@@ -1821,20 +1891,36 @@ export class FileSessionStorage implements SessionStorage {
 
 		await withJournalLocks([sourcePath, targetPath], async () => {
 			let sessionMoved = false;
-			const merge: ArtifactMerge = { moved: [], removed: [] };
+			const merge: ArtifactMerge = {
+				moved: [],
+				removed: [],
+				created: [],
+				directories: [],
+				staged: [],
+				transcriptCopied: false,
+			};
 			try {
 				if (sessionPathChanged && this.existsStateSync(sourcePath) !== "absent") {
-					await this.rename(sourcePath, targetPath);
+					await this.rename(sourcePath, targetPath, merge);
 					sessionMoved = true;
 				}
 				if (artifactPathChanged) await this.#relocateArtifactsDirectory(sourceArtifacts, targetArtifacts, merge);
+				await this.#removeStagedSources(merge);
+				if (merge.transcriptCopied) await fsp.unlink(sourcePath);
 			} catch (error) {
 				const rollbackErrors: Error[] = [];
-				// Recreate parents before restoring children. New destination directories
-				// were moved whole, so renaming them back also removes them from the target.
+				// Restore parents before children, then remove only directories created by this move.
 				for (const directory of merge.removed.reverse()) {
 					try {
 						await fsp.mkdir(directory);
+					} catch (rollbackError) {
+						rollbackErrors.push(toError(rollbackError));
+					}
+				}
+				for (const file of merge.staged.reverse()) {
+					try {
+						if (file.removed) await this.copyEntry(file.to, file.from);
+						await fsp.unlink(file.to);
 					} catch (rollbackError) {
 						rollbackErrors.push(toError(rollbackError));
 					}
@@ -1846,9 +1932,17 @@ export class FileSessionStorage implements SessionStorage {
 						rollbackErrors.push(toError(rollbackError));
 					}
 				}
+				for (const directory of merge.created.reverse()) {
+					try {
+						await fsp.rmdir(directory);
+					} catch (rollbackError) {
+						rollbackErrors.push(toError(rollbackError));
+					}
+				}
 				if (sessionMoved) {
 					try {
-						await this.rename(targetPath, sourcePath);
+						if (merge.transcriptCopied) await fsp.unlink(targetPath);
+						else await this.rename(targetPath, sourcePath);
 					} catch (rollbackError) {
 						rollbackErrors.push(toError(rollbackError));
 					}
