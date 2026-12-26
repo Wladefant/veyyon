@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- HTML-to-Markdown conversion keeps underscores inside identifiers literal and escapes underscores at word boundaries ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Lenient JSONL parsing skips malformed records without repeatedly copying the remaining input ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Prompt formatting treats invalid backtick fences as prose and preserves code until a matching fence ends the block ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Preserve HTML comments in Markdown bodies while ignoring them in YAML frontmatter ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
