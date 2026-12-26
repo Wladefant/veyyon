@@ -1732,6 +1732,51 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
+	async #relocateArtifactsDirectory(source: string, target: string): Promise<void> {
+		try {
+			await this.rename(source, target);
+			return;
+		} catch (error) {
+			if (isEnoent(error) && !fs.lstatSync(source, { throwIfNoEntry: false })) return;
+			if (!["EEXIST", "ENOTEMPTY", "EPERM", "EISDIR", "ENOTDIR", "EACCES"].some(code => hasFsCode(error, code))) {
+				throw error;
+			}
+			if (!fs.lstatSync(target, { throwIfNoEntry: false })?.isDirectory()) throw error;
+		}
+		await this.#mergeDirectoryInto(source, target);
+	}
+
+	async #mergeDirectoryInto(source: string, target: string): Promise<void> {
+		if (!(await fsp.lstat(source)).isDirectory() || !(await fsp.lstat(target)).isDirectory()) {
+			throw new Error("Artifact merge requires real directories");
+		}
+		for (const name of await fsp.readdir(source)) {
+			const from = path.join(source, name);
+			const to = path.join(target, name);
+			const destination = fs.lstatSync(to, { throwIfNoEntry: false });
+			if (destination?.isSymbolicLink()) throw new Error("Refusing to merge artifacts through a symlink");
+			if ((await fsp.lstat(from)).isDirectory()) {
+				if (!destination) await this.rename(from, to);
+				else if (destination.isDirectory()) await this.#mergeDirectoryInto(from, to);
+			} else if (!destination) {
+				// Unlike rename, link cannot overwrite a file created after the lookup.
+				try {
+					await fsp.link(from, to);
+				} catch (error) {
+					if (hasFsCode(error, "EEXIST")) continue;
+					throw error;
+				}
+				await fsp.unlink(from);
+			}
+		}
+		try {
+			await fsp.rmdir(source);
+		} catch (error) {
+			// A collision leaves both copies intact.
+			if (!hasFsCode(error, "ENOTEMPTY") && !hasFsCode(error, "EEXIST")) throw error;
+		}
+	}
+
 	async moveSessionWithArtifacts(sourcePath: string, targetPath: string): Promise<void> {
 		const sourceArtifacts = sessionFileStem(sourcePath);
 		const targetArtifacts = sessionFileStem(targetPath);
@@ -1741,25 +1786,14 @@ export class FileSessionStorage implements SessionStorage {
 
 		await withJournalLocks([sourcePath, targetPath], async () => {
 			let sessionMoved = false;
-			let artifactsMoved = false;
 			try {
 				if (sessionPathChanged && this.existsStateSync(sourcePath) !== "absent") {
 					await this.rename(sourcePath, targetPath);
 					sessionMoved = true;
 				}
-				if (artifactPathChanged && this.existsStateSync(sourceArtifacts) !== "absent") {
-					await this.rename(sourceArtifacts, targetArtifacts);
-					artifactsMoved = true;
-				}
+				if (artifactPathChanged) await this.#relocateArtifactsDirectory(sourceArtifacts, targetArtifacts);
 			} catch (error) {
 				const rollbackErrors: Error[] = [];
-				if (artifactsMoved) {
-					try {
-						await this.rename(targetArtifacts, sourceArtifacts);
-					} catch (rollbackError) {
-						rollbackErrors.push(toError(rollbackError));
-					}
-				}
 				if (sessionMoved) {
 					try {
 						await this.rename(targetPath, sourcePath);
@@ -2206,7 +2240,8 @@ export class MemorySessionStorage implements SessionStorage {
 			if (filePath === sourcePath) {
 				moves.push([filePath, targetPath, entry]);
 			} else if (filePath.startsWith(artifactPrefix)) {
-				moves.push([filePath, `${targetArtifacts}/${filePath.slice(artifactPrefix.length)}`, entry]);
+				const target = `${targetArtifacts}/${filePath.slice(artifactPrefix.length)}`;
+				if (!this.#files.has(target)) moves.push([filePath, target, entry]);
 			}
 		}
 		for (const [source] of moves) this.#files.delete(source);
