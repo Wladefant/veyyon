@@ -909,11 +909,12 @@ function replayToolCall<TApi extends Api>(
 ): ToolCall {
 	let normalizedToolCall: ToolCall =
 		!replay.isSameModel && toolCall.thoughtSignature ? { ...toolCall, thoughtSignature: undefined } : toolCall;
-	const normalizedId = replay.isAnthropicTarget
-		? normalizeAnthropicTargetToolCallId(toolCall.id, replay.model, replay.source, normalizeToolCallId)
-		: !replay.isSameModel && normalizeToolCallId
-			? normalizeToolCallId(toolCall.id, replay.model, replay.source)
-			: toolCall.id;
+	const normalizedId =
+		replay.isAnthropicTarget && (!replay.isSameModel || replay.officialAnthropicTarget)
+			? normalizeAnthropicTargetToolCallId(toolCall.id, replay.model, replay.source, normalizeToolCallId)
+			: !replay.isSameModel && normalizeToolCallId
+				? normalizeToolCallId(toolCall.id, replay.model, replay.source)
+				: toolCall.id;
 	if (normalizedId !== toolCall.id) {
 		toolCallIdMap.set(toolCall.id, normalizedId);
 		normalizedToolCall = { ...normalizedToolCall, id: normalizedId };
