@@ -258,13 +258,8 @@ export const commands: CommandEntry[] = [
 	},
 ];
 
-// Documented-looking plugin-management verbs that are NOT registered top-level
-// commands. Without a guard `resolveCliArgv` rewrites e.g. `veyyon list` to
-// `veyyon launch list`, silently forwarding the bare verb to the model as a prompt
-// instead of managing plugins (#2935; same class as the `install` leak fixed in
-// #1496/#1498). A bare (single-arg) use gets a hint pointing at the real
-// `veyyon plugin <action>` command; multi-word invocations still fall through to
-// `launch`, so genuine prompts that merely begin with one of these words work.
+// Bare plugin verbs and invocations with a plugin ID need a redirect.
+// Prose beginning with the same words still goes to launch.
 const RESERVED_TOP_LEVEL_WORDS = new Map<string, string>([
 	[
 		"extensions",
@@ -280,9 +275,30 @@ const RESERVED_TOP_LEVEL_WORDS = new Map<string, string>([
 	],
 ]);
 
-export function reservedTopLevelWordMessage(first: string | undefined, argc = 1): string | undefined {
-	if (argc !== 1 || !first || first.startsWith("-") || first.startsWith("@")) return undefined;
-	return RESERVED_TOP_LEVEL_WORDS.get(first);
+for (const verb of ["uninstall", "upgrade", "enable", "disable"]) {
+	RESERVED_TOP_LEVEL_WORDS.set(
+		verb,
+		`Use \`veyyon plugin ${verb} <name@marketplace>\` to manage plugins, or \`veyyon launch ${verb}\` to send a prompt.`,
+	);
+}
+
+const PLUGIN_BOOLEAN_FLAGS = new Set(["--json", "--fix", "--force", "--dry-run", "--local"]);
+
+export function reservedTopLevelWordMessage(argv: readonly string[]): string | undefined {
+	const verb = argv[0];
+	const hint = RESERVED_TOP_LEVEL_WORDS.get(verb);
+	if (argv.length === 1) return hint;
+	if (!hint || verb === "list" || verb === "extensions") return undefined;
+	for (let index = 1; index < argv.length; index += 1) {
+		const arg = argv[index];
+		if (arg === "--") break;
+		if (arg.startsWith("-")) {
+			if (!PLUGIN_BOOLEAN_FLAGS.has(arg) && flagConsumesValue(arg, argv[index + 1])) index += 1;
+			continue;
+		}
+		if (/^[^@\s]+@[^@\s]+$/.test(arg)) return hint;
+	}
+	return undefined;
 }
 
 /**
@@ -371,15 +387,15 @@ function solePositional(argv: string[]): string | undefined {
 }
 
 /**
- * Decide what the CLI runner should do with raw argv: reject bare reserved
- * management words, pass help/version through untouched, route a recognized
+ * Decide what the CLI runner should do with raw argv: reject misplaced
+ * plugin commands, pass help/version through untouched, route a recognized
  * subcommand (even behind leading global flags like `--approval-mode=yolo`) to
  * that command with the flags preserved, and forward everything else to
  * `launch` (#2970).
  */
 export function resolveCliArgv(argv: string[]): ResolvedCliArgv {
 	const first = argv[0];
-	const reservedMessage = reservedTopLevelWordMessage(first, argv.length);
+	const reservedMessage = reservedTopLevelWordMessage(argv);
 	if (reservedMessage) return { error: reservedMessage };
 	if (first === "--help" || first === "-h" || first === "--version" || first === "-v" || first === "help") {
 		return { argv };
