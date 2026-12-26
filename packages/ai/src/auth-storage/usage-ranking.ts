@@ -12,7 +12,12 @@ import type { OpenAICodexPlanRequirement } from "./openai-codex-plan";
 import { getOpenAICodexPlanPriority } from "./openai-codex-plan";
 import type { ApiKeyCredential, AuthCredential, OAuthCredential } from "./types";
 import type { UsageReporting } from "./usage-reporting";
-import { getScopedUsageLimits, getUsagePredictionWindow, getUsageResetAtMs, isUsageLimitReached } from "./usage-reports";
+import {
+	getScopedUsageLimits,
+	getUsagePredictionWindow,
+	getUsageResetAtMs,
+	isUsageLimitReached,
+} from "./usage-reports";
 
 const USAGE_RANKING_METRIC_EPSILON = 1e-9;
 /**
@@ -212,7 +217,6 @@ export function isAllowanceSpent(
 	}
 	const isScoped = strategy?.scopeLimits !== undefined;
 	return !isScoped && report.metadata?.limitReached === true;
-
 }
 
 /** What one ranking pass ranks: the provider's credentials, in the order to consider them. */
@@ -327,7 +331,11 @@ export class CredentialRanking {
 				blockedUntil = this.#blockedUntil(request, selection.index);
 			}
 			if (blockedUntil !== undefined) return { selection, usage, usageChecked, blockedUntil };
-			if (!usageChecked && request.sessionPreferredUsage && selection.index === request.sessionPreferredUsage.index) {
+			if (
+				!usageChecked &&
+				request.sessionPreferredUsage &&
+				selection.index === request.sessionPreferredUsage.index
+			) {
 				usage = request.sessionPreferredUsage.usage;
 				usageChecked = true;
 			}
@@ -416,7 +424,6 @@ export class CredentialRanking {
 			const windows = usage ? strategy.findWindowLimits(usage, request.rankingContext) : undefined;
 			const primary = windows?.primary;
 			const secondary = windows?.secondary;
-			const secondaryTarget = secondary ?? primary;
 			const allowanceSpent = isAllowanceSpent(strategy, usage, request.rankingContext, nowMs);
 			ranked.push({
 				selection,
@@ -428,12 +435,8 @@ export class CredentialRanking {
 				usageMeasured: usage !== null,
 				hasPriorityBoost: strategy.hasPriorityBoost?.(primary) ?? false,
 				planPriority: getOpenAICodexPlanPriority(usage, planRequirement),
-				secondaryUsed: normalizeUsageFraction(secondaryTarget),
-				secondaryRequiredDrain: computeWindowRequiredDrain(
-					secondaryTarget,
-					nowMs,
-					strategy.windowDefaults.secondaryMs,
-				),
+				secondaryUsed: normalizeUsageFraction(secondary),
+				secondaryRequiredDrain: computeWindowRequiredDrain(secondary, nowMs, strategy.windowDefaults.secondaryMs),
 				primaryUsed: normalizeUsageFraction(primary),
 				primaryRequiredDrain: computeWindowRequiredDrain(primary, nowMs, strategy.windowDefaults.primaryMs),
 				orderPos,

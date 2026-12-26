@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Account ranking treats a missing secondary usage window as neutral so primary usage counts only once (Refs #107).
 - The OpenAI Chat gateway sends nonempty tool arguments supplied at the end of a call when no argument content was streamed (Refs #107).
 - HTTP 429 and 402 responses no longer trigger context overflow detection from wording such as "Too many tokens per minute" (Refs #107).
 - Export `MAX_TOOL_CALL_ID_LENGTH` and `appendDuplicateSuffix` from `transform-messages` so the agent loop can keep duplicate tool-call IDs within provider limits (Refs #107).
