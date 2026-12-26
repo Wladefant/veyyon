@@ -1,6 +1,6 @@
 {
 	"apps/stats/src/parser.ts": 2,
-	"apps/stats/src/server.ts": 3,
+	"apps/stats/src/server.ts": 2,
 	"kernel/src/loader/plugins/installed-registry.ts": 1,
 	"kernel/src/loader/plugins/marketplace/registry.ts": 1,
 	"kernel/src/session/artifacts.ts": 1,

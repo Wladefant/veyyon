@@ -223,26 +223,42 @@ async function handleRequestDetails(path: string): Promise<Response> {
 	return Response.json(details);
 }
 
-/**
- * Handle static file requests.
- */
-async function handleStatic(requestPath: string): Promise<Response> {
-	const staticDir = await getEmbeddedClientDir();
-	const filePath = requestPath === "/" ? "/index.html" : requestPath;
-	const fullPath = path.join(staticDir, filePath);
+function withinRoot(root: string, candidate: string): boolean {
+	return candidate === root || candidate.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
+}
 
-	const file = Bun.file(fullPath);
-	if (await file.exists()) {
-		return new Response(file);
+async function serveStaticFile(root: string, candidate: string): Promise<Response | undefined> {
+	try {
+		const file = await fs.realpath(candidate);
+		if (!withinRoot(root, file)) return new Response("Forbidden", { status: 403 });
+		if ((await fs.stat(file)).isFile()) return new Response(Bun.file(file));
+		return new Response("Not Found", { status: 404 });
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
 	}
+}
 
-	// SPA fallback
-	const index = Bun.file(path.join(staticDir, "index.html"));
-	if (await index.exists()) {
-		return new Response(index);
+export async function handleStatic(staticDir: string, requestPath: string): Promise<Response> {
+	let decoded: string;
+	try {
+		decoded = decodeURIComponent(requestPath);
+	} catch {
+		return new Response("Bad Request", { status: 400 });
 	}
+	if (decoded.includes("\0")) return new Response("Bad Request", { status: 400 });
 
-	return new Response("Not Found", { status: 404 });
+	const root = await fs.realpath(path.resolve(staticDir));
+	const relativePath = decoded.replaceAll("\\", "/").replace(/^\/+/, "");
+	const candidate = path.resolve(root, relativePath);
+	if (!withinRoot(root, candidate)) return new Response("Forbidden", { status: 403 });
+
+	if (candidate !== root) {
+		const response = await serveStaticFile(root, candidate);
+		if (response) return response;
+	}
+	// The SPA entry point must pass the same checks as a requested asset.
+	return (await serveStaticFile(root, path.join(root, "index.html"))) ?? new Response("Not Found", { status: 404 });
 }
 
 function resolveStatsRoute(pathname: string): ResolvedHttpRoute {
@@ -297,7 +313,7 @@ export async function startServer(
 					if (path.startsWith("/api/")) {
 						response = await handleApi(req);
 					} else {
-						response = await handleStatic(path);
+						response = await handleStatic(await getEmbeddedClientDir(), path);
 					}
 
 					// Add CORS headers to all responses
