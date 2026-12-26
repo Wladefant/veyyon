@@ -32,6 +32,7 @@ import base64
 import builtins
 import codecs
 import concurrent.futures
+import contextlib
 import contextvars
 import inspect
 import io
@@ -291,7 +292,9 @@ class _RunnerState:
     def __init__(self) -> None:
         self.execution_count: int = 0
         self.cell_serial = 0
-        self.cell_files: set[str] = set()
+        self.cell_files: dict[str, int] = {}
+        self.active_cells: set[str] = set()
+        self.cell_bytes = 0
         self.cancel_requested: bool = False
         # User globals — kept across requests when running in session mode.
         self.user_ns: dict[str, Any] = {
@@ -826,10 +829,7 @@ def _magic_whos(_args: str) -> list[tuple[str, str]]:
 
 @line_magic("reset")
 def _magic_reset(_args: str) -> None:
-    for filename in _STATE.cell_files:
-        linecache.cache.pop(filename, None)
-        sys.modules.pop(filename, None)
-    _STATE.cell_files.clear()
+    _trim_cell_sources(reset=True)
     _STATE.user_ns.clear()
     _STATE.user_ns.update(
         {"__name__": "__main__", "__doc__": None, "__builtins__": builtins}
@@ -1205,19 +1205,10 @@ def _compile_source(source: str) -> tuple[Any, Any | None, bool]:
     # even after reset, since an earlier coroutine may still be running.
     _STATE.cell_serial += 1
     filename = f"<cell-{_STATE.cell_serial}>"
-    _STATE.cell_files.add(filename)
-    lines = source.splitlines(keepends=True)
-    if not lines[-1].endswith("\n"):
-        lines[-1] += "\n"
-    linecache.cache[filename] = (len(source), None, lines, filename)
-
     # inspect finds classes through their module's __file__, not co_filename.
     # Give only class bodies a cell module, leaving the shared __main__ intact.
     classes = [node for node in ast.walk(module) if isinstance(node, ast.ClassDef)] if "class" in source else []
     if classes:
-        cell = _CellModule(filename)
-        cell.__file__ = filename
-        sys.modules[filename] = cell
         for node in classes:
             assignment = ast.Assign(
                 targets=[ast.Name(id="__module__", ctx=ast.Store())],
@@ -1234,9 +1225,58 @@ def _compile_source(source: str) -> tuple[Any, Any | None, bool]:
         ast.copy_location(expr_module, last)
         body_code = compile(body_module, filename, "exec", flags=_TLA_FLAG)
         expr_code = compile(expr_module, filename, "eval", flags=_TLA_FLAG)
-        return body_code, expr_code, True
+    else:
+        body_code = compile(module, filename, "exec", flags=_TLA_FLAG)
+        expr_code = None
 
-    return compile(module, filename, "exec", flags=_TLA_FLAG), None, False
+    # Publish only after both compilation steps have succeeded.
+    size = len(source.encode("utf-8"))
+    lines = source.splitlines(keepends=True)
+    if not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    linecache.cache[filename] = (len(source), None, lines, filename)
+
+    if classes:
+        cell = _CellModule(filename)
+        cell.__file__ = filename
+        sys.modules[filename] = cell
+    _STATE.cell_files[filename] = size
+    _STATE.cell_bytes += size
+    return body_code, expr_code, expr_code is not None
+
+
+_MAX_CELL_FILES = 256
+_MAX_CELL_BYTES = 4 * 1024 * 1024
+
+
+def _cell_sources_within_budget() -> bool:
+    return len(_STATE.cell_files) <= _MAX_CELL_FILES and _STATE.cell_bytes <= _MAX_CELL_BYTES
+
+
+def _trim_cell_sources(*, reset: bool = False) -> None:
+    # Dict order is compilation order. Nested magics and concurrent awaits
+    # can pin several cells at once, so retry on every execution exit.
+    if not reset and _cell_sources_within_budget():
+        return
+    for filename in tuple(_STATE.cell_files):
+        if filename in _STATE.active_cells:
+            continue
+        _STATE.cell_bytes -= _STATE.cell_files.pop(filename)
+        linecache.cache.pop(filename, None)
+        sys.modules.pop(filename, None)
+        if not reset and _cell_sources_within_budget():
+            break
+
+
+@contextlib.contextmanager
+def _active_cell(filename: str):
+    _STATE.active_cells.add(filename)
+    try:
+        _trim_cell_sources()
+        yield
+    finally:
+        _STATE.active_cells.remove(filename)
+        _trim_cell_sources()
 
 
 def _exec_source(source: str, ns: dict) -> None:
@@ -1244,11 +1284,12 @@ def _exec_source(source: str, ns: dict) -> None:
     body_code, expr_code, has_expr = _compile_source(source)
     if body_code is None:
         return
-    _run_compiled_sync(body_code, ns, want_value=False)
-    if has_expr and expr_code is not None:
-        value = _run_compiled_sync(expr_code, ns, want_value=True)
-        if value is not None:
-            __veyyon_display(value, kind="result")
+    with _active_cell(body_code.co_filename):
+        _run_compiled_sync(body_code, ns, want_value=False)
+        if has_expr and expr_code is not None:
+            value = _run_compiled_sync(expr_code, ns, want_value=True)
+            if value is not None:
+                __veyyon_display(value, kind="result")
 
 
 async def _exec_source_async(source: str, ns: dict) -> None:
@@ -1259,11 +1300,12 @@ async def _exec_source_async(source: str, ns: dict) -> None:
     body_code, expr_code, has_expr = _compile_source(source)
     if body_code is None:
         return
-    await _run_compiled_async(body_code, ns, want_value=False)
-    if has_expr and expr_code is not None:
-        value = await _run_compiled_async(expr_code, ns, want_value=True)
-        if value is not None:
-            __veyyon_display(value, kind="result")
+    with _active_cell(body_code.co_filename):
+        await _run_compiled_async(body_code, ns, want_value=False)
+        if has_expr and expr_code is not None:
+            value = await _run_compiled_async(expr_code, ns, want_value=True)
+            if value is not None:
+                __veyyon_display(value, kind="result")
 
 
 # ---------------------------------------------------------------------------
@@ -1466,18 +1508,24 @@ def _emit_error(rid: str, exc: BaseException) -> None:
     pending = [error]
     while pending:
         current = pending.pop()
+        filename = getattr(current, "filename", None)
+        if isinstance(filename, str) and filename.startswith("<cell-"):
+            current.filename = "<cell>"
         for frame in current.stack:
             if frame.filename.startswith("<cell-"):
                 frame.filename = "<cell>"
         pending.extend(e for e in (current.__cause__, current.__context__) if e)
         pending.extend(getattr(current, "exceptions", None) or ())
     text = "".join(error.format())
+    value = str(exc)
+    if isinstance(exc, SyntaxError) and isinstance(exc.filename, str) and exc.filename.startswith("<cell-"):
+        value = value.replace(exc.filename, "<cell>")
     _emit(
         {
             "type": "error",
             "id": rid,
             "ename": type(exc).__name__,
-            "evalue": str(exc),
+            "evalue": value,
             "traceback": text.rstrip("\n").split("\n"),
         }
     )
