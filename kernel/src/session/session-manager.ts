@@ -466,6 +466,7 @@ interface ForeignLineRefreshResult {
 }
 
 interface DiskQueueOptions {
+	stagingSignal?: AbortSignal;
 	ignorePriorError?: boolean;
 	ignoreEpoch?: boolean;
 	epoch?: number;
@@ -839,6 +840,9 @@ export class SessionManager {
 			});
 
 		const reported = scheduled.catch(err => {
+			// A discarded stage left the old journal intact. Do not latch a
+			// persistence failure or force the next append to rewrite the file.
+			if (options.stagingSignal?.aborted && err === options.stagingSignal.reason) throw err;
 			throw this.#noteDiskFailure(err);
 		});
 		// `reported` is returned and carries the failure (and `#noteDiskFailure` records it); the tail only
@@ -1061,10 +1065,12 @@ export class SessionManager {
 		epoch: number,
 		updatedFrom: number,
 		refresh: ForeignLineRefreshResult,
+		stagingSignal?: AbortSignal,
 		canPublishSource?: (sourcePath?: string) => boolean,
 	): Promise<number> {
 		this.#assertCanPublishReceiptLines();
 		const options: WriteTextAtomicOptions = {
+			stagingSignal,
 			commitGuard: (sourcePath?: string) => this.#diskEpoch === epoch && (canPublishSource?.(sourcePath) ?? true),
 			sourceSnapshot: refresh.sourceSnapshot,
 			expectedDiskSize: refresh.expectedDiskSize,
@@ -1702,7 +1708,7 @@ export class SessionManager {
 	 * a superseding synchronous rewrite from being overwritten by the stale body
 	 * serialized before it ran.
 	 */
-	async #rewriteAtomically(updatedFrom: number | "if-needed" = 0): Promise<void> {
+	async #rewriteAtomically(updatedFrom: number | "if-needed" = 0, stagingSignal?: AbortSignal): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
 		if (updatedFrom !== "if-needed") {
 			this.#firstUpdatedEntry = Math.min(this.#firstUpdatedEntry, updatedFrom);
@@ -1710,7 +1716,7 @@ export class SessionManager {
 
 		const startEpoch = this.#diskEpoch;
 		// A full publish can heal a fault that latches while it waits on the chain.
-		const options = { epoch: startEpoch, ignorePriorError: true };
+		const options = { epoch: startEpoch, ignorePriorError: true, stagingSignal };
 		this.#queuedAtomicRewrite = options;
 		await this.#scheduleDiskWork(async () => {
 			if (this.#queuedAtomicRewrite === options) this.#queuedAtomicRewrite = undefined;
@@ -1719,7 +1725,7 @@ export class SessionManager {
 				if (this.#fileIsCurrent && !this.#rewriteRequired) return;
 				this.#firstUpdatedEntry = 0;
 			}
-			if (await this.#runFencedAtomicRewrite(startEpoch)) {
+			if (await this.#runFencedAtomicRewrite(startEpoch, stagingSignal)) {
 				// Same as the synchronous publish: the episode ends when the file is whole.
 				this.#clearDiskError();
 				this.#materializeBreadcrumb();
@@ -1757,7 +1763,7 @@ export class SessionManager {
 	 * Returns `false` when a superseding synchronous rewrite took over the disk epoch.
 	 * Callers then skip their post-publish state updates.
 	 */
-	async #runFencedAtomicRewrite(epoch: number): Promise<boolean> {
+	async #runFencedAtomicRewrite(epoch: number, stagingSignal?: AbortSignal): Promise<boolean> {
 		const sessionFile = this.#sessionFile;
 		if (!sessionFile) return false;
 		this.#atomicRewriteFenceEpoch = epoch;
@@ -1765,6 +1771,7 @@ export class SessionManager {
 		const runRewrite = async (): Promise<boolean> => {
 			try {
 				do {
+					stagingSignal?.throwIfAborted();
 					this.#atomicRewriteDirty = false;
 					if (this.#writer) await this.#closeWriterHandle();
 					if (!this.#sessionFile || this.#sessionFile !== sessionFile) return false;
@@ -1812,6 +1819,7 @@ export class SessionManager {
 							epoch,
 							updatedFrom,
 							refresh,
+							stagingSignal,
 							repairingFailedFork
 								? (sourcePath?: string) => {
 										const unchanged = sourceUnchanged(sourcePath);
@@ -1825,6 +1833,9 @@ export class SessionManager {
 						if (foreignChangeRejected)
 							throw new Error("Original journal changed before failed-fork repair publication");
 						if (this.#diskEpoch !== epoch) return false;
+						// The first publish commits the caller's edits. Any remaining
+						// passes must finish the appends absorbed under this fence.
+						stagingSignal = undefined;
 						this.#notePublishedFile();
 						this.#rebaseColdPayloads(coldIdentity, shift);
 						published = true;
@@ -4743,9 +4754,9 @@ export class SessionManager {
 	 * instead of serialized again, which on a long session is most of the file.
 	 * Omit it when the changed set is not known: every line is written.
 	 */
-	async rewriteEntries(updated?: Iterable<SessionEntry>): Promise<void> {
+	async rewriteEntries(updated?: Iterable<SessionEntry>, stagingSignal?: AbortSignal): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
-		await this.#rewriteAtomically(updated === undefined ? 0 : this.#earliestIndexOf(updated));
+		await this.#rewriteAtomically(updated === undefined ? 0 : this.#earliestIndexOf(updated), stagingSignal);
 	}
 
 	/**

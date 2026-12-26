@@ -378,13 +378,14 @@ export async function startTerminalControl(mode: InteractiveMode): Promise<Termi
 				options?.telegramTrace ? { telegramTrace: options.telegramTrace } : undefined,
 			);
 			if (answer !== undefined) return answer;
-			if (mode.session.isStreaming) {
+			// Standalone compaction has no input callback to consume an idle submission.
+			if (mode.session.isStreaming || (mode.session.isCompacting && !/^[!/]/.test(text.trimStart()))) {
 				if (behavior === "followUp") {
 					await mode.session.followUp(text, undefined, options);
 					return "queued";
 				}
 				await mode.session.steer(text, options);
-				return "steered";
+				return mode.session.isCompacting ? "queued" : "steered";
 			}
 			const submit = mode.onInputCallback;
 			if (!submit) throw new TerminalNotReadyError("Terminal is not ready for input; delivery not accepted");
@@ -394,6 +395,10 @@ export async function startTerminalControl(mode: InteractiveMode): Promise<Termi
 			return "started";
 		},
 		async abort() {
+			if (!mode.session.isStreaming && mode.session.isCompacting) {
+				mode.session.abortCompaction();
+				return true;
+			}
 			if (!mode.session.isStreaming) return false;
 			await mode.session.abort();
 			return true;

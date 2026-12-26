@@ -65,6 +65,12 @@ stable delivery tag in its session journal before acknowledging them. Acceptance
 does not mean a turn took the input. A matching user entry confirms admission;
 the Telegram trace separately records the provider call.
 
+During standalone compaction the terminal queues steering until the session
+can start a turn again. An IPC abort can cancel compaction even when no
+response is streaming. A cancelled tail rewrite discards its staged file and
+releases the journal lock before the queue resumes. Once publication has
+started, the writer finishes the commit before the session resumes.
+
 On reopen, the terminal queues the unresolved records in journal order under
 the original owner. It skips inputs with a matching user entry or a recorded
 withdrawal. Taking a delivery back into the editor withdraws the original

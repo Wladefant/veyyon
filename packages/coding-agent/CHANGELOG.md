@@ -20,6 +20,7 @@
 - Give delegated tasks GitHub App commands that return comment IDs, review states and matching PRs without printing response bodies ([Refs #1082](https://github.com/Wladefant/veyyon/issues/1082)).
 - Acknowledge cancellation for stall-aborted child lanes once abort cleanup settles (or before session activation) so `successorOf` receives a valid v3 checkpoint while still failing closed when abort cleanup remains unsettled ([Refs #1329](https://github.com/Wladefant/veyyon/issues/1329)).
 - Bash keeps the configured first lines of minimized output when appending the raw output link ([Refs #1035](https://github.com/Wladefant/veyyon/issues/1035)).
+- Allow terminal abort during standalone compaction, cancel staged journal rewrites before publication and resume queued Telegram steering ([Refs #1225](https://github.com/Wladefant/veyyon/issues/1225)).
 - MCP discovery ignores non-object user `mcp.json` files and non-string server toggle entries while preserving servers from other sources ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Retry fallback skips candidates that keep the failing model, upstream route and effective thinking level unchanged ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Preserve distinct terminal errors that occur in the same millisecond ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).

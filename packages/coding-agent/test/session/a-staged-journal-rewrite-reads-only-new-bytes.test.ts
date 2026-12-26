@@ -168,6 +168,28 @@ class LateAppendOnWriteTextAtomicStorage extends FileSessionStorage {
 }
 
 describe("staged journal rewrite reads only new bytes", () => {
+	it.each(["whole", "tail"])("discards a cancelled %s stage and releases its lock", async kind => {
+		const dir = temp("staged-cancel-");
+		const journal = path.join(dir, "session.jsonl");
+		const storage = new FileSessionStorage();
+		const original = '{"type":"session","id":"original"}\n';
+		await fsp.writeFile(journal, original);
+		const controller = new AbortController();
+		const options = { stagingSignal: controller.signal };
+		function* body() {
+			yield '{"type":"custom","id":"staged"}\n';
+			expect(fs.existsSync(`${journal}.lock`)).toBe(true);
+			controller.abort();
+		}
+		const write =
+			kind === "whole"
+				? storage.writeTextAtomic(journal, body, options)
+				: storage.rewriteTailAtomic(journal, 0, original.length, "", body, options);
+		await expect(write).rejects.toMatchObject({ name: "AbortError" });
+		expect(await fsp.readFile(journal, "utf8")).toBe(original);
+		expect(await fsp.readdir(dir)).toEqual(["session.jsonl"]);
+	});
+
 	it("writeTextAtomic on an unchanged .jsonl journal publishes without reading the journal or staged temp file", async () => {
 		const dir = temp("staged-write-clean-");
 		const journal = path.join(dir, "session.jsonl");

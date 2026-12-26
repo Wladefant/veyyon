@@ -8,10 +8,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentTool } from "@veyyon/agent-core";
 import { Agent } from "@veyyon/agent-core";
+import { CompactionCancelledError } from "@veyyon/agent-core/compaction";
 import { AuthStorage } from "@veyyon/ai/auth-storage";
 import { createMockModel } from "@veyyon/ai/providers/mock";
 import { HistoryStorage } from "@veyyon/kernel/session/history-storage";
+import { STREAM_LOAD_THRESHOLD_BYTES } from "@veyyon/kernel/session/session-loader";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
+import { FileSessionStorage } from "@veyyon/kernel/session/session-storage";
 import * as utils from "@veyyon/utils";
 import { type as arkType } from "arktype";
 import { ModelRegistry } from "../src/config/model-registry";
@@ -23,7 +26,9 @@ import { InteractiveMode } from "../src/modes/terminal/interactive-mode";
 import type { SubmittedUserInput } from "../src/modes/terminal/types";
 import { AgentSession } from "../src/session/agent-session";
 import { OperatorAnswerInbox } from "../src/session/operator-answer-inbox";
+import { CompactionSummarizer } from "../src/session/runtime/compaction-summarizer";
 import { initTheme } from "../src/theme/theme";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
 
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -147,6 +152,134 @@ async function journalUserMessages(store: SessionManager) {
 }
 
 describe("telegram delivery tracing end-to-end", () => {
+	it("cancels a locked large journal rewrite over IPC before draining Telegram steering", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "steer-compact-"));
+		cleanup.push(() => fs.rm(root, { recursive: true, force: true }));
+		spyOn(utils, "getConfigRootDir").mockReturnValue(root);
+		const auth = await AuthStorage.create(path.join(root, "auth.db"));
+		cleanup.push(() => auth.close());
+		const provider = createMockModel({ responses: [{ content: ["received"], stopReason: "stop" }] });
+		auth.setRuntimeApiKey(provider.provider, crypto.randomUUID());
+		const storage = new FileSessionStorage();
+		const store = SessionManager.create(root, root, storage);
+		// Cross the large-journal threshold without sending the padding to the model.
+		store.appendCustomEntry("padding", "x".repeat(STREAM_LOAD_THRESHOLD_BYTES));
+		store.appendMessage({ role: "user", content: "previous question", timestamp: Date.now() });
+		store.appendMessage(createAssistantMessage("previous answer"));
+		store.appendMessage({ role: "user", content: "read the file", timestamp: Date.now() });
+		store.appendMessage({
+			...createAssistantMessage(""),
+			content: [{ type: "toolCall", id: "read-1", name: "read", arguments: { path: "large.txt" } }],
+			stopReason: "toolUse",
+		});
+		const original = "large output".repeat(4_000);
+		store.appendMessage({
+			role: "toolResult",
+			toolCallId: "read-1",
+			toolName: "read",
+			content: [{ type: "text", text: original }],
+			isError: false,
+			timestamp: Date.now(),
+		});
+		await store.rewriteEntries();
+		const file = store.getSessionFile()!;
+		expect((await fs.stat(file)).size).toBeGreaterThan(STREAM_LOAD_THRESHOLD_BYTES);
+		const agent = new Agent({
+			initialState: {
+				model: provider,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: store.buildSessionContext().messages,
+			},
+			streamFn: provider.stream,
+		});
+		const session = new AgentSession({
+			agent,
+			sessionManager: store,
+			settings: Settings.isolated({
+				"compaction.enabled": false,
+				"compaction.keepRecentTokens": 200,
+				"retry.enabled": false,
+				"todo.enabled": false,
+			}),
+			modelRegistry: new ModelRegistry(auth, path.join(root, "models.yml")),
+		});
+		cleanup.push(() => session.dispose());
+		const mode = await createInteractiveMode(session, root);
+		cleanup.push(await startTerminalControl(mode));
+		const client = connect(await readOwner(root));
+		const summarizing = Promise.withResolvers<void>();
+		const finishSummary = Promise.withResolvers<void>();
+		const locked = Promise.withResolvers<void>();
+		const resumeWrite = Promise.withResolvers<void>();
+		spyOn(CompactionSummarizer.prototype, "summarizeManual").mockImplementation(async preparation => {
+			summarizing.resolve();
+			await finishSummary.promise;
+			return { summary: "cancelled summary", firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: 100 };
+		});
+		const compacting = session.compact();
+		const unexpectedEnd = compacting.then(() => {
+			throw new Error("Compaction finished before the locked rewrite was cancelled");
+		});
+		try {
+			await Promise.race([summarizing.promise, unexpectedEnd]);
+			const messageId = `telegram-${"a".repeat(64)}`;
+			const text = `change direction\n[telegram-delivery id=${messageId}]`;
+			client.send({
+				id: "steer",
+				op: "deliver",
+				mode: "steer",
+				text,
+				messageId,
+				ack: true,
+				telegramTrace: {
+					updateId: 9001,
+					messageId: 42,
+					chatId: "-1001999888",
+					topicId: 10,
+					sourceTimestampMs: 1700000010000,
+				},
+			});
+			expect(await client.next(frame => frame.id === "steer")).toMatchObject({
+				ok: true,
+				result: { accepted: true },
+			});
+			await client.next(frame => client.isDeliveryEvent(frame, messageId));
+			expect(session.getQueuedMessages().steering).toEqual([text]);
+			const before = await fs.readFile(file);
+			// Pause inside the real journal lock before the tail is published.
+			const rewrite = storage.rewriteTailAtomic.bind(storage);
+			spyOn(storage, "rewriteTailAtomic").mockImplementationOnce(async (...args) => {
+				locked.resolve();
+				await resumeWrite.promise;
+				await rewrite(...args);
+			});
+			finishSummary.resolve();
+			await Promise.race([locked.promise, unexpectedEnd]);
+			expect((await fs.stat(`${file}.lock`)).isDirectory()).toBe(true);
+			client.send({ id: "stop", op: "abort" });
+			expect(await client.next(frame => frame.id === "stop")).toMatchObject({ ok: true, result: true });
+			expect(session.isCompacting).toBe(true);
+			expect(provider.calls).toHaveLength(0);
+			resumeWrite.resolve();
+			await expect(compacting).rejects.toBeInstanceOf(CompactionCancelledError);
+			expect(session.isCompacting).toBe(false);
+			await session.waitForIdle();
+			await store.sync();
+			expect(await fs.stat(`${file}.lock`).catch((error: NodeJS.ErrnoException) => error.code)).toBe("ENOENT");
+			expect((await fs.readFile(file)).subarray(0, before.length).equals(before)).toBe(true);
+			expect(store.getBranch().some(entry => entry.type === "compaction")).toBe(false);
+			expect(provider.calls).toHaveLength(1);
+			expect(JSON.stringify(provider.calls[0]!.context.messages)).toContain(messageId);
+			expect(session.getQueuedMessages().steering).toEqual([]);
+		} finally {
+			session.abortCompaction();
+			finishSummary.resolve();
+			resumeWrite.resolve();
+			await compacting.catch(() => {});
+		}
+	}, 15_000);
+
 	it("traces all 5 delivery stages with fake provider and no prompt text leaked", async () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "trace-test-root-"));
 		cleanup.push(async () => {

@@ -287,6 +287,8 @@ export class SessionWriteConflictError extends Error {
  * MUST NOT yield between checking the guards and publishing the write.
  */
 export interface WriteTextAtomicOptions {
+	/** Cancel file staging up to the first successful rename. Never abandon publication in progress. */
+	stagingSignal?: AbortSignal;
 	/** The EPERM move-aside path, when a backend has renamed the original there. */
 	commitGuard?: (sourcePath?: string) => boolean;
 	/** Replay growth beyond this snapshot. `null` means the refresh saw no journal. */
@@ -363,10 +365,11 @@ function writeChunksSync(fpath: string, body: SessionFileBody): void {
  * one 253MiB body used to stall the loop for 554ms in a single stretch. The
  * file is flushed before it closes, see {@link flushStaged}.
  */
-async function writeChunks(fpath: string, body: SessionFileBody): Promise<void> {
+async function writeChunks(fpath: string, body: SessionFileBody, signal?: AbortSignal): Promise<void> {
 	const handle = await fs.promises.open(fpath, "w");
 	try {
 		for (const chunk of sessionBodyChunks(body)) {
+			signal?.throwIfAborted();
 			if (chunk.length === 0) continue;
 			// Stage all UTF-8 bytes: a fulfilled write can still be short.
 			const bytes = Buffer.from(chunk, "utf8");
@@ -379,6 +382,7 @@ async function writeChunks(fpath: string, body: SessionFileBody): Promise<void> 
 				offset += bytesWritten;
 			}
 		}
+		signal?.throwIfAborted();
 		await flushStaged(handle);
 	} finally {
 		await handle.close();
@@ -428,6 +432,7 @@ async function copyRange(
 	to: number,
 	at: number,
 	expectedDiskSize?: number | null,
+	signal?: AbortSignal,
 ): Promise<void> {
 	let input: fs.promises.FileHandle;
 	try {
@@ -448,6 +453,7 @@ async function copyRange(
 		}
 		const buffer = Buffer.allocUnsafe(Math.min(COPY_CHUNK_BYTES, to - from));
 		for (let position = from; position < to; ) {
+			signal?.throwIfAborted();
 			const { bytesRead } = await input.read(buffer, 0, Math.min(buffer.length, to - position), position);
 			if (bytesRead === 0) {
 				if (expectedDiskSize !== undefined) {
@@ -1312,7 +1318,7 @@ export class FileSessionStorage implements SessionStorage {
 					options?.sourceSnapshot,
 					options?.expectedDiskSize,
 				);
-				await writeChunks(tempPath, body);
+				await writeChunks(tempPath, body, options?.stagingSignal);
 			} catch (err) {
 				discardTemp(tempPath, fpath);
 				throw toError(err);
@@ -1356,7 +1362,11 @@ export class FileSessionStorage implements SessionStorage {
 				if (strictExpectedDiskSize !== undefined && (!options?.commitGuard || options.commitGuard())) {
 					this.#assertExpectedDiskSize(fpath, strictExpectedDiskSize);
 				}
-				const inPlace = headLength === headBytes;
+				const signal = options?.stagingSignal;
+				signal?.throwIfAborted();
+				// On Windows a full copyFile cannot observe cancellation. Keep
+				// the reflink fast path elsewhere and copy cancellable ranges here.
+				const inPlace = headLength === headBytes && !(signal && process.platform === "win32");
 				if (inPlace) {
 					try {
 						await fs.promises.copyFile(fpath, tempPath, fs.constants.COPYFILE_FICLONE);
@@ -1379,13 +1389,16 @@ export class FileSessionStorage implements SessionStorage {
 						}
 						await handle.truncate(keepBytes);
 					} else {
-						await copyRange(fpath, handle, headBytes, keepBytes, headLength, options?.expectedDiskSize);
+						await copyRange(fpath, handle, headBytes, keepBytes, headLength, options?.expectedDiskSize, signal);
 					}
+					signal?.throwIfAborted();
 					await writeTextAt(handle, tempPath, head, 0);
 					let position = keepBytes - headBytes + headLength;
 					for (const chunk of sessionBodyChunks(tail)) {
+						signal?.throwIfAborted();
 						position += await writeTextAt(handle, tempPath, chunk, position);
 					}
+					signal?.throwIfAborted();
 					await flushStaged(handle);
 				} finally {
 					await handle.close();
@@ -1450,6 +1463,7 @@ export class FileSessionStorage implements SessionStorage {
 		try {
 			try {
 				published = await retryWindowsRename(() => {
+					options?.stagingSignal?.throwIfAborted();
 					// Never yield between checking the guard and renaming.
 					if (guard && !guard()) return false;
 					if (strictExpectedDiskSize !== undefined) {
@@ -1460,6 +1474,7 @@ export class FileSessionStorage implements SessionStorage {
 				});
 			} catch (error) {
 				if (!hasFsCode(error, "EPERM")) throw toError(error);
+				options?.stagingSignal?.throwIfAborted();
 				published =
 					(!guard || guard()) &&
 					this.#withStagedPublishScope(publishScope, () =>

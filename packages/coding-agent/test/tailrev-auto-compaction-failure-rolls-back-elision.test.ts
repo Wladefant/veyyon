@@ -125,6 +125,34 @@ describe("a failed auto-compaction must roll its tail elisions back", () => {
 		expect(sessionManager.getBranch().filter(e => e.type === "compaction")).toHaveLength(0);
 	}
 
+	it("expires a stalled tail archive without publishing its late result", async () => {
+		const entered = Promise.withResolvers<void>();
+		const archive = Promise.withResolvers<string>();
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary: "Summary awaiting the tail archive",
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: preparation.tokensBefore,
+		}));
+		vi.spyOn(sessionManager, "saveArtifact").mockImplementation(async () => {
+			entered.resolve();
+			return archive.promise;
+		});
+		vi.useFakeTimers();
+		try {
+			const pass = session.runIdleCompaction();
+			await entered.promise;
+			vi.advanceTimersByTime(8 * 60_000);
+			await pass;
+			expect(session.isCompacting).toBe(false);
+			archive.resolve("late-artifact");
+			await sessionManager.flush();
+			expectBranchIntact();
+		} finally {
+			vi.useRealTimers();
+			archive.resolve("late-artifact");
+		}
+	});
+
 	it("restores the branch byte-identically when every summarizer candidate fails", async () => {
 		const before = JSON.stringify(sessionManager.getBranch());
 		const compactSpy = vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error("summarizer down"));
