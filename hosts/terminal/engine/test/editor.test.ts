@@ -212,7 +212,40 @@ describe("Editor component", () => {
 			expect(editor.getText()).toBe("prompt 5");
 		});
 
-		it("anchors history entry at top when navigating with Up", () => {
+		it("recalls a single visual row at the end with both Up and Down", () => {
+			const editor = new Editor(defaultEditorTheme);
+			const text = "latest prompt";
+			editor.render(80);
+			editor.addToHistory("older");
+			editor.addToHistory(text);
+
+			editor.handleInput("\x1b[A");
+			expect(editor.getText()).toBe(text);
+			expect(editor.getCursor()).toEqual({ line: 0, col: text.length });
+
+			editor.handleInput("\x1b[A");
+			expect(editor.getText()).toBe("older");
+			editor.handleInput("\x1b[B");
+			expect(editor.getText()).toBe(text);
+			expect(editor.getCursor()).toEqual({ line: 0, col: text.length });
+		});
+
+		it("recalls a wrapped prompt at the top so another Up reaches the older entry", () => {
+			const editor = new Editor(defaultEditorTheme);
+			const text = "a prompt that wraps across rows";
+			editor.render(20);
+			editor.addToHistory("older");
+			editor.addToHistory(text);
+
+			editor.handleInput("\x1b[A");
+			expect(editor.getText()).toBe(text);
+			expect(editor.getCursor()).toEqual({ line: 0, col: 0 });
+
+			editor.handleInput("\x1b[A");
+			expect(editor.getText()).toBe("older");
+		});
+
+		it("anchors a multiline history entry at the top when navigating with Up", () => {
 			const editor = new Editor(defaultEditorTheme);
 
 			editor.addToHistory("line1\nline2\nline3");
@@ -222,15 +255,15 @@ describe("Editor component", () => {
 			expect(editor.getCursor()).toEqual({ line: 0, col: 0 });
 		});
 
-		it("anchors history entry at bottom when navigating with Down", () => {
+		it("anchors a multiline history entry at the bottom when navigating with Down", () => {
 			const editor = new Editor(defaultEditorTheme);
 
 			editor.addToHistory("older");
 			editor.addToHistory("line1\nline2\nline3");
 
 			editor.handleInput("\x1b[A"); // latest, anchored at top
-			editor.handleInput("\x1b[A"); // older, anchored at top
-			expect(editor.getCursor()).toEqual({ line: 0, col: 0 });
+			editor.handleInput("\x1b[A");
+			expect(editor.getCursor()).toEqual({ line: 0, col: "older".length });
 
 			editor.handleInput("\x1b[B"); // newer, anchored at bottom
 			expect(editor.getText()).toBe("line1\nline2\nline3");
