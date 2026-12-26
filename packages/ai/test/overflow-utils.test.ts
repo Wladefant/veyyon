@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { AssistantMessage } from "@veyyon/ai";
-import { isContextOverflow } from "@veyyon/ai/error";
+import { create, Flag, isContextOverflow } from "@veyyon/ai/error";
 import { emptyUsage } from "@veyyon/catalog/models";
 
 function createErrorMessage(errorMessage: string): AssistantMessage {
@@ -16,6 +16,30 @@ function createErrorMessage(errorMessage: string): AssistantMessage {
 		timestamp: Date.now(),
 	};
 }
+
+describe("isContextOverflow with a context window", () => {
+	const errorMessage = "model_context_window_exceeded";
+
+	it("recognizes overflow wording without usage", () => {
+		expect(isContextOverflow({ stopReason: "error", errorMessage }, 100)).toBe(true);
+	});
+
+	it("recognizes an overflow flag without usage or wording", () => {
+		expect(isContextOverflow({ stopReason: "error", errorId: create(Flag.ContextOverflow) }, 100)).toBe(true);
+	});
+
+	for (const errorStatus of [429, 402]) {
+		it(`ignores overflow wording for HTTP ${errorStatus} without usage`, () => {
+			expect(isContextOverflow({ stopReason: "error", errorMessage, errorStatus }, 100)).toBe(false);
+		});
+	}
+
+	it("counts both cache reads and writes toward the input limit", () => {
+		const usage = { input: 80, cacheRead: 15, cacheWrite: 6 };
+		expect(isContextOverflow({ stopReason: "stop", usage }, 100)).toBe(true);
+		expect(isContextOverflow({ stopReason: "stop", usage }, 101)).toBe(false);
+	});
+});
 
 describe("isContextOverflow - model_context_window_exceeded", () => {
 	it("detects model_context_window_exceeded in finish_reason error message", () => {
