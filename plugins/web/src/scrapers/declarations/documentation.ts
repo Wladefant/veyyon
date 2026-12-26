@@ -587,8 +587,20 @@ function readTheDocsMainContent(root: ReadTheDocsDocument, notes: string[]): Rea
 	return main;
 }
 
+function decodeReadTheDocsSegment(segment: string): string | null {
+	try {
+		return decodeURIComponent(segment);
+	} catch {
+		return null;
+	}
+}
+
 /** Only a page edit or source link can substitute a repository file for the rendered documentation. */
-function readTheDocsSourceUrl(root: ReadTheDocsDocument): string | null {
+function readTheDocsSourceUrl(root: ReadTheDocsDocument, pageUrl: string): string | null {
+	const slug = URL.parse(pageUrl)?.pathname.match(/^\/[a-z]{2,3}(?:[-_][a-z0-9]+)*\/([^/]+)\//i)?.[1];
+	const version = slug && decodeReadTheDocsSegment(slug);
+	if (!version) return null;
+
 	for (const link of root.querySelectorAll("a[href]")) {
 		const label = collapseWhitespace(link.textContent);
 		if (!/^(?:edit on github|edit on gitlab|edit this page|view page source)$/i.test(label)) continue;
@@ -604,9 +616,13 @@ function readTheDocsSourceUrl(root: ReadTheDocsDocument): string | null {
 		if (url.host !== "github.com" && url.host !== "gitlab.com") continue;
 		const fileRoute =
 			url.host === "github.com"
-				? /^(\/[^/]+\/[^/]+)\/(?:blob|edit)\/(?=[^/]+\/[^/])/
-				: /^(\/[^/]+\/[^/]+(?:\/[^/]+)*?)\/(?:blob|edit)\/(?=[^/]+\/[^/])/;
-		if (!fileRoute.test(url.pathname)) continue;
+				? /^(\/[^/]+\/[^/]+)\/(?:blob|edit)\/(?=([^/]+)\/[^/])/
+				: /^(\/[^/]+\/[^/]+(?:\/[^/]+)*?)\/(?:blob|edit)\/(?=([^/]+)\/[^/])/;
+		const encodedRef = fileRoute.exec(url.pathname)?.[2];
+		if (!encodedRef) continue;
+		const ref = decodeReadTheDocsSegment(encodedRef);
+		// Only latest can follow the conventional default branches. Stable may trail them.
+		if (ref !== version && !(version === "latest" && (ref === "main" || ref === "master"))) continue;
 		url.pathname = url.pathname.replace(fileRoute, "$1/raw/");
 		return url.href;
 	}
@@ -648,7 +664,7 @@ export const readthedocsDeclaration: DocDeclaration = {
 
 		const root: ReadTheDocsDocument = parseHTML(result.content).document;
 		const mainContent = readTheDocsMainContent(root, notes);
-		const sourceUrl = readTheDocsSourceUrl(root);
+		const sourceUrl = readTheDocsSourceUrl(root, result.finalUrl || ctx.url);
 		const source = sourceUrl ? await loadReadTheDocsSource(sourceUrl, ctx, notes) : "";
 		let content = source || (mainContent ? await htmlToBasicMarkdown(mainContent.innerHTML) : "");
 		if (!content) {
