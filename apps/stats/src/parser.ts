@@ -279,6 +279,14 @@ function extractToolCalls(entry: SessionMessageEntry, context: SessionParseConte
 	});
 }
 
+// Mirror packages/agent/src/tool-result-never-ran.ts without pulling the agent runtime into stats.
+function isToolResultNeverRan(details: unknown): boolean {
+	if (details == null || typeof details !== "object") return false;
+	const record = details as Record<string, unknown>;
+	if (record.__skipped === true) return record.entered !== true;
+	return record.__synthetic === true && record.executed === false;
+}
+
 /**
  * Build the result linkage for a `toolResult` entry: text characters fed back
  * into context plus the error flag, keyed to the originating call.
@@ -286,6 +294,7 @@ function extractToolCalls(entry: SessionMessageEntry, context: SessionParseConte
 function extractToolResultLink(sessionFile: string, entry: SessionMessageEntry): ToolResultLink | null {
 	const msg = entry.message as ToolResultMessage;
 	if (msg.role !== "toolResult" || typeof msg.toolCallId !== "string" || msg.toolCallId.length === 0) return null;
+	const neverRan = isToolResultNeverRan(msg.details);
 	let resultChars = 0;
 	if (Array.isArray(msg.content)) {
 		for (const block of msg.content) {
@@ -296,7 +305,7 @@ function extractToolResultLink(sessionFile: string, entry: SessionMessageEntry):
 		sessionFile,
 		toolCallId: msg.toolCallId,
 		resultChars,
-		isError: msg.isError === true,
+		isError: msg.isError === true && !neverRan,
 	};
 }
 
