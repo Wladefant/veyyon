@@ -2,6 +2,9 @@ import TurndownService from "turndown";
 import { gfm } from "turndown-plugin-gfm";
 import { escapeMarkdownTableCell } from "./markdown-table";
 
+const inlineContainer =
+	/^(A|ABBR|B|BDI|BDO|CITE|CODE|DEL|EM|I|INS|KBD|MARK|Q|S|SAMP|SMALL|SPAN|STRONG|SUB|SUP|TIME|U|VAR)$/;
+
 type TurndownListParent = {
 	nodeName: string;
 	getAttribute(name: string): string | null;
@@ -22,6 +25,56 @@ export function createTurndown(): TurndownService {
 		bulletListMarker: "-",
 	});
 	turndown.use(gfm);
+	// Turndown preserves blank inline text as flanking whitespace, but treats
+	// <wbr> as visible and restarts whitespace collapsing on the other side.
+	turndown.addRule("wordBreakOpportunity", {
+		filter: "wbr",
+		replacement(_content, node) {
+			for (let parent = node.parentNode; parent; parent = parent.parentNode) {
+				if (parent.nodeName === "PRE") return "";
+			}
+			if (node.nextSibling?.nodeName === "WBR") return "";
+			let previous = node.previousSibling;
+			while (
+				previous &&
+				(previous.nodeName === "WBR" || (previous.textContent === "" && inlineContainer.test(previous.nodeName)))
+			) {
+				previous = previous.previousSibling;
+			}
+			if (previous && !("isBlock" in previous && previous.isBlock) && !/[ \t]$/.test(previous.textContent ?? "")) {
+				return "";
+			}
+			let next = node.nextSibling;
+			while (next) {
+				if (next.nodeType === 3) {
+					next.nodeValue = next.nodeValue?.replace(/^[ \t]+/, "") ?? "";
+					break;
+				}
+				if (next.nodeName === "WBR") {
+					next = next.nextSibling;
+				} else if (inlineContainer.test(next.nodeName)) {
+					next = next.firstChild ?? next.nextSibling;
+				} else {
+					break;
+				}
+			}
+			return "";
+		},
+	});
+	// Read highlighted text before Markdown escaping and newline joining.
+	// Leave <pre><code> to the built-in language-aware fence rule.
+	turndown.addRule("preformattedText", {
+		filter: node => node.nodeName === "PRE" && node.firstChild?.nodeName !== "CODE",
+		replacement(_content, node) {
+			const breaks = node.querySelectorAll("br");
+			// Domino returns a live collection, so replace from the end.
+			for (let index = breaks.length - 1; index >= 0; index--) {
+				const br = breaks[index];
+				br.parentNode?.replaceChild(node.ownerDocument.createTextNode("\n"), br);
+			}
+			return `\n\n${node.textContent}\n\n`;
+		},
+	});
 	// turndown-plugin-gfm's tableCell rule emits `content` verbatim: it does not
 	// escape a literal `|` (which would open a phantom column and shift every
 	// later cell) and does not collapse a `<br>`-derived newline (which breaks the
