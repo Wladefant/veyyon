@@ -80,6 +80,7 @@ function stripFence(raw: string): string {
 }
 
 const FLAT_FACT_LIMIT = 5;
+const PLAIN_LINE_FACT_LIMIT = 20;
 const STRUCTURED_CATEGORY_LIMIT = 5;
 const STRING_CATEGORY_KEYS = ["facts", "instructions", "preferences", "timelines"] as const;
 const FACT_TEXT_FIELD_KEYS = ["fact", "text", "content", "value", "statement"] as const;
@@ -239,7 +240,7 @@ function parseLineFacts(raw: string): string[] {
 		const fact = line.replace(/^[\s\d.\-*]+/, "").trim();
 		const normalized = fact.length > 10 ? normalizeFact(fact) : "";
 		if (normalized !== "") cleaned.push(normalized);
-		if (cleaned.length >= FLAT_FACT_LIMIT) break;
+		if (cleaned.length >= PLAIN_LINE_FACT_LIMIT) break;
 	}
 	return cleaned;
 }
