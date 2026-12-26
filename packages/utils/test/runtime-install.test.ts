@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { renameSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as Module from "node:module";
 import * as os from "node:os";
@@ -168,12 +169,12 @@ describe("installRuntimeModuleResolver", () => {
 		return { link, parent };
 	}
 
-	function withStockHit(hit: string, run: (resolver: ResolveFilenameModule) => void): void {
+	function withStockHit(hit: string | (() => string), run: (resolver: ResolveFilenameModule) => void): void {
 		const mod = Module as unknown as { default?: ResolveFilenameModule } & ResolveFilenameModule;
 		const resolver = mod.default ?? mod;
 		const stock = resolver._resolveFilename;
 		try {
-			resolver._resolveFilename = () => hit;
+			resolver._resolveFilename = typeof hit === "string" ? () => hit : hit;
 			run(resolver);
 		} finally {
 			uninstallRuntimeModuleResolver();
@@ -190,6 +191,26 @@ describe("installRuntimeModuleResolver", () => {
 			expect(resolver._resolveFilename("sharp", parent, false)).toBe(stub);
 			expect(resolver._resolveFilename("pkg", parent, false)).toBe(path.join(link, "pkg/dist/main.js"));
 		});
+	});
+
+	test("rechecks a missing package after installation through a linked runtime", async () => {
+		const { link, parent } = await linkedRuntime();
+		const pkg = path.join(link, "pkg");
+		const staged = path.join(link, "staged");
+		const source = await fs.realpath(path.join(pkg, "index.ts"));
+		await fs.rename(pkg, staged);
+		let hit = parent.filename;
+		withStockHit(
+			() => hit,
+			resolver => {
+				installRuntimeModuleResolver({ runtimeNodeModules: link });
+				expect(resolver._resolveFilename("pkg", parent, false)).toBe(parent.filename);
+
+				renameSync(staged, pkg);
+				hit = source;
+				expect(resolver._resolveFilename("pkg", parent, false)).toBe(path.join(pkg, "dist/main.js"));
+			},
+		);
 	});
 
 	test("preserves nested dependency hits through a linked runtime", async () => {

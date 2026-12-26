@@ -181,7 +181,9 @@ function canonicalPath(target: string): string {
 	try {
 		canonical = fs.realpathSync.native(target);
 	} catch {
-		canonical = path.resolve(target);
+		// A missing package may be installed under a linked runtime later.
+		const fallback = path.resolve(target);
+		return process.platform === "win32" ? fallback.toLowerCase() : fallback;
 	}
 	if (process.platform === "win32") canonical = canonical.toLowerCase();
 	canonicalPaths.set(target, canonical);
