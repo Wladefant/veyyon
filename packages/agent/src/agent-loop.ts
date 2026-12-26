@@ -758,11 +758,14 @@ type ToolCallContent = Extract<AssistantMessage["content"][number], { type: "too
 
 function findTool(tools: AgentContext["tools"], name: string): AnyAgentTool | undefined {
 	// An exact match takes precedence over another tool's wire alias.
-	return tools?.find(tool => tool.name === name) ?? tools?.find(tool => tool.customWireName === name);
+	return (
+		tools?.find(tool => tool.name === name) ??
+		tools?.find(tool => tool.customWireName !== undefined && tool.customWireName === name)
+	);
 }
 
 function canonicalToolCall(call: ToolCallContent, tool: AnyAgentTool | undefined): ToolCallContent {
-	// Keep the provider's original block intact for assistant message replay.
+	// Keep the provider's original name intact for assistant message replay.
 	return tool && tool.name !== call.name ? { ...call, name: tool.name } : call;
 }
 
@@ -1235,7 +1238,7 @@ async function dispatchTurnToolCalls(
 	const runnableStop = message.stopReason === "toolUse" || message.stopReason === "stop";
 	const deadlinePassed = isDeadlineExceeded(run.config.deadline);
 	const requiredTool = state.softRequiredTool;
-	if (requiredTool !== undefined && violatesSoftRequirement(run.config, requiredTool, toolCalls)) {
+	if (requiredTool !== undefined && violatesSoftRequirement(run.context.tools, run.config, requiredTool, toolCalls)) {
 		escalateSoftRequirement(run, state, requiredTool, toolCalls, toolResults);
 		return true;
 	}
@@ -1302,12 +1305,16 @@ function continuesPausedTurn(
  * so detour tools never run side effects while the requirement is still pending.
  */
 function violatesSoftRequirement(
+	tools: AgentContext["tools"],
 	config: AgentLoopConfig,
 	requiredTool: string,
 	toolCalls: readonly ToolCallContent[],
 ): boolean {
 	if (hardToolChoiceBlocks(config.toolChoice, requiredTool)) return false;
-	return toolCalls.length === 0 || !toolCalls.every(toolCall => toolCall.name === requiredTool);
+	return (
+		toolCalls.length === 0 ||
+		!toolCalls.every(toolCall => (findTool(tools, toolCall.name)?.name ?? toolCall.name) === requiredTool)
+	);
 }
 
 /**
@@ -2368,6 +2375,7 @@ function executedToolCallIds(messages: ReadonlyArray<AgentMessage>): Set<string>
 
 /** One tool call of a batch, from dispatch to its emitted result. */
 interface ToolCallRecord {
+	readonly sourceToolCall: ToolCallContent;
 	readonly toolCall: ToolCallContent;
 	readonly tool: AnyAgentTool | undefined;
 	readonly batchIndex: number;
@@ -2528,6 +2536,7 @@ class ToolBatch {
 			const args = toolCall.arguments as Record<string, unknown>;
 			const interruptible = resolveInterruptible(tool, args);
 			return {
+				sourceToolCall: call,
 				toolCall,
 				tool,
 				batchIndex,
@@ -2666,7 +2675,10 @@ class ToolBatch {
 		const pauseGate = this.#config.pauseGate ?? agentPauseGate;
 		if (pauseGate.paused && !(await this.#resumedFromPause(record, pauseGate))) return;
 		const prepared = prepareToolCall(record.tool, record.toolCall, this.#config, this.#tools);
-		if (prepared.intent) record.toolCall.intent = prepared.intent;
+		if (prepared.intent) {
+			record.toolCall.intent = prepared.intent;
+			record.sourceToolCall.intent = prepared.intent;
+		}
 		if (!prepared.ok) {
 			record.args = prepared.args;
 			this.#emitToolResult(
