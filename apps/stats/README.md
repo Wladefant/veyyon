@@ -31,7 +31,7 @@ veyyon stats
 # Custom port
 veyyon stats --port 8080
 
-# Print summary to console
+# Sync sessions and print the last 24 hours to the console
 veyyon stats --summary
 
 # Output as JSON (for scripting)
@@ -65,7 +65,7 @@ console.log(stats.byModel[0].avgTokensPerSecond);
 ## Data Storage
 
 - **Session logs**: `~/.veyyon/agent/sessions/` (JSONL files)
-- **Stats database**: `~/.veyyon/stats.db` (SQLite)
+- **Stats database**: `stats.db` in the active profile directory (SQLite).
 
 ## Dashboard
 
