@@ -1920,7 +1920,7 @@ export function resolveChildToolNames(
 	atMaxDepth: boolean,
 	settings: Settings,
 ): string[] | undefined {
-	if (!agent.tools || agent.tools.length === 0) return undefined;
+	if (agent.tools === undefined) return undefined;
 	let toolNames = agent.tools;
 	if (agent.spawns !== undefined && !atMaxDepth && !toolNames.includes("task")) toolNames = toolNames.concat(["task"]);
 	if (atMaxDepth && toolNames.includes("task")) toolNames = toolNames.filter(name => name !== "task");

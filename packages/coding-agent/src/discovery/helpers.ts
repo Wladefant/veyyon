@@ -361,7 +361,8 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 		return null;
 	}
 
-	let tools = parseArrayOrCSV(frontmatter.tools);
+	const rawTools = frontmatter.tools;
+	let tools = Array.isArray(rawTools) || typeof rawTools === "string" ? (parseArrayOrCSV(rawTools) ?? []) : undefined;
 	if (tools) tools = normalizeToolNames(tools);
 
 	// Agents with explicit tool lists always need yield
