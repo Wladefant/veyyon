@@ -122,9 +122,9 @@ describe("QueryCache", () => {
 
 	it("uses tier4 overlap for expanded normalized queries", () => {
 		const qc = cache({ maxSize: 100 });
-		qc.put("database password config", [{ content: "expanded", score: 0.6 }]);
+		qc.put("database password config rotation", [{ content: "expanded", score: 0.6 }]);
 
-		expect(qc.get("database password")?.[0]?.content).toBe("expanded");
+		expect(qc.get(normalizeQuery("db password config"))?.[0]?.content).toBe("expanded");
 		expect(qc.tier4Hits).toBe(1);
 	});
 
