@@ -22,15 +22,15 @@ const MAX_PERSIST_CHARS = 500_000;
 const BLOB_EXTERNALIZE_THRESHOLD = 1024;
 const TEXT_CONTENT_KEY = "content";
 
+// Block detection must never execute foreign accessors. The persistence walk
+// materializes enumerable getters before inspecting the resulting data fields.
+function field(value: unknown, key: string): unknown {
+	if (typeof value !== "object" || value === null) return undefined;
+	return Object.getOwnPropertyDescriptor(value, key)?.value;
+}
+
 export function isImageBlock(value: unknown): value is { type: "image"; data: string; mimeType?: string } {
-	return (
-		typeof value === "object" &&
-		value !== null &&
-		"type" in value &&
-		(value as { type?: string }).type === "image" &&
-		"data" in value &&
-		typeof (value as { data?: string }).data === "string"
-	);
+	return field(value, "type") === "image" && typeof field(value, "data") === "string";
 }
 
 function isImageMimeType(value: unknown): value is string {
@@ -39,11 +39,8 @@ function isImageMimeType(value: unknown): value is string {
 
 export function isImageDataPayload(value: unknown): value is { data: string; mimeType?: string } {
 	return (
-		typeof value === "object" &&
-		value !== null &&
-		"data" in value &&
-		typeof (value as { data?: string }).data === "string" &&
-		(isImageBlock(value) || ("mimeType" in value && isImageMimeType((value as { mimeType?: unknown }).mimeType)))
+		typeof field(value, "data") === "string" &&
+		(field(value, "type") === "image" || isImageMimeType(field(value, "mimeType")))
 	);
 }
 
@@ -90,16 +87,16 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, ancestors: o
 	// Persist signed blocks verbatim — never truncate, externalize, or descend.
 	// Unsigned blocks (e.g. an interrupted stream) have no such binding and stay
 	// truncatable for size control.
-	if (typeof obj === "object" && "type" in obj) {
+	if (typeof obj === "object") {
+		const type = field(obj, "type");
 		const signed =
-			(obj.type === "thinking" && "thinkingSignature" in obj && isNonEmptyString(obj.thinkingSignature)) ||
-			(obj.type === "text" && "textSignature" in obj && isNonEmptyString(obj.textSignature)) ||
-			(obj.type === "toolCall" && "thoughtSignature" in obj && isNonEmptyString(obj.thoughtSignature));
-		const redacted = obj.type === "redactedThinking" && "data" in obj && isNonEmptyString(obj.data);
+			(type === "thinking" && isNonEmptyString(field(obj, "thinkingSignature"))) ||
+			(type === "text" && isNonEmptyString(field(obj, "textSignature"))) ||
+			(type === "toolCall" && isNonEmptyString(field(obj, "thoughtSignature")));
+		const redacted = type === "redactedThinking" && isNonEmptyString(field(obj, "data"));
 		// OpenAI Responses reasoning items (providerPayload.items) carry
 		// `encrypted_content`, server-validated on replay — atomic like signed blocks.
-		const encryptedReasoning =
-			obj.type === "reasoning" && "encrypted_content" in obj && isNonEmptyString(obj.encrypted_content);
+		const encryptedReasoning = type === "reasoning" && isNonEmptyString(field(obj, "encrypted_content"));
 		if (signed || redacted || encryptedReasoning) return obj;
 	}
 
@@ -128,7 +125,7 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, ancestors: o
 	ancestors.push(obj);
 	const prepared = Array.isArray(obj)
 		? prepareArray(obj, blobStore, ancestors, key)
-		: prepareObject(obj as Record<string, unknown>, blobStore, ancestors);
+		: prepareObject(obj, (child, name) => truncateForPersistence(child, blobStore, ancestors, name));
 	ancestors.pop();
 	return prepared;
 }
@@ -148,30 +145,41 @@ function prepareArray(items: unknown[], blobStore: BlobStore, ancestors: object[
 	return result ?? items;
 }
 
-/** `source` with each field prepared under its own key, or `source` itself when no field changed. */
-function prepareObject(source: Record<string, unknown>, blobStore: BlobStore, ancestors: object[]): unknown {
+/** Cache each read, including successful getters that JSON.stringify must not invoke again. */
+function prepareObject(source: object, visit: (child: unknown, key: string) => unknown, snapshot = false): object {
 	const keys = Object.keys(source);
-	let entries: Array<readonly [string, unknown]> | undefined;
-	for (let i = 0; i < keys.length; i++) {
-		const childKey = keys[i]!;
-		const value = source[childKey];
-		// `jsonlEvents` is a legacy/foreign field of raw per-chunk subprocess stream
-		// events. No current code path produces it, so this is a defensive drop:
-		// should such a field ever reappear on a message it must never bloat the
-		// durable record. The finest-grained streaming detail we DO keep lives in
-		// the durable message itself (AssistantMessage.turnMetrics/request timing
-		// and throughput) and in child agent transcripts plus externalized
-		// blobs, whose GC retention is proven in gc-cli.test.ts (GRAN-7).
-		const dropped = childKey === "jsonlEvents";
-		const prepared = dropped ? undefined : truncateForPersistence(value, blobStore, ancestors, childKey);
-		if (entries === undefined) {
-			if (!dropped && prepared === value) continue;
-			entries = [];
-			for (let j = 0; j < i; j++) entries.push([keys[j]!, source[keys[j]!]]);
+	const values: unknown[] = [];
+	let changed = false;
+	for (const key of keys) {
+		// Drop legacy raw subprocess events only after codecs have seen the original fields.
+		if (!snapshot && key === "jsonlEvents") {
+			changed = true;
+			continue;
 		}
-		if (!dropped) entries.push([childKey, prepared]);
+		const descriptor = Object.getOwnPropertyDescriptor(source, key);
+		let child: unknown;
+		try {
+			child = descriptor && "value" in descriptor ? descriptor.value : Reflect.get(source, key);
+		} catch {
+			child = "[Unserializable: getter threw]";
+			changed = true;
+		}
+		const prepared = visit(child, key);
+		values.push(prepared);
+		if (descriptor?.get || !Object.is(child, prepared)) changed = true;
 	}
-	return entries === undefined ? source : Object.fromEntries(entries);
+	if (!changed) return source;
+	const retained = snapshot ? keys : keys.filter(key => key !== "jsonlEvents");
+	const result = Array.isArray(source) ? new Array<unknown>(source.length) : {};
+	for (const [index, key] of retained.entries()) {
+		Object.defineProperty(result, key, {
+			value: values[index],
+			enumerable: true,
+			configurable: true,
+			writable: true,
+		});
+	}
+	return result;
 }
 
 /**
@@ -271,12 +279,27 @@ function stripReplayedReasoningSignatures(entry: FileEntry): FileEntry {
 }
 
 /**
+ * Capture accessors before codecs, block detection or JSON.stringify can read
+ * them independently. A shared object has one snapshot per entry. Mark back
+ * edges here so a getter returning its owner cannot reintroduce the accessor.
+ */
+function snapshotGetters(value: unknown, seen: WeakMap<object, unknown>): unknown {
+	if (typeof value !== "object" || value === null) return value;
+	if (seen.has(value)) return seen.get(value);
+	seen.set(value, CIRCULAR_MARKER);
+	const result = prepareObject(value, child => snapshotGetters(child, seen), true);
+	seen.set(value, result);
+	return result;
+}
+
+/**
  * The entry as a session line writes it. Every field dropped here is restored by
  * `resolveBlobRefsInEntries` on load, except a replayed reasoning signature, which replay never reads.
  */
 export function prepareEntryForPersistence(entry: FileEntry, blobStore: BlobStore): FileEntry {
+	const snapshot = snapshotGetters(entry, new WeakMap()) as FileEntry;
 	return truncateForPersistence(
-		stripReplayedReasoningSignatures(slimToolResultEntry(entry)),
+		stripReplayedReasoningSignatures(slimToolResultEntry(snapshot)),
 		blobStore,
 		[],
 	) as FileEntry;
