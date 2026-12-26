@@ -116,10 +116,11 @@ describe("env-helper source lock", () => {
 	// so MNEMOPI_LLM_ENABLED meant two different things depending on the code path.
 	// Longer names first so the reported match names the exact clone.
 	const ENV_HELPER_DEF =
-		/\bfunction (envOptionalString|envOneOf|envString|envValue|envTruthy|envDisabled|envBool|envInt|envFloat|env)\s*\(/;
+		/\bfunction (envOptionalString|envOneOf|envString|envValue|envTruthy|envDisabled|envBool|envFlag|envInt|envFloat|env)\s*\(/;
 
 	it("catches the def shape but not a coincidental name", () => {
 		expect(ENV_HELPER_DEF.test("function envBool(name: string) {")).toBe(true);
+		expect(ENV_HELPER_DEF.test("function envFlag(name: string) {")).toBe(true);
 		expect(ENV_HELPER_DEF.test("function env(name: string): string {")).toBe(true);
 		expect(ENV_HELPER_DEF.test("function environment() {")).toBe(false);
 		expect(ENV_HELPER_DEF.test("function readEnvBool() {")).toBe(false);

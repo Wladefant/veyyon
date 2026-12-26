@@ -28,6 +28,11 @@ export function envDisabled(name: string, env: Env = process.env): boolean {
 	return value !== undefined && FALSE_VALUES[value] === true;
 }
 
+export function envFlag(name: string, defaultValue: boolean, env: Env = process.env): boolean {
+	const value = env[name]?.trim().toLowerCase();
+	return value ? TRUE_VALUES[value] === true : defaultValue;
+}
+
 export function envBool(name: string, defaultValue: boolean, env: Env = process.env): boolean {
 	const value = env[name]?.trim().toLowerCase();
 	if (!value) return defaultValue;

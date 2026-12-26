@@ -8,6 +8,7 @@ import {
 	type Env,
 	envBool,
 	envDisabled,
+	envFlag,
 	envFloat,
 	envInt,
 	envOneOf,
@@ -17,7 +18,7 @@ import {
 } from "./util/env";
 
 export type { Env };
-export { envBool, envDisabled, envFloat, envInt, envOneOf, envOptionalString, envString, envTruthy };
+export { envBool, envDisabled, envFlag, envFloat, envInt, envOneOf, envOptionalString, envString, envTruthy };
 
 /**
  * THE home this package derives every on-disk root from.
@@ -454,7 +455,7 @@ export function proactiveLinkingEnabled(env: Env = process.env): boolean {
 }
 
 export function llmEnabled(env: Env = process.env): boolean {
-	return envBool("MNEMOPI_LLM_ENABLED", true, env);
+	return envFlag("MNEMOPI_LLM_ENABLED", true, env);
 }
 
 export function llmMaxTokens(env: Env = process.env): number {
@@ -463,7 +464,7 @@ export function llmMaxTokens(env: Env = process.env): number {
 
 /** `MNEMOPI_FORCE_LOCAL`: keep extraction on the local tier even when a remote endpoint is configured. */
 export function forceLocalLlm(env: Env = process.env): boolean {
-	return envBool("MNEMOPI_FORCE_LOCAL", false, env);
+	return envFlag("MNEMOPI_FORCE_LOCAL", false, env);
 }
 
 /** `MNEMOPI_EXTRACTION_PROMPT`: replaces the bundled extraction template when set. */
@@ -514,7 +515,7 @@ export function llmModel(env: Env = process.env): string {
 }
 
 export function hostLlmEnabled(env: Env = process.env): boolean {
-	return envBool("MNEMOPI_HOST_LLM_ENABLED", false, env);
+	return envFlag("MNEMOPI_HOST_LLM_ENABLED", false, env);
 }
 
 export function hostLlmProvider(env: Env = process.env): string | undefined {
