@@ -18,7 +18,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { hasFsCode, isEisdir, isEnoent, isEnotdir } from "@veyyon/utils/fs-error";
+import { hasFsCode, isEacces, isEisdir, isEnoent, isEnotdir } from "@veyyon/utils/fs-error";
 
 export const HEAD_REF_PREFIX = "ref:";
 export const LOCAL_BRANCH_PREFIX = "refs/heads/";
@@ -86,6 +86,7 @@ export type EntryType = "directory" | "file";
 export const EINTR_MAX_RETRIES = 3;
 
 export function shouldRetry(err: unknown, n: number): boolean {
+	if (isEacces(err) || hasFsCode(err, "EPERM")) return false;
 	if (isEnoent(err) || isEisdir(err) || isEnotdir(err) || hasFsCode(err, "ENFILE") || hasFsCode(err, "EMFILE"))
 		return false;
 	if (hasFsCode(err, "EINTR")) return n < EINTR_MAX_RETRIES;
