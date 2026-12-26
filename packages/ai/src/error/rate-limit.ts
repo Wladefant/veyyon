@@ -41,7 +41,7 @@ const ACCOUNT_RATE_LIMIT_PATTERN =
 	/\baccount(?:'s)?\b[^\n]{0,80}\brate.?limit\b|\brate.?limit\b[^\n]{0,80}\baccount\b/i;
 // Restrict cap qualifiers to account usage so 每分钟请求上限 stays transient.
 const CN_QUOTA_EXHAUSTED_PATTERN =
-	/(?:额度|配额|余额|点数|积分)(?:已)?(?:不足|耗尽|用完|用尽)|达到(?:今日|当日|每日|本月|当月|每月)?(?:免费|订阅)?(?:调用|使用|请求|额度|配额)?(?:次数|量)?上限/;
+	/(?:额度|配额|余额|点数|积分)(?:已)?(?:不足|耗尽|用完|用尽)|达到(?:(?:今日|当日|每日|本月|当月|每月|账号|账户)(?:免费|订阅|套餐)?(?:调用|使用|请求|额度|配额)?|(?:免费|订阅|套餐)(?:调用|使用|请求|额度|配额)?|调用|使用|额度|配额)(?:次数|量)?上限/;
 
 const INSUFFICIENT_BALANCE_PATTERN = /insufficient.?balance/i;
 const SPEND_LIMIT_PATTERN = /spend(?:ing)?[- _]?limit/i;
