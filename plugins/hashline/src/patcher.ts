@@ -24,7 +24,7 @@
  */
 import * as path from "node:path";
 import { truncate } from "@veyyon/utils/format";
-import { applyEdits, collectRewrittenAnchorLines } from "./apply";
+import { applyEdits, collectEditAnchorLines, collectRewrittenAnchorLines } from "./apply";
 import { hasAnchorScopedEdit, hasBlockEdit, resolveBlockEdits } from "./block";
 import { parsePreviewRow } from "./diff-preview";
 import { computeFileHash, formatHashlineHeader } from "./format";
@@ -669,9 +669,9 @@ export class Patcher {
 		// the caller read, so echo them back. (A drifted file falls through to
 		// recovery below, where line numbers shift, so resolutions are dropped.)
 		if (expected === undefined || liveMatches) {
-			// The line numbers in `edits` index the exact content the tag names.
+			// The line numbers in `resolved` index the exact content the tag names.
 			if (expected !== undefined)
-				assertSeenLines(section, expected, matchedSnapshot, this.snapshots, !this.inheritSeenLines);
+				assertSeenLines(section.path, resolved, expected, matchedSnapshot, this.snapshots, !this.inheritSeenLines);
 			const result = applyEdits(normalized, resolved);
 			return withResolveWarnings(blockResolutions.length > 0 ? { ...result, blockResolutions } : result);
 		}
@@ -758,7 +758,8 @@ export class Patcher {
  * prefix there is nothing to identify.
  */
 function assertSeenLines(
-	section: PatchSection,
+	sectionPath: string,
+	resolved: readonly Edit[],
 	expected: string,
 	matchedSnapshot: Snapshot | null,
 	snapshots: SnapshotStore,
@@ -767,12 +768,12 @@ function assertSeenLines(
 	if (!matchedSnapshot) return;
 	const seen = enforcedSeenLines(matchedSnapshot, strict);
 	if (!seen) return;
-	const rewritten = collectRewrittenAnchorLines(section.edits);
+	const rewritten = collectRewrittenAnchorLines(resolved);
 	const unseenOf = (lines: readonly number[]): number[] =>
 		lines.filter(
 			line => !seen.has(line) && !(matchedSnapshot.clippedLines?.has(line) === true && !rewritten.has(line)),
 		);
-	let unseen = unseenOf(section.collectAnchorLines());
+	let unseen = unseenOf(Array.from(new Set(collectEditAnchorLines(resolved))).sort((a, b) => a - b));
 	if (unseen.length === 0) return;
 	if (!strict) {
 		snapshots.mergeDisplayedCopies(matchedSnapshot);
@@ -806,7 +807,7 @@ function assertSeenLines(
 	// both and a plain ranged read clears only the second. See
 	// `UnseenLinesReveal`.
 	throw new Error(
-		unseenLinesMessage(section.path, unseen, expected, {
+		unseenLinesMessage(sectionPath, unseen, expected, {
 			lines: revealed,
 			truncated,
 			overCap,
