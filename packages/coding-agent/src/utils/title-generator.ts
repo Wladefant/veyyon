@@ -78,6 +78,7 @@ export function autoTitleDisabled(): boolean {
  * @param obfuscateProviderText Final confidentiality boundary for text sent to an online title model
  * @param completeImpl Transport for the request; defaults to a bare `completeSimple` that reads no
  *   operator settings (see {@link SideCompleteImpl})
+ * @param signal Cancels online title generation when the owning task aborts
  */
 export async function generateSessionTitle(
 	firstMessage: string,
@@ -89,6 +90,7 @@ export async function generateSessionTitle(
 	customSystemPrompt?: string,
 	obfuscateProviderText?: (text: string) => string,
 	completeImpl?: SideCompleteImpl,
+	signal?: AbortSignal,
 ): Promise<string | null> {
 	// Hard off switch: --no-title / VEYYON_NO_TITLE disables auto-titling for
 	// every caller of this function (first-input AND replan refresh), so no
@@ -115,7 +117,7 @@ export async function generateSessionTitle(
 			sessionId,
 			currentModel,
 			metadataResolver,
-			undefined,
+			signal,
 			customSystemPrompt,
 			obfuscateProviderText,
 			completeImpl,
@@ -173,6 +175,7 @@ export async function generateTitleOnline(
 	obfuscateProviderText?: (text: string) => string,
 	completeImpl?: SideCompleteImpl,
 ): Promise<string | null> {
+	if (signal?.aborted) return null;
 	const model = getTitleModel(registry, settings, currentModel);
 	if (!model) {
 		logger.warn("title-generator: no title model found", { sessionId, reason: "no-title-model" });
@@ -190,6 +193,7 @@ export async function generateTitleOnline(
 
 	try {
 		const apiKey = await registry.getApiKey(model, sessionId);
+		if (signal?.aborted) return null;
 		if (!apiKey) {
 			logger.warn("title-generator: no API key", { ...modelContext, reason: "missing-api-key" });
 			return null;
@@ -245,6 +249,7 @@ export async function generateTitleOnline(
 			signal,
 		});
 
+		if (signal?.aborted) return null;
 		if (response.stopReason === "error") {
 			logger.warn("title-generator: response error", {
 				...modelContext,
@@ -275,6 +280,7 @@ export async function generateTitleOnline(
 
 		return title;
 	} catch {
+		if (signal?.aborted) return null;
 		logger.warn("title-generator: error", {
 			...modelContext,
 			reason: "exception",

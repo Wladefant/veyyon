@@ -781,6 +781,7 @@ export function createAgentRunMonitor(args: RunMonitorArgs): AgentRunMonitor {
 			args.obfuscateProviderText,
 			args.completeImpl,
 			liveModel,
+			abortSignal,
 		)
 			.then(label => {
 				if (!label || abortSignal.aborted || progress.description) return;
