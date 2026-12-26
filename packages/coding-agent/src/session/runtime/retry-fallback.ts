@@ -19,7 +19,7 @@ import { normalizeModelPatternList } from "../../config/model-pattern-list";
 import type { ModelRegistry } from "../../config/model-registry";
 import { formatModelStringWithRouting, resolveModelOverride } from "../../config/model-resolver";
 import type { Settings } from "../../config/settings";
-import type { ConfiguredThinkingLevel } from "../../thinking";
+import { AUTO_THINKING, type ConfiguredThinkingLevel, resolveThinkingLevelForModel } from "../../thinking";
 import {
 	type ActiveRetryFallbackState,
 	findRetryFallbackCandidates,
@@ -225,6 +225,17 @@ export class RetryFallback {
 		return (await registry.getApiKey(model, this.#session.sessionId)) ? model : undefined;
 	}
 
+	#isNoOpRetryFallback(candidate: Model, selector: RetryFallbackSelector): boolean {
+		const active = this.#session.model;
+		if (!active || formatModelStringWithRouting(candidate) !== formatModelStringWithRouting(active)) return false;
+
+		const current = this.#session.configuredThinkingLevel();
+		const requested = selector.thinkingLevel ?? current;
+		const effective =
+			requested === AUTO_THINKING ? AUTO_THINKING : resolveThinkingLevelForModel(candidate, requested);
+		return effective === current;
+	}
+
 	async tryChain(currentSelector: string, options?: FallbackSwitchOptions): Promise<boolean> {
 		const source = this.#source();
 		const activeFallback = this.#activeFallback;
@@ -238,7 +249,7 @@ export class RetryFallback {
 		for (const selector of findRetryFallbackCandidates(source, role, currentSelector)) {
 			if (this.#isSuppressed(selector)) continue;
 			const candidate = await this.#usableModel(selector, primaryKey);
-			if (!candidate) continue;
+			if (!candidate || this.#isNoOpRetryFallback(candidate, selector)) continue;
 			await this.#applyCandidate(role, selector, candidate, currentSelector, options);
 			return true;
 		}
