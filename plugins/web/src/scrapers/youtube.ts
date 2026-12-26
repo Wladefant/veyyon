@@ -1,12 +1,12 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { collapseWhitespace, errorMessage, privateTempDir, ptree, Snowflake, truncate } from "@veyyon/utils";
+import { collapseWhitespace, errorMessage, privateTempDir, ptree, truncate } from "@veyyon/utils";
 import { formatNumber } from "@veyyon/utils/format";
 import { scopedTimeoutSignal } from "@veyyon/utils/scoped-timeout";
 import { throwIfCancelled } from "../abort";
 import { extractWithParallel, findParallelApiKey, getParallelExtractContent } from "../parallel";
 import type { RenderResult, ScrapeServices, SpecialHandler } from "./types";
-import { buildResult, formatMediaDuration, tryParseUrl } from "./types";
+import { buildResult, formatMediaDuration, loadPage, tryParseUrl } from "./types";
 
 interface YouTubeUrl {
 	videoId: string;
@@ -87,58 +87,6 @@ function cleanVttToText(vtt: string): string {
 	return collapseWhitespace(textLines.join(" "));
 }
 
-/**
- * Download one subtitle track for `videoUrl` beside `tmpBase` and return its cleaned text, or
- * undefined when yt-dlp failed or wrote no track. `trackFlag` selects the manual or the
- * auto-generated track.
- */
-async function downloadSubtitleText(
-	ytdlp: string,
-	trackFlag: "--write-sub" | "--write-auto-sub",
-	tmpBase: string,
-	videoUrl: string,
-	execOptions: ptree.ExecOptions,
-): Promise<string | undefined> {
-	const subResult = await ptree.exec(
-		[
-			ytdlp,
-			trackFlag,
-			"--sub-lang",
-			"en,en-US,en-GB",
-			"--sub-format",
-			"vtt",
-			"--skip-download",
-			"--no-warnings",
-			"--no-playlist",
-			"-o",
-			tmpBase,
-			videoUrl,
-		],
-		execOptions,
-	);
-	if (!subResult.ok) return undefined;
-	// Find the downloaded subtitle file using glob
-	const subFiles = await Array.fromAsync(new Bun.Glob(`${tmpBase}*.vtt`).scan({ absolute: true }));
-	if (subFiles.length === 0) return undefined;
-	return cleanVttToText(await Bun.file(subFiles[0]).text());
-}
-
-/** Subtitle tracks in order of preference: the first one yt-dlp lists and can download is used. */
-const SUBTITLE_TRACKS = [
-	{
-		listed: "[info] Available subtitles",
-		flag: "--write-sub",
-		source: "manual",
-		note: "Using manual subtitles",
-	},
-	{
-		listed: "[info] Available automatic captions",
-		flag: "--write-auto-sub",
-		source: "auto-generated",
-		note: "Using auto-generated captions",
-	},
-] as const;
-
 /** The fields of yt-dlp's `--dump-json` record the page renders. */
 interface YtDlpMeta {
 	title?: string;
@@ -148,6 +96,8 @@ interface YtDlpMeta {
 	duration?: number;
 	upload_date?: string;
 	view_count?: number;
+	subtitles?: Record<string, unknown[]>;
+	automatic_captions?: Record<string, { ext?: string; url?: string }[]>;
 }
 
 /** Video metadata with every absent field at its empty value; `uploaded` is `YYYY-MM-DD` or empty. */
@@ -214,8 +164,7 @@ export const handleYouTube: SpecialHandler = async (
 			stderr: "full",
 			onSpawnPid: services?.spawnHook(),
 		};
-		const meta = await readVideoMeta(ytdlp, videoUrl, execOptions, notes);
-		const transcript = await readTranscript(ytdlp, yt.videoId, videoUrl, execOptions, notes);
+		const { meta, transcript } = await readVideo(ytdlp, videoUrl, execOptions, notes);
 
 		// Only a user-initiated abort is fatal; the per-fetch time budget expiring
 		// just means partial metadata/transcript, which we surface as a note.
@@ -278,27 +227,54 @@ async function extractViaParallel(
 	}
 }
 
-async function readVideoMeta(
+const ENGLISH_LANGUAGES = ["en", "en-US", "en-GB"];
+
+async function readVideo(
 	ytdlp: string,
 	videoUrl: string,
 	execOptions: ptree.ExecOptions,
 	notes: string[],
-): Promise<VideoMeta> {
-	const result = await ptree.exec(
-		[ytdlp, "--dump-json", "--no-warnings", "--no-playlist", "--skip-download", videoUrl],
-		execOptions,
-	);
-	if (result.ok && result.stdout.trim()) {
-		try {
-			return videoMeta(JSON.parse(result.stdout) as YtDlpMeta);
-		} catch (error) {
-			// yt-dlp answered with something that is not the JSON it documents. The result
-			// is still built, from the fallback title alone, so the reader has to be
-			// told the metadata is missing rather than absent from the video.
-			notes.push(`yt-dlp metadata was not valid JSON (${errorMessage(error)}); title and channel are unavailable`);
+): Promise<{ meta: VideoMeta; transcript: Transcript }> {
+	const dir = await fs.mkdtemp(path.join(privateTempDir(), "yt-"));
+	const tmpBase = path.join(dir, "video");
+	try {
+		// --dump-json implies simulation unless explicitly disabled. Only write the sidecar.
+		const result = await ptree.exec(
+			[
+				ytdlp,
+				"--dump-json",
+				"--no-simulate",
+				"--write-sub",
+				"--write-auto-sub",
+				"--sub-lang",
+				ENGLISH_LANGUAGES.join(","),
+				"--sub-format",
+				"vtt",
+				"--no-warnings",
+				"--no-playlist",
+				"--skip-download",
+				"-o",
+				tmpBase,
+				videoUrl,
+			],
+			execOptions,
+		);
+		// A subtitle download can fail after yt-dlp has already printed valid metadata.
+		let info: YtDlpMeta = {};
+		if (result.stdout.trim()) {
+			try {
+				info = JSON.parse(result.stdout) ?? {};
+			} catch (error) {
+				notes.push(
+					`yt-dlp metadata was not valid JSON (${errorMessage(error)}); title and channel are unavailable`,
+				);
+			}
 		}
+		const transcript = await readTranscript(info, tmpBase, execOptions.signal, notes);
+		return { meta: videoMeta(info), transcript };
+	} finally {
+		await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
 	}
-	return videoMeta({});
 }
 
 function videoMeta(meta: YtDlpMeta): VideoMeta {
@@ -314,39 +290,45 @@ function videoMeta(meta: YtDlpMeta): VideoMeta {
 	};
 }
 
-/**
- * The text of the first track in {@link SUBTITLE_TRACKS} that yt-dlp lists and
- * downloads with content, or an empty transcript. The downloaded files are
- * removed afterwards.
- */
 async function readTranscript(
-	ytdlp: string,
-	videoId: string,
-	videoUrl: string,
-	execOptions: ptree.ExecOptions,
+	info: YtDlpMeta,
+	tmpBase: string,
+	signal: AbortSignal | undefined,
 	notes: string[],
 ): Promise<Transcript> {
-	const listResult = await ptree.exec(
-		[ytdlp, "--list-subs", "--no-warnings", "--no-playlist", "--skip-download", videoUrl],
-		execOptions,
-	);
-	const tmpBase = path.join(privateTempDir(), `yt-${videoId}-${Snowflake.next()}`);
-	try {
-		let transcript: Transcript = { text: "", source: "" };
-		for (const track of SUBTITLE_TRACKS) {
-			if (transcript.text || !listResult.stdout.includes(track.listed)) continue;
-			const text = await downloadSubtitleText(ytdlp, track.flag, tmpBase, videoUrl, execOptions);
-			if (text === undefined) continue;
-			transcript = { text, source: track.source };
-			notes.push(track.note);
+	// yt-dlp writes one sidecar per language, preferring manual tracks within each language.
+	const manual = ENGLISH_LANGUAGES.filter(lang => info.subtitles?.[lang]?.length);
+	const readTrack = async (lang: string) => {
+		const vtt = await fs.readFile(`${tmpBase}.${lang}.vtt`, "utf8").catch(() => "");
+		return cleanVttToText(vtt);
+	};
+	for (const lang of manual) {
+		const text = await readTrack(lang);
+		if (text) {
+			notes.push("Using manual subtitles");
+			return { text, source: "manual" };
 		}
-		return transcript;
-	} finally {
-		// Cleanup temp files (fire-and-forget with error suppression)
-		Array.fromAsync(new Bun.Glob(`${tmpBase}*`).scan({ absolute: true }))
-			.then(tmpFiles => Promise.all(tmpFiles.map(f => fs.unlink(f).catch(() => {}))))
-			.catch(() => {});
 	}
+	for (const lang of ENGLISH_LANGUAGES) {
+		const automatic = info.automatic_captions?.[lang];
+		if (!Array.isArray(automatic) || !automatic.length) continue;
+		let text = manual.includes(lang) ? "" : await readTrack(lang);
+		// A failed manual download can leave the automatic track available only by URL.
+		if (!text && manual.length) {
+			const url = automatic.find(
+				track => track.ext === "vtt" && track.url && tryParseUrl(track.url)?.origin === "https://www.youtube.com",
+			)?.url;
+			if (url) {
+				const page = await loadPage(url, { signal }).catch(() => undefined);
+				if (page?.ok) text = cleanVttToText(page.content);
+			}
+		}
+		if (text) {
+			notes.push("Using auto-generated captions");
+			return { text, source: "auto-generated" };
+		}
+	}
+	return { text: "", source: "" };
 }
 
 /** The page markdown; a video with no transcript adds a note saying so. */
