@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- StepFun discovery honors advertised reasoning efforts for new models and removes retired models after a successful refresh. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))
 - OpenRouter discovery honors mandatory reasoning, supported effort levels, and valid defaults (Refs #107).
 - Cursor groups Grok 4.5 and 4.6 effort tiers by service tier and routes requests only to available models (Refs #107).
 - Mistral discovery filters non-chat models when capabilities are supplied and reads vision, reasoning, and context limits (Refs #107).
