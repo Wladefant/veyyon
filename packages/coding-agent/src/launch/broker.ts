@@ -13,6 +13,7 @@ import {
 	exponentialBackoffDelay,
 	isEnoent,
 	isProcessAlive,
+	isRecord,
 	logger,
 	postmortem,
 	ptree,
@@ -849,8 +850,12 @@ export class DaemonBroker {
 		let control: { promise: Promise<void>; resolve: () => void } | undefined;
 		try {
 			const decoded: unknown = JSON.parse(line);
+			// Keep validation errors correlated even when the operation cannot be decoded.
+			if (isRecord(decoded) && typeof decoded.id === "string") {
+				if (!decoded.id.trim()) throw new Error("request.id must be a non-empty string");
+				id = decoded.id;
+			}
 			const request = parseDaemonWireRequest(decoded);
-			id = request.id;
 			if (request.token !== this.#token) throw new Error("Daemon broker authentication failed");
 			if (this.#shuttingDown) throw new Error(DAEMON_BROKER_RETIRING_ERROR);
 			if (["start", "send", "stop", "restart"].includes(request.operation.op)) {
