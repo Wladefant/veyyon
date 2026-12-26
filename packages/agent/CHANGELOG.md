@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Parallel tool calls with duplicate or blank IDs now keep distinct IDs across assistant messages, execution events, and results ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Long `--max-time` deadlines now wait for the full duration even when it exceeds the 32-bit timer limit ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Split-turn prefix summaries now include extra context supplied by `session.compacting` hooks ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Tool calls now run when their intent labels exceed 200 characters, including after argument repair ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).

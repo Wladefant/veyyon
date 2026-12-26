@@ -36,6 +36,7 @@ import {
 	captureAssistantTurnRequest,
 	captureToolCallMetrics,
 } from "@veyyon/ai/instrumentation";
+import { appendDuplicateSuffix, MAX_TOOL_CALL_ID_LENGTH } from "@veyyon/ai/providers/transform-messages";
 import { streamSimple } from "@veyyon/ai/stream";
 // The deep path, not the package entry point: this is one string beside the type it
 // fills in, and the entry point re-exports the whole of `@veyyon/ai`.
@@ -787,6 +788,37 @@ function unansweredToolCalls(message: AssistantMessage, messages: ReadonlyArray<
 	);
 }
 
+/** Repair sibling IDs before the assistant snapshot and dispatch records diverge. */
+function ensureUniqueToolCallIds(content: AssistantMessage["content"], messages: readonly AgentMessage[]): void {
+	const toolCalls = content.filter(block => block.type === "toolCall");
+	if (!toolCalls.length) return;
+	const seen = new Set<string>();
+	// Cursor correlates these calls out of band. Keep their IDs even when they occur last.
+	for (const call of toolCalls) {
+		if ((call as CursorExecResolvedCarrier)[kCursorExecResolved]) seen.add(call.id);
+	}
+	let reserved: Set<string> | undefined;
+	let mint = 1;
+	for (const call of toolCalls) {
+		if ((call as CursorExecResolvedCarrier)[kCursorExecResolved]) continue;
+		const original = call.id;
+		if (!original.trim() || seen.has(original)) {
+			// A generated ID must neither steal a later sibling's ID nor match an earlier result.
+			if (!reserved) {
+				reserved = executedToolCallIds(messages);
+				for (const sibling of toolCalls) reserved.add(sibling.id);
+			}
+			let suffix = 1;
+			do {
+				call.id = original.trim()
+					? appendDuplicateSuffix(original, `_dup${suffix++}`, MAX_TOOL_CALL_ID_LENGTH)
+					: `call_${mint++}`;
+			} while (seen.has(call.id) || reserved.has(call.id));
+		}
+		seen.add(call.id);
+	}
+}
+
 /** The fixed inputs of one loop run. */
 interface LoopRun {
 	readonly context: AgentContext;
@@ -1112,6 +1144,7 @@ async function sampleTurn(run: LoopRun, state: LoopState): Promise<AssistantMess
 		// keeps accumulating for its cross-turn cap).
 		state.harmonyRetryAttempt = 0;
 		const message = snapshotAssistantMessage(err.recovered.message);
+		ensureUniqueToolCallIds(message.content, run.context.messages);
 		run.context.messages.push(message);
 		run.stream.push({ type: "message_start", message: snapshotAssistantMessage(message) });
 		run.stream.push({ type: "message_end", message: snapshotAssistantMessage(message) });
@@ -1884,6 +1917,7 @@ class AssistantTurnStream {
 		if (config.transformAssistantMessage) {
 			await config.transformAssistantMessage(finalMessage, this.#run.signal);
 		}
+		ensureUniqueToolCallIds(finalMessage.content, context.messages);
 		if (this.#addedPartial) {
 			context.messages[context.messages.length - 1] = finalMessage;
 		} else {
@@ -1900,6 +1934,7 @@ class AssistantTurnStream {
 		const result = await response.result();
 		this.#rejectHarmonyLeak(result);
 		const trailing = snapshotAssistantMessage(result);
+		ensureUniqueToolCallIds(trailing.content, this.#run.context.messages);
 		const { context, stream } = this.#run;
 		if (this.#addedPartial) {
 			context.messages[context.messages.length - 1] = trailing;
