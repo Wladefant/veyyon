@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- YouTube fetches video metadata and English subtitles in one `yt-dlp` invocation.
 - Read the Docs fetches raw source only from the page’s GitHub or GitLab edit or source link.
 - Web scrapers keep response bodies in one buffer within the byte limit and read meta charset declarations only for HTML and XHTML.
 

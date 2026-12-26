@@ -6,52 +6,30 @@ import type { ScrapeServices } from "../../src/scrapers/types";
 import { handleYouTube } from "../../src/scrapers/youtube";
 import { asRender } from "../helpers/scrapers";
 
-/**
- * WHY: the YouTube handler downloads one subtitle track through yt-dlp, the manual track when
- * yt-dlp lists one and the auto-generated track otherwise, and one download path serves both.
- * This suite drives the real handler against a stand-in yt-dlp that answers the same four
- * invocations (`--dump-json`, `--list-subs`, `--write-sub`, `--write-auto-sub`) from a fixture, so
- * it pins which track is requested, what the transcript section states about its source, and the
- * fallback when the listed manual track cannot be downloaded.
- *
- * It does not cover the yt-dlp download itself or the Parallel extract path.
- */
-
+/** Drive the combined metadata and subtitle command with a fixture executable. */
 const FAKE_YTDLP = `#!/usr/bin/env bash
 set -u
 tracks=$(cat "$(dirname "$0")/tracks")
 out=""
-mode=""
 while [ $# -gt 0 ]; do
-	case "$1" in
-		--dump-json) mode=meta ;;
-		--list-subs) mode=list ;;
-		--write-sub) mode=manual ;;
-		--write-auto-sub) mode=auto ;;
-		-o) shift; out=$1 ;;
-	esac
+	if [ "$1" = "-o" ]; then shift; out=$1; fi
 	shift
 done
 has() { case " $tracks " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
-case "$mode" in
-	meta)
-		printf '%s\\n' '{"title":"Fixture video","channel":"Fixture channel","duration":61,' \\
-			'"upload_date":"20240102","view_count":950}'
-		;;
-	list)
-		has list-manual && echo "[info] Available subtitles for fixture:"
-		has list-auto && echo "[info] Available automatic captions for fixture:"
-		;;
-	manual)
-		has write-manual || exit 1
-		printf '%s\\n' WEBVTT '' '00:00:00.000 --> 00:00:01.000' 'Manual line one' '' \\
-			'00:00:01.000 --> 00:00:02.000' 'Manual line two' > "$out.en.vtt"
-		;;
-	auto)
-		has write-auto || exit 1
-		printf '%s\\n' WEBVTT '' '00:00:00.000 --> 00:00:01.000' 'Auto line one' > "$out.en.vtt"
-		;;
-esac
+manual='{}'
+auto='{}'
+if has list-manual; then
+	manual='{"fr":[{}]}'
+	if has write-manual; then manual='{"en":[{}]}'; fi
+fi
+if has list-auto; then auto='{"en":[{}]}'; fi
+printf '{"title":"Fixture video","channel":"Fixture channel","duration":61,"upload_date":"20240102","view_count":950,"subtitles":%s,"automatic_captions":%s}\\n' "$manual" "$auto"
+if has write-manual; then
+	printf '%s\\n' WEBVTT '' '00:00:00.000 --> 00:00:01.000' 'Manual line one' '' \\
+		'00:00:01.000 --> 00:00:02.000' 'Manual line two' > "$out.en.vtt"
+elif has write-auto; then
+	printf '%s\\n' WEBVTT '' '00:00:00.000 --> 00:00:01.000' 'Auto line one' > "$out.en.vtt"
+fi
 `;
 
 describe("a YouTube transcript prefers manual subtitles over auto captions", () => {
