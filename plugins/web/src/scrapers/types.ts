@@ -208,11 +208,11 @@ function charsetFromContentType(header: string): string | undefined {
 
 /**
  * Decode a response body honoring the declared charset (Content-Type header,
- * then a cheap <meta charset> sniff), falling back to UTF-8.
+ * then a <meta charset> sniff for HTML), falling back to UTF-8.
  */
-function decodeBody(bytes: Buffer, contentTypeHeader: string): string {
+function decodeBody(bytes: Buffer, contentTypeHeader: string, contentType: string): string {
 	let label = charsetFromContentType(contentTypeHeader);
-	if (!label) {
+	if (!label && (contentType === "text/html" || contentType === "application/xhtml+xml")) {
 		// All charsets we can decode are ASCII-compatible in the prefix, so a
 		// latin1 view of the first 2KB is enough to find a <meta charset>.
 		label = /<meta[^>]+charset\s*=\s*["']?([\w-]+)/i.exec(bytes.subarray(0, 2048).toString("latin1"))?.[1];
@@ -346,7 +346,7 @@ async function loadAttempt(
 	}
 
 	const { bytes, truncated } = await readCappedBody(reader, maxBytes);
-	const content = decodeBody(bytes, rawContentType);
+	const content = decodeBody(bytes, rawContentType, contentType);
 	const result: LoadPageResult = { content, contentType, finalUrl, ok: response.ok, status, truncated };
 	return { kind: isBotBlocked(status, content) ? "bot-blocked" : "page", result };
 }
@@ -360,16 +360,25 @@ export async function readCappedBody(
 	reader: Pick<ReadableStreamDefaultReader<Uint8Array>, "read" | "cancel">,
 	maxBytes: number,
 ): Promise<{ bytes: Buffer; truncated: boolean }> {
-	const chunks: Uint8Array[] = [];
-	let totalSize = 0;
+	const limit = Number.isFinite(maxBytes) ? Math.max(0, Math.floor(maxBytes)) : 0;
+	let buf = Buffer.alloc(0);
+	let offset = 0;
 	while (true) {
 		const { done, value } = await reader.read();
-		if (done) return { bytes: Buffer.concat(chunks), truncated: false };
-		chunks.push(value);
-		totalSize += value.length;
-		if (totalSize > maxBytes) {
+		if (done) return { bytes: buf.subarray(0, offset), truncated: false };
+		const remaining = limit - offset;
+		const chunk = value.length > remaining ? value.subarray(0, remaining) : value;
+		const needed = offset + chunk.length;
+		if (needed > buf.length) {
+			const next = Buffer.alloc(Math.min(limit, Math.max(needed, 4096, buf.length * 2)));
+			next.set(buf.subarray(0, offset));
+			buf = next;
+		}
+		buf.set(chunk, offset);
+		offset += chunk.length;
+		if (value.length > remaining) {
 			void reader.cancel().catch(() => {});
-			return { bytes: Buffer.concat(chunks), truncated: true };
+			return { bytes: buf.subarray(0, offset), truncated: true };
 		}
 	}
 }
