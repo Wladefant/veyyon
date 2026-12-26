@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- Skip inaccessible `.git` metadata during repository discovery on `EACCES` or `EPERM` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Preserve run-scoped JavaScript globals when switching runtimes and restore prior values on disposal ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Keep cancelled background jobs visible until their execution ends ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Recreate the global agent lifecycle manager after disposal so later sessions can clean up parked agents ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
