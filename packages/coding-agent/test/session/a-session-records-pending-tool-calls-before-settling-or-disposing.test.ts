@@ -11,9 +11,10 @@
  *   3. A rejection from `message_end` event delivery released the persistence slot unwritten
  *      instead of persisting the finished message before rethrowing.
  *
- * THE CLASS THIS CLOSES: any finished assistant `toolCall` turn or `toolResult` message lost or
+ * THE CLASS THIS CLOSES: finished assistant `toolCall` turns or `toolResult` messages lost or
  * misreported as pending because `message_end` delivery was slower than `agent_end` / `dispose()`,
- * or because event notification rejected.
+ * or because event notification rejected, or `dispose()` hanging on `agent_end` behind an unsettled
+ * `message_end` hook.
  *
  * WHAT IT DOES NOT CATCH: external subprocess runtimes that never execute tools through
  * `AgentSession`, or an OS-level `SIGKILL` before `SessionManager` flushes.
@@ -21,7 +22,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { Agent } from "@veyyon/agent-core";
+import { Agent, type AgentEvent } from "@veyyon/agent-core";
 import type { AssistantMessage, ToolResultMessage } from "@veyyon/ai";
 import { AuthStorage } from "@veyyon/ai/auth-storage";
 import { emptyUsage } from "@veyyon/catalog/models";
@@ -110,6 +111,12 @@ describe("a session records pending tool calls before settling or disposing", ()
 			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
 			convertToLlm,
 		});
+		const originalSubscribe = agent.subscribe.bind(agent);
+		let capturedAgentListener: ((event: AgentEvent) => unknown) | undefined;
+		const subscribeSpy = vi.spyOn(agent, "subscribe").mockImplementation(listener => {
+			capturedAgentListener = listener as (event: AgentEvent) => unknown;
+			return originalSubscribe(listener);
+		});
 		const session = new AgentSession({
 			agent,
 			sessionManager,
@@ -117,8 +124,11 @@ describe("a session records pending tool calls before settling or disposing", ()
 			modelRegistry,
 			extensionRunner,
 		});
+		subscribeSpy.mockRestore();
+		if (!capturedAgentListener) throw new Error("expected AgentSession to subscribe to Agent");
+		const agentListener = capturedAgentListener;
 		sessions.push(session);
-		return { agent, session, sessionManager, extensionRunner };
+		return { agent, agentListener, session, sessionManager, extensionRunner };
 	}
 
 	it("drains queued assistant toolCall and toolResult writes before agent_end settles", async () => {
@@ -243,5 +253,70 @@ describe("a session records pending tool calls before settling or disposing", ()
 
 		expect(elapsedMs).toBeLessThan(1_000);
 		neverSettles.resolve();
+	});
+
+	it("bounds dispose when a message_end hook never resolves and agent_end has already arrived", async () => {
+		const neverSettles = Promise.withResolvers<void>();
+		const { agent, session } = await createSessionWithMessageEndHook(() => neverSettles.promise);
+		const assistant = makeToolCallAssistant("call-hang-agent-end-1", 5_000);
+
+		agent.emitExternalEvent({ type: "message_end", message: assistant });
+		agent.emitExternalEvent({ type: "agent_end", messages: [assistant] });
+		for (let i = 0; i < 5; i++) await Promise.resolve();
+
+		const startedAt = Date.now();
+		await session.dispose({ agentLoopSettleTimeoutMs: 50 });
+		const elapsedMs = Date.now() - startedAt;
+
+		expect(elapsedMs).toBeLessThan(1_000);
+		neverSettles.resolve();
+	});
+
+	it("preserves undefined event-delivery rejections and combines dual event/persistence failures", async () => {
+		const { agentListener, sessionManager, extensionRunner } = await createSessionWithMessageEndHook(() => {});
+		vi.spyOn(extensionRunner, "emit").mockImplementation(event => {
+			if (event.type === "message_end") {
+				return Promise.reject(undefined);
+			}
+			return Promise.resolve(undefined);
+		});
+
+		const assistant = makeToolCallAssistant("call-undef-reject-1", 6_000);
+		let undefinedRejected = false;
+		let undefinedReason: unknown = Symbol("not-caught");
+		try {
+			await agentListener({ type: "message_end", message: assistant });
+		} catch (error) {
+			undefinedRejected = true;
+			undefinedReason = error;
+		}
+		expect(undefinedRejected).toBe(true);
+		expect(undefinedReason).toBeUndefined();
+		const persistedRoles = sessionManager
+			.getBranch()
+			.flatMap(entry => (entry.type === "message" ? [entry.message.role] : []));
+		expect(persistedRoles).toEqual(["assistant"]);
+
+		const eventFailure = new Error("event delivery failed");
+		const persistFailure = new Error("session write failed");
+		vi.spyOn(extensionRunner, "emit").mockImplementation(event => {
+			if (event.type === "message_end") {
+				return Promise.reject(eventFailure);
+			}
+			return Promise.resolve(undefined);
+		});
+		vi.spyOn(sessionManager, "appendMessage").mockImplementation(() => {
+			throw persistFailure;
+		});
+
+		const result = makeToolResult("call-undef-reject-1", 6_001);
+		let combinedError: unknown;
+		try {
+			await agentListener({ type: "message_end", message: result });
+		} catch (error) {
+			combinedError = error;
+		}
+		expect(combinedError).toBeInstanceOf(AggregateError);
+		expect((combinedError as AggregateError).errors).toEqual([eventFailure, persistFailure]);
 	});
 });

@@ -84,6 +84,7 @@ import {
 	postmortem,
 	prompt,
 	Snowflake,
+	untilAborted,
 	withTimeout,
 } from "@veyyon/utils";
 import { contentText } from "@veyyon/utils/content-text";
@@ -766,6 +767,7 @@ export class AgentSession {
 	/** The per-family service tiers `/fast` and `tier.*` set, and the tier each request resolves to. */
 	readonly #tiers: ServiceTiers;
 	#isDisposed = false;
+	readonly #disposeAbortController = new AbortController();
 	#wakeAbortController = new AbortController();
 	#turnsFencedForCancellation = false;
 	/** Subscribers, the extension forwarding every session event passes through, and the held `agent_end`. */
@@ -2817,7 +2819,15 @@ export class AgentSession {
 			case "agent_end": {
 				// Drain queued message_end writes so assistant toolCall turns and toolResult entries
 				// are on the session branch before agent_end settles or prompt() returns.
-				await this.#persistence.drain();
+				// Abort the wait once dispose() begins so #continuations.cancel() cannot deadlock
+				// behind a never-resolving message_end hook; dispose() runs its own bounded drain.
+				try {
+					await untilAborted(this.#disposeAbortController.signal, () => this.#persistence.drain());
+				} catch (error) {
+					if (this.#disposeAbortController.signal.aborted) return;
+					throw error;
+				}
+				if (this.#disposeAbortController.signal.aborted) return;
 				await this.#events.send(expandAgentEndEvent(this, event));
 				const settledMessages = this.agent.state.messages;
 				await this.#goalRuntime.onAgentEnd();
@@ -2862,19 +2872,27 @@ export class AgentSession {
 		} else if (message.role === "toolResult") {
 			this.#applyToolResultState(message);
 		}
-		let sendError: unknown;
+		let eventRejected = false;
+		let eventError: unknown;
 		try {
 			await this.#events.send(displayEvent);
 		} catch (error) {
-			sendError = error;
+			eventRejected = true;
+			eventError = error;
 		}
 		try {
 			await this.#persistence.persistMessageEnd(message, persistence, interruptedThinkingMessage);
-		} catch (error) {
+		} catch (persistError) {
 			persistence?.release();
-			throw error;
+			if (eventRejected) {
+				throw new AggregateError(
+					[eventError, persistError],
+					"message_end event delivery and session persistence both failed",
+				);
+			}
+			throw persistError;
 		}
-		if (sendError !== undefined) throw sendError;
+		if (eventRejected) throw eventError;
 		if (message.role === "assistant") {
 			await this.#onAssistantMessageEnd(message);
 		} else if (message.role === "toolResult") {
@@ -3259,6 +3277,7 @@ export class AgentSession {
 	 */
 	beginDispose(): void {
 		this.#isDisposed = true;
+		this.#disposeAbortController.abort();
 		this.#wakeAbortController.abort();
 		this.#irc.flushPending();
 		this.yieldQueue.clear();

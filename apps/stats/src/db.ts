@@ -51,7 +51,8 @@ const BACKFILL_PENDING = "pending";
 const USER_MESSAGES_BACKFILL_KEY = "user_messages_v8";
 const USER_MESSAGE_LINKS_REPAIR_KEY = "user_message_links_v1";
 const PRIORITY_PREMIUM_REQUESTS_BACKFILL_KEY = "premium_requests_priority_v1";
-const AGENT_TYPE_BACKFILL_KEY = "agent_type_v1";
+// v2 reclassifies pre-existing orphan-task-* transcripts in messages and tool_calls as subagent.
+const AGENT_TYPE_BACKFILL_KEY = "agent_type_v2";
 const FORK_DEDUPE_KEY = "fork_dedupe_v1";
 // Replay history after #1619 excluded synthetic errors for tools that never ran.
 const TOOL_CALLS_BACKFILL_KEY = "tool_calls_v2";
@@ -974,27 +975,34 @@ function backfillToolCalls(database: Database): void {
 }
 
 /**
- * Reclassify pre-existing `messages` rows by agent type once, after the
- * `agent_type` column is added to an older database (every prior row defaulted
- * to 'main' on the ALTER). Classification is purely path-based — derived from
- * the stored `session_file` — so no session re-parse is needed. Idempotent and
- * crash-safe: enrolled (PENDING) only at migration time in {@link initDb} and
- * marked COMPLETE inside the same transaction that applies the updates, so an
- * interrupted run rolls back and retries on the next init.
+ * Reclassify pre-existing `messages` and `tool_calls` rows by agent type once,
+ * after the `agent_type` column is added or the path classification rules change
+ * (for example v2 moving previously indexed `orphan-task-*` rows from `main` to
+ * `subagent`). Classification is purely path-based — derived from the stored
+ * `session_file` — so no session re-parse is needed. Idempotent and crash-safe:
+ * enrolled (PENDING) at init time in {@link prepareStatsDb} and marked COMPLETE
+ * inside the same transaction that applies the updates, so an interrupted run
+ * rolls back and retries on the next init.
  */
 function backfillAgentType(database: Database): void {
 	if (readBackfillState(database, AGENT_TYPE_BACKFILL_KEY) !== BACKFILL_PENDING) return;
 
-	const sessionFiles = database.prepare("SELECT DISTINCT session_file FROM messages").all() as {
+	const sessionFiles = database
+		.prepare("SELECT DISTINCT session_file FROM messages UNION SELECT DISTINCT session_file FROM tool_calls")
+		.all() as {
 		session_file: string;
 	}[];
-	const update = database.prepare("UPDATE messages SET agent_type = ? WHERE session_file = ?");
+	const updateMessages = database.prepare("UPDATE messages SET agent_type = ? WHERE session_file = ?");
+	const updateToolCalls = database.prepare("UPDATE tool_calls SET agent_type = ? WHERE session_file = ?");
 	const markComplete = database.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)");
 	const apply = database.transaction(() => {
 		for (const { session_file } of sessionFiles) {
 			const agentType = classifyAgentType(session_file);
-			// Rows already default to 'main'; only the nested transcripts move.
-			if (agentType !== "main") update.run(agentType, session_file);
+			// Rows already default to 'main'; only non-main transcripts move.
+			if (agentType !== "main") {
+				updateMessages.run(agentType, session_file);
+				updateToolCalls.run(agentType, session_file);
+			}
 		}
 		markComplete.run(AGENT_TYPE_BACKFILL_KEY, BACKFILL_COMPLETE);
 	});

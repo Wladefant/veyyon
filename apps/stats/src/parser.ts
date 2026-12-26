@@ -630,7 +630,11 @@ export async function listAllSessionFiles(): Promise<string[]> {
 		if (entry.isDirectory()) {
 			const files = await listSessionFiles(fullPath);
 			for (let fi = 0; fi < files.length; fi++) allFiles.push(files[fi]!);
-		} else if (entry.isFile() && isSessionFileName(entry.name)) {
+		} else if (
+			entry.isFile() &&
+			entry.name.startsWith(ORPHAN_AGENT_TRANSCRIPT_PREFIX) &&
+			isSessionFileName(entry.name)
+		) {
 			allFiles.push(fullPath);
 		}
 	}
