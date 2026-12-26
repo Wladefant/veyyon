@@ -8,6 +8,7 @@
  * applied frame, so React change detection is reference equality all the way.
  */
 
+import { exponentialBackoffDelay } from "@veyyon/utils/backoff";
 import type {
 	AgentLifecyclePayload,
 	AgentProgressPayload,
@@ -109,6 +110,8 @@ export class GuestClient {
 	#noticeSeq = 0;
 	#everConnected = false;
 	#welcomed = false;
+	#rejoinAttempts = 0;
+	#rejoinTimer: Timer | null = null;
 	#welcomeTimer: Timer | null = null;
 	#snapshotProgressTimer: Timer | null = null;
 
@@ -162,6 +165,7 @@ export class GuestClient {
 	}
 
 	close(): void {
+		this.#resetRejoin();
 		this.#clearWelcomeTimer();
 		this.#clearSnapshotProgressTimer();
 		this.#socket.close();
@@ -221,14 +225,43 @@ export class GuestClient {
 		this.#applyFrameSafe(frame);
 	}
 
-	#handleOpen(): void {
+	#sendHello(): void {
 		this.#socket.send({ t: "hello", proto: COLLAB_PROTO, name: this.#name, writeToken: this.#writeToken });
+	}
+
+	#handleOpen(): void {
+		this.#sendHello();
 		this.#phase = this.#everConnected ? "reconnecting" : "waiting";
 		this.#everConnected = true;
 		this.#commit();
 	}
 
+	#resetRejoin(): void {
+		if (this.#rejoinTimer !== null) clearTimeout(this.#rejoinTimer);
+		this.#rejoinTimer = null;
+		this.#rejoinAttempts = 0;
+	}
+
+	#rejoin(): void {
+		if (this.#rejoinTimer !== null || this.#phase === "ended") return;
+		this.#clearSnapshotProgressTimer();
+		this.#phase = "reconnecting";
+		const attempt = this.#rejoinAttempts++;
+		if (attempt === 0) {
+			this.#sendHello();
+			return;
+		}
+		this.#rejoinTimer = setTimeout(
+			() => {
+				this.#rejoinTimer = null;
+				this.#sendHello();
+			},
+			exponentialBackoffDelay(attempt - 1, { jitterSpread: "below" }),
+		);
+	}
+
 	#handleClose(reason: string, willReconnect: boolean): void {
+		this.#resetRejoin();
 		this.#clearSnapshotProgressTimer();
 		if (this.#phase === "ended") return;
 		if (willReconnect) {
@@ -241,6 +274,7 @@ export class GuestClient {
 
 	#end(reason: string): void {
 		if (this.#phase === "ended") return;
+		this.#resetRejoin();
 		this.#clearWelcomeTimer();
 		this.#clearSnapshotProgressTimer();
 		this.#phase = "ended";
@@ -287,6 +321,7 @@ export class GuestClient {
 				this.#end(`failed to apply session snapshot: ${err instanceof Error ? err.message : String(err)}`);
 				return;
 			}
+			if (frame.t === "welcome") this.#rejoin();
 			this.#pushNotice("error", `failed to apply ${frame.t} frame`);
 			this.#commit();
 		}
@@ -298,6 +333,8 @@ export class GuestClient {
 				this.#applyWelcome(frame);
 				break;
 			case "snapshot-chunk":
+				// Chunks from a rejected welcome cannot complete the prior replica.
+				if (this.#rejoinAttempts > 0) return;
 				// Stream transcript fragments into the live snapshot. The host
 				// always closes the train with `final: true`; that flip is what
 				// moves the guest from "waiting" to "live".
@@ -384,6 +421,7 @@ export class GuestClient {
 		this.#readOnly = readOnly;
 		this.#clearUiRequests();
 		this.#welcomed = true;
+		this.#resetRejoin();
 		this.#clearWelcomeTimer();
 		this.#settleSnapshotProgress(snapshotComplete);
 		this.#endedReason = null;
