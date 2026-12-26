@@ -10,12 +10,12 @@ import type { Effort, ImageContent, Model, ToolExample } from "@veyyon/ai";
 import type { FileEntry } from "@veyyon/kernel/session/session-entries";
 import type { BashResult } from "../../exec/bash-executor";
 import type { ContextUsage } from "../../extensibility/extensions/types";
+import type { SecretRequestMetadata, SecretSubmission } from "../../secrets/intake-wire";
 import type { AgentSessionEvent, SessionStats } from "../../session/agent-session-types";
 import type { BackgroundConversation, BackgroundHandoff } from "../../session/background-sessions";
 import type { AvailableSlashCommandSource } from "../../slash-commands/available-commands";
 import type { AgentEventPayload, AgentLifecyclePayload, AgentProgress, AgentProgressPayload } from "../../task";
 import type { TodoPhase } from "../../tools/agent/todo";
-import type { SecretRequestMetadata, SecretSubmission } from "../../secrets/intake-wire";
 
 // ============================================================================
 // RPC Commands (stdin)
@@ -195,7 +195,13 @@ export type RpcResponse =
 
 	// State
 	| { id?: string; type: "response"; command: "get_state"; success: true; data: RpcSessionState }
-	| { id?: string; type: "response"; command: "secret_request"; success: true; data: { request: SecretRequestMetadata } }
+	| {
+			id?: string;
+			type: "response";
+			command: "secret_request";
+			success: true;
+			data: { request: SecretRequestMetadata };
+	  }
 	| {
 			id?: string;
 			type: "response";
@@ -365,7 +371,19 @@ export interface RpcSecretRequestFrame {
 
 /** Emitted when an extension needs user input */
 export type RpcExtensionUIRequest =
-	| { type: "extension_ui_request"; id: string; method: "select"; title: string; options: string[]; timeout?: number }
+	| {
+			type: "extension_ui_request";
+			id: string;
+			method: "select";
+			title: string;
+			options: string[];
+			initialIndex?: number;
+			selectionMarker?: "radio" | "checkbox";
+			checkedIndices?: number[];
+			/** Only the leading options get markers. Trailing rows are actions. */
+			markableCount?: number;
+			timeout?: number;
+	  }
 	| { type: "extension_ui_request"; id: string; method: "confirm"; title: string; message: string; timeout?: number }
 	| {
 			type: "extension_ui_request";

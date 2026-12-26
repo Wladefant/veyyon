@@ -206,6 +206,12 @@ export class RpcExtensionUIContext implements ExtensionUIContext {
 				method: "select",
 				title,
 				options: options.map(getExtensionUISelectOptionLabel),
+				...(dialogOptions?.initialIndex !== undefined && { initialIndex: dialogOptions.initialIndex }),
+				...(dialogOptions?.selectionMarker !== undefined && { selectionMarker: dialogOptions.selectionMarker }),
+				...(dialogOptions?.checkedIndices !== undefined && {
+					checkedIndices: dialogOptions.checkedIndices.slice(),
+				}),
+				...(dialogOptions?.markableCount !== undefined && { markableCount: dialogOptions.markableCount }),
 				timeout: dialogOptions?.timeout,
 			},
 			response => parseValueDialogResponse(response, dialogOptions),
