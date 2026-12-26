@@ -350,6 +350,22 @@ function loadTools(ctx: LoadContext): Promise<LoadResult<DiscoveredCustomTool>> 
 // MCP Servers
 // =============================================================================
 
+export function pluginMCPTimeout(
+	value: unknown,
+	serverName: string,
+	mcpPath: string,
+	warnings: string[],
+): number | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value !== "number" || !Number.isFinite(value) || value < 1000) {
+		warnings.push(
+			`[claude-plugins] Ignoring timeout for MCP server "${serverName}" in ${mcpPath}: expected a finite number of at least 1000 ms, using the default`,
+		);
+		return undefined;
+	}
+	return value;
+}
+
 async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> {
 	const items: MCPServer[] = [];
 	const { roots, warnings } = await pluginRootsFor(ctx);
@@ -394,7 +410,7 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 			if (!isRecord(serverCfg)) continue;
 			const raw = serverCfg as {
 				enabled?: boolean;
-				timeout?: number;
+				timeout?: unknown;
 				command?: string;
 				args?: string[];
 				env?: Record<string, string>;
@@ -419,10 +435,11 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 			// Root relative command/cwd at the plugin's config directory, not the
 			// session cwd (MCP stdio spawning resolves relative values there).
 			const rooted = resolvePluginStdioPaths({ command: substitutedCommand, cwd: substitutedCwd }, root.path);
+			const timeout = pluginMCPTimeout(raw.timeout, serverName, mcpPath, warnings);
 			const server: MCPServer = {
 				name: namespacedName,
 				...(raw.enabled !== undefined && { enabled: raw.enabled }),
-				...(raw.timeout !== undefined && { timeout: raw.timeout }),
+				...(timeout !== undefined && { timeout }),
 				...(rooted.command !== undefined && { command: rooted.command }),
 				...(raw.args !== undefined && { args: substitutePluginRoot(raw.args, root.path) }),
 				...(raw.env !== undefined && { env: substitutePluginRoot(raw.env, root.path) }),

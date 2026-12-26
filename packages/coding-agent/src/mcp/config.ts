@@ -4,7 +4,7 @@
  * Uses the capability system to load MCP servers from multiple sources.
  */
 
-import { getMCPConfigPath } from "@veyyon/utils";
+import { getMCPConfigPath, logger } from "@veyyon/utils";
 import type { MCPServer } from "../discovery";
 import { loadCapability } from "../discovery";
 import { mcpCapability } from "../discovery/capability/mcp";
@@ -163,6 +163,7 @@ export async function loadAllMCPConfigs(cwd: string, options?: LoadMCPConfigsOpt
 		sources = browserResult.sources;
 	}
 
+	for (const warning of result.warnings) logger.warn(warning);
 	return { configs, exaApiKeys, sources, warnings: result.warnings };
 }
 
