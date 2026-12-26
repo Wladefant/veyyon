@@ -76,15 +76,16 @@ function stripUrlCredentials(url: string): string {
 }
 
 function extractStandard(pathname: string, _hash: string): { user: string; project: string } | null {
-	const [, user, project] = pathname.split("/", 3);
+	const [, user, rawProject] = pathname.split("/", 3);
+	const project = rawProject?.replace(/\.git$/, "");
 	if (!user || !project) return null;
-	return { user, project: project.replace(/\.git$/, "") };
+	return { user, project };
 }
 
 function extractGitLab(pathname: string, _hash: string): { user: string; project: string } | null {
 	const path = pathname.startsWith("/") ? pathname.slice(1) : pathname;
 	if (path.includes("/-/") || path.includes("/archive.tar.gz")) return null;
-	const segments = path.split("/");
+	const segments = path.replace(/\/+$/, "").split("/");
 	let project = segments.pop();
 	if (!project) return null;
 	project = project.replace(/\.git$/, "");
@@ -202,54 +203,43 @@ function tryKnownHostSource(
 }
 
 function parseGenericGitUrl(url: string): GitSource | null {
-	const { repo: repoWithoutRef, ref } = splitRef(url);
+	const bare = !url.startsWith("git@") && !/^(?:https?|ssh|git):\/\//.test(url);
+	if (bare && !url.includes("/")) return null;
+	const { repo: repoWithoutRef, ref } = splitRef(bare ? `https://${url}` : url);
 	let repo = repoWithoutRef;
 	let host = "";
 	let repoPath = "";
+	let hashRef: string | undefined;
 
 	const scpLikeMatch = repoWithoutRef.match(/^git@([^:]+):(.+)$/);
 	if (scpLikeMatch) {
 		host = scpLikeMatch[1] ?? "";
 		repoPath = scpLikeMatch[2] ?? "";
-	} else if (/^https?:\/\/|^ssh:\/\/|^git:\/\//.test(repoWithoutRef)) {
+	} else {
 		try {
 			const parsed = new URL(repoWithoutRef);
 			if (parsed.hash) {
-				try {
-					decodeURIComponent(parsed.hash.slice(1));
-				} catch {
-					// Undecodable ref: refuse the spec rather than clone the default branch. Same as above.
-					return null;
-				}
+				hashRef = decodeURIComponent(parsed.hash.slice(1));
+				parsed.hash = "";
+				repo = parsed.toString();
 			}
-			host = parsed.hostname;
-			repoPath = parsed.pathname.replace(/^\/+/, "");
-			repo = stripUrlCredentials(repoWithoutRef);
-		} catch {
-			// Carried a protocol prefix but is not a parseable URL, so there is nothing to clone. Null is the
-			// parser's negative answer, not a swallowed failure.
-			return null;
-		}
-	} else {
-		const slashIndex = repoWithoutRef.indexOf("/");
-		if (slashIndex < 0) return null;
-		repo = `https://${repoWithoutRef}`;
-		try {
-			const parsed = new URL(repo);
 			host = parsed.hostname;
 			repoPath = parsed.pathname.replace(/^\/+/, "");
 			repo = stripUrlCredentials(repo);
 		} catch {
-			// `host/user/repo` with an https prefix bolted on still did not parse, so this is not a git URL.
+			// Refuse malformed URLs and undecodable refs.
 			return null;
 		}
-		if (!host.includes(".") && host !== "localhost") return null;
+		if (bare && !host.includes(".") && host !== "localhost") return null;
 	}
 
+	// A rejected known-host URL can reach this fallback with an empty project.
+	if (repoPath.endsWith("/.git")) return null;
 	const normalizedPath = repoPath.replace(/\.git$/, "").replace(/^\/+/, "");
 	if (!host || !normalizedPath || normalizedPath.split("/").length < 2) return null;
 
-	return { type: "git", repo, host, path: normalizedPath, ref, pinned: Boolean(ref) };
+	const effectiveRef = ref || hashRef || undefined;
+	return { type: "git", repo, host, path: normalizedPath, ref: effectiveRef, pinned: Boolean(effectiveRef) };
 }
 
 /**
