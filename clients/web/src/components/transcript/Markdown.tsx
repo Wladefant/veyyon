@@ -31,13 +31,51 @@ const md = new Marked({
 	breaks: true,
 });
 
-export const Markdown = memo(function Markdown({ text }: { text: string }): ReactNode {
-	const html = useMemo(() => {
-		try {
-			return md.parse(text, { async: false });
-		} catch {
-			return escapeHtml(text);
+export function splitMarkdownStablePrefix(text: string): { stable: string; tail: string } {
+	// Definitions can change the rendering of earlier paragraphs.
+	if (/^[ \t]*\[[^\]]+\]:/m.test(text)) return { stable: "", tail: text };
+
+	let boundary = 0;
+	let fence = "";
+	let start = 0;
+	while (start < text.length) {
+		const end = text.indexOf("\n", start);
+		if (end === -1) break;
+		const line = text.slice(start, end).replace(/\r$/, "");
+		start = end + 1;
+		if (fence) {
+			const closer = /^ {0,3}(`+|~+)[ \t]*$/.exec(line);
+			if (closer?.[1].startsWith(fence)) fence = "";
+			continue;
 		}
-	}, [text]);
-	return <div className="tr-md" dangerouslySetInnerHTML={{ __html: html }} />;
+		const opener = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+		if (opener && (opener[1][0] === "~" || !opener[2].includes("`"))) {
+			fence = opener[1];
+			continue;
+		}
+		if (/^[ \t]*$/.test(line)) {
+			boundary = start;
+			continue;
+		}
+		// Containers and raw HTML can span blank lines. Keep ambiguous blocks together.
+		const container = /^ {0,3}(?:>|(?:[-+*]|\d+[.)])(?:[ \t]|$))|^(?: {4}|\t)/;
+		const rawHtml = /^ {0,3}<(?:script\b|pre\b|style\b|textarea\b|!|\?)/i;
+		if (container.test(line) || rawHtml.test(line)) break;
+	}
+	return { stable: text.slice(0, boundary), tail: text.slice(boundary) };
+}
+
+function parseMarkdown(text: string): string {
+	try {
+		return md.parse(text, { async: false });
+	} catch {
+		return escapeHtml(text);
+	}
+}
+
+export const Markdown = memo(function Markdown({ text }: { text: string }): ReactNode {
+	const { stable, tail } = splitMarkdownStablePrefix(text);
+	const prefixHtml = useMemo(() => parseMarkdown(stable), [stable]);
+	const tailHtml = useMemo(() => parseMarkdown(tail), [tail]);
+	return <div className="tr-md" dangerouslySetInnerHTML={{ __html: prefixHtml + tailHtml }} />;
 });
