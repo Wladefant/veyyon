@@ -131,11 +131,11 @@ function entryParentId(entry: SessionLogEntry): string | null {
 }
 
 /**
- * Build user-message stats from an entry. Returns null for empty/synthetic content.
+ * Build user-message stats from an entry. Skip empty, synthetic and agent-attributed messages.
  */
 function extractUserStats(entry: SessionMessageEntry, context: SessionParseContext): UserMessageStats | null {
-	const msg = entry.message as { role: "user"; content?: unknown; synthetic?: boolean };
-	if (msg.role !== "user" || msg.synthetic) return null;
+	const msg = entry.message as { role: "user"; content?: unknown; synthetic?: boolean; attribution?: string };
+	if (msg.role !== "user" || msg.synthetic || msg.attribution === "agent") return null;
 	const text = contentText(msg.content, { separator: "" });
 	if (!text.trim()) return null;
 	const metrics = computeUserMessageMetrics(text);
