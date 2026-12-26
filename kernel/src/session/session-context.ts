@@ -728,8 +728,8 @@ export function* readBranchMessagesForReplay(branch: readonly SessionEntry[]): I
  * dangling call, which render as phantom failed calls and re-inject the failed batch into the model's
  * context: the rewind/restore loop.
  *
- * Outside the transcript, a never-ran placeholder result whose call is on no assistant turn of the
- * path is dropped too. A classifier-refused turn is not written to the log, and older logs still hold
+ * Outside the transcript, a never-ran placeholder result whose call is absent from both local turns
+ * and replay history is dropped too. A classifier-refused turn is not written to the log, and older logs still hold
  * the placeholders the loop paired with its calls; `transformMessages` folds an unpaired result into a
  * user note, which replayed the refusal text on every request after a resume. A result whose tool ran
  * is kept and folded, because its output is real.
@@ -775,9 +775,35 @@ function declaresCall(message: AgentMessage | undefined, callId: string): boolea
 	);
 }
 
-/** Remove from {@link resultIds} every id a `toolCall` block of {@link messages} declares. */
+/** A remote summary replays calls without a local assistant turn. Outputs consume those calls. */
+function collectReplayToolCallIds(message: AgentMessage): Set<string> {
+	const ids = new Set<string>();
+	if (message.role !== "compactionSummary") return ids;
+	const payload = message.providerPayload;
+	if (payload?.type !== "openaiResponsesHistory" || !Array.isArray(payload.items)) return ids;
+	for (const item of payload.items) {
+		if (!item || typeof item !== "object") continue;
+		const { type, call_id: id } = item;
+		if (typeof id !== "string" || !id) continue;
+		if (type === "function_call" || type === "custom_tool_call") ids.add(id);
+		else if (type === "function_call_output" || type === "custom_tool_call_output") ids.delete(id);
+	}
+	return ids;
+}
+
+/** Remove ids declared by local assistant turns or still awaiting results in replay history. */
 function forgetAnsweredCalls(messages: readonly AgentMessage[], resultIds: Set<string>): void {
 	for (const message of messages) {
+		if (message.role === "compactionSummary") {
+			const replayIds = collectReplayToolCallIds(message);
+			if (replayIds.size === 0) continue;
+			// Responses results can append the item id to the wire call_id.
+			for (const id of resultIds) {
+				const separator = id.indexOf("|");
+				if (replayIds.has(id) || (separator > 0 && replayIds.has(id.slice(0, separator)))) resultIds.delete(id);
+			}
+			if (resultIds.size === 0) return;
+		}
 		if (message.role !== "assistant") continue;
 		for (const block of message.content) {
 			if (block.type === "toolCall" && resultIds.delete(block.id) && resultIds.size === 0) return;
