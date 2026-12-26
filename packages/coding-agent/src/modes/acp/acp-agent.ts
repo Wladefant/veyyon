@@ -1115,6 +1115,7 @@ export class AcpAgent implements Agent {
 	async #createNewSessionRecord(cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
 		this.#resolveMcpServerConfigs(mcpServers);
 		const session = await this.#createSession(path.resolve(cwd));
+		session.sessionManager.enableWriterLease();
 		return await this.#registerPreparedSession(session, mcpServers, { ensureOnDisk: true });
 	}
 
@@ -1185,17 +1186,31 @@ export class AcpAgent implements Agent {
 		const mcpServers = params.mcpServers ?? [];
 		this.#resolveMcpServerConfigs(mcpServers);
 		const sourcePath = await this.#resolveForkSourceSessionPath(params.sessionId);
-		const session = await this.#createSession(path.resolve(params.cwd));
+		const resolvedCwd = path.resolve(params.cwd);
+		const session = await this.#createSession(resolvedCwd);
+		let forkedPath: string | undefined;
 		try {
-			const success = await session.switchSession(sourcePath);
+			const forkedManager = await SessionManager.forkFrom(
+				sourcePath,
+				resolvedCwd,
+				session.sessionManager.getSessionDir(),
+				undefined,
+				{ suppressBreadcrumb: true },
+			);
+			forkedPath = forkedManager.getSessionFile();
+			await forkedManager.close();
+			if (!forkedPath) {
+				throw new Error(`ACP session fork failed: ${params.sessionId}`);
+			}
+			session.sessionManager.enableWriterLease();
+			const success = await session.switchSession(forkedPath);
 			if (!success) {
 				throw new Error(`ACP session fork was cancelled: ${params.sessionId}`);
 			}
-			const forked = await session.fork();
-			if (!forked) {
-				throw new Error(`ACP session fork failed: ${params.sessionId}`);
-			}
 		} catch (error) {
+			if (forkedPath) {
+				await session.sessionManager.dropSession(forkedPath).catch(() => undefined);
+			}
 			await disposeStandaloneSession(session);
 			throw error;
 		}
@@ -1210,6 +1225,7 @@ export class AcpAgent implements Agent {
 	): Promise<ManagedSessionRecord> {
 		this.#resolveMcpServerConfigs(mcpServers);
 		const session = await this.#createSession(path.resolve(cwd));
+		session.sessionManager.enableWriterLease();
 		try {
 			const success = await session.switchSession(sessionPath);
 			if (!success) {

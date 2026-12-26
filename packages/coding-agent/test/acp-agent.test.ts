@@ -74,6 +74,7 @@ import { coldFieldsOf } from "@veyyon/kernel/session/session-cold-payloads";
 import type { SessionEntry } from "@veyyon/kernel/session/session-entries";
 import { STREAM_LOAD_THRESHOLD_BYTES } from "@veyyon/kernel/session/session-loader";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
+import { MemorySessionStorage } from "@veyyon/kernel/session/session-storage";
 import { setAgentDir, TempDir } from "@veyyon/utils";
 import { type } from "arktype";
 import type { z } from "zod/v4";
@@ -86,6 +87,29 @@ import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } f
  * `.safeParse` directly rather than through the ArkType-only `expectAcpStructure`
  * helper in `./helpers/acp-schema`.
  */
+async function appendOutOfBandEntries(
+	file: string,
+	cwd: string,
+	write: (manager: SessionManager) => void,
+): Promise<void> {
+	const existing = await fsp.readFile(file, "utf8");
+	const storage = new MemorySessionStorage();
+	storage.writeTextSync(file, existing);
+	const scratch = await SessionManager.open(file, cwd, storage, { suppressBreadcrumb: true });
+	const beforeCount = scratch.getEntries().length;
+	write(scratch);
+	await scratch.flush();
+	const updated = await storage.readText(file);
+	await scratch.close();
+	const oldLines = existing.split("\n").filter(line => line.length > 0);
+	const newLines = updated.split("\n").filter(line => line.length > 0);
+	const appended = newLines.slice(oldLines.length);
+	if (appended.length < scratch.getEntries().length - beforeCount) {
+		throw new Error("Expected out-of-band helper to serialize appended entries");
+	}
+	await fsp.appendFile(file, `${appended.join("\n")}\n`, "utf8");
+}
+
 function expectAcpStructure(schema: z.ZodType, value: unknown): void {
 	const result = schema.safeParse(value);
 	expect(result.success, result.success ? undefined : JSON.stringify(result.error.issues, null, 2)).toBe(true);
@@ -1536,11 +1560,10 @@ describe("ACP agent", () => {
 		if (!file) throw new Error("ACP session has no transcript file");
 
 		const appendExternalTurn = async (marker: string): Promise<void> => {
-			const external = await SessionManager.open(file, harness.cwdA);
-			external.appendMessage({ role: "user", content: `Store ${marker}.`, timestamp: Date.now() });
-			external.appendMessage(makeAssistantMessage(`Stored ${marker}.`));
-			await external.flush();
-			await external.close();
+			await appendOutOfBandEntries(file, harness.cwdA, external => {
+				external.appendMessage({ role: "user", content: `Store ${marker}.`, timestamp: Date.now() });
+				external.appendMessage(makeAssistantMessage(`Stored ${marker}.`));
+			});
 		};
 		const visibleText = (): string[] =>
 			harness.updates.flatMap(({ sessionId, update }) =>
@@ -1619,13 +1642,12 @@ describe("ACP agent", () => {
 		if (!file) throw new Error("ACP session has no transcript file");
 
 		const marker = "EXTERNAL-RETRY";
-		const external = await SessionManager.open(file, harness.cwdA);
-		external.appendMessage({ role: "user", content: `Store ${marker}.`, timestamp: Date.now() });
-		external.appendMessage(makeAssistantMessage(`Stored ${marker}.`));
-		external.appendCustomMessageEntry("visible-custom", "VISIBLE-CUSTOM-REPLAY", true);
-		external.appendCustomMessageEntry("hidden-custom", "HIDDEN-CUSTOM-REPLAY", false);
-		await external.flush();
-		await external.close();
+		await appendOutOfBandEntries(file, harness.cwdA, external => {
+			external.appendMessage({ role: "user", content: `Store ${marker}.`, timestamp: Date.now() });
+			external.appendMessage(makeAssistantMessage(`Stored ${marker}.`));
+			external.appendCustomMessageEntry("visible-custom", "VISIBLE-CUSTOM-REPLAY", true);
+			external.appendCustomMessageEntry("hidden-custom", "HIDDEN-CUSTOM-REPLAY", false);
+		});
 
 		harness.updates.length = 0;
 		harness.deliveryFailure.next = new Error("client connection dropped");
@@ -2251,19 +2273,24 @@ describe("ACP agent", () => {
 		const file = session.sessionManager.getSessionFile();
 		if (!file) throw new Error("ACP session has no transcript file");
 
-		const external = await SessionManager.open(file, harness.cwdA);
-		const externalUserId = external.appendMessage({
-			role: "user",
-			content: "EXTERNAL-REPLAYED-USER",
-			timestamp: Date.now(),
+		let externalUserId = "";
+		let externalAssistantId = "";
+		let visibleCustomId = "";
+		let hiddenCustomId = "";
+		let compactionId = "";
+		let branchSummaryId = "";
+		await appendOutOfBandEntries(file, harness.cwdA, external => {
+			externalUserId = external.appendMessage({
+				role: "user",
+				content: "EXTERNAL-REPLAYED-USER",
+				timestamp: Date.now(),
+			});
+			externalAssistantId = external.appendMessage(makeAssistantMessage("EXTERNAL-REPLAYED-ASSISTANT"));
+			visibleCustomId = external.appendCustomMessageEntry("visible-note", "EXTERNAL-VISIBLE-CUSTOM", true);
+			hiddenCustomId = external.appendCustomMessageEntry("hidden-note", "EXTERNAL-HIDDEN-CUSTOM", false);
+			compactionId = external.appendCompaction("EXTERNAL-COMPACTION-SUMMARY", undefined, externalUserId, 500);
+			branchSummaryId = external.branchWithSummary(external.getLeafId(), "EXTERNAL-BRANCH-SUMMARY");
 		});
-		const externalAssistantId = external.appendMessage(makeAssistantMessage("EXTERNAL-REPLAYED-ASSISTANT"));
-		const visibleCustomId = external.appendCustomMessageEntry("visible-note", "EXTERNAL-VISIBLE-CUSTOM", true);
-		const hiddenCustomId = external.appendCustomMessageEntry("hidden-note", "EXTERNAL-HIDDEN-CUSTOM", false);
-		const compactionId = external.appendCompaction("EXTERNAL-COMPACTION-SUMMARY", undefined, externalUserId, 500);
-		const branchSummaryId = external.branchWithSummary(external.getLeafId(), "EXTERNAL-BRANCH-SUMMARY");
-		await external.flush();
-		await external.close();
 
 		try {
 			harness.updates.length = 0;
@@ -2418,11 +2445,10 @@ describe("ACP agent", () => {
 		).toEqual([]);
 		const file = stored.sessionManager.getSessionFile();
 		if (!file) throw new Error("Stored session has no transcript file");
-		const external = await SessionManager.open(file, harness.cwdA);
-		external.appendMessage({ role: "user", content: "EXTERNAL-AFTER-RESUME", timestamp: Date.now() });
-		external.appendMessage(makeAssistantMessage("external reply"));
-		await external.flush();
-		await external.close();
+		await appendOutOfBandEntries(file, harness.cwdA, external => {
+			external.appendMessage({ role: "user", content: "EXTERNAL-AFTER-RESUME", timestamp: Date.now() });
+			external.appendMessage(makeAssistantMessage("external reply"));
+		});
 		harness.updates.length = 0;
 		await harness.agent.prompt({
 			sessionId: stored.sessionId,
@@ -3600,11 +3626,10 @@ describe("ACP agent", () => {
 		const file = session.sessionManager.getSessionFile();
 		if (!file) throw new Error("ACP session has no transcript file");
 		const marker = "CANCELLED-EXTERNAL-RETRY";
-		const external = await SessionManager.open(file, harness.cwdA);
-		external.appendMessage({ role: "user", content: `Store ${marker}.`, timestamp: Date.now() });
-		external.appendMessage(makeAssistantMessage(`Stored ${marker}.`));
-		await external.flush();
-		await external.close();
+		await appendOutOfBandEntries(file, harness.cwdA, external => {
+			external.appendMessage({ role: "user", content: `Store ${marker}.`, timestamp: Date.now() });
+			external.appendMessage(makeAssistantMessage(`Stored ${marker}.`));
+		});
 		harness.updates.length = 0;
 		const refreshEntered = Promise.withResolvers<void>();
 		const releaseRefresh = Promise.withResolvers<void>();
@@ -3662,29 +3687,28 @@ describe("ACP agent", () => {
 		await harness.agent.prompt({ sessionId: created.sessionId, prompt: [{ type: "text", text: "seed" }] });
 		const file = session.sessionManager.getSessionFile();
 		if (!file) throw new Error("ACP session has no transcript file");
-		const external = await SessionManager.open(file, harness.cwdA);
 		const marker = "EXTERNAL-TOOL-COMPLETION";
 		const toolCallId = "toolu_external_pending";
-		external.appendMessage({ role: "user", content: "run external operation", timestamp: Date.now() });
-		external.appendMessage({
-			role: "assistant",
-			content: [{ type: "toolCall", id: toolCallId, name: "bash", arguments: { command: "true" } }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: TEST_MODELS[0].id,
-			usage: {
-				input: 1,
-				output: 1,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 2,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "toolUse",
-			timestamp: Date.now(),
+		await appendOutOfBandEntries(file, harness.cwdA, external => {
+			external.appendMessage({ role: "user", content: "run external operation", timestamp: Date.now() });
+			external.appendMessage({
+				role: "assistant",
+				content: [{ type: "toolCall", id: toolCallId, name: "bash", arguments: { command: "true" } }],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: TEST_MODELS[0].id,
+				usage: {
+					input: 1,
+					output: 1,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 2,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "toolUse",
+				timestamp: Date.now(),
+			});
 		});
-		await external.flush();
-		await external.close();
 		const before = session.promptCalls.length;
 		let dispatchFollowedExternalReplay = false;
 		const prompt = session.prompt.bind(session);
@@ -3704,18 +3728,17 @@ describe("ACP agent", () => {
 				harness.agent.prompt({ sessionId: created.sessionId, prompt: [{ type: "text", text: "must wait" }] }),
 			).rejects.toThrow("Unfinished external session extension");
 			expect(session.promptCalls).toHaveLength(before);
-			const completed = await SessionManager.open(file, harness.cwdA);
-			completed.appendMessage({
-				role: "toolResult",
-				toolCallId,
-				toolName: "bash",
-				content: [{ type: "text", text: marker }],
-				isError: false,
-				timestamp: Date.now(),
+			await appendOutOfBandEntries(file, harness.cwdA, completed => {
+				completed.appendMessage({
+					role: "toolResult",
+					toolCallId,
+					toolName: "bash",
+					content: [{ type: "text", text: marker }],
+					isError: false,
+					timestamp: Date.now(),
+				});
+				completed.appendMessage(makeAssistantMessage(`Finished ${marker}.`));
 			});
-			completed.appendMessage(makeAssistantMessage(`Finished ${marker}.`));
-			await completed.flush();
-			await completed.close();
 			await harness.agent.prompt({
 				sessionId: created.sessionId,
 				prompt: [{ type: "text", text: "continue after completion" }],
@@ -3742,21 +3765,20 @@ describe("ACP agent", () => {
 		await harness.agent.prompt({ sessionId: created.sessionId, prompt: [{ type: "text", text: "initial turn" }] });
 		const file = session.sessionManager.getSessionFile();
 		if (!file) throw new Error("ACP session has no transcript file");
-		const external = await SessionManager.open(file, harness.cwdA);
-		external.appendMessage({ role: "user", content: "external usage fixture", timestamp: Date.now() });
-		external.appendMessage({
-			...makeAssistantMessage("external answer"),
-			usage: {
-				input: 100,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 100,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
+		await appendOutOfBandEntries(file, harness.cwdA, external => {
+			external.appendMessage({ role: "user", content: "external usage fixture", timestamp: Date.now() });
+			external.appendMessage({
+				...makeAssistantMessage("external answer"),
+				usage: {
+					input: 100,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 100,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+			});
 		});
-		await external.flush();
-		await external.close();
 		const replayHeld = Promise.withResolvers<void>();
 		const releaseReplay = Promise.withResolvers<void>();
 		harness.deliveryFailure.holdNext = releaseReplay.promise;
@@ -3787,12 +3809,11 @@ describe("ACP agent", () => {
 		if (!session) throw new Error("ACP session was not registered");
 		const file = session.sessionManager.getSessionFile();
 		if (!file) throw new Error("ACP session has no transcript file");
-		const external = await SessionManager.open(file, harness.cwdA);
 		const marker = "CANCEL-THEN-LOAD-EXTERNAL";
-		external.appendMessage({ role: "user", content: marker, timestamp: Date.now() });
-		external.appendMessage(makeAssistantMessage(`Stored ${marker}.`));
-		await external.flush();
-		await external.close();
+		await appendOutOfBandEntries(file, harness.cwdA, external => {
+			external.appendMessage({ role: "user", content: marker, timestamp: Date.now() });
+			external.appendMessage(makeAssistantMessage(`Stored ${marker}.`));
+		});
 		const refreshEntered = Promise.withResolvers<void>();
 		const refreshCompleted = Promise.withResolvers<void>();
 		const releaseRefresh = Promise.withResolvers<void>();

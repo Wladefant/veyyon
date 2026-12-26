@@ -175,7 +175,8 @@ async function initializeAgentSession(
 ): Promise<AgentSession> {
 	const storage = new FileSessionStorage();
 	const sessionDir = computeDefaultSessionDir(options.cwd, storage, path.join(options.agentDir, "sessions"));
-	const sm = state.sessionManager ?? SessionManager.create(options.cwd, sessionDir, storage);
+	const sm = state.sessionManager ?? SessionManager.create(options.cwd, sessionDir, storage, { writerLease: true });
+	sm.enableWriterLease();
 	state.sessionManager = sm;
 	const authStorage = await options.authStorage();
 	if (state.closed) throw new Error("The GUI client disconnected");
@@ -616,6 +617,7 @@ export async function disposeTurnSession(state: ClientSessionState): Promise<voi
 	state.unsubscribeSession = undefined;
 	state.unsubscribeAgents?.();
 	state.unsubscribeAgents = undefined;
+	const standaloneSessionManager = state.agentSession ? undefined : state.sessionManager;
 	if (state.sessionManager) {
 		state.sessionManager.onEntryAppended = undefined;
 	}
@@ -628,7 +630,11 @@ export async function disposeTurnSession(state: ClientSessionState): Promise<voi
 	if (state.agentSession) {
 		const session = state.agentSession;
 		state.agentSession = undefined;
+		state.sessionManager = undefined;
 		await session.dispose();
+	} else if (standaloneSessionManager) {
+		state.sessionManager = undefined;
+		await standaloneSessionManager.close();
 	}
 	state.lastQueuedPromptsSignature = undefined;
 }

@@ -517,7 +517,7 @@ export async function exportFromFile(inputPath: string, options?: ExportOptions 
 	if (input === undefined) throw new Error(`Session file not found: ${inputPath}`);
 	if (!input.isFile()) throw new Error(`Not a session file: ${inputPath}`);
 
-	const sm = await SessionManager.open(inputPath, undefined, undefined, { suppressBreadcrumb: true });
+	const sm = await SessionManager.open(inputPath, undefined, undefined, { suppressBreadcrumb: true, readOnly: true });
 
 	const sessionData: SessionData = {
 		header: sm.getHeader(),

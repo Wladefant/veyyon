@@ -333,6 +333,7 @@ export async function activateSession(ctx: ActionContext, session: string): Prom
 		// leaves the turn running.
 		await settleRunningTurn(ctx.clientState);
 		ctx.clientState.presentationLedger?.clear();
+		agent.sessionManager.enableWriterLease();
 		if (!(await agent.switchSession(sessionPath))) {
 			ctx.reply.failure({
 				scope: "Session",
@@ -348,7 +349,10 @@ export async function activateSession(ctx: ActionContext, session: string): Prom
 
 	ctx.clientState.presentationLedger?.clear();
 	await disposeTurnSession(ctx.clientState);
-	const sm = await SessionManager.open(sessionPath, undefined, undefined, { suppressBreadcrumb: true });
+	const sm = await SessionManager.open(sessionPath, undefined, undefined, {
+		suppressBreadcrumb: true,
+		writerLease: true,
+	});
 	wireSessionManager(ctx, sm);
 	rescopeWorkspace(ctx, previousCwd, sm);
 	return sm;
