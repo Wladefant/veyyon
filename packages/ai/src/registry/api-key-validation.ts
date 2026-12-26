@@ -49,7 +49,7 @@ async function throwValidationError(response: Response, provider: string): Promi
 	const message = body.text.trim()
 		? `${provider} API key validation failed (${response.status}): ${AIError.providerErrorMessage(body)}`
 		: `${provider} API key validation failed (${response.status})`;
-	throw new AIError.ApiKeyRequiredError(message);
+	throw new AIError.ProviderHttpError(message, response.status, { headers: response.headers });
 }
 
 /**
