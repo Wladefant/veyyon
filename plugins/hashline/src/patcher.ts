@@ -260,7 +260,20 @@ export class Patcher {
 	 */
 	async #prepareBatch(patch: Patch): Promise<PreparedSection[]> {
 		const prepared: PreparedSection[] = [];
-		for (const section of patch.sections) prepared.push(await this.prepare(section));
+		const unseenErrors: string[] = [];
+		for (const section of patch.sections) {
+			try {
+				prepared.push(await this.prepare(section));
+			} catch (err) {
+				if (err instanceof UnseenLinesError) {
+					unseenErrors.push(err.message);
+					continue;
+				}
+				if (unseenErrors.length === 0) throw err;
+				throw new Error([...unseenErrors, errorMessage(err)].join("\n\n"));
+			}
+		}
+		if (unseenErrors.length > 0) throw new Error(unseenErrors.join("\n\n"));
 		assertUniqueCanonicalPaths(prepared);
 		for (const entry of prepared) {
 			if (entry.isNoop) throw new Error(`Edits to ${entry.section.path} resulted in no changes being made.`);
@@ -720,6 +733,12 @@ export class Patcher {
 	}
 }
 
+class UnseenLinesError extends Error {}
+
+function errorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
 /**
  * Reject an anchored edit that references a line the read which minted
  * `expected` never displayed. `matchedSnapshot` is the store version whose
@@ -811,7 +830,7 @@ function assertSeenLines(
 	// `columnClipped` wins over `overCap` in the message, because `:raw` clears
 	// both and a plain ranged read clears only the second. See
 	// `UnseenLinesReveal`.
-	throw new Error(
+	throw new UnseenLinesError(
 		unseenLinesMessage(section.path, unseen, expected, {
 			lines: revealed,
 			truncated,
@@ -886,7 +905,7 @@ function revealUnseenLines(
 function partialBatchError(prepared: readonly PreparedSection[], index: number, error: unknown): Error {
 	const written = prepared.slice(0, index).map(entry => entry.section.path);
 	const notWritten = prepared.slice(index + 1).map(entry => entry.section.path);
-	const message = error instanceof Error ? error.message : String(error);
+	const message = errorMessage(error);
 	return new Error(
 		`Failed to write ${prepared[index].section.path}: ${message}` +
 			(written.length > 0 ? ` Sections already written: ${written.join(", ")}.` : "") +
