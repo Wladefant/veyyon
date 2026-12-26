@@ -5021,6 +5021,8 @@ export class SessionManager {
 			this.#sessionDir,
 			sessionFileName(`${fileSafeTimestamp(timestamp)}_${newSessionId}`),
 		);
+		const title = this.#header.title ?? this.#sessionName;
+		const titleSource = this.#header.titleSource ?? this.#titleSource;
 		const header: SessionHeader = {
 			type: "session",
 			version: CURRENT_SESSION_VERSION,
@@ -5028,6 +5030,8 @@ export class SessionManager {
 			timestamp,
 			cwd: this.#cwd,
 			parentSession: this.#persist ? sourceSessionFile : undefined,
+			...(title !== undefined && { title }),
+			...(titleSource !== undefined && { titleSource }),
 			// A branch keeps `entriesToKeep`, a genuine prefix of the source
 			// conversation, so the provider prefix cache the source populated is
 			// still valid for it. Carry the source's cache identity forward the
