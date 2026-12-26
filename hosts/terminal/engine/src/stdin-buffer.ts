@@ -480,19 +480,24 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 		while (pos < probe.length) {
 			const pending = this.#pasteString;
 			if (pending) {
-				const limit = Math.min(probe.length, pos + MAX_STRING_SEQ_BYTES - (this.#pasteBytes - pending.offset));
+				// Each code unit costs at least one byte. Bound the scan first, then
+				// check the encoded payload and terminator before dispatching.
+				const remaining = MAX_STRING_SEQ_BYTES - (this.#pasteBytes - pending.offset);
+				const limit = Math.min(probe.length, pos + remaining);
 				let end = pos;
 				while (end < limit && probe[end] !== "\x1b" && !(pending.osc && probe[end] === "\x07")) end++;
 				this.#appendPaste(probe.slice(pos, end));
 				pos = end;
-				if (end === limit) {
-					if (this.#pasteBytes - pending.offset >= MAX_STRING_SEQ_BYTES) this.#pasteString = undefined;
+				if (this.#pasteBytes - pending.offset >= MAX_STRING_SEQ_BYTES) {
+					this.#pasteString = undefined;
 					continue;
 				}
+				if (end === limit) break;
 				if (probe[pos] === "\x1b" && pos + 1 === probe.length) break;
 				this.#pasteString = undefined;
 				if (probe[pos] === "\x07" || probe[pos + 1] === "\\") {
 					const next = pos + (probe[pos] === "\x07" ? 1 : 2);
+					if (this.#pasteBytes - pending.offset + (next - pos) > MAX_STRING_SEQ_BYTES) continue;
 					const report = this.#pasteChunks.splice(pending.start).join("") + probe.slice(pos, next);
 					this.#pasteBytes = pending.offset;
 					this.#emitDataSequence(report);
@@ -536,14 +541,14 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 			pos++;
 		}
 		this.#pasteOverlap = probe.slice(pos);
-		if (this.#pasteBytes + this.#pasteOverlap.length > this.#pasteByteLimit) this.#abortPaste();
+		if (this.#pasteBytes + Buffer.byteLength(this.#pasteOverlap, "utf8") > this.#pasteByteLimit) this.#abortPaste();
 		else this.#armPasteWatchdog();
 	}
 
 	#appendPaste(text: string): void {
 		if (!text) return;
 		this.#pasteChunks.push(text);
-		this.#pasteBytes += text.length;
+		this.#pasteBytes += Buffer.byteLength(text, "utf8");
 	}
 
 	#finishPaste(remaining: string): void {

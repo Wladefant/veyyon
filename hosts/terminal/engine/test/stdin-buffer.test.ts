@@ -578,6 +578,54 @@ describe("StdinBuffer", () => {
 			expect(pastes).toEqual(["part1 part2"]);
 		});
 
+		it("delivers buffered text and leaves paste mode when UTF-8 bytes exceed the cap", () => {
+			buffer = new StdinBuffer({ pasteByteLimit: 8 });
+			const pastes: string[] = [];
+			const data: string[] = [];
+			buffer.on("paste", d => pastes.push(d));
+			buffer.on("data", d => data.push(d));
+
+			buffer.process("\x1b[200~ああ");
+			expect(pastes).toEqual([]);
+			buffer.process("あ");
+			expect(pastes).toEqual(["あああ"]);
+			buffer.process("x");
+			expect(data).toEqual(["x"]);
+		});
+
+		it("waits for the end marker at exactly the ASCII byte cap", () => {
+			buffer = new StdinBuffer({ pasteByteLimit: 8 });
+			const pastes: string[] = [];
+			buffer.on("paste", d => pastes.push(d));
+
+			buffer.process("\x1b[200~12345678");
+			expect(pastes).toEqual([]);
+			buffer.process("\x1b[201~");
+			expect(pastes).toEqual(["12345678"]);
+		});
+
+		it("counts UTF-8 text together with a split CSI prefix in the paste overlap", () => {
+			buffer = new StdinBuffer({ pasteByteLimit: 6 });
+			const pastes: string[] = [];
+			buffer.on("paste", d => pastes.push(d));
+
+			buffer.process("\x1b[200~あ\x1b[2");
+			expect(pastes).toEqual([]);
+			buffer.process("0");
+			expect(pastes).toEqual(["あ\x1b[20"]);
+		});
+
+		it("keeps an OSC exceeding the UTF-8 report cap by its terminator in the paste", () => {
+			buffer = new StdinBuffer();
+			const pastes: string[] = [];
+			buffer.on("paste", d => pastes.push(d));
+			const report = `\x1b]${"あ".repeat(Math.floor((16 * 1024 * 1024 - 2) / 3))}a\x1b\\`;
+
+			buffer.process(`\x1b[200~${report}\x1b[201~`);
+			expect(pastes.length).toBe(1);
+			expect(pastes[0] === report).toBe(true);
+		});
+
 		it("aborts paste mode when the byte cap is exceeded", () => {
 			buffer = new StdinBuffer({ timeout: 10, pasteByteLimit: 8 });
 			const pastes: string[] = [];
