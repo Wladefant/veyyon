@@ -2,6 +2,31 @@ import { describe, expect, it } from "bun:test";
 import { parseFrontmatter } from "@veyyon/utils";
 
 describe("parseFrontmatter HTML comments", () => {
+	for (const [label, newline] of [
+		["LF", "\n"],
+		["CRLF", "\r\n"],
+	] as const) {
+		it(`ignores fences inside multiline metadata comments with ${label}`, () => {
+			const content = ["---", "<!--", "---", "-->", "name: test", "---", "body"].join(newline);
+			expect(parseFrontmatter(content, { level: "fatal" })).toEqual({
+				frontmatter: { name: "test" },
+				body: "body",
+			});
+		});
+	}
+
+	it("uses the first fence after an unterminated comment opener", () => {
+		expect(parseFrontmatter("---\nname: test # <!--\n---\nbody")).toEqual({
+			frontmatter: { name: "test" },
+			body: "body",
+		});
+	});
+
+	it("preserves a leading comment and complete block when normalization is disabled", () => {
+		const content = "<!-- note -->\n---\nname: test\n---\nbody";
+		expect(parseFrontmatter(content, { normalize: false })).toEqual({ frontmatter: {}, body: content });
+	});
+
 	it("keeps inline comments after the metadata fence", () => {
 		const body = "Hello <!-- keep --> world";
 		expect(parseFrontmatter(`---\nname: test\n---\n${body}`).body).toBe(body);

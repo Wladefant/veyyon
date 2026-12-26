@@ -7,6 +7,20 @@ function stripHtmlComments(content: string): string {
 	return content.replace(/<!--[\s\S]*?-->/g, "");
 }
 
+function findClosingFence(content: string, start: number, normalize: boolean): number {
+	if (!normalize) return content.indexOf("\n---", start);
+
+	const marker = /\n---|<!--/g;
+	marker.lastIndex = start;
+	for (let match = marker.exec(content); match; match = marker.exec(content)) {
+		if (match[0] === "\n---") return match.index;
+		const end = content.indexOf("-->", marker.lastIndex);
+		if (end === -1) return content.indexOf("\n---", marker.lastIndex);
+		marker.lastIndex = end + 3;
+	}
+	return -1;
+}
+
 /** Recursively normalize object keys from kebab-case to camelCase */
 function normalizeKeys<T>(obj: T): T {
 	if (obj === null || typeof obj !== "object") return obj;
@@ -165,7 +179,7 @@ export function parseFrontmatter(
 		return { frontmatter, body: normalized };
 	}
 
-	const endIndex = normalized.indexOf("\n---", start + 3);
+	const endIndex = findClosingFence(normalized, start + 3, normalize);
 	if (endIndex === -1) {
 		return { frontmatter, body: normalized };
 	}
