@@ -32,6 +32,8 @@ import { decontaminateZodInstance } from "./zod-decontaminate";
 export type ResidualSchemaIncompatibility = "type-array" | "type-null" | "nullable" | "combiners";
 
 export interface NormalizeSchemaOptions {
+	/** Widen boolean subschemas to empty objects for providers without an impossible schema. */
+	coerceBooleanSubschemas?: boolean;
 	unsupportedFields: (key: string) => boolean;
 	normalizeFieldNames: boolean;
 	collapseNullFields: boolean;
@@ -261,6 +263,7 @@ function applyDescriptionSpill(
 }
 
 function normalizeSchemaNode(value: unknown, options: NormalizeSchemaWalkOptions): unknown {
+	if (options.coerceBooleanSubschemas && options.isSubschema && typeof value === "boolean") return {};
 	if (Array.isArray(value)) {
 		if (!enter(value)) return [];
 		try {
@@ -328,8 +331,14 @@ function normalizeSchemaObjectNode(value: JsonObject, options: NormalizeSchemaWa
 			constValue = entry;
 			continue;
 		}
+		// This keyword accepts boolean flags. A property with the same name goes through normalizeSchemaMap.
+		if (key === "additionalProperties" && typeof entry === "boolean") {
+			result[key] = entry;
+			continue;
+		}
 		const isSubschema =
 			options.insideSchemaMap ||
+			(options.coerceBooleanSubschemas && key === "additionalItems") ||
 			Object.hasOwn(SUBSCHEMA_VALUE_KEYS, key) ||
 			Object.hasOwn(SUBSCHEMA_ARRAY_KEYS, key);
 		result[key] =
@@ -1143,6 +1152,8 @@ export function normalizeSchemaForMCP(value: unknown): unknown {
  */
 export function normalizeSchemaForMoonshot(value: unknown): unknown {
 	return normalizeSchema(value, {
+		// MFJS rejects `not`, so local validation must enforce a false subschema.
+		coerceBooleanSubschemas: true,
 		unsupportedFields: isMoonshotUnsupportedSchemaField,
 		normalizeFieldNames: false,
 		collapseNullFields: false,
