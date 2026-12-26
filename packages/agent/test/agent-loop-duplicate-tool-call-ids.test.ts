@@ -62,18 +62,18 @@ async function checkBatch(ids: string[], expected: string[]) {
 
 describe("parallel tool call IDs", () => {
 	it("pairs duplicate calls with their own payloads", async () => {
-		await checkBatch(["a", "a"], ["a", "a_dup1"]);
+		await checkBatch(["a", "a"], ["a", "a_2"]);
 	});
 	it("suffixes both composite segments within their individual budgets", async () => {
-		await checkBatch(["call_a|fc_1", "call_a|fc_1"], ["call_a|fc_1", "call_a_dup1|fc_1_dup1"]);
+		await checkBatch(["call_a|fc_1", "call_a|fc_1"], ["call_a|fc_1", "call_a_2|fc_1_2"]);
 		const id = `${"a".repeat(64)}|${"b".repeat(64)}`;
-		await checkBatch([id, id], [id, `${"a".repeat(59)}_dup1|${"b".repeat(59)}_dup1`]);
+		await checkBatch([id, id], [id, `${"a".repeat(62)}_2|${"b".repeat(62)}_2`]);
 	});
 	it("mints deterministic IDs for empty and whitespace inputs", async () => {
 		await checkBatch(["", "", "  ", "call_1"], ["call_2", "call_3", "call_4", "call_1"]);
 	});
 	it("skips generated and reserved suffixes", async () => {
-		await checkBatch(["a", "a", "a", "a_dup1"], ["a", "a_dup2", "a_dup3", "a_dup1"]);
+		await checkBatch(["a", "a", "a", "a_2"], ["a", "a_3", "a_4", "a_2"]);
 	});
 	it("preserves unique IDs", async () => {
 		await checkBatch(["x", "y|z"], ["x", "y|z"]);
