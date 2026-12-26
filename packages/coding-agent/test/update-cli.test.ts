@@ -47,8 +47,11 @@ describe("verifyBinaryVersion", () => {
 	async function makeLauncher(reported: string): Promise<string> {
 		const windows = process.platform === "win32";
 		const launcher = path.join(await makeTempDir(), windows ? "veyyon.cmd" : "veyyon");
-		const header = windows ? "@echo off\r\n" : "#!/bin/sh\n";
-		await fs.writeFile(launcher, `${header}echo veyyon/${reported}\n`, { mode: 0o755 });
+		const output = `veyyon/${reported}`;
+		const script = windows
+			? `@echo off\r\necho ${output}\r\n`
+			: `#!/bin/sh\nprintf '%s\\n' '${output.replaceAll("'", "'\\''")}'\n`;
+		await fs.writeFile(launcher, script, { mode: 0o755 });
 		return launcher;
 	}
 
