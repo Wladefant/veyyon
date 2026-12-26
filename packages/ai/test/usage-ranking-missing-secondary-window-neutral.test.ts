@@ -51,10 +51,10 @@ test("a hot primary leaves a missing secondary at 50% usage and headroom", async
 	expect(await rank(neutral, [primary])).toEqual([0, 1]);
 });
 
-test("two missing windows tie with two neutral windows", async () => {
+test("two missing windows score neutrally but yield to measured usage", async () => {
 	expect(normalizeUsageFraction(undefined)).toBe(0.5);
 	expect(computeWindowRequiredDrain(undefined, 0, 604_800_000)).toBe(0.5);
 	const neutral = [windowLimit("primary", 0.5), windowLimit("secondary", 0.5)];
-	expect(await rank([], neutral)).toEqual([0, 1]);
+	expect(await rank([], neutral)).toEqual([1, 0]);
 	expect(await rank(neutral, [])).toEqual([0, 1]);
 });
