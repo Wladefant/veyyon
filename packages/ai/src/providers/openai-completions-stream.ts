@@ -675,7 +675,7 @@ export class OpenAICompletionsTurn {
 		batchOffset: number | undefined,
 	): ToolCallStreamBlock | undefined {
 		const byIndex = streamIndex === undefined ? undefined : this.#toolCallByIndex.get(streamIndex);
-		if (byIndex) return byIndex;
+		if (byIndex && (!toolCall.id || !byIndex.id || byIndex.id === toolCall.id)) return byIndex;
 		const id = toolCall.id;
 		const byId = id ? this.#pendingToolCalls.find(candidate => candidate.id === id) : undefined;
 		if (byId) return byId;
@@ -761,7 +761,9 @@ export class OpenAICompletionsTurn {
 		// `agent-loop.ts` tells a call whose arguments never finished from one that closed normally.
 		clearStreamingPartialJson(block);
 		if (block.streamIndex !== undefined) {
-			this.#toolCallByIndex.delete(block.streamIndex);
+			if (this.#toolCallByIndex.get(block.streamIndex) === block) {
+				this.#toolCallByIndex.delete(block.streamIndex);
+			}
 			delete block.streamIndex;
 		}
 		const pendingIndex = this.#pendingToolCalls.indexOf(block);

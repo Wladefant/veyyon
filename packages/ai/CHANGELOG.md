@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- OpenAI Chat Completions now keeps parallel tool calls separate when providers reuse a stream index for different call IDs ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 88e19a564d72).
 - Gemini now interrupts reasoning at 36 summary headers instead of 24, allowing longer productive reasoning blocks ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Moonshot tool schemas now represent boolean subschemas as empty objects while preserving boolean `additionalProperties` flags ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi d4a9d50a5b3a).
 - Simplified Chinese quota and balance exhaustion errors now trigger credential rotation while transient frequency limits remain excluded ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi e8e3fbc4c81c).
