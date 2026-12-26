@@ -1006,6 +1006,11 @@ interface StagedPublishScope {
 	backupPath?: string;
 }
 
+interface ArtifactMerge {
+	moved: Array<{ from: string; to: string }>;
+	removed: string[];
+}
+
 export class FileSessionStorage implements SessionStorage {
 	/**
 	 * Paths already reported as unreachable, so a per-turn probe does not log per turn.
@@ -1732,7 +1737,7 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
-	async #relocateArtifactsDirectory(source: string, target: string): Promise<void> {
+	async #relocateArtifactsDirectory(source: string, target: string, merge: ArtifactMerge): Promise<void> {
 		try {
 			await this.rename(source, target);
 			return;
@@ -1743,10 +1748,26 @@ export class FileSessionStorage implements SessionStorage {
 			}
 			if (!fs.lstatSync(target, { throwIfNoEntry: false })?.isDirectory()) throw error;
 		}
-		await this.#mergeDirectoryInto(source, target);
+		await this.#assertNoDestinationSymlinks(source, target);
+		await this.#mergeDirectoryInto(source, target, merge);
 	}
 
-	async #mergeDirectoryInto(source: string, target: string): Promise<void> {
+	async #assertNoDestinationSymlinks(source: string, target: string): Promise<void> {
+		if (!(await fsp.lstat(source)).isDirectory() || !(await fsp.lstat(target)).isDirectory()) {
+			throw new Error("Artifact merge requires real directories");
+		}
+		for (const name of await fsp.readdir(source)) {
+			const to = path.join(target, name);
+			const destination = fs.lstatSync(to, { throwIfNoEntry: false });
+			if (destination?.isSymbolicLink()) throw new Error("Refusing to merge artifacts through a symlink");
+			const from = path.join(source, name);
+			if (destination?.isDirectory() && (await fsp.lstat(from)).isDirectory()) {
+				await this.#assertNoDestinationSymlinks(from, to);
+			}
+		}
+	}
+
+	async #mergeDirectoryInto(source: string, target: string, merge: ArtifactMerge): Promise<void> {
 		if (!(await fsp.lstat(source)).isDirectory() || !(await fsp.lstat(target)).isDirectory()) {
 			throw new Error("Artifact merge requires real directories");
 		}
@@ -1756,8 +1777,11 @@ export class FileSessionStorage implements SessionStorage {
 			const destination = fs.lstatSync(to, { throwIfNoEntry: false });
 			if (destination?.isSymbolicLink()) throw new Error("Refusing to merge artifacts through a symlink");
 			if ((await fsp.lstat(from)).isDirectory()) {
-				if (!destination) await this.rename(from, to);
-				else if (destination.isDirectory()) await this.#mergeDirectoryInto(from, to);
+				if (!destination) {
+					// Journal locks would claim a sibling artifact named <name>.lock.
+					await fsp.rename(from, to);
+					merge.moved.push({ from, to });
+				} else if (destination.isDirectory()) await this.#mergeDirectoryInto(from, to, merge);
 			} else if (!destination) {
 				// Unlike rename, link cannot overwrite a file created after the lookup.
 				try {
@@ -1766,11 +1790,22 @@ export class FileSessionStorage implements SessionStorage {
 					if (hasFsCode(error, "EEXIST")) continue;
 					throw error;
 				}
-				await fsp.unlink(from);
+				try {
+					await fsp.unlink(from);
+				} catch (error) {
+					try {
+						await fsp.unlink(to);
+					} catch (cleanupError) {
+						throw new AggregateError([error, cleanupError], "Failed to undo artifact link");
+					}
+					throw error;
+				}
+				merge.moved.push({ from, to });
 			}
 		}
 		try {
 			await fsp.rmdir(source);
+			merge.removed.push(source);
 		} catch (error) {
 			// A collision leaves both copies intact.
 			if (!hasFsCode(error, "ENOTEMPTY") && !hasFsCode(error, "EEXIST")) throw error;
@@ -1786,14 +1821,31 @@ export class FileSessionStorage implements SessionStorage {
 
 		await withJournalLocks([sourcePath, targetPath], async () => {
 			let sessionMoved = false;
+			const merge: ArtifactMerge = { moved: [], removed: [] };
 			try {
 				if (sessionPathChanged && this.existsStateSync(sourcePath) !== "absent") {
 					await this.rename(sourcePath, targetPath);
 					sessionMoved = true;
 				}
-				if (artifactPathChanged) await this.#relocateArtifactsDirectory(sourceArtifacts, targetArtifacts);
+				if (artifactPathChanged) await this.#relocateArtifactsDirectory(sourceArtifacts, targetArtifacts, merge);
 			} catch (error) {
 				const rollbackErrors: Error[] = [];
+				// Recreate parents before restoring children. New destination directories
+				// were moved whole, so renaming them back also removes them from the target.
+				for (const directory of merge.removed.reverse()) {
+					try {
+						await fsp.mkdir(directory);
+					} catch (rollbackError) {
+						rollbackErrors.push(toError(rollbackError));
+					}
+				}
+				for (const { from, to } of merge.moved.reverse()) {
+					try {
+						await fsp.rename(to, from);
+					} catch (rollbackError) {
+						rollbackErrors.push(toError(rollbackError));
+					}
+				}
 				if (sessionMoved) {
 					try {
 						await this.rename(targetPath, sourcePath);

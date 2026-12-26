@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { FileSessionStorage, MemorySessionStorage } from "../src/session/session-storage";
@@ -57,13 +58,50 @@ describe("session artifact relocation", () => {
 			fs.symlinkSync(outside, path.join(target, subdir), process.platform === "win32" ? "junction" : "dir");
 			fs.mkdirSync(path.join(source, subdir), { recursive: true });
 			fs.writeFileSync(path.join(source, subdir, "file"), "data");
+			fs.writeFileSync(path.join(source, "a"), "sibling");
 			await expect(move()).rejects.toThrow();
+			expect(fs.readFileSync(path.join(source, "a"), "utf8")).toBe("sibling");
+			expect(fs.existsSync(path.join(target, "a"))).toBe(false);
 			expect(fs.readdirSync(outside)).toEqual([]);
 			expect(fs.readFileSync(`${source}.jsonl`, "utf8")).toBe("transcript");
 			expect(fs.existsSync(`${target}.jsonl`)).toBe(false);
 			expect(fs.readFileSync(path.join(source, subdir, "file"), "utf8")).toBe("data");
 		});
 	}
+
+	test("moves a directory alongside a sibling lock artifact", async () => {
+		fs.mkdirSync(target);
+		fs.writeFileSync(path.join(target, "old"), "old");
+		fs.mkdirSync(path.join(source, "extra"), { recursive: true });
+		fs.writeFileSync(path.join(source, "extra", "file"), "data");
+		fs.writeFileSync(path.join(source, "extra.lock"), "artifact");
+		await move();
+		expect(fs.readFileSync(path.join(target, "extra", "file"), "utf8")).toBe("data");
+		expect(fs.readFileSync(path.join(target, "extra.lock"), "utf8")).toBe("artifact");
+		expect(fs.existsSync(source)).toBe(false);
+	});
+
+	test("restores files and whole directories after a late merge failure", async () => {
+		for (const dir of [source, target]) fs.mkdirSync(path.join(dir, "shared"), { recursive: true });
+		fs.writeFileSync(path.join(source, "shared", "file"), "data");
+		fs.mkdirSync(path.join(source, "extra"));
+		const rmdir = fsp.rmdir;
+		const removal = spyOn(fsp, "rmdir").mockImplementation(async directory => {
+			if (directory === source) throw new Error("late merge failure");
+			await rmdir(directory);
+		});
+		try {
+			await expect(move()).rejects.toThrow("late merge failure");
+		} finally {
+			removal.mockRestore();
+		}
+		expect(fs.readFileSync(path.join(source, "shared", "file"), "utf8")).toBe("data");
+		expect(fs.readdirSync(path.join(source, "extra"))).toEqual([]);
+		expect(fs.readdirSync(target)).toEqual(["shared"]);
+		expect(fs.readdirSync(path.join(target, "shared"))).toEqual([]);
+		expect(fs.readFileSync(`${source}.jsonl`, "utf8")).toBe("transcript");
+		expect(fs.existsSync(`${target}.jsonl`)).toBe(false);
+	});
 
 	test("moves a transcript without artifacts", async () => {
 		await move();
