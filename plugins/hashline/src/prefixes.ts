@@ -16,11 +16,27 @@
 
 import { HL_FILE_HASH_LENGTH } from "./format";
 
-const HL_PREFIX_RE = /^\s*(?:>>>|>>)?\s*(?:[+*-]\s*)?\d+:/;
+const HL_PREFIX_RE = /^\s*(?:>>>|>>)?\s*(?:[+*-]\s*)?(\d+):/;
 const HL_PREFIX_PLUS_RE = /^\s*(?:>>>|>>)?\s*\+\s*\d+:/;
 const HL_HEADER_RE = new RegExp(`^\\s*\\[[^#\\r\\n]+#[0-9a-fA-F]{${HL_FILE_HASH_LENGTH}}\\]\\s*$`);
 const DIFF_PLUS_RE = /^[+](?![+])/;
 const READ_TRUNCATION_NOTICE_RE = /^\[(?:Showing lines \d+-\d+ of \d+|\d+ more lines? in (?:file|\S+))\b.*\bUse :L?\d+/;
+
+function numbersCountUpByOne(lines: readonly string[]): boolean {
+	let previous: number | undefined;
+	for (const line of lines) {
+		if (line.trim() === "" || READ_TRUNCATION_NOTICE_RE.test(line) || HL_HEADER_RE.test(line)) {
+			previous = undefined;
+			continue;
+		}
+		const match = HL_PREFIX_RE.exec(line);
+		if (!match) continue;
+		const num = Number(match[1]);
+		if (previous !== undefined && num !== previous + 1) return false;
+		previous = num;
+	}
+	return true;
+}
 
 function stripLeadingHashlinePrefixes(line: string): string {
 	let result = line;
@@ -62,7 +78,7 @@ function collectLinePrefixStats(lines: string[]): LinePrefixStats {
 	};
 
 	for (const line of lines) {
-		if (line.length === 0) continue;
+		if (line.trim() === "") continue;
 		if (READ_TRUNCATION_NOTICE_RE.test(line)) {
 			stats.truncationNoticeCount++;
 			continue;
@@ -82,7 +98,7 @@ function collectLinePrefixStats(lines: string[]): LinePrefixStats {
 
 /**
  * Strip whichever prefix scheme the lines appear to be carrying:
- * - hashline line-number prefixes (`123:`) when every content line has one
+ * - hashline line-number prefixes (`123:`) when content lines are numbered consecutively
  * - leading `+` (diff style) when at least half the lines have one
  * - mixed `+<n>:` form when present
  *
@@ -94,6 +110,7 @@ export function stripNewLinePrefixes(lines: string[]): string[] {
 
 	const contentLineCount = stats.nonEmpty - stats.headerCount;
 	const stripHash = contentLineCount > 0 && stats.hashPrefixCount === contentLineCount;
+	if ((stripHash || stats.diffPlusHashPrefixCount > 0) && !numbersCountUpByOne(lines)) return lines;
 	const stripPlus =
 		!stripHash &&
 		stats.diffPlusHashPrefixCount === 0 &&
@@ -116,13 +133,14 @@ export function stripNewLinePrefixes(lines: string[]): string[] {
 
 /**
  * Strict variant: strip hashline prefixes only when every content line is
- * hashline-prefixed. Returns the lines unchanged otherwise.
+ * numbered consecutively within each hunk. Returns the lines unchanged otherwise.
  */
 export function stripHashlinePrefixes(lines: string[]): string[] {
 	const stats = collectLinePrefixStats(lines);
 	if (stats.nonEmpty === 0) return lines;
 	const contentLineCount = stats.nonEmpty - stats.headerCount;
 	if (contentLineCount === 0 || stats.hashPrefixCount !== contentLineCount) return lines;
+	if (!numbersCountUpByOne(lines)) return lines;
 	return lines
 		.filter(line => !READ_TRUNCATION_NOTICE_RE.test(line) && !HL_HEADER_RE.test(line))
 		.map(line => stripLeadingHashlinePrefixes(line));
