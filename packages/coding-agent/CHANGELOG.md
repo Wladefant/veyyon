@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- Limit hashline anchors in file mentions to fully displayed lines ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Preserve the serving OAuth account ID during strict auth gateway credential probes ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Show URI templates alongside concrete resources when an MCP resource is missing ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi c88c59db84d7).
 - Preserve prerelease suffixes during launcher verification so updates distinguish prereleases from stable releases ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).

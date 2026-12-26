@@ -70,7 +70,11 @@ async function resolveMentionPath(filePath: string, cwd: string): Promise<string
 	}
 }
 
-function buildTextOutput(textContent: string, maxBytes: number): { output: string; lineCount: number } {
+function buildTextOutput(
+	textContent: string,
+	maxBytes: number,
+	numberLines: boolean,
+): { output: string; lineCount: number } {
 	const allLines = textContent.split("\n");
 	const totalFileLines = allLines.length;
 	const truncation = truncateHead(textContent, { maxBytes });
@@ -94,7 +98,7 @@ function buildTextOutput(textContent: string, maxBytes: number): { output: strin
 		return { output: outputText, lineCount: totalFileLines };
 	}
 
-	let outputText = truncation.content;
+	let outputText = numberLines ? formatNumberedLines(truncation.content) : truncation.content;
 
 	if (truncation.truncated) {
 		outputText += formatHeadTruncationNotice(truncation, { startLine: 1, totalFileLines });
@@ -290,10 +294,10 @@ export async function generateFileMentionMessages(
 			const content = await readFileText(absolutePath);
 			const snapshotStore = options?.useHashLines ? options.snapshotStore : undefined;
 			const normalized = snapshotStore ? normalizeToLF(content) : content;
-			let { output, lineCount } = buildTextOutput(normalized, maxBytes);
+			let { output, lineCount } = buildTextOutput(normalized, maxBytes, !!snapshotStore);
 			if (snapshotStore) {
 				const tag = snapshotStore.record(canonicalSnapshotKey(absolutePath), normalized);
-				output = `${formatHashlineHeader(resolvedPath, tag)}\n${formatNumberedLines(output)}`;
+				output = `${formatHashlineHeader(resolvedPath, tag)}\n${output}`;
 			}
 			files.push({ path: resolvedPath, content: output, lineCount });
 		} catch {
