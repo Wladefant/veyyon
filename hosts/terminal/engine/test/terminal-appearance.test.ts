@@ -386,21 +386,16 @@ describe("ProcessTerminal OSC 11 appearance detection", () => {
 		expect(writes.some(w => w.includes("\x1b[>31u"))).toBe(false);
 		expect(writes).toContain("\x1b[?u\x1b[c");
 
-		// One DA1 sentinel per startup probe is in flight: the keyboard probe, OSC 11,
-		// and one for every mode in STARTUP_PRIVATE_MODE_PROBES (each rides the shared
-		// FIFO). Derived rather than counted by hand, so adding a capability probe
-		// without giving it a sentinel fails here instead of quietly consuming the
-		// stray DA1 this case is about. Consume them in send-order and verify none
-		// leaks to the input handler.
+		// The keyboard, OSC 11 and each mode probe send one DA1 sentinel.
 		const sentinels = 2 + STARTUP_PRIVATE_MODE_PROBES.length;
 		for (let i = 0; i < sentinels; i++) {
 			process.stdin.emit("data", "\x1b[?1;2c");
 		}
 		expect(received).toEqual([]);
 
-		// One more DA1 has no owner and must reach the input handler — it is
+		// A further DA1 has no owner and still belongs to the terminal.
 		process.stdin.emit("data", "\x1b[?1;2c");
-		expect(received).toEqual(["\x1b[?1;2c"]);
+		expect(received).toEqual([]);
 
 		terminal.stop();
 	});

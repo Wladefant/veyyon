@@ -1102,10 +1102,7 @@ export class ProcessTerminal implements Terminal {
 	 * Returns the sequence to dispatch, or `undefined` when it was absorbed.
 	 */
 	#reassemblePrivateCsi(sequence: string): string | undefined {
-		if (
-			!this.#privateCsiResponseBuffer &&
-			!(this.#da1SentinelOwners.length > 0 && PRIVATE_CSI_PARTIAL.test(sequence))
-		) {
+		if (!this.#privateCsiResponseBuffer && !PRIVATE_CSI_PARTIAL.test(sequence)) {
 			return sequence;
 		}
 		if (this.#privateCsiResponseBuffer && sequence.startsWith("\x1b")) {
@@ -1170,12 +1167,13 @@ export class ProcessTerminal implements Terminal {
 			this.#handlePrivateModeReport(parseInt(decrpm[1]!, 10), decrpm[2]!);
 			return true;
 		}
-		// DA1 reply: swallow our sentinel reply regardless of whether an earlier
-		// capability-specific reply already succeeded. Other terminal probes
-		// never see these replies.
-		if (this.#da1SentinelOwners.length > 0 && DA1_RESPONSE.test(sequence)) {
-			this.#da1Answered = true;
-			this.#settleDa1Sentinel(this.#da1SentinelOwners.shift()!);
+		// Late DA1 replies are terminal traffic even after the sentinel queue drains.
+		if (DA1_RESPONSE.test(sequence)) {
+			const owner = this.#da1SentinelOwners.shift();
+			if (owner) {
+				this.#da1Answered = true;
+				this.#settleDa1Sentinel(owner);
+			}
 			return true;
 		}
 		const kitty = KITTY_RESPONSE.exec(sequence);

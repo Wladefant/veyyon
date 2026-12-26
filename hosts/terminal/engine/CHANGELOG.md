@@ -5,6 +5,7 @@
 ### Fixed
 
 - Bracketed paste counts UTF-8 bytes toward the paste and terminal report limits ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
+- Late DA1 replies stay out of the prompt even when split across stdin reads ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Bracketed paste dispatches interleaved terminal reports separately and preserves surrounding text across input chunks (Refs #107).
 - Generated OSC 99 notification IDs use a random prefix per process so concurrent sessions can count independently (Refs #107).
 
