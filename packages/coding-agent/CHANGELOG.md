@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- Prefer image-capable models when `inspect_image` falls back from a text-only model ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Preserve non-throwing tool errors when `tool_result` extensions inspect or rewrite content unless a handler explicitly clears `isError` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Report UTF-8 byte counts in write progress and in archive and internal URL write results ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Skip inaccessible `.git` metadata during repository discovery on `EACCES` or `EPERM` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
