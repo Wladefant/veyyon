@@ -42,19 +42,20 @@ describe("McpProtocolHandler", () => {
 		await expect(router.resolve("mcp://")).rejects.toThrow("mcp:// URL requires a resource URI");
 	});
 
-	it("returns error listing available resources when no server matches", async () => {
+	it("lists concrete resources and templates together when no server matches", async () => {
 		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>();
 		resources.set("server-a", {
 			resources: [{ uri: "file://known", name: "known-resource" }],
-			templates: [],
+			templates: [{ uriTemplate: "file://docs/{id}", name: "doc" }],
 		});
 		const manager = createMockManager({ servers: ["server-a"], resources });
 		MCPManager.setInstance(manager);
 		const router = InternalUrlRouter.instance();
 
 		await expect(router.resolve("mcp://test://missing")).rejects.toThrow("No MCP server has resource");
-		await expect(router.resolve("mcp://test://missing")).rejects.toThrow("file://known");
-		await expect(router.resolve("mcp://test://missing")).rejects.toThrow("server-a");
+		await expect(router.resolve("mcp://test://missing")).rejects.toThrow(
+			"Available resources:\n  file://known (server-a)\n  file://docs/{id} (server-a, template)",
+		);
 	});
 
 	it("reads resource by exact URI match", async () => {
@@ -184,7 +185,9 @@ describe("McpProtocolHandler", () => {
 		MCPManager.setInstance(manager);
 		const router = InternalUrlRouter.instance();
 
-		await expect(router.resolve("mcp://test://foo")).rejects.toThrow("No MCP server has resource");
+		await expect(router.resolve("mcp://test://foo")).rejects.toThrow(
+			'No MCP server has resource "test://foo".\n\nAvailable resources:\n  testing://{id} (tmpl-server, template)',
+		);
 	});
 
 	it("returns error when readServerResource returns undefined", async () => {
