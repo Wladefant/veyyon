@@ -1357,28 +1357,27 @@ export class OutputSink {
 	 * minimizer rewrites the captured output after the raw bytes have already
 	 * been streamed.
 	 *
-	 * After this call the buffer is authoritative: streaming counters realign
-	 * to the replacement, the retained head window is cleared, and head
-	 * retention is disabled so subsequent `push()` calls append directly to the
-	 * tail buffer instead of repopulating the (now meaningless) head window
-	 * — which would otherwise reorder content and trip the middle-elision
-	 * branch in `dump()` against stale totals.
+	 * Keep the replacement whole until another push overflows the window.
+	 * Seed the head from the replacement so appending a raw-output link
+	 * elides the middle instead of discarding the first lines.
 	 */
 	replace(text: string): void {
 		this.#outputGuard?.reset();
 		text = this.#outputGuard?.sanitize(text) ?? text;
 		this.#clearPendingChunkTimer();
-		this.#buffer = text;
-		this.#bufferBytes = Buffer.byteLength(text, "utf-8");
+		const head = truncateHeadBytes(text, this.#headLimit);
+		this.#head = head.text;
+		this.#headBytes = head.bytes;
+		this.#headLines = countNewlines(head.text);
+		this.#buffer = text.slice(head.text.length);
+		// Once a character went to the tail, a smaller chunk must never jump ahead of it.
+		this.#headRetentionDisabled = this.#buffer.length > 0;
+		this.#bufferBytes = Buffer.byteLength(this.#buffer, "utf-8");
 		this.#bufferOverWindow = false;
 		this.#tailStartsLine = true;
 		this.#tailDroppedBytes = 0;
-		this.#head = "";
-		this.#headBytes = 0;
-		this.#headLines = 0;
-		this.#headRetentionDisabled = true;
-		this.#totalBytes = this.#bufferBytes;
-		this.#totalLines = countNewlines(text);
+		this.#totalBytes = this.#headBytes + this.#bufferBytes;
+		this.#totalLines = this.#headLines + countNewlines(this.#buffer);
 		this.#sawData = text.length > 0;
 		this.#truncated = false;
 		this.#currentLineBytes = 0;
