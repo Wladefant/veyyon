@@ -21,6 +21,29 @@ async function readChunks(maxBytes: number, ...chunks: string[]) {
 }
 
 describe("readCappedBody", () => {
+	test("a tiny body retains a small buffer under the 50 MiB limit", async () => {
+		const { bytes, truncated } = await readChunks(50 * 1024 * 1024, "x".repeat(200));
+		expect(bytes.byteLength).toBe(200);
+		expect(bytes.buffer.byteLength).toBeLessThan(1024 * 1024);
+		expect(truncated).toBe(false);
+	});
+
+	test("invalid limits behave like zero and cancel nonempty streams", async () => {
+		for (const limit of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+			const { bytes, truncated, cancelled } = await readChunks(limit, "x");
+			expect(bytes.byteLength).toBe(0);
+			expect(truncated).toBe(true);
+			expect(cancelled).toBe(true);
+		}
+	});
+
+	test("preserves earlier chunks when growing the buffer", async () => {
+		const prefix = "a".repeat(4096);
+		const { bytes, truncated } = await readChunks(8192, prefix, "bc");
+		expect(bytes.toString()).toBe(`${prefix}bc`);
+		expect(truncated).toBe(false);
+	});
+
 	test("cancels on an oversized first chunk", async () => {
 		const { bytes, truncated, cancelled } = await readChunks(3, "abcdef");
 		expect(bytes.byteLength).toBe(3);

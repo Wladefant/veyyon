@@ -268,13 +268,13 @@ describe("loadPage reads the body it is asked for", () => {
 		return new Response(stream, { status, headers: { "content-type": contentType } });
 	}
 
-	it("returns the bytes read through the chunk that crosses maxBytes, flagged truncated", async () => {
+	it("returns only the first maxBytes when a chunk crosses the limit, flagged truncated", async () => {
 		patchFetch(() => chunked(["aaaa", "bbbb", "cccc"]));
 
 		const result = await loadPage("https://big.example/page", { timeout: 5, maxBytes: 6 });
 
 		expect({ content: result.content, truncated: result.truncated }).toEqual({
-			content: "aaaabbbb",
+			content: "aaaabb",
 			truncated: true,
 		});
 	});

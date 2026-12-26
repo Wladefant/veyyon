@@ -360,13 +360,20 @@ export async function readCappedBody(
 	reader: Pick<ReadableStreamDefaultReader<Uint8Array>, "read" | "cancel">,
 	maxBytes: number,
 ): Promise<{ bytes: Buffer; truncated: boolean }> {
-	const buf = Buffer.alloc(maxBytes);
+	const limit = Number.isFinite(maxBytes) ? Math.max(0, Math.floor(maxBytes)) : 0;
+	let buf = Buffer.alloc(0);
 	let offset = 0;
 	while (true) {
 		const { done, value } = await reader.read();
 		if (done) return { bytes: buf.subarray(0, offset), truncated: false };
-		const remaining = buf.length - offset;
+		const remaining = limit - offset;
 		const chunk = value.length > remaining ? value.subarray(0, remaining) : value;
+		const needed = offset + chunk.length;
+		if (needed > buf.length) {
+			const next = Buffer.alloc(Math.min(limit, Math.max(needed, 4096, buf.length * 2)));
+			next.set(buf.subarray(0, offset));
+			buf = next;
+		}
 		buf.set(chunk, offset);
 		offset += chunk.length;
 		if (value.length > remaining) {
