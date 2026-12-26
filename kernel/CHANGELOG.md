@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Session forks can record aborted results for unanswered tool calls from a live parent with `repairInterruptedTail` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Session rebuilds retain tool results paired with calls replayed by remote compaction ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Session moves merge occupied artifact directories without overwriting existing files or following destination symlinks ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Keep conversations visible in recent sessions after compaction removes the first user prompt ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
