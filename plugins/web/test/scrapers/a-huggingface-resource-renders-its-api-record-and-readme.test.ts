@@ -18,7 +18,7 @@ import { requireRender } from "../helpers/scrapers";
 
 type Page = Pick<scraperTypes.LoadPageResult, "content" | "ok" | "status">;
 
-function servePages(pages: Record<string, Page>): { mockRestore: () => void } {
+function servePages(pages: Record<string, Page>) {
 	return spyOn(scraperTypes, "loadPage").mockImplementation(async url => {
 		const page = pages[url];
 		if (!page) {
@@ -44,6 +44,35 @@ describe("a Hugging Face resource renders its API record and README", () => {
 	afterEach(() => {
 		loadPageSpy?.mockRestore();
 		loadPageSpy = null;
+	});
+
+	for (const root of ["org/demo", "datasets/org/corpus", "spaces/org/app"]) {
+		it(`leaves subpaths of ${root} to the generic fetcher without loading pages`, async () => {
+			const loader = servePages({});
+			loadPageSpy = loader;
+			for (const path of [
+				"raw/main/config.json",
+				"resolve/main/data.jsonl",
+				"blob/main/README.md",
+				"tree/main",
+				"discussions",
+			]) {
+				expect(await handleHuggingFace(`https://huggingface.co/${root}/${path}`, 10)).toBeNull();
+			}
+			expect(loader.mock.calls).toEqual([]);
+		});
+	}
+
+	it("renders a namespaced dataset with its dataset card", async () => {
+		loadPageSpy = servePages({
+			"https://huggingface.co/api/datasets/org/corpus": json({ id: "org/corpus", likes: 3 }),
+			"https://huggingface.co/datasets/org/corpus/raw/main/README.md": { content: "Corpus", ok: true, status: 200 },
+		});
+
+		const result = requireRender(await handleHuggingFace("https://huggingface.co/datasets/org/corpus", 10));
+
+		expect(result.finalUrl).toBe("https://huggingface.co/api/datasets/org/corpus");
+		expect(result.content).toBe("# org/corpus\n\n**Likes:** 3\n\n## Dataset Card\n\nCorpus");
 	});
 
 	it("renders a model from its record with the model card under its own heading", async () => {
