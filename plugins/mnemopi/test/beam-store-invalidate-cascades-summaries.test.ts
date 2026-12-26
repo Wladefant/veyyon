@@ -76,11 +76,25 @@ describe("beam store invalidation", () => {
 		expect(expiry("literal")).toEqual({ valid_until: expect.any(String) });
 	});
 
-	it("preserves an earlier retirement time", () => {
+	it("retires a future-dated summary while preserving an earlier retirement time", () => {
 		const earlier = "2024-01-01T00:00:00Z";
 		summary("old", "wm-1", "a", "session", earlier);
-		invalidate(beam, "wm-1");
+		summary("active", "wm-1", "a", "session", "2099-01-01T00:00:00Z");
+		expect(invalidate(beam, "wm-1")).toBe(true);
+		const source = beam.db.prepare("SELECT valid_until FROM working_memory WHERE id = 'wm-1'").get();
+		expect(expiry("active")).toEqual(source);
 		expect(expiry("old")).toEqual({ valid_until: earlier });
+	});
+
+	it("skips the summary cascade for an empty working memory ID", () => {
+		beam.db.run("INSERT INTO working_memory (id, content, session_id, scope) VALUES ('', 'empty', 'a', 'session')");
+		beam.db.run(
+			"INSERT INTO episodic_memory (id, content, session_id, scope) VALUES ('plain', 'episode', 'a', 'session')",
+		);
+		summary("unrelated", "wm-2,");
+		expect(invalidate(beam, "")).toBe(true);
+		expect(expiry("plain")).toEqual({ valid_until: null });
+		expect(expiry("unrelated")).toEqual({ valid_until: null });
 	});
 
 	it("reaches only global summaries in another session", () => {

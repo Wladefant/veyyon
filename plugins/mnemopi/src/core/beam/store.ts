@@ -643,14 +643,18 @@ export function invalidate(beam: BeamMemoryState, memoryId: string, replacementI
 			`)
 			.run(now, replacementId, memoryId, beam.sessionId);
 		if (working.changes > 0) {
-			beam.db
-				.prepare(`
-					UPDATE episodic_memory
-					SET valid_until = ?
-					WHERE valid_until IS NULL AND (session_id = ? OR scope = 'global')
-						AND instr(',' || summary_of || ',', ',' || ? || ',') > 0
-				`)
-				.run(now, beam.sessionId, memoryId);
+			if (memoryId.length > 0) {
+				beam.db
+					.prepare(`
+						UPDATE episodic_memory
+						SET valid_until = ?
+						WHERE (valid_until IS NULL OR valid_until > ?)
+							AND (session_id = ? OR scope = 'global')
+							AND summary_of != ''
+							AND instr(',' || summary_of || ',', ',' || ? || ',') > 0
+					`)
+					.run(now, now, beam.sessionId, memoryId);
+			}
 			return true;
 		}
 		const episodic = beam.db
