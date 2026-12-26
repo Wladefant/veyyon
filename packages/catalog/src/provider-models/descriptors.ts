@@ -602,8 +602,21 @@ export const CATALOG_PROVIDERS = [
 		id: "coreweave",
 		defaultModel: "openai/gpt-oss-120b",
 		envVars: ["COREWEAVE_API_KEY", "WANDB_API_KEY"],
-		createModelManagerOptions: (config: ModelManagerConfig) =>
-			coreWeaveModelManagerOptions(config),
+		dynamicModelsAuthoritative: true,
+		createModelManagerOptions: (config: ModelManagerConfig) => {
+			const options = coreWeaveModelManagerOptions(config);
+			const discover = options.fetchDynamicModels;
+			if (!discover) return options;
+			return {
+				...options,
+				dynamicModelsAuthoritative: true,
+				fetchDynamicModels: async hooks => {
+					// An empty CoreWeave listing cannot establish which bundled models retired.
+					const models = await discover(hooks);
+					return models?.length ? models : null;
+				},
+			};
+		},
 		catalogDiscovery: { label: "CoreWeave Serverless Inference" },
 	},
 	{

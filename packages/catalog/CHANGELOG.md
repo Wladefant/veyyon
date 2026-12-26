@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Prune stale CoreWeave models after non-empty discovery and keep bundled models when discovery fails or returns nothing ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Keep the static Devin catalog when discovery returns no usable models ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Send string `tool_choice` values to LM Studio by default ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Retry empty dynamic model discovery after five minutes instead of waiting for the full cache lifetime ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
