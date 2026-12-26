@@ -200,6 +200,8 @@ export async function removeWithRetries(target: string): Promise<void> {
 			return;
 		} catch (err) {
 			if (!shouldRetryRemove(err, attempt)) throw err;
+			// No portable node:* equivalent for synchronous forced GC to finalize closed SQLite handles on Windows.
+			if (attempt === 0) Bun.gc(true);
 			await Bun.sleep(kRemoveRetryDelayMs);
 		}
 	}
@@ -212,6 +214,8 @@ export function removeSyncWithRetries(target: string): void {
 			return;
 		} catch (err) {
 			if (!shouldRetryRemove(err, attempt)) throw err;
+			// No portable node:* equivalent for synchronous forced GC to finalize closed SQLite handles on Windows.
+			if (attempt === 0) Bun.gc(true);
 			sleepSync(kRemoveRetryDelayMs);
 		}
 	}

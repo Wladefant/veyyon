@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- Windows temp cleanup forces garbage collection before the first removal retry to release lingering SQLite handles ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - The prompt cache retains up to 256 recently used templates, and `fetchWithRetry` cancels unread response bodies before retrying ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - HTML-to-Markdown conversion keeps underscores inside identifiers literal and escapes underscores at word boundaries ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Lenient JSONL parsing skips malformed records without repeatedly copying the remaining input ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
