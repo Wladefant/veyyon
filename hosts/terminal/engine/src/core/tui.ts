@@ -218,9 +218,6 @@ export class TUI extends Container {
 	#postFullPaintSettleUntilMs = 0;
 	#postFullPaintSettleTimer: RenderTimer | undefined;
 	#sixelProbe = new SixelProbe({
-		write: data => {
-			this.terminal.write(data);
-		},
 		addInputListener: listener => this.addInputListener(listener),
 		onSixelDiscovered: () => {
 			this.#queryCellSize();
@@ -1432,7 +1429,7 @@ export class TUI extends Container {
 		}
 		this.terminal.hideCursor();
 		this.#cursor.recordHidden();
-		this.#sixelProbe.start();
+		this.#sixelProbe.start(this.terminal);
 		this.#queryCellSize();
 		this.requestRender(true, { clearScrollback: options?.clearScrollback === true });
 	}
@@ -2306,12 +2303,7 @@ export class TUI extends Container {
 			event.row >= 0 &&
 			event.row < bounds.footerTop &&
 			event.row <= bounds.contentBottom &&
-			routeContentMouse(
-				this.#frameSegments,
-				this.#pinnedFooterChildCount,
-				event,
-				event.row + this.#windowTopRow,
-			)
+			routeContentMouse(this.#frameSegments, this.#pinnedFooterChildCount, event, event.row + this.#windowTopRow)
 		) {
 			this.requestRender();
 		}

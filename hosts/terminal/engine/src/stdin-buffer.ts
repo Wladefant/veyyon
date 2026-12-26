@@ -125,12 +125,16 @@ function resolveCsiEnd(buffer: string, pos: number, length: number): number {
 	// more", never a cap flush.
 	if (buffer.charCodeAt(pos + 2) === 0x4d /* M */) return pos + 6 <= length ? pos + 6 : -1;
 	const capEnd = Math.min(length, pos + MAX_CSI_BYTES);
+	const isPrivateCsi = buffer.charCodeAt(pos + 2) === 0x3f /* ? */;
 	const isSgrMouse = buffer.charCodeAt(pos + 2) === 0x3c /* < */;
 	// No resume hint for CSI: `extractCompleteSequences` records hints only
 	// for OSC/DCS/APC. A partial CSI rescans from its head, bounded by the
 	// tight MAX_CSI_BYTES cap.
 	for (let i = pos + 2; i < capEnd; i++) {
 		const code = buffer.charCodeAt(i);
+		// A key can interrupt a private reply before the deferred flush runs.
+		// Emit the prefix separately so the key gets its own scan.
+		if (isPrivateCsi && (code < 0x20 || code > 0x7e)) return i;
 		if (code < 0x40 || code > 0x7e) continue;
 		if (!isSgrMouse) return i + 1;
 		// SGR mouse terminates only on an M/m that closes a well-formed body;

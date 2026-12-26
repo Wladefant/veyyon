@@ -443,6 +443,9 @@ function blindTerminalRestore(): void {
 /** Terminal-reported appearance (dark/light mode). */
 export type TerminalAppearance = "dark" | "light";
 export interface Terminal {
+	/** Observe primary device attributes consumed before normal input dispatch. */
+	onDa1Response?(handler: (sequence: string) => void): () => void;
+
 	// Start the terminal with input, resize, and host-disconnect handlers.
 	start(onInput: (data: string) => void, onResize: () => void, onDisconnect?: () => void): void;
 
@@ -612,12 +615,14 @@ const OSC99_RESPONSE = /^\x1b\]99;([^;]*);([\s\S]*?)(?:\x07|\x1b\\)$/u;
 
 /** DA1 (Primary Device Attributes) reply: `\x1b[?...c`. */
 const DA1_RESPONSE = /^\x1b\[\?[\d;]*c$/;
+const PRIVATE_CSI_REASSEMBLY_TTL_MS = 500;
 
 /**
  * Private CSI partial: `\x1b[?<digits/semicolons>...`, a probe reply the StdinBuffer flushed before
  * its terminator arrived (split across stdin reads). Reassembles DA1, kitty and Mode 2031 replies.
  */
 const PRIVATE_CSI_PARTIAL = /^\x1b\[\?[\d;]*[\x20-\x2f]*$/;
+const PRIVATE_CSI_COMPLETE = /^\x1b\[\?[\d;]*[\x20-\x2f]*[\x40-\x7e]$/;
 
 /** DECRPM private-mode report (DECRQM reply): `\x1b[?<mode>;<status>$y`. */
 const DECRPM_RESPONSE = /^\x1b\[\?(\d+);(\d+)\$y$/;
@@ -751,6 +756,8 @@ export class ProcessTerminal implements Terminal {
 	#osc99ResponseBuffer = "";
 	#osc99Capabilities = new Map<string, string>();
 	#privateCsiResponseBuffer = "";
+	#privateCsiBufferedAt = 0;
+	#da1Observers = new Set<(sequence: string) => void>();
 	#da1SentinelOwners: Da1SentinelOwner[] = [];
 	/** Whether the terminal answered a DA1 sentinel since `start()`, which makes a DA1 query a usable input fence. */
 	#da1Answered = false;
@@ -835,6 +842,11 @@ export class ProcessTerminal implements Terminal {
 		this.#backgroundOverridden = false;
 		this.#backgroundOverrideHex = undefined;
 		osc11BackgroundOverridden = false;
+	}
+
+	onDa1Response(handler: (sequence: string) => void): () => void {
+		this.#da1Observers.add(handler);
+		return () => this.#da1Observers.delete(handler);
 	}
 
 	onAppearanceChange(callback: (appearance: TerminalAppearance) => void): void {
@@ -1102,14 +1114,18 @@ export class ProcessTerminal implements Terminal {
 	 * Returns the sequence to dispatch, or `undefined` when it was absorbed.
 	 */
 	#reassemblePrivateCsi(sequence: string): string | undefined {
-		if (
-			!this.#privateCsiResponseBuffer &&
-			!(this.#da1SentinelOwners.length > 0 && PRIVATE_CSI_PARTIAL.test(sequence))
-		) {
-			return sequence;
+		if (sequence.startsWith("\x1b")) {
+			// A new escape supersedes any unfinished reply and starts its own deadline.
+			this.#privateCsiResponseBuffer = "";
+			if (!PRIVATE_CSI_PARTIAL.test(sequence)) return sequence;
+			if (sequence.length <= REPLY_REASSEMBLY_MAX) {
+				this.#privateCsiResponseBuffer = sequence;
+				this.#privateCsiBufferedAt = Date.now();
+			}
+			return undefined;
 		}
-		if (this.#privateCsiResponseBuffer && sequence.startsWith("\x1b")) {
-			// New escape arrived mid-reassembly: abandon the partial and process the new sequence.
+		if (!this.#privateCsiResponseBuffer) return sequence;
+		if (Date.now() - this.#privateCsiBufferedAt > PRIVATE_CSI_REASSEMBLY_TTL_MS || /[^\x20-\x7e]/.test(sequence)) {
 			this.#privateCsiResponseBuffer = "";
 			return sequence;
 		}
@@ -1117,11 +1133,9 @@ export class ProcessTerminal implements Terminal {
 		this.#privateCsiResponseBuffer = "";
 		// A runaway partial whose terminator never arrives is dropped.
 		if (buffered.length > REPLY_REASSEMBLY_MAX) return undefined;
-		// The terminator arrived: the reassembled reply goes to the reply handlers.
-		if (endsWithCsiFinalByte(buffered)) return buffered;
-		// Still a valid private CSI prefix: keep accumulating. A partial that diverged
-		// from one is probe noise and is dropped, never forwarded as input.
-		if (PRIVATE_CSI_PARTIAL.test(buffered)) this.#privateCsiResponseBuffer = buffered;
+		if (PRIVATE_CSI_COMPLETE.test(buffered)) return buffered;
+		if (!PRIVATE_CSI_PARTIAL.test(buffered)) return sequence;
+		this.#privateCsiResponseBuffer = buffered;
 		return undefined;
 	}
 
@@ -1170,12 +1184,14 @@ export class ProcessTerminal implements Terminal {
 			this.#handlePrivateModeReport(parseInt(decrpm[1]!, 10), decrpm[2]!);
 			return true;
 		}
-		// DA1 reply: swallow our sentinel reply regardless of whether an earlier
-		// capability-specific reply already succeeded. Other terminal probes
-		// never see these replies.
-		if (this.#da1SentinelOwners.length > 0 && DA1_RESPONSE.test(sequence)) {
-			this.#da1Answered = true;
-			this.#settleDa1Sentinel(this.#da1SentinelOwners.shift()!);
+		// Late DA1 replies are terminal traffic even after the sentinel queue drains.
+		if (DA1_RESPONSE.test(sequence)) {
+			for (const observer of this.#da1Observers) observer(sequence);
+			const owner = this.#da1SentinelOwners.shift();
+			if (owner) {
+				this.#da1Answered = true;
+				this.#settleDa1Sentinel(owner);
+			}
 			return true;
 		}
 		const kitty = KITTY_RESPONSE.exec(sequence);
@@ -1780,6 +1796,8 @@ export class ProcessTerminal implements Terminal {
 		this.#osc99ResponseBuffer = "";
 		this.#osc99Capabilities.clear();
 		setOsc99Supported(false);
+		this.#privateCsiBufferedAt = 0;
+		this.#da1Observers.clear();
 		this.#privateCsiResponseBuffer = "";
 		this.#inBandResizeBuffer = "";
 		this.#da1SentinelOwners.length = 0;
