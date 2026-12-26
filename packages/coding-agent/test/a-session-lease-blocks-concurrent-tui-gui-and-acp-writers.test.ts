@@ -20,19 +20,20 @@ import * as path from "node:path";
 import type { AgentSideConnection, ClientCapabilities } from "@agentclientprotocol/sdk";
 import type { AgentMessage } from "@veyyon/agent-core";
 import type { Model } from "@veyyon/ai";
-import type { Args } from "@veyyon/coding-agent/cli/args";
+import { AuthStorage } from "@veyyon/ai/auth-storage";
+import { type Args, parseArgs } from "@veyyon/coding-agent/cli/args";
 import { Settings } from "@veyyon/coding-agent/config/settings";
 import { exportFromFile } from "@veyyon/coding-agent/export/html";
 import { type GuiHostServer, startGuiHostServer } from "@veyyon/coding-agent/gui-host";
-import { createSessionManager } from "@veyyon/coding-agent/main";
+import { createSessionManager, runRootCommand } from "@veyyon/coding-agent/main";
 import { AcpAgent } from "@veyyon/coding-agent/modes/acp/acp-agent";
 import type { AgentSession } from "@veyyon/coding-agent/session/agent-session";
 import type { SessionEntry } from "@veyyon/kernel/session/session-entries";
-import { SessionLeaseError } from "@veyyon/kernel/session/session-lease";
+import { acquireSessionLease, SessionLeaseError } from "@veyyon/kernel/session/session-lease";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { computeDefaultSessionDir } from "@veyyon/kernel/session/session-paths";
 import { FileSessionStorage } from "@veyyon/kernel/session/session-storage";
-import { setAgentDir } from "@veyyon/utils";
+import { getProjectDir, setAgentDir, setProjectDir } from "@veyyon/utils";
 import { type RequestFrame, TestSocketClient } from "./gui-host/test-client";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
@@ -320,6 +321,94 @@ describe("cross-host session-lifetime exclusive lease across TUI, GUI, and ACP",
 				await tuiOutcome.value.close();
 			}
 			await acp.agent.closeSession({ sessionId });
+		}
+	});
+
+	it("releases the acquired writer lease when runRootCommand fails during session creation before handoff", async () => {
+		const { sessionId, sessionFile } = await seedSession();
+		const originalProjectDir = getProjectDir();
+		const authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
+		const argv = ["--resume", sessionId, "--session-dir", sessionDir, "--print", "hello"];
+		const parsed = parseArgs(argv);
+		parsed.noExtensions = true;
+		parsed.noSkills = true;
+		parsed.noRules = true;
+		parsed.noTools = true;
+		parsed.noLsp = true;
+		parsed.sessionDir = sessionDir;
+
+		try {
+			setProjectDir(tempDir);
+			await expect(
+				runRootCommand(parsed, argv, {
+					discoverAuthStorage: async () => authStorage,
+					readPipedInput: async () => undefined,
+					settings: Settings.isolated({}),
+					createAgentSession: async () => {
+						throw new Error("simulated pre-handoff session creation failure");
+					},
+				}),
+			).rejects.toThrow("simulated pre-handoff session creation failure");
+
+			// The lease opened during launch must be released on pre-handoff failure.
+			const reclaimed = await acquireSessionLease(sessionFile);
+			await reclaimed.release();
+		} finally {
+			authStorage.close();
+			setProjectDir(originalProjectDir);
+		}
+	}, 15_000);
+
+	it("maintains continuous lease ownership across ACP fork publication and session activation", async () => {
+		const { sessionId, sessionFile } = await seedSession();
+		const sourceHolder = await SessionManager.open(sessionFile, sessionDir, undefined, {
+			suppressBreadcrumb: true,
+			writerLease: true,
+		});
+		const abortController = new AbortController();
+		acpControllers.push(abortController);
+		let leaseHeldBeforeSwitch = false;
+		let forkedFilePath: string | undefined;
+
+		const connection = {
+			signal: abortController.signal,
+			closed: Promise.withResolvers<void>().promise,
+			sessionUpdate: async () => {},
+		} as unknown as AgentSideConnection;
+		const agent = new AcpAgent(connection, async cwd => {
+			const session = new MinimalAcpSession(cwd, sessionDir);
+			const originalSwitch = session.switchSession.bind(session);
+			session.switchSession = async (targetPath: string) => {
+				forkedFilePath = targetPath;
+				// Before switchSession calls setSessionFile, the forked file must ALREADY
+				// be continuously leased so no contender can slip into the handoff gap.
+				try {
+					const probe = await acquireSessionLease(targetPath);
+					await probe.release();
+					leaseHeldBeforeSwitch = false;
+				} catch (error) {
+					leaseHeldBeforeSwitch = error instanceof SessionLeaseError;
+				}
+				return await originalSwitch(targetPath);
+			};
+			return session as unknown as AgentSession;
+		});
+
+		try {
+			await agent.initialize({ protocolVersion: 1, clientCapabilities: {} as ClientCapabilities });
+			const forked = await agent.unstable_forkSession({ sessionId, cwd: tempDir, mcpServers: [] });
+			expect(forked.sessionId).not.toBe(sessionId);
+			expect(forkedFilePath).toBeDefined();
+			expect(leaseHeldBeforeSwitch).toBe(true);
+
+			// Forked session continues holding its writer lease until closed.
+			await expect(acquireSessionLease(forkedFilePath!)).rejects.toThrow(SessionLeaseError);
+			await agent.closeSession({ sessionId: forked.sessionId });
+
+			const afterClose = await acquireSessionLease(forkedFilePath!);
+			await afterClose.release();
+		} finally {
+			await sourceHolder.close();
 		}
 	});
 });

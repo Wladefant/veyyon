@@ -6,7 +6,6 @@ import {
 	acquireFileLockSync,
 	type FileLockHandle,
 	FileLockQueueTimeoutError,
-	tryWithFileLock,
 } from "@veyyon/utils/file-lock";
 import { isEnoent } from "@veyyon/utils/fs-error";
 import * as logger from "@veyyon/utils/logger";
@@ -316,87 +315,24 @@ export function acquireSessionLeaseSync(sessionFile: string): SessionLeaseHandle
 }
 
 /** Run `fn` while holding an exclusive cross-host writer lease on `sessionFile`. */
-export async function withSessionLease<T>(sessionFile: string, fn: () => Promise<T>): Promise<T> {
+export async function withSessionLease<T>(
+	sessionFile: string,
+	fn: (lease: SessionLeaseHandle) => Promise<T>,
+): Promise<T> {
 	const lease = await acquireSessionLease(sessionFile);
 	try {
-		return await fn();
+		return await fn(lease);
 	} finally {
 		await lease.release();
 	}
 }
 
-/**
- * Refuse a journal mutation when another active writer holds a lease on `sessionFile`.
- *
- * When no lease directory exists on disk and no in-process lease is registered,
- * returns after a single `lstat` without creating or mutating any files. When a
- * stale lease from a dead or PID-reused process is found, reaps it via
- * `@veyyon/utils/file-lock`.
- */
-export async function assertNoActiveSessionLease(
-	sessionFile: string,
-	options?: { ignoreHandle?: SessionLeaseHandle },
-): Promise<void> {
-	const canonical = await canonicalizeLeaseTarget(sessionFile, { ensureParent: false });
-	if (canonical === undefined) return;
-	const key = leaseKey(canonical);
-	if (inProcessPending.has(key)) {
-		throw leaseBusyError(canonical, process.pid);
-	}
-	const existing = inProcessLeases.get(key);
-	if (existing) {
-		if (existing === options?.ignoreHandle) return;
-		throw leaseBusyError(canonical, process.pid);
-	}
-	const lockDir = sessionLeaseLockDirectory(canonical);
+/** Synchronous twin of {@link withSessionLease}, for synchronous journal mutation paths. */
+export function withSessionLeaseSync<T>(sessionFile: string, fn: (lease: SessionLeaseHandle) => T): T {
+	const lease = acquireSessionLeaseSync(sessionFile);
 	try {
-		await fs.lstat(lockDir);
-	} catch (error) {
-		if (isEnoent(error)) return;
-		throw error;
-	}
-	const probe = await tryWithFileLock(sessionLeaseLockTarget(canonical), async () => {}, {
-		retries: 1,
-		retryDelayMs: 0,
-		queueWaitMs: 1,
-	});
-	if (!probe.acquired) {
-		const ownerPid = await readLeaseOwnerPid(canonical);
-		throw leaseBusyError(canonical, ownerPid);
-	}
-}
-
-/** Synchronous twin of {@link assertNoActiveSessionLease}. */
-export function assertNoActiveSessionLeaseSync(
-	sessionFile: string,
-	options?: { ignoreHandle?: SessionLeaseHandle },
-): void {
-	const canonical = canonicalizeLeaseTargetSync(sessionFile, { ensureParent: false });
-	if (canonical === undefined) return;
-	const key = leaseKey(canonical);
-	if (inProcessPending.has(key)) {
-		throw leaseBusyError(canonical, process.pid);
-	}
-	const existing = inProcessLeases.get(key);
-	if (existing) {
-		if (existing === options?.ignoreHandle) return;
-		throw leaseBusyError(canonical, process.pid);
-	}
-	const lockDir = sessionLeaseLockDirectory(canonical);
-	try {
-		fsSync.lstatSync(lockDir);
-	} catch (error) {
-		if (isEnoent(error)) return;
-		throw error;
-	}
-	try {
-		const release = acquireFileLockSync(sessionLeaseLockTarget(canonical), { retries: 1, retryDelayMs: 0 });
-		release();
-	} catch (error) {
-		if (isLockContentionError(error)) {
-			const ownerPid = readLeaseOwnerPidSync(canonical);
-			throw leaseBusyError(canonical, ownerPid, error);
-		}
-		throw error;
+		return fn(lease);
+	} finally {
+		lease.releaseSync();
 	}
 }

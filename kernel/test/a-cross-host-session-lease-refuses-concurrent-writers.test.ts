@@ -25,7 +25,12 @@ import {
 import { listSessions, listSessionsReadOnly } from "@veyyon/kernel/session/session-listing";
 import { loadEntriesFromFile, loadSessionFile } from "@veyyon/kernel/session/session-loader";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
-import { FileSessionStorage } from "@veyyon/kernel/session/session-storage";
+import {
+	FileSessionStorage,
+	type SessionFileBody,
+	type WriteTextAtomicOptions,
+} from "@veyyon/kernel/session/session-storage";
+import type { SessionTitleUpdate } from "@veyyon/kernel/session/session-title-slot";
 import { TempDir } from "@veyyon/utils";
 
 const sessionManagerUrl = new URL("../src/session/session-manager.ts", import.meta.url).href;
@@ -65,46 +70,134 @@ async function seedSession(dir: string): Promise<string> {
 	return file;
 }
 
-interface ChildOutcome {
+interface ChildExit {
 	code: number | null;
 	stdout: string;
 	stderr: string;
 }
 
-function runContenderChild(file: string, dir: string, marker: string, holdMs: number): Promise<ChildOutcome> {
+interface ContenderOutcome {
+	kind: "won" | "refused";
+	line: string;
+}
+
+interface ContenderHandle {
+	readonly ready: Promise<void>;
+	readonly outcome: Promise<ContenderOutcome>;
+	readonly exited: Promise<ChildExit>;
+	send(command: "GO" | "RELEASE"): void;
+	terminate(): Promise<void>;
+}
+
+function spawnContenderChild(file: string, dir: string, marker: string): ContenderHandle {
 	const script = `
+		import * as readline from "node:readline";
 		import { SessionManager } from ${JSON.stringify(sessionManagerUrl)};
-		import { setTimeout as delay } from "node:timers/promises";
-		const [file, dir, marker, holdMsRaw] = process.argv.slice(1);
-		const holdMs = Number(holdMsRaw);
+		const [file, dir, marker] = process.argv.slice(1);
+		const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+		const pendingLines = [];
+		const waiters = [];
+		rl.on("line", line => {
+			const waiter = waiters.shift();
+			if (waiter) waiter(line.trim());
+			else pendingLines.push(line.trim());
+		});
+		const nextCommand = () => {
+			if (pendingLines.length > 0) return Promise.resolve(pendingLines.shift());
+			const deferred = Promise.withResolvers();
+			waiters.push(deferred.resolve);
+			return deferred.promise;
+		};
+		console.log("READY");
+		const go = await nextCommand();
+		if (go !== "GO") process.exit(2);
 		try {
 			const manager = await SessionManager.open(file, dir, undefined, { suppressBreadcrumb: true, writerLease: true });
 			manager.appendMessage({ role: "user", content: marker, timestamp: Date.now() });
 			await manager.flush();
-			if (holdMs > 0) await delay(holdMs);
-			await manager.close();
 			console.log("WON:" + marker);
+			const release = await nextCommand();
+			if (release !== "RELEASE") process.exit(3);
+			await manager.close();
 		} catch (error) {
 			console.log("REFUSED:" + (error instanceof Error ? error.name + ":" + error.message : String(error)));
+		} finally {
+			rl.close();
 		}
 	`;
-	const { promise, resolve, reject } = Promise.withResolvers<ChildOutcome>();
-	const child = spawn(process.execPath, ["--eval", script, file, dir, marker, String(holdMs)], {
-		stdio: ["ignore", "pipe", "pipe"],
+	const ready = Promise.withResolvers<void>();
+	const outcome = Promise.withResolvers<ContenderOutcome>();
+	const exited = Promise.withResolvers<ChildExit>();
+	const child = spawn(process.execPath, ["--eval", script, file, dir, marker], {
+		stdio: ["pipe", "pipe", "pipe"],
 	});
 	let stdout = "";
 	let stderr = "";
+	let buffer = "";
+	let readySettled = false;
+	let outcomeSettled = false;
+
+	const failPending = (reason: Error): void => {
+		if (!readySettled) {
+			readySettled = true;
+			ready.reject(reason);
+		}
+		if (!outcomeSettled) {
+			outcomeSettled = true;
+			outcome.reject(reason);
+		}
+	};
+
 	child.stdout.on("data", chunk => {
-		stdout += String(chunk);
+		const text = String(chunk);
+		stdout += text;
+		buffer += text;
+		for (;;) {
+			const nl = buffer.indexOf("\n");
+			if (nl === -1) break;
+			const line = buffer.slice(0, nl).trim();
+			buffer = buffer.slice(nl + 1);
+			if (line === "READY" && !readySettled) {
+				readySettled = true;
+				ready.resolve();
+			} else if (line.startsWith("WON:") && !outcomeSettled) {
+				outcomeSettled = true;
+				outcome.resolve({ kind: "won", line });
+			} else if (line.startsWith("REFUSED:") && !outcomeSettled) {
+				outcomeSettled = true;
+				outcome.resolve({ kind: "refused", line });
+			}
+		}
 	});
 	child.stderr.on("data", chunk => {
 		stderr += String(chunk);
 	});
-	child.on("error", reject);
-	child.on("close", code => {
-		resolve({ code, stdout: stdout.trim(), stderr: stderr.trim() });
+	child.on("error", error => {
+		failPending(error);
+		exited.reject(error);
 	});
-	return promise;
+	child.on("close", code => {
+		failPending(new Error(`Contender ${marker} exited early (code=${code}): ${stderr || stdout}`));
+		exited.resolve({ code, stdout: stdout.trim(), stderr: stderr.trim() });
+	});
+
+	return {
+		ready: ready.promise,
+		outcome: outcome.promise,
+		exited: exited.promise,
+		send(command) {
+			if (!child.stdin.destroyed) {
+				child.stdin.write(`${command}\n`);
+			}
+		},
+		async terminate() {
+			if (!child.stdin.destroyed) child.stdin.end();
+			if (child.exitCode === null && child.signalCode === null) {
+				child.kill("SIGKILL");
+			}
+			await exited.promise.catch(() => undefined);
+		},
+	};
 }
 
 describe("cross-host session-lifetime exclusive lease", () => {
@@ -146,26 +239,38 @@ describe("cross-host session-lifetime exclusive lease", () => {
 		const dir = tempDir.path();
 		const file = await seedSession(dir);
 
-		const [first, second] = await Promise.all([
-			runContenderChild(file, dir, "CONTENDER_ALPHA", 350),
-			runContenderChild(file, dir, "CONTENDER_BETA", 350),
-		]);
+		const alpha = spawnContenderChild(file, dir, "CONTENDER_ALPHA");
+		const beta = spawnContenderChild(file, dir, "CONTENDER_BETA");
+		try {
+			// Deterministic barrier: wait until both processes finished startup before racing.
+			await Promise.all([alpha.ready, beta.ready]);
+			alpha.send("GO");
+			beta.send("GO");
 
-		expect(first.code).toBe(0);
-		expect(second.code).toBe(0);
+			// The winner keeps holding its lease until the loser has been refused.
+			const [outcomeA, outcomeB] = await Promise.all([alpha.outcome, beta.outcome]);
+			if (outcomeA.kind === "won") alpha.send("RELEASE");
+			if (outcomeB.kind === "won") beta.send("RELEASE");
 
-		const outcomes = [first.stdout, second.stdout];
-		const won = outcomes.filter(line => line.startsWith("WON:"));
-		const refused = outcomes.filter(line => line.startsWith("REFUSED:"));
-		expect(won).toHaveLength(1);
-		expect(refused).toHaveLength(1);
-		expect(refused[0]).toContain("SessionLeaseError");
+			const [first, second] = await Promise.all([alpha.exited, beta.exited]);
+			expect(first.code).toBe(0);
+			expect(second.code).toBe(0);
 
-		const contents = await fs.readFile(file, "utf8");
-		const winningMarker = won[0]!.slice("WON:".length);
-		const losingMarker = winningMarker === "CONTENDER_ALPHA" ? "CONTENDER_BETA" : "CONTENDER_ALPHA";
-		expect(contents).toContain(winningMarker);
-		expect(contents).not.toContain(losingMarker);
+			const outcomes = [outcomeA, outcomeB];
+			const won = outcomes.filter(item => item.kind === "won");
+			const refused = outcomes.filter(item => item.kind === "refused");
+			expect(won).toHaveLength(1);
+			expect(refused).toHaveLength(1);
+			expect(refused[0]!.line).toContain("SessionLeaseError");
+
+			const contents = await fs.readFile(file, "utf8");
+			const winningMarker = won[0]!.line.slice("WON:".length);
+			const losingMarker = winningMarker === "CONTENDER_ALPHA" ? "CONTENDER_BETA" : "CONTENDER_ALPHA";
+			expect(contents).toContain(winningMarker);
+			expect(contents).not.toContain(losingMarker);
+		} finally {
+			await Promise.all([alpha.terminate(), beta.terminate()]);
+		}
 	}, 20_000);
 
 	it("refuses mutations from a non-leased manager while an active lease exists and keeps read-only access working", async () => {
@@ -367,6 +472,188 @@ describe("cross-host session-lifetime exclusive lease", () => {
 			await manager.newSession();
 			const afterNew = await acquireSessionLease(afterMove);
 			await afterNew.release();
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it("holds an exclusive temporary lease throughout non-leased title mutations", async () => {
+		using tempDir = TempDir.createSync("session-lease-nonleased-toctou-");
+		const dir = tempDir.path();
+		const file = await seedSession(dir);
+
+		const enteredTitleUpdate = Promise.withResolvers<void>();
+		const resumeTitleUpdate = Promise.withResolvers<void>();
+
+		class PausedTitleStorage extends FileSessionStorage {
+			override async updateSessionTitle(fpath: string, update: SessionTitleUpdate): Promise<void> {
+				enteredTitleUpdate.resolve();
+				await resumeTitleUpdate.promise;
+				await super.updateSessionTitle(fpath, update);
+			}
+		}
+
+		const storage = new PausedTitleStorage();
+		const nonLeased = await SessionManager.open(file, dir, storage, { suppressBreadcrumb: true });
+		try {
+			const renamePromise = nonLeased.setSessionName("Atomic Title", "user");
+			await enteredTitleUpdate.promise;
+
+			// While the non-leased manager is mid-mutation, another writer cannot acquire the lease.
+			await expect(acquireSessionLease(file)).rejects.toThrow(SessionLeaseError);
+			await expect(
+				SessionManager.open(file, dir, undefined, { suppressBreadcrumb: true, writerLease: true }),
+			).rejects.toThrow(SessionLeaseError);
+
+			resumeTitleUpdate.resolve();
+			expect(await renamePromise).toBe(true);
+
+			// Once the non-leased mutation completes, its temporary lease is released.
+			const afterRename = await acquireSessionLease(file);
+			await afterRename.release();
+			expect(await fs.readFile(file, "utf8")).toContain("Atomic Title");
+		} finally {
+			resumeTitleUpdate.resolve();
+			await nonLeased.close();
+		}
+	});
+
+	it("releases the original lease when moving a fresh leased session before its first write", async () => {
+		using tempDir = TempDir.createSync("session-lease-fresh-move-");
+		const dirA = path.join(tempDir.path(), "dir-a");
+		const dirB = path.join(tempDir.path(), "dir-b");
+		await fs.mkdir(dirA, { recursive: true });
+		await fs.mkdir(dirB, { recursive: true });
+
+		const fresh = SessionManager.create(dirA, dirA, undefined, { writerLease: true });
+		const originalPath = fresh.getSessionFile()!;
+		expect(fresh.hasWriterLease()).toBe(false);
+		try {
+			await fresh.moveTo(dirB, dirB);
+			const movedPath = fresh.getSessionFile()!;
+			expect(movedPath).not.toBe(originalPath);
+
+			// Original path's lease must not be leaked.
+			const originalCheck = await acquireSessionLease(originalPath);
+			await originalCheck.release();
+
+			// Moved path is now leased by `fresh`.
+			await expect(acquireSessionLease(movedPath)).rejects.toThrow(SessionLeaseError);
+		} finally {
+			await fresh.close();
+		}
+
+		// Also verify failed moveTo on a fresh leased session does not leak the source lease.
+		const failingFresh = SessionManager.create(dirA, dirA, undefined, { writerLease: true });
+		const failingSource = failingFresh.getSessionFile()!;
+		const blockedDest = path.join(dirB, path.basename(failingSource));
+		const blocker = await acquireSessionLease(blockedDest);
+		try {
+			await expect(failingFresh.moveTo(dirB, dirB)).rejects.toThrow(SessionLeaseError);
+			expect(failingFresh.getSessionFile()).toBe(failingSource);
+			expect(failingFresh.hasWriterLease()).toBe(false);
+			const sourceCheck = await acquireSessionLease(failingSource);
+			await sourceCheck.release();
+		} finally {
+			await blocker.release();
+			await failingFresh.close();
+		}
+	});
+
+	it("rolls back complete source state and lease when switching to an empty target fails during publication", async () => {
+		using tempDir = TempDir.createSync("session-lease-switch-rollback-");
+		const dir = tempDir.path();
+		const fileA = await seedSession(dir);
+		const fileB = path.join(dir, "2026-01-01T00-00-00-000Z_empty-target.jsonl");
+
+		class FailingTargetPublishStorage extends FileSessionStorage {
+			override async writeTextAtomic(
+				fpath: string,
+				body: SessionFileBody,
+				options?: WriteTextAtomicOptions,
+			): Promise<void> {
+				if (path.resolve(fpath) === path.resolve(fileB)) {
+					throw new Error("simulated publication failure for target B");
+				}
+				await super.writeTextAtomic(fpath, body, options);
+			}
+		}
+
+		const storage = new FailingTargetPublishStorage();
+		const manager = await SessionManager.open(fileA, dir, storage, { suppressBreadcrumb: true, writerLease: true });
+		const sessionIdA = manager.getSessionId();
+		const entryCountA = manager.getEntries().length;
+		try {
+			await expect(manager.setSessionFile(fileB)).rejects.toThrow("simulated publication failure for target B");
+
+			// Complete previous state of A is restored alongside A's lease.
+			expect(manager.getSessionFile()).toBe(fileA);
+			expect(manager.getSessionId()).toBe(sessionIdA);
+			expect(manager.getEntries()).toHaveLength(entryCountA);
+			expect(manager.hasWriterLease()).toBe(true);
+			await expect(acquireSessionLease(fileA)).rejects.toThrow(SessionLeaseError);
+
+			// Target B's lease was released cleanly.
+			const checkB = await acquireSessionLease(fileB);
+			await checkB.release();
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it("refuses dropSession immediately on a readOnly SessionManager without deleting files or acquiring leases", async () => {
+		using tempDir = TempDir.createSync("session-lease-readonly-drop-");
+		const dir = tempDir.path();
+		const file = await seedSession(dir);
+		const artifactsDir = file.slice(0, -".jsonl".length);
+		await fs.mkdir(artifactsDir, { recursive: true });
+		const artifactFile = path.join(artifactsDir, "0.txt");
+		await fs.writeFile(artifactFile, "preserved artifact", "utf8");
+
+		const readOnlyManager = await SessionManager.open(file, dir, new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			readOnly: true,
+		});
+		try {
+			await expect(readOnlyManager.dropSession(file)).rejects.toThrow(/read-only/i);
+			expect(await fs.readFile(file, "utf8")).toContain("initial assistant");
+			expect(await fs.readFile(artifactFile, "utf8")).toBe("preserved artifact");
+
+			const canonical = await fs.realpath(file);
+			await expect(fs.lstat(sessionLeaseLockDirectory(canonical))).rejects.toThrow();
+		} finally {
+			await readOnlyManager.close();
+		}
+	});
+
+	it("fails explicitly during restoreState rollback when the prior session lease cannot be reacquired", async () => {
+		using tempDir = TempDir.createSync("session-lease-restore-rollback-");
+		const dir = tempDir.path();
+		const fileA = await seedSession(dir);
+		const fileB = await seedSession(dir);
+
+		const manager = await SessionManager.open(fileA, dir, undefined, { suppressBreadcrumb: true, writerLease: true });
+		try {
+			const snapshotA = manager.captureState();
+			await manager.setSessionFile(fileB);
+
+			// Another writer claims A after switch released A's lease.
+			const contenderA = await acquireSessionLease(fileA);
+			try {
+				expect(() => manager.restoreState(snapshotA)).toThrow(SessionLeaseError);
+				expect(manager.hasWriterLease()).toBe(false);
+
+				// B's lease was released rather than kept for the wrong session.
+				const checkB = await acquireSessionLease(fileB);
+				await checkB.release();
+			} finally {
+				await contenderA.release();
+			}
+
+			// Once the contender releases A, rollback reacquires A's lease cleanly.
+			manager.restoreState(snapshotA);
+			expect(manager.hasWriterLease()).toBe(true);
+			await expect(acquireSessionLease(fileA)).rejects.toThrow(SessionLeaseError);
 		} finally {
 			await manager.close();
 		}

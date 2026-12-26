@@ -1188,26 +1188,30 @@ export class AcpAgent implements Agent {
 		const sourcePath = await this.#resolveForkSourceSessionPath(params.sessionId);
 		const resolvedCwd = path.resolve(params.cwd);
 		const session = await this.#createSession(resolvedCwd);
+		let forkedManager: SessionManager | undefined;
 		let forkedPath: string | undefined;
 		try {
-			const forkedManager = await SessionManager.forkFrom(
+			forkedManager = await SessionManager.forkFrom(
 				sourcePath,
 				resolvedCwd,
 				session.sessionManager.getSessionDir(),
 				undefined,
-				{ suppressBreadcrumb: true },
+				{ suppressBreadcrumb: true, writerLease: true },
 			);
 			forkedPath = forkedManager.getSessionFile();
-			await forkedManager.close();
 			if (!forkedPath) {
 				throw new Error(`ACP session fork failed: ${params.sessionId}`);
 			}
-			session.sessionManager.enableWriterLease();
+			await forkedManager.closeAndTransferWriterLeaseTo(session.sessionManager);
+			forkedManager = undefined;
 			const success = await session.switchSession(forkedPath);
 			if (!success) {
 				throw new Error(`ACP session fork was cancelled: ${params.sessionId}`);
 			}
 		} catch (error) {
+			if (forkedManager) {
+				await forkedManager.close().catch(() => undefined);
+			}
 			if (forkedPath) {
 				await session.sessionManager.dropSession(forkedPath).catch(() => undefined);
 			}

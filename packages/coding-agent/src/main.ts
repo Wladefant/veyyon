@@ -518,18 +518,24 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 		// policy (PR #3736 follow-up).
 		const titleSystemPromptSource = discoverTitleSystemPromptFile(cwd);
 		const titleSystemPrompt = await resolvePromptInput(titleSystemPromptSource, "title system prompt");
-		const { session: nextSession } = await args.createSession({
-			...args.baseOptions,
-			cwd,
-			sessionManager: nextSessionManager,
-			settings: nextSettings,
-			authStorage: args.authStorage,
-			modelRegistry: args.modelRegistry,
-			agentId,
-			hasUI: false,
-			enableMCP: false,
-			titleSystemPrompt,
-		});
+		let nextSession: AgentSession;
+		try {
+			({ session: nextSession } = await args.createSession({
+				...args.baseOptions,
+				cwd,
+				sessionManager: nextSessionManager,
+				settings: nextSettings,
+				authStorage: args.authStorage,
+				modelRegistry: args.modelRegistry,
+				agentId,
+				hasUI: false,
+				enableMCP: false,
+				titleSystemPrompt,
+			}));
+		} catch (error) {
+			await nextSessionManager.close().catch(() => undefined);
+			throw error;
+		}
 		if (args.parsedArgs.apiKey && !args.baseOptions.model && nextSession.model) {
 			args.authStorage.setRuntimeApiKey(nextSession.model.provider, args.parsedArgs.apiKey);
 		}
@@ -2416,6 +2422,7 @@ async function runSessionLaunch(
 	cwd: string,
 	sessionOptions: CreateAgentSessionOptions,
 	createSession: LaunchSessionCreator,
+	onHandoff: () => void,
 ): Promise<void> {
 	const { eventBus, preloadedExtensions, initialArgs } = await loadLaunchExtensions(launch, cwd, sessionOptions);
 	const prompt = await buildLaunchPrompt(launch, initialArgs);
@@ -2461,6 +2468,7 @@ async function runSessionLaunch(
 	reportModelAvailability(launch, created);
 
 	const started: StartedLaunch = { created, eventBus, initialArgs, prompt, createNextSession };
+	onHandoff();
 	if (isRpc) {
 		await runRpcLaunch(launch, mode, started);
 	} else if (launch.isInteractive) {
@@ -2561,12 +2569,16 @@ async function runRootCommandInner(parsed: Args, rawArgs: string[], deps: RunRoo
 		const createSession = launchSessionCreator(launch);
 		const { mode } = launchMode;
 		if (mode === "acp") {
-			handoffCompleted = true;
+			if (sessionManager) {
+				await sessionManager.close().catch(() => undefined);
+				sessionManager = undefined;
+			}
 			await runAcpLaunch(launch, sessionOptions, createSession);
 			return;
 		}
-		handoffCompleted = true;
-		await runSessionLaunch(launch, mode, cwd, sessionOptions, createSession);
+		await runSessionLaunch(launch, mode, cwd, sessionOptions, createSession, () => {
+			handoffCompleted = true;
+		});
 	} finally {
 		if (!handoffCompleted && sessionManager) {
 			await sessionManager.close().catch(() => undefined);
