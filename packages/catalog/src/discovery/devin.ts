@@ -233,8 +233,10 @@ function normalizeDevinModels(
 		if (!id) {
 			continue;
 		}
+		// Proto3 decodes an omitted nested image flag as false even when the legacy flag is true.
 		const supportsImages =
-			(config.modelInfo?.modelFeatures?.supportsImages ?? config.supportsImages) && !DEVIN_IMAGE_BLIND_UIDS.has(id);
+			Boolean(config.supportsImages || config.modelInfo?.modelFeatures?.supportsImages) &&
+			!DEVIN_IMAGE_BLIND_UIDS.has(id);
 		const input: ("text" | "image")[] = supportsImages ? ["text", "image"] : ["text"];
 		// One reported number has to serve as the context window; when it is absent the catalog's own
 		// entry for the proxied model answers, and only an unknown model falls to the gateway
