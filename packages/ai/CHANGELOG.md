@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Reject unsupported Anthropic gateway `output_config.format` and legacy `output_format` requests with HTTP 400 instead of returning unconstrained text ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Accept `challenge_token` when Perplexity email OTP verification omits `token` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 8d34d1bc2e86).
 - Treat payment-required messages and bare HTTP 402 responses as quota failures so the agent can rotate credentials ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 5f5b40e8fcf7).
 - Redact provider tokens and GitLab session cookies from single-turn and replayed GitLab Duo workflow goals ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 5f46138c4d24).

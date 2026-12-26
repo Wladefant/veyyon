@@ -311,6 +311,19 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 		throw new AIError.ValidationError(`anthropic-messages: ${data.summary}`);
 	}
 
+	// Translation cannot preserve a schema constraint. Never silently return unconstrained text.
+	const formatField =
+		data.output_config?.format != null
+			? "output_config.format"
+			: data.output_format != null
+				? "output_format"
+				: undefined;
+	if (formatField) {
+		throw new AIError.ValidationError(
+			`anthropic-messages: ${formatField} (structured output) is unsupported by this auth-gateway route. Put the schema in the prompt or force a tool call instead.`,
+		);
+	}
+
 	const now = Date.now();
 	const messages: Message[] = [];
 	for (const message of data.messages as AnthropicMessage[]) {
