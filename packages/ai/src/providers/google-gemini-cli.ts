@@ -831,7 +831,7 @@ class GeminiCliStreamRun {
 			canonicalModelId:
 				isAntigravity && requestBody.model === "gemini-4-hydrogen-xhigh"
 					? "gemini-4-hydrogen"
-					: requestBody.model === model.requestModelId
+					: isRoutedWireModelId(model, requestBody.model)
 						? model.id
 						: undefined,
 			providerState,
@@ -1176,6 +1176,13 @@ function buildAntigravityRequestEnvelope(
 	labels.used_claude = String(isClaude);
 	labels.used_claude_conservative = String(isClaude);
 	return { sessionId, requestId, labels };
+}
+
+/** True when `wireModelId` is the model's default wire id or any effort-routed wire id. */
+function isRoutedWireModelId(model: Model<"google-gemini-cli">, wireModelId: string): boolean {
+	if (wireModelId === model.requestModelId) return true;
+	const routing = model.thinking?.effortRouting;
+	return routing !== undefined && Object.values(routing).includes(wireModelId);
 }
 
 /** The caller's choice in the unified form, read back from the Gemini form `stream.ts` maps it to. */

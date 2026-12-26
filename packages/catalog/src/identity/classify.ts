@@ -12,11 +12,12 @@ export type SemVer = {
 };
 
 /**
- * The tier word after a Gemini version. Gemini 4 replaced `pro` with a named tier (`argon`), so a
- * classifier that knew only `pro` and `flash` read `gemini-4-argon` as an unknown family and every
- * Gemini policy (level transport, mandatory reasoning) skipped it.
+ * The tier word after a Gemini version. Gemini 4 replaced `pro` with named tiers (`argon`,
+ * `neon`, `carbon`, `hydrogen`, `helium`), so a classifier that knew only `pro` and `flash`
+ * read those SKUs as an unknown family and every Gemini policy (level transport, mandatory
+ * reasoning) skipped them.
  */
-export type GeminiKind = "pro" | "flash" | "argon";
+export type GeminiKind = "pro" | "flash" | "argon" | "neon" | "carbon" | "hydrogen" | "helium";
 export type AnthropicKind = "opus" | "sonnet" | "fable" | "mythos";
 export type OpenAIVariant = "base" | "codex" | "codex-max" | "codex-mini" | "codex-spark" | "mini" | "max" | "nano";
 export type GlmVariant = "base" | "air" | "turbo" | "flash" | "flashx" | "preview";
@@ -90,7 +91,7 @@ export const parseGeminiModel = parser((modelId): GeminiModel | null => {
 	if (modelId.endsWith(GEMINI_SUFFIX)) {
 		modelId = modelId.slice(0, -GEMINI_SUFFIX.length);
 	}
-	const match = /gemini-(\d+(?:\.\d+){0,2})-(pro|flash|argon)\b/.exec(modelId);
+	const match = /gemini-(\d+(?:\.\d+){0,2})-(pro|flash|argon|neon|carbon|hydrogen|helium)\b/.exec(modelId);
 	if (!match) {
 		return null;
 	}

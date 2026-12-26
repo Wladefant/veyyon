@@ -3,6 +3,7 @@ import type { FetchImpl } from "@veyyon/ai";
 import { streamSimple } from "@veyyon/ai/stream";
 import type { Context, Model } from "@veyyon/ai/types";
 import { buildModel } from "@veyyon/catalog/build";
+import { fetchAntigravityDiscoveryModels } from "@veyyon/catalog/discovery/antigravity";
 import { Effort } from "@veyyon/catalog/effort";
 import type { ThinkingConfig } from "@veyyon/catalog/types";
 
@@ -334,5 +335,163 @@ describe("google-gemini-cli Gemini 3.x thinking mapping", () => {
 		const parsed = JSON.parse(requestBody ?? "{}") as CapturedRequestBody;
 		expect(parsed.model).toBe("gemini-3.7-flash-low");
 		expect(parsed.request?.generationConfig?.thinkingConfig?.thinkingLevel).toBe("LOW");
+	});
+
+	it("routes discovered Gemini 4 Neon, Carbon and Hydrogen SKUs with thinkingLevel while keeping Hydrogen xhigh omitted", async () => {
+		const discoveryPayload = {
+			models: {
+				"gemini-4-neon-medium": {
+					displayName: "Gemini 4 Neon (Medium)",
+					supportsThinking: true,
+					supportsImages: true,
+				},
+				"gemini-4-neon-high": { displayName: "Gemini 4 Neon (High)", supportsThinking: true, supportsImages: true },
+				"gemini-4-carbon-medium": {
+					displayName: "Gemini 4 Carbon (Medium)",
+					supportsThinking: true,
+					supportsImages: true,
+				},
+				"gemini-4-carbon-high": {
+					displayName: "Gemini 4 Carbon (High)",
+					supportsThinking: true,
+					supportsImages: true,
+				},
+				"gemini-4-hydrogen-medium": {
+					displayName: "Gemini 4 Hydrogen (Medium)",
+					supportsThinking: true,
+					supportsImages: true,
+				},
+				"gemini-4-hydrogen-xhigh": {
+					displayName: "Gemini 4 Hydrogen (XHigh)",
+					supportsThinking: true,
+					supportsImages: true,
+				},
+			},
+		};
+		const discoveryFetcher: FetchImpl = Object.assign(
+			() => Promise.resolve(new Response(JSON.stringify(discoveryPayload), { status: 200 })),
+			{ preconnect: fetch.preconnect },
+		);
+		const discovered = await fetchAntigravityDiscoveryModels({
+			token: "token",
+			endpoint: "https://daily-cloudcode-pa.googleapis.com",
+			fetcher: discoveryFetcher,
+		});
+		const byId = new Map(discovered?.map(spec => [spec.id, buildModel(spec)]) ?? []);
+
+		const cases: ReadonlyArray<{
+			logicalId: string;
+			effort: Effort;
+			expectedModel: string;
+			expectedLevel: string | undefined;
+		}> = [
+			{
+				logicalId: "gemini-4-neon",
+				effort: Effort.Medium,
+				expectedModel: "gemini-4-neon-medium",
+				expectedLevel: "MEDIUM",
+			},
+			{
+				logicalId: "gemini-4-neon",
+				effort: Effort.High,
+				expectedModel: "gemini-4-neon-high",
+				expectedLevel: "HIGH",
+			},
+			{
+				logicalId: "gemini-4-carbon",
+				effort: Effort.Medium,
+				expectedModel: "gemini-4-carbon-medium",
+				expectedLevel: "MEDIUM",
+			},
+			{
+				logicalId: "gemini-4-carbon",
+				effort: Effort.High,
+				expectedModel: "gemini-4-carbon-high",
+				expectedLevel: "HIGH",
+			},
+			{
+				logicalId: "gemini-4-hydrogen",
+				effort: Effort.Medium,
+				expectedModel: "gemini-4-hydrogen-medium",
+				expectedLevel: "MEDIUM",
+			},
+			{
+				logicalId: "gemini-4-hydrogen",
+				effort: Effort.XHigh,
+				expectedModel: "gemini-4-hydrogen-xhigh",
+				expectedLevel: undefined,
+			},
+		];
+
+		for (const testCase of cases) {
+			let requestBody: string | undefined;
+			const model = byId.get(testCase.logicalId);
+			expect(model).toBeDefined();
+			const stream = streamSimple(model!, context, {
+				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
+				reasoning: testCase.effort,
+				fetch: createFetchMock(body => {
+					requestBody = body;
+				}),
+			});
+			await stream.result();
+
+			const parsed = JSON.parse(requestBody ?? "{}") as CapturedRequestBody;
+			expect(parsed.model).toBe(testCase.expectedModel);
+			const thinking = parsed.request?.generationConfig?.thinkingConfig;
+			if (testCase.expectedLevel === undefined) {
+				expect(thinking).toBeUndefined();
+			} else {
+				expect(thinking?.thinkingLevel).toBe(testCase.expectedLevel);
+				expect(thinking?.thinkingBudget).toBeUndefined();
+			}
+		}
+	});
+
+	it("accepts the canonical logical modelVersion on non-default effort-routed Gemini 4 tiers and rejects other models", async () => {
+		const neon = createHydrogenModel("gemini-4-neon", {
+			mode: "google-level",
+			efforts: [Effort.Medium, Effort.High],
+			requiresEffort: true,
+			effortRouting: {
+				[Effort.Medium]: "gemini-4-neon-medium",
+				[Effort.High]: "gemini-4-neon-high",
+			},
+		});
+		const sseResponse = (modelVersion: string): FetchImpl =>
+			Object.assign(
+				() => {
+					const frames = [
+						{
+							response: {
+								modelVersion,
+								candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }],
+							},
+						},
+					];
+					return Promise.resolve(
+						new Response(frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join(""), {
+							status: 200,
+							headers: { "content-type": "text/event-stream" },
+						}),
+					);
+				},
+				{ preconnect: fetch.preconnect },
+			);
+
+		const canonicalOk = await streamSimple(neon, context, {
+			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
+			reasoning: Effort.High,
+			fetch: sseResponse("gemini-4-neon"),
+		}).result();
+		expect(canonicalOk.stopReason).toBe("stop");
+
+		const mismatched = await streamSimple(neon, context, {
+			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
+			reasoning: Effort.High,
+			fetch: sseResponse("gemini-4-carbon"),
+		}).result();
+		expect(mismatched.stopReason).toBe("error");
+		expect(mismatched.errorMessage).toContain("mismatched model");
 	});
 });

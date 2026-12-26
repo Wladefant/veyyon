@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Classify Gemini 4 named tiers (`neon`, `carbon`, `hydrogen`, `helium`) alongside `argon` and supply live-tier Cloud Code Assist `google-level` variant-collapse families so discovered SKUs route with `thinkingLevel` instead of falling back to `thinkingBudget` ([Refs #1284](https://github.com/Wladefant/veyyon/issues/1284)).
 - Collapsed Cursor models retain Max Mode when at least one effort tier supports it, including when refreshing cached models ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - StepFun discovery honors advertised reasoning efforts for new models and removes retired models after a successful refresh. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))
 - Devin discovery treats SWE-1.6 and SWE-1.6 Fast as text-only, honors nested image support flags, and warns when the native catalog is empty ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
