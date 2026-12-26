@@ -12,6 +12,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { InMemorySnapshotStore } from "@veyyon/hashline";
 import { readFileText } from "@veyyon/utils/fs-io";
+import { stripWindowsExtendedLengthPathPrefix } from "@veyyon/utils/path";
 import { normalizeToLF } from "./normalize";
 
 /**
@@ -55,13 +56,13 @@ export function getFileSnapshotStore(session: FileSnapshotStoreOwner): InMemoryS
  */
 export function canonicalSnapshotKey(absolutePath: string): string {
 	try {
-		return fs.realpathSync.native(absolutePath);
+		return stripWindowsExtendedLengthPathPrefix(fs.realpathSync.native(absolutePath));
 	} catch {
 		try {
 			const parent = fs.realpathSync.native(path.dirname(absolutePath));
-			return path.join(parent, path.basename(absolutePath));
+			return stripWindowsExtendedLengthPathPrefix(path.join(parent, path.basename(absolutePath)));
 		} catch {
-			return absolutePath;
+			return stripWindowsExtendedLengthPathPrefix(absolutePath);
 		}
 	}
 }
