@@ -6,6 +6,7 @@
 
 ### Fixed
 
+- The web guest reuses rendered Markdown for completed paragraphs while the last block streams ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - The web guest keeps its previous session and rejoins immediately when a reconnect welcome fails, backing off on repeated failures ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Read all welcome frame fields (`header`, `state`, `agents.slice()`, `state.isStreaming`, `readOnly`, and `entryCount`) before mutating guest replica state so a malformed welcome frame leaves prior client state intact ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 
