@@ -17,7 +17,7 @@ import type {
 	MarketplacePluginEntry,
 	PluginSource,
 } from "@veyyon/kernel/loader/plugins/marketplace/types";
-import { isEnoent, pathIsWithin } from "@veyyon/utils";
+import { hasUriScheme, isEnoent, pathIsWithin } from "@veyyon/utils";
 import * as git from "../../../utils/git";
 
 export interface ResolveContext {
@@ -80,10 +80,10 @@ async function resolveRelativeSourcePath(source: string, context: ValidationCont
 	const explicit = source.startsWith("./");
 	if (
 		!explicit &&
-		(!pluginRoot ||
+		(!pluginRoot?.trim() ||
 			!source ||
 			path.win32.parse(source).root ||
-			/^[a-z][a-z0-9+.-]*:/i.test(source) ||
+			hasUriScheme(source) ||
 			source.split(/[\\/]/).includes(".."))
 	) {
 		throw new Error(`Relative plugin source paths must start with "./" — got: "${source}"`);
