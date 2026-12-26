@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Retry provider lock acquisition when the directory disappears during identity lookup or metadata publication ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Preserve HTTP status and response headers when a provider rejects API key validation ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Honor `reasoning_effort: "none"` in the Chat Completions auth gateway by disabling reasoning ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Include Devin cache reads and writes in total token usage ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).

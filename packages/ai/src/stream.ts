@@ -188,6 +188,7 @@ type ProviderInFlightLeaseInfo = {
 type ProviderInFlightStaleLock = { token: string } | { mtimeMs: number };
 type ProviderInFlightLockIdentity = { dev: number; ino: number; birthtimeMs: number };
 
+const PROVIDER_INFLIGHT_LOCK_RETRIES = 3;
 const PROVIDER_INFLIGHT_LOCK_STALE_MS = 10_000;
 const PROVIDER_INFLIGHT_LEASE_STALE_MS = 30_000;
 const PROVIDER_INFLIGHT_HEARTBEAT_MS = 5_000;
@@ -394,6 +395,7 @@ async function releaseProviderInFlightLockDirIfSame(
 async function acquireProviderInFlightLock(provider: string, signal?: AbortSignal): Promise<() => Promise<void>> {
 	const lockDir = providerInFlightLockDir(provider);
 	await fs.mkdir(path.dirname(lockDir), { recursive: true });
+	let retries = PROVIDER_INFLIGHT_LOCK_RETRIES;
 
 	while (true) {
 		if (signal?.aborted)
@@ -412,6 +414,11 @@ async function acquireProviderInFlightLock(provider: string, signal?: AbortSigna
 				await releaseProviderInFlightLock(lockDir, token);
 			};
 		} catch (error) {
+			// A peer can remove the directory before stat or while publishing info.json.
+			if (isEnoent(error) && retries > 0) {
+				retries--;
+				continue;
+			}
 			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
 		}
 
@@ -686,6 +693,7 @@ async function acquireProviderInFlightSlot(
 }
 
 export const __providerInFlightForTesting = {
+	acquireLock: acquireProviderInFlightLock,
 	setRoot(root: string | undefined): void {
 		providerInFlightRootOverride = root;
 	},
