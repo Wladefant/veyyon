@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Throwing aside thunks no longer interrupt sibling messages, and agent loop startup errors now reject the stream result ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Failed steering and IRC checks no longer skip subsequent exclusive tools or cause unhandled polling rejections ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Pruned tool results now retain images and videos in their original order when replayed to the model ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Remote chat compaction now honors model header overrides regardless of capitalization without combining duplicate values ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
