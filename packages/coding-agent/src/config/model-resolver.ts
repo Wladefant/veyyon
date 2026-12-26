@@ -1407,6 +1407,7 @@ export function filterAvailableModelsByEnabledPatterns(
 }
 
 export interface ResolveCliModelResult {
+	disabledProvider?: string;
 	model: Model<Api> | undefined;
 	selector?: string;
 	thinkingLevel?: ConfiguredThinkingLevel;
@@ -1453,15 +1454,43 @@ function resolveNamedProviderReference(
 	return resolveProviderModelReference(provider, modelId, modelRegistry.getProviderModels(provider));
 }
 
-/**
- * Resolve a single model from CLI flags.
- */
-export function resolveCliModel(options: {
+interface CliModelOptions {
 	cliProvider?: string;
 	cliModel?: string;
 	modelRegistry: CliModelRegistry;
 	preferences?: ModelMatchPreferences;
-}): ResolveCliModelResult {
+	disabledProviders?: ReadonlySet<string> | readonly string[];
+}
+
+function disabledProviderError(provider: string): ResolveCliModelResult {
+	return {
+		model: undefined,
+		warning: undefined,
+		disabledProvider: provider,
+		error: `Provider "${provider}" is disabled in settings. Enable it or choose a different provider.`,
+	};
+}
+
+/** Resolve a single model from CLI flags. */
+export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult {
+	const disabled = new Set(Array.from(options.disabledProviders ?? [], name => name.toLowerCase()));
+	if (!disabled.size || !options.cliModel) return matchCliModel(options);
+
+	// A provider pin takes precedence over a gateway's identically spelled flat id.
+	const selector = options.cliModel.trim();
+	const slash = selector.indexOf("/");
+	const pin = (options.cliProvider || (slash > 0 ? selector.slice(0, slash) : "")).trim().toLowerCase();
+	if (disabled.has(pin)) return disabledProviderError(pin);
+
+	const result = matchCliModel(options, disabled);
+	if (result.model) return result;
+
+	// Retry only for diagnostics, using the same suffix and fuzzy matching rules.
+	const provider = matchCliModel(options).model?.provider;
+	return provider && disabled.has(provider.toLowerCase()) ? disabledProviderError(provider) : result;
+}
+
+function matchCliModel(options: CliModelOptions, disabled?: ReadonlySet<string>): ResolveCliModelResult {
 	const { cliProvider, cliModel, modelRegistry, preferences: callerPreferences } = options;
 	// Default the ambiguity tie-break to the registry's own credential check so
 	// every CLI resolution path prefers providers the user can actually call.
@@ -1492,7 +1521,9 @@ export function resolveCliModel(options: {
 		};
 	}
 
-	const availableModels = modelRegistry.getAll();
+	const enabled = (model: Model<Api>) => !disabled?.has(model.provider.toLowerCase());
+	const allModels = modelRegistry.getAll();
+	const availableModels = disabled ? allModels.filter(enabled) : allModels;
 	// Every "nothing matched" exit reads the classifier, never a hand-built
 	// sentence: an empty registry or one without usable credentials is an auth
 	// failure, and a `Model "x" not found` here blamed the id for it whenever the
@@ -1501,7 +1532,7 @@ export function resolveCliModel(options: {
 		getProviders: () => [...new Set(availableModels.map(model => model.provider))],
 		getAll: () => availableModels,
 		getAvailable: () =>
-			modelRegistry.getAvailable?.() ??
+			modelRegistry.getAvailable?.().filter(enabled) ??
 			(modelRegistry.hasConfiguredAuth
 				? availableModels.filter(model => modelRegistry.hasConfiguredAuth!(model))
 				: availableModels),
