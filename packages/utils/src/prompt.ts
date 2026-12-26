@@ -202,9 +202,9 @@ function closesBlock(text: string, s: number, end: number, isPreRender: boolean)
 	return isPreRender && first === 123 /* { */ && text.startsWith("{{/", s);
 }
 
-/** Whether the line whose indent ends at `p` with char code `first` there opens or closes a code block. */
-function isFence(text: string, p: number, first: number): boolean {
-	return first === 96 /* ` */ ? text.startsWith("```", p) : first === 126 /* ~ */ && text.startsWith("~~~", p);
+interface Fence {
+	marker: number;
+	length: number;
 }
 
 /** End of the line `text[start, rawEnd)` once `trimEnd` drops its trailing whitespace. */
@@ -233,7 +233,7 @@ class FormatPass {
 	readonly #rewrite: ProseRewrite;
 	readonly #rewrites: boolean;
 	readonly #isPreRender: boolean;
-	#inCodeBlock = false;
+	#fence: Fence | undefined;
 	// Blank lines held since the last kept line, from offset `#blankStart` to the end of the last at `#blankEnd`.
 	#blanks = 0;
 	#blankStart = 0;
@@ -274,10 +274,24 @@ class FormatPass {
 			p = end - content.slice(p, end).trimStart().length;
 			first = content.charCodeAt(p);
 		}
-		const fence = isFence(content, p, first);
-		if (!fence && !this.#inCodeBlock) return this.#placeProse(start, p, end, first);
-		if (this.#blanks > 0) this.#keepBlanks(false);
-		if (fence) this.#inCodeBlock = !this.#inCodeBlock;
+		let runEnd = p;
+		if (first === 96 /* ` */ || first === 126 /* ~ */) {
+			while (runEnd < end && content.charCodeAt(runEnd) === first) runEnd++;
+		}
+		const length = runEnd - p;
+		if (this.#fence) {
+			if (this.#blanks > 0) this.#keepBlanks(false);
+			if (first === this.#fence.marker && length >= this.#fence.length && runEnd === end) {
+				this.#fence = undefined;
+			}
+		} else {
+			// CommonMark 4.5 forbids backticks in a backtick fence's info string.
+			if (length < 3 || (first === 96 && content.slice(runEnd, end).includes("`"))) {
+				return this.#placeProse(start, p, end, first);
+			}
+			if (this.#blanks > 0) this.#keepBlanks(false);
+			this.#fence = { marker: first, length };
+		}
 		this.#keepSpan(start, end);
 	}
 
@@ -302,7 +316,7 @@ class FormatPass {
 	#keepBlanks(closes: boolean): void {
 		const count = this.#blanks;
 		this.#blanks = 0;
-		if (this.#inCodeBlock) {
+		if (this.#fence) {
 			const content = this.#content;
 			for (let at = this.#blankStart; at <= this.#blankEnd; ) {
 				const nl = content.indexOf("\n", at);
