@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- Keep streamed output within its byte budget when only part of a giant final line fits ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 00d0453716d0).
 - Warn and continue startup with Prewalk disabled for the session when its start or handoff model lacks credentials ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Cancel online label generation when its background task aborts ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 10743320987d).
 - Preserve literal placeholders in slash-command arguments by expanding only the original template ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 05af20a9f2a5).

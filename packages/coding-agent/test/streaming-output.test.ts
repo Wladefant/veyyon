@@ -816,6 +816,24 @@ describe("truncateMiddle", () => {
 		expect(result.content).toBe("a\nb\nc");
 	});
 
+	test("caps a giant final line even when every line contributes to the output", () => {
+		const content = `header\n${"x".repeat(100_000)}`;
+		const result = truncateMiddle(content, { maxBytes: 128 });
+		expect(result.truncatedBy).toBe("middle");
+		expect(result.lastLinePartial).toBe(true);
+		expect(result.elidedLines).toBe(0);
+		expect(result.content.endsWith(`\n${"x".repeat(64)}`)).toBe(true);
+		expect(byteLength(result.content)).toBeLessThanOrEqual(128);
+		expect(result.outputBytes).toBe(byteLength(result.content));
+	});
+
+	test("keeps a UTF-8 suffix when a partial tail follows multiple complete lines", () => {
+		const content = `one\ntwo\n${"😀".repeat(1_000)}`;
+		const result = truncateMiddle(content, { maxBytes: 128, maxHeadBytes: 65 });
+		expect(result.content.split("\n")).toEqual(["one", "two", formatMiddleElisionMarker(0, 3941), "😀".repeat(15)]);
+		expect(byteLength(result.content)).toBeLessThanOrEqual(128);
+	});
+
 	test("keeps head and tail with marker for byte-overflow content", () => {
 		const lines = Array.from({ length: 12 }, (_, i) => `line-${i + 1}`).join("\n");
 		const result = truncateMiddle(lines, {

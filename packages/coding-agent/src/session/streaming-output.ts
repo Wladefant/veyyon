@@ -532,8 +532,8 @@ export function truncateMiddle(content: string, options: TruncationOptions = {})
 	if (headLinesKept === 0 || head.firstLineExceedsLimit) return tail;
 	// Tail unusable → head-only.
 	if (tailLinesKept === 0) return head;
-	// Windows overlap → no meaningful elision; return content untruncated.
-	if (headLinesKept + tailLinesKept >= totalLines) {
+	// A partial tail counts as a line even when most of its bytes are missing.
+	if (!tail.lastLinePartial && headLinesKept + tailLinesKept >= totalLines) {
 		return noTruncResult(content, totalLines, totalBytes);
 	}
 
