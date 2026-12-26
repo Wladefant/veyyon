@@ -2784,7 +2784,7 @@ class ToolBatch {
 			toolCallId: toolCall.id,
 			toolName: toolCall.name,
 		});
-		await this.checkSteering();
+		await this.checkSteering().catch(() => undefined);
 	}
 
 	/** Runs `beforeToolCall` and `tool.execute()`, recording what they produced on `outcome`. */
@@ -3047,7 +3047,7 @@ async function executeToolCalls(
 	// interrupting IRC would otherwise wait out the tool's own window. Poll only non-consuming queues and abort the
 	// shared tool signal so the boundary dequeue injects the message promptly.
 	const steeringWatch = batch.watchesSteering()
-		? setInterval(() => void batch.checkSteering(), STEERING_INTERRUPT_POLL_MS)
+		? setInterval(() => void batch.checkSteering().catch(() => undefined), STEERING_INTERRUPT_POLL_MS)
 		: undefined;
 	try {
 		await Promise.allSettled(tasks);
