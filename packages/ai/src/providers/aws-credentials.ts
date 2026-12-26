@@ -24,7 +24,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { atomicWriteFile } from "@veyyon/utils/atomic-write";
 import { $env } from "@veyyon/utils/env";
-import { isEnoent } from "@veyyon/utils/fs-error";
+import { isEnoent, isFsError } from "@veyyon/utils/fs-error";
 import * as logger from "@veyyon/utils/logger";
 import { scopedTimeoutSignal } from "@veyyon/utils/scoped-timeout";
 import { readPipeText } from "@veyyon/utils/stream";
@@ -169,13 +169,16 @@ function parseIni(text: string): IniFile {
 	return out;
 }
 
+const unavailableIniCodes = new Set(["ENOENT", "EACCES", "EPERM", "EISDIR", "ENOTDIR", "ELOOP", "ENAMETOOLONG"]);
+
 async function readIniFile(p: string): Promise<IniFile | undefined> {
 	try {
 		const text = await fs.promises.readFile(p, "utf8");
 		return parseIni(text);
 	} catch (err) {
-		if (isEnoent(err)) return undefined;
-		throw err;
+		if (!isFsError(err) || !unavailableIniCodes.has(err.code)) throw err;
+		logger.debug("aws-credentials: shared file unavailable", { file: p, code: err.code });
+		return undefined;
 	}
 }
 

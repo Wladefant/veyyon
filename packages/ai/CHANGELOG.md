@@ -10,6 +10,7 @@
 ### Fixed
 
 - Honor custom regional AWS Bedrock base URLs for request routing and SigV4 signing while retaining geo routing for bundled models ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi dc0709337ae5).
+- AWS credential lookup skips unreachable shared credentials and config files so other credential sources remain available ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi a2eb8f141404).
 - Preserve RPC status and bounded details on in-band Google stream errors so retry delays remain available ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi e2f9f9b9145b).
 - Stop reading Anthropic SSE at `message_stop` so replies finish even when a proxy keeps the connection open ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 16bd282663e6).
 - Preserve opaque tool-call IDs and their paired results during same-model replay on non-official Anthropic Messages endpoints ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
