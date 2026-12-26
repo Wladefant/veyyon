@@ -6,6 +6,7 @@
 
 ### Fixed
 
+- Block replacements and deletions check every line in the block for visibility, and insertions after a block check both its opener and its last line ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Bare `MV` requires a content tag that matches the current source file, just like `REM` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Hashline keeps repeated boundary lines when trimming them would leave the selected range unchanged ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 
