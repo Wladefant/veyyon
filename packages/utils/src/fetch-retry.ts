@@ -457,6 +457,7 @@ export async function fetchWithRetry(
 		if (response.ok) return response;
 		const delayMs = await failedResponseDelay(response, attempt, policy);
 		if (delayMs === undefined) return response;
+		if (!response.bodyUsed) response.body?.cancel().catch(() => {});
 		await backOff(delayMs, signal);
 	}
 }

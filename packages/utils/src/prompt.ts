@@ -637,19 +637,28 @@ export function disambiguateClosingBraces(template: string): string {
 	return template.replace(/\}\}(\}+)/g, "}}{{!---}}$1");
 }
 
+const MAX_COMPILED_TEMPLATE_CACHE_SIZE = 256;
 const compiledTemplateCache = new Map<string, (context: TemplateContext) => string>();
 
 export function compile(template: string): (context: TemplateContext) => string {
 	// Keyed on the raw template so repeat renders skip disambiguateClosingBraces
 	// (a full-template regex pass) as well as the Handlebars compile.
 	const cached = compiledTemplateCache.get(template);
-	if (cached) return cached;
+	if (cached) {
+		compiledTemplateCache.delete(template);
+		compiledTemplateCache.set(template, cached);
+		return cached;
+	}
 	const precompiled = precompiledTemplate(template);
 	const compiled = (
 		precompiled
 			? handlebars.template(precompiled.spec())
 			: withCompiler(handlebars).compile(disambiguateClosingBraces(template), compileOptions())
 	) as (context: TemplateContext) => string;
+	if (compiledTemplateCache.size >= MAX_COMPILED_TEMPLATE_CACHE_SIZE) {
+		const oldest = compiledTemplateCache.keys().next().value;
+		if (oldest !== undefined) compiledTemplateCache.delete(oldest);
+	}
 	compiledTemplateCache.set(template, compiled);
 	return compiled;
 }
