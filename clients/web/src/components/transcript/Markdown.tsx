@@ -33,7 +33,8 @@ const md = new Marked({
 
 export function splitMarkdownStablePrefix(text: string): { stable: string; tail: string } {
 	// Definitions can change the rendering of earlier paragraphs.
-	if (/^[ \t]*\[[^\]]+\]:/m.test(text)) return { stable: "", tail: text };
+	// Disjoint prefix tokens and escapes keep the scan linear. A new unescaped [ ends a multiline label.
+	if (/^(?:[ \t>]|(?:[-+*]|\d+[.)])[ \t])*\[(?:\\.|[^[\]\\])+\]:/m.test(text)) return { stable: "", tail: text };
 
 	let boundary = 0;
 	let fence = "";
@@ -58,14 +59,14 @@ export function splitMarkdownStablePrefix(text: string): { stable: string; tail:
 			continue;
 		}
 		// Containers and raw HTML can span blank lines. Keep ambiguous blocks together.
-		const container = /^ {0,3}(?:>|(?:[-+*]|\d+[.)])(?:[ \t]|$))|^(?: {4}|\t)/;
+		const container = /^ {0,3}(?:>|(?:[-+*]|\d+[.)])(?:[ \t]|$))|^(?: {4}| {0,3}\t)/;
 		const rawHtml = /^ {0,3}<(?:script\b|pre\b|style\b|textarea\b|!|\?)/i;
 		if (container.test(line) || rawHtml.test(line)) break;
 	}
 	return { stable: text.slice(0, boundary), tail: text.slice(boundary) };
 }
 
-function parseMarkdown(text: string): string {
+export function parseMarkdown(text: string): string {
 	try {
 		return md.parse(text, { async: false });
 	} catch {

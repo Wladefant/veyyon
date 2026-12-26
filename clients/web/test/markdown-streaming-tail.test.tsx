@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { Markdown, splitMarkdownStablePrefix } from "../src/components/transcript/Markdown";
+import { Markdown, parseMarkdown, splitMarkdownStablePrefix } from "../src/components/transcript/Markdown";
 
 function render(text: string): string {
 	return renderToStaticMarkup(<Markdown text={text} />);
@@ -30,6 +30,21 @@ describe("streaming Markdown", () => {
 		expect(splitMarkdownStablePrefix(note)).toEqual({ stable: "", tail: note });
 	});
 
+	for (const [name, text] of [
+		["quoted definition", "See [a]\n\n> [a]: https://example.com"],
+		["list definition", "See [a]\n\n- [a]: https://example.com"],
+		["nested definition", "See [a]\n\n> 1. + [a]: https://example.com"],
+		["escaped bracket", "See [a\\]b]\n\n[a\\]b]: https://example.com"],
+		["one space before tab", " \tline 1\n\n \tline 2"],
+		["two spaces before tab", "  \tline 1\n\n  \tline 2"],
+		["three spaces before tab", "   \tline 1\n\n   \tline 2"],
+	] as const) {
+		it("matches a single parse for " + name, () => {
+			expect(render(text)).toBe('<div class="tr-md">' + parseMarkdown(text) + "</div>");
+			expect(splitMarkdownStablePrefix(text)).toEqual({ stable: "", tail: text });
+		});
+	}
+
 	it("preserves loose lists and multiline HTML", () => {
 		for (const tail of ["- one\n\n- two", "<pre>\nfirst\n\nsecond\n</pre>"]) {
 			expect(splitMarkdownStablePrefix("Intro\n\n" + tail)).toEqual({ stable: "Intro\n\n", tail });
@@ -40,11 +55,11 @@ describe("streaming Markdown", () => {
 		const stable = "Hello <span>world</span> <img src=x>\n\n";
 		const tail = "Read <advisory><text>this</text></advisory>";
 		for (const text of [stable + "Read", stable + tail, "New\n\n**replacement**"]) {
-			// An unused definition forces a single parse without adding visible content.
-			expect(render(text)).toBe(render(text + "\n\n[unused]: https://example.com"));
+			expect(render(text)).toBe('<div class="tr-md">' + parseMarkdown(text) + "</div>");
 		}
-		expect(render(stable + tail)).toBe('<div class="tr-md"><p>Hello world &lt;img src=x&gt;</p>\n<p>Read this</p>\n</div>');
+		expect(render(stable + tail)).toBe(
+			'<div class="tr-md"><p>Hello world &lt;img src=x&gt;</p>\n<p>Read this</p>\n</div>',
+		);
 		expect(render("New\n\n**replacement**")).not.toContain("Hello");
 	});
 });
-
