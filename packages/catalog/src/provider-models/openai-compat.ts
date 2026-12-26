@@ -2788,6 +2788,26 @@ export function resolveOpenrouterCacheProviderId(config?: OpenRouterModelManager
 	return `${OPENROUTER_CACHE_PROVIDER_ID}:${endpointHash}:${credentialScope}`;
 }
 
+function mapOpenRouterThinking(
+	entry: OpenAICompatibleModelRecord,
+	fallback?: ThinkingConfig,
+): ThinkingConfig | undefined {
+	const reasoning = entry.reasoning;
+	if (!isRecord(reasoning)) return undefined;
+	const supported = reasoning.supported_efforts;
+	const defaultLevel = reasoning.default_effort;
+	const efforts = Array.isArray(supported)
+		? canonicalizeEfforts(supported.filter(isEffort))
+		: (fallback?.efforts ?? (isEffort(defaultLevel) ? [defaultLevel] : []));
+	if (!efforts.length) return undefined;
+	return {
+		mode: "effort",
+		efforts,
+		...(isEffort(defaultLevel) && efforts.includes(defaultLevel) ? { defaultLevel } : {}),
+		...(reasoning.mandatory === true ? { requiresEffort: true } : {}),
+	};
+}
+
 export function openrouterModelManagerOptions(
 	config?: OpenRouterModelManagerConfig,
 ): ModelManagerOptions<"openrouter"> {
@@ -2825,11 +2845,13 @@ export function openrouterModelManagerOptions(
 					const modality = String((entry.architecture as Record<string, unknown> | undefined)?.modality ?? "");
 					const topProvider = entry.top_provider as Record<string, unknown> | undefined;
 
+					const thinking = mapOpenRouterThinking(entry, baseModel.thinking);
 					const supportsToolChoice = params.includes("tool_choice");
 
 					return {
 						...baseModel,
-						reasoning: params.includes("reasoning"),
+						reasoning: params.includes("reasoning") || isRecord(entry.reasoning),
+						...(thinking && { thinking, reasoningOptions: undefined }),
 						input: modality.includes("image") ? ["text", "image"] : ["text"],
 						cost: {
 							// Parse OpenRouter's per-token price strings through the shared

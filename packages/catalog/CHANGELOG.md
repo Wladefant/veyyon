@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- OpenRouter discovery honors mandatory reasoning, supported effort levels, and valid defaults (Refs #107).
 - Cursor groups Grok 4.5 and 4.6 effort tiers by service tier and routes requests only to available models (Refs #107).
 - Mistral discovery filters non-chat models when capabilities are supplied and reads vision, reasoning, and context limits (Refs #107).
 - GitHub Copilot infers reasoning for Claude 3.7 and later on the Anthropic Messages API when no bundled reference exists (Refs #107).
