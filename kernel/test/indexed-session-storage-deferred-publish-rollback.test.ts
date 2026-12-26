@@ -124,7 +124,11 @@ it("restores the durable stat when both pipelined appends fail", async () => {
 	const first = writer.append("one\n");
 	const second = writer.append("two\n");
 	expect(storage.statSync(path).size).toBe(11);
-	await Promise.all([expect(first).rejects.toBe(failure), expect(second).rejects.toBe(failure)]);
+	// Observe both rejections before Bun's first .rejects matcher can drain the microtask queue.
+	for (const result of await Promise.allSettled([first, second])) {
+		expect(result.status).toBe("rejected");
+		if (result.status === "rejected") expect(result.reason).toBe(failure);
+	}
 	await expect(writer.close()).rejects.toBe(failure);
 	expect(storage.statSync(path)).toEqual(before);
 });
