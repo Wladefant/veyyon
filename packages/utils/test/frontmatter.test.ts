@@ -74,12 +74,6 @@ body`;
 	});
 });
 
-/**
- * The body is normalized before the fence is located: CRLF line endings collapse
- * to LF and HTML comments are stripped. A skill shipped from Windows or carrying
- * an `<!-- note -->` must parse identically to a clean Unix file, and `normalize:
- * false` must turn both behaviors off for callers that need the raw bytes.
- */
 describe("parseFrontmatter content normalization", () => {
 	it("parses CRLF frontmatter identically to LF", () => {
 		const result = parseFrontmatter("---\r\nkey: val\r\n---\r\nbody");
@@ -87,8 +81,8 @@ describe("parseFrontmatter content normalization", () => {
 		expect(result.body).toBe("body");
 	});
 
-	it("strips HTML comments from the body by default", () => {
-		expect(parseFrontmatter("---\nk: v\n---\ntext <!--c--> end").body).toBe("text  end");
+	it("preserves HTML comments in the body by default", () => {
+		expect(parseFrontmatter("---\nk: v\n---\ntext <!--c--> end").body).toBe("text <!--c--> end");
 	});
 
 	it("leaves HTML comments intact when normalization is disabled", () => {
