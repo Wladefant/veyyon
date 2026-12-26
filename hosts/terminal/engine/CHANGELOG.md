@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Bracketed paste dispatches interleaved terminal reports separately and preserves surrounding text across input chunks (Refs #107).
 - Generated OSC 99 notification IDs use a random prefix per process so concurrent sessions can count independently (Refs #107).
 
 ## [1.8.0] - 2026-11-05
