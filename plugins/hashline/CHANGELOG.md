@@ -6,6 +6,7 @@
 
 ### Fixed
 
+- Hashline rejects unsafe line numbers and ranges longer than 100,000 lines before expanding edits ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Multi-file patches report unseen lines across files in one rejection so a single retry can apply all fully revealed edits ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Hashline preserves numeric content such as port maps and timestamps when the numbers do not increase by one within a snippet ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Block replacements and deletions check every line in the block for visibility, and insertions after a block check both its opener and its last line ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).

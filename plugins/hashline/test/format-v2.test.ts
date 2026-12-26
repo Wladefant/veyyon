@@ -23,6 +23,23 @@ describe("hashline format v4", () => {
 		expect(applyPatch(text, "DEL 2.=3")).toBe("a\nd");
 	});
 
+	it("rejects unsafe line numbers in range and insertion headers", () => {
+		expect(() => parsePatch("SWAP 1..9007199254740992:\n+x")).toThrow();
+		expect(() => parsePatch("DEL 9007199254740992")).toThrow();
+		expect(() => parsePatch("INS.PRE 9007199254740992:\n+x")).toThrow();
+	});
+
+	it("rejects oversized ranges at the header before expanding edits", () => {
+		const message = /100000 lines.*smaller hunks/;
+		expect(() => parsePatch("DEL 1..100001")).toThrow(message);
+		expect(() => parsePatch("SWAP 1..100001:")).toThrow(message);
+	});
+
+	it("accepts the inclusive range limit and the largest safe line number", () => {
+		expect(parsePatch("DEL 1..100000").edits).toHaveLength(100_000);
+		expect(parsePatch("DEL 9007199254740991").edits).toHaveLength(1);
+	});
+
 	it("inserts before and after concrete anchors", () => {
 		const text = "a\nb\nc";
 		const diff = ["INS.PRE 2:", "+before", "INS.POST 2:", "+after"].join("\n");

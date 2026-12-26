@@ -16,11 +16,19 @@ import { stripOneLeadingHashlinePrefix } from "./prefixes";
 import { type BlockTarget, cloneCursor, type ParsedRange, type Token, Tokenizer } from "./tokenizer";
 import type { Anchor, Cursor, Edit, FileOp } from "./types";
 
+const MAX_EXPANDED_RANGE_LINES = 100_000;
+
 function validateRangeOrder(range: ParsedRange, lineNum: number): void {
-	if (range.end.line < range.start.line) {
-		throw new Error(
-			`line ${lineNum}: range ${range.start.line}${HL_RANGE_SEP}${range.end.line} ends before it starts.`,
-		);
+	const start = range.start.line;
+	const end = range.end.line;
+	if (!Number.isSafeInteger(start) || start < 1 || !Number.isSafeInteger(end) || end < 1) {
+		throw new Error(`line ${lineNum}: range endpoints must be positive safe integers.`);
+	}
+	if (end < start) {
+		throw new Error(`line ${lineNum}: range ${start}${HL_RANGE_SEP}${end} ends before it starts.`);
+	}
+	if (end - start + 1 > MAX_EXPANDED_RANGE_LINES) {
+		throw new Error(`line ${lineNum}: range exceeds ${MAX_EXPANDED_RANGE_LINES} lines. Split it into smaller hunks.`);
 	}
 }
 
