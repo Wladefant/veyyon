@@ -143,7 +143,7 @@ describe("Nous Research dual authentication and rotating JWT refresh lifecycle",
 			expect(req?.headers.authorization).toBe("Bearer sk-nous-portal-key-123");
 		});
 
-		it("surfaces validation refusal from models endpoint as ApiKeyRequiredError", async () => {
+		it("surfaces validation refusal from models endpoint as ProviderHttpError", async () => {
 			const { fetch } = createFetchStub(() =>
 				Response.json({ error: { message: "Invalid API key provided for Nous Portal" } }, { status: 401 }),
 			);
