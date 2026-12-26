@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Authenticated OpenRouter discovery excludes models prohibited by workspace guardrails ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi e81da9ed06f8).
 - Google Vertex Mistral `:rawPredict` and `:streamRawPredict` endpoints use Mistral OpenAI compatibility settings ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 9b1ad75561a9).
 
 - Synthetic model discovery honors image and video inputs advertised in `input_modalities` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).

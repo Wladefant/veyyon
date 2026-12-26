@@ -87,6 +87,8 @@ export interface FetchOpenAICompatibleModelsOptions<TApi extends Api> {
 	provider: Provider;
 	/** Provider base URL used for both fetch and normalized model records. */
 	baseUrl: string;
+	/** Discovery path appended to the normalized base URL. Defaults to /models. */
+	modelsPath?: string;
 	/** Optional bearer token for Authorization header. */
 	apiKey?: string;
 	/** Additional request headers. */
@@ -150,8 +152,8 @@ export async function fetchOpenAICompatibleModels<TApi extends Api>(
 	}
 
 	const fetchImpl = discoveryFetch(options.fetch);
+	const url = `${baseUrl}${options.modelsPath ?? MODELS_PATH}`;
 	const fetchPayload = async (signal?: AbortSignal): Promise<unknown | null> => {
-		const url = `${baseUrl}${MODELS_PATH}`;
 		let response: Response;
 		try {
 			response = await fetchImpl(url, {
@@ -194,7 +196,7 @@ export async function fetchOpenAICompatibleModels<TApi extends Api>(
 		// protocol mismatch rather than an empty catalog, so it is reported as a failure and not as `[]`.
 		options.onFailure?.({
 			stage: "payload",
-			url: `${baseUrl}${MODELS_PATH}`,
+			url,
 			detail: "response held no recognizable model list",
 		});
 		return null;
