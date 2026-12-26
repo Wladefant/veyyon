@@ -286,10 +286,47 @@ function checkedImageDimensions(width: unknown, height: unknown): { width: numbe
 	return { width, height };
 }
 
-async function inspectImageInput(data: string): Promise<InspectedImage> {
+/** Follow segment boundaries so an embedded thumbnail cannot supply the outer EOI. */
+export function jpegStreamIsComplete(bytes: Uint8Array): boolean {
+	if (bytes[0] !== 0xff || bytes[1] !== 0xd8) return false;
+
+	let offset = 2;
+	let inScan = false;
+	while (offset < bytes.length) {
+		if (inScan) {
+			offset = bytes.indexOf(0xff, offset);
+			if (offset === -1) return false;
+		}
+		if (bytes[offset] !== 0xff) return false;
+		while (bytes[offset] === 0xff) offset++;
+		if (offset === bytes.length) return false;
+
+		const marker = bytes[offset++];
+		if (marker === 0xd9) return true;
+		if (marker === 0x00) {
+			if (!inScan) return false;
+			continue;
+		}
+		if (marker >= 0xd0 && marker <= 0xd7) continue;
+		inScan = false;
+		if (marker === 0x01 || marker === 0xd8) continue;
+
+		if (offset + 2 > bytes.length) return false;
+		const length = (bytes[offset] << 8) | bytes[offset + 1];
+		if (length < 2 || offset + length > bytes.length) return false;
+		offset += length;
+		inScan = marker === 0xda;
+	}
+	return false;
+}
+
+export async function inspectImageInput(data: string): Promise<InspectedImage> {
 	const inputBuffer = Uint8Array.fromBase64(data.trim());
 	const detected = parseImageMetadata(inputBuffer);
 	if (!detected) throw new Error("unsupported image type");
+	if (detected.mimeType === "image/jpeg" && !jpegStreamIsComplete(inputBuffer)) {
+		throw new Error("Incomplete JPEG stream: missing end-of-image marker");
+	}
 	const trusted = checkedImageDimensions(detected.width, detected.height);
 	const native = await new Bun.Image(inputBuffer, {
 		maxPixels: MAX_IMAGE_INPUT_PIXELS,
