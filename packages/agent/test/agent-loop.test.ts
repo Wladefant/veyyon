@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { setImmediate } from "node:timers/promises";
 import {
 	agentLoop,
 	agentLoopContinue,
@@ -1557,6 +1558,68 @@ describe("agentLoop with AgentMessage", () => {
 			]);
 		});
 	}
+
+	it("completes an interruptible tool without unhandled rejections when the steering interval poll fails", async () => {
+		const polled = Promise.withResolvers<void>();
+		let running = false;
+		let failedDuringExecution = false;
+		const toolSchema = type({ value: "string" });
+		const tool: AgentTool<typeof toolSchema, { value: string }> = {
+			name: "echo",
+			label: "Echo",
+			description: "Echo tool",
+			parameters: toolSchema,
+			interruptible: true,
+			async execute(_toolCallId, params) {
+				running = true;
+				const timeout = setTimeout(polled.resolve, 2000);
+				try {
+					await polled.promise;
+				} finally {
+					clearTimeout(timeout);
+					running = false;
+				}
+				return { content: [{ type: "text", text: params.value }], details: params };
+			},
+		};
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "ok" } }] },
+				{ content: ["done"] },
+			],
+		});
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			interruptMode: "immediate",
+			async hasSteeringMessages() {
+				if (!running) return false;
+				failedDuringExecution = true;
+				polled.resolve();
+				throw new Error("interval probe failed");
+			},
+		};
+
+		const results = [];
+		const unhandled: unknown[] = [];
+		const onRejection = (reason: unknown) => {
+			unhandled.push(reason);
+		};
+		process.on("unhandledRejection", onRejection);
+		try {
+			for await (const event of agentLoop([createUserMessage("start")], context, config, undefined, mock.stream)) {
+				if (event.type === "tool_execution_end") results.push([event.isError, event.result.content]);
+			}
+			// Give the runtime a turn to report a rejected interval callback.
+			await setImmediate();
+		} finally {
+			process.off("unhandledRejection", onRejection);
+		}
+		expect(failedDuringExecution).toBe(true);
+		expect(results).toEqual([[false, [{ type: "text", text: "ok" }]]]);
+		expect(unhandled).toEqual([]);
+	});
 
 	it("should skip remaining tool calls when steering is queued", async () => {
 		const toolSchema = type({ value: "string" });
