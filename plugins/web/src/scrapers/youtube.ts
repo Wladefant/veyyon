@@ -227,6 +227,8 @@ async function extractViaParallel(
 	}
 }
 
+const ENGLISH_LANGUAGES = ["en", "en-US", "en-GB"];
+
 async function readVideo(
 	ytdlp: string,
 	videoUrl: string,
@@ -245,7 +247,7 @@ async function readVideo(
 				"--write-sub",
 				"--write-auto-sub",
 				"--sub-lang",
-				"en",
+				ENGLISH_LANGUAGES.join(","),
 				"--sub-format",
 				"vtt",
 				"--no-warnings",
@@ -294,27 +296,37 @@ async function readTranscript(
 	signal: AbortSignal | undefined,
 	notes: string[],
 ): Promise<Transcript> {
-	// yt-dlp selects manual subtitles first and writes only one file per language.
-	const manual = Boolean(info.subtitles?.en?.length);
-	const automatic = info.automatic_captions?.en;
-	const vtt = await fs.readFile(`${tmpBase}.en.vtt`, "utf8").catch(() => "");
-	let text = cleanVttToText(vtt);
-	if (text && manual) {
-		notes.push("Using manual subtitles");
-		return { text, source: "manual" };
-	}
-	// A failed manual download shadows the automatic track for the same language.
-	// Use its already extracted URL without starting yt-dlp again.
-	if (!text && manual && Array.isArray(automatic)) {
-		const url = automatic.find(track => track.ext === "vtt")?.url;
-		if (url && tryParseUrl(url)?.origin === "https://www.youtube.com") {
-			const page = await loadPage(url, { signal }).catch(() => undefined);
-			if (page?.ok) text = cleanVttToText(page.content);
+	// yt-dlp writes one sidecar per language, preferring manual tracks within each language.
+	const manual = ENGLISH_LANGUAGES.filter(lang => info.subtitles?.[lang]?.length);
+	const readTrack = async (lang: string) => {
+		const vtt = await fs.readFile(`${tmpBase}.${lang}.vtt`, "utf8").catch(() => "");
+		return cleanVttToText(vtt);
+	};
+	for (const lang of manual) {
+		const text = await readTrack(lang);
+		if (text) {
+			notes.push("Using manual subtitles");
+			return { text, source: "manual" };
 		}
 	}
-	if (text && automatic?.length) {
-		notes.push("Using auto-generated captions");
-		return { text, source: "auto-generated" };
+	for (const lang of ENGLISH_LANGUAGES) {
+		const automatic = info.automatic_captions?.[lang];
+		if (!Array.isArray(automatic) || !automatic.length) continue;
+		let text = manual.includes(lang) ? "" : await readTrack(lang);
+		// A failed manual download can leave the automatic track available only by URL.
+		if (!text && manual.length) {
+			const url = automatic.find(
+				track => track.ext === "vtt" && track.url && tryParseUrl(track.url)?.origin === "https://www.youtube.com",
+			)?.url;
+			if (url) {
+				const page = await loadPage(url, { signal }).catch(() => undefined);
+				if (page?.ok) text = cleanVttToText(page.content);
+			}
+		}
+		if (text) {
+			notes.push("Using auto-generated captions");
+			return { text, source: "auto-generated" };
+		}
 	}
 	return { text: "", source: "" };
 }

@@ -17,16 +17,20 @@ done
 echo "$out" > "$dir/output"
 cat "$dir/meta"
 if [ -f "$dir/failed" ]; then exit 1; fi
-if [ -f "$dir/track" ]; then cp "$dir/track" "$out.en.vtt"; fi
+for lang in en en-US en-GB; do
+	if [ -f "$dir/$lang" ]; then cp "$dir/$lang" "$out.$lang.vtt"; fi
+done
 `;
 
-async function scrape(metadata: string, track?: string, failed = false) {
+async function scrape(metadata: string, tracks: Record<string, string> = {}, failed = false) {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "yt-single-"));
 	try {
 		const tool = path.join(dir, "yt-dlp");
 		await fs.writeFile(tool, FAKE_YTDLP, { mode: 0o755 });
 		await fs.writeFile(path.join(dir, "meta"), metadata);
-		if (track) await fs.writeFile(path.join(dir, "track"), `WEBVTT\n\n${track}\n`);
+		for (const [lang, text] of Object.entries(tracks)) {
+			await fs.writeFile(path.join(dir, lang), `WEBVTT\n\n${text}\n`);
+		}
 		if (failed) await fs.writeFile(path.join(dir, "failed"), "");
 		const result = asRender(
 			await handleYouTube("https://youtu.be/dQw4w9WgXcQ", 30, undefined, {
@@ -45,7 +49,7 @@ async function scrape(metadata: string, track?: string, failed = false) {
 			"--write-sub",
 			"--write-auto-sub",
 			"--skip-download",
-			"--sub-lang en",
+			"--sub-lang en,en-US,en-GB",
 			"--sub-format vtt",
 		]) {
 			expect(calls[0]).toContain(flag);
@@ -61,17 +65,27 @@ async function scrape(metadata: string, track?: string, failed = false) {
 
 describe("YouTube uses one yt-dlp invocation for metadata and subtitles", () => {
 	it("prefers manual subtitles when both tracks exist", async () => {
-		const result = await scrape(
-			'{"title":"Demo","subtitles":{"en":[{}]},"automatic_captions":{"en":[{}]}}',
-			"Manual",
-		);
+		const result = await scrape('{"title":"Demo","subtitles":{"en":[{}]},"automatic_captions":{"en":[{}]}}', {
+			en: "Manual",
+		});
 		expect(result.content).toContain("# Demo");
 		expect(result.content).toContain("## Transcript (manual)\n\nManual");
 		expect(result.notes).toEqual(["Using manual subtitles"]);
 	});
 
+	for (const lang of ["en-US", "en-GB"]) {
+		it(`prefers manual ${lang} subtitles over automatic en captions`, async () => {
+			const result = await scrape(
+				JSON.stringify({ subtitles: { [lang]: [{}] }, automatic_captions: { en: [{}] } }),
+				{ en: "Auto", [lang]: "Regional" },
+			);
+			expect(result.content).toContain("## Transcript (manual)\n\nRegional");
+			expect(result.notes).toEqual(["Using manual subtitles"]);
+		});
+	}
+
 	it("uses automatic captions in the absence of manual subtitles", async () => {
-		const result = await scrape('{"automatic_captions":{"en":[{}]}}', "Auto");
+		const result = await scrape('{"automatic_captions":{"en":[{}]}}', { en: "Auto" });
 		expect(result.content).toContain("## Transcript (auto-generated)\n\nAuto");
 		expect(result.notes).toEqual(["Using auto-generated captions"]);
 	});
@@ -89,7 +103,9 @@ describe("YouTube uses one yt-dlp invocation for metadata and subtitles", () => 
 				JSON.stringify({
 					title: "Demo",
 					subtitles: { en: [{}] },
-					automatic_captions: { en: [{ ext: "vtt", url }] },
+					automatic_captions: {
+						en: [{ ext: "vtt" }, { ext: "vtt", url: "https://example.org/" }, { ext: "vtt", url }],
+					},
 				}),
 				undefined,
 				true,
