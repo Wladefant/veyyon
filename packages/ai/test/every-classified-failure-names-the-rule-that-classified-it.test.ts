@@ -227,6 +227,7 @@ describe("a classification names the rules that produced it", () => {
 			"named-http2-refused-code",
 			"named-http2-retryable-code",
 			"opaque-or-exhausted-429",
+			"payment-required",
 			"provider-finish-error",
 			"provider-http-error",
 			"stale-responses-item",
@@ -339,7 +340,7 @@ describe("a classification names the rules that produced it", () => {
 	it("keeps no structural rule another structural rule already covers", () => {
 		const structural = CLASSIFICATION_RULES.filter(rule => rule.text === undefined && rule.structural !== undefined);
 		const probes: Signal[] = [];
-		for (const status of [undefined, 400, 401, 403, 404, 408, 413, 422, 429, 500, 502, 503, 504]) {
+		for (const status of [undefined, 400, 401, 402, 403, 404, 408, 413, 422, 429, 500, 502, 503, 504]) {
 			for (const api of [undefined, ...BUILTIN_API_IDS]) {
 				for (const http2 of [undefined, true, false]) {
 					for (const code of [undefined, "model_not_supported", ...UNREACHABLE_PEER_ERRNOS]) {
@@ -628,6 +629,7 @@ describe("the auth gateway answers through a named registry rule", () => {
 			"gateway-invalid-request-wording",
 			"gateway-status-in-message",
 			"gateway-throttle-wording",
+			"gateway-usage-limit",
 		]);
 	});
 

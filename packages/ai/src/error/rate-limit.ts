@@ -190,7 +190,7 @@ export function calculateRateLimitBackoffMs(reason: RateLimitReason, context: Ra
 
 /** Detect usage/quota limit errors in error messages (persistent, requires credential switch). */
 const USAGE_LIMIT_PATTERN =
-	/usage.?limit|usage_limit_reached|usage_not_included|limit_reached|quota.?(?:exceeded|reached|insufficient)|额度不足|额度耗尽|resource.?exhausted|exhausted your capacity|quota will reset|insufficient.?(?:balance|quota)|run out of credits|out of credits|out of usage|personal-team-blocked/i;
+	/usage.?limit|usage_limit_reached|usage_not_included|limit_reached|quota.?(?:exceeded|reached|insufficient)|额度不足|额度耗尽|resource.?exhausted|exhausted your capacity|quota will reset|insufficient.?(?:balance|quota)|run out of credits|out of credits|out of usage|personal-team-blocked|\bpayment[\s_-]+required\b/i;
 
 // `isUsageLimitStatus` and `isUsageLimitOutcome` are gone. They were the quota decision tree written
 // a second time, outside the registry: `isUsageLimit(error) || isUsageLimitOutcome(status, message)`
