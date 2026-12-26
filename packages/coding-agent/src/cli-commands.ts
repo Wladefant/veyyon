@@ -275,7 +275,7 @@ const RESERVED_TOP_LEVEL_WORDS = new Map<string, string>([
 	],
 ]);
 
-for (const verb of ["uninstall", "upgrade", "enable", "disable"]) {
+for (const verb of ["install", "uninstall", "upgrade", "enable", "disable"]) {
 	RESERVED_TOP_LEVEL_WORDS.set(
 		verb,
 		`Use \`veyyon plugin ${verb} <name@marketplace>\` to manage plugins, or \`veyyon launch ${verb}\` to send a prompt.`,
@@ -283,9 +283,21 @@ for (const verb of ["uninstall", "upgrade", "enable", "disable"]) {
 }
 
 export function reservedTopLevelWordMessage(argv: readonly string[]): string | undefined {
-	const hint = RESERVED_TOP_LEVEL_WORDS.get(argv[0]);
-	if (!hint || argv.length === 1) return hint;
-	return argv.some(arg => !arg.startsWith("-") && /^[^@\s]+@[^@\s]+$/.test(arg)) ? hint : undefined;
+	const verb = argv[0];
+	const hint = RESERVED_TOP_LEVEL_WORDS.get(verb);
+	// Bare install is a registered command.
+	if (argv.length === 1) return verb === "install" ? undefined : hint;
+	if (!hint || verb === "list" || verb === "extensions") return undefined;
+	for (let index = 1; index < argv.length; index += 1) {
+		const arg = argv[index];
+		if (arg === "--") break;
+		if (arg.startsWith("-")) {
+			if (flagConsumesValue(arg, argv[index + 1])) index += 1;
+			continue;
+		}
+		if (/^[^@\s]+@[^@\s]+$/.test(arg)) return hint;
+	}
+	return undefined;
 }
 
 /**

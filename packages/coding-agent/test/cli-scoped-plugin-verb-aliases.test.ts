@@ -13,9 +13,21 @@ describe("scoped plugin verb aliases", () => {
 		});
 	}
 
+	test("install redirects scoped IDs but keeps the bare command", () => {
+		expect(resolveCliArgv(["install"])).toEqual({ argv: ["install"] });
+		expect(resolveCliArgv(["install", "review@official"])).toEqual({
+			error: expect.stringContaining("veyyon plugin install"),
+		});
+	});
+
 	test("ordinary prompts, file references and flag values still launch", () => {
 		for (const args of [
 			["hello"],
+			["enable", "logging", "--model", "provider@version"],
+			["disable", "--", "review@official"],
+			["uninstall", "--", "user@example.com"],
+			["list", "alice@example.com"],
+			["extensions", "alice@example.com"],
 			["upgrade", "the", "deps"],
 			["list", "@notes.md"],
 			["enable", "logging", "--model=provider@version"],
