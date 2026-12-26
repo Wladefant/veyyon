@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- Preserve literal placeholders in slash-command arguments by expanding only the original template ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 05af20a9f2a5).
 - Clear the previous daemon's readiness timestamp and log match during automatic restart backoff ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Use exponential backoff with jitter and honor `Retry-After` hints (capped at 30 s) via `extractRetryHint` for advisor turn retries ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - On Linux, keep the JS eval worker subprocess on the running compiled image via `/proc/self/exe` when an in-place upgrade replaces or removes `process.execPath` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
