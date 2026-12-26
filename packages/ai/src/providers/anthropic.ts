@@ -1514,6 +1514,8 @@ export async function* iterateAnthropicEvents(
 			}
 			yieldedEvents++;
 			yield event;
+			// Proxies can keep the HTTP body open after the final event.
+			if (sawMessageEnd) break;
 		} catch (error) {
 			droppedFrames++;
 			const message = errorMessage(error);
