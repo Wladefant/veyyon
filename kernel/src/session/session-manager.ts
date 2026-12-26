@@ -3957,6 +3957,31 @@ export class SessionManager {
 		return extension;
 	}
 
+	// The foreign-line scan skips malformed records and trusts known IDs. Before
+	// deletion, verify the journal itself, including the optional leading title slot.
+	async #canDropDraftJournal(sessionFile: string): Promise<boolean> {
+		try {
+			if (await this.holdsForeignEntries()) return false;
+			const text = this.#storage.readTextStrict
+				? await this.#storage.readTextStrict(sessionFile)
+				: await this.#storage.readText(sessionFile);
+			const lines = text.split("\n");
+			const headerIndex = `${lines[0]}\n` === this.#titleSlotLine() ? 1 : 0;
+			if (`${lines[headerIndex]}\n` !== this.#headerLine()) return false;
+
+			const entries: SessionEntry[] = [];
+			for (const line of lines.slice(headerIndex + 1)) {
+				if (!line.trim()) continue;
+				const entry: SessionEntry = JSON.parse(line);
+				if (!entry) return false;
+				entries.push(entry);
+			}
+			return holdsOnlyDraftMetadata(entries);
+		} catch {
+			return false;
+		}
+	}
+
 	/**
 	 * Drop only session files that this manager saw materialized for a draft and
 	 * that still contain no durable conversation or extension state. Explicit
@@ -3995,7 +4020,7 @@ export class SessionManager {
 		// about the turns that window appended to it. Dropping the session then
 		// deletes a real conversation, from a process that never held it and cannot
 		// report the loss.
-		if (await this.holdsForeignEntries()) {
+		if (!(await this.#canDropDraftJournal(sessionFile))) {
 			await this.#clearDraftOnlySessionMarker();
 			this.#draftOnlySessionCleanupArmed = false;
 			return;
