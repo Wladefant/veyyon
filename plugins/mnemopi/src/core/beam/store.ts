@@ -634,22 +634,36 @@ export function getContext(beam: BeamMemoryState, limit = 10): Row[] {
 
 export function invalidate(beam: BeamMemoryState, memoryId: string, replacementId: string | null = null): boolean {
 	const now = toUtcIso();
-	const working = beam.db
-		.prepare(`
-			UPDATE working_memory
-			SET valid_until = ?, superseded_by = ?
-			WHERE id = ? AND (session_id = ? OR scope = 'global')
-		`)
-		.run(now, replacementId, memoryId, beam.sessionId);
-	if (working.changes > 0) return true;
-	const episodic = beam.db
-		.prepare(`
-			UPDATE episodic_memory
-			SET valid_until = ?, superseded_by = ?
-			WHERE id = ? AND (session_id = ? OR scope = 'global')
-		`)
-		.run(now, replacementId, memoryId, beam.sessionId);
-	return episodic.changes > 0;
+	const changed = transaction(beam.db, () => {
+		const working = beam.db
+			.prepare(`
+				UPDATE working_memory
+				SET valid_until = ?, superseded_by = ?
+				WHERE id = ? AND (session_id = ? OR scope = 'global')
+			`)
+			.run(now, replacementId, memoryId, beam.sessionId);
+		if (working.changes > 0) {
+			beam.db
+				.prepare(`
+					UPDATE episodic_memory
+					SET valid_until = ?
+					WHERE valid_until IS NULL AND (session_id = ? OR scope = 'global')
+						AND instr(',' || summary_of || ',', ',' || ? || ',') > 0
+				`)
+				.run(now, beam.sessionId, memoryId);
+			return true;
+		}
+		const episodic = beam.db
+			.prepare(`
+				UPDATE episodic_memory
+				SET valid_until = ?, superseded_by = ?
+				WHERE id = ? AND (session_id = ? OR scope = 'global')
+			`)
+			.run(now, replacementId, memoryId, beam.sessionId);
+		return episodic.changes > 0;
+	});
+	if (changed) invalidateCaches(beam);
+	return changed;
 }
 
 export function getWorkingStats(
