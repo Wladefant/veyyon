@@ -329,6 +329,9 @@ export async function startTerminalControl(mode: InteractiveMode): Promise<Termi
 	);
 	await answers.recover();
 	const steering = createSteeringInbox(mode);
+	// Custody can wait behind a locked rewrite until after compaction ends.
+	// Keep the routing decision on this delivery across the durability wait.
+	const duringCompaction = new WeakSet<TerminalDeliveryOptions>();
 	await steering.recover();
 	let idleExitReserved = false;
 	const control = await serveTerminalControl({
@@ -337,7 +340,12 @@ export async function startTerminalControl(mode: InteractiveMode): Promise<Termi
 			cwd: mode.sessionManager.getCwd(),
 			sessionFile: mode.sessionManager.getSessionFile() ?? "",
 		}),
-		recordSteering: steering.record,
+		async recordSteering(sessionId, messageId, text, behavior, options) {
+			const compacting = mode.session.isCompacting;
+			const result = await steering.record(sessionId, messageId, text, behavior, options);
+			if (compacting && options && result === "recorded") duringCompaction.add(options);
+			return result;
+		},
 		registrySnapshot: mode.collabGuest
 			? undefined
 			: sessionId => (mode.collabGuest ? undefined : observeTerminalRegistry(sessionId, mode.session)),
@@ -379,13 +387,15 @@ export async function startTerminalControl(mode: InteractiveMode): Promise<Termi
 			);
 			if (answer !== undefined) return answer;
 			// Standalone compaction has no input callback to consume an idle submission.
-			if (mode.session.isStreaming || (mode.session.isCompacting && !/^[!/]/.test(text.trimStart()))) {
+			const queuedForCompaction =
+				mode.session.isCompacting || (options !== undefined && duringCompaction.has(options));
+			if (mode.session.isStreaming || (queuedForCompaction && !/^[!/]/.test(text.trimStart()))) {
 				if (behavior === "followUp") {
 					await mode.session.followUp(text, undefined, options);
 					return "queued";
 				}
 				await mode.session.steer(text, options);
-				return mode.session.isCompacting ? "queued" : "steered";
+				return queuedForCompaction ? "queued" : "steered";
 			}
 			const submit = mode.onInputCallback;
 			if (!submit) throw new TerminalNotReadyError("Terminal is not ready for input; delivery not accepted");

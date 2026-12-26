@@ -31,6 +31,7 @@ import { AgentSession } from "@veyyon/coding-agent/session/agent-session";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { TempDir } from "@veyyon/utils";
 import { requireBundledModel } from "../../agent/test/helpers";
+import { CompactionRecovery } from "../src/session/runtime/compaction-recovery";
 
 const HUGE = "x".repeat(40_000);
 
@@ -124,6 +125,27 @@ describe("a failed auto-compaction must roll its tail elisions back", () => {
 		// A failed pass owns no compaction entry.
 		expect(sessionManager.getBranch().filter(e => e.type === "compaction")).toHaveLength(0);
 	}
+
+	it("retains a published boundary without running rescue on an aborted signal", async () => {
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary: "Published summary",
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: preparation.tokensBefore,
+		}));
+		const progress = vi.spyOn(CompactionRecovery.prototype, "autoCompactionProgress");
+		const publish = sessionManager.rewriteEntries.bind(sessionManager);
+		const writes = vi.spyOn(sessionManager, "rewriteEntries").mockImplementationOnce(async (...args) => {
+			await publish(...args);
+			session.abortCompaction();
+			expect(args[1]?.aborted).toBe(true);
+		});
+		await session.runIdleCompaction();
+		expect(writes.mock.calls).toHaveLength(1);
+		expect(progress.mock.calls).toHaveLength(0);
+		expect(sessionManager.getBranch().filter(entry => entry.type === "compaction")).toMatchObject([
+			{ summary: "Published summary" },
+		]);
+	});
 
 	it("expires a stalled tail archive without publishing its late result", async () => {
 		const entered = Promise.withResolvers<void>();

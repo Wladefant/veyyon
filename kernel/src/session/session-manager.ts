@@ -842,7 +842,7 @@ export class SessionManager {
 		const reported = scheduled.catch(err => {
 			// A discarded stage left the old journal intact. Do not latch a
 			// persistence failure or force the next append to rewrite the file.
-			if (options.stagingSignal?.aborted && err === options.stagingSignal.reason) throw err;
+			if (options.stagingSignal?.aborted && Object.is(err, options.stagingSignal.reason)) throw err;
 			throw this.#noteDiskFailure(err);
 		});
 		// `reported` is returned and carries the failure (and `#noteDiskFailure` records it); the tail only
@@ -1080,10 +1080,14 @@ export class SessionManager {
 			await this.#storage.writeTextAtomic(sessionFile, this.#fileBody(), options);
 			return 0;
 		}
-		// The arrays are rebuilt for the new file as its lines are written, so they stop
-		// describing the old one now.
-		const { lines, keep, keepBytes } = plan;
-		if (this.#publishedFileState?.lines === lines) this.#publishedFileState.lines = undefined;
+		// Staging mutates the layout as it serializes. Keep the published offsets
+		// intact until the replacement commits, including on cancellation.
+		const { keep, keepBytes } = plan;
+		const lines: PublishedLines = {
+			...plan.lines,
+			entryOffsets: plan.lines.entryOffsets.slice(0, keep),
+			appended: plan.lines.appended.slice(0, Math.max(0, keep - plan.lines.baseLength)),
+		};
 		// The first entry's line starts where the old title slot and header end. A header of another
 		// length moves every kept line by the difference, once, before the tail is written.
 		const headBytes = lines.entryOffsets[0]!;
@@ -1708,9 +1712,16 @@ export class SessionManager {
 	 * a superseding synchronous rewrite from being overwritten by the stale body
 	 * serialized before it ran.
 	 */
-	async #rewriteAtomically(updatedFrom: number | "if-needed" = 0, stagingSignal?: AbortSignal): Promise<void> {
+	async #rewriteAtomically(
+		updatedFrom: number | "if-needed" = 0,
+		stagingSignal?: AbortSignal,
+		rollback?: () => void,
+	): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
-		if (updatedFrom !== "if-needed") {
+		// Keep a cancellable edit local to its own pass. An abort while
+		// waiting for the lock must not invalidate the published prefix.
+		const stagedFrom = stagingSignal && updatedFrom !== "if-needed" ? updatedFrom : Number.POSITIVE_INFINITY;
+		if (!stagingSignal && updatedFrom !== "if-needed") {
 			this.#firstUpdatedEntry = Math.min(this.#firstUpdatedEntry, updatedFrom);
 		}
 
@@ -1725,7 +1736,7 @@ export class SessionManager {
 				if (this.#fileIsCurrent && !this.#rewriteRequired) return;
 				this.#firstUpdatedEntry = 0;
 			}
-			if (await this.#runFencedAtomicRewrite(startEpoch, stagingSignal)) {
+			if (await this.#runFencedAtomicRewrite(startEpoch, stagingSignal, rollback, stagedFrom)) {
 				// Same as the synchronous publish: the episode ends when the file is whole.
 				this.#clearDiskError();
 				this.#materializeBreadcrumb();
@@ -1747,7 +1758,7 @@ export class SessionManager {
 		this.#rewriteRequired = true;
 		this.#atomicRewriteDirty = true;
 		this.#atomicRewriteFenceEpoch = this.#diskEpoch;
-		if (this.#queuedAtomicRewrite?.epoch === this.#diskEpoch) {
+		if (this.#queuedAtomicRewrite?.epoch === this.#diskEpoch && !this.#queuedAtomicRewrite.stagingSignal) {
 			// The queued publish has not serialized its body yet. Make it a full rewrite.
 			this.#firstUpdatedEntry = 0;
 			return;
@@ -1763,10 +1774,17 @@ export class SessionManager {
 	 * Returns `false` when a superseding synchronous rewrite took over the disk epoch.
 	 * Callers then skip their post-publish state updates.
 	 */
-	async #runFencedAtomicRewrite(epoch: number, stagingSignal?: AbortSignal): Promise<boolean> {
+	async #runFencedAtomicRewrite(
+		epoch: number,
+		stagingSignal?: AbortSignal,
+		rollback?: () => void,
+		stagedFrom = Number.POSITIVE_INFINITY,
+	): Promise<boolean> {
 		const sessionFile = this.#sessionFile;
 		if (!sessionFile) return false;
 		this.#atomicRewriteFenceEpoch = epoch;
+		const currentBeforeStage = this.#fileIsCurrent && !this.#rewriteRequired;
+		const originalTitle = stagingSignal ? this.#titleSlotLine() : "";
 		const repairingFailedFork = this.#abortedForkLifecycleLinesByFile.has(sessionFile);
 		const runRewrite = async (): Promise<boolean> => {
 			try {
@@ -1807,7 +1825,8 @@ export class SessionManager {
 						throw new Error("Original journal changed during failed-fork repair");
 					}
 					if (this.#diskEpoch !== epoch) return false;
-					const updatedFrom = this.#firstUpdatedEntry;
+					const pendingFrom = this.#firstUpdatedEntry;
+					const updatedFrom = Math.min(pendingFrom, stagedFrom);
 					this.#firstUpdatedEntry = Number.POSITIVE_INFINITY;
 					let published = false;
 					let foreignChangeRejected = false;
@@ -1836,6 +1855,7 @@ export class SessionManager {
 						// The first publish commits the caller's edits. Any remaining
 						// passes must finish the appends absorbed under this fence.
 						stagingSignal = undefined;
+						stagedFrom = Number.POSITIVE_INFINITY;
 						this.#notePublishedFile();
 						this.#rebaseColdPayloads(coldIdentity, shift);
 						published = true;
@@ -1849,7 +1869,11 @@ export class SessionManager {
 						}
 					} finally {
 						// Not written, so the next rewrite still owes these entries.
-						if (!published) this.#firstUpdatedEntry = Math.min(this.#firstUpdatedEntry, updatedFrom);
+						if (!published)
+							this.#firstUpdatedEntry = Math.min(
+								this.#firstUpdatedEntry,
+								stagingSignal?.aborted ? pendingFrom : updatedFrom,
+							);
 					}
 				} while (this.#atomicRewriteDirty);
 				this.#fileIsCurrent = true;
@@ -1862,7 +1886,8 @@ export class SessionManager {
 				// epoch, and that task may have taken ownership of the fence while
 				// this stale rewrite was still awaiting storage. Clearing it here
 				// would tear down the newer rewrite's fence.
-				if (this.#atomicRewriteFenceEpoch === epoch) this.#atomicRewriteFenceEpoch = null;
+				if (!stagingSignal?.aborted && this.#atomicRewriteFenceEpoch === epoch)
+					this.#atomicRewriteFenceEpoch = null;
 			}
 		};
 		try {
@@ -1872,12 +1897,45 @@ export class SessionManager {
 			await this.#closeWriterHandle();
 			if (this.#diskEpoch !== epoch) return false;
 			if (this.#storage.withJournalLock) {
-				return await this.#storage.withJournalLock(sessionFile, runRewrite);
+				return await this.#storage.withJournalLock(sessionFile, runRewrite, stagingSignal);
 			}
 			return await runRewrite();
 		} catch (error) {
-			// Failed before runRewrite's own finally could release the fence: release it here.
-			if (this.#atomicRewriteFenceEpoch === epoch) this.#atomicRewriteFenceEpoch = null;
+			try {
+				if (stagingSignal?.aborted && Object.is(error, stagingSignal.reason) && this.#diskEpoch === epoch) {
+					// Restore edited entries before any queued ensureOnDisk can serialize them.
+					rollback?.();
+					if (this.#atomicRewriteDirty) {
+						const drain = async () => {
+							if (this.#diskEpoch !== epoch) return;
+							if (currentBeforeStage && !repairingFailedFork) {
+								// Another append can land between the drain and this continuation.
+								while (this.#atomicRewriteDirty && this.#diskEpoch === epoch) {
+									const count = this.#entries.length;
+									await this.#appendAfterAtomicRewrite(sessionFile, epoch, originalTitle);
+									if (count === this.#entries.length) break;
+								}
+							}
+							if (this.#diskEpoch !== epoch || this.#atomicRewriteDirty) return;
+							this.#fileIsCurrent = true;
+							this.#rewriteRequired = false;
+							this.#atomicRewriteFenceEpoch = null;
+						};
+						if (this.#storage.withJournalLock) await this.#storage.withJournalLock(sessionFile, drain);
+						else await drain();
+						// A changed header or foreign replacement needs the normal merge.
+						if (
+							this.#diskEpoch === epoch &&
+							this.#atomicRewriteDirty &&
+							this.#atomicRewriteFenceEpoch === epoch
+						) {
+							await this.#runFencedAtomicRewrite(epoch);
+						}
+					}
+				}
+			} finally {
+				if (this.#atomicRewriteFenceEpoch === epoch) this.#atomicRewriteFenceEpoch = null;
+			}
 			throw error;
 		}
 	}
@@ -4754,9 +4812,17 @@ export class SessionManager {
 	 * instead of serialized again, which on a long session is most of the file.
 	 * Omit it when the changed set is not known: every line is written.
 	 */
-	async rewriteEntries(updated?: Iterable<SessionEntry>, stagingSignal?: AbortSignal): Promise<void> {
+	async rewriteEntries(
+		updated?: Iterable<SessionEntry>,
+		stagingSignal?: AbortSignal,
+		rollback?: () => void,
+	): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
-		await this.#rewriteAtomically(updated === undefined ? 0 : this.#earliestIndexOf(updated), stagingSignal);
+		await this.#rewriteAtomically(
+			updated === undefined ? 0 : this.#earliestIndexOf(updated),
+			stagingSignal,
+			rollback,
+		);
 	}
 
 	/**

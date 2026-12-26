@@ -168,6 +168,76 @@ class LateAppendOnWriteTextAtomicStorage extends FileSessionStorage {
 }
 
 describe("staged journal rewrite reads only new bytes", () => {
+	it("cancels a queued stage without waiting for the lock holder", async () => {
+		const journal = path.join(temp("queued-stage-"), "session.jsonl");
+		const storage = new FileSessionStorage();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const holder = storage.withJournalLock(journal, async () => {
+			entered.resolve();
+			await release.promise;
+		});
+		await entered.promise;
+		try {
+			const controller = new AbortController();
+			const pending = storage.writeTextAtomic(journal, "discard", { stagingSignal: controller.signal });
+			controller.abort("queued cancellation");
+			await expect(pending).rejects.toBe("queued cancellation");
+			expect(fs.existsSync(journal)).toBe(false);
+		} finally {
+			release.resolve();
+			await holder;
+		}
+	});
+
+	it.each(["flush", "sync"] as const)("drains fenced receipts before %s acknowledges cancellation", async method => {
+		const dir = temp("fenced-cancel-");
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(dir, dir, storage);
+		manager.appendCustomEntry("prefix", {});
+		const id = manager.appendCustomEntry("tail", {});
+		await manager.ensureOnDisk();
+		const journal = manager.getSessionFile()!;
+		const before = fs.readFileSync(journal);
+		const controller = new AbortController();
+		const entered = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		const rewrite = storage.rewriteTailAtomic.bind(storage);
+		const tails = spyOn(storage, "rewriteTailAtomic").mockImplementationOnce(async (...args) => {
+			entered.resolve();
+			await resume.promise;
+			await rewrite(...args);
+		});
+		const whole = spyOn(storage, "writeTextAtomic");
+		const entry = manager.getEntry(id)!;
+		const pending = manager.rewriteEntries([entry], controller.signal);
+		await Promise.race([entered.promise, pending]);
+		manager.appendCustomEntry("receipt-under-lock", {});
+		const acknowledged = manager[method]().then(() => fs.readFileSync(journal));
+		controller.abort("cancelled");
+		resume.resolve();
+		await expect(pending).rejects.toBe("cancelled");
+		const bytes = await acknowledged;
+		expect(bytes.subarray(0, before.length).equals(before)).toBe(true);
+		expect(
+			bytes
+				.subarray(before.length)
+				.toString()
+				.match(/receipt-under-lock/g),
+		).toHaveLength(1);
+		const late = new AbortController();
+		const rename = storage.renameSync.bind(storage);
+		spyOn(storage, "renameSync").mockImplementationOnce((from, to) => {
+			rename(from, to);
+			late.abort();
+		});
+		await manager.rewriteEntries([entry], late.signal);
+		expect(late.signal.aborted).toBe(true);
+		expect(tails.mock.calls).toHaveLength(2);
+		expect(whole.mock.calls).toHaveLength(0);
+		await manager.close();
+	});
+
 	it.each(["whole", "tail"])("discards a cancelled %s stage and releases its lock", async kind => {
 		const dir = temp("staged-cancel-");
 		const journal = path.join(dir, "session.jsonl");
@@ -179,13 +249,14 @@ describe("staged journal rewrite reads only new bytes", () => {
 		function* body() {
 			yield '{"type":"custom","id":"staged"}\n';
 			expect(fs.existsSync(`${journal}.lock`)).toBe(true);
-			controller.abort();
+			controller.abort(kind === "tail" ? "discard stage" : undefined);
 		}
 		const write =
 			kind === "whole"
 				? storage.writeTextAtomic(journal, body, options)
 				: storage.rewriteTailAtomic(journal, 0, original.length, "", body, options);
-		await expect(write).rejects.toMatchObject({ name: "AbortError" });
+		if (kind === "tail") await expect(write).rejects.toBe("discard stage");
+		else await expect(write).rejects.toMatchObject({ name: "AbortError" });
 		expect(await fsp.readFile(journal, "utf8")).toBe(original);
 		expect(await fsp.readdir(dir)).toEqual(["session.jsonl"]);
 	});

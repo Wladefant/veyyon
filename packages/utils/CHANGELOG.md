@@ -11,6 +11,8 @@
 
 ### Changed
 
+- Allow journal writers to cancel file lock waits and Windows rename backoff (Refs #1225).
+
 - Reduced memory use and repeated work when comparing edits and suggesting mistyped settings or commands ([#1441](https://github.com/Wladefant/veyyon/issues/1441)).
 
 ### Fixed

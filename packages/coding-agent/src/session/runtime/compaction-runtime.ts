@@ -562,7 +562,9 @@ export class CompactionRuntime {
 		controller.signal.throwIfAborted();
 		const timer = setTimeout(expire, remaining);
 		try {
-			await this.#session.sessionManager.rewriteEntries(updated, controller.signal);
+			await this.#session.sessionManager.rewriteEntries(updated, controller.signal, () =>
+				this.#rollbackCompactionTailElisions(preparation),
+			);
 		} finally {
 			clearTimeout(timer);
 		}
@@ -746,7 +748,11 @@ export class CompactionRuntime {
 			// Evaluated BEFORE emitting auto_compaction_end so the TUI rebuild
 			// triggered by that event already reflects any rescue rewrite (elide /
 			// image-drop) and the dead-end warning stamped on the compaction entry.
-			const progress = await this.#recovery.autoCompactionProgress(reason, willRetry, autoCompactionSignal);
+			// Publication won the race. A late stop suppresses retries without
+			// turning an interrupted rescue into a permanent dead-end warning.
+			const progress = autoCompactionSignal.aborted
+				? { retryFits: false, hasHeadroom: false, deadEnd: false }
+				: await this.#recovery.autoCompactionProgress(reason, willRetry, autoCompactionSignal);
 			const deadEndWarning = progress.deadEnd ? compactionDeadEndWarning() : undefined;
 			if (deadEndWarning && savedCompactionEntry) {
 				// Stamp the divider: the compaction bar badges the dead-end and
