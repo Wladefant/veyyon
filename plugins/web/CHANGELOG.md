@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Hugging Face file, tree and discussion URLs pass through to the generic fetcher without repository API requests ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Firecrawl scrapes retry HTTP 408, 429 and 5xx responses up to twice and stop when Retry-After exceeds two seconds ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - GitHub URL reads distinguish merged pull requests from other closed pull requests and show deleted authors as `@ghost` on issues, pull requests and comments (Refs #107).
 - Spotify and Vimeo fetch oEmbed metadata in parallel with Spotify page HTML and Vimeo player configuration, respectively (Refs #107).
