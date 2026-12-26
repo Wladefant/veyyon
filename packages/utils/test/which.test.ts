@@ -4,10 +4,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { $which, WhichCachePolicy, whichFresh } from "../src/which";
 
-// $which wraps Bun.which with a process-global result cache keyed by command +
-// PATH/cwd. Tests use real executables in unique temp PATH dirs (unique dir =>
-// distinct hashed cache key, so no cross-test cache bleed) and unique command
-// names so default-option lookups (keyed on the bare name) also stay isolated.
+// Unique command names and temporary directories isolate the process-global cache.
 
 const dirs: string[] = [];
 
@@ -50,6 +47,36 @@ describe("$which — resolution", () => {
 		expect($which(name, { PATH: dirA, cache: WhichCachePolicy.Cached })).toBe(fullA);
 		expect($which(name, { PATH: dirB, cache: WhichCachePolicy.Cached })).toBeNull();
 	});
+
+	it("keeps a cwd miss separate from a PATH hit in the same directory", async () => {
+		const dir = await binDir();
+		const name = "veyyon-which-cwd.exe";
+		expect($which(name, { cwd: dir })).toBeNull();
+		const full = await makeExecutable(dir, name);
+		expect($which(name, { PATH: dir })).toBe(full);
+		expect($which(name, { cwd: dir })).toBeNull();
+	});
+
+	it("keeps bare commands separate from encoded option tuples", async () => {
+		const dir = await binDir();
+		const name = "veyyon-which-tuple.exe";
+		const full = await makeExecutable(dir, name);
+		expect($which(name, { PATH: dir })).toBe(full);
+		expect($which(`${name.length}:${name}0:${dir.length}:${dir}`)).toBeNull();
+	});
+
+	for (const separator of [":", "\0"]) {
+		it(`preserves field boundaries around ${JSON.stringify(separator)} in paths`, async () => {
+			const full = await makeExecutable(await binDir(), "veyyon-which-boundary.exe");
+			// Joining fields with the separator would give both lookups the same key.
+			const first = { cwd: `a${separator}b`, PATH: "c" };
+			const second = { cwd: "a", PATH: `b${separator}c` };
+			expect($which(full, first)).toBe(full);
+			await rm(full);
+			expect($which(full, second)).toBeNull();
+			expect($which(full, first)).toBe(full);
+		});
+	}
 });
 
 describe("whichFresh — uncached primitive", () => {
