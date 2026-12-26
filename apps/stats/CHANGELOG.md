@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- Historical tool error counts exclude synthetic results for tools that never ran ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Stats exclude session files in hidden scratch directories ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - User message counts and frustration scores exclude messages attributed to agents ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Tool error counts exclude synthetic and skipped calls that never ran.
