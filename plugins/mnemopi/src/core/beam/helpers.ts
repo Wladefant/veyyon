@@ -318,12 +318,12 @@ export interface EmbedItem {
 	readonly content: string;
 }
 
-interface EmbeddedItem extends EmbedItem {
+export interface EmbeddedItem extends EmbedItem {
 	readonly embeddingJson: string;
 }
 
 // The source can change while the provider runs. Check it in the write itself.
-function insertLiveEmbeddings(db: Database, rows: readonly EmbeddedItem[], model: string): void {
+export function insertLiveEmbeddings(db: Database, rows: readonly EmbeddedItem[], model: string): void {
 	const insert = db.prepare(`
 		INSERT OR REPLACE INTO memory_embeddings (memory_id, embedding_json, model)
 		SELECT ?, ?, ?
@@ -335,23 +335,28 @@ function insertLiveEmbeddings(db: Database, rows: readonly EmbeddedItem[], model
 			WHERE id = ? AND superseded_by IS NULL AND content = ?
 		)
 	`);
-	db.transaction(() => {
-		for (const { memoryId, content, embeddingJson } of rows) {
-			insert.run(memoryId, embeddingJson, model, memoryId, content, memoryId, content);
-		}
-	})();
+	for (const { memoryId, content, embeddingJson } of rows) {
+		insert.run(memoryId, embeddingJson, model, memoryId, content, memoryId, content);
+	}
+}
+
+export async function stageEmbeddings(items: readonly EmbedItem[]): Promise<EmbeddedItem[] | null> {
+	const matrix = await embed(items.map(item => item.content));
+	if (matrix?.length !== items.length) return null;
+	const rows: EmbeddedItem[] = [];
+	for (const [i, item] of items.entries()) {
+		const vector = matrix[i];
+		if (vector === undefined) return null;
+		rows.push({ ...item, embeddingJson: encodeEmbeddingJson(Array.from(vector)) });
+	}
+	return rows;
 }
 
 async function runEmbedding(beam: BeamMemoryState, items: readonly EmbedItem[]): Promise<void> {
 	try {
-		const matrix = await embed(items.map(item => item.content));
-		if (matrix === null) return;
-		const rows: EmbeddedItem[] = [];
-		for (const [i, item] of items.entries()) {
-			const vector = matrix[i];
-			if (vector !== undefined) rows.push({ ...item, embeddingJson: encodeEmbeddingJson(Array.from(vector)) });
-		}
-		insertLiveEmbeddings(beam.db, rows, currentEmbeddingModel());
+		const rows = await stageEmbeddings(items);
+		if (!rows) return;
+		beam.db.transaction(() => insertLiveEmbeddings(beam.db, rows, currentEmbeddingModel()))();
 	} catch (error) {
 		// Background embedding generation is best-effort: a failing provider, a closed DB
 		// during shutdown, or a transient API error must never disrupt the synchronous

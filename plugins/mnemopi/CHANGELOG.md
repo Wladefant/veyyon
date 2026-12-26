@@ -6,6 +6,7 @@
 
 ### Fixed
 
+- Embedding model changes retain stored vectors until the entire rebuild succeeds. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))
 - Background embeddings skip deleted or superseded memories and memories whose embedding text changed during generation. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))
 - Dense recall scores only vectors from the active embedding model. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))
 - Polyphonic fact recall skips stopwords when matching query words to fact subjects. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))

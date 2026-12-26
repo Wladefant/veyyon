@@ -79,6 +79,7 @@ export interface BeamMemoryOptions {
 }
 
 export interface BeamMemoryState {
+	readonly closed?: boolean;
 	db: Database;
 	dbPath?: string;
 	sessionId: string;

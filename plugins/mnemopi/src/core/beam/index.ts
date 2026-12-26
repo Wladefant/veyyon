@@ -176,12 +176,16 @@ export class BeamMemory implements BeamMemoryState {
 		};
 	}
 
-	close(): void {
+	get closed(): boolean {
+		return this.#closed;
+	}
+
+	close({ keepDatabaseOpen = false } = {}): void {
 		if (this.#closed) {
 			return;
 		}
 		this.#closed = true;
-		closeQuietly(this.db);
+		if (!keepDatabaseOpen) closeQuietly(this.db);
 	}
 
 	async flushExtractions(): Promise<void> {
