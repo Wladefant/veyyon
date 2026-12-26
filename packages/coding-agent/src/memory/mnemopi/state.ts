@@ -444,7 +444,7 @@ export class MnemopiSessionState {
 
 	rememberInScope(memory: MnemopiRememberInput, options: MnemopiRememberOptions = {}): string | undefined {
 		try {
-			return this.#scoped.retain.memory.remember(memory, options);
+			return this.rememberScoped(memory, options);
 		} catch (error) {
 			logger.warn("Mnemopi: retain failed", {
 				bank: this.#scoped.retain.bank,
@@ -454,8 +454,9 @@ export class MnemopiSessionState {
 		}
 	}
 
+	/** Explicit writes propagate storage errors. Automatic retention uses rememberInScope. */
 	rememberScoped(memory: MnemopiRememberInput, options: MnemopiRememberOptions = {}): string | undefined {
-		return this.rememberInScope(memory, options);
+		return this.#scoped.retain.memory.remember(memory, options);
 	}
 
 	async recallForContext(query: string): Promise<string | undefined> {
