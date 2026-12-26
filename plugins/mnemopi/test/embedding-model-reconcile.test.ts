@@ -1,11 +1,3 @@
-/**
- * Wipe-and-rebuild reconcile: each `memory_embeddings` row is stamped with the
- * model that produced it. When the configured embedding model changes the vector
- * dimension changes too, so on store open `reconcileEmbeddingModel` (wired into
- * the `Mnemopi` constructor) wipes every stale vector and enqueues all live
- * memories for re-embedding under the new model. A matching model is a no-op.
- */
-
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
 import { initBeam } from "@veyyon/mnemopi/core/beam";
@@ -50,23 +42,20 @@ function countEmbeddings(memory: Mnemopi): number {
 }
 
 describe("reconcileEmbeddingModel on store open", () => {
-	it("wipes stale embeddings + binary vectors and re-embeds when the model changed", async () => {
+	it("retains old vectors until the new model rebuild completes", async () => {
 		const { db, ids } = seedDb(OLD_MODEL);
 		const memory = new Mnemopi({ db, embeddings: { model: NEW_MODEL, provider: fakeEmbed() } });
 		try {
-			// Reconcile fired in the constructor: stale vector rows are gone and the
-			// episodic binary vector was cleared. The async rebuild is enqueued but
-			// has not yet run.
-			expect(countEmbeddings(memory)).toBe(0);
-			const ep = memory.conn.query("SELECT binary_vector AS v FROM episodic_memory WHERE id = 'ep-1'").get() as {
-				v: Uint8Array | null;
-			};
-			expect(ep.v).toBeNull();
+			expect(countEmbeddings(memory)).toBe(ids.length);
+			expect(db.query("SELECT DISTINCT model FROM memory_embeddings").all()).toEqual([{ model: OLD_MODEL }]);
+			const episode = db.query("SELECT hex(binary_vector) AS bytes FROM episodic_memory WHERE id = 'ep-1'");
+			expect(episode.get()).toEqual({ bytes: "01020304" });
 			expect(memory.beam.pendingExtractions.size).toBeGreaterThanOrEqual(1);
 
-			// The background rebuild repopulates every live memory, stamped with the
-			// new model.
 			await memory.flushExtractions();
+			expect(db.query("SELECT binary_vector FROM episodic_memory WHERE id = 'ep-1'").get()).toEqual({
+				binary_vector: null,
+			});
 			const rows = memory.conn.query("SELECT memory_id, model FROM memory_embeddings ORDER BY memory_id").all() as {
 				memory_id: string;
 				model: string;

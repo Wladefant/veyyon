@@ -437,12 +437,7 @@ export class Mnemopi {
 		}
 		this.conn = this.beam.db;
 		this.db = this.beam.db;
-		// Wipe-and-rebuild stale embeddings when the configured model changed since
-		// the vectors were written. Runs inside the runtime scope so
-		// `currentEmbeddingModel()` reflects this instance's configured model.
-		// Skipped for read-only opens (`reconcile: false`) so an ephemeral stats
-		// reader never triggers a destructive migration whose async rebuild it would
-		// exit before completing — which would otherwise lose the embeddings.
+		// Run under this instance's embedding configuration and skip read-only opens.
 		if (options.reconcile !== false) {
 			this.#withRuntimeOptions(() => reconcileEmbeddingModel(this.beam));
 		}
@@ -451,7 +446,7 @@ export class Mnemopi {
 	close(): void {
 		if (this.#closed) return;
 		this.#closed = true;
-		if (this.#ownsDb) this.beam.close();
+		this.beam.close({ keepDatabaseOpen: !this.#ownsDb });
 	}
 
 	async flushExtractions(): Promise<void> {
