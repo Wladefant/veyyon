@@ -1,14 +1,16 @@
 import { describe, expect, it } from "bun:test";
 import { BeamMemory } from "@veyyon/mnemopi/core/beam";
+import { currentEmbeddingModel } from "@veyyon/mnemopi/core/embeddings";
 import { PolyphonicRecallEngine } from "@veyyon/mnemopi/core/polyphonic-recall";
 import { useMnemopiTestEnv } from "./setup";
 
 useMnemopiTestEnv();
 
 function seedEmbedding(beam: BeamMemory, memoryId: string, vector: readonly number[]): void {
-	beam.db.run("INSERT OR REPLACE INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, ?, 'test')", [
+	beam.db.run("INSERT OR REPLACE INTO memory_embeddings (memory_id, embedding_json, model) VALUES (?, ?, ?)", [
 		memoryId,
 		JSON.stringify(vector),
+		currentEmbeddingModel(),
 	]);
 }
 
