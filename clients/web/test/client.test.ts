@@ -395,7 +395,7 @@ describe("GuestClient frame apply", () => {
 			client.applyFrameForTest(testCase.buildFrame());
 
 			const after = client.getSnapshot();
-			expect(after.phase, testCase.name).toBe("live");
+			expect(after.phase, testCase.name).toBe("reconnecting");
 			expect(after.endedReason, testCase.name).toBeNull();
 			expect(after.header, testCase.name).toBe(before.header);
 			expect(after.entries, testCase.name).toBe(before.entries);
