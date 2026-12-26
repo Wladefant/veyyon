@@ -89,18 +89,18 @@ export function getStreamFirstEventTimeoutMs(
  * servers are not undercut by a shorter `VEYYON_STREAM_FIRST_EVENT_TIMEOUT_MS`
  * or the global default during prompt processing.
  *
- * Returns `undefined` when an explicit env knob disables the watchdog.
+ * Return `0` for a disabled watchdog so the iterator does not fall back to the idle timeout.
  */
 export function getOpenAIStreamFirstEventTimeoutMs(
 	idleTimeoutMs?: number,
 	fallbackMs: number = DEFAULT_STREAM_FIRST_EVENT_TIMEOUT_MS,
-): number | undefined {
+): number {
 	const openAIFirstEventRaw = $env.VEYYON_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS;
 	if (openAIFirstEventRaw !== undefined) {
-		return normalizeIdleTimeoutMs(openAIFirstEventRaw, fallbackMs);
+		return normalizeIdleTimeoutMs(openAIFirstEventRaw, fallbackMs) ?? 0;
 	}
 	const base = normalizeIdleTimeoutMs($env.VEYYON_STREAM_FIRST_EVENT_TIMEOUT_MS, fallbackMs);
-	if (base === undefined) return undefined;
+	if (base === undefined) return 0;
 	if (idleTimeoutMs === undefined || idleTimeoutMs <= 0) return base;
 	return Math.max(base, idleTimeoutMs);
 }
