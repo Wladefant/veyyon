@@ -6,6 +6,7 @@
 
 ### Fixed
 
+- Metric names stop at table cells, line breaks, backticks, sentence endings, and semicolons while retaining version and decimal context. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))
 - Unrecognized nonblank values disable the corresponding LLM flag. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))
 - Plain-line extraction retains up to 20 facts per memory. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))
 - Embedding model changes retain stored vectors until the entire rebuild succeeds. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))

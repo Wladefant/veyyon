@@ -503,15 +503,20 @@ export function storeExtractedFactCategories(
 	return stored;
 }
 const METRIC_PATTERN =
-	/(\d+(?:[.,]\d+)?)\s*(ms|sec|seconds?|minutes?|hours?|days?|weeks?|months?|%|KB|MB|GB|TB|rows?|columns?|roles?|features?|bugs?|commits?|cards?|users?|items?|tests?|APIs?|endpoints?|sprints?|tickets?)\b/gi;
+	/(\d+(?:[.,]\d+)?)\s*(ms|sec|seconds?|minutes?|hours?|days?|weeks?|months?|%|KB|MB|GB|TB|rows?|columns?|roles?|features?|bugs?|commits?|cards?|users?|items?|tests?|APIs?|endpoints?|sprints?|tickets?)(?!\w)/gi;
 const METRIC_KEY_STOPWORD = /^(the|and|for|was|of|to|an?|in|on|at|by|is|are|has|had|not|but|or)$/i;
 const MAX_METRIC_FACTS = 10;
 const TIMELINE_CONTEXT = /\b(release|deadline|meeting|launch|ship|shipped|due|start|started|finish|finished)\b/i;
 
 /** The fact key of a metric at `index`: up to three meaningful words before it, joined to its unit. */
 function metricKey(text: string, index: number, unit: string): string {
-	const prefix = text
-		.slice(Math.max(0, index - 50), index)
+	const window = text.slice(Math.max(0, index - 50), index);
+	let start = 0;
+	for (const boundary of window.matchAll(/\n|\||`|[.!?](?=\s|$)|;/g)) {
+		start = boundary.index + 1;
+	}
+	const prefix = window
+		.slice(start)
 		.replace(/`[^`]*`/g, " ")
 		.split(/\s+/)
 		.map(w => w.replace(/[.,:;!?()[\]"'`*_]/g, ""))
