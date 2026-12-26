@@ -210,6 +210,7 @@ export class MessagePersistence {
 	readonly #host: MessagePersistenceHost;
 	#tail: Promise<void> = Promise.resolve();
 	readonly #pending = new Map<string, Promise<void>>();
+	#pendingCount = 0;
 	#index: BranchTimestamps | undefined;
 	/**
 	 * Call ids of classifier-refused turns that were not written. The loop still answers each of
@@ -232,11 +233,17 @@ export class MessagePersistence {
 		if (!key) return undefined;
 		const previous = this.#tail;
 		const { promise, resolve } = Promise.withResolvers<void>();
+		let settled = false;
 		const clear = () => {
+			if (!settled) {
+				settled = true;
+				this.#pendingCount--;
+			}
 			if (this.#pending.get(key) === promise) {
 				this.#pending.delete(key);
 			}
 		};
+		this.#pendingCount++;
 		this.#pending.set(key, promise);
 		// `promise` is handed to the slot's caller and carries the failure; the tail only orders the
 		// next message's write and must not inherit the rejection.
@@ -257,6 +264,11 @@ export class MessagePersistence {
 				clear();
 			},
 		};
+	}
+
+	/** True while at least one `message_end` persistence slot has not yet settled. */
+	hasPending(): boolean {
+		return this.#pendingCount > 0;
 	}
 
 	/** Wait for the message ends queued when a branch reader starts. */

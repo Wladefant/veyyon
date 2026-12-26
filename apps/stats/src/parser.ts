@@ -1,3 +1,4 @@
+import type { Dirent } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 // The owner, not the barrel. These three functions and every type beside them are
@@ -26,7 +27,7 @@ import {
 	tryParseJson,
 	visitJsonlBytes,
 } from "@veyyon/utils";
-import { isAdvisorTranscriptName, isSessionFileName } from "@veyyon/utils/session-file";
+import { isAdvisorTranscriptName, isSessionFileName, ORPHAN_AGENT_TRANSCRIPT_PREFIX } from "@veyyon/utils/session-file";
 import type {
 	AgentType,
 	MessageStats,
@@ -56,8 +57,14 @@ export function classifyAgentType(sessionPath: string): AgentType {
 		return "advisor";
 	}
 	const rel = path.relative(getSessionsDir(), sessionPath);
+	const segments = rel.split(path.sep);
+	// Orphan subagent transcripts live under the sessions root as
+	// `orphan-task-<id>.jsonl` or `orphan-task-<snowflake>/<id>.jsonl`.
+	if (segments[0]?.startsWith(ORPHAN_AGENT_TRANSCRIPT_PREFIX)) {
+		return "subagent";
+	}
 	// `<project>/<file>.jsonl` -> 2 segments. Deeper nesting is a spawned subagent.
-	return rel.split(path.sep).length <= 2 ? "main" : "subagent";
+	return segments.length <= 2 ? "main" : "subagent";
 }
 
 /**
@@ -561,19 +568,24 @@ function addAssistantStats(entry: SessionMessageEntry, context: SessionParseCont
  * exists but cannot be read presented as a user who has never run a session, with the totals to
  * match and nothing to say otherwise.
  */
-export async function listSessionFolders(): Promise<string[]> {
+async function readSessionsRootEntries(): Promise<{ sessionsDir: string; entries: Dirent[] }> {
 	const sessionsDir = getSessionsDir();
 	try {
 		const entries = await fs.readdir(sessionsDir, { withFileTypes: true });
-		return entries.filter(e => e.isDirectory()).map(e => path.join(sessionsDir, e.name));
+		return { sessionsDir, entries };
 	} catch (err) {
-		if (isEnoent(err)) return [];
+		if (isEnoent(err)) return { sessionsDir, entries: [] };
 		logger.warn("Sessions directory could not be read; every statistic below is missing all of it", {
 			path: sessionsDir,
 			error: errorMessage(err),
 		});
-		return [];
+		return { sessionsDir, entries: [] };
 	}
+}
+
+export async function listSessionFolders(): Promise<string[]> {
+	const { sessionsDir, entries } = await readSessionsRootEntries();
+	return entries.filter(e => e.isDirectory()).map(e => path.join(sessionsDir, e.name));
 }
 
 /**
@@ -605,15 +617,22 @@ export async function listSessionFiles(folderPath: string): Promise<string[]> {
 }
 
 /**
- * List all session files across all folders.
+ * List all session files across all folders, plus top-level orphan subagent
+ * transcripts written directly under the sessions root.
  */
 export async function listAllSessionFiles(): Promise<string[]> {
-	const folders = await listSessionFolders();
+	const { sessionsDir, entries } = await readSessionsRootEntries();
 	const allFiles: string[] = [];
 
-	for (const folder of folders) {
-		const files = await listSessionFiles(folder);
-		for (let fi = 0; fi < files.length; fi++) allFiles.push(files[fi]!);
+	for (const entry of entries) {
+		if (entry.name.startsWith(".")) continue;
+		const fullPath = path.join(sessionsDir, entry.name);
+		if (entry.isDirectory()) {
+			const files = await listSessionFiles(fullPath);
+			for (let fi = 0; fi < files.length; fi++) allFiles.push(files[fi]!);
+		} else if (entry.isFile() && isSessionFileName(entry.name)) {
+			allFiles.push(fullPath);
+		}
 	}
 
 	return allFiles;

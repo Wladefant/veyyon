@@ -2815,6 +2815,9 @@ export class AgentSession {
 				await this.#onToolExecutionEnd(event);
 				return;
 			case "agent_end": {
+				// Drain queued message_end writes so assistant toolCall turns and toolResult entries
+				// are on the session branch before agent_end settles or prompt() returns.
+				await this.#persistence.drain();
 				await this.#events.send(expandAgentEndEvent(this, event));
 				const settledMessages = this.agent.state.messages;
 				await this.#goalRuntime.onAgentEnd();
@@ -2859,13 +2862,19 @@ export class AgentSession {
 		} else if (message.role === "toolResult") {
 			this.#applyToolResultState(message);
 		}
+		let sendError: unknown;
 		try {
 			await this.#events.send(displayEvent);
+		} catch (error) {
+			sendError = error;
+		}
+		try {
+			await this.#persistence.persistMessageEnd(message, persistence, interruptedThinkingMessage);
 		} catch (error) {
 			persistence?.release();
 			throw error;
 		}
-		await this.#persistence.persistMessageEnd(message, persistence, interruptedThinkingMessage);
+		if (sendError !== undefined) throw sendError;
 		if (message.role === "assistant") {
 			await this.#onAssistantMessageEnd(message);
 		} else if (message.role === "toolResult") {
@@ -3281,7 +3290,13 @@ export class AgentSession {
 		this.#clearLifecycleMarkers();
 		this.#cancelExitCleanup?.();
 		this.#cancelExitCleanup = undefined;
-		const exitRecordFlushed = this.#exitRecord.close(options.reason ?? "dispose");
+		const exitReason = options.reason ?? "dispose";
+		// Start the exit flush immediately when no message_end persistence write is in flight so
+		// signal-teardown drains stay armed without waiting on shutdown hooks; defer it when
+		// message_end writes are still draining so toolCall and toolResult entries land first.
+		let exitRecordFlushed: Promise<void> | undefined = this.#persistence.hasPending()
+			? undefined
+			: this.#exitRecord.close(exitReason);
 		try {
 			if (this.#config.extensionRunner?.hasHandlers("session_shutdown")) {
 				await this.#config.extensionRunner.emit({ type: "session_shutdown" });
@@ -3316,6 +3331,21 @@ export class AgentSession {
 				error: errorMessage(error),
 			});
 		}
+		if (this.#persistence.hasPending()) {
+			try {
+				await withTimeout(
+					this.#persistence.drain(),
+					loopSettleMs,
+					"Pending session message writes did not settle before dispose",
+				);
+			} catch (error) {
+				logger.warn("Disposing while pending session message writes are still in flight", {
+					timeoutMs: loopSettleMs,
+					error: errorMessage(error),
+				});
+			}
+		}
+		exitRecordFlushed ??= this.#exitRecord.close(exitReason);
 		await this.#release.releaseWork();
 		this.#inFlight.releasePowerAssertion();
 		// Clean up an empty session created by this session's /move so it doesn't accumulate.
