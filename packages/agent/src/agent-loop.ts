@@ -836,24 +836,35 @@ interface LoopState {
 	endsRun: boolean;
 }
 
-/** Abort at `deadline`: the signal the run observes, and the timer to clear when the run ends. */
+// Larger delays overflow the signed 32-bit timer range and can fire immediately.
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+/** Recheck the absolute deadline after each bounded wait. */
 function armDeadline(
 	deadline: number | undefined,
 	signal: AbortSignal | undefined,
-): { signal: AbortSignal | undefined; timer: Timer | undefined } {
-	if (deadline === undefined) return { signal, timer: undefined };
+): { signal: AbortSignal | undefined; cancel: () => void } {
+	if (deadline === undefined || !Number.isFinite(deadline)) return { signal, cancel: () => undefined };
 	const controller = new AbortController();
-	const reason = new DOMException("Deadline exceeded", "TimeoutError");
-	const delay = deadline - Date.now();
 	let timer: Timer | undefined;
-	if (delay <= 0) {
-		controller.abort(reason);
-	} else {
-		timer = setTimeout(() => {
-			controller.abort(reason);
-		}, delay);
-	}
-	return { signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal, timer };
+	let cancelled = false;
+	const arm = () => {
+		if (cancelled) return;
+		const remaining = deadline - Date.now();
+		if (remaining <= 0) {
+			controller.abort(new DOMException("Deadline exceeded", "TimeoutError"));
+			return;
+		}
+		timer = setTimeout(arm, Math.min(remaining, MAX_TIMEOUT_MS));
+	};
+	arm();
+	return {
+		signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
+		cancel() {
+			cancelled = true;
+			clearTimeout(timer);
+		},
+	};
 }
 
 /** Stream a message the loop injects and append it to the context and the run's new messages. */
@@ -883,7 +894,7 @@ async function runLoopBody(input: LoopRun): Promise<void> {
 	try {
 		await driveLoop({ ...input, signal: deadline.signal });
 	} finally {
-		clearTimeout(deadline.timer);
+		deadline.cancel();
 	}
 }
 
