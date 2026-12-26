@@ -6,6 +6,7 @@
 
 ### Fixed
 
+- The sanitizer extracts only explicitly base64-encoded data URIs, accepts MIME parameters, mixed-case schemes and wrapped payloads, and measures entropy per Unicode code point. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))
 - Channel-filtered recall includes global memories from other channels and those without a channel. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))
 - Metric names stop at table cells, line breaks, backticks, sentence endings, and semicolons while retaining version and decimal context. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))
 - Unrecognized nonblank values disable the corresponding LLM flag. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))

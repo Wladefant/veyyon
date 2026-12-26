@@ -8,7 +8,7 @@ export const SIZE_HARD_CAP = 1_000_000;
 export const SIZE_BASE64_CHECK = 100_000;
 export const ENTROPY_THRESHOLD = 5.0;
 
-const DATA_URI_RE = /^data:(?<mime>[^;]+)?(?:;base64)?,(?<payload>.*)/i;
+const DATA_URI_RE = /^data:(?<mime>[^;,]+)?(?:;[^;,]+=[^;,]+)*;base64,(?<payload>[\s\S]*)$/i;
 const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 export interface BlobMetadata {
@@ -30,7 +30,7 @@ export function computeSha256(data: Uint8Array | string): string {
 }
 
 export function isDataUri(content: string): boolean {
-	return content.startsWith("data:");
+	return /^data:/i.test(content);
 }
 
 export function parseDataUri(content: string): [mimeType: string, raw: Buffer] | null {
@@ -38,7 +38,7 @@ export function parseDataUri(content: string): [mimeType: string, raw: Buffer] |
 	if (match?.groups === undefined) return null;
 
 	const mimeType = match.groups.mime ?? "application/octet-stream";
-	const payload = match.groups.payload ?? "";
+	const payload = (match.groups.payload ?? "").replace(/\s+/g, "");
 	if (!isValidBase64(payload)) return null;
 
 	return [mimeType, Buffer.from(payload, "base64")];
@@ -48,11 +48,15 @@ export function shannonEntropy(text: string): number {
 	if (text.length === 0) return 0.0;
 
 	const counts = new Map<string, number>();
-	for (const char of text) counts.set(char, (counts.get(char) ?? 0) + 1);
+	let total = 0;
+	for (const char of text) {
+		counts.set(char, (counts.get(char) ?? 0) + 1);
+		total++;
+	}
 
 	let entropy = 0.0;
 	for (const count of counts.values()) {
-		const p = count / text.length;
+		const p = count / total;
 		entropy -= p * Math.log2(p);
 	}
 	return entropy;
