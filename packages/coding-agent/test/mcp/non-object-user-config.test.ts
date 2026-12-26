@@ -35,7 +35,7 @@ describe("user MCP toggle lists", () => {
 		it(`keeps sibling servers and ignores toggles for ${content}`, async () => {
 			await fs.writeFile(file, content);
 			await fs.writeFile(
-				path.join(home, ".claude.json"),
+				path.join(path.dirname(file), ".mcp.json"),
 				JSON.stringify({ mcpServers: { notes: { command: "notes-server" } } }),
 			);
 
