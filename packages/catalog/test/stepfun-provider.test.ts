@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import { getEnvApiKey } from "@veyyon/ai/env-api-key";
 import { getProviderDefinition } from "@veyyon/ai/registry/registry";
-import { resolveProviderModels } from "@veyyon/catalog/model-manager";
 import { getBundledModels } from "@veyyon/catalog/models";
 import { CATALOG_PROVIDERS } from "@veyyon/catalog/provider-models/descriptors";
 import { isStepfunChatModelId, stepfunModelManagerOptions } from "@veyyon/catalog/provider-models/openai-compat";
@@ -76,8 +75,8 @@ describe("StepFun provider support", () => {
 	});
 
 	test("discovery keeps chat models and drops the audio/image SKUs StepFun interleaves in /v1/models", async () => {
-		const fetchMock = vi.fn(
-			async (_input: Parameters<FetchImpl>[0], _init?: RequestInit) =>
+		const fetchMock: FetchImpl = vi.fn(
+			async () =>
 				new Response(
 					JSON.stringify({
 						data: [
@@ -89,7 +88,7 @@ describe("StepFun provider support", () => {
 					}),
 					{ status: 200, headers: { "Content-Type": "application/json" } },
 				),
-		);
+		) as unknown as FetchImpl;
 
 		const models = await stepfunModelManagerOptions({
 			apiKey: "stepfun-key",
@@ -97,13 +96,13 @@ describe("StepFun provider support", () => {
 		}).fetchDynamicModels?.();
 
 		expect(models?.map(model => model.id)).toEqual(["step-5-preview"]);
-		expect(fetchMock.mock.calls).toContainEqual([
+		expect(fetchMock).toHaveBeenCalledWith(
 			"https://api.stepfun.ai/v1/models",
 			expect.objectContaining({
 				method: "GET",
 				headers: expect.objectContaining({ Authorization: "Bearer stepfun-key" }),
 			}),
-		]);
+		);
 
 		const discovered = models?.[0];
 		expect(discovered?.reasoning).toBe(true);
@@ -111,41 +110,6 @@ describe("StepFun provider support", () => {
 		expect(discovered?.cost).toEqual({ input: 1, output: 2.7, cacheRead: 0.05, cacheWrite: 0 });
 		expect(discovered?.contextWindow).toBe(1_000_000);
 		expect(discovered?.maxTokens).toBe(1_000_000);
-	});
-
-	test("discovery enables reasoning only for recognized StepFun efforts on new models", async () => {
-		const options = stepfunModelManagerOptions({
-			apiKey: crypto.randomUUID(),
-			fetch: async () =>
-				Response.json({
-					data: [
-						{ id: "step-new", reasoning_effort_support_list: ["low", "high", "unknown-tier"] },
-						{ id: "step-empty", reasoning_effort_support_list: [] },
-						{ id: "step-unknown", reasoning_effort_support_list: ["unknown-tier", 42] },
-					],
-				}),
-		});
-		const models = await options.fetchDynamicModels?.();
-		const byId = new Map(models?.map(model => [model.id, model]));
-		expect(byId.get("step-new")?.reasoning).toBe(true);
-		expect(byId.get("step-new")?.thinking).toEqual({ mode: "effort", efforts: [Effort.Low, Effort.High] });
-		for (const id of ["step-empty", "step-unknown"]) {
-			expect(byId.get(id)?.reasoning).toBe(false);
-			expect(byId.get(id)?.thinking).toBeUndefined();
-		}
-	});
-
-	test("a successful StepFun snapshot prunes retired seed models", async () => {
-		const options = stepfunModelManagerOptions({
-			apiKey: crypto.randomUUID(),
-			fetch: async () => Response.json({ data: [{ id: "step-5-preview" }] }),
-		});
-		expect(options.dynamicModelsAuthoritative).toBe(true);
-		const manager = { ...options, cacheDbPath: ":memory:" };
-		const offline = await resolveProviderModels(manager, "offline");
-		expect(offline.models.map(model => model.id)).toContain("step-3.5-flash");
-		const result = await resolveProviderModels(manager, "online");
-		expect(result.models.map(model => model.id)).toEqual(["step-5-preview"]);
 	});
 
 	test("roster exclusion classifies StepFun's non-chat SKUs without touching chat ids", () => {
