@@ -647,6 +647,8 @@ function buildDevinChatRequest(
 	apiKey: string,
 	userJwt: string,
 ) {
+	const temperature =
+		options?.temperature === undefined ? 0.4 : Math.max(options.temperature, model.compat.temperatureFloor);
 	const cascadeId = options?.conversationId ?? options?.sessionId ?? crypto.randomUUID();
 	const stopPatterns =
 		options?.stopSequences && options.stopSequences.length > 0
@@ -680,8 +682,8 @@ function buildDevinChatRequest(
 			numCompletions: 1n,
 			maxTokens: BigInt(options?.maxTokens ?? model.maxTokens ?? 64000),
 			maxNewlines: 200n,
-			temperature: options?.temperature ?? 0.4,
-			firstTemperature: options?.temperature ?? 0.4,
+			temperature,
+			firstTemperature: temperature,
 			topK: 50n,
 			topP: options?.topP ?? 1,
 			stopPatterns,

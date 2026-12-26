@@ -869,6 +869,8 @@ export type ResolvedAnthropicCompat = Required<AnthropicCompat> & {
  * effort ladder from identity for these models.
  */
 export interface DevinCompat {
+	/** Minimum explicit temperature accepted by Cascade, which rejects zero. */
+	temperatureFloor?: number;
 	/**
 	 * Trust only explicit `thinking` metadata; never derive a thinking surface
 	 * from model identity. A reasoning model with no explicit routed thinking
