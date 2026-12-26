@@ -1234,6 +1234,7 @@ function notificationToLine(n: TerminalNotification): string {
 // C0/C1 control characters that are unsafe inside an OSC payload (must base64).
 const OSC99_UNSAFE = /[\x00-\x1f\x7f\x80-\x9f]/u;
 const OSC99_MAX_PAYLOAD_BYTES = 2048;
+const OSC99_ID_PREFIX = `veyyon-${crypto.randomUUID().slice(0, 8)}`;
 let nextOsc99NotificationId = 1;
 
 function base64Utf8(value: string): string {
@@ -1247,7 +1248,7 @@ function sanitizeOsc99Id(id: string | undefined): string {
 }
 
 function osc99Id(id: string | undefined): string {
-	return sanitizeOsc99Id(id) || `veyyon-${nextOsc99NotificationId++}`;
+	return sanitizeOsc99Id(id) || `${OSC99_ID_PREFIX}-${nextOsc99NotificationId++}`;
 }
 
 function utf8CodePointBytes(char: string): number {
