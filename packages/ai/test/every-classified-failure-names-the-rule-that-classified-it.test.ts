@@ -125,6 +125,9 @@ describe("the classification rule set", () => {
 	 * distinction is the one the paragraph above draws: a provider rewording a sentence must not
 	 * move a verdict, and a provider renaming a code would cost this rule its match rather than
 	 * hand it a wrong one.
+	 *
+	 * `context-overflow-prose` also checks the HTTP status. Its structural guard rejects 429 and
+	 * 402 even when the response mentions a context limit, so `ContextOverflow` is absent here.
 	 */
 	it("decides on prose alone only for the failures that arrive without structure", () => {
 		const proseOnly = CLASSIFICATION_RULES.filter(rule => rule.structural === undefined)
@@ -144,7 +147,6 @@ describe("the classification rule set", () => {
 			// other providers use for the same verdict.
 			"ContentBlocked",
 			"ContentBlocked",
-			"ContextOverflow",
 			"EmptyResponse",
 			"MalformedFunctionCall",
 			"ProviderFinishError",

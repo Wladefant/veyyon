@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- HTTP 429 and 402 responses no longer trigger context overflow detection from wording such as "Too many tokens per minute" (Refs #107).
 - Export `MAX_TOOL_CALL_ID_LENGTH` and `appendDuplicateSuffix` from `transform-messages` so the agent loop can keep duplicate tool-call IDs within provider limits (Refs #107).
 - OpenAI Chat Completions now keeps parallel tool calls separate when providers reuse a stream index for different call IDs ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 88e19a564d72).
 - Gemini sends parallel function responses in call order even when tools finish out of order ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
