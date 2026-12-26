@@ -44,7 +44,7 @@ const CN_QUOTA_EXHAUSTED_PATTERN =
 	/(?:额度|配额|余额|点数|积分)(?:已)?(?:不足|耗尽|用完|用尽)|达到(?:(?:今日|当日|每日|本月|当月|每月|账号|账户)(?:免费|订阅|套餐)?(?:调用|使用|请求|额度|配额)?|(?:免费|订阅|套餐)(?:调用|使用|请求|额度|配额)?|调用|使用|额度|配额)(?:次数|量)?上限/;
 
 const INSUFFICIENT_BALANCE_PATTERN = /insufficient.?balance/i;
-const SPEND_LIMIT_PATTERN = /spend(?:ing)?[- _]?limit/i;
+const SPEND_LIMIT_PATTERN = /spend(?:ing)?[\s_-]?(?:limit|cap(?![a-z]))/i;
 // A 429 whose `x-ratelimit-limit` or `x-ratelimit-limit-*` header reports 0
 // (e.g. Mistral `x-ratelimit-limit-req-minute: 0` for a model the plan does not
 // cover) is an entitlement wall, not a window: no wait or replay can succeed.
@@ -114,7 +114,8 @@ export function parseRateLimitReason(errorMessage: string): RateLimitReason {
 	if (
 		lower.includes("quota will reset") ||
 		lower.includes("exhausted your capacity") ||
-		ZERO_ALLOWANCE_PATTERN.test(errorMessage)
+		ZERO_ALLOWANCE_PATTERN.test(errorMessage) ||
+		SPEND_LIMIT_PATTERN.test(errorMessage)
 	) {
 		return "QUOTA_EXHAUSTED";
 	}
@@ -127,7 +128,7 @@ export function parseRateLimitReason(errorMessage: string): RateLimitReason {
 		return "MODEL_CAPACITY_EXHAUSTED";
 	}
 
-	if (ACCOUNT_RATE_LIMIT_PATTERN.test(errorMessage) || SPEND_LIMIT_PATTERN.test(errorMessage)) {
+	if (ACCOUNT_RATE_LIMIT_PATTERN.test(errorMessage)) {
 		return "QUOTA_EXHAUSTED";
 	}
 
