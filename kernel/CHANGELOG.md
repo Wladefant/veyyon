@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Draft cleanup preserves unreadable or malformed session journals and journals containing non-draft entries ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Custom sessions and nested artifacts move across filesystems without leaving partial copies after a copy failure ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Session forks can record aborted results for unanswered tool calls from a live parent with `repairInterruptedTail` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Failed queued session writes and appends restore the previous index entry unless a newer write superseded it ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
