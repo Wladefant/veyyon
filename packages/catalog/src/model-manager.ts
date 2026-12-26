@@ -522,6 +522,7 @@ function mergeDynamicModel<TApi extends Api>(existingModel: Model<TApi>, dynamic
 	const input: ("text" | "image" | "video")[] = ["text"];
 	if (supportsImage) input.push("image");
 	if (supportsVideo) input.push("video");
+	const contextWindow = preferDiscoveryLimit(dynamicModel.contextWindow, existingModel.contextWindow);
 	// Re-build from spec stage: sparse compat comes from `compatConfig` (the
 	// verbatim override vocabulary), never the resolved `compat` record.
 	return buildModel({
@@ -545,8 +546,8 @@ function mergeDynamicModel<TApi extends Api>(existingModel: Model<TApi>, dynamic
 			cacheRead: preferDiscoveryCost(dynamicModel.cost.cacheRead, existingModel.cost.cacheRead),
 			cacheWrite: preferDiscoveryCost(dynamicModel.cost.cacheWrite, existingModel.cost.cacheWrite),
 		},
-		contextWindow: preferDiscoveryLimit(dynamicModel.contextWindow, existingModel.contextWindow),
-		maxTokens: preferDiscoveryLimit(dynamicModel.maxTokens, existingModel.maxTokens),
+		contextWindow,
+		maxTokens: preferDiscoveryLimit(dynamicModel.maxTokens, existingModel.maxTokens, contextWindow),
 		headers: dynamicModel.headers ? { ...existingModel.headers, ...dynamicModel.headers } : existingModel.headers,
 		compat: dynamicModel.compatConfig ?? existingModel.compatConfig,
 		contextPromotionTarget: dynamicModel.contextPromotionTarget ?? existingModel.contextPromotionTarget,
@@ -571,16 +572,23 @@ function preferDiscoveryName(discoveryName: string, fallbackName: string, modelI
 	return normalizedDiscoveryName;
 }
 
-function preferDiscoveryLimit(discoveryLimit: number, fallbackLimit: number): number;
-function preferDiscoveryLimit(discoveryLimit: number | null, fallbackLimit: number | null): number | null;
-function preferDiscoveryLimit(discoveryLimit: number | null, fallbackLimit: number | null): number | null {
-	if (discoveryLimit === null || !Number.isFinite(discoveryLimit) || discoveryLimit <= 0) {
-		return fallbackLimit;
+function isPositiveLimit(limit: number | null): limit is number {
+	return limit !== null && Number.isFinite(limit) && limit > 0;
+}
+
+function preferDiscoveryLimit(
+	discoveryLimit: number | null,
+	fallbackLimit: number | null,
+	contextWindow: number | null = null,
+): number | null {
+	const placeholder = discoveryLimit === 4096 && fallbackLimit !== null && fallbackLimit > discoveryLimit;
+	if (isPositiveLimit(discoveryLimit) && !placeholder) {
+		return discoveryLimit;
 	}
-	if (discoveryLimit === 4096 && fallbackLimit !== null && fallbackLimit > discoveryLimit) {
-		return fallbackLimit;
+	if (isPositiveLimit(fallbackLimit) && isPositiveLimit(contextWindow)) {
+		return Math.min(fallbackLimit, contextWindow);
 	}
-	return discoveryLimit;
+	return fallbackLimit;
 }
 
 /**

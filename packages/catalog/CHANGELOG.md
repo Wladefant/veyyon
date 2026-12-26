@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Cap fallback output tokens at the model context window during dynamic discovery ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Prune stale CoreWeave models after non-empty discovery and keep bundled models when discovery fails or returns nothing ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Keep the static Devin catalog when discovery returns no usable models ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Send string `tool_choice` values to LM Studio by default ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
