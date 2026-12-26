@@ -13,6 +13,14 @@ describe("shell input at the launch boundary", () => {
 		["PowerShell.exe", ["-NoProfile"]],
 		["pwsh", ["-Command", "-"]],
 		["fish", []],
+		["env", ["-u", "FOO", "bash"]],
+		["env", ["-C", ".", "sh"]],
+		["timeout", ["60", "bash"]],
+		["nohup", ["bash"]],
+		["nice", ["-n", "10", "fish"]],
+		["sudo", ["-u", "root", "tcsh"]],
+		["time", ["nu"]],
+		["xargs", ["-0", "csh"]],
 	] as const)("identifies %s from the actual executable and argv", (application, args) => {
 		expect(isShellLaunch(application, args)).toBe(true);
 	});
@@ -23,6 +31,78 @@ describe("shell input at the launch boundary", () => {
 });
 
 describe("recursive delete indirection", () => {
+	it.each(["fish", "csh", "tcsh", "nu"])("inspects %s scripts in both entry points", shell => {
+		expect(isShellLaunch(shell, [])).toBe(true);
+		expect(findRecursiveLaunchDeleteDenial(shell, ["-c", "rm -rf ./tree"], {})).toBeDefined();
+		expect(findRecursiveShellDeleteDenial(`${shell} -c 'rm -rf ./tree'`, {})).toBeDefined();
+	});
+
+	it.each([
+		"bash -ce 'rm -rf ./tree'",
+		"sh -cx 'rm -rf ./tree'",
+		"bash -c -- 'rm -rf ./tree'",
+		"sh -c -e 'rm -rf ./tree'",
+		"eval -- rm -rf ./tree",
+		"trap -- 'rm -rf ./tree' EXIT",
+		...["-co", "-com", "-comm", "-comma", "-comman", "/c", "/command"].map(
+			flag => `pwsh ${flag} "Remove-Item -Recurse -Force ./tree"`,
+		),
+		'powershell.exe -NoProfile "Remove-Item -Recurse -Force ./tree"',
+		'cmd.exe /d/c "rd /s /q ./tree"',
+		'cmd.exe /c"rd /s /q ./tree"',
+		'cmd.exe /c "rd /s/q ./tree"',
+		'cmd.exe /c "rd/s /q ./tree"',
+		'cmd.exe /c "del /s/q ./tree"',
+		'cmd.exe /c "rd -- /s /q ./tree"',
+		"env -u FOO rm -rf ./tree",
+		"env -C . rm -rf ./tree",
+		"nice -n 10 rm -rf ./tree",
+		"sudo -u root rm -rf ./tree",
+		"doas -u root rm -rf ./tree",
+		"ionice -c 2 -n 4 rm -rf ./tree",
+		"echo ./tree | xargs rm -rf",
+		"find ./tree -print0 | xargs -0 rm -rf",
+		"timeout 10 rm -rf ./tree",
+		"nohup rm -rf ./tree",
+		"time rm -rf ./tree",
+		"2>&1 rm -rf ./tree",
+		">&2 rm -rf ./tree",
+		"echo \"$(echo ')'; rm -rf ./tree)\"",
+		'echo "$(case x in x) rm -rf ./tree;; esac)"',
+		'echo "`echo \\`rm -rf ./tree\\``"',
+		"X=rm; $X -rf ./tree",
+		"$'rm' -rf ./tree",
+		"$(echo rm) -rf ./tree",
+		"sh -c '$(echo rm) -rf ./tree'",
+		"`echo rm` -rf ./tree",
+		"OPT=r; rm -f -$OPT ./tree",
+		"OPT=r; rm -f -f$OPT ./tree",
+		"OPT=recursive; rm --$OPT ./tree",
+		"pwsh -Command '& $(Write-Output ri) -Recurse ./tree'",
+		"pwsh -Command '. Remove-Item -Recurse ./tree'",
+		"pwsh -Command '& (gcm ri) -Recurse ./tree'",
+		"find ./tree -exec env rm -f {} +",
+		"find ./tree -exec command rm -f {} +",
+		"find ./tree -exec sudo -u root rm -f {} +",
+		"find ./tree -exec sh -c 'rm -f -- \"$@\"' _ {} +",
+	])("refuses %s before shell dispatch", command => {
+		expect(findRecursiveShellDeleteDenial(command, {})).toBeDefined();
+	});
+
+	it.each([
+		'rm -f "$FILE"',
+		'rm "$TMPFILE"',
+		'for f in *.tmp; do rm -f "$f"; done',
+		"TMP=$(mktemp); trap 'rm -f \"$TMP\"' EXIT",
+		"rm -f $LOCK",
+		"sh -c 'rm -f $LOCK'",
+		"env -u FOO echo rm -rf ./tree",
+		"find ./tree -exec env echo rm -f {} +",
+		"echo \"$(echo ')'; echo rm -rf ./tree)\"",
+	])("permits ordinary cleanup or inert arguments in %s", command => {
+		expect(findRecursiveShellDeleteDenial(command, {})).toBeUndefined();
+	});
+
 	it.each([
 		["pwsh", ["-NoProfile", "-EncodedCommand", "opaque"]],
 		["PowerShell.exe", ["-eNc", "opaque"]],

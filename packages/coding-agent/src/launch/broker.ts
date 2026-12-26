@@ -1643,7 +1643,7 @@ export class DaemonBroker {
 			return;
 		}
 		const denial = launchDenial(record.spec);
-		if (denial) return this.#blockScheduledRestart(record, denial);
+		if (denial) return this.#blockScheduledRestart(record, denial, "policy");
 		const ready = record.spec.ready;
 		if (ready?.port !== undefined) {
 			const host = ready.host ?? "127.0.0.1";
@@ -1676,7 +1676,7 @@ export class DaemonBroker {
 							: health.outcome === "unhealthy"
 								? `refused automatic restart because http://${host}:${port}${ready.healthPath} is occupied and unhealthy (${health.detail ?? "non-2xx"}); stop the existing listener before restarting`
 								: `refused automatic restart because probing http://${host}:${port}${ready.healthPath} was indeterminate (${health.detail ?? "unknown"}); verify the port is free before restarting`;
-					await this.#blockScheduledRestart(record, reason);
+					await this.#blockScheduledRestart(record, reason, "port");
 					return;
 				}
 			} else {
@@ -1695,7 +1695,7 @@ export class DaemonBroker {
 						portState === "open"
 							? `refused automatic restart because ${host}:${port} is already in use; stop the existing listener before restarting`
 							: `refused automatic restart because probing ${host}:${port} was indeterminate; verify the port is free before restarting`;
-					await this.#blockScheduledRestart(record, reason);
+					await this.#blockScheduledRestart(record, reason, "port");
 					return;
 				}
 			}
@@ -1744,9 +1744,9 @@ export class DaemonBroker {
 		persist(record);
 	}
 
-	async #blockScheduledRestart(record: ManagedDaemon, reason: string): Promise<void> {
+	async #blockScheduledRestart(record: ManagedDaemon, reason: string, cause: "policy" | "port"): Promise<void> {
 		record.snapshot.state = "failed";
-		record.snapshot.ownershipUncertain = true;
+		if (cause === "port") record.snapshot.ownershipUncertain = true;
 		record.snapshot.nextRestartAt = undefined;
 		record.snapshot.terminatedBy = "launch-failure";
 		record.snapshot.exitReason = reason;

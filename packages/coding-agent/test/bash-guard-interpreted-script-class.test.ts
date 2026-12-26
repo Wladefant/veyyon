@@ -72,6 +72,10 @@ const MEMBERS: Record<string, MemberDecision> = {
 	dash: { readable: script => `dash -c "${script}"`, opaque: 'dash -c "$SCRIPT"' },
 	ksh: { readable: script => `ksh -c "${script}"`, opaque: 'ksh -c "$SCRIPT"' },
 	ash: { readable: script => `ash -c "${script}"`, opaque: 'ash -c "$SCRIPT"' },
+	fish: { readable: script => `fish -c "${script}"`, opaque: 'fish -c "$SCRIPT"' },
+	csh: { readable: script => `csh -c "${script}"`, opaque: 'csh -c "$SCRIPT"' },
+	tcsh: { readable: script => `tcsh -c "${script}"`, opaque: 'tcsh -c "$SCRIPT"' },
+	nu: { readable: script => `nu -c "${script}"`, opaque: 'nu -c "$SCRIPT"' },
 };
 
 describe("the class of commands that hand shell text to a shell", () => {
@@ -225,8 +229,8 @@ describe("the recursion terminates and is bounded", () => {
  * together: a pattern that drifts from the routing is the failure this catches.
  */
 describe("the script-flag spellings", () => {
-	const ACCEPTED = ["-c", "-lc", "-ec", "-euc", "-xc", "-eufc"];
-	const REJECTED = ["-e", "-l", "--command", "-C", "-cx"];
+	const ACCEPTED = ["-c", "-lc", "-ec", "-euc", "-xc", "-eufc", "-cx", "-ce"];
+	const REJECTED = ["-e", "-l", "--command", "-C"];
 
 	it("routes the script for every accepted spelling", () => {
 		for (const flag of ACCEPTED) {

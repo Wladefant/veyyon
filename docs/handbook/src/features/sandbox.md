@@ -97,6 +97,7 @@ one command. Signals remain available. Start an editor or REPL directly to send
 it literal input. Encoded PowerShell commands and shell scripts nested beyond
 the inspection limit are refused.
 
+The guard does not inspect scripts fed to a shell through pipes or here-strings.
 Arbitrary executables, renamed interpreters, scripts on disk and programs that
 start a shell can still modify files with the agent's permissions. Protect those
 files with an operating-system boundary. Worker or model routing cannot enforce
