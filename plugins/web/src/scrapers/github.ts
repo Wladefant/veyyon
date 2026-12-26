@@ -30,7 +30,7 @@ interface GitHubUrl {
 }
 
 interface GitHubIssueComment {
-	user: { login: string };
+	user: { login: string } | null;
 	created_at: string;
 	body: string;
 }
@@ -211,7 +211,8 @@ async function renderGitHubIssue(
 		title: string;
 		number: number;
 		state: string;
-		user: { login: string };
+		merged?: boolean;
+		user: { login: string } | null;
 		created_at: string;
 		updated_at: string;
 		body: string | null;
@@ -220,8 +221,9 @@ async function renderGitHubIssue(
 		html_url: string;
 	};
 
+	const state = gh.type === "pull" && issue.merged ? "merged" : issue.state;
 	let md = `# ${issue.title}\n\n`;
-	md += `**#${issue.number}** · ${issue.state} · opened by @${issue.user.login}\n`;
+	md += `**#${issue.number}** · ${state} · opened by @${issue.user?.login ?? "ghost"}\n`;
 	md += `Created: ${issue.created_at} · Updated: ${issue.updated_at}\n`;
 	if (issue.labels.length > 0) {
 		md += `Labels: ${issue.labels.map(l => l.name).join(", ")}\n`;
@@ -238,7 +240,7 @@ async function renderGitHubIssue(
 				issue.comments > comments.length ? `${comments.length} of ${issue.comments}` : `${comments.length}`;
 			md += `## Comments (${commentCount})\n\n`;
 			for (const comment of comments) {
-				md += `### @${comment.user.login} · ${comment.created_at}\n\n`;
+				md += `### @${comment.user?.login ?? "ghost"} · ${comment.created_at}\n\n`;
 				md += `${comment.body}\n\n---\n\n`;
 			}
 		}
