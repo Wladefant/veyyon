@@ -1,8 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import { sanitizeOpenAIResponsesHistoryItemsForReplay } from "@veyyon/ai/utils";
 
-function call(args: unknown) {
-	return { type: "function_call", call_id: "call_1", name: "read", arguments: args };
+function call<T>(args: T) {
+	return { type: "function_call", call_id: "call_1", name: "read", arguments: args } as const;
 }
 
 describe("OpenAI Responses function call replay", () => {
@@ -25,8 +25,8 @@ describe("OpenAI Responses function call replay", () => {
 	});
 
 	it("keeps surrounding items in order", () => {
-		const message = { type: "message", role: "user", content: "hello" };
-		const output = { type: "function_call_output", call_id: "call_1", output: "ok" };
+		const message = { type: "message", role: "user", content: "hello" } as const;
+		const output = { type: "function_call_output", call_id: "call_1", output: "ok" } as const;
 		const items = [message, { ...call("{"), call_id: "call_bad" }, call("{}"), output];
 		expect(sanitizeOpenAIResponsesHistoryItemsForReplay(items)).toEqual([message, call("{}"), output]);
 	});
