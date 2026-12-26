@@ -1070,10 +1070,14 @@ class MissingLaunchCredentialsError extends Error {}
 function resolveLaunchModel(
 	pattern: string,
 	source: string,
-	modelRegistry: ModelRegistry,
-	preferences: ModelMatchPreferences,
+	{ modelRegistry, preferences, settings }: LaunchModelContext,
 ): ResolveCliModelResult & { model: Model } {
-	const resolved = resolveCliModel({ cliModel: pattern, modelRegistry, preferences });
+	const resolved = resolveCliModel({
+		cliModel: pattern,
+		modelRegistry,
+		preferences,
+		disabledProviders: settings.get("disabledProviders"),
+	});
 	if (resolved.warning) {
 		process.stderr.write(`${chalk.yellow(`Warning: ${resolved.warning}`)}\n`);
 	}
@@ -1153,6 +1157,7 @@ function applyExplicitModel(options: CreateAgentSessionOptions, ctx: LaunchModel
 	const { parsed } = ctx;
 	const resolved = resolveCliModel({
 		cliProvider: parsed.provider,
+		disabledProviders: ctx.settings.get("disabledProviders"),
 		cliModel,
 		modelRegistry: ctx.modelRegistry,
 		preferences: ctx.preferences,
@@ -1164,7 +1169,7 @@ function applyExplicitModel(options: CreateAgentSessionOptions, ctx: LaunchModel
 		// An unknown id is deferred until extensions have registered their
 		// providers and models; an explicit provider or a `:level` suffix is
 		// reported here.
-		if (!parsed.provider && !cliModel.includes(":")) {
+		if (!resolved.disabledProvider && !parsed.provider && !cliModel.includes(":")) {
 			options.modelPattern = cliModel;
 		} else {
 			process.stderr.write(`${chalk.red(resolved.error)}\n`);
@@ -1268,7 +1273,7 @@ function applyPrewalk(options: CreateAgentSessionOptions, ctx: LaunchModelContex
 	}
 	try {
 		// Validate the handoff before applying a start-model or thinking override.
-		const resolved = resolveLaunchModel(cheapPattern, "--prewalk target", ctx.modelRegistry, ctx.preferences);
+		const resolved = resolveLaunchModel(cheapPattern, "--prewalk target", ctx);
 		if (!parsed.model && !parsed.continue && !parsed.resume) {
 			applyPrewalkStrongModel(options, ctx);
 		}
@@ -1293,7 +1298,7 @@ function applyPrewalk(options: CreateAgentSessionOptions, ctx: LaunchModelContex
 function applyPrewalkStrongModel(options: CreateAgentSessionOptions, ctx: LaunchModelContext): void {
 	const strongPattern = normalizeModelPatternList(ctx.settings.get("prewalk.strongModel"))[0];
 	if (!strongPattern) return;
-	const resolved = resolveLaunchModel(strongPattern, "prewalk.strongModel", ctx.modelRegistry, ctx.preferences);
+	const resolved = resolveLaunchModel(strongPattern, "prewalk.strongModel", ctx);
 	options.model = resolved.model;
 	applySelectorThinking(options, ctx.parsed, resolved.thinkingLevel);
 }
@@ -1310,7 +1315,7 @@ function applyPlanYolo(options: CreateAgentSessionOptions, ctx: LaunchModelConte
 	if (!targetPattern) {
 		throw new Error("--plan-yolo needs a target model: pass --plan-yolo-into <model> or set a default model.");
 	}
-	const resolved = resolveLaunchModel(targetPattern, "--plan-yolo target", ctx.modelRegistry, ctx.preferences);
+	const resolved = resolveLaunchModel(targetPattern, "--plan-yolo target", ctx);
 	options.planYolo = { target: resolved.model, thinkingLevel: resolved.thinkingLevel };
 }
 
