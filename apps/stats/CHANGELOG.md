@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- Tool error counts exclude synthetic and skipped calls that never ran.
 - `closeDb()` now forces immediate SQLite handle teardown so Windows releases `stats.db-wal`/`-shm` locks before test cleanup removes the temp directory (Refs #1450).
 
 ## [1.12.5] - 2026-12-03
