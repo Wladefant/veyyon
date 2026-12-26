@@ -17,7 +17,7 @@ import type {
 	MarketplacePluginEntry,
 	PluginSource,
 } from "@veyyon/kernel/loader/plugins/marketplace/types";
-import { isEnoent, pathIsWithin } from "@veyyon/utils";
+import { hasUriScheme, isEnoent, pathIsWithin } from "@veyyon/utils";
 import * as git from "../../../utils/git";
 
 export interface ResolveContext {
@@ -76,7 +76,16 @@ function validateObjectSource(source: Exclude<PluginSource, string>): RemoteSour
 }
 
 async function resolveRelativeSourcePath(source: string, context: ValidationContext): Promise<string> {
-	if (!source.startsWith("./")) {
+	const pluginRoot = context.catalogMetadata?.pluginRoot ?? "";
+	const explicit = source.startsWith("./");
+	if (
+		!explicit &&
+		(!pluginRoot?.trim() ||
+			!source ||
+			path.win32.parse(source).root ||
+			hasUriScheme(source) ||
+			source.split(/[\\/]/).includes(".."))
+	) {
 		throw new Error(`Relative plugin source paths must start with "./" — got: "${source}"`);
 	}
 
@@ -85,8 +94,7 @@ async function resolveRelativeSourcePath(source: string, context: ValidationCont
 	}
 
 	const root = context.marketplaceClonePath;
-	const pluginRoot = context.catalogMetadata?.pluginRoot ?? "";
-	const subpath = source.slice(2);
+	const subpath = explicit ? source.slice(2) : source;
 	const relativePath = path.posix.join(pluginRoot.replaceAll("\\", "/"), subpath.replaceAll("\\", "/"));
 	const resolved = path.resolve(root, relativePath);
 	// Check the catalog spelling before pathIsWithin follows existing symlinks.

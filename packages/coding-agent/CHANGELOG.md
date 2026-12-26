@@ -15,6 +15,7 @@
 ### Fixed
 
 - MCP OAuth token exchanges and refreshes request JSON responses from providers such as GitHub ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi bb41bb5e42b0).
+- Marketplace preview and installation accept bare relative plugin paths under a configured `pluginRoot` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi e6da95e3abf5).
 - DuckDuckGo search sources exclude sponsored results and advertising redirects ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi ad4744d69435).
 - Preserve the request ID in daemon broker error replies for malformed or unknown operations ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi c9b6d5d013c7).
 - Preserve explicit empty agent tool lists so child agents do not inherit all tools ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
