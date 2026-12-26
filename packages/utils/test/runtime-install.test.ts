@@ -157,6 +157,50 @@ describe("resolveRuntimeModule", () => {
 });
 
 describe("installRuntimeModuleResolver", () => {
+	async function linkedRuntime() {
+		const root = await makeNodeModules({
+			pkg: { manifest: { main: "dist/main.js" }, files: ["index.ts", "dist/main.js", "node_modules/pkg/index.js"] },
+			caller: { manifest: {}, files: ["index.js"] },
+		});
+		const link = path.join(path.dirname(root), "linked");
+		await fs.symlink(root, link, process.platform === "win32" ? "junction" : "dir");
+		const parent = { filename: await fs.realpath(path.join(link, "caller/index.js")) };
+		return { link, parent };
+	}
+
+	function withStockHit(hit: string, run: (resolver: ResolveFilenameModule) => void): void {
+		const mod = Module as unknown as { default?: ResolveFilenameModule } & ResolveFilenameModule;
+		const resolver = mod.default ?? mod;
+		const stock = resolver._resolveFilename;
+		try {
+			resolver._resolveFilename = () => hit;
+			run(resolver);
+		} finally {
+			uninstallRuntimeModuleResolver();
+			resolver._resolveFilename = stock;
+		}
+	}
+
+	test("recognizes real parents and corrects root source hits through a linked runtime", async () => {
+		const { link, parent } = await linkedRuntime();
+		const hit = await fs.realpath(path.join(link, "pkg/index.ts"));
+		withStockHit(hit, resolver => {
+			const stub = path.join(link, "stub.js");
+			installRuntimeModuleResolver({ runtimeNodeModules: link, stubs: { sharp: stub } });
+			expect(resolver._resolveFilename("sharp", parent, false)).toBe(stub);
+			expect(resolver._resolveFilename("pkg", parent, false)).toBe(path.join(link, "pkg/dist/main.js"));
+		});
+	});
+
+	test("preserves nested dependency hits through a linked runtime", async () => {
+		const { link, parent } = await linkedRuntime();
+		const hit = await fs.realpath(path.join(link, "pkg/node_modules/pkg/index.js"));
+		withStockHit(hit, resolver => {
+			installRuntimeModuleResolver({ runtimeNodeModules: link });
+			expect(resolver._resolveFilename("pkg", parent, false)).toBe(hit);
+		});
+	});
+
 	test("keeps runtime-parent bare requests inside the runtime cache", async () => {
 		const nodeModules = await makeNodeModules({
 			"@huggingface/transformers": {

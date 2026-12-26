@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- The runtime module resolver honors package entry points through symlinks and Windows path case differences while preserving nested dependency versions ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - `$which` caches each command, working directory, and search path combination separately ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - SSE readers dispatch events on LF, CRLF, and lone CR delimiters even across chunk boundaries ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Bracketed paste buffering enforces its limit in UTF-8 bytes for multibyte text ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).

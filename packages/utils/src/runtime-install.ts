@@ -171,9 +171,27 @@ function resolverRegistry(): ResolverRegistration[] {
 	holder[REGISTRY] ??= [];
 	return holder[REGISTRY];
 }
-function pathContains(root: string, candidate: string): boolean {
-	const relative = path.relative(root, candidate);
-	return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+
+const canonicalPaths = new Map<string, string>();
+
+function canonicalPath(target: string): string {
+	const cached = canonicalPaths.get(target);
+	if (cached !== undefined) return cached;
+	let canonical: string;
+	try {
+		canonical = fs.realpathSync.native(target);
+	} catch {
+		canonical = path.resolve(target);
+	}
+	if (process.platform === "win32") canonical = canonical.toLowerCase();
+	canonicalPaths.set(target, canonical);
+	return canonical;
+}
+
+function relativeWithin(root: string, candidate: string): string | null {
+	const relative = path.relative(canonicalPath(root), canonicalPath(candidate));
+	if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return null;
+	return relative;
 }
 
 function parentFilename(parent: unknown): string | null {
@@ -273,12 +291,12 @@ function resolveInRegistration(
 	stockResolved: string | null,
 ): string | null {
 	const root = registration.runtimeNodeModules;
-	if (parentFile !== null && pathContains(root, parentFile)) {
+	if (parentFile !== null && relativeWithin(root, parentFile) !== null) {
 		const stub = registration.stubs[request];
 		if (stub) return stub;
 		// A stock miss falls through to the same stub and entry below, so it is answered here once.
 		if (!stockResolved) return resolveRuntimeModule(root, request);
-		if (!pathContains(root, stockResolved)) {
+		if (relativeWithin(root, stockResolved) === null) {
 			const fallback = resolveRuntimeModule(root, request);
 			if (fallback) return fallback;
 		}
@@ -296,8 +314,8 @@ function resolveInRegistration(
 function correctStockHit(root: string, request: string, stockResolved: string): string | null {
 	const { packageName } = splitBareSpecifier(request);
 	const pkgDir = path.join(root, ...packageName.split("/"));
-	if (!stockResolved.startsWith(pkgDir + path.sep)) return null;
-	if (path.relative(pkgDir, stockResolved).split(path.sep).includes("node_modules")) return null;
+	const relative = relativeWithin(pkgDir, stockResolved);
+	if (!relative || relative.split(path.sep).includes("node_modules")) return null;
 	return resolveRuntimeModule(root, request);
 }
 
@@ -319,6 +337,7 @@ function correctStockHit(root: string, request: string, stockResolved: string): 
  */
 export function uninstallRuntimeModuleResolver(): boolean {
 	resolverRegistry().length = 0;
+	canonicalPaths.clear();
 	const resolver = (Module as unknown as { default?: ModuleResolver } & ModuleResolver).default ?? Module;
 	const target = resolver as unknown as ModuleResolver & {
 		[PATCHED]?: boolean;
