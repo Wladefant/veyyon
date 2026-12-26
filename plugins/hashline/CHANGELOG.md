@@ -6,6 +6,7 @@
 
 ### Fixed
 
+- Bare `MV` requires a content tag that matches the current source file, just like `REM` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Hashline keeps repeated boundary lines when trimming them would leave the selected range unchanged ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 
 ## [1.8.16] - 2026-11-08
