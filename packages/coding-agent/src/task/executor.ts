@@ -2557,8 +2557,10 @@ async function settleActiveSessionAbort(
 async function releaseRunSession(release: RunRelease): Promise<AgentRef | undefined> {
 	const { options, monitor } = release;
 	const activeSession = monitor.getActiveSession();
-	if (activeSession && (release.turnAborted || monitor.abortSignal.aborted)) {
-		if (monitor.abortKind() !== "budget") {
+	const isTerminalCancellation =
+		(release.turnAborted || monitor.drainingCallerCancellation()) && monitor.abortKind() !== "budget";
+	if (activeSession && (isTerminalCancellation || release.turnAborted || monitor.abortSignal.aborted)) {
+		if (isTerminalCancellation) {
 			activeSession.fenceTurnsForCancellation?.();
 		}
 		void monitor.abortActiveSession();

@@ -8,6 +8,7 @@ import * as sdk from "@veyyon/coding-agent/sdk";
 import type { AgentSession } from "@veyyon/coding-agent/session/agent-session";
 import { TaskTool } from "@veyyon/coding-agent/task";
 import * as discovery from "@veyyon/coding-agent/task/discovery";
+import { runSubagentFollowUpTurn } from "@veyyon/coding-agent/task/executor";
 import { createAgentRunMonitor, PHASE_WATCHDOG_LIMITS_MS } from "@veyyon/coding-agent/task/run-monitor";
 import type { AgentDefinition, TaskParams } from "@veyyon/coding-agent/task/types";
 import * as gitUtils from "@veyyon/coding-agent/utils/git";
@@ -40,6 +41,22 @@ async function flushAsync(): Promise<void> {
 async function advanceTimersAndFlush(durationMs: number): Promise<void> {
 	vi.advanceTimersByTime(durationMs);
 	await flushAsync();
+}
+
+function enforceCancellationFence(session: AgentSession): void {
+	let fenced = false;
+	const originalPrompt = session.prompt.bind(session);
+	Object.defineProperty(session, "isTurnsFencedForCancellation", {
+		get: () => fenced,
+		configurable: true,
+	});
+	session.fenceTurnsForCancellation = () => {
+		fenced = true;
+	};
+	session.prompt = async (text, options) => {
+		if (fenced) throw new Error("Session cancellation requested.");
+		return await originalPrompt(text, options);
+	};
 }
 
 describe("stall-aborted predecessor checkpoint acknowledgement (Refs #1329)", () => {
@@ -84,15 +101,14 @@ describe("stall-aborted predecessor checkpoint acknowledgement (Refs #1329)", ()
 		const { auth, task } = await createTaskHarness(dir);
 		const createStarted = Promise.withResolvers<void>();
 		const createGate = Promise.withResolvers<void>();
-		const lateSession = createMockSession(() => {});
-		const disposeSpy = vi.spyOn(lateSession, "dispose");
+		const lateHandle = createMockSessionHandle(() => {});
 		const successorPrompts: string[] = [];
 
 		vi.spyOn(sdk, "createAgentSession").mockImplementation(async options => {
 			if (options?.agentId === "Original") {
 				createStarted.resolve();
 				await createGate.promise;
-				return createSessionResult(lateSession);
+				return createSessionResult(lateHandle.session);
 			}
 			return createSessionResult(
 				createMockSession(({ text, emit }) => {
@@ -137,7 +153,8 @@ describe("stall-aborted predecessor checkpoint acknowledgement (Refs #1329)", ()
 
 			createGate.resolve();
 			await flushAsync();
-			expect(disposeSpy).toHaveBeenCalledTimes(1);
+			expect(lateHandle.disposeCalls()).toBe(1);
+			expect(lateHandle.prompts).toHaveLength(0);
 		} finally {
 			createGate.resolve();
 			auth.close();
@@ -154,11 +171,15 @@ describe("stall-aborted predecessor checkpoint acknowledgement (Refs #1329)", ()
 			softRequestBudgetNotice: false,
 			maxRuntimeMs: 0,
 		});
-		const abort = vi.fn(async () => {});
-		const session = {
-			isStreaming: false,
-			abort,
-		} as unknown as AgentSession;
+		let abortCount = 0;
+		const sessionState = {
+			isStreaming: true,
+			abort: async () => {
+				abortCount += 1;
+				sessionState.isStreaming = false;
+			},
+		};
+		const session = sessionState as unknown as AgentSession;
 
 		try {
 			expect(monitor.hadActiveSession()).toBe(false);
@@ -168,8 +189,9 @@ describe("stall-aborted predecessor checkpoint acknowledgement (Refs #1329)", ()
 
 			monitor.setActiveSession(session);
 			expect(monitor.hadActiveSession()).toBe(true);
-			expect(abort).toHaveBeenCalledTimes(1);
 			await monitor.waitForActiveSessionAbort();
+			expect(abortCount).toBe(1);
+			expect(sessionState.isStreaming).toBe(false);
 			expect(monitor.abortCleanupSettled()).toBe(true);
 		} finally {
 			monitor.finish();
@@ -188,7 +210,7 @@ describe("stall-aborted predecessor checkpoint acknowledgement (Refs #1329)", ()
 		});
 		const session = {
 			isStreaming: true,
-			abort: vi.fn(async () => {}),
+			abort: async () => {},
 		} as unknown as AgentSession;
 
 		try {
@@ -218,7 +240,7 @@ describe("stall-aborted predecessor checkpoint acknowledgement (Refs #1329)", ()
 			},
 			{ hangUntilAbort: true },
 		);
-		const fenceSpy = vi.spyOn(handle.session, "fenceTurnsForCancellation");
+		enforceCancellationFence(handle.session);
 
 		vi.spyOn(sdk, "createAgentSession").mockImplementation(async options => {
 			if (options?.agentId === "Original") {
@@ -252,7 +274,9 @@ describe("stall-aborted predecessor checkpoint acknowledgement (Refs #1329)", ()
 			const predecessorSingle = stalledResult.details?.results[0];
 			expect(handle.prompts.length).toBeGreaterThanOrEqual(2);
 			expect(handle.prompts[1]?.text).toContain("Continue the same assignment from your existing session state.");
-			expect(fenceSpy).toHaveBeenCalledTimes(1);
+			expect(handle.session.isTurnsFencedForCancellation).toBe(true);
+			await expect(handle.session.prompt("late turn")).rejects.toThrow("Session cancellation requested.");
+			expect(handle.disposeCalls()).toBe(1);
 			expect(predecessorSingle?.aborted).toBe(true);
 			expect(predecessorSingle?.cancellationAcknowledged).toBe(true);
 			const predecessorId = predecessorSingle!.id;
@@ -334,6 +358,61 @@ describe("stall-aborted predecessor checkpoint acknowledgement (Refs #1329)", ()
 			expect(successorStarted).toBe(false);
 		} finally {
 			abortPending.resolve();
+			auth.close();
+		}
+	});
+
+	it("does not fence a session after a normal successful yield so follow-up turns succeed", async () => {
+		using dir = TempDir.createSync("yield-followup-unfenced-");
+		const { auth, task } = await createTaskHarness(dir);
+		const handle = createMockSessionHandle(({ promptIndex, emit }) => {
+			if (promptIndex === 1) {
+				emit(yieldSuccessEvent({ phase: "initial" }, "tool-yield-1"));
+				return;
+			}
+			emit(yieldSuccessEvent({ phase: "follow-up" }, "tool-yield-2"));
+		});
+		enforceCancellationFence(handle.session);
+
+		vi.spyOn(sdk, "createAgentSession").mockImplementation(async (options = {}) => {
+			const id = options.agentId ?? "Worker";
+			const sessionFile = options.sessionManager?.getSessionFile() ?? null;
+			const registry = AgentRegistry.global();
+			if (!registry.get(id)) {
+				registry.register({ id, displayName: id, kind: "sub", session: null, sessionFile, status: "running" });
+			}
+			registry.attachSession(id, handle.session, sessionFile);
+			return createSessionResult(handle.session);
+		});
+
+		try {
+			const initialResult = await task.execute("Worker", {
+				agent: "task",
+				name: "Worker",
+				task: assignment,
+			} as TaskParams);
+			const initialSingle = initialResult.details?.results[0];
+			expect(initialSingle?.exitCode).toBe(0);
+			expect(initialSingle?.aborted).toBe(false);
+			expect(initialSingle?.terminalOutcome).toBe("completed");
+			expect(handle.session.isTurnsFencedForCancellation).toBe(false);
+			expect(handle.disposeCalls()).toBe(0);
+			expect(AgentRegistry.global().get(initialSingle!.id)?.status).toBe("idle");
+
+			const followUpResult = await runSubagentFollowUpTurn({
+				id: initialSingle!.id,
+				agent: definition,
+				message: "Follow-up assignment.",
+			});
+			expect(followUpResult.exitCode).toBe(0);
+			expect(followUpResult.aborted).toBe(false);
+			expect(followUpResult.terminalOutcome).toBe("completed");
+			expect(followUpResult.error).toBeUndefined();
+			expect(followUpResult.output).toContain("follow-up");
+			expect(handle.prompts).toHaveLength(2);
+			expect(handle.prompts[1]?.text).toBe("Follow-up assignment.");
+			expect(handle.session.isTurnsFencedForCancellation).toBe(false);
+		} finally {
 			auth.close();
 		}
 	});
