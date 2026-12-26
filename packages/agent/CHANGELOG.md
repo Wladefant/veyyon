@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Compaction summaries, handoffs, and branch summaries now reject partial text when the model reaches its output limit ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Parallel tool calls with duplicate or blank IDs now keep distinct IDs across assistant messages, execution events, and results ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Long `--max-time` deadlines now wait for the full duration even when it exceeds the 32-bit timer limit ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Split-turn prefix summaries now include extra context supplied by `session.compacting` hooks ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).

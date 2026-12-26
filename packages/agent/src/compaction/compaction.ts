@@ -1069,6 +1069,10 @@ function measureSpan(
 
 /** The text of a completed summarization response, refused when it is unusable. */
 function usableSummaryText(response: AssistantMessage, what: string): string {
+	if (response.stopReason === "length") {
+		throw new Error(`${what} failed: model output ended incomplete (stopReason: length)`);
+	}
+
 	const textContent = response.content
 		.filter((c): c is { type: "text"; text: string } => c.type === "text")
 		.map(c => c.text)
@@ -1744,6 +1748,9 @@ export async function generateHandoffFromContext(
 	throwIfCompactionCancelled(response);
 	if (response.stopReason === "error") {
 		throw createSummarizationError("Handoff generation failed", response);
+	}
+	if (response.stopReason === "length") {
+		throw new Error("Handoff generation failed: model output ended incomplete (stopReason: length)");
 	}
 
 	const document = response.content
