@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Generated OSC 99 notification IDs use a random prefix per process so concurrent sessions can count independently (Refs #107).
+
 ## [1.8.0] - 2026-11-05
 
 ### Added
