@@ -496,6 +496,7 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 					const report = this.#pasteChunks.splice(pending.start).join("") + probe.slice(pos, next);
 					this.#pasteBytes = pending.offset;
 					this.#emitDataSequence(report);
+					if (!this.#pasteMode) return;
 					pos = next;
 				}
 				continue;
@@ -526,6 +527,7 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 				if (end === -1) break;
 				if (end > pos) {
 					this.#emitDataSequence(probe.slice(pos, end));
+					if (!this.#pasteMode) return;
 					pos = end;
 					continue;
 				}

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { StdinBuffer } from "@veyyon/tui/stdin-buffer";
 import { PASTE_END, PASTE_START } from "@veyyon/utils/bracketed-paste";
 
@@ -17,8 +18,8 @@ const reports = [
 	"\x1b_Gi=1;OK\x1b\\",
 ];
 
-function capture() {
-	const input = new StdinBuffer();
+function capture(pasteTimeout?: number) {
+	const input = new StdinBuffer({ pasteTimeout });
 	const events: string[] = [];
 	input.on("data", data => events.push(data));
 	input.on("paste", text => events.push(`paste:${text}`));
@@ -53,3 +54,24 @@ test("literal escapes and unfinished reports cannot hide the paste boundary", ()
 	for (const char of `${PASTE_START + text + PASTE_END}z`) input.process(char);
 	expect(events).toEqual([`paste:${text}`, "z"]);
 });
+
+test("destroy during a CSI report prevents a delayed watchdog paste", async () => {
+	const { input, events } = capture(20);
+	input.on("data", () => input.destroy());
+	input.process(`${PASTE_START}before\x1b[Iafter`);
+	await delay(40);
+	expect(events).toEqual(["\x1b[I"]);
+});
+
+for (const [kind, report, action] of [
+	["CSI", "\x1b[I", "destroy"],
+	["OSC", "\x1b]11;rgb:0/0/0\x07", "destroy"],
+	["OSC", "\x1b]11;rgb:0/0/0\x07", "clear"],
+] as const) {
+	test(`${action} during a ${kind} report discards the paste terminator and trailing key`, () => {
+		const { input, events } = capture();
+		input.on("data", () => input[action]());
+		input.process(`${PASTE_START}before${report}after${PASTE_END}z`);
+		expect(events).toEqual([report]);
+	});
+}
