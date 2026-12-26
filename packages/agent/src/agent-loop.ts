@@ -756,6 +756,16 @@ function resolveAsides(entries: AsideMessage[] | undefined): AgentMessage[] {
 
 type ToolCallContent = Extract<AssistantMessage["content"][number], { type: "toolCall" }>;
 
+function findTool(tools: AgentContext["tools"], name: string): AnyAgentTool | undefined {
+	// An exact match takes precedence over another tool's wire alias.
+	return tools?.find(tool => tool.name === name) ?? tools?.find(tool => tool.customWireName === name);
+}
+
+function canonicalToolCall(call: ToolCallContent, tool: AnyAgentTool | undefined): ToolCallContent {
+	// Keep the provider's original block intact for assistant message replay.
+	return tool && tool.name !== call.name ? { ...call, name: tool.name } : call;
+}
+
 /**
  * The turn's tool calls that no one has run. A Cursor exec-channel synthesized `toolCall` block
  * carries `kCursorExecResolved` because the exec channel already dispatched the tool through the
@@ -1138,9 +1148,11 @@ async function settleFailedTurn(
 		stopReason === "aborted" ? "aborted" : "stream_error",
 		message,
 		run.execChannelResults,
+		run.context.tools,
 	);
 	const toolResults: ToolResultMessage[] = [];
-	for (const toolCall of toolCalls) {
+	for (const call of toolCalls) {
+		const toolCall = canonicalToolCall(call, findTool(run.context.tools, call.name));
 		const errorMessage = toolCallAbortMessages?.[toolCall.id] ?? message.errorMessage;
 		const result = createAbortedToolResult(
 			toolCall,
@@ -1242,7 +1254,8 @@ async function dispatchTurnToolCalls(
 	const skipReason = deadlinePassed ? "aborted" : message.stopReason === "length" ? "length" : "skipped";
 	const skipErrMsg = deadlinePassed ? "Deadline exceeded" : undefined;
 	const status = deadlinePassed ? "aborted" : "skipped";
-	for (const toolCall of toolCalls) {
+	for (const call of toolCalls) {
+		const toolCall = canonicalToolCall(call, findTool(run.context.tools, call.name));
 		appendToolResult(run, toolResults, createAbortedToolResult(toolCall, run.stream, skipReason, skipErrMsg));
 		recordSkippedTool(run.telemetry, { toolCallId: toolCall.id, toolName: toolCall.name, status });
 	}
@@ -1316,7 +1329,8 @@ function escalateSoftRequirement(
 			`Soft tool requirement '${requiredTool}' was not satisfied after ${MAX_SOFT_TOOL_ESCALATIONS} forced turns; aborting to avoid an unbounded force loop.`,
 		);
 	}
-	for (const toolCall of toolCalls) {
+	for (const call of toolCalls) {
+		const toolCall = canonicalToolCall(call, findTool(run.context.tools, call.name));
 		const result = createAbortedToolResult(
 			toolCall,
 			run.stream,
@@ -2498,7 +2512,6 @@ class ToolBatch {
 		// invoke `executeToolCalls`, but skip them here too so the guarantee lives with the code that would re-run
 		// the tool.
 		const toolCalls = unansweredToolCalls(assistantMessage, run.context.messages);
-		this.#toolCallInfos = toolCalls.map(call => ({ id: call.id, name: call.name }));
 		this.#batchId = `${assistantMessage.timestamp ?? Date.now()}_${toolCalls[0]?.id ?? "batch"}`;
 		// Interruptible tools observe steering + external + IRC aborts; every other tool only sees steering +
 		// external, so an IRC-only interrupt never kills a partially side-effecting foreground tool (e.g. `bash`)
@@ -2509,14 +2522,10 @@ class ToolBatch {
 		const interruptibleSignal = AbortSignal.any(run.signal ? [run.signal, steering, irc] : [steering, irc]);
 		// Stamped once, before scheduling.
 		this.#dispatchedAt = this.#instrumentation === "off" ? 0 : Date.now();
-		this.#records = toolCalls.map((toolCall, batchIndex) => {
+		this.#records = toolCalls.map((call, batchIndex) => {
+			const tool = findTool(this.#tools, call.name);
+			const toolCall = canonicalToolCall(call, tool);
 			const args = toolCall.arguments as Record<string, unknown>;
-			// Tools emitted via OpenAI's custom-tool path (e.g. `apply_patch` on GPT-5) come back under their
-			// wire-level name, which may differ from the harness-internal `name`. Match on either, preferring `name`
-			// for determinism if both somehow collide.
-			const tool =
-				this.#tools?.find(t => t.name === toolCall.name) ??
-				this.#tools?.find(t => t.customWireName !== undefined && t.customWireName === toolCall.name);
 			const interruptible = resolveInterruptible(tool, args);
 			return {
 				toolCall,
@@ -2535,6 +2544,7 @@ class ToolBatch {
 				toolResultMessage: undefined,
 			};
 		});
+		this.#toolCallInfos = this.#records.map(({ toolCall }) => ({ id: toolCall.id, name: toolCall.name }));
 	}
 
 	/**
@@ -3118,8 +3128,9 @@ function buildAbortedTurnLedger(
 	cause: ToolBatchLedgerCause,
 	message: AssistantMessage,
 	execChannelResults: ReadonlyMap<string, boolean>,
+	tools: AgentContext["tools"],
 ): ToolBatchLedger | undefined {
-	const entries = abortedTurnEntries(message, execChannelResults);
+	const entries = abortedTurnEntries(message, execChannelResults, tools);
 	if (entries.length === 0 || transcriptStatesEveryCall(entries)) return undefined;
 	return buildToolBatchLedger(cause, entries);
 }
@@ -3128,25 +3139,27 @@ function buildAbortedTurnLedger(
 function abortedTurnEntries(
 	message: AssistantMessage,
 	execChannelResults: ReadonlyMap<string, boolean>,
+	tools: AgentContext["tools"],
 ): ToolBatchCallEntry[] {
 	const entries: ToolBatchCallEntry[] = [];
 	for (const block of message.content) {
 		if (block.type !== "toolCall") continue;
+		const toolName = findTool(tools, block.name)?.name ?? block.name;
 		if ((block as CursorExecResolvedCarrier)[kCursorExecResolved] !== true) {
-			entries.push({ toolCallId: block.id, toolName: block.name, outcome: "dropped" });
+			entries.push({ toolCallId: block.id, toolName, outcome: "dropped" });
 			continue;
 		}
 		const isError = execChannelResults.get(block.id);
 		entries.push({
 			toolCallId: block.id,
-			toolName: block.name,
+			toolName,
 			outcome: isError === undefined ? "interrupted" : isError ? "failed" : "ok",
 		});
 	}
 	for (const incomplete of message.incompleteToolCalls ?? []) {
 		entries.push({
 			toolCallId: incomplete.id,
-			toolName: incomplete.name,
+			toolName: findTool(tools, incomplete.name)?.name ?? incomplete.name,
 			outcome: "dropped",
 			argumentsIncomplete: true,
 		});
