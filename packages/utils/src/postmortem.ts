@@ -10,6 +10,7 @@
 // first-frame path (`@veyyon/tui/terminal` registers its terminal restore through it). `require`
 // is the deferred form that stays synchronous inside a signal handler, and the specifier is
 // literal, so the bundler still resolves it into the compiled binary.
+import { writeSync } from "node:fs";
 import type * as inspectorModule from "node:inspector";
 import { isMainThread } from "node:worker_threads";
 // Import submodules directly, not the "." barrel: the barrel re-exports env.ts,
@@ -431,6 +432,49 @@ function formatFatalError(label: string, err: Error): string {
 	return `\n[${label}] ${name}: ${message}${formattedStack}\n`;
 }
 
+type RecoveryHintProvider = () => string | undefined | null;
+const recoveryHints = new Map<string, RecoveryHintProvider>();
+
+/** Register a hint evaluated against the session state left by signal cleanup. */
+export function registerRecoveryHint(id: string, provider: RecoveryHintProvider): () => void {
+	const entry = () => provider();
+	recoveryHints.set(id, entry);
+	return () => {
+		if (recoveryHints.get(id) === entry) recoveryHints.delete(id);
+	};
+}
+
+function collectRecoveryHints(providers: Iterable<RecoveryHintProvider>): string[] {
+	const lines = new Set<string>();
+	for (const provider of providers) {
+		try {
+			for (const line of provider()?.split("\n") ?? []) {
+				const hint = line.trim();
+				if (hint) lines.add(hint);
+			}
+		} catch {
+			// A broken provider must not suppress the remaining hints.
+		}
+	}
+	return [...lines];
+}
+
+async function exitAfterSignal(reason: Reason.SIGTERM | Reason.SIGHUP, code: number): Promise<void> {
+	// Cleanup can unregister providers, but only its final state tells us what survived.
+	const providers = [...recoveryHints.values()];
+	await runCleanup(reason);
+	const hints = collectRecoveryHints(providers);
+	if (hints.length) {
+		try {
+			restoreTerminalStderr();
+			writeSync(2, `\n[Stopped by ${reason.toUpperCase()}]\n${hints.join("\n")}\n`);
+		} catch {
+			// A disconnected terminal or broken pipe must not change the signal exit code.
+		}
+	}
+	process.exit(code);
+}
+
 if (isMainThread) {
 	// A syscall alone cannot distinguish child stdin from our own output pipes.
 	for (const stream of [process.stdout, process.stderr]) {
@@ -556,15 +600,13 @@ if (isMainThread) {
 			void runCleanup(Reason.EXIT, false); // fire and forget (exit imminent)
 		})
 		.on("SIGTERM", async () => {
-			await runCleanup(Reason.SIGTERM);
-			process.exit(143); // 128 + SIGTERM (15)
+			await exitAfterSignal(Reason.SIGTERM, 143); // 128 + SIGTERM (15)
 		})
 		.on("SIGHUP", async () => {
 			// On Windows libuv raises this for CTRL_CLOSE_EVENT and then holds the
 			// console's control thread, so the few seconds Windows allows before it
 			// terminates the process are ours to record the exit in.
-			await runCleanup(Reason.SIGHUP);
-			process.exit(129); // 128 + SIGHUP (1)
+			await exitAfterSignal(Reason.SIGHUP, 129); // 128 + SIGHUP (1)
 		});
 	if (process.platform === "win32") {
 		// Ctrl+Break is delivered even while the terminal reads Ctrl+C as input.
