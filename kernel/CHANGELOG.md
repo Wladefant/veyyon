@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Show only the replacement divider when a legacy snapcompact frame rescue rewrote the same span ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Remove all matching sibling `.bak` files when deleting a session and its artifacts ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Reject stale session rewrites with `SessionWriteConflictError` when the journal byte length changes before publication, preserving concurrent durable turns ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Stream branch transcript replay one entry at a time without warming cold compaction or custom-message entries ([Refs #1019](https://github.com/Wladefant/veyyon/issues/1019)).
