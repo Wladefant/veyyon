@@ -10,6 +10,7 @@
 ### Fixed
 
 - Context overflow detection handles messages without token usage when a context window is supplied ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
+- Google billing 429s retain their RPC details so spending caps stop retries on the same account ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - AWS SigV4 sorts query parameters by encoded name and then encoded value before signing ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Account ranking treats a missing secondary usage window as neutral so primary usage counts only once (Refs #107).
 - The OpenAI Chat gateway sends nonempty tool arguments supplied at the end of a call when no argument content was streamed (Refs #107).

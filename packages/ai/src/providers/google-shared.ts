@@ -1132,7 +1132,7 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 					// size a provider promised.
 					const errorBody = await AIError.readProviderErrorBody(response);
 					throw new AIError.GoogleApiError(
-						`Google API error (${response.status}): ${extractGoogleErrorMessage(errorBody)}`,
+						`Google API error (${response.status}): ${extractGoogleErrorMessage(errorBody, response.status)}`,
 						response.status,
 						{ headers: response.headers },
 					);
@@ -1272,11 +1272,21 @@ function paramsToWireBody(params: GenerateContentParameters): Record<string, unk
  * response body, because the per-site caps had drifted to four different
  * numbers and three of them were "none".
  */
-function extractGoogleErrorMessage(body: AIError.ProviderErrorBody): string {
+function extractGoogleErrorMessage(body: AIError.ProviderErrorBody, httpStatus: number): string {
 	if (!body.text) return "Unknown error";
 	try {
-		const parsed = JSON.parse(body.text) as { error?: { message?: string } };
-		if (parsed.error?.message) return AIError.boundProviderErrorDetail(parsed.error.message);
+		const { error } = JSON.parse(body.text) as {
+			error?: { message?: string; status?: string; details?: unknown[] };
+		};
+		if (error?.message) {
+			const { message, status, details } = error;
+			// Google can put the billing reason only in ErrorInfo beside a generic throttle message.
+			if ((httpStatus === 429 || httpStatus === 402) && (status || details)) {
+				const residue = JSON.stringify({ error: { status, details } });
+				return AIError.boundProviderErrorDetail(`${message} ${residue}`);
+			}
+			return AIError.boundProviderErrorDetail(message);
+		}
 	} catch {
 		// Non-JSON body: the bounded read's own detail, which is capped and says when it
 		// stopped early.
