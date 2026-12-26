@@ -2,6 +2,8 @@ import TurndownService from "turndown";
 import { gfm } from "turndown-plugin-gfm";
 import { escapeMarkdownTableCell } from "./markdown-table";
 
+const INTRAWORD_ESCAPED_UNDERSCORES = /(?<=[\p{L}\p{N}])(?:\\_)+(?=[\p{L}\p{N}])/gu;
+
 const inlineContainer =
 	/^(A|ABBR|B|BDI|BDO|CITE|CODE|DEL|EM|I|INS|KBD|MARK|Q|S|SAMP|SMALL|SPAN|STRONG|SUB|SUP|TIME|U|VAR)$/;
 
@@ -13,7 +15,8 @@ type TurndownListParent = {
 
 /**
  * Build a Turndown instance configured for GFM with the fixes veyyon relies on:
- * `~~strikethrough~~`, unescaped heading periods, and single-space list markers.
+ * `~~strikethrough~~`, literal intraword underscores, unescaped heading periods,
+ * and single-space list markers.
  *
  * Shared by the web scrapers (HTML → markdown) and the markit document engine
  * (`src/markit`). The rule set must stay identical across both call sites.
@@ -25,6 +28,10 @@ export function createTurndown(): TurndownService {
 		bulletListMarker: "-",
 	});
 	turndown.use(gfm);
+	// CommonMark never treats underscores as emphasis delimiters between two letters or digits.
+	const defaultEscape = turndown.escape.bind(turndown);
+	turndown.escape = text =>
+		defaultEscape(text).replace(INTRAWORD_ESCAPED_UNDERSCORES, run => run.replaceAll("\\_", "_"));
 	// Turndown preserves blank inline text as flanking whitespace, but treats
 	// <wbr> as visible and restarts whitespace collapsing on the other side.
 	turndown.addRule("wordBreakOpportunity", {
