@@ -945,6 +945,27 @@ function pushEach<T>(out: T[], items: readonly T[]): void {
 	for (let index = 0; index < items.length; index++) out.push(items[index]!);
 }
 
+// When trimming would reproduce the original range exactly, the repeated
+// boundary is the entire edit. Keep it without reporting a repair.
+function trimBoundaryEcho(
+	group: ReplacementGroup,
+	inserts: AppliedEdit[],
+	deletes: AppliedEdit[],
+	fileLines: readonly string[],
+	leading: number,
+	trailing: number,
+	warning: string,
+): EditsSlot {
+	const length = group.endLine - group.startLine + 1;
+	if (
+		group.payload.length - leading - trailing === length &&
+		linesMatch(group.payload, leading, fileLines, group.startLine - 1, length)
+	) {
+		return { kind: "edits", edits: inserts.concat(deletes) };
+	}
+	return { kind: "edits", edits: inserts.slice(leading, inserts.length - trailing).concat(deletes), warning };
+}
+
 /** The pass-1 slot of one replacement group: a boundary-echo or duplicate prefix/suffix repair, or a pass-2 candidate. */
 function repairLocalGroup(
 	group: ReplacementGroup,
@@ -956,11 +977,15 @@ function repairLocalGroup(
 
 	const boundaryEcho = findBoundaryEcho(group, fileLines);
 	if (boundaryEcho) {
-		return {
-			kind: "edits",
-			edits: inserts.slice(boundaryEcho.leading, inserts.length - boundaryEcho.trailing).concat(deletes),
-			warning: describeBoundaryEchoRepair(group, boundaryEcho),
-		};
+		return trimBoundaryEcho(
+			group,
+			inserts,
+			deletes,
+			fileLines,
+			boundaryEcho.leading,
+			boundaryEcho.trailing,
+			describeBoundaryEchoRepair(group, boundaryEcho),
+		);
 	}
 
 	const delta = balanceDelta(
@@ -973,25 +998,33 @@ function repairLocalGroup(
 
 	const dupSuffix = findDuplicateSuffix(group, fileLines, delta);
 	if (dupSuffix > 0) {
-		return {
-			kind: "edits",
-			edits: inserts.slice(0, inserts.length - dupSuffix).concat(deletes),
-			warning: describeBoundaryRepair(
+		return trimBoundaryEcho(
+			group,
+			inserts,
+			deletes,
+			fileLines,
+			0,
+			dupSuffix,
+			describeBoundaryRepair(
 				group,
 				`dropped ${dupSuffix} duplicated trailing payload line(s) already present below the range`,
 			),
-		};
+		);
 	}
 	const dupPrefix = findDuplicatePrefix(group, fileLines, delta);
 	if (dupPrefix > 0) {
-		return {
-			kind: "edits",
-			edits: inserts.slice(dupPrefix).concat(deletes),
-			warning: describeBoundaryRepair(
+		return trimBoundaryEcho(
+			group,
+			inserts,
+			deletes,
+			fileLines,
+			dupPrefix,
+			0,
+			describeBoundaryRepair(
 				group,
 				`dropped ${dupPrefix} duplicated leading payload line(s) already present above the range`,
 			),
-		};
+		);
 	}
 	return { kind: "candidate", group, inserts, deletes, delta };
 }
@@ -1013,13 +1046,15 @@ function repairOneSidedEcho(
 	if (group.payload.length < group.deleteIndices.length + oneSided.count) {
 		throw new Error(ambiguousBoundaryEchoMessage(group.startLine, group.endLine, oneSided.side, oneSided.count));
 	}
-	const trimmed =
-		oneSided.side === "leading" ? inserts.slice(oneSided.count) : inserts.slice(0, inserts.length - oneSided.count);
-	return {
-		kind: "edits",
-		edits: trimmed.concat(deletes),
-		warning: describeOneSidedEchoRepair(group, oneSided.side, oneSided.count),
-	};
+	return trimBoundaryEcho(
+		group,
+		inserts,
+		deletes,
+		fileLines,
+		oneSided.side === "leading" ? oneSided.count : 0,
+		oneSided.side === "trailing" ? oneSided.count : 0,
+		describeOneSidedEchoRepair(group, oneSided.side, oneSided.count),
+	);
 }
 
 /** The lines the pass-1 slots delete and the text they insert, by anchor line. */
