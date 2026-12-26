@@ -1,6 +1,6 @@
 import { gunzipSync } from "node:zlib";
 import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
-import { errorMessage, trimTrailingSlashes } from "@veyyon/utils";
+import { errorMessage, logger, trimTrailingSlashes } from "@veyyon/utils";
 import { DEVIN_CASCADE_ENDPOINT } from "../provider-endpoints";
 import type { FetchImpl, ModelSpec } from "../types";
 import { discoveryFetch } from "../utils";
@@ -64,6 +64,9 @@ const DEVIN_SUPPORTED_MODEL_DISPLAYS = [3, 8];
  * discovery would authenticate while the requests that follow would not, or the reverse.
  */
 export const DEVIN_SESSION_TOKEN_PREFIX = "devin-session-token$";
+
+// Devin advertises image support for these text-only lanes.
+const DEVIN_IMAGE_BLIND_UIDS = new Set(["swe-1-6", "swe-1-6-fast"]);
 
 /** Best-effort match for labels whose wording implies a thinking / reasoning-effort variant. */
 const REASONING_LABEL_PATTERN = /think|thinking|minimal|high|medium|low|xhigh|max|reasoning/i;
@@ -153,6 +156,12 @@ export async function fetchDevinModels(
 
 		const models = normalizeDevinModels(decoded.clientModelConfigs, options.baseUrl);
 		if (models.length === 0) {
+			if (decoded.clientModelConfigs.length === 0) {
+				logger.warn("Devin returned an empty native catalog", {
+					provider: "devin",
+					operation: "GetCliModelConfigs",
+				});
+			}
 			options.onFailure?.({ stage: "payload", url: requestUrl, detail: "Devin returned no usable models" });
 			return null;
 		}
@@ -224,7 +233,9 @@ function normalizeDevinModels(
 		if (!id) {
 			continue;
 		}
-		const input: ("text" | "image")[] = config.supportsImages ? ["text", "image"] : ["text"];
+		const supportsImages =
+			(config.modelInfo?.modelFeatures?.supportsImages ?? config.supportsImages) && !DEVIN_IMAGE_BLIND_UIDS.has(id);
+		const input: ("text" | "image")[] = supportsImages ? ["text", "image"] : ["text"];
 		// One reported number has to serve as the context window; when it is absent the catalog's own
 		// entry for the proxied model answers, and only an unknown model falls to the gateway
 		// assumption. A gateway-only `grok-4.5` row is a 500k model, not a 200k Claude-class one.
