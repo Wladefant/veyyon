@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- Image inspection rejects JPEGs truncated before the end-of-image marker, even when an embedded thumbnail is complete ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Claude plugin MCP servers use the default timeout for nonnumeric, nonfinite or sub-1000 ms values, and MCP discovery logs warnings ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - `web_search` names failed providers and their reasons when a later provider returns results ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi bdfbdb0afa27).
 - Hashline snapshot lookups and tag recovery recognize equivalent Windows drive and UNC paths with or without verbatim prefixes ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
