@@ -474,12 +474,13 @@ export class EpisodicGraph {
 		};
 		const otherTokens = contentTokenSet(this.#memoryContent(otherId));
 		const lexicalScore = Math.round(jaccardIndex(sourceTokens, otherTokens) * 1000) / 1000;
+		const entityScore = this.#entityOverlapScore(memoryId, otherId);
+		if (lexicalScore === 0 && entityScore === 0) return edges;
 		const lexicalLink = lexicalScore >= minLinkScore;
 		if (lexicalLink) {
 			link("related_to", lexicalScore);
 			link("ctx", lexicalScore);
 		}
-		const entityScore = this.#entityOverlapScore(memoryId, otherId);
 		if (entityScore > 0) link("references", entityScore);
 		const contextualScore = Math.max(lexicalScore, entityScore, this.#temporalContextScore(memoryId, otherId));
 		if (!lexicalLink && contextualScore >= minLinkScore) link("ctx", contextualScore);

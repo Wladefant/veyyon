@@ -6,6 +6,7 @@
 
 ### Fixed
 
+- The episodic graph no longer links unrelated memories solely because they share a time scope. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))
 - Beam consolidation fact extraction no longer stores plain two-part decimals (such as `3.14`, `0.95`, or `12.50`) or dotted-run fragments (such as IP addresses) as `version` facts; `v`-prefixed, three-part semver, prerelease/build-suffixed, `@`-cued, runtime-cued, and keyword-cued (including opening prose/Markdown delimiters such as `(`, `` ` ``, and `**`) version mentions are preserved. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))
 
 ## [1.6.0] - 2026-10-28
