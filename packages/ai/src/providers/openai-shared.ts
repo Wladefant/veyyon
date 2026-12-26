@@ -62,6 +62,7 @@ import {
 	sanitizeOpenAIResponsesAssistantHistoryItemsForReplay,
 	sanitizeOpenAIResponsesHistoryItemsForReplay,
 } from "../utils";
+import { demotedThinkingText } from "../utils/block-symbols";
 import type { AssistantMessageEventStream } from "../utils/event-stream";
 import { escapeHarmonyControlTokens, isHarmonyDialectModel } from "../utils/harmony-leak";
 import type { CapturedHttpErrorResponse } from "../utils/http-inspector";
@@ -2330,6 +2331,14 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 				break;
 			}
 			case "text": {
+				// Restore demoted reasoning only when it will replace a synthetic item.
+				if (requiresReasoningItem && !hasReplayableReasoningItem) {
+					const thinking = demotedThinkingText(block);
+					if (thinking?.trim()) {
+						carriedReasoningTexts.push(thinking);
+						break;
+					}
+				}
 				const parsedSignature = parseTextSignature(block.textSignature);
 				let msgId = parsedSignature?.id;
 				if (msgId) {
@@ -2358,7 +2367,7 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 		}
 	}
 
-	if (requiresReasoningItem && !reasoningItemEmitted && outputItems.length > 0) {
+	if (requiresReasoningItem && !reasoningItemEmitted && (outputItems.length > 0 || carriedReasoningTexts.length > 0)) {
 		const carriedReasoningText = carriedReasoningTexts.join("\n");
 		const reasoningText =
 			carriedReasoningText.length > 0 ? carriedReasoningText : SYNTHETIC_REASONING_REPLAY_PLACEHOLDER;

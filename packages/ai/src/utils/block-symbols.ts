@@ -29,7 +29,7 @@ export const kCursorExecResolved = Symbol("provider.block.cursorExecResolved");
 export type CursorExecResolvedCarrier = object & { [kCursorExecResolved]?: true };
 
 /**
- * Marks a text block synthesized by cross-model thinking demotion in
+ * Stores the original thinking before dialect wrapping during cross-model demotion in
  * `transformMessages`. Converters that flatten adjacent text blocks into one
  * string (openai-completions) insert a paragraph separator after marked
  * blocks; unmarked adjacent blocks keep their original byte sequence.
@@ -39,9 +39,14 @@ export type CursorExecResolvedCarrier = object & { [kCursorExecResolved]?: true 
 export const kDemotedThinking = Symbol("provider.block.demotedThinking");
 
 /** Carries the demoted-thinking marker without exposing a string-keyed property. */
-export type DemotedThinkingCarrier = object & { [kDemotedThinking]?: boolean };
+export type DemotedThinkingCarrier = object & { [kDemotedThinking]?: string };
+
+/** Read the unwrapped reasoning without parsing visible assistant text. */
+export function demotedThinkingText(block: DemotedThinkingCarrier): string | undefined {
+	return block[kDemotedThinking];
+}
 
 /** True for text blocks synthesized by cross-model thinking demotion. */
 export function isDemotedThinking(block: DemotedThinkingCarrier | null | undefined): boolean {
-	return block?.[kDemotedThinking] === true;
+	return block?.[kDemotedThinking] !== undefined;
 }

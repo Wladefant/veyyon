@@ -864,7 +864,7 @@ function replayForeignThinking<TApi extends Api>(
 	const demoted: TextContent & DemotedThinkingCarrier = {
 		type: "text",
 		text: renderDemotedThinking(replay.model.id, sanitized.thinking),
-		[kDemotedThinking]: true,
+		[kDemotedThinking]: sanitized.thinking,
 	};
 	return demoted;
 }
@@ -1029,11 +1029,7 @@ class ToolResultPairing {
 	#pendingAbortedTimestamp: number | undefined;
 	#pendingAbortedStartIndex = -1;
 
-	constructor(
-		messages: readonly Message[],
-		model: ToolResultPairingModel,
-		preserveNativeCodexHistory: boolean,
-	) {
+	constructor(messages: readonly Message[], model: ToolResultPairingModel, preserveNativeCodexHistory: boolean) {
 		this.#model = model;
 		this.#preserveNativeCodexHistory = preserveNativeCodexHistory;
 		for (let index = 0; index < messages.length; index++) {
