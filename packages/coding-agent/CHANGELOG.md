@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- Preserve distinct terminal errors that occur in the same millisecond ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Reject CLI model pins to disabled providers and prefer enabled providers for shared model IDs ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Preserve assistant stops containing only signed or redacted thinking in session history ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Image inspection rejects JPEGs truncated before the end-of-image marker, even when an embedded thumbnail is complete ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
