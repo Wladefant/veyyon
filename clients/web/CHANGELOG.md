@@ -6,6 +6,7 @@
 
 ### Fixed
 
+- The web guest keeps live entries after snapshot history without duplicates, clears finished streams immediately, and ignores stale entries during rejoin ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Transcript Markdown renders unsafe or malformed links as text, including schemes disguised with control characters ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - The web guest reuses rendered Markdown for completed paragraphs while the last block streams ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - The web guest keeps its previous session and rejoins immediately when a reconnect welcome fails, backing off on repeated failures ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
