@@ -11,6 +11,7 @@
 
 - Retry empty dynamic model discovery after five minutes instead of waiting for the full cache lifetime ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Clamp Anthropic adaptive `minimal` effort to `low` for custom providers ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
+- Set the Devin runtime temperature floor to `0.0001` and honor higher model overrides ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Stop persisting an empty model cache row when a dynamic fetch fails with no prior cache so the next launch retries immediately, while preserving non-empty cached catalogs and retry backoff for existing cache rows ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Scope the OpenRouter model cache namespace by normalized base URL and a non-reversible SHA-256 API key hash (distinct from keyless) so a keyless or wider-key roster cannot serve workspace-guardrailed models to a restricted key ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Bump the offline Codex client version floor to `0.180.0` and add a runtime `@openai/codex` version resolver so `/codex/models` discovery surfaces GPT-6.3 Astra (`gpt-6.3-astra`) and future SKUs without waiting for a release ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).

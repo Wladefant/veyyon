@@ -670,7 +670,9 @@ For `anthropic-messages` models the runtime uses a separate `AnthropicCompat` sh
 - `requiresThinkingEnabled`: send `thinking.type: "enabled"` whenever the model reasons.
 - `escapeBuiltinToolNames`: prefix client tools named like Anthropic built-in tools (`web_search`, `code_execution`) so a gateway does not run them as server tools.
 
-`devin-agent` and `cursor-agent` models accept one key, `trustExplicitThinkingOnly`: take the thinking surface only from explicit `thinking` metadata and never derive an effort ladder from the model id.
+`devin-agent` and `cursor-agent` models accept `trustExplicitThinkingOnly`: take the thinking surface only from explicit `thinking` metadata and never derive an effort ladder from the model id.
+
+`devin-agent` also accepts `temperatureFloor`. It sets the minimum for an explicitly supplied temperature. The default and lowest allowed floor is `0.0001`. Omitting the temperature sends `0.4`.
 
 ### Strict tool schemas (`disableStrictTools`)
 

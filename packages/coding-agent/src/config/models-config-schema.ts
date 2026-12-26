@@ -150,6 +150,8 @@ function buildModelsConfigSchemas() {
 		"escapeBuiltinToolNames?": "boolean",
 		// devin-agent and cursor-agent compat flag
 		"trustExplicitThinkingOnly?": "boolean",
+		// devin-agent sampling floor
+		"temperatureFloor?": "number >= 0",
 		// google compat flag
 		"base64SkipThoughtSignature?": "boolean",
 	} as const;

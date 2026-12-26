@@ -6,6 +6,7 @@
 
 ### Added
 
+- Add the optional Devin `temperatureFloor` compatibility setting for explicit sampling temperatures ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Add optional `encryptedReasoningFloor` flag on `OpenAIResponsesHistoryPayload` so recovered turns record the point before which stale encrypted reasoning blobs are omitted on later requests ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Add `GoogleCompat` and `ResolvedGoogleCompat` with opt-in `base64SkipThoughtSignature` for `google-generative-ai`, `google-gemini-cli`, and `google-vertex` models ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 8a4a370cfc80).
 

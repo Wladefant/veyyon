@@ -37,7 +37,7 @@ import { createEnrichedRegistrySnapshotStore } from "../src/registry-snapshot";
 import type { Api, Model } from "../src/types";
 
 /** Pinned so an unrecorded format change cannot silently reuse old snapshots. */
-const FORMAT_VERSION_PREFIX = "v5:";
+const FORMAT_VERSION_PREFIX = "v6:";
 
 function writeEnrichedRegistrySnapshot(
 	registry: Map<string, Map<string, Model<Api>>>,
@@ -100,7 +100,9 @@ describe("the enriched catalog snapshot is exact or ignored", () => {
 
 	it("rejects the previous resolved format even when catalog bytes are unchanged", () => {
 		const current = enrichedRegistryFingerprint();
-		writeEnrichedRegistrySnapshot(liveRegistry(), current.replace(/^v5:/, "v4:"), dbPath);
+		const previous = current.replace(/^v6:/, "v5:");
+		expect(previous).not.toBe(current);
+		writeEnrichedRegistrySnapshot(liveRegistry(), previous, dbPath);
 		expect(readEnrichedRegistrySnapshot(current, dbPath)).toBeNull();
 	});
 

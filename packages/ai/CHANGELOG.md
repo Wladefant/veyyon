@@ -21,6 +21,7 @@
 - Validate custom Alibaba Coding Plan endpoints by listing models so proxies can offer a different model selection ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Calculate Ollama usage costs from the model's rates and final token counts, keeping zero-priced local models free ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi e61049c53b4e).
 - Retry with a supported reasoning effort when OpenAI-compatible providers reject camelCase `reasoningEffort` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 695833ae6851).
+- Raise explicit zero temperatures in both Devin sampling fields so Cascade accepts deterministic requests ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Keep Kimi requests working with a stable per-process device ID when the ID cannot be read or saved ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 3fdd85ab6c6b).
 - Keep the user prompt as Cursor's active `userMessageAction` when a context hook appends trailing `developer` messages, moving the trailing developer context into prior history instead of displacing the prompt ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi d47018947a77).
 - Keep signature-only `thought: true` parts as signed thinking blocks on Gemini CLI and Cloud Code Assist routes so they neither attach to preceding text blocks nor drop when no block is open, and replay them as thought parts ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi d0b09e88ae9a).
