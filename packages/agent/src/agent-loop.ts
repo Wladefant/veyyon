@@ -2687,7 +2687,7 @@ class ToolBatch {
 	}
 
 	async #runTool(record: ToolCallRecord): Promise<void> {
-		if (this.#interruptSource !== undefined) {
+		if (this.#interruptSource !== undefined && (record.interruptible || this.#interruptSource !== "irc")) {
 			// No span and no collector orphan record here: `answerUnresolved` is the single path that handles "no
 			// result message was produced", once per record, so any work done here would double-count.
 			record.skipped = true;
