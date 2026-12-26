@@ -21,13 +21,12 @@ import {
 	type StreamMarkupHealingEvent,
 } from "../utils/stream-markup-healing";
 import type { ChatCompletionChunk } from "./openai-chat-wire";
-import type { OpenAICompatPolicy } from "./openai-shared";
 import {
 	type GeminiMessageThoughtSignature,
 	getGeminiMessageThoughtSignature,
 	mergeStoredGeminiSignature,
-	type StoredGeminiSignature,
 } from "./openai-completions";
+import type { OpenAICompatPolicy } from "./openai-shared";
 
 /** The usage fields an OpenAI-compatible host may send, each read only when it holds a number. */
 export type OpenAICompletionsUsageLike = {
@@ -107,7 +106,6 @@ function getGeminiThoughtSignatureExtraContent(value: unknown): GeminiThoughtSig
 	}
 	return undefined;
 }
-
 
 /** An own key of a streamed argument object that may be copied without touching a prototype. */
 function isArgumentKey(object: Record<string, unknown>, key: string): boolean {
@@ -216,7 +214,9 @@ function applyOpenAIReasoningDetails(delta: OpenAIChunkDelta, output: AssistantM
 		if (detail.type === "reasoning.encrypted" && typeof detail.id === "string" && detail.data) {
 			const matchingToolCall = output.content.find(b => b.type === "toolCall" && b.id === detail.id);
 			if (matchingToolCall && matchingToolCall.type === "toolCall") {
-				matchingToolCall.thoughtSignature = mergeStoredGeminiSignature(matchingToolCall.thoughtSignature, { perCall: detail });
+				matchingToolCall.thoughtSignature = mergeStoredGeminiSignature(matchingToolCall.thoughtSignature, {
+					perCall: detail,
+				});
 			}
 		}
 	}
@@ -319,7 +319,7 @@ export class OpenAICompletionsTurn {
 	 * complete tool-call batch; `undefined` while the turn has no terminal signal.
 	 */
 	finishedAt: number | undefined;
-	/** `performance.now()` at the turn's first visible text or reasoning byte. */
+	/** `performance.now()` at the turn's first visible text, reasoning, or structured tool-call delta. */
 	firstTokenTime: number | undefined;
 	readonly #output: AssistantMessage;
 	readonly #stream: AssistantMessageEventStream;
@@ -609,6 +609,9 @@ export class OpenAICompletionsTurn {
 	#applyToolCalls(toolCalls: OpenAIChunkToolCall[]): void {
 		for (let offset = 0; offset < toolCalls.length; offset++) {
 			const toolCall = toolCalls[offset]!;
+			if (toolCall.id || toolCall.function?.name || toolCall.function?.arguments) {
+				this.firstTokenTime ||= performance.now();
+			}
 			const block = this.#toolCallBlock(toolCall, offset, toolCalls.length);
 			const extraContent = getGeminiThoughtSignatureExtraContent(Reflect.get(toolCall, "extra_content"));
 			if (extraContent) {
