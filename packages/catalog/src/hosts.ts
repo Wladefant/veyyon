@@ -199,9 +199,24 @@ export function isVertexExpressOpenAIUrl(baseUrl: string): boolean {
 	return baseUrl.includes("/endpoints/openapi");
 }
 
-/** Vertex AI Anthropic raw-predict endpoints (`:streamRawPredict` / `:rawPredict`). */
+/** Vertex AI raw-predict endpoints (`:streamRawPredict` / `:rawPredict`). */
 export function isVertexRawPredictUrl(baseUrl: string): boolean {
-	return baseUrl.includes(":streamRawPredict") || baseUrl.includes(":rawPredict");
+	return /:(?:stream)?rawPredict\/?(?=[?#]|$)/i.test(baseUrl);
+}
+
+export function isVertexMistralRawPredictUrl(baseUrl?: string): boolean {
+	if (!baseUrl || !isVertexRawPredictUrl(baseUrl)) return false;
+	try {
+		const { hostname, pathname } = new URL(baseUrl);
+		// Regional Vertex hosts use a hyphen, e.g. us-central1-aiplatform.googleapis.com.
+		const vertexHost =
+			hostname === "aiplatform.googleapis.com" ||
+			hostname.endsWith(".aiplatform.googleapis.com") ||
+			/^[a-z]+-[a-z]+\d+-aiplatform\.googleapis\.com$/i.test(hostname);
+		return vertexHost && /\/publishers\/mistralai\//i.test(pathname) && isVertexRawPredictUrl(pathname);
+	} catch {
+		return false;
+	}
 }
 
 /** Alibaba DashScope consumer `compatible-mode` endpoint (rejects multimodal arrays for some text-only SKUs). */

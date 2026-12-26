@@ -9,6 +9,8 @@
 
 ### Fixed
 
+- Google Vertex Mistral `:rawPredict` and `:streamRawPredict` endpoints use Mistral OpenAI compatibility settings ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 9b1ad75561a9).
+
 - Synthetic model discovery honors image and video inputs advertised in `input_modalities` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Cap fallback output tokens at the model context window during dynamic discovery ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Prune stale CoreWeave models after non-empty discovery and keep bundled models when discovery fails or returns nothing ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).

@@ -8,7 +8,7 @@
  * never detect, resolve, or allocate.
  */
 import { isFireworksFastModelId } from "../fireworks-model-id";
-import { hasLocalLoopbackBaseUrl, hostMatchesUrl, modelMatchesHost } from "../hosts";
+import { hasLocalLoopbackBaseUrl, hostMatchesUrl, isVertexMistralRawPredictUrl, modelMatchesHost } from "../hosts";
 import { bareModelId } from "../identity/classify";
 import {
 	isAnthropicNamespacedModelId,
@@ -270,7 +270,7 @@ function detectChatCompatTraits(spec: ModelSpec<"openai-completions">): ChatComp
 		isDirectDeepseekApi,
 		isDirectDeepseekReasoning: isDirectDeepseekApi && isDeepseekFamily && reasoning,
 		isGrok: modelMatchesHost(hostModel, "xai"),
-		isMistral: modelMatchesHost(hostModel, "mistral"),
+		isMistral: modelMatchesHost(hostModel, "mistral") || isVertexMistralRawPredictUrl(baseUrl),
 		isOpenCodeHost: modelMatchesHost(hostModel, "opencode"),
 		isOpenCodeProvider: provider === "opencode-go" || provider === "opencode-zen",
 		isLocalBackend: isLocalOpenAICompatEndpoint(provider, baseUrl),
