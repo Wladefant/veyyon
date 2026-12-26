@@ -28,7 +28,11 @@ function remote(...items: unknown[]): SessionEntry {
 	};
 }
 
-function rebuild(summary: SessionEntry, details: unknown = { __synthetic: true, executed: false }) {
+function rebuild(
+	summary: SessionEntry,
+	details: unknown = { __synthetic: true, executed: false },
+	toolCallId = "call",
+) {
 	return buildSessionContextFromPath(
 		[
 			summary,
@@ -39,7 +43,7 @@ function rebuild(summary: SessionEntry, details: unknown = { __synthetic: true, 
 				timestamp,
 				message: {
 					role: "toolResult",
-					toolCallId: "call",
+					toolCallId,
 					toolName: "probe",
 					content: [],
 					details,
@@ -55,6 +59,21 @@ function rebuild(summary: SessionEntry, details: unknown = { __synthetic: true, 
 it("keeps real and never-ran results for calls in a remote window", () => {
 	for (const details of [{}, { __synthetic: true, executed: false }, { __skipped: true, entered: false }]) {
 		expect(rebuild(remote(call), details)).toEqual(["compactionSummary", "toolResult"]);
+	}
+});
+
+it("pairs a composite result id with the wire call id in a remote window", () => {
+	const summary = remote({ type: "function_call", call_id: "call_abc", id: "fc_xyz" });
+	expect(rebuild(summary, undefined, "call_abc|fc_xyz")).toEqual(["compactionSummary", "toolResult"]);
+	expect(rebuild(summary, undefined, "call_abcd|fc_xyz")).toEqual(["compactionSummary"]);
+});
+
+it("keeps bare and composite custom tool results only while the replay call is pending", () => {
+	const patch = { type: "custom_tool_call", call_id: "call_patch", id: "ctc_1" };
+	const answered = remote(patch, { type: "custom_tool_call_output", call_id: "call_patch" });
+	for (const id of ["call_patch", "call_patch|ctc_1"]) {
+		expect(rebuild(remote(patch), undefined, id)).toEqual(["compactionSummary", "toolResult"]);
+		expect(rebuild(answered, undefined, id)).toEqual(["compactionSummary"]);
 	}
 });
 

@@ -785,8 +785,8 @@ function collectReplayToolCallIds(message: AgentMessage): Set<string> {
 		if (!item || typeof item !== "object") continue;
 		const { type, call_id: id } = item;
 		if (typeof id !== "string" || !id) continue;
-		if (type === "function_call") ids.add(id);
-		else if (type === "function_call_output") ids.delete(id);
+		if (type === "function_call" || type === "custom_tool_call") ids.add(id);
+		else if (type === "function_call_output" || type === "custom_tool_call_output") ids.delete(id);
 	}
 	return ids;
 }
@@ -795,9 +795,14 @@ function collectReplayToolCallIds(message: AgentMessage): Set<string> {
 function forgetAnsweredCalls(messages: readonly AgentMessage[], resultIds: Set<string>): void {
 	for (const message of messages) {
 		if (message.role === "compactionSummary") {
-			for (const id of collectReplayToolCallIds(message)) {
-				if (resultIds.delete(id) && resultIds.size === 0) return;
+			const replayIds = collectReplayToolCallIds(message);
+			if (replayIds.size === 0) continue;
+			// Responses results can append the item id to the wire call_id.
+			for (const id of resultIds) {
+				const separator = id.indexOf("|");
+				if (replayIds.has(id) || (separator > 0 && replayIds.has(id.slice(0, separator)))) resultIds.delete(id);
 			}
+			if (resultIds.size === 0) return;
 		}
 		if (message.role !== "assistant") continue;
 		for (const block of message.content) {
