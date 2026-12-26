@@ -18,7 +18,13 @@ import { type PathState, pathStateSync } from "@veyyon/utils/fs-optional";
 // Owners, not the `@veyyon/utils` barrel: 5 modules against 74.
 import * as logger from "@veyyon/utils/logger";
 import { peekFileEnds } from "@veyyon/utils/peek-file";
-import { isSessionFileName, sessionBackupName, sessionFileStem } from "@veyyon/utils/session-file";
+import {
+	isSessionFileName,
+	SESSION_BACKUP_EXTENSION,
+	sessionBackupName,
+	sessionBackupPrimaryName,
+	sessionFileStem,
+} from "@veyyon/utils/session-file";
 import { Snowflake } from "@veyyon/utils/snowflake";
 import { escapeTerminalText } from "@veyyon/utils/terminal-safe";
 import { toError } from "@veyyon/utils/type-guards";
@@ -1784,7 +1790,7 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Delete a session file and its artifacts directory.
+	 * Delete a session file, its optional backup, and its artifacts directory.
 	 * Artifacts are stored in a sibling directory with the same name minus .jsonl extension.
 	 */
 	async deleteSessionWithArtifacts(sessionPath: string): Promise<void> {
@@ -1807,7 +1813,34 @@ export class FileSessionStorage implements SessionStorage {
 				},
 			);
 		}
+
+		const dir = path.dirname(sessionPath);
+		const primary = path.basename(sessionPath);
+		let names: string[];
+		try {
+			names = await fsp.readdir(dir);
+		} catch (err) {
+			if (!isEnoent(err)) logger.warn("Failed to list session backups", { dir, error: toError(err).message });
+			return;
+		}
+		for (const name of names) {
+			if (sessionBackupPrimaryName(name) !== primary) continue;
+			const backup = path.join(dir, name);
+			try {
+				await fsp.unlink(backup);
+			} catch (err) {
+				if (!isEnoent(err)) logger.warn("Failed to remove session backup", { backup, error: toError(err).message });
+			}
+		}
 	}
+}
+
+export function isSessionBackupSibling(sessionPath: string, candidate: string): boolean {
+	return (
+		candidate.endsWith(SESSION_BACKUP_EXTENSION) &&
+		path.dirname(candidate) === path.dirname(sessionPath) &&
+		sessionBackupPrimaryName(path.basename(candidate)) === path.basename(sessionPath)
+	);
 }
 
 /** A temp path beside `fpath`, so the publish is a rename within one directory. */
@@ -2191,7 +2224,7 @@ export class MemorySessionStorage implements SessionStorage {
 		const artifactsDir = sessionFileStem(sessionPath);
 		const prefix = `${artifactsDir}/`;
 		for (const key of Array.from(this.#files.keys())) {
-			if (key.startsWith(prefix)) this.#files.delete(key);
+			if (key.startsWith(prefix) || isSessionBackupSibling(sessionPath, key)) this.#files.delete(key);
 		}
 		return Promise.resolve();
 	}
