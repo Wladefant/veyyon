@@ -289,6 +289,12 @@ export const supportsAdaptiveThinkingDisplay = (modelId: string): boolean => {
 	return parsed !== null && isAnthropicAdaptiveGenAtLeast(parsed, "4.7");
 };
 
+/** Claude introduced extended thinking in version 3.7. */
+export const anthropicModelSupportsThinking = (modelId: string): boolean => {
+	const parsed = parseAnthropicModel(bareModelId(modelId));
+	return parsed !== null && semverGte(parsed.version, "3.7");
+};
+
 /**
  * The API verifies each thinking block's signature against the bytes that
  * preceded it — system prompt, tool set, and every earlier message — and

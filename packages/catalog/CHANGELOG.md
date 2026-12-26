@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- GitHub Copilot infers reasoning for Claude 3.7 and later on the Anthropic Messages API when no bundled reference exists (Refs #107).
 - Model discovery refreshes cached catalogs when authoritative discovery or enrichment-only mode changes, even with no static models (Refs #107).
 - Authenticated OpenRouter discovery excludes models prohibited by workspace guardrails ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi e81da9ed06f8).
 - Google Vertex Mistral `:rawPredict` and `:streamRawPredict` endpoints use Mistral OpenAI compatibility settings ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 9b1ad75561a9).
