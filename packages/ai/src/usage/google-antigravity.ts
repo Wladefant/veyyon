@@ -677,7 +677,9 @@ function getAntigravityCounterKeyForModel(context: CredentialRankingContext | un
 	if (modelId.startsWith("claude-") || modelId.startsWith("gpt-") || modelId.startsWith("openai/")) {
 		return CLAUDE_AND_GPT_COUNTER.key;
 	}
-	if (modelId.startsWith("gemini-") || modelId.startsWith("gemma-")) return GEMINI_COUNTER.key;
+	if (modelId.startsWith("gemini-") || modelId.startsWith("gemma-") || modelId.startsWith("tab_")) {
+		return GEMINI_COUNTER.key;
+	}
 	return undefined;
 }
 
