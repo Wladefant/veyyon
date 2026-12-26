@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- Preserve run-scoped JavaScript globals when switching runtimes and restore prior values on disposal ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Keep cancelled background jobs visible until their execution ends ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Recreate the global agent lifecycle manager after disposal so later sessions can clean up parked agents ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Prefer meaningful proxy-reported model names over bundled names ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).

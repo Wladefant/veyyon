@@ -6,7 +6,6 @@ import * as path from "node:path";
 import { Writable } from "node:stream";
 import * as util from "node:util";
 
-import { stringifyJsonSafe } from "@veyyon/utils/json";
 import * as logger from "@veyyon/utils/logger";
 import { createHelpers, type HelperBundle } from "./helpers";
 import { awaitMaybePromise, indirectEval } from "./indirect-eval";
@@ -219,12 +218,15 @@ export class JsRuntime {
 
 	/**
 	 * Install per-run globals. Intended for run-scoped state (browser's `tab`, `display`
-	 * overrides, etc.). Overwrites previous assignments — caller is responsible for any
-	 * cleanup it wants.
+	 * overrides, etc.). Values follow this runtime until replaced or disposed.
 	 */
 	setRunScope(scope: Record<string, unknown>): void {
 		this.#activateGlobals("set run scope");
-		Object.assign(globalThis, scope);
+		for (const key of Object.keys(scope)) {
+			this.#ownGlobal(key);
+			(globalThis as Record<string, unknown>)[key] = scope[key];
+			recordGlobalValue(key, this.#globalOwner);
+		}
 	}
 
 	async run(
