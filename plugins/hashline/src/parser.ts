@@ -455,22 +455,26 @@ export class Executor {
 
 /**
  * Strip a single read-output line-number prefix (`N:`) from every bare body
- * row, but only when *all* bare rows carry one. A uniform set of prefixes is
- * the signature of content pasted straight from `read`/`search` output; a
- * mixed set means the `N:` is genuine payload content and must stay. Rows
+ * row when all nonblank bare rows are numbered and the numbers increase
+ * by one within each run. Blank rows start a new run. Rows
  * authored with an explicit `+` are not bare and are never touched.
  */
 function stripBarePrefixesIfUniform(payloads: PayloadRow[]): void {
-	let sawBare = false;
+	let previous: number | undefined;
 	let allLiteralValues = true;
 	for (const row of payloads) {
-		if (!row.bare || row.text.trim().length === 0) continue;
-		sawBare = true;
+		if (row.text.trim().length === 0) {
+			previous = undefined;
+			continue;
+		}
+		if (!row.bare) continue;
 		const stripped = stripOneLeadingHashlinePrefix(row.text);
 		if (stripped === row.text) return;
+		const num = Number(/\d+/.exec(row.text)?.[0]);
+		if (!Number.isSafeInteger(num) || (previous !== undefined && num !== previous + 1)) return;
+		previous = num;
 		allLiteralValues &&= BARE_LITERAL_VALUE_RE.test(stripped);
 	}
-	if (!sawBare) return;
 	// A body where every stripped remainder is a lone quoted/numeric literal
 	// (optionally comma-terminated) is the shape of a numeric-keyed dict or
 	// YAML mapping (`1: "one",`), not read-output paste; stripping the "N:"

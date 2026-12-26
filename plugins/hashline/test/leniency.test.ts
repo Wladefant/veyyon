@@ -139,6 +139,17 @@ describe("hashline body contracts", () => {
 		expect(applyEdits(FILE, result.edits).text).toBe("a\nfoo\nbar\nd\ne");
 	});
 
+	it("preserves non-consecutive numeric keys with non-literal values", () => {
+		const body = "80: http\n443: https\n8080: { proxy: true }";
+		const result = parsePatch(`SWAP 2.=4:\n${body}`);
+		expect(applyEdits(FILE, result.edits).text).toBe(`a\n${body}\ne`);
+	});
+
+	it("strips consecutive read-output numbers and preserves indentation", () => {
+		const result = parsePatch("SWAP 2.=3:\n10: const a = 1;\n11: const b = 2;");
+		expect(applyEdits(FILE, result.edits).text).toBe("a\n const a = 1;\n const b = 2;\nd\ne");
+	});
+
 	it("leaves bare body rows untouched when only some carry an N: prefix", () => {
 		// "3:keep" looks like a snapshot prefix but "plain" does not, so the body
 		// is genuine content (not a pasted snapshot) — strip nothing.
@@ -157,7 +168,7 @@ describe("hashline body contracts", () => {
 	});
 
 	it("skips blank rows when checking N: prefix uniformity", () => {
-		const result = parsePatch("SWAP 2.=3:\n2:foo\n\n3:bar");
+		const result = parsePatch("SWAP 2.=3:\n2:foo\n\n9:bar");
 		expect(applyEdits(FILE, result.edits).text).toBe("a\nfoo\n\nbar\nd\ne");
 	});
 
