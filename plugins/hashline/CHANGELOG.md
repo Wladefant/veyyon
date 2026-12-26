@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Hashline keeps repeated boundary lines when trimming them would leave the selected range unchanged ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
+
 ## [1.8.16] - 2026-11-08
 
 ### Fixed
