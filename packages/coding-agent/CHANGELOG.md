@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- Report UTF-8 byte counts in write progress and in archive and internal URL write results ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Skip inaccessible `.git` metadata during repository discovery on `EACCES` or `EPERM` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Preserve run-scoped JavaScript globals when switching runtimes and restore prior values on disposal ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Keep cancelled background jobs visible until their execution ends ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).

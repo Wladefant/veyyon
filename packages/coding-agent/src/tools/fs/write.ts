@@ -313,7 +313,12 @@ function emitWriteProgress(
 	resolvedPath?: string,
 ): void {
 	onUpdate?.({
-		content: [{ type: "text", text: `Writing ${content.length} bytes to ${shortenPath(displayPath)}...` }],
+		content: [
+			{
+				type: "text",
+				text: `Writing ${Buffer.byteLength(content, "utf8")} bytes to ${shortenPath(displayPath)}...`,
+			},
+		],
 		details: resolvedPath ? { resolvedPath } : {},
 	});
 }
@@ -649,7 +654,9 @@ export class WriteTool implements AgentTool<typeof writeSchema.value, WriteToolD
 			resolvedArchivePath.archiveSubPath
 		}`;
 		return {
-			content: [{ type: "text", text: `Successfully wrote ${content.length} bytes to ${outputPath}` }],
+			content: [
+				{ type: "text", text: `Successfully wrote ${Buffer.byteLength(content, "utf8")} bytes to ${outputPath}` },
+			],
 			details: { resolvedPath: resolvedArchivePath.absolutePath },
 		};
 	}
@@ -962,7 +969,7 @@ export class WriteTool implements AgentTool<typeof writeSchema.value, WriteToolD
 					enforcePlanModeWrite(this.session, path, { op: "update" });
 					emitWriteProgress(onUpdate, content, path);
 					await handler.write(parsed, content, { cwd: this.session.cwd, signal });
-					const resultText = `Successfully wrote ${content.length} bytes to ${path}`;
+					const resultText = `Successfully wrote ${Buffer.byteLength(content, "utf8")} bytes to ${path}`;
 					return { content: [{ type: "text", text: resultText }], details: {} };
 				}
 				if (scheme !== "local") {
