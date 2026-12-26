@@ -149,7 +149,7 @@ function collectMessageParts(error: unknown, captured: CapturedHttpErrorResponse
 	return parts.join("\n");
 }
 
-const REASONING_EFFORT_FIELD_PATTERN = /reasoning[_. ]effort|reasoning value/i;
+const REASONING_EFFORT_FIELD_PATTERN = /reasoning[_. ]*effort|reasoning value/i;
 
 function mentionsReasoningEffort(error: unknown, captured: CapturedHttpErrorResponse | undefined): boolean {
 	const param = capturedStringField(captured, "param");
@@ -174,15 +174,15 @@ function isInvalidReasoningEffortError(
 	if (!mentionsReasoningEffort(error, captured)) return false;
 	const message = collectMessageParts(error, captured);
 	if (/reasoning[_ ]content/i.test(message) && !REASONING_EFFORT_FIELD_PATTERN.test(message)) return false;
-	if (/invalid[^\n]*(?:reasoning[_. ]effort|reasoning value)/i.test(message)) return true;
+	if (/invalid[^\n]*(?:reasoning[_. ]*effort|reasoning value)/i.test(message)) return true;
 	if (
-		/(?:reasoning[_. ]effort|reasoning value)[^\n]*(?:invalid|unsupported|not supported|must be|expected)/i.test(
+		/(?:reasoning[_. ]*effort|reasoning value)[^\n]*(?:invalid|unsupported|not supported|must be|expected)/i.test(
 			message,
 		)
 	) {
 		return true;
 	}
-	if (/(?:unsupported|not supported)[^\n]*(?:reasoning[_. ]effort|reasoning value)/i.test(message)) {
+	if (/(?:unsupported|not supported)[^\n]*(?:reasoning[_. ]*effort|reasoning value)/i.test(message)) {
 		return true;
 	}
 	return new RegExp(
