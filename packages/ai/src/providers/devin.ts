@@ -473,7 +473,7 @@ class DevinStreamDecoder {
 		out.output = Number(usage.outputTokens);
 		out.cacheRead = Number(usage.cacheReadTokens);
 		out.cacheWrite = Number(usage.cacheWriteTokens);
-		out.totalTokens = out.input + out.output;
+		out.totalTokens = out.input + out.output + out.cacheRead + out.cacheWrite;
 	}
 
 	#endText(): void {
