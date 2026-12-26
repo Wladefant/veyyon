@@ -39,6 +39,10 @@ const UNREADABLE_FAILURE_BACKOFF_MS: Record<RateLimitBackoffContext, number> = {
 
 const ACCOUNT_RATE_LIMIT_PATTERN =
 	/\baccount(?:'s)?\b[^\n]{0,80}\brate.?limit\b|\brate.?limit\b[^\n]{0,80}\baccount\b/i;
+// Restrict cap qualifiers to account usage so 每分钟请求上限 stays transient.
+const CN_QUOTA_EXHAUSTED_PATTERN =
+	/(?:额度|配额|余额|点数|积分)(?:已)?(?:不足|耗尽|用完|用尽)|达到(?:今日|当日|每日|本月|当月|每月)?(?:免费|订阅)?(?:调用|使用|请求|额度|配额)?(?:次数|量)?上限/;
+
 const INSUFFICIENT_BALANCE_PATTERN = /insufficient.?balance/i;
 const SPEND_LIMIT_PATTERN = /spend(?:ing)?[- _]?limit/i;
 // A 429 whose `x-ratelimit-limit` or `x-ratelimit-limit-*` header reports 0
@@ -148,6 +152,7 @@ export function parseRateLimitReason(errorMessage: string): RateLimitReason {
 		// account-local cap — rotate, don't treat as auth failure.
 		lower.includes("run out of credits") ||
 		lower.includes("out of credits") ||
+		CN_QUOTA_EXHAUSTED_PATTERN.test(errorMessage) ||
 		INSUFFICIENT_BALANCE_PATTERN.test(errorMessage)
 	) {
 		return "QUOTA_EXHAUSTED";
@@ -190,7 +195,7 @@ export function calculateRateLimitBackoffMs(reason: RateLimitReason, context: Ra
 
 /** Detect usage/quota limit errors in error messages (persistent, requires credential switch). */
 const USAGE_LIMIT_PATTERN =
-	/usage.?limit|usage_limit_reached|usage_not_included|limit_reached|quota.?(?:exceeded|reached|insufficient)|额度不足|额度耗尽|resource.?exhausted|exhausted your capacity|quota will reset|insufficient.?(?:balance|quota)|run out of credits|out of credits|out of usage|personal-team-blocked|\bpayment[\s_-]+required\b/i;
+	/usage.?limit|usage_limit_reached|usage_not_included|limit_reached|quota.?(?:exceeded|reached|insufficient)|resource.?exhausted|exhausted your capacity|quota will reset|insufficient.?(?:balance|quota)|run out of credits|out of credits|out of usage|personal-team-blocked|\bpayment[\s_-]+required\b/i;
 
 // `isUsageLimitStatus` and `isUsageLimitOutcome` are gone. They were the quota decision tree written
 // a second time, outside the registry: `isUsageLimit(error) || isUsageLimitOutcome(status, message)`
@@ -220,6 +225,7 @@ export function isOpaqueStatusBody(message: string): boolean {
  */
 export function matchesUsageLimitText(errorMessage: string): boolean {
 	return (
+		CN_QUOTA_EXHAUSTED_PATTERN.test(errorMessage) ||
 		USAGE_LIMIT_PATTERN.test(errorMessage) ||
 		SPEND_LIMIT_PATTERN.test(errorMessage) ||
 		ACCOUNT_RATE_LIMIT_PATTERN.test(errorMessage) ||

@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Simplified Chinese quota and balance exhaustion errors now trigger credential rotation while transient frequency limits remain excluded ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi e8e3fbc4c81c).
 - Honor custom regional AWS Bedrock base URLs for request routing and SigV4 signing while retaining geo routing for bundled models ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi dc0709337ae5).
 - AWS credential lookup skips unreachable shared credentials and config files so other credential sources remain available ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi a2eb8f141404).
 - Preserve RPC status and bounded details on in-band Google stream errors so retry delays remain available ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi e2f9f9b9145b).

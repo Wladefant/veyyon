@@ -1,0 +1,30 @@
+import { describe, expect, it } from "bun:test";
+import { isUsageLimit } from "@veyyon/ai/error/flags";
+import { parseRateLimitReason } from "@veyyon/ai/error/rate-limit";
+
+describe("Simplified Chinese quota errors", () => {
+	for (const message of [
+		"您的账户额度不足",
+		"额度耗尽",
+		"今日配额已用完",
+		"余额不足，请充值",
+		"已达到今日调用上限",
+		"403 订阅额度不足或未配置订阅",
+		"点数不足",
+		"积分不足",
+		"免费额度已用完",
+		"达到上限",
+	]) {
+		it(`rotates credentials for ${message}`, () => {
+			expect(parseRateLimitReason(message)).toBe("QUOTA_EXHAUSTED");
+			expect(isUsageLimit(message)).toBe(true);
+		});
+	}
+
+	for (const message of ["请求过于频繁，请稍后重试", "频率限制", "已达到每分钟请求上限"]) {
+		it(`keeps ${message} transient`, () => {
+			expect(parseRateLimitReason(message)).not.toBe("QUOTA_EXHAUSTED");
+			expect(isUsageLimit(message)).toBe(false);
+		});
+	}
+});
