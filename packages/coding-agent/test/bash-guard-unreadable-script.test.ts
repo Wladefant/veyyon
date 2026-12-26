@@ -132,14 +132,16 @@ describe("the approval decision a run with no interactive surface receives", () 
 		return decision.override === true ? "prompts" : "allowed";
 	};
 
-	it("does not mark an unresolvable benign script critical", () => {
+	it("allows variables in arguments but denies an unresolved script command", () => {
 		expect(rung('eval "$(direnv hook bash)"')).not.toBe("critical");
-		expect(rung('sh -c "$SCRIPT"')).not.toBe("critical");
+		expect(bashApprovalDecision({ command: 'sh -c "$SCRIPT"', env: { HOME, SCRIPT: "$UNKNOWN" } })).toMatchObject({
+			deny: true,
+		});
 		expect(rung('bash -lc "npm run build --prefix $PKG"')).not.toBe("critical");
 	});
 
-	it("still marks a delete it cannot account for critical", () => {
-		expect(rung('eval "$(rm -rf /)"')).toBe("critical");
+	it("denies a recursive delete in a substitution before the approval floor", () => {
+		expect(bashApprovalDecision({ command: 'eval "$(rm -rf /)"', env: { HOME } })).toMatchObject({ deny: true });
 	});
 
 	/**

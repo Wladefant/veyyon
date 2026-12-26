@@ -90,6 +90,34 @@ function withSignalBehavior(handle: Process, killTree: Process["killTree"]): Pro
 	} as Process;
 }
 
+it("checks the broker's own spec before starting or writing to a shell", async () => {
+	const projectDir = await tempDir("shell-input-");
+	const { client } = await startInProcessBroker(projectDir, await tempDir("runtime-shell-"));
+	const windows = process.platform === "win32";
+	const spec: DaemonSpec = {
+		name: "shell",
+		application: windows ? "cmd.exe" : "/bin/sh",
+		args: windows ? ["/d", "/q"] : [],
+		env: {},
+		cwd: projectDir,
+		pty: false,
+		restart: "no",
+		persist: false,
+		detached: false,
+	};
+	const args = windows ? ["/d", "/c", "rd /s /q ./fixture"] : ["-c", "rm -rf ./fixture"];
+	await expect(client.request({ op: "start", spec: { ...spec, args } })).rejects.toThrow(
+		"Recursive shell deletion is blocked",
+	);
+	await client.request({ op: "start", spec });
+	for (const data of ["r", "m -rf ./fixture", "\r", "\u001b[A"]) {
+		await expect(client.request({ op: "send", name: spec.name, data })).rejects.toThrow("shell input");
+	}
+	await client.request({ op: "restart", name: spec.name });
+	await expect(client.request({ op: "send", name: spec.name, data: "echo hello\n" })).rejects.toThrow("shell input");
+	expect((await client.request({ op: "send", name: spec.name, signal: "SIGTERM" })).op).toBe("send");
+}, 20_000);
+
 describe("daemon termination error resilience", () => {
 	it("leaves a live tree unsettled when native signals are refused, then allows a later stop", async () => {
 		const projectDir = await tempDir("project-stop-refuse-");

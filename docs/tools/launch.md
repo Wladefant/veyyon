@@ -92,6 +92,10 @@ The broker keeps a 25 MiB current log and one 25 MiB rotated log while it owns a
 
 All project clients may observe the same managed process. Input is one shared stream: each send operation is serialized, but two clients writing independently still address the same process stdin.
 
+The broker refuses text and keys to recognized shells, including PowerShell and
+cmd, even when the input is split across clients. Use `bash` for a complete command
+or launch the receiving program directly. Signal-only requests still work.
+
 ## Cross-instance lifecycle
 Every veyyon session registers its process in the canonical project scope of its profile. The first `launch` call starts a detached broker over a private socket; later `launch` calls from any registered veyyon process of the same profile connect to the same broker and see the same names, logs, and state.
 

@@ -509,7 +509,12 @@ export interface CommandSpan {
  * [`hostReachableCommand`] blanks one command in place rather than rejoining
  * the survivors, so it needs the bounds. Every other reader wants the strings.
  */
-export function splitCommandSpans(line: string, ignoreComments = false, syntax: ShellSyntax = "posix"): CommandSpan[] {
+export function splitCommandSpans(
+	line: string,
+	ignoreComments = false,
+	syntax: ShellSyntax = "posix",
+	substitutions?: string[],
+): CommandSpan[] {
 	const spans: CommandSpan[] = [];
 	let current = "";
 	let start = 0;
@@ -529,24 +534,29 @@ export function splitCommandSpans(line: string, ignoreComments = false, syntax: 
 			index += 1;
 			continue;
 		}
-		if (quote) {
-			if (character === quote) quote = undefined;
-			current += character;
+		// Substitutions run in the outer shell even inside double quotes, and
+		// even when the receiving command is isolated in a container.
+		const expands = !quote || (quote === '"' && substitutions !== undefined);
+		if (expands && syntax !== "cmd" && character === "$" && line[index + 1] === "(") {
+			wordStart = false;
+			const stop = endOfCommandSubstitution(line, index + 1);
+			substitutions?.push(line.slice(index + 2, line[stop - 1] === ")" ? stop - 1 : stop));
+			current += line.slice(index, stop);
+			index = stop - 1;
 			continue;
 		}
-		if (syntax === "posix" && character === "`") {
+		if (expands && syntax === "posix" && character === "`") {
 			wordStart = false;
 			const end = line.indexOf("`", index + 1);
 			const stop = end === -1 ? line.length : end + 1;
+			substitutions?.push(line.slice(index + 1, end === -1 ? line.length : end));
 			current += line.slice(index, stop);
 			index = stop - 1;
 			continue;
 		}
-		if (character === "$" && line[index + 1] === "(") {
-			wordStart = false;
-			const stop = endOfCommandSubstitution(line, index + 1);
-			current += line.slice(index, stop);
-			index = stop - 1;
+		if (quote) {
+			if (character === quote) quote = undefined;
+			current += character;
 			continue;
 		}
 		if (character === '"' || (syntax !== "cmd" && character === "'")) {
@@ -1627,15 +1637,49 @@ const POWERSHELL_REMOVE: Readonly<Record<string, true>> = {
 const CMD_REMOVE: Readonly<Record<string, true>> = { rmdir: true, rd: true, del: true, erase: true };
 const RECURSIVE_DELETE_DENIAL =
 	"Recursive shell deletion is blocked. Use an approved cleanup operation, such as wt_remove.py for worktrees.";
+const OPAQUE_SHELL_DENIAL =
+	"Cannot check this shell command for recursive deletion. Supply a complete, readable command or use an approved cleanup operation.";
+
+function isEncodedCommand({ text }: CommandWord): boolean {
+	if (!text.startsWith("-") && !text.startsWith("/")) return false;
+	const flag = text.slice(1).toLowerCase();
+	return flag === "ec" || (flag.length > 0 && "encodedcommand".startsWith(flag));
+}
+
+function findActionDenial(args: readonly CommandWord[], env: NodeJS.ProcessEnv, depth: number): string | undefined {
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i]!.text;
+		// A pattern can itself be named "-delete".
+		if (["-name", "-iname", "-path", "-ipath", "-regex", "-iregex"].includes(arg)) {
+			i++;
+			continue;
+		}
+		if (arg === "-delete") return RECURSIVE_DELETE_DENIAL;
+		if (arg === "-exec" || arg === "-execdir" || arg === "-ok" || arg === "-okdir") {
+			const start = i + 1;
+			if (RECURSIVE_DELETE_COMMANDS.has(processCommandName(args[start]?.text ?? ""))) return RECURSIVE_DELETE_DENIAL;
+			while (i < args.length && args[i]!.text !== ";" && args[i]!.text !== "+") i++;
+			const denial = recursiveDeleteInArgv(args.slice(start, i), env, "posix", depth + 1);
+			if (denial) return denial;
+		}
+	}
+	return undefined;
+}
 
 function isDirectRecursiveDelete(name: string, args: readonly CommandWord[], syntax: ShellSyntax): boolean {
 	const powershellRemove = Object.hasOwn(POWERSHELL_REMOVE, name);
 	const cmdRemove = Object.hasOwn(CMD_REMOVE, name);
 	if (!powershellRemove && !cmdRemove) return false;
 	for (const { text: arg, quotedStart } of args) {
-		if (quotedStart) continue;
+		if (quotedStart && syntax === "powershell") continue;
 		if (arg === "--") break;
-		if (name === "rm" && syntax !== "powershell" && (arg === "--recursive" || /^-[^-]*[rR]/.test(arg))) {
+		if (syntax === "powershell" && arg.startsWith("@")) return true;
+		if (syntax === "posix" && name === "rm" && arg.startsWith("$")) return true;
+		if (
+			name === "rm" &&
+			syntax !== "powershell" &&
+			((arg.startsWith("--r") && "--recursive".startsWith(arg)) || /^-[^-]*[rR]/.test(arg))
+		) {
 			return true;
 		}
 		if (cmdRemove && arg.toLowerCase() === "/s") return true;
@@ -1649,16 +1693,18 @@ function isDirectRecursiveDelete(name: string, args: readonly CommandWord[], syn
 	return false;
 }
 
-function recursiveDeleteInArgv(
-	words: readonly CommandWord[],
-	env: NodeJS.ProcessEnv,
-	syntax: ShellSyntax,
-	depth: number,
-): boolean {
+function commandPosition(words: readonly CommandWord[], syntax: ShellSyntax): number {
 	let start = 0;
 	while (start < words.length) {
 		const word = words[start]!.text;
-		if (word === "command" && /^-[vV]$/.test(words[start + 1]?.text ?? "")) return false;
+		if (syntax === "posix") {
+			const redirect = /^\d*(?:>>?|<)(.*)$/.exec(word);
+			if (redirect) {
+				start += redirect[1] ? 1 : 2;
+				continue;
+			}
+		}
+		if (word === "command" && /^-[vV]$/.test(words[start + 1]?.text ?? "")) return words.length;
 		if (syntax === "cmd" && word.toLowerCase() === "call") {
 			start += 1;
 			continue;
@@ -1666,30 +1712,71 @@ function recursiveDeleteInArgv(
 		if (!PROCESS_STOP_PREFIX.test(word) && !isPrefixCommand(word) && !(start > 0 && word.startsWith("-"))) break;
 		start += 1;
 	}
-	const name = processCommandName((words[start]?.text ?? "").replace(/^@/, ""));
+	return start;
+}
+
+/** A broker write has no command boundary, even if the caller appended Enter. */
+export function isShellLaunch(application: string, args: readonly string[]): boolean {
+	const words = [application, ...args].map(text => ({ text }));
+	const name = processCommandName(words[commandPosition(words, "posix")]?.text ?? "");
+	return (
+		INTERPRETED_SCRIPT_COMMANDS.get(name) === "afterScriptFlag" ||
+		["cmd", "powershell", "pwsh", "fish", "csh", "tcsh", "nu"].includes(name)
+	);
+}
+
+function recursiveDeleteInArgv(
+	words: readonly CommandWord[],
+	env: NodeJS.ProcessEnv,
+	syntax: ShellSyntax,
+	depth: number,
+): string | undefined {
+	if (depth > MAX_INTERPRETED_SHELL_DEPTH) return OPAQUE_SHELL_DENIAL;
+	const start = commandPosition(words, syntax);
+	const executable = (words[start]?.text ?? "").replace(/^@/, "");
+	const name = processCommandName(executable);
 	const args = words.slice(start + 1);
-	if (isDirectRecursiveDelete(name, args, syntax)) return true;
+	if (depth > 0 && /^\$(?:[a-z_]|\{)/i.test(executable) && args[0]?.text !== "=") return OPAQUE_SHELL_DENIAL;
+	if (name === "find") return findActionDenial(args, env, depth);
+	const nativeRm = name === "rm" && /\.exe$/i.test(executable);
+	if (isDirectRecursiveDelete(name, args, nativeRm ? "posix" : syntax)) return RECURSIVE_DELETE_DENIAL;
+	if (syntax === "powershell" && (name === "iex" || name === "invoke-expression")) return OPAQUE_SHELL_DENIAL;
 	const shape = INTERPRETED_SCRIPT_COMMANDS.get(name);
 	const innerSyntax = name === "cmd" ? "cmd" : name === "powershell" || name === "pwsh" ? "powershell" : "posix";
-	if (!shape && innerSyntax === "posix") return false;
-	if (depth >= MAX_INTERPRETED_SHELL_DEPTH) return false;
+	if (!shape && innerSyntax === "posix") return undefined;
 	const flag =
 		innerSyntax === "cmd" ? CMD_SCRIPT_FLAG : innerSyntax === "powershell" ? POWERSHELL_SCRIPT_FLAG : SCRIPT_FLAG;
 	const flagIndex = args.findIndex(arg => flag.test(arg.text));
+	if (innerSyntax === "powershell" && args.slice(0, flagIndex < 0 ? args.length : flagIndex).some(isEncodedCommand)) {
+		return OPAQUE_SHELL_DENIAL;
+	}
 	const scriptStart = shape === "nextWord" ? 0 : flagIndex < 0 ? args.length : flagIndex + 1;
 	const script =
-		innerSyntax === "posix"
+		innerSyntax === "posix" && name !== "eval"
 			? args[scriptStart]?.text
 			: args
 					.slice(scriptStart)
 					.map(arg => arg.text)
 					.join(" ");
-	return !!script && recursiveDeleteInText(script, env, innerSyntax, depth + 1);
+	if (!script) return undefined;
+	return recursiveDeleteInText(script, env, innerSyntax, depth + 1);
 }
 
-function recursiveDeleteInText(command: string, env: NodeJS.ProcessEnv, syntax: ShellSyntax, depth: number): boolean {
+function recursiveDeleteInText(
+	command: string,
+	env: NodeJS.ProcessEnv,
+	syntax: ShellSyntax,
+	depth: number,
+): string | undefined {
+	if (depth > MAX_INTERPRETED_SHELL_DEPTH) return OPAQUE_SHELL_DENIAL;
 	const home = syntax === "posix" ? resolveGuardHome(env) : "";
-	for (const { text } of splitCommandSpans(command, syntax !== "cmd", syntax)) {
+	const substitutions: string[] = [];
+	const spans = splitCommandSpans(command, syntax !== "cmd", syntax, substitutions);
+	for (const script of substitutions) {
+		const denial = recursiveDeleteInText(script, env, syntax, depth + 1);
+		if (denial) return denial;
+	}
+	for (const { text } of spans) {
 		const raw = splitWords(text, syntax);
 		let words: readonly CommandWord[] = raw;
 		if (syntax === "posix") {
@@ -1697,9 +1784,10 @@ function recursiveDeleteInText(command: string, env: NodeJS.ProcessEnv, syntax: 
 			if (isHostIsolatedContainerRun(expanded)) continue;
 			words = expanded;
 		}
-		if (recursiveDeleteInArgv(words, env, syntax, depth)) return true;
+		const denial = recursiveDeleteInArgv(words, env, syntax, depth);
+		if (denial) return denial;
 	}
-	return false;
+	return undefined;
 }
 
 /**
@@ -1711,7 +1799,7 @@ export function findRecursiveShellDeleteDenial(
 	command: string,
 	env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
-	return recursiveDeleteInText(command, env, "posix", 0) ? RECURSIVE_DELETE_DENIAL : undefined;
+	return recursiveDeleteInText(command, env, "posix", 0);
 }
 
 /** Launch starts an executable with argv, so only parse text passed to a shell. */
@@ -1721,7 +1809,7 @@ export function findRecursiveLaunchDeleteDenial(
 	env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
 	const words = [application, ...args].map(text => ({ text }));
-	return recursiveDeleteInArgv(words, env, "posix", 0) ? RECURSIVE_DELETE_DENIAL : undefined;
+	return recursiveDeleteInArgv(words, env, "posix", 0);
 }
 
 function isBroadProcessStop(name: string, words: readonly ExpandedWord[], start: number): boolean {

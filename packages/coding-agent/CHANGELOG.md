@@ -59,6 +59,7 @@
 - Bash keeps the configured first lines of minimized output when appending the raw output link ([Refs #1035](https://github.com/Wladefant/veyyon/issues/1035)).
 - Allow terminal abort during standalone compaction, cancel staged journal rewrites before publication and resume queued Telegram steering ([Refs #1225](https://github.com/Wladefant/veyyon/issues/1225)).
 - Add session-scoped stage lifecycle logging for compaction, bound remote compaction porting, post-commit cleanup/hook waits and dead-end rescue rewrites with the compaction deadline and abort signal, and let terminal IPC `abort` bypass queued socket deliveries while work is active ([Refs #1225](https://github.com/Wladefant/veyyon/issues/1225)).
+- Refuse unframed input to recognized shells and recheck recursive deletion before each broker launch ([Refs #1189](https://github.com/Wladefant/veyyon/issues/1189)).
 - MCP discovery ignores non-object user `mcp.json` files and non-string server toggle entries while preserving servers from other sources ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Retry fallback skips candidates that keep the failing model, upstream route and effective thinking level unchanged ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Preserve distinct terminal errors that occur in the same millisecond ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).

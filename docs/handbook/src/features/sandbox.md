@@ -91,10 +91,17 @@ PowerShell `Remove-Item -Recurse`, and `cmd /c rd /s`. Approval settings cannot
 override the refusal. A workspace or temp path does not make a shell delete safe.
 Use an approved cleanup operation, such as `wt_remove.py` for worktrees.
 
-The check does not inspect arbitrary programs or scripts. It does not treat
-`launch send` input as shell source. It cannot undo a deletion. Use an
-operating-system boundary to protect files from code that runs as the agent.
-`find` expressions still use the existing Bash risk check.
+The broker checks the saved command on each start and restart. It refuses
+`launch send` text and keys to recognized shells because multiple writes can form
+one command. Signals remain available. Start an editor or REPL directly to send
+it literal input. Encoded PowerShell commands and shell scripts nested beyond
+the inspection limit are refused.
+
+Arbitrary executables, renamed interpreters, scripts on disk and programs that
+start a shell can still modify files with the agent's permissions. Protect those
+files with an operating-system boundary. Worker or model routing cannot enforce
+filesystem access. A dry run only inventories proposed changes. It neither proves
+that a deletion ran nor provides recovery after one.
 
 ## Critical bash commands
 
