@@ -99,6 +99,19 @@ function readmeText(result: LoadPageResult): string {
 /** What a Hub URL path names; a single segment is a model or a user until the model API answers. */
 type HfResourceType = "model" | "dataset" | "space" | "model_or_user";
 
+const DATASET_SUBPATH_SEGMENTS = new Set([
+	"discussions",
+	"tree",
+	"raw",
+	"resolve",
+	"blob",
+	"community",
+	"settings",
+	"files",
+	"commits",
+	"viewer",
+]);
+
 /**
  * Parse Hugging Face URL and determine type
  */
@@ -116,6 +129,7 @@ function parseHuggingFaceUrl(url: string): {
 	// huggingface.co/datasets/{org}/{dataset} or huggingface.co/datasets/{dataset}
 	if (parts[0] === "datasets") {
 		if (parts.length !== 2 && parts.length !== 3) return null;
+		if (parts.length === 3 && DATASET_SUBPATH_SEGMENTS.has(parts[2].toLowerCase())) return null;
 		const id = parts.slice(1).join("/");
 		return { type: "dataset", id };
 	}

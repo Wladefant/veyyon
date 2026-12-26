@@ -63,6 +63,27 @@ describe("a Hugging Face resource renders its API record and README", () => {
 		});
 	}
 
+	it("leaves tabs of an unnamespaced dataset to the generic fetcher without loading pages", async () => {
+		const loader = servePages({});
+		loadPageSpy = loader;
+		for (const tab of [
+			"discussions",
+			"tree",
+			"raw",
+			"resolve",
+			"blob",
+			"community",
+			"settings",
+			"files",
+			"commits",
+			"viewer",
+			"Tree",
+		]) {
+			expect(await handleHuggingFace(`https://huggingface.co/datasets/squad/${tab}`, 10)).toBeNull();
+		}
+		expect(loader.mock.calls).toEqual([]);
+	});
+
 	it("renders a namespaced dataset with its dataset card", async () => {
 		loadPageSpy = servePages({
 			"https://huggingface.co/api/datasets/org/corpus": json({ id: "org/corpus", likes: 3 }),
