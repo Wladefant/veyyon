@@ -132,3 +132,27 @@ it("restores the durable stat when both pipelined appends fail", async () => {
 	await expect(writer.close()).rejects.toBe(failure);
 	expect(storage.statSync(path)).toEqual(before);
 });
+
+it("restores the durable stat before a burst of failed appends settles", async () => {
+	const storage = storageWith({
+		async append() {
+			throw failure;
+		},
+	});
+	storage.writeTextSync(path, "old");
+	await storage.confirmWrites(path);
+	const before = storage.statSync(path);
+	const errors: Error[] = [];
+	const writer = storage.openWriter(path, { onError: err => errors.push(err) });
+	const appends = Array.from({ length: 10 }, () => writer.append("one\n"));
+	expect(storage.statSync(path).size).toBe(43);
+	const results = await Promise.allSettled(appends);
+	expect(storage.statSync(path)).toEqual(before);
+	await expect(writer.close()).rejects.toBe(failure);
+	expect(storage.statSync(path)).toEqual(before);
+	expect(errors).toEqual([failure]);
+	for (const result of results) {
+		expect(result.status).toBe("rejected");
+		if (result.status === "rejected") expect(result.reason).toBe(failure);
+	}
+});

@@ -599,6 +599,8 @@ class IndexedSessionStorageWriter extends BaseSessionStorageWriter {
 
 	#trackPromise(promise: Promise<void>): Promise<void> {
 		const next = this.#pendingChain.then(async () => {
+			// Even after an earlier failure, this update must finish rolling back its optimistic stat.
+			if (this.getError()) await promise.catch(() => {});
 			this.ensureNoError();
 			try {
 				await promise;
@@ -620,7 +622,6 @@ class IndexedSessionStorageWriter extends BaseSessionStorageWriter {
 	}
 
 	async flush(): Promise<void> {
-		this.ensureNoError();
 		await this.#pendingChain;
 		this.ensureNoError();
 	}
