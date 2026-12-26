@@ -107,21 +107,34 @@ const MAX_FACTS_PER_MEMORY = 5;
 const DEFAULT_LINK_THRESHOLD = 0.35;
 
 const FACT_EXTRACTION_PATTERNS = [
-	{ re: /\b([A-Z][a-zA-Z\s]+?)\s+is\s+(?:a|an|the)?\s*([a-zA-Z\s]+?)\b/g, predicate: "is", objIdx: 2, conf: 0.7 },
-	{ re: /\b([A-Z][a-zA-Z\s]+?)\s+has\s+(?:a|an|the)?\s*([a-zA-Z\d\s]+?)\b/g, predicate: "has", objIdx: 2, conf: 0.6 },
-	{
-		re: /\b([A-Z][a-zA-Z\s]+?)\s+(?:uses?|using|used)\s+(?:a|an|the)?\s*([a-zA-Z\s]+?)\b/g,
-		predicate: "uses",
-		objIdx: 2,
-		conf: 0.6,
-	},
-	{
-		re: /\b([A-Z][a-zA-Z\s]+?)\s+works?\s+(?:at|for|with)\s+([A-Z][a-zA-Z\s]+?)\b/g,
-		predicate: "works_at",
-		objIdx: 2,
-		conf: 0.7,
-	},
+	{ re: /^is$/, predicate: "is", conf: 0.7 },
+	{ re: /^has$/, predicate: "has", conf: 0.6 },
+	{ re: /^(?:uses?|using|used)$/, predicate: "uses", conf: 0.6 },
+	{ re: /^works?$/, predicate: "works_at", conf: 0.7 },
 ] as const;
+
+const CLAUSE_STARTER = /^(?:that|but|because|which|while|when|since|where)$/;
+
+function isClausePredicate(word: string): boolean {
+	return (
+		FACT_EXTRACTION_PATTERNS.some(({ re }) => re.test(word)) ||
+		/^(?:are|was|were|can|will|does|runs|supports|provides|needs|prefers)$/.test(word)
+	);
+}
+
+function startsCoordinatedSubject(words: string[], index: number): boolean {
+	const article = /^(?:a|an|the)$/i.test(words[index] ?? "");
+	return isClausePredicate(words[index + (article ? 2 : 1)]?.toLowerCase() ?? "");
+}
+
+function startsFactClause(words: string[], index: number, objectStart: number): boolean {
+	const word = words[index]?.toLowerCase() ?? "";
+	if (word === "that") return index > objectStart;
+	if (word !== "and") return CLAUSE_STARTER.test(word);
+	// Keep coordinated nouns unless a predicate or clause starter follows.
+	const next = words[index + 1]?.toLowerCase() ?? "";
+	return CLAUSE_STARTER.test(next) || isClausePredicate(next) || startsCoordinatedSubject(words, index + 1);
+}
 
 const TEMPORAL_SCOPE_PATTERNS: readonly [RegExp, string][] = [
 	[/\b(yesterday|today|tomorrow|now|soon|later|earlier)\b/i, "point_in_time"],
@@ -296,9 +309,38 @@ export class EpisodicGraph {
 			});
 		};
 
-		for (const { re, predicate, objIdx, conf } of FACT_EXTRACTION_PATTERNS) {
-			for (const match of bounded.matchAll(re)) {
-				pushFact(match[1] ?? "", predicate, match[objIdx] ?? "", conf);
+		// Scan each run once per predicate, preserving priority at the fact limit.
+		const runs = Array.from(bounded.matchAll(/[a-zA-Z\d'’\s-]+/g), match => match[0].trim().split(/\s+/));
+		for (const { re, predicate, conf } of FACT_EXTRACTION_PATTERNS) {
+			for (const words of runs) {
+				let subject = -1;
+				for (let i = 0; i < words.length; i++) {
+					const word = words[i] ?? "";
+					if (
+						subject < 0 &&
+						(/^[A-Z]/.test(word) || (words[i - 1]?.toLowerCase() === "and" && startsCoordinatedSubject(words, i)))
+					)
+						subject = i;
+					if (subject < 0) continue;
+					if (startsFactClause(words, i, -1)) {
+						subject = -1;
+						continue;
+					}
+					if (!re.test(word)) continue;
+					let start = i + 1;
+					if (predicate === "works_at") {
+						if (!/^(?:at|for|with)$/.test(words[start] ?? "") || !/^[A-Z]/.test(words[start + 1] ?? "")) continue;
+						start++;
+					} else if (/^(?:a|an|the)$/.test(words[start] ?? "")) {
+						start++;
+					}
+					let end = start;
+					while (end < words.length && !startsFactClause(words, end, start)) end++;
+					pushFact(words.slice(subject, i).join(" "), predicate, words.slice(start, end).join(" "), conf);
+					if (facts.length === MAX_FACTS_PER_MEMORY) return facts;
+					subject = -1;
+					i = end;
+				}
 			}
 		}
 		return facts;
