@@ -169,6 +169,10 @@ describe("the root's own files", () => {
 	it("a corrupt root package.json is reported and the lockfile's plugins still load", async () => {
 		await fs.writeFile(path.join(pluginsDir, "package.json"), "{ not json");
 		await installPlugin("linked", healthyManifest("linked"));
+		const target = path.join(tmpRoot, "local");
+		const link = path.join(nodeModules, "linked");
+		await fs.rename(link, target);
+		await fs.symlink(target, link, process.platform === "win32" ? "junction" : "dir");
 		await fs.writeFile(
 			path.join(pluginsDir, "veyyon-plugins.lock.json"),
 			JSON.stringify({ plugins: { linked: { enabled: true } } }),

@@ -15,8 +15,8 @@ import { errorMessage, getPluginsDir, getPluginsLockfile, isEnoent, logger, repo
 import { getConfigDirPaths } from "../../config";
 import {
 	gateProjectPluginRegistry,
-	parseClaudePluginsRegistry,
 	type ProjectPluginGate,
+	parseClaudePluginsRegistry,
 	registerPluginCacheInvalidator,
 } from "../../discovery/helpers";
 import { installLegacyPiSpecifierShim } from "./legacy-pi-compat";
@@ -97,9 +97,33 @@ function reportUnreadablePluginFile(filePath: string, err: unknown, skipped: str
 	});
 }
 
+export async function collectInstalledNames(
+	nodeModulesPath: string,
+	depsKeys: string[],
+	runtimeConfig: PluginRuntimeConfig,
+): Promise<{ names: Set<string>; orphans: string[] }> {
+	// Uninstall can leave both runtime state and a hoisted package behind.
+	// Only a link in node_modules establishes an install without a dependency.
+	const names = new Set(depsKeys);
+	const orphans: string[] = [];
+	for (const name of Object.keys(runtimeConfig.plugins)) {
+		if (names.has(name)) continue;
+		const entry = path.join(nodeModulesPath, name);
+		try {
+			if ((await fs.promises.lstat(entry)).isSymbolicLink()) names.add(name);
+			else orphans.push(name);
+		} catch (err) {
+			if (isEnoent(err)) orphans.push(name);
+			else reportUnreadablePluginFile(entry, err, `the linked plugin "${name}"`);
+		}
+	}
+	return { names, orphans };
+}
+
 /**
- * Per-root enumeration of plugins from `<root>/node_modules`,
- * `<root>/package.json#dependencies`, and `<root>/veyyon-plugins.lock.json#plugins`.
+ * Enumerates declared dependencies and lockfile-only plugins whose entries in
+ * `<root>/node_modules` are symlinks or Windows junctions. A regular directory
+ * left behind by a hoisted dependency does not establish a plugin install.
  * Honors `projectOverrides.disabled` and `projectOverrides.features`. Returns an
  * empty array when the root has no `node_modules` yet.
  */
@@ -131,14 +155,7 @@ async function collectPluginsAtRoot(
 		runtimeConfig = normalizePluginRuntimeConfig({});
 	}
 
-	// Union: dependencies (npm/marketplace installs) ∪ runtime-config plugins
-	// (links + already-recorded installs). Set preserves first-seen order,
-	// putting deps before link-only entries for deterministic output.
-	const names = new Set<string>(depsKeys);
-	for (const name of Object.keys(runtimeConfig.plugins ?? {})) {
-		names.add(name);
-	}
-
+	const { names } = await collectInstalledNames(nodeModulesPath, depsKeys, runtimeConfig);
 	const plugins: ScopedInstalledPlugin[] = [];
 	for (const name of names) {
 		const pluginPkgPath = path.join(nodeModulesPath, name, "package.json");
@@ -216,7 +233,7 @@ export interface GetEnabledPluginsOptions {
  * Get list of enabled plugins with their resolved configurations.
  *
  * Enumerates two plugin sources in order: the user root (`options.pluginsRoot`, else `getPluginsDir(home)`), which
- * contributes the union of its `package.json#dependencies` and `veyyon-plugins.lock.json#plugins`; and, when a project
+ * contributes declared dependencies and links recorded in `veyyon-plugins.lock.json`; and, when a project
  * registry (`.veyyon/plugins/installed_plugins.json`) resolves from `cwd` and the project trust gate allows it, the
  * plugins that registry names by `installPath`. Project scope reads nothing else from its directory: the trust decision
  * covers both the registry bytes and every named payload. Project entries shadow user entries with the same

@@ -35,7 +35,7 @@ import {
 import { withExitGuard } from "../utils";
 import { type CommandResult, refreshBunGitCache, runCommand } from "./bun-git-cache";
 import { installLegacyPiSpecifierShim, loadLegacyPiModule } from "./legacy-pi-compat";
-import { resolvePluginManifestEntries } from "./loader";
+import { collectInstalledNames, resolvePluginManifestEntries } from "./loader";
 
 // =============================================================================
 // Validation
@@ -473,7 +473,8 @@ export class PluginManager {
 		// the symlink itself, so drop that and the runtime state directly. Running
 		// `bun uninstall` here would exit 0 having done nothing and leave the link.
 		if (!(name in deps)) {
-			await unlinkPluginPath(name);
+			// A stale lock entry does not own a hoisted package directory.
+			await unlinkPluginPath(name, { linksOnly: true });
 			delete config.plugins[name];
 			delete config.settings[name];
 			await this.#saveRuntimeConfig();
@@ -516,7 +517,7 @@ export class PluginManager {
 			collectMarketplaceRuntimePackageRealpaths(),
 		]);
 		const plugins: InstalledPlugin[] = [];
-		const installedNames = collectInstalledNames(deps, config);
+		const { names: installedNames } = await collectInstalledNames(getPluginsNodeModules(), Object.keys(deps), config);
 		for (const name of installedNames) {
 			const pluginPath = path.join(getPluginsNodeModules(), name);
 			if (await isMarketplaceRuntimeLink(name, deps, marketplaceRuntimeRealpaths, pluginPath)) continue;
@@ -788,55 +789,6 @@ export class PluginManager {
 				manifestProblem = errorMessage(err);
 			}
 		}
-		// A linked plugin lives in the runtime config and node_modules only, so an
-		// absent manifest does NOT mean an empty profile. Saying "no plugins
-		// installed" while `plugin list` showed linked plugins and their tools were
-		// loading stated the opposite of the rest of the report.
-		const linkedOnlyCount = hasPkgJson ? 0 : Object.keys((await this.#ensureConfigLoaded()).plugins).length;
-		checks.push({
-			name: "package_manifest",
-			status: manifestProblem === undefined ? "ok" : "error",
-			message:
-				manifestProblem === undefined
-					? hasPkgJson
-						? "Found"
-						: linkedOnlyCount > 0
-							? `Not created yet (${linkedOnlyCount} linked plugin${linkedOnlyCount === 1 ? "" : "s"}, no npm install yet)`
-							: "Not created yet (no plugins installed)"
-					: `${pkgJsonPath} could not be read (${manifestProblem}), so no plugin can be resolved. Fix or delete the file and reinstall.`,
-		});
-
-		// Check 3: node_modules exists
-		//
-		// `pathState` for the same reason as check 1: "not needed, nothing installed" and "there but
-		// unreadable" both used to arrive as `false`, and with no `package.json` the second one was
-		// reported as `ok`. The remedy differs completely, so the two answers cannot share a line.
-		const nodeModulesPath = getPluginsNodeModules();
-		const nodeModulesState = await pathState(nodeModulesPath);
-		const hasNodeModules = nodeModulesState === "present";
-		checks.push({
-			name: "node_modules",
-			status: hasNodeModules ? "ok" : nodeModulesState === "unreadable" || hasPkgJson ? "error" : "ok",
-			message: hasNodeModules
-				? "Found"
-				: nodeModulesState === "unreadable"
-					? `Exists at ${nodeModulesPath} but could not be read, so no installed plugin can load. Check its permissions.`
-					: hasPkgJson
-						? // NOT `npm install`. Every install path in this file spawns `bun
-							// install`, so telling the operator to run npm against a bun
-							// lockfile in a directory veyyon owns was advice that either
-							// failed or rewrote state veyyon manages.
-							"Missing, so no installed plugin can load. Fix: run `veyyon plugin doctor --fix`, which " +
-							"reinstalls from the manifest."
-						: // "Not needed" is a claim about the dependency list, so it may only be made when that
-							// list was actually read. `hasPkgJson` is also false for an UNREADABLE manifest, and
-							// saying "no plugins installed" there states as fact the very thing the check above
-							// just said it could not determine, in a report the operator reads as a whole.
-							manifestProblem === undefined
-							? "Not needed (no plugins installed)"
-							: `Not present. Whether an install is needed is unknown, because ${pkgJsonPath} could not be read.`,
-		});
-
 		const deps = pkg.dependencies || {};
 		// BOTH READS ARE REPORTED, NOT PROPAGATED, and this is the third place in `doctor` that had to
 		// learn it. The runtime config and the installed-plugins registry are ordinary file reads that
@@ -870,7 +822,64 @@ export class PluginManager {
 				return new Map<string, Set<string>>();
 			}),
 		]);
-		const installedNames = collectInstalledNames(deps, config);
+		const nodeModulesPath = getPluginsNodeModules();
+		const { names: installedNames, orphans } = await collectInstalledNames(
+			nodeModulesPath,
+			Object.keys(deps),
+			config,
+		);
+		const linkedOnlyCount = hasPkgJson ? 0 : installedNames.size;
+		checks.push({
+			name: "package_manifest",
+			status: manifestProblem === undefined ? "ok" : "error",
+			message:
+				manifestProblem === undefined
+					? hasPkgJson
+						? "Found"
+						: linkedOnlyCount > 0
+							? `Not created yet (${linkedOnlyCount} linked plugin${linkedOnlyCount === 1 ? "" : "s"}, no npm install yet)`
+							: "Not created yet (no plugins installed)"
+					: `${pkgJsonPath} could not be read (${manifestProblem}), so no plugin can be resolved. Fix or delete the file and reinstall.`,
+		});
+
+		// Check 3: node_modules exists
+		//
+		// `pathState` for the same reason as check 1: "not needed, nothing installed" and "there but
+		// unreadable" both used to arrive as `false`, and with no `package.json` the second one was
+		// reported as `ok`. The remedy differs completely, so the two answers cannot share a line.
+		const nodeModulesState = await pathState(nodeModulesPath);
+		const hasNodeModules = nodeModulesState === "present";
+		checks.push({
+			name: "node_modules",
+			status: hasNodeModules ? "ok" : nodeModulesState === "unreadable" || hasPkgJson ? "error" : "ok",
+			message: hasNodeModules
+				? "Found"
+				: nodeModulesState === "unreadable"
+					? `Exists at ${nodeModulesPath} but could not be read, so no installed plugin can load. Check its permissions.`
+					: hasPkgJson
+						? // NOT `npm install`. Every install path in this file spawns `bun
+							// install`, so telling the operator to run npm against a bun
+							// lockfile in a directory veyyon owns was advice that either
+							// failed or rewrote state veyyon manages.
+							"Missing, so no installed plugin can load. Fix: run `veyyon plugin doctor --fix`, which " +
+							"reinstalls from the manifest."
+						: // "Not needed" is a claim about the dependency list, so it may only be made when that
+							// list was actually read. `hasPkgJson` is also false for an UNREADABLE manifest, and
+							// saying "no plugins installed" there states as fact the very thing the check above
+							// just said it could not determine, in a report the operator reads as a whole.
+							manifestProblem === undefined
+							? "Not needed (no plugins installed)"
+							: `Not present. Whether an install is needed is unknown, because ${pkgJsonPath} could not be read.`,
+		});
+
+		for (const name of orphans) {
+			checks.push({
+				name: `orphan:${name}`,
+				status: "warning",
+				message: "Plugin in config but not installed",
+				fixed: options.fix ? await this.#removeOrphanedConfig(name) : false,
+			});
+		}
 
 		for (const name of installedNames) {
 			const pluginPath = path.join(nodeModulesPath, name);
@@ -1098,17 +1107,6 @@ function runBun(args: readonly string[]): Promise<CommandResult> {
 	return runCommand(["bun", ...args], getPluginsDir());
 }
 
-function collectInstalledNames(deps: Record<string, string>, config: PluginRuntimeConfig): Set<string> {
-	const installedNames = new Set<string>();
-	for (const name of Object.keys(deps)) {
-		installedNames.add(name);
-	}
-	for (const name of Object.keys(config.plugins)) {
-		installedNames.add(name);
-	}
-	return installedNames;
-}
-
 async function collectMarketplaceRuntimePackageRealpaths(): Promise<Map<string, Set<string>>> {
 	const registry = await readInstalledPluginsRegistry(getInstalledPluginsRegistryPath());
 	const packageRealpaths = new Map<string, Set<string>>();
@@ -1317,10 +1315,11 @@ async function resolveDryRun(spec: ParsedPluginSpec, packageInstallSpec: string)
  * presence on disk, so both are removed. An entry that is already gone is the
  * intended end state, not an error.
  */
-async function unlinkPluginPath(name: string): Promise<void> {
+async function unlinkPluginPath(name: string, { linksOnly = false } = {}): Promise<void> {
 	const linkPath = path.join(getPluginsNodeModules(), name);
 	try {
 		const stats = await fs.promises.lstat(linkPath);
+		if (linksOnly && !stats.isSymbolicLink()) return;
 		if (stats.isSymbolicLink() || stats.isFile()) {
 			await fs.promises.unlink(linkPath);
 		} else if (stats.isDirectory()) {
