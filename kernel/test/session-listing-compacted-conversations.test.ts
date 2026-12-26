@@ -1,5 +1,7 @@
 import { describe, expect, it } from "bun:test";
-import { getRecentSessions, listSessionsReadOnly } from "../src/session/session-listing";
+import * as path from "node:path";
+import { SESSION_LIST_INDEX_FILE } from "../src/session/session-list-index";
+import { getRecentSessions, listSessions, listSessionsReadOnly } from "../src/session/session-listing";
 import { MemorySessionStorage } from "../src/session/session-storage";
 
 const dir = "/sessions/project";
@@ -17,6 +19,39 @@ function session(...entries: object[]): MemorySessionStorage {
 describe("recent sessions after compaction", () => {
 	it("skips a header alone", async () => {
 		expect(await getRecentSessions(dir, 4, session())).toEqual([]);
+	});
+
+	it("rescans unchanged conversations cached without a summary in v2", async () => {
+		const storage = session(compaction);
+		const { size, mtimeMs } = storage.statSync(file);
+		const index = path.join(dir, SESSION_LIST_INDEX_FILE);
+		storage.writeTextSync(
+			index,
+			JSON.stringify({
+				version: 2,
+				rows: {
+					[file]: { size, mtimeMs, withStatus: true, firstMessage: "(no messages)", allMessagesText: "" },
+				},
+			}),
+		);
+		expect((await listSessions(dir, storage))[0].firstMessage).toBe("Restore the index");
+	});
+
+	it("skips a control-only summary", async () => {
+		expect(await getRecentSessions(dir, 4, session({ type: "compaction", summary: "\u0007" }))).toEqual([]);
+	});
+
+	it("skips a blank summary followed by a whitespace-only reply", async () => {
+		const storage = session(
+			{ type: "compaction", summary: "  " },
+			{ type: "message", message: { role: "assistant", content: " " } },
+		);
+		expect(await getRecentSessions(dir, 4, storage)).toEqual([]);
+	});
+
+	it("skips control-only lines before a meaningful summary", async () => {
+		const storage = session({ type: "compaction", shortSummary: "\u0007", summary: "\u0007\nResume work" });
+		expect((await getRecentSessions(dir, 4, storage))[0].name).toBe("Resume work");
 	});
 
 	it("uses the first nonblank summary line and retains the resume path", async () => {

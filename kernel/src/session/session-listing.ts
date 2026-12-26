@@ -299,13 +299,24 @@ function countMessageMarkers(content: string): number {
 	return count;
 }
 
+function firstDisplayLine(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	for (const [line] of value.matchAll(/[^\r\n]+/g)) {
+		const name = sanitizeSessionName(line);
+		if (name) return name;
+	}
+	return undefined;
+}
+
 function extractFirstDisplayMessageFromPrefix(content: string): string | undefined {
 	let fallback: string | undefined;
 	let index = content.indexOf('"role"');
 
 	while (index !== -1) {
 		const role = extractStringProperty(content, "role", index);
-		const text = extractStringProperty(content, "content", index) ?? extractStringProperty(content, "text", index);
+		const text = firstDisplayLine(
+			extractStringProperty(content, "content", index) ?? extractStringProperty(content, "text", index),
+		);
 		if (text) {
 			if (role === "user") return text;
 			if (!fallback && (role === "developer" || role === "assistant")) fallback = text;
@@ -421,31 +432,26 @@ function walkListEntries(entries: Record<string, unknown>[]): {
 	for (let i = 1; i < entries.length; i++) {
 		const entry = entries[i] as { type?: string; message?: Message; shortSummary?: string; summary?: string };
 		if (entry.type === "compaction") {
-			if (typeof entry.shortSummary === "string" && entry.shortSummary.trim()) {
-				shortSummary = boundListText(entry.shortSummary.trim());
-			}
-			if (typeof entry.summary === "string") {
-				const line = entry.summary
-					.trim()
-					.split(/[\r\n]/, 1)[0]
-					.trim();
-				if (line) compactionSummary = boundListText(line);
-			}
+			const short = firstDisplayLine(entry.shortSummary);
+			if (short) shortSummary = boundListText(short);
+			const summary = firstDisplayLine(entry.summary);
+			if (summary) compactionSummary = boundListText(summary);
 		}
 		if (entry.type === "message" && entry.message) {
 			parsedMessageCount++;
 			if (textChars >= SESSION_LIST_TEXT_CHARS && firstMessage) continue;
 			if (entry.message.role === "user" || entry.message.role === "assistant") {
 				const textContent = contentText(entry.message.content, { separator: " " });
-				if (textContent) {
+				const line = firstDisplayLine(textContent);
+				if (line) {
 					if (textChars < SESSION_LIST_TEXT_CHARS) {
 						allMessages.push(textContent);
 						textChars += textContent.length + 1;
 					}
 					if (!firstMessage && entry.message.role === "user") {
-						firstMessage = textContent;
+						firstMessage = line;
 					} else if (!firstMessage && !firstAssistant && entry.message.role === "assistant") {
-						firstAssistant = boundListText(textContent.trim());
+						firstAssistant = boundListText(line);
 					}
 				}
 			}
@@ -970,7 +976,10 @@ export async function findMostRecentSession(
  * left off" line pointed at the CURRENT launch's own blank session
  * ("Untitled · 11:48 AM · just now"), which is self-referential noise. */
 function isBlankSession(info: SessionInfo): boolean {
-	return !sanitizeSessionName(info.title) && (!info.firstMessage || info.firstMessage === "(no messages)");
+	return (
+		!sanitizeSessionName(info.title) &&
+		!sanitizeSessionName(info.firstMessage === "(no messages)" ? undefined : info.firstMessage)
+	);
 }
 
 /** Get recent sessions for display in the welcome screen. Blank sessions
