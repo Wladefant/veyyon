@@ -587,7 +587,7 @@ async function vetToolCall<TParameters extends TSchema, TDetails>(
 
 /** A tool's result, or the error it threw with a result holding that error's message. */
 interface ExecutedCall<TParameters extends TSchema, TDetails> {
-	result: { content: AgentToolResult<TDetails, TParameters>["content"]; details?: TDetails };
+	result: { content: AgentToolResult<TDetails, TParameters>["content"]; details?: TDetails; isError?: boolean };
 	error: Error | undefined;
 }
 
@@ -603,6 +603,7 @@ async function rewrittenResult<TParameters extends TSchema, TDetails>(
 	{ result, error }: ExecutedCall<TParameters, TDetails>,
 ): Promise<AgentToolResult<TDetails, TParameters> | undefined> {
 	if (!runner?.hasHandlers("tool_result")) return undefined;
+	const isError = !!error || result.isError === true;
 	const resultResult = await runner.emitToolResult({
 		type: "tool_result",
 		toolName: tool.name,
@@ -610,7 +611,7 @@ async function rewrittenResult<TParameters extends TSchema, TDetails>(
 		input: normalizeToolEventInput(tool.name, resolveToolEventInput(tool, params as Record<string, unknown>)),
 		content: result.content,
 		details: result.details,
-		isError: !!error,
+		isError,
 	});
 	if (!resultResult) return undefined;
 
@@ -621,7 +622,7 @@ async function rewrittenResult<TParameters extends TSchema, TDetails>(
 	// original execution outcome stands. This lets a handler rewrite a failed
 	// call's model-visible content/details while keeping it an error, flip a
 	// failure to success, or flag a success as an error.
-	const effectiveError = resultResult.isError ?? !!error;
+	const effectiveError = resultResult.isError ?? isError;
 
 	// Return the (possibly modified) result carrying the error flag rather than
 	// rethrowing the original exception. The agent loop honors
