@@ -74,7 +74,8 @@ export interface MnemopiBackendConfig {
 function expandMnemopiDbPath(input: string): string {
 	// Accept Windows home shorthand on POSIX without rewriting literal backslashes elsewhere.
 	const shorthand = input.startsWith("~\\") ? input.replaceAll("\\", "/") : input;
-	const expanded = stripWindowsExtendedLengthPathPrefix(expandTilde(shorthand));
+	const homeRelative = shorthand === "~" || shorthand.startsWith("~/");
+	const expanded = stripWindowsExtendedLengthPathPrefix(homeRelative ? expandTilde(shorthand) : shorthand);
 	// Normalizing would collapse ".." even when it follows a symlink.
 	return path.sep === "\\" ? expanded.replaceAll("/", "\\") : expanded;
 }

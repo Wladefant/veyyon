@@ -13,6 +13,7 @@ describe("configured Mnemopi database paths", () => {
 		[" ~/memory/data.db ", path.join(os.homedir(), "memory", "data.db")],
 		["~\\memory\\data.db", path.join(os.homedir(), "memory", "data.db")],
 		["~", os.homedir()],
+		["~otheruser/data.db", "~otheruser/data.db"],
 		[extended, process.platform === "win32" ? "C:\\memory\\data.db" : extended],
 		["C:\\memory\\data.db", "C:\\memory\\data.db"],
 		["memory\\data.db", "memory\\data.db"],
