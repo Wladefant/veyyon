@@ -6,6 +6,7 @@
  * Split out of `tui.ts`. Nothing here reads the composed frame or the commit
  * ledger — this is what the engine says to the terminal, not what it paints.
  */
+import type { Terminal } from "../terminal";
 import {
 	ImageProtocol,
 	isInsideTerminalMultiplexer,
@@ -117,7 +118,6 @@ export function resizeRepaintsInPlace(hostOwnsGridOnResize = false): boolean {
  * outcome that changes rendering.
  */
 export interface SixelProbeHost {
-	write(data: string): void;
 	addInputListener(listener: InputListener): () => void;
 	/** Sixel turned out to be supported and the image protocol has been set. */
 	onSixelDiscovered(): void;
@@ -161,7 +161,7 @@ export class SixelProbe {
 		this.#host = host;
 	}
 
-	start(): void {
+	start(terminal: Pick<Terminal, "write" | "onDa1Response">): void {
 		if (TERMINAL.imageProtocol) return;
 		if (process.platform !== "win32") return;
 		if (!Bun.env.WT_SESSION) return;
@@ -170,9 +170,14 @@ export class SixelProbe {
 		this.#clear();
 		this.#pendingDa = true;
 		this.#pendingGraphics = true;
-		this.#unsubscribe = this.#host.addInputListener(data => this.#handleInput(data));
-		this.#host.write("\x1b[c");
-		this.#host.write("\x1b[?2;1;0S");
+		const unsubscribeInput = this.#host.addInputListener(data => this.#handleInput(data));
+		const unsubscribeDa = terminal.onDa1Response?.(data => this.#handleInput(data));
+		this.#unsubscribe = () => {
+			unsubscribeInput();
+			unsubscribeDa?.();
+		};
+		terminal.write("\x1b[c");
+		terminal.write("\x1b[?2;1;0S");
 		this.#timeout = setTimeout(() => {
 			this.#finish(false);
 		}, 250);
