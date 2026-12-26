@@ -528,9 +528,24 @@ function emitWholeTranscript(
 	out: ContextMessages,
 	options: BuildSessionContextOptions | undefined,
 ): void {
-	for (const entry of path) {
+	for (let index = 0; index < path.length; index++) {
+		const entry = path[index];
 		if (entry.type === "compaction") {
 			out.trackReset(entry);
+			// Legacy frame rescue wrote a second snapcompact entry for the same span.
+			const next = path[index + 1];
+			if (
+				next?.type === "compaction" &&
+				"method" in entry &&
+				entry.method === "snapcompact" &&
+				"method" in next &&
+				next.method === "snapcompact" &&
+				next.parentId === entry.id &&
+				next.firstKeptEntryId === entry.firstKeptEntryId &&
+				next.tokensBefore === entry.tokensBefore
+			) {
+				continue;
+			}
 			out.push(compactionSummaryMessage(entry, options));
 		} else {
 			out.append(entry);
