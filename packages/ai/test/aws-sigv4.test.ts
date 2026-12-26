@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { formatAmzDate, getSigningKey, signRequest, toHex } from "@veyyon/ai/providers/aws-sigv4";
+import { canonicalQuery, formatAmzDate, getSigningKey, signRequest, toHex } from "@veyyon/ai/providers/aws-sigv4";
 
 // Canonical AWS SigV4 test vectors. Sourced from the
 // `aws-sig-v4-test-suite` published with the SigV4 spec.
@@ -30,7 +30,47 @@ describe("aws-sigv4 helpers", () => {
 	});
 });
 
+describe("canonicalQuery", () => {
+	test("sorts encoded names before ASCII letters", () => {
+		expect(canonicalQuery("x=2&%7b=1")).toBe("%7B=1&x=2");
+	});
+
+	test("orders uppercase names before lowercase names", () => {
+		expect(canonicalQuery("a=1&%5A=2")).toBe("Z=2&a=1");
+	});
+
+	test("breaks ties by encoded value", () => {
+		expect(canonicalQuery("x=a&%78=%7B")).toBe("x=%7B&x=a");
+	});
+
+	test("keeps valueless parameters with an empty value", () => {
+		expect(canonicalQuery("flag&empty=")).toBe("empty=&flag=");
+	});
+
+	test("sorts a chain of names and values while preserving embedded equals signs", () => {
+		expect(canonicalQuery("z&x=b=c&%7B=1&A=2&x=%7B")).toBe("%7B=1&A=2&x=%7B&x=b%3Dc&z=");
+	});
+});
+
 describe("aws-sigv4 signRequest", () => {
+	test("signs a query with encoded names and repeated keys", async () => {
+		const signed = await signRequest({
+			method: "GET",
+			host: "example.amazonaws.com",
+			path: "/",
+			query: "x=a&%7B=1&x=%7B",
+			body: new Uint8Array(0),
+			region: REGION,
+			service: SERVICE,
+			credentials: CREDS,
+			date: DATE,
+		});
+		// Python hashlib/hmac reference using the canonical query %7B=1&x=%7B&x=a.
+		expect(signed.authorization.split("Signature=")[1]).toBe(
+			"bec84b336275d42071a2ba3fb42e93cc084b096f4aa5f2d8a370d15b2bac88a3",
+		);
+	});
+
 	test("GET with empty body matches @smithy/signature-v4 reference", async () => {
 		// Reference signatures cross-verified once against `@smithy/signature-v4`
 		// (with `@aws-crypto/sha256-js` as the hash) signing the same request
