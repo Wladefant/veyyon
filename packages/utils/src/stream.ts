@@ -509,24 +509,6 @@ export interface ParseJsonlLenientOptions {
 }
 
 /**
- * Where parsing resumes after `parseChunk` stopped on an error at `read`, or 0 when no line follows.
- *
- * `read > 0` means `parseChunk` consumed good record(s), already collected, and the error belongs to the
- * NEXT record: `read` points at the delimiter just before it. Parsing resumes past the good records
- * WITHOUT counting a skip; the malformed record resurfaces at the head (`read === 0`) on the next pass,
- * where it is skipped and reported through `onSkip` exactly once. Counting here as well is what
- * double-reported every malformed line.
- */
-function resumeAfterError(buffer: string, read: number, consumed: number, options?: ParseJsonlLenientOptions): number {
-	const nextNewline = buffer.indexOf("\n", read);
-	if (read === 0) {
-		const snippetEnd = nextNewline === -1 ? 200 : Math.min(nextNewline, 200);
-		options?.onSkip?.({ offset: consumed, snippet: buffer.slice(0, snippetEnd) });
-	}
-	return nextNewline + 1;
-}
-
-/**
  * Parse a complete JSONL string, skipping malformed lines instead of throwing.
  *
  * Uses `Bun.JSONL.parseChunk` internally. On parse errors, the malformed
@@ -543,16 +525,26 @@ export function parseJsonlLenient<T>(buffer: string, options?: ParseJsonlLenient
 	// Each parse between skips is kept whole and joined once at the end: spreading a batch into `push`
 	// passes every record as a call argument, which throws `RangeError` past about a million of them.
 	const batches: unknown[][] = [];
-	let consumed = 0;
+	let cursor = 0;
 
-	while (buffer.length > 0) {
-		const { values, error, read, done } = Bun.JSONL.parseChunk(buffer);
+	while (cursor < buffer.length) {
+		const { values, error, read, done } = Bun.JSONL.parseChunk(buffer, cursor);
 		if (values.length > 0) batches.push(values);
-		const step = error ? resumeAfterError(buffer, read, consumed, options) : read;
-		if (step === 0) break;
-		consumed += step;
-		buffer = buffer.substring(step);
 		if (done && !error) break;
+
+		// Bun returns an absolute index. After good records it points at the delimiter
+		// before the bad line, so retry that line before reporting a skip.
+		let nextCursor = read;
+		if (error) {
+			const nextNewline = buffer.indexOf("\n", read);
+			if (read === cursor) {
+				const snippetEnd = Math.min(cursor + 200, nextNewline === -1 ? buffer.length : nextNewline);
+				options?.onSkip?.({ offset: cursor, snippet: buffer.slice(cursor, snippetEnd) });
+			}
+			nextCursor = nextNewline === -1 ? buffer.length : nextNewline + 1;
+		}
+		if (nextCursor <= cursor) break;
+		cursor = nextCursor;
 	}
 	return (batches.length === 1 ? batches[0] : batches.flat()) as T[];
 }
