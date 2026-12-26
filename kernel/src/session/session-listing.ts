@@ -299,13 +299,24 @@ function countMessageMarkers(content: string): number {
 	return count;
 }
 
+function firstDisplayLine(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	for (const [line] of value.matchAll(/[^\r\n]+/g)) {
+		const name = sanitizeSessionName(line);
+		if (name) return name;
+	}
+	return undefined;
+}
+
 function extractFirstDisplayMessageFromPrefix(content: string): string | undefined {
 	let fallback: string | undefined;
 	let index = content.indexOf('"role"');
 
 	while (index !== -1) {
 		const role = extractStringProperty(content, "role", index);
-		const text = extractStringProperty(content, "content", index) ?? extractStringProperty(content, "text", index);
+		const text = firstDisplayLine(
+			extractStringProperty(content, "content", index) ?? extractStringProperty(content, "text", index),
+		);
 		if (text) {
 			if (role === "user") return text;
 			if (!fallback && (role === "developer" || role === "assistant")) fallback = text;
@@ -408,35 +419,45 @@ function walkListEntries(entries: Record<string, unknown>[]): {
 	/** Message texts in file order, stopped once they reach {@link SESSION_LIST_TEXT_CHARS}. */
 	allMessages: string[];
 	shortSummary: string | undefined;
+	compactionSummary: string;
+	firstAssistant: string;
 } {
 	let parsedMessageCount = 0;
 	let firstMessage = "";
 	const allMessages: string[] = [];
 	let textChars = 0;
 	let shortSummary: string | undefined;
+	let compactionSummary = "";
+	let firstAssistant = "";
 	for (let i = 1; i < entries.length; i++) {
-		const entry = entries[i] as { type?: string; message?: Message; shortSummary?: string };
-		if (entry.type === "compaction" && typeof entry.shortSummary === "string") {
-			shortSummary = entry.shortSummary;
+		const entry = entries[i] as { type?: string; message?: Message; shortSummary?: string; summary?: string };
+		if (entry.type === "compaction") {
+			const short = firstDisplayLine(entry.shortSummary);
+			if (short) shortSummary = boundListText(short);
+			const summary = firstDisplayLine(entry.summary);
+			if (summary) compactionSummary = boundListText(summary);
 		}
 		if (entry.type === "message" && entry.message) {
 			parsedMessageCount++;
 			if (textChars >= SESSION_LIST_TEXT_CHARS && firstMessage) continue;
 			if (entry.message.role === "user" || entry.message.role === "assistant") {
 				const textContent = contentText(entry.message.content, { separator: " " });
-				if (textContent) {
+				const line = firstDisplayLine(textContent);
+				if (line) {
 					if (textChars < SESSION_LIST_TEXT_CHARS) {
 						allMessages.push(textContent);
 						textChars += textContent.length + 1;
 					}
 					if (!firstMessage && entry.message.role === "user") {
-						firstMessage = textContent;
+						firstMessage = line;
+					} else if (!firstMessage && !firstAssistant && entry.message.role === "assistant") {
+						firstAssistant = boundListText(line);
 					}
 				}
 			}
 		}
 	}
-	return { parsedMessageCount, firstMessage, allMessages, shortSummary };
+	return { parsedMessageCount, firstMessage, allMessages, shortSummary, compactionSummary, firstAssistant };
 }
 
 /**
@@ -565,7 +586,13 @@ async function scanSessionFile(
 			walked = walkListEntries(parseJsonlLenient<Record<string, unknown>>(wide));
 		}
 		const { parsedMessageCount, allMessages, shortSummary } = walked;
-		const firstMessage = boundListText(walked.firstMessage || (extractFirstDisplayMessageFromPrefix(scanned) ?? ""));
+		const firstMessage = boundListText(
+			walked.firstMessage ||
+				shortSummary ||
+				walked.compactionSummary ||
+				walked.firstAssistant ||
+				(extractFirstDisplayMessageFromPrefix(scanned) ?? ""),
+		);
 		const messageCount = Math.max(parsedMessageCount, countMessageMarkers(scanned));
 		const info: SessionInfo = {
 			path: file,
@@ -943,13 +970,16 @@ export async function findMostRecentSession(
 	return newest?.path ?? null;
 }
 
-/** True when a session has neither a title nor any user message — nothing a
+/** True when a session has neither a title nor displayable conversation text — nothing a
  * human could recognize or want to continue. Every launch creates one such
  * empty file, so without this filter the welcome hero's "continue where you
  * left off" line pointed at the CURRENT launch's own blank session
  * ("Untitled · 11:48 AM · just now"), which is self-referential noise. */
 function isBlankSession(info: SessionInfo): boolean {
-	return !sanitizeSessionName(info.title) && (!info.firstMessage || info.firstMessage === "(no messages)");
+	return (
+		!sanitizeSessionName(info.title) &&
+		!sanitizeSessionName(info.firstMessage === "(no messages)" ? undefined : info.firstMessage)
+	);
 }
 
 /** Get recent sessions for display in the welcome screen. Blank sessions
