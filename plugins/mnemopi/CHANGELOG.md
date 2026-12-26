@@ -6,6 +6,7 @@
 
 ### Fixed
 
+- Plain-line extraction retains up to 20 facts per memory. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))
 - Embedding model changes retain stored vectors until the entire rebuild succeeds. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))
 - Background embeddings skip deleted or superseded memories and memories whose embedding text changed during generation. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))
 - Dense recall scores only vectors from the active embedding model. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))
