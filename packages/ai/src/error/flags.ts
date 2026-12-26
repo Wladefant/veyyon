@@ -14,7 +14,7 @@
  */
 import { extractHttpStatusFromError } from "@veyyon/utils/fetch-retry";
 import { STREAM_FRAME_LIMIT_ERROR_NAME } from "@veyyon/utils/stream-frame-limit";
-import type { Api, AssistantMessage } from "../types";
+import type { Api, AssistantMessage, Usage } from "../types";
 import { STREAM_ENVELOPE_ERROR_PREFIX } from "./classes";
 import { withoutStackTrace } from "./domains/account";
 import {
@@ -383,10 +383,16 @@ export function attach<E extends object>(error: E, id: number): E {
 	return error;
 }
 
-export function isContextOverflow(message: AssistantMessage, contextWindow?: number): boolean {
+export interface ContextOverflowMessage
+	extends Pick<AssistantMessage, "errorId" | "stopReason" | "errorMessage" | "errorStatus"> {
+	readonly usage?: Pick<Usage, "input" | "cacheRead" | "cacheWrite">;
+}
+
+export function isContextOverflow(message: ContextOverflowMessage, contextWindow?: number): boolean {
 	if (is(message.errorId, Flag.ContextOverflow)) return true;
-	if (contextWindow) {
-		const inputTokens = message.usage.input + message.usage.cacheRead + message.usage.cacheWrite;
+	const usage = message.usage;
+	if (contextWindow && usage) {
+		const inputTokens = usage.input + usage.cacheRead + usage.cacheWrite;
 		if (inputTokens > contextWindow) return true;
 	}
 	if (message.stopReason !== "error" || !message.errorMessage) return false;
