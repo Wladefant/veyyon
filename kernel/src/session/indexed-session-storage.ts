@@ -4,6 +4,7 @@ import { sessionFileStem } from "@veyyon/utils/session-file";
 import {
 	BaseSessionStorageWriter,
 	filterStorageMapKeys,
+	isSessionBackupSibling,
 	type SessionFileBody,
 	type SessionStorage,
 	type SessionStorageStat,
@@ -384,7 +385,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		const prefix = artifactsDir.endsWith("/") ? artifactsDir : `${artifactsDir}/`;
 		const paths = [sessionPath];
 		for (const key of this.#index.keys()) {
-			if (key.startsWith(prefix)) paths.push(key);
+			if (key.startsWith(prefix) || isSessionBackupSibling(sessionPath, key)) paths.push(key);
 		}
 
 		for (const path of paths) await this.#awaitPath(path);
