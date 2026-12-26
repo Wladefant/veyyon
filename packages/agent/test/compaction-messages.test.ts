@@ -337,19 +337,32 @@ describe("convertMessageToLlm: pruned tool results", () => {
 		expect(attributionOf(converted)).toBe("agent");
 	});
 
-	it("collapses a pruned tool result to a single joined text block", () => {
-		const converted = convertMessageToLlm(
-			toolResult({
-				prunedAt: 12345,
-				content: [{ type: "text", text: "part one " }, image, { type: "text", text: "part two" }],
-			}),
-		);
-		expect(converted?.content).toEqual([{ type: "text", text: "part one part two" }]);
+	function replay(content: ToolResultMessage["content"]) {
+		return defaultConvertToLlm([toolResult({ prunedAt: 12345, content })])[0]?.content;
+	}
+
+	it("replays the image after the joined placeholder in a pruned tool result", () => {
+		const before: TextContent = { type: "text", text: "[Output " };
+		const after: TextContent = { type: "text", text: "truncated]" };
+		expect(replay([before, image, after])).toEqual([{ type: "text", text: "[Output truncated]" }, image]);
 	});
 
-	it("substitutes the truncation marker when a pruned result has no text blocks", () => {
-		const converted = convertMessageToLlm(toolResult({ prunedAt: 12345, content: [image] }));
-		expect(converted?.content).toEqual([{ type: "text", text: "[Output truncated]" }]);
+	it("keeps images in order around the first text block", () => {
+		const other: ImageContent = { ...image, data: "b3RoZXI=" };
+		const text: TextContent = { type: "text", text: "summary" };
+		expect(replay([image, text, other])).toEqual([image, text, other]);
+	});
+
+	it("prepends the truncation marker to an image-only pruned result", () => {
+		expect(replay([image])).toEqual([{ type: "text", text: "[Output truncated]" }, image]);
+	});
+
+	it("joins a text-only pruned result into one block", () => {
+		const content: TextContent[] = [
+			{ type: "text", text: "part one " },
+			{ type: "text", text: "part two" },
+		];
+		expect(replay(content)).toEqual([{ type: "text", text: "part one part two" }]);
 	});
 });
 

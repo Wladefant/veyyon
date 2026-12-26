@@ -106,7 +106,12 @@ function getPrunedToolResultContent(message: ToolResultMessage): (TextContent | 
 	}
 	const textBlocks = message.content.filter((content): content is TextContent => content.type === "text");
 	const text = textBlocks.map(block => block.text).join("") || "[Output truncated]";
-	return [{ type: "text", text }];
+	const firstTextIndex = message.content.findIndex(block => block.type === "text");
+	const content: (TextContent | ImageContent | VideoContent)[] = message.content.filter(
+		block => block.type !== "text",
+	);
+	content.splice(Math.max(0, firstTextIndex), 0, { type: "text", text });
+	return content;
 }
 
 export function renderBranchSummaryContext(summary: string): string {
