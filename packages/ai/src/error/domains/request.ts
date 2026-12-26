@@ -63,6 +63,7 @@ export const overflowDomain: ErrorDomain = {
 			flags: Flag.ContextOverflow,
 			name: "context-overflow-prose",
 			why: "Every provider says 'too long' in its own words and none of them says it with a status: 413 and 400 both carry it, and a bare '400 (no body)' carries nothing else at all.",
+			structural: signal => signal.status !== 429 && signal.status !== 402,
 			text: matchesOverflowText,
 		},
 	],

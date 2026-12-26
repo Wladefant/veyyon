@@ -389,7 +389,9 @@ export function isContextOverflow(message: AssistantMessage, contextWindow?: num
 		const inputTokens = message.usage.input + message.usage.cacheRead + message.usage.cacheWrite;
 		if (inputTokens > contextWindow) return true;
 	}
-	return message.stopReason === "error" && !!message.errorMessage && matchesOverflowText(message.errorMessage);
+	if (message.stopReason !== "error" || !message.errorMessage) return false;
+	const httpStatus = message.errorStatus ?? statusFromId(message.errorId) ?? status({ message: message.errorMessage });
+	return httpStatus !== 429 && httpStatus !== 402 && matchesOverflowText(message.errorMessage);
 }
 
 // The stream-corruption vocabulary belongs to the transport family, which is the only place that
