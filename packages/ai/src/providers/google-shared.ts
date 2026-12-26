@@ -854,8 +854,16 @@ export async function consumeGoogleStream<T extends GoogleApiType>(args: {
 
 	for await (const chunk of googleStream) {
 		if (chunk.error) {
-			const detail = chunk.error.message || chunk.error.status || "unknown error";
-			const message = `Google API stream error: ${detail}`;
+			const { status, message: description, details } = chunk.error;
+			let detail = [status, description].filter(Boolean).join(": ") || "unknown error";
+			if (details?.length) {
+				try {
+					detail += ` ${JSON.stringify(details)}`;
+				} catch {
+					// Non-JSON details must never mask the original RPC error.
+				}
+			}
+			const message = `Google API stream error: ${AIError.boundProviderErrorDetail(detail)}`;
 			throw typeof chunk.error.code === "number" && chunk.error.code >= 400
 				? new AIError.GoogleApiError(message, chunk.error.code)
 				: new AIError.ProviderResponseError(message, { provider: model.provider, kind: "output" });
