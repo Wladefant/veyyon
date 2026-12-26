@@ -481,7 +481,7 @@ function detectChatCompat(spec: ModelSpec<"openai-completions">, t: ChatCompatTr
 		// means on an OpenAI-compatible endpoint.
 		supportsToolChoice: !t.isDirectDeepseekReasoning,
 		supportsForcedToolChoice: !t.requiresEnabledThinking,
-		supportsNamedToolChoice: provider !== "llama.cpp",
+		supportsNamedToolChoice: provider !== "llama.cpp" && provider !== "lm-studio",
 		maxTokensField: usesMaxTokensField(t) ? "max_tokens" : "max_completion_tokens",
 		requiresToolResultName: t.isMistral,
 		requiresAssistantAfterToolResult: t.isMistral,
