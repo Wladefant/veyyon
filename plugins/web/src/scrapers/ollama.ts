@@ -39,6 +39,8 @@ const RESERVED_ROOTS = new Set([
 	"privacy",
 	"license",
 	"settings",
+	"pricing",
+	"account",
 ]);
 
 function extractMetaDescription(html: string): string | null {
@@ -99,6 +101,7 @@ interface OllamaModelRef {
 	modelRef: string;
 	baseRef: string;
 	pageUrl: string;
+	isShorthand: boolean;
 }
 
 function parseOllamaUrl(url: string): OllamaModelRef | null {
@@ -110,21 +113,22 @@ function parseOllamaUrl(url: string): OllamaModelRef | null {
 		const parts = parsed.pathname.split("/").filter(Boolean);
 		if (parts.length === 0) return null;
 
-		if (parts[0] === "library" && parts.length >= 2) {
-			const modelRef = decodeURIComponent(parts[1]);
+		const isShorthand = parts.length === 1 && !RESERVED_ROOTS.has(parts[0].toLowerCase());
+		if (isShorthand || (parts[0] === "library" && parts.length >= 2)) {
+			const modelRef = decodeURIComponent(isShorthand ? parts[0] : parts[1]);
 			const baseRef = modelRef.split(":")[0] ?? modelRef;
 			const pageUrl = `${parsed.origin}/${buildModelPath(["library", baseRef])}`;
-			return { modelRef, baseRef, pageUrl };
+			return { modelRef, baseRef, pageUrl, isShorthand };
 		}
 
-		if (parts.length >= 2 && !RESERVED_ROOTS.has(parts[0])) {
+		if (parts.length >= 2 && !RESERVED_ROOTS.has(parts[0].toLowerCase())) {
 			const namespace = decodeURIComponent(parts[0]);
 			const model = decodeURIComponent(parts[1]);
 			const modelBase = model.split(":")[0] ?? model;
 			const modelRef = `${namespace}/${model}`;
 			const baseRef = `${namespace}/${modelBase}`;
 			const pageUrl = `${parsed.origin}/${buildModelPath([namespace, modelBase])}`;
-			return { modelRef, baseRef, pageUrl };
+			return { modelRef, baseRef, pageUrl, isShorthand: false };
 		}
 	} catch {
 		// `new URL` / `decodeURIComponent` on operator-supplied text: a malformed
@@ -193,16 +197,10 @@ function ollamaSizeLine(
  */
 function collectOllamaFacts(
 	{ modelRef, baseRef }: OllamaModelRef,
-	models: OllamaTagModel[],
+	matchingModels: OllamaTagModel[],
 	html: string,
 ): OllamaModelFacts {
 	const htmlTags = html ? extractTagsFromHtml(html, baseRef) : [];
-	const baseLower = baseRef.toLowerCase();
-	const matchingModels = models.filter(model => {
-		const name = (model.model ?? model.name ?? "").toLowerCase();
-		return name === baseLower || name.startsWith(`${baseLower}:`);
-	});
-
 	const tagRef = modelRef.includes(":") ? modelRef : null;
 	const selectedTag = tagRef ? matchingModels.find(model => (model.model ?? model.name ?? "") === tagRef) : null;
 	const availableTags = matchingModels.map(model => model.model ?? model.name ?? "").filter(tag => tag.length > 0);
@@ -251,8 +249,20 @@ export const handleOllama: SpecialHandler = async (
 			loadPage(parsed.pageUrl, { timeout, signal }),
 		]);
 		const tagsData = tagsResult.ok ? tryParseJson<OllamaTagsResponse>(tagsResult.content) : null;
+		const models = Array.isArray(tagsData?.models) ? tagsData.models : null;
+		const { baseRef, modelRef } = parsed;
+		const baseLower = baseRef.toLowerCase();
+		const matchingModels = (models ?? []).filter(model => {
+			const name = (model.model ?? model.name ?? "").toLowerCase();
+			return name === baseLower || name.startsWith(`${baseLower}:`);
+		});
+		if (parsed.isShorthand && models) {
+			if (matchingModels.length === 0) return null;
+			if (modelRef.includes(":") && !matchingModels.some(model => (model.model ?? model.name) === modelRef))
+				return null;
+		}
 		const html = pageResult.ok ? pageResult.content : "";
-		const md = renderOllamaModel(collectOllamaFacts(parsed, tagsData?.models ?? [], html));
+		const md = renderOllamaModel(collectOllamaFacts(parsed, matchingModels, html));
 
 		return buildResult(md, {
 			url,
