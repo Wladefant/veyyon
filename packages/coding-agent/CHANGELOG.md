@@ -14,6 +14,8 @@
 
 ### Fixed
 
+- Preserve explicit empty agent tool lists so child agents do not inherit all tools ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
+
 - Show the storage error when a Mnemopi write fails ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Reject marketplace plugin source paths that escape their root during install and dry runs ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Prefer image-capable models when `inspect_image` falls back from a text-only model ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
