@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- GitHub URL reads distinguish merged pull requests from other closed pull requests and show deleted authors as `@ghost` on issues, pull requests and comments (Refs #107).
 - Spotify and Vimeo fetch oEmbed metadata in parallel with Spotify page HTML and Vimeo player configuration, respectively (Refs #107).
 - `loadPage` preserves the HTTP success status for responses without a body (Refs #107).
 - GitHub fetches repository metadata, files and README in parallel, and fetches Actions runs alongside their jobs (Refs #107).
