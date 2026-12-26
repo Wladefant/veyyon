@@ -512,8 +512,9 @@ function makeId(): string {
 // encodeStream (SSE)
 // ---------------------------------------------------------------------------
 
-/** The id and name a tool call's start chunk sent. */
+/** Fields already streamed for one tool call. */
 interface SentToolCall {
+	argumentsSent: boolean;
 	id: string;
 	name: string;
 }
@@ -605,7 +606,7 @@ class ChatCompletionStreamWriter {
 		this.#wireIndexByContentIndex.set(contentIndex, index);
 		const part = partial.content[contentIndex];
 		const call = part?.type === "toolCall" ? part : undefined;
-		const sent: SentToolCall = { id: call?.id ?? "", name: call?.name ?? "" };
+		const sent: SentToolCall = { id: call?.id ?? "", name: call?.name ?? "", argumentsSent: false };
 		this.#sentToolCalls.push(sent);
 		this.#emitChunk(
 			{ tool_calls: [{ index, id: sent.id, type: "function", function: { name: sent.name, arguments: "" } }] },
@@ -616,11 +617,12 @@ class ChatCompletionStreamWriter {
 	#toolCallDelta(contentIndex: number, delta: string): void {
 		const index = this.#wireIndexByContentIndex.get(contentIndex);
 		if (index === undefined) return;
+		if (delta.length > 0) this.#sentToolCalls[index].argumentsSent = true;
 		this.#emitChunk({ tool_calls: [{ index, function: { arguments: delta } }] }, null);
 	}
 
 	/**
-	 * Upstream completions providers can receive the real id/name in a later chunk than
+	 * Upstream completions providers can receive the id, name or arguments in a later chunk than
 	 * toolcall_start. Emit a corrective chunk only when the streamed value was empty: accumulating
 	 * clients concatenate string fields, so "" + value is the only safe correction.
 	 */
@@ -630,11 +632,13 @@ class ChatCompletionStreamWriter {
 		const sent = this.#sentToolCalls[index];
 		const id = sent.id === "" && call.id !== "" ? call.id : undefined;
 		const name = sent.name === "" && call.name !== "" ? call.name : undefined;
-		if (id === undefined && name === undefined) return;
+		const args =
+			!sent.argumentsSent && Object.keys(call.arguments).length > 0 ? JSON.stringify(call.arguments) : undefined;
+		if (id === undefined && name === undefined && args === undefined) return;
 		const correction = {
 			index,
 			...(id !== undefined ? { id } : {}),
-			...(name !== undefined ? { function: { name } } : {}),
+			...(name !== undefined || args !== undefined ? { function: { name, arguments: args } } : {}),
 		};
 		this.#emitChunk({ tool_calls: [correction] }, null);
 	}
