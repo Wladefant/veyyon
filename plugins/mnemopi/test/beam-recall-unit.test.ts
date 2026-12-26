@@ -51,10 +51,10 @@ function insertWorking(
 	beam: TestBeam,
 	id: string,
 	content: string,
-	options: { timestamp?: string; importance?: number; sessionId?: string; scope?: string } = {},
+	options: { timestamp?: string; importance?: number; sessionId?: string; scope?: string; channelId?: string } = {},
 ): void {
 	beam.db.run(
-		"INSERT INTO working_memory (id, content, source, timestamp, session_id, importance, scope, veracity, memory_type) VALUES (?, ?, 'test', ?, ?, ?, ?, 'unknown', 'general')",
+		"INSERT INTO working_memory (id, content, source, timestamp, session_id, importance, scope, channel_id, veracity, memory_type) VALUES (?, ?, 'test', ?, ?, ?, ?, ?, 'unknown', 'general')",
 		[
 			id,
 			content,
@@ -62,6 +62,7 @@ function insertWorking(
 			options.sessionId ?? beam.sessionId,
 			options.importance ?? 0.5,
 			options.scope ?? "global",
+			options.channelId ?? null,
 		],
 	);
 }
@@ -558,6 +559,30 @@ describe("beam recall free functions", () => {
 		const ids = results.map(row => row.id);
 		expect(ids).toContain("ch1");
 		expect(ids).not.toContain("ch2");
+	});
+
+	it("recalls global and matching channel memories across sessions with a channel filter", async () => {
+		const beam = makeBeam();
+		insertWorking(beam, "global-unassigned", "orchard notes", { sessionId: "s2", scope: "global" });
+		insertWorking(beam, "global-b", "orchard plan", { sessionId: "s2", scope: "global", channelId: "ch-b" });
+		insertWorking(beam, "session-b", "orchard map", { sessionId: "s2", scope: "session", channelId: "ch-b" });
+		insertWorking(beam, "channel-a", "orchard tasks", { sessionId: "s2", scope: "channel", channelId: "ch-a" });
+		insertWorking(beam, "channel-b", "orchard list", { sessionId: "s2", scope: "channel", channelId: "ch-b" });
+
+		const results = await recall(beam, "orchard", 5, { channelId: "ch-a", queryTime: "2026-05-30T12:00:00.000Z" });
+
+		expect(results.map(result => result.id).sort()).toEqual(["channel-a", "global-b", "global-unassigned"]);
+	});
+
+	it("keeps the channel filter when ignoring session scope", async () => {
+		const beam = makeBeam();
+		insertWorking(beam, "global", "orchard notes", { sessionId: "s2", scope: "global", channelId: "ch-b" });
+		insertWorking(beam, "a", "orchard map", { sessionId: "s2", scope: "private", channelId: "ch-a" });
+		insertWorking(beam, "b", "orchard list", { sessionId: "s2", scope: "private", channelId: "ch-b" });
+
+		const results = await recall(beam, "orchard", 5, { channelId: "ch-a", ignoreSessionScope: true });
+
+		expect(results.map(result => result.id).sort()).toEqual(["a", "global"]);
 	});
 
 	it("boosts a single-token query when the token repeats in the content", async () => {
