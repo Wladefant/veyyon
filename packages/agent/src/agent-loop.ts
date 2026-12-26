@@ -448,20 +448,20 @@ export function agentLoop(
 	const stream = createAgentStream();
 
 	(async () => {
-		const newMessages: AgentMessage[] = prompts.slice();
-		const currentContext: AgentContext = {
-			...context,
-			messages: context.messages.concat(prompts),
-		};
-
-		stream.push({ type: "agent_start" });
-		stream.push({ type: "turn_start" });
-		for (const prompt of prompts) {
-			stream.push({ type: "message_start", message: prompt });
-			stream.push({ type: "message_end", message: prompt });
-		}
-
 		try {
+			const newMessages: AgentMessage[] = prompts.slice();
+			const currentContext: AgentContext = {
+				...context,
+				messages: context.messages.concat(prompts),
+			};
+
+			stream.push({ type: "agent_start" });
+			stream.push({ type: "turn_start" });
+			for (const prompt of prompts) {
+				stream.push({ type: "message_start", message: prompt });
+				stream.push({ type: "message_end", message: prompt });
+			}
+
 			await runLoop(currentContext, newMessages, config, signal, stream, streamFn);
 		} catch (err) {
 			stream.fail(err);
@@ -496,13 +496,13 @@ export function agentLoopContinue(
 	const stream = createAgentStream();
 
 	(async () => {
-		const newMessages: AgentMessage[] = [];
-		const currentContext: AgentContext = { ...context, messages: context.messages.slice() };
-
-		stream.push({ type: "agent_start" });
-		stream.push({ type: "turn_start" });
-
 		try {
+			const newMessages: AgentMessage[] = [];
+			const currentContext: AgentContext = { ...context, messages: context.messages.slice() };
+
+			stream.push({ type: "agent_start" });
+			stream.push({ type: "turn_start" });
+
 			await runLoop(currentContext, newMessages, config, signal, stream, streamFn);
 		} catch (err) {
 			stream.fail(err);
@@ -749,8 +749,12 @@ function resolveAsides(entries: AsideMessage[] | undefined): AgentMessage[] {
 	if (!entries || entries.length === 0) return [];
 	const out: AgentMessage[] = [];
 	for (const entry of entries) {
-		const message = typeof entry === "function" ? entry() : entry;
-		if (message) out.push(message);
+		try {
+			const message = typeof entry === "function" ? entry() : entry;
+			if (message) out.push(message);
+		} catch (error) {
+			logger.error("Aside message thunk threw", { error });
+		}
 	}
 	return out;
 }
