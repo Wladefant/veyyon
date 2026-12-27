@@ -23,6 +23,7 @@
 
 ### Fixed
 
+- Add `normalizeWindowsDriveLetter` in `@veyyon/utils/path` to canonicalize lowercase Windows drive prefixes (`c:\...`, `c:/...`, `c:`) to uppercase and normalize `getProjectDir`/`setProjectDir` on Windows ([Refs #1041](https://github.com/Wladefant/veyyon/issues/1041)).
 - The runtime module resolver honors package entry points through symlinks and Windows path case differences while preserving nested dependency versions ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - `$which` caches each command, working directory, and search path combination separately ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - SSE readers dispatch events on LF, CRLF, and lone CR delimiters even across chunk boundaries ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).

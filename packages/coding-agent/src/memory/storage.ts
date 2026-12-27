@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { normalizeWindowsDriveLetter, stripWindowsExtendedLengthPathPrefix } from "@veyyon/utils/path";
 import { openSqliteDatabaseSync } from "@veyyon/utils/sqlite";
 
 export interface MemoryThread {
@@ -37,12 +38,30 @@ const STAGE1_KIND = "memory_stage1";
 const GLOBAL_KIND = "memory_consolidate_global";
 const DEFAULT_RETRY_REMAINING = 3;
 
+function normalizeMemoryCwd(cwd: string, platform: NodeJS.Platform = process.platform): string {
+	return normalizeWindowsDriveLetter(stripWindowsExtendedLengthPathPrefix(cwd, platform), platform);
+}
+
+function windowsLowercaseDriveVariant(
+	canonicalCwd: string,
+	platform: NodeJS.Platform = process.platform,
+): string | undefined {
+	if (platform !== "win32" || canonicalCwd.length < 2 || canonicalCwd.charCodeAt(1) !== 58) return undefined;
+	const code = canonicalCwd.charCodeAt(0);
+	if (code < 65 || code > 90) return undefined;
+	if (canonicalCwd.length > 2) {
+		const next = canonicalCwd.charCodeAt(2);
+		if (next !== 92 && next !== 47) return undefined;
+	}
+	return `${String.fromCharCode(code + 32)}${canonicalCwd.slice(1)}`;
+}
+
 /**
  * Per-project job key so Phase 2 consolidation is isolated to a single cwd.
  * Previously a single "global" key caused cross-project memory contamination.
  */
 function globalJobKey(cwd: string): string {
-	return `global:${cwd}`;
+	return `global:${normalizeMemoryCwd(cwd)}`;
 }
 
 export const MEMORY_STORAGE_SCHEMA_VERSION = 1;
@@ -145,7 +164,7 @@ ON CONFLICT(id) DO UPDATE SET
 `);
 	const tx = db.transaction((rows: MemoryThread[]) => {
 		for (const row of rows) {
-			stmt.run(row.id, row.updatedAt, row.rolloutPath, row.cwd, row.sourceKind);
+			stmt.run(row.id, row.updatedAt, row.rolloutPath, normalizeMemoryCwd(row.cwd), row.sourceKind);
 		}
 	});
 	tx(threads);
@@ -158,11 +177,136 @@ VALUES (?, ?, 'pending', ?, 0, 0)
 `).run(STAGE1_KIND, threadId, DEFAULT_RETRY_REMAINING);
 }
 
+function migrateLegacyGlobalJobKey(db: Database, canonicalCwd: string): void {
+	const legacyCwd = windowsLowercaseDriveVariant(canonicalCwd);
+	if (!legacyCwd) return;
+	const canonicalKey = `global:${canonicalCwd}`;
+	const legacyKey = `global:${legacyCwd}`;
+	const legacy = db
+		.prepare(
+			"SELECT status, worker_id, ownership_token, started_at, finished_at, lease_until, retry_at, retry_remaining, last_error, input_watermark, last_success_watermark FROM jobs WHERE kind = ? AND job_key = ?",
+		)
+		.get(GLOBAL_KIND, legacyKey) as
+		| {
+				status: string;
+				worker_id: string | null;
+				ownership_token: string | null;
+				started_at: number | null;
+				finished_at: number | null;
+				lease_until: number | null;
+				retry_at: number | null;
+				retry_remaining: number;
+				last_error: string | null;
+				input_watermark: number | null;
+				last_success_watermark: number | null;
+		  }
+		| undefined;
+	if (!legacy) return;
+	const existing = db
+		.prepare(
+			"SELECT status, lease_until, retry_at, input_watermark, last_success_watermark, retry_remaining FROM jobs WHERE kind = ? AND job_key = ?",
+		)
+		.get(GLOBAL_KIND, canonicalKey) as
+		| {
+				status: string;
+				lease_until: number | null;
+				retry_at: number | null;
+				input_watermark: number | null;
+				last_success_watermark: number | null;
+				retry_remaining: number;
+		  }
+		| undefined;
+	if (!existing) {
+		db.prepare("UPDATE jobs SET job_key = ? WHERE kind = ? AND job_key = ?").run(
+			canonicalKey,
+			GLOBAL_KIND,
+			legacyKey,
+		);
+		return;
+	}
+	const existingDirty =
+		existing.input_watermark !== null &&
+		(existing.last_success_watermark === null || existing.input_watermark > existing.last_success_watermark);
+	const legacyDirty =
+		legacy.input_watermark !== null &&
+		(legacy.last_success_watermark === null || legacy.input_watermark > legacy.last_success_watermark);
+	const mergedInput =
+		existing.input_watermark === null
+			? legacy.input_watermark
+			: legacy.input_watermark === null
+				? existing.input_watermark
+				: Math.max(existing.input_watermark, legacy.input_watermark);
+	// Preserve pending work when either row was dirty: taking the lower last_success_watermark
+	// guarantees mergedSuccess < mergedInput (or null) whenever either row still owed consolidation.
+	const mergedSuccess =
+		existingDirty || legacyDirty
+			? existing.last_success_watermark === null || legacy.last_success_watermark === null
+				? null
+				: Math.min(existing.last_success_watermark, legacy.last_success_watermark)
+			: existing.last_success_watermark === null
+				? legacy.last_success_watermark
+				: legacy.last_success_watermark === null
+					? existing.last_success_watermark
+					: Math.max(existing.last_success_watermark, legacy.last_success_watermark);
+	const mergedRetryAt =
+		existing.retry_at === null || legacy.retry_at === null ? null : Math.min(existing.retry_at, legacy.retry_at);
+	const inheritRunning =
+		legacy.status === "running" &&
+		legacy.lease_until !== null &&
+		(existing.status !== "running" || existing.lease_until === null || legacy.lease_until > existing.lease_until);
+	if (inheritRunning) {
+		db.prepare(`
+UPDATE jobs
+SET status = ?, worker_id = ?, ownership_token = ?, started_at = ?, finished_at = ?, lease_until = ?,
+	retry_at = ?, retry_remaining = ?, last_error = ?, input_watermark = ?, last_success_watermark = ?
+WHERE kind = ? AND job_key = ?
+`).run(
+			legacy.status,
+			legacy.worker_id,
+			legacy.ownership_token,
+			legacy.started_at,
+			legacy.finished_at,
+			legacy.lease_until,
+			legacy.retry_at,
+			Math.max(existing.retry_remaining, legacy.retry_remaining),
+			legacy.last_error,
+			mergedInput,
+			mergedSuccess,
+			GLOBAL_KIND,
+			canonicalKey,
+		);
+	} else {
+		db.prepare(`
+UPDATE jobs
+SET retry_at = ?, input_watermark = ?, last_success_watermark = ?, retry_remaining = ?
+WHERE kind = ? AND job_key = ?
+`).run(
+			mergedRetryAt,
+			mergedInput,
+			mergedSuccess,
+			Math.max(existing.retry_remaining, legacy.retry_remaining),
+			GLOBAL_KIND,
+			canonicalKey,
+		);
+	}
+	db.prepare("DELETE FROM jobs WHERE kind = ? AND job_key = ?").run(GLOBAL_KIND, legacyKey);
+}
+
 function ensureGlobalJob(db: Database, cwd: string): void {
-	db.prepare(`
+	const canonicalCwd = normalizeMemoryCwd(cwd);
+	db.exec("SAVEPOINT ensure_global_job");
+	try {
+		migrateLegacyGlobalJobKey(db, canonicalCwd);
+		db.prepare(`
 INSERT OR IGNORE INTO jobs (kind, job_key, status, retry_remaining, input_watermark, last_success_watermark)
 VALUES (?, ?, 'pending', ?, 0, 0)
-`).run(GLOBAL_KIND, globalJobKey(cwd), DEFAULT_RETRY_REMAINING);
+`).run(GLOBAL_KIND, `global:${canonicalCwd}`, DEFAULT_RETRY_REMAINING);
+		db.exec("RELEASE SAVEPOINT ensure_global_job");
+	} catch (error) {
+		db.exec("ROLLBACK TO SAVEPOINT ensure_global_job");
+		db.exec("RELEASE SAVEPOINT ensure_global_job");
+		throw error;
+	}
 }
 
 export function claimStage1Jobs(
@@ -269,7 +413,7 @@ WHERE kind = ? AND job_key = ?
 			inputWatermark: row.updated_at,
 			sourceUpdatedAt: row.updated_at,
 			rolloutPath: row.rollout_path,
-			cwd: row.cwd,
+			cwd: normalizeMemoryCwd(row.cwd),
 		});
 		runningCount += 1;
 	}
@@ -508,8 +652,23 @@ WHERE kind = ? AND job_key = ? AND status = 'running' AND ownership_token = ?
 // Before this filter existed, whichever project ran Phase 2 first got every
 // project's data written into its memory directory (see #369).
 export function listStage1OutputsForGlobal(db: Database, limit: number, cwd: string): Stage1OutputRow[] {
-	const rows = db
-		.prepare(`
+	const canonicalCwd = normalizeMemoryCwd(cwd);
+	const legacyLowerCwd = windowsLowercaseDriveVariant(canonicalCwd);
+	const rows = (
+		legacyLowerCwd !== undefined
+			? db
+					.prepare(`
+SELECT o.thread_id, o.source_updated_at, o.raw_memory, o.rollout_summary, o.rollout_slug, o.generated_at, t.cwd
+FROM stage1_outputs o
+LEFT JOIN threads t ON t.id = o.thread_id
+WHERE (TRIM(COALESCE(o.raw_memory, '')) != '' OR TRIM(COALESCE(o.rollout_summary, '')) != '')
+  AND (t.cwd = ? OR t.cwd = ?)
+ORDER BY o.source_updated_at DESC
+LIMIT ?
+`)
+					.all(canonicalCwd, legacyLowerCwd, limit)
+			: db
+					.prepare(`
 SELECT o.thread_id, o.source_updated_at, o.raw_memory, o.rollout_summary, o.rollout_slug, o.generated_at, t.cwd
 FROM stage1_outputs o
 LEFT JOIN threads t ON t.id = o.thread_id
@@ -518,7 +677,8 @@ WHERE (TRIM(COALESCE(o.raw_memory, '')) != '' OR TRIM(COALESCE(o.rollout_summary
 ORDER BY o.source_updated_at DESC
 LIMIT ?
 `)
-		.all(cwd, limit) as Array<{
+					.all(canonicalCwd, limit)
+	) as Array<{
 		thread_id: string;
 		source_updated_at: number;
 		raw_memory: string;
@@ -534,7 +694,7 @@ LIMIT ?
 		rolloutSummary: row.rollout_summary,
 		rolloutSlug: row.rollout_slug,
 		generatedAt: row.generated_at,
-		cwd: row.cwd ?? "",
+		cwd: normalizeMemoryCwd(row.cwd ?? ""),
 	}));
 }
 
@@ -581,6 +741,7 @@ export function markGlobalPhase2FailedUnowned(
 	params: { retryDelaySeconds: number; reason: string; nowSec: number; cwd: string },
 ): boolean {
 	const { retryDelaySeconds, reason, nowSec, cwd } = params;
+	migrateLegacyGlobalJobKey(db, normalizeMemoryCwd(cwd));
 	const result = db
 		.prepare(`
 UPDATE jobs

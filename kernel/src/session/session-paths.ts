@@ -2,14 +2,8 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import {
-	errorMessage,
-	getSessionsDir,
-	getTerminalSessionsDir,
-	isEnoent,
-	logger,
-	resolveEquivalentPath,
-} from "@veyyon/utils";
+import { errorMessage, getSessionsDir, getTerminalSessionsDir, isEnoent, logger } from "@veyyon/utils";
+import { normalizeWindowsDriveLetter, stripWindowsExtendedLengthPathPrefix } from "@veyyon/utils/path";
 import { getTerminalId } from "@veyyon/utils/ttyid";
 import type { SessionStorage } from "./session-storage";
 
@@ -46,8 +40,18 @@ function migrateSessionDirPath(oldPath: string, newPath: string): void {
 	if (fs.readdirSync(oldPath).length === 0) fs.rmdirSync(oldPath);
 }
 
-function encodeLegacyAbsoluteSessionDirName(cwd: string): string {
-	const resolvedCwd = path.resolve(cwd);
+function sessionDirNamesEqual(a: string, b: string, platform: NodeJS.Platform = process.platform): boolean {
+	return platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function resolveSessionPathForPlatform(cwd: string, platform: NodeJS.Platform): string {
+	const stripped = stripWindowsExtendedLengthPathPrefix(cwd, platform);
+	const pathOps = platform === "win32" ? path.win32 : path;
+	return normalizeWindowsDriveLetter(pathOps.resolve(stripped), platform);
+}
+
+function encodeLegacyAbsoluteSessionDirName(cwd: string, platform: NodeJS.Platform = process.platform): string {
+	const resolvedCwd = resolveSessionPathForPlatform(cwd, platform);
 	return `--${resolvedCwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
 }
 
@@ -56,25 +60,43 @@ function encodeRelativeSessionDirName(prefix: string, relative: string): string 
 	return encoded ? (prefix.endsWith("-") ? `${prefix}${encoded}` : `${prefix}-${encoded}`) : prefix;
 }
 
-function getDefaultSessionDirName(cwd: string): { encodedDirName: string; hashedDirName: string; resolvedCwd: string } {
-	const resolvedCwd = path.resolve(cwd);
-	const canonicalCwd = resolveEquivalentPath(resolvedCwd);
+function resolveRealSessionPath(resolvedPath: string, platform: NodeJS.Platform): string {
+	try {
+		return normalizeWindowsDriveLetter(fs.realpathSync(resolvedPath), platform);
+	} catch {
+		return resolvedPath;
+	}
+}
+
+function getDefaultSessionDirName(
+	cwd: string,
+	platform: NodeJS.Platform = process.platform,
+): { encodedDirName: string; hashedDirName: string; resolvedCwd: string } {
+	const pathOps = platform === "win32" ? path.win32 : path;
+	const resolvedCwd = resolveSessionPathForPlatform(cwd, platform);
+	const canonicalCwd = platform === process.platform ? resolveRealSessionPath(resolvedCwd, platform) : resolvedCwd;
 	const home = os.homedir();
-	const canonicalHome = resolveEquivalentPath(home);
+	const canonicalHome =
+		platform === process.platform
+			? resolveRealSessionPath(normalizeWindowsDriveLetter(home, platform), platform)
+			: home;
 	const tempRoot = os.tmpdir();
-	const canonicalTempRoot = resolveEquivalentPath(tempRoot);
-	const homeRelative = path.relative(canonicalHome, canonicalCwd);
-	const tempRelative = path.relative(canonicalTempRoot, canonicalCwd);
-	const inHome = homeRelative === "" || (!homeRelative.startsWith("..") && !path.isAbsolute(homeRelative));
-	const inTemp = tempRelative === "" || (!tempRelative.startsWith("..") && !path.isAbsolute(tempRelative));
+	const canonicalTempRoot =
+		platform === process.platform
+			? resolveRealSessionPath(normalizeWindowsDriveLetter(tempRoot, platform), platform)
+			: tempRoot;
+	const homeRelative = pathOps.relative(canonicalHome, canonicalCwd);
+	const tempRelative = pathOps.relative(canonicalTempRoot, canonicalCwd);
+	const inHome = homeRelative === "" || (!homeRelative.startsWith("..") && !pathOps.isAbsolute(homeRelative));
+	const inTemp = tempRelative === "" || (!tempRelative.startsWith("..") && !pathOps.isAbsolute(tempRelative));
 	const encodedDirName = inHome
 		? encodeRelativeSessionDirName("-", homeRelative)
 		: inTemp
 			? encodeRelativeSessionDirName("-tmp", tempRelative)
-			: encodeLegacyAbsoluteSessionDirName(canonicalCwd);
+			: encodeLegacyAbsoluteSessionDirName(canonicalCwd, platform);
 	// Recover the short-lived hashed layout without making it the active layout again.
 	const scope = inHome ? "home" : inTemp ? "tmp" : "abs";
-	const readable = path
+	const readable = pathOps
 		.basename(canonicalCwd)
 		.replace(/[^a-zA-Z0-9._-]+/g, "-")
 		.replace(/^-+|-+$/g, "")
@@ -91,10 +113,11 @@ function migrateHomeSessionDirs(sessionsRoot: string): void {
 	if (migratedSessionRoots.has(sessionsRoot)) return;
 	migratedSessionRoots.add(sessionsRoot);
 
-	const home = os.homedir();
+	const home = normalizeWindowsDriveLetter(os.homedir());
 	const homeEncoded = home.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-");
 	const oldPrefix = `--${homeEncoded}-`;
 	const oldExact = `--${homeEncoded}--`;
+	const oldPrefixLower = oldPrefix.toLowerCase();
 
 	let entries: string[];
 	try {
@@ -105,9 +128,11 @@ function migrateHomeSessionDirs(sessionsRoot: string): void {
 
 	for (const entry of entries) {
 		let remainder: string;
-		if (entry === oldExact) {
+		const matchesPrefix =
+			process.platform === "win32" ? entry.toLowerCase().startsWith(oldPrefixLower) : entry.startsWith(oldPrefix);
+		if (sessionDirNamesEqual(entry, oldExact)) {
 			remainder = "";
-		} else if (entry.startsWith(oldPrefix) && entry.endsWith("--")) {
+		} else if (matchesPrefix && entry.endsWith("--")) {
 			remainder = entry.slice(oldPrefix.length, -2);
 		} else {
 			continue;
@@ -134,7 +159,7 @@ function migrateHomeSessionDirs(sessionsRoot: string): void {
 
 function migrateLegacyAbsoluteSessionDir(cwd: string, sessionDir: string, sessionsRoot: string): void {
 	const legacyDir = path.join(sessionsRoot, encodeLegacyAbsoluteSessionDirName(cwd));
-	if (legacyDir === sessionDir || !fs.existsSync(legacyDir)) return;
+	if (sessionDirNamesEqual(legacyDir, sessionDir) || !fs.existsSync(legacyDir)) return;
 
 	try {
 		migrateSessionDirPath(legacyDir, sessionDir);
@@ -149,13 +174,21 @@ function migrateLegacyAbsoluteSessionDir(cwd: string, sessionDir: string, sessio
 	}
 }
 
-export function resolveManagedSessionRoot(sessionDir: string, cwd: string): string | undefined {
-	const currentDirName = path.basename(sessionDir);
-	const { encodedDirName } = getDefaultSessionDirName(cwd);
-	if (currentDirName !== encodedDirName && currentDirName !== encodeLegacyAbsoluteSessionDirName(cwd)) {
+export function resolveManagedSessionRoot(
+	sessionDir: string,
+	cwd: string,
+	platform: NodeJS.Platform = process.platform,
+): string | undefined {
+	const pathOps = platform === "win32" ? path.win32 : path;
+	const currentDirName = pathOps.basename(sessionDir);
+	const { encodedDirName } = getDefaultSessionDirName(cwd, platform);
+	if (
+		!sessionDirNamesEqual(currentDirName, encodedDirName, platform) &&
+		!sessionDirNamesEqual(currentDirName, encodeLegacyAbsoluteSessionDirName(cwd, platform), platform)
+	) {
 		return undefined;
 	}
-	return path.dirname(sessionDir);
+	return pathOps.dirname(sessionDir);
 }
 
 /**
@@ -175,7 +208,7 @@ export function computeDefaultSessionDir(
 	if (target && !target.isDirectory()) throw new Error(`Session directory is not a directory: ${sessionDir}`);
 	migrateLegacyAbsoluteSessionDir(resolvedCwd, sessionDir, sessionsRoot);
 	const hashedDir = path.join(sessionsRoot, hashedDirName);
-	if (hashedDir !== sessionDir && fs.existsSync(hashedDir)) {
+	if (!sessionDirNamesEqual(hashedDir, sessionDir) && fs.existsSync(hashedDir)) {
 		try {
 			migrateSessionDirPath(hashedDir, sessionDir);
 		} catch (error) {

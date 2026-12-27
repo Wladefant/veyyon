@@ -8,6 +8,7 @@ import { computeDefaultSessionDir } from "@veyyon/kernel/session/session-paths";
 import { FileSessionStorage } from "@veyyon/kernel/session/session-storage";
 import { assertNotTerminalOwned } from "@veyyon/kernel/session/terminal-ownership";
 import { errorMessage } from "@veyyon/utils";
+import { normalizeWindowsDriveLetter, stripWindowsExtendedLengthPathPrefix } from "@veyyon/utils/path";
 import { writeFrame } from "../frames";
 import { reportQueuedPrompts } from "../queued-prompts";
 import { sessionHeaderToView, sessionInfoToSummary } from "../session-bridge";
@@ -60,7 +61,12 @@ export function activeCwd(state: ClientSessionState, fallback: string): string {
 
 function rescopeWorkspace(ctx: ActionContext, previousCwd: string, manager: SessionManager): void {
 	const cwd = manager.getCwd();
-	if (path.resolve(previousCwd) === path.resolve(cwd)) return;
+	const pathOps = process.platform === "win32" ? path.win32 : path;
+	const canonicalPrevious = normalizeWindowsDriveLetter(
+		pathOps.resolve(stripWindowsExtendedLengthPathPrefix(previousCwd)),
+	);
+	const canonicalCurrent = normalizeWindowsDriveLetter(pathOps.resolve(stripWindowsExtendedLengthPathPrefix(cwd)));
+	if (canonicalPrevious === canonicalCurrent) return;
 	if (ctx.clientState.fileTreeRoot !== undefined) ctx.clientState.fileTreeRoot = cwd;
 	// Process subscriptions are workspace-scoped; terminal instances remain independent.
 	for (const stop of ctx.clientState.processFollowers?.values() ?? []) stop();

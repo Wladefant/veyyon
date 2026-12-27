@@ -32,6 +32,27 @@ export function stripWindowsExtendedLengthPathPrefix(
 }
 
 /**
+ * Uppercase a leading ASCII drive letter on Windows (`c:\...` -> `C:\...`, `c:/...` -> `C:/...`).
+ *
+ * Windows callers, environment variables (such as `TEMP` or `USERPROFILE`), `path.resolve()`,
+ * `process.cwd()`, `fs.realpathSync()`, shells, and IDEs can emit differing drive-letter casings
+ * for the same directory, whereas Win32 APIs such as `fs.realpathSync.native()` emit uppercase
+ * drive letters. Normalizing leading drive letters to uppercase at cwd and path boundaries prevents
+ * case-only drift (`c:\dir` vs `C:\dir`) from defeating equality checks, no-op `set_cwd` detection,
+ * and prompt-cache or read-context reuse.
+ */
+export function normalizeWindowsDriveLetter(filePath: string, platform: NodeJS.Platform = process.platform): string {
+	if (platform !== "win32" || filePath.length < 2 || filePath.charCodeAt(1) !== 58) return filePath;
+	const code = filePath.charCodeAt(0);
+	if (code < 97 || code > 122) return filePath;
+	if (filePath.length > 2) {
+		const next = filePath.charCodeAt(2);
+		if (next !== 92 && next !== 47) return filePath;
+	}
+	return `${String.fromCharCode(code - 32)}${filePath.slice(1)}`;
+}
+
+/**
  * Whether a string was WRITTEN as a file path, judged without touching the disk.
  *
  * The question every "a path or the value itself?" option has to answer, and the

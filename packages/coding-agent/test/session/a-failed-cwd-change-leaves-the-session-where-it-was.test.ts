@@ -24,6 +24,7 @@ import {
 	type SessionScopeHost,
 	type SessionScopeStore,
 } from "@veyyon/coding-agent/session/runtime/session-scope";
+import { restorePlatform, setPlatform } from "../../../utils/test/helpers/platform-override";
 
 const START = path.resolve("/srv/checkout/alpha");
 const NEXT = path.resolve("/srv/checkout/beta");
@@ -31,9 +32,13 @@ const LATER = path.resolve("/srv/checkout/gamma");
 
 /** The session log's directory fields, recording each change it is asked for. */
 class FakeStore implements SessionScopeStore {
-	cwd = START;
+	cwd: string;
 	readonly cwdCalls: Array<{ cwd: string; validate: boolean | undefined }> = [];
 	readonly entries: Array<{ customType: string | undefined; details: unknown }> = [];
+
+	constructor(initialCwd = START) {
+		this.cwd = initialCwd;
+	}
 
 	getCwd(): string {
 		return this.cwd;
@@ -77,8 +82,8 @@ interface Recorder {
 	readonly scope: SessionScope;
 }
 
-function recorder(): Recorder {
-	const store = new FakeStore();
+function recorder(initialCwd = START): Recorder {
+	const store = new FakeStore(initialCwd);
 	const settings = Settings.isolated();
 	const steps: string[] = [];
 	const messages: AgentMessage[] = [];
@@ -188,5 +193,24 @@ describe("a failed cwd change leaves the session where it was", () => {
 		expect(r.emitted).toEqual([{ previous: START, cwd: LATER }]);
 		expect(r.store.cwdCalls.map(call => call.cwd)).toEqual([NEXT, START, LATER]);
 		expect(r.store.cwd).toBe(LATER);
+	});
+
+	it("treats Windows drive-letter case variants and extended-length prefixes as the same scope", async () => {
+		setPlatform("win32");
+		try {
+			const r = recorder("c:\\srv\\checkout\\alpha");
+
+			await r.scope.rescope("C:\\srv\\checkout\\alpha");
+			expect(r.steps).toEqual([]);
+
+			await r.scope.rescope("c:\\srv\\checkout\\beta");
+			expect(r.steps.filter(step => step.startsWith("prompt@"))).toEqual(["prompt@C:\\srv\\checkout\\beta"]);
+
+			await r.scope.rescope("C:\\srv\\checkout\\beta");
+			await r.scope.rescope("\\\\?\\c:\\srv\\checkout\\beta");
+			expect(r.steps.filter(step => step.startsWith("prompt@"))).toEqual(["prompt@C:\\srv\\checkout\\beta"]);
+		} finally {
+			restorePlatform();
+		}
 	});
 });

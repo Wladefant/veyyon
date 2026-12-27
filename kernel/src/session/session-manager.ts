@@ -18,6 +18,7 @@ import {
 } from "@veyyon/utils";
 import { acquireFileLock, type FileLockHandle, tryWithFileLock, withFileLock } from "@veyyon/utils/file-lock";
 import { pathStateSync } from "@veyyon/utils/fs-optional";
+import { normalizeWindowsDriveLetter, stripWindowsExtendedLengthPathPrefix } from "@veyyon/utils/path";
 import { sessionFileName, sessionFileStem } from "@veyyon/utils/session-file";
 import { ArtifactManager } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, blobsDirForSessionDir } from "./blob-store";
@@ -196,6 +197,13 @@ function fileSafeTimestamp(iso: string): string {
 
 function artifactsDirectoryFor(sessionFile: string | undefined): string | null {
 	return sessionFile ? sessionFileStem(sessionFile) : null;
+}
+
+function resolveSessionCwd(target: string, base?: string): string {
+	const stripped = stripWindowsExtendedLengthPathPrefix(target);
+	const pathOps = process.platform === "win32" ? path.win32 : path;
+	const resolved = base === undefined ? pathOps.resolve(stripped) : pathOps.resolve(base, stripped);
+	return normalizeWindowsDriveLetter(resolved);
 }
 
 const NATIVE_OWNER_LOCK = ".lock";
@@ -3597,7 +3605,7 @@ export class SessionManager {
 			await abortIfClosed();
 			// loadSessionFile guarantees entries[0] is a valid session header.
 			header = fileEntries[0] as SessionHeader;
-			const headerCwd = header.cwd ? path.resolve(header.cwd) : undefined;
+			const headerCwd = header.cwd ? resolveSessionCwd(header.cwd) : undefined;
 			if (headerCwd && headerCwd !== this.#cwd && (await directoryExists(headerCwd))) {
 				adoptedCwd = headerCwd;
 			}
@@ -4600,7 +4608,7 @@ export class SessionManager {
 		// the session cwd, not `process.cwd()`. (targetSessionDir is a storage path,
 		// independent of the session cwd, so it keeps the plain process-relative
 		// resolve.)
-		const resolvedCwd = path.resolve(this.#cwd, newCwd);
+		const resolvedCwd = resolveSessionCwd(newCwd, this.#cwd);
 		const resolvedTargetDir = targetSessionDir ? path.resolve(targetSessionDir) : undefined;
 		if (resolvedCwd === this.#cwd && (!resolvedTargetDir || resolvedTargetDir === path.resolve(this.#sessionDir))) {
 			return;
@@ -5343,7 +5351,7 @@ export class SessionManager {
 	}
 
 	set #cwd(cwd: string) {
-		const resolved = path.resolve(cwd);
+		const resolved = resolveSessionCwd(cwd);
 		// An already resolved value is kept as given, so the header, the cwd listeners and the value
 		// `setCwd` returns share the one string the field holds.
 		this.#absoluteCwd = resolved === cwd ? cwd : resolved;
@@ -5407,7 +5415,7 @@ export class SessionManager {
 		// bash/eval still ended up in the intended directory. `path.resolve(base,
 		// target)` returns `target` when it is absolute (base ignored) and resolves
 		// it against `base` when it is relative, which is exactly the tool contract.
-		const resolvedCwd = path.resolve(this.#cwd, newCwd);
+		const resolvedCwd = resolveSessionCwd(newCwd, this.#cwd);
 		const validate = options?.validate !== false;
 		if (validate) {
 			let st: fs.Stats;
@@ -6451,7 +6459,7 @@ export class SessionManager {
 			version: CURRENT_SESSION_VERSION,
 			id,
 			timestamp,
-			cwd: path.resolve(cwd),
+			cwd: resolveSessionCwd(cwd),
 		};
 		const file = path.join(sessionDir, sessionFileName(`${fileSafeTimestamp(timestamp)}_${id}`));
 		storage.writeTextSync(file, `${serializeTitleSlot({ updatedAt: timestamp })}${JSON.stringify(header)}\n`);
@@ -6686,7 +6694,7 @@ export class SessionManager {
 		// `setProjectDir` chdir interactive mode runs next — point at (and fail on)
 		// a missing path, so fall back to the launch cwd and anchor /new and /branch
 		// there too, keeping the resumed session where the user already is.
-		const recordedCwd = header?.cwd;
+		const recordedCwd = header?.cwd ? resolveSessionCwd(header.cwd) : undefined;
 		const recordedCwdUsable = !!recordedCwd && (await directoryExists(recordedCwd));
 		const cwd = recordedCwdUsable ? recordedCwd : (options?.initialCwd ?? getProjectDir());
 		const dir =
@@ -6788,7 +6796,7 @@ export class SessionManager {
 		options?: SessionManagerNoticeOptions,
 	): Promise<SessionManager> {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
-		const resolvedCwd = path.resolve(cwd);
+		const resolvedCwd = resolveSessionCwd(cwd);
 		const breadcrumb = await readTerminalBreadcrumbEntry();
 		let chosenSession: string | null | undefined;
 
@@ -6824,7 +6832,7 @@ export class SessionManager {
 			// Recover stale crumbs: an agent open (pre-fix) may have pointed this
 			// terminal's breadcrumb at an artifact child; resume the parent instead.
 			breadcrumb.sessionFile = resolveBreadcrumbToInteractiveRoot(breadcrumb.sessionFile);
-			const breadcrumbCwd = path.resolve(breadcrumb.cwd);
+			const breadcrumbCwd = resolveSessionCwd(breadcrumb.cwd);
 			if (breadcrumbCwd === resolvedCwd) {
 				if (!sessionDir || pathIsWithin(dir, breadcrumb.sessionFile)) {
 					chosenSession = breadcrumb.sessionFile;
@@ -6852,7 +6860,7 @@ export class SessionManager {
 						session =>
 							path.resolve(session.path) !== breadcrumbFile &&
 							session.cwd &&
-							path.resolve(session.cwd) === resolvedCwd,
+							resolveSessionCwd(session.cwd) === resolvedCwd,
 					);
 					if (localSession) {
 						newestInTargetDir = localSession.path;

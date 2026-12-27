@@ -1,7 +1,12 @@
 import { describe, expect, it } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
-import { expandTilde, looksLikeFilePath, stripWindowsExtendedLengthPathPrefix } from "../src/path";
+import {
+	expandTilde,
+	looksLikeFilePath,
+	normalizeWindowsDriveLetter,
+	stripWindowsExtendedLengthPathPrefix,
+} from "../src/path";
 
 describe("stripWindowsExtendedLengthPathPrefix", () => {
 	it("removes drive and UNC extended-length prefixes on Windows", () => {
@@ -16,6 +21,26 @@ describe("stripWindowsExtendedLengthPathPrefix", () => {
 	it("leaves non-Windows paths unchanged", () => {
 		const path = "\\\\?\\C:\\Users\\Shi Xin\\veyyon.exe";
 		expect(stripWindowsExtendedLengthPathPrefix(path, "linux")).toBe(path);
+	});
+});
+
+describe("normalizeWindowsDriveLetter", () => {
+	it("uppercases lowercase Windows drive prefixes with backslash, forward slash, or bare drive", () => {
+		expect(normalizeWindowsDriveLetter("c:\\Users\\dev\\repo", "win32")).toBe("C:\\Users\\dev\\repo");
+		expect(normalizeWindowsDriveLetter("g:/tmp/veyyon", "win32")).toBe("G:/tmp/veyyon");
+		expect(normalizeWindowsDriveLetter("d:", "win32")).toBe("D:");
+	});
+
+	it("preserves already-uppercase drive prefixes, UNC paths, and selector-shaped relative names", () => {
+		expect(normalizeWindowsDriveLetter("C:\\Users\\dev\\repo", "win32")).toBe("C:\\Users\\dev\\repo");
+		expect(normalizeWindowsDriveLetter("\\\\server\\share\\file", "win32")).toBe("\\\\server\\share\\file");
+		expect(normalizeWindowsDriveLetter("a:1-2", "win32")).toBe("a:1-2");
+		expect(normalizeWindowsDriveLetter("/tmp/repo", "win32")).toBe("/tmp/repo");
+	});
+
+	it("is a no-op on non-Windows platforms", () => {
+		expect(normalizeWindowsDriveLetter("c:\\Users\\dev\\repo", "linux")).toBe("c:\\Users\\dev\\repo");
+		expect(normalizeWindowsDriveLetter("c:/Users/dev/repo", "darwin")).toBe("c:/Users/dev/repo");
 	});
 });
 

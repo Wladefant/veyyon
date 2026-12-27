@@ -2,8 +2,10 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
+import { resolveManagedSessionRoot } from "@veyyon/kernel/session/session-paths";
 import { setAgentDir, TempDir } from "@veyyon/utils";
 import { captureDirOverrides, type DirOverridesSnapshot, restoreDirOverrides } from "@veyyon/utils/dirs";
+import { restorePlatform, setPlatform } from "../../../utils/test/helpers/platform-override";
 
 /**
  * `moveTo` must not move a session out of the directory its caller pinned.
@@ -221,4 +223,121 @@ describe("moveTo and an explicitly pinned session directory", () => {
 		const globalSessions = path.join(agentRoot, "sessions");
 		expect(fs.existsSync(globalSessions) ? fs.readdirSync(globalSessions).map(String) : []).toEqual([]);
 	});
+
+	it("matches Windows encoded session directories case-insensitively in resolveManagedSessionRoot", () => {
+		expect(resolveManagedSessionRoot("D:\\custom-agent\\sessions\\--c--proj-app--", "C:\\proj\\app", "win32")).toBe(
+			"D:\\custom-agent\\sessions",
+		);
+		expect(resolveManagedSessionRoot("D:\\custom-agent\\sessions\\--C--proj-app--", "c:\\proj\\app", "win32")).toBe(
+			"D:\\custom-agent\\sessions",
+		);
+		expect(resolveManagedSessionRoot("/custom-agent/sessions/--Home-proj--", "/home/proj", "linux")).toBeUndefined();
+	});
+
+	it("keeps a legacy lowercase-drive Windows session inside its custom agentDir on moveTo", async () => {
+		const globalAgentRoot = makeTempDir("@pi-movepin-global-");
+		setAgentDir(globalAgentRoot);
+		const customAgentRoot = makeTempDir("@pi-movepin-custom-");
+		const customSessions = path.join(customAgentRoot, "sessions");
+		const legacyDir = path.join(customSessions, "--c--proj-app--");
+		fs.mkdirSync(legacyDir, { recursive: true });
+		const sessionFile = path.join(legacyDir, "2026-01-01T00-00-00-000Z_legacy-win.jsonl");
+		fs.writeFileSync(
+			sessionFile,
+			`${JSON.stringify({
+				type: "session",
+				version: 3,
+				id: "legacy-win",
+				timestamp: "2026-01-01T00:00:00.000Z",
+				// Omit header.cwd so SessionManager.open anchors at `initialCwd` while keeping
+				// the file's directory (`customSessions/--c--proj-app--`) instead of falling back
+				// to the global default session directory for a nonexistent recorded cwd.
+				cwd: "",
+			})}\n${JSON.stringify({
+				type: "message",
+				id: "m1",
+				parentId: null,
+				timestamp: "2026-01-01T00:00:01.000Z",
+				message: { role: "user", content: "hello", timestamp: 1 },
+			})}\n`,
+			"utf8",
+		);
+
+		setPlatform("win32");
+		let manager: SessionManager | undefined;
+		try {
+			manager = await SessionManager.open(sessionFile, undefined, undefined, {
+				initialCwd: "c:\\proj\\app",
+				suppressBreadcrumb: true,
+			});
+			expect(manager.getCwd()).toBe("C:\\proj\\app");
+
+			await manager.moveTo("c:\\proj\\next");
+
+			expect(manager.getCwd()).toBe("C:\\proj\\next");
+			expect(path.resolve(path.dirname(manager.getSessionDir()))).toBe(path.resolve(customSessions));
+			expect(path.basename(manager.getSessionDir())).toBe("--C--proj-next--");
+			expect(fs.existsSync(manager.getSessionFile() as string)).toBe(true);
+			const globalSessions = path.join(globalAgentRoot, "sessions");
+			const stray = fs.existsSync(globalSessions)
+				? fs.readdirSync(globalSessions, { recursive: true }).map(String).filter(Boolean)
+				: [];
+			expect(stray, `session escaped into ${globalSessions}`).toEqual([]);
+		} finally {
+			await manager?.close();
+			restorePlatform();
+		}
+	});
+
+	if (process.platform === "win32") {
+		it("adopts lowercase-drive header.cwd on open and keeps moveTo inside custom agentDir on Windows", async () => {
+			const globalAgentRoot = makeTempDir("@pi-movepin-win-global-");
+			setAgentDir(globalAgentRoot);
+			const customAgentRoot = makeTempDir("@pi-movepin-win-custom-");
+			const customSessions = path.join(customAgentRoot, "sessions");
+			const from = path.resolve(makeTempDir("@pi-movepin-win-from-"));
+			const to = path.resolve(makeTempDir("@pi-movepin-win-to-"));
+			const lowercaseFrom = from.replace(/^([A-Z]):/, (_, drive: string) => `${drive.toLowerCase()}:`);
+			const lowercaseTo = to.replace(/^([A-Z]):/, (_, drive: string) => `${drive.toLowerCase()}:`);
+			const legacyDirName = `--${lowercaseFrom.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
+			const legacyDir = path.join(customSessions, legacyDirName);
+			fs.mkdirSync(legacyDir, { recursive: true });
+			const sessionFile = path.join(legacyDir, "2026-01-01T00-00-00-000Z_legacy-win-real.jsonl");
+			fs.writeFileSync(
+				sessionFile,
+				`${JSON.stringify({
+					type: "session",
+					version: 3,
+					id: "legacy-win-real",
+					timestamp: "2026-01-01T00:00:00.000Z",
+					cwd: lowercaseFrom,
+				})}\n${JSON.stringify({
+					type: "message",
+					id: "m1",
+					parentId: null,
+					timestamp: "2026-01-01T00:00:01.000Z",
+					message: { role: "user", content: "hello", timestamp: 1 },
+				})}\n`,
+				"utf8",
+			);
+
+			const manager = await SessionManager.open(sessionFile, undefined, undefined, { suppressBreadcrumb: true });
+			try {
+				expect(manager.getCwd()).toBe(from);
+
+				await manager.moveTo(lowercaseTo);
+
+				expect(manager.getCwd()).toBe(to);
+				expect(path.resolve(path.dirname(manager.getSessionDir()))).toBe(path.resolve(customSessions));
+				expect(fs.existsSync(manager.getSessionFile() as string)).toBe(true);
+				const globalSessions = path.join(globalAgentRoot, "sessions");
+				const stray = fs.existsSync(globalSessions)
+					? fs.readdirSync(globalSessions, { recursive: true }).map(String).filter(Boolean)
+					: [];
+				expect(stray, `session escaped into ${globalSessions}`).toEqual([]);
+			} finally {
+				await manager.close();
+			}
+		});
+	}
 });

@@ -13,6 +13,7 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@veyyon/agent-core";
+import { normalizeWindowsDriveLetter, stripWindowsExtendedLengthPathPrefix } from "@veyyon/utils/path";
 import { applyProviderGlobalsFromSettings } from "../../config/provider-globals";
 import type { Settings } from "../../config/settings";
 import { reset as resetCapabilities } from "../../discovery/capability";
@@ -49,6 +50,11 @@ export interface SessionScopeHost {
 	emitCwdChanged(previous: string, cwd: string): void;
 }
 
+function normalizeSessionScopeCwd(cwd: string): string {
+	const pathOps = process.platform === "win32" ? path.win32 : path;
+	return normalizeWindowsDriveLetter(pathOps.resolve(stripWindowsExtendedLengthPathPrefix(cwd)));
+}
+
 export class SessionScope {
 	readonly #host: SessionScopeHost;
 	#tail: Promise<void> = Promise.resolve();
@@ -56,7 +62,7 @@ export class SessionScope {
 
 	constructor(host: SessionScopeHost) {
 		this.#host = host;
-		this.#lastRescopedCwd = path.resolve(host.sessionStore.getCwd());
+		this.#lastRescopedCwd = normalizeSessionScopeCwd(host.sessionStore.getCwd());
 	}
 
 	/** Settles once every transition started before this call has settled. */
@@ -94,7 +100,7 @@ export class SessionScope {
 	 * directory seen, so moving away and back still re-scopes.
 	 */
 	async rescope(cwd: string): Promise<void> {
-		const normalizedCwd = path.resolve(cwd);
+		const normalizedCwd = normalizeSessionScopeCwd(cwd);
 		if (this.#lastRescopedCwd === normalizedCwd) return;
 		const host = this.#host;
 		// Re-scope the Settings instance owned by THIS session before loading any runtime candidate.
