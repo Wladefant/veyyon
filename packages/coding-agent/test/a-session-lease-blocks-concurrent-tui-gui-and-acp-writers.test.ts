@@ -15,25 +15,27 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentSideConnection, ClientCapabilities } from "@agentclientprotocol/sdk";
 import type { AgentMessage } from "@veyyon/agent-core";
 import type { Model } from "@veyyon/ai";
 import { AuthStorage } from "@veyyon/ai/auth-storage";
+import { closeModelCache } from "@veyyon/catalog/model-cache";
 import { type Args, parseArgs } from "@veyyon/coding-agent/cli/args";
 import { Settings } from "@veyyon/coding-agent/config/settings";
 import { exportFromFile } from "@veyyon/coding-agent/export/html";
-import { type GuiHostServer, startGuiHostServer } from "@veyyon/coding-agent/gui-host";
 import { createSessionManager, runRootCommand } from "@veyyon/coding-agent/main";
 import { AcpAgent } from "@veyyon/coding-agent/modes/acp/acp-agent";
 import type { AgentSession } from "@veyyon/coding-agent/session/agent-session";
+import { AgentStorage } from "@veyyon/kernel/session/agent-storage";
 import type { SessionEntry } from "@veyyon/kernel/session/session-entries";
 import { acquireSessionLease, SessionLeaseError } from "@veyyon/kernel/session/session-lease";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { computeDefaultSessionDir } from "@veyyon/kernel/session/session-paths";
 import { FileSessionStorage } from "@veyyon/kernel/session/session-storage";
-import { getProjectDir, setAgentDir, setProjectDir } from "@veyyon/utils";
+import { getProjectDir, setAgentDir, setProjectDir, TempDir } from "@veyyon/utils";
+import { setTransports } from "@veyyon/utils/logger";
+import { type GuiHostServer, startGuiHostServer } from "../src/gui-host";
 import { type RequestFrame, TestSocketClient } from "./gui-host/test-client";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
@@ -119,6 +121,20 @@ class MinimalAcpSession {
 		return await this.sessionManager.refreshExternalTurn();
 	}
 
+	async refreshMCPTools(_tools: unknown[]): Promise<void> {}
+
+	async refreshSshTool(_options?: { activateIfAvailable?: boolean }): Promise<void> {}
+
+	getContextUsage(): undefined {
+		return undefined;
+	}
+
+	async waitForQuiescence(): Promise<void> {}
+
+	async drainAsyncJobDeliveriesForAcp(): Promise<boolean> {
+		return false;
+	}
+
 	async switchSession(sessionPath: string): Promise<boolean> {
 		await this.sessionManager.setSessionFile(sessionPath);
 		this.sessionId = this.sessionManager.getSessionId();
@@ -168,6 +184,7 @@ function tuiResumeArgs(sessionPath: string, sessionDir: string): Args {
 }
 
 describe("cross-host session-lifetime exclusive lease across TUI, GUI, and ACP", () => {
+	let tempDirHandle: TempDir | undefined;
 	let tempDir: string;
 	let sessionDir: string;
 	let server: GuiHostServer | null = null;
@@ -176,9 +193,11 @@ describe("cross-host session-lifetime exclusive lease across TUI, GUI, and ACP",
 	const acpControllers: AbortController[] = [];
 
 	beforeEach(async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "veyyon-cross-host-lease-"));
-		settingsState = await beginSettingsTest({ agentDir: tempDir });
+		tempDirHandle = TempDir.createSync("@veyyon-cross-host-lease-");
+		tempDir = tempDirHandle.path();
+		settingsState = beginSettingsTest();
 		setAgentDir(tempDir);
+		await Settings.init({ agentDir: tempDir, inMemory: true });
 		sessionDir = computeDefaultSessionDir(tempDir, new FileSessionStorage(), path.join(tempDir, "sessions"));
 		await fs.mkdir(sessionDir, { recursive: true });
 	});
@@ -190,8 +209,12 @@ describe("cross-host session-lifetime exclusive lease across TUI, GUI, and ACP",
 			await server.close();
 			server = null;
 		}
-		await restoreSettingsTestState(settingsState);
-		await fs.rm(tempDir, { recursive: true, force: true });
+		setTransports({ file: false, console: false });
+		AgentStorage.resetInstance();
+		closeModelCache();
+		restoreSettingsTestState(settingsState);
+		tempDirHandle?.removeSync();
+		tempDirHandle = undefined;
 	});
 
 	async function seedSession(): Promise<{ sessionId: string; sessionFile: string }> {

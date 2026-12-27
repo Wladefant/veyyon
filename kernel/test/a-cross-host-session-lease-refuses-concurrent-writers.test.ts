@@ -19,6 +19,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
 	acquireSessionLease,
+	acquireSessionLeaseSync,
 	SessionLeaseError,
 	sessionLeaseLockDirectory,
 } from "@veyyon/kernel/session/session-lease";
@@ -654,6 +655,17 @@ describe("cross-host session-lifetime exclusive lease", () => {
 			manager.restoreState(snapshotA);
 			expect(manager.hasWriterLease()).toBe(true);
 			await expect(acquireSessionLease(fileA)).rejects.toThrow(SessionLeaseError);
+
+			// Also verify same-tick synchronous reacquire after releaseSync() on an async-acquired lease.
+			await manager.setSessionFile(fileB);
+			const snapshotB = manager.captureState();
+			manager.restoreState(snapshotA);
+			const immediateSyncB = acquireSessionLeaseSync(fileB);
+			immediateSyncB.releaseSync();
+			const asyncAfterSyncB = await acquireSessionLease(fileB);
+			await asyncAfterSyncB.release();
+			manager.restoreState(snapshotB);
+			expect(manager.hasWriterLease()).toBe(true);
 		} finally {
 			await manager.close();
 		}
