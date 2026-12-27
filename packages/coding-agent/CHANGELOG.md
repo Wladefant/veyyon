@@ -33,6 +33,7 @@
 
 ### Fixed
 
+- Defer `@agentclientprotocol/sdk` and its generated Zod schema loader behind a `lazy()` `require` boundary in `cli/antigravity-cli` so CLI and RPC launches do not evaluate `@agentclientprotocol/sdk` or `zod` until an Antigravity turn starts ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Defer ArkType schema construction inside `lazy()` thunks in `cloud-checkpoints` and `successor-checkpoint` so launch and tool-table imports do not evaluate ArkType before configuration or first schema use ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Resolve multi-segment Basic Memory `memory://` identifiers without dropping path segments, reject empty or traversal identifiers before spawning the MCP subprocess, fall back to note titles when `search_notes` returns an empty `external_id`, and omit boilerplate labels from Basic Memory `reflect` lexical queries ([Refs #976](https://github.com/Wladefant/veyyon/issues/976)).
 - Enforce `saving` as the sealed secret intake cancellation/decline point of no return, preserve idempotent status on concurrent identical submissions, record truthful `failed`/`expired` status on failed `consume()` without re-enabling the burned reference, guard broker expiry with compare-and-swap and publish expiry transitions, replay in-flight `saving` requests, isolate terminal-control reattachment, and keep refused subscribes off the live stream ([Refs #761](https://github.com/Wladefant/veyyon/issues/761)).

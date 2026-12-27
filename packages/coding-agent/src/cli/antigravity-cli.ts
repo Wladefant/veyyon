@@ -5,16 +5,9 @@ import { homedir } from "node:os";
 import * as path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
-import {
-	type AnyMessage,
-	client,
-	type JsonRpcId,
-	PROTOCOL_VERSION,
-	RequestError,
-	type SessionNotification,
-	type Stream,
-} from "@agentclientprotocol/sdk";
-import { zSessionNotification } from "@agentclientprotocol/sdk/dist/schema/zod.gen.js";
+import type * as AcpSdk from "@agentclientprotocol/sdk";
+import type * as AcpZodSchema from "@agentclientprotocol/sdk/dist/schema/zod.gen.js";
+import { lazy } from "@veyyon/utils/abortable";
 import { processHandle } from "@veyyon/utils/native-process";
 import { sanitizeText } from "@veyyon/utils/sanitize-text";
 import { readLines } from "@veyyon/utils/stream";
@@ -193,19 +186,47 @@ class NativeReplyControls {
 	}
 }
 
+interface AntigravityAcpRuntime {
+	readonly client: typeof AcpSdk.client;
+	readonly PROTOCOL_VERSION: typeof AcpSdk.PROTOCOL_VERSION;
+	readonly RequestError: typeof AcpSdk.RequestError;
+	readonly zSessionNotification: typeof AcpZodSchema.zSessionNotification;
+}
+
+/**
+ * The ACP SDK and its generated Zod schemas, evaluated on the first Antigravity turn.
+ *
+ * `task/spawn-run.ts` and `task/antigravity-executor.ts` statically import this module on the
+ * task-tool graph, so top-level value imports here evaluated `@agentclientprotocol/sdk` and `zod`
+ * (88 modules) on every CLI and RPC launch even when no Antigravity task ran. Bare `require` is
+ * rewritten by Bun's bundler into a lazy init, keeping compiled binaries working while keeping
+ * this module off the dynamic-import boundary allowlist.
+ */
+const acpRuntime = lazy<AntigravityAcpRuntime>(() => {
+	const sdk = require("@agentclientprotocol/sdk") as typeof AcpSdk;
+	const zodSchema = require("@agentclientprotocol/sdk/dist/schema/zod.gen.js") as typeof AcpZodSchema;
+	return {
+		client: sdk.client,
+		PROTOCOL_VERSION: sdk.PROTOCOL_VERSION,
+		RequestError: sdk.RequestError,
+		zSessionNotification: zodSchema.zSessionNotification,
+	};
+});
+
 /** Reject malformed frames before the SDK can log their contents to the console. */
 function nativeAcpStream(
 	input: WritableStream<Uint8Array>,
 	output: ReadableStream<Uint8Array>,
-	onUpdate: (params: SessionNotification, withinPrompt: boolean) => void,
-): Stream {
-	const pending = new Set<JsonRpcId>();
+	onUpdate: (params: AcpSdk.SessionNotification, withinPrompt: boolean) => void,
+	zSessionNotification: typeof AcpZodSchema.zSessionNotification,
+): AcpSdk.Stream {
+	const pending = new Set<AcpSdk.JsonRpcId>();
 	const cancel = new AbortController();
 	const encoder = new TextEncoder();
 	const frames = readFrames();
-	let promptId: JsonRpcId | undefined;
+	let promptId: AcpSdk.JsonRpcId | undefined;
 
-	async function* readFrames(): AsyncGenerator<AnyMessage> {
+	async function* readFrames(): AsyncGenerator<AcpSdk.AnyMessage> {
 		const decoder = new TextDecoder("utf-8", { fatal: true });
 		for await (const bytes of readLines(output, cancel.signal)) {
 			let frame: unknown;
@@ -240,12 +261,12 @@ function nativeAcpStream(
 				if (!pending.delete(id)) throw new InvalidNativeAcpFrame();
 				if (id === promptId) promptId = undefined;
 			}
-			yield frame as AnyMessage;
+			yield frame as AcpSdk.AnyMessage;
 		}
 	}
 
 	return {
-		readable: new ReadableStream<AnyMessage>({
+		readable: new ReadableStream<AcpSdk.AnyMessage>({
 			async pull(controller) {
 				const next = await frames.next();
 				if (next.done) controller.close();
@@ -256,7 +277,7 @@ function nativeAcpStream(
 				await frames.return(undefined);
 			},
 		}),
-		writable: new WritableStream<AnyMessage>({
+		writable: new WritableStream<AcpSdk.AnyMessage>({
 			async write(message) {
 				if ("method" in message && "id" in message) {
 					pending.add(message.id);
@@ -335,6 +356,7 @@ export async function runAntigravityCliTurn({
 	}
 	if (signal.aborted) return EXIT_INTERRUPTED;
 
+	const { client, PROTOCOL_VERSION, RequestError, zSessionNotification } = acpRuntime.value;
 	const args = [
 		"acp",
 		"--sandbox",
@@ -370,7 +392,7 @@ export async function runAntigravityCliTurn({
 	let hasUsableText = false;
 	const stripper = new NativeReplyControls();
 	let partialSurrogate = "";
-	const onUpdate = ({ sessionId: updateSession, update }: SessionNotification, withinPrompt: boolean) => {
+	const onUpdate = ({ sessionId: updateSession, update }: AcpSdk.SessionNotification, withinPrompt: boolean) => {
 		if (!withinPrompt || !prompting) {
 			if (updateSession === sessionId && update.sessionUpdate === "agent_message_chunk") outOfPhaseUpdates++;
 			return;
@@ -409,6 +431,7 @@ export async function runAntigravityCliTurn({
 				Writable.toWeb(child.stdin),
 				Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>,
 				onUpdate,
+				zSessionNotification,
 			),
 		);
 	const agent = connection.agent;
