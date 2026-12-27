@@ -1,20 +1,28 @@
 import { createHash, randomUUID } from "node:crypto";
 import { type } from "@veyyon/ai/utils/schema/arktype";
 import { isCheckpointNodeLabel } from "@veyyon/session/checkpoint-ownership";
+import { lazy } from "@veyyon/utils/abortable";
 import { raceWithTimeout, withScopedTimeoutSignal } from "@veyyon/utils/scoped-timeout";
 import type { NativeCheckpointBundle } from "./native-recovery";
 
 export type CheckpointBundle = NativeCheckpointBundle;
-const checkpointBundle = type({
-	version: "1",
-	native: { sessionId: "string", header: "Record<string, unknown>", sessionFile: "string", "forkedFrom?": "string" },
-	journal: { path: "string", bytes: "string" },
-	artifacts: "Record<string, string>",
-	blobs: "Record<string, string>",
-	workspace: { dirty: "string[]", files: [{ path: "string", bytes: "string" }, "[]"] },
-	pins: { bun: "string", commit: "string", runtime: "string" },
-	"handoff?": { targetNode: "string", claimToken: "string", transferId: "string", epoch: "number" },
-});
+const checkpointBundle = lazy(() =>
+	type({
+		version: "1",
+		native: {
+			sessionId: "string",
+			header: "Record<string, unknown>",
+			sessionFile: "string",
+			"forkedFrom?": "string",
+		},
+		journal: { path: "string", bytes: "string" },
+		artifacts: "Record<string, string>",
+		blobs: "Record<string, string>",
+		workspace: { dirty: "string[]", files: [{ path: "string", bytes: "string" }, "[]"] },
+		pins: { bun: "string", commit: "string", runtime: "string" },
+		"handoff?": { targetNode: "string", claimToken: "string", transferId: "string", epoch: "number" },
+	}),
+);
 export interface CheckpointLease {
 	ownerNode: string;
 	epoch: number;
@@ -78,7 +86,7 @@ export async function decryptCheckpointBundle(
 		cryptoKey,
 		bytes.subarray(13),
 	);
-	return checkpointBundle.assert(JSON.parse(new TextDecoder().decode(plain)));
+	return checkpointBundle.value.assert(JSON.parse(new TextDecoder().decode(plain)));
 }
 export type CheckpointFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 export interface CheckpointClientOptions {

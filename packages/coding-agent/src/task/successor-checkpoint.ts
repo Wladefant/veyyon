@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import { type } from "@veyyon/ai/utils/schema/arktype";
+import { lazy } from "@veyyon/utils/abortable";
 import { atomicWriteJson } from "@veyyon/utils/atomic-write";
 import { isEexist } from "@veyyon/utils/fs-error";
 import { checkpointPath } from "../registry/successor-claim";
@@ -13,37 +14,39 @@ import {
 } from "./continuity-receipts";
 import type { AgentDefinition, SingleResult } from "./types";
 
-const dispatchReceiptSchema = type({
-	key: "string",
-	toolName: "string",
-	toolCallId: "string",
-	action: "string",
-	receipt: "string",
-	"agentId?": "string",
-	"headSha?": "string",
-	timestamp: "number",
+const checkpointSchema = lazy(() => {
+	const dispatchReceiptSchema = type({
+		key: "string",
+		toolName: "string",
+		toolCallId: "string",
+		action: "string",
+		receipt: "string",
+		"agentId?": "string",
+		"headSha?": "string",
+		timestamp: "number",
+	});
+
+	const parentAmendmentSchema = type({
+		id: "string",
+		from: "string",
+		body: "string",
+		sentAt: "number",
+	});
+
+	return type({
+		version: "3",
+		sliceId: "string",
+		agentId: "string",
+		generation: "0 | 1 | 2",
+		workflow: "string",
+		cancellationAcknowledged: "boolean",
+		results: type({ agentId: "string", output: "string", stderr: "string", "error?": "string" }).array(),
+		"dispatchReceipts?": dispatchReceiptSchema.array(),
+		"parentAmendments?": parentAmendmentSchema.array(),
+	});
 });
 
-const parentAmendmentSchema = type({
-	id: "string",
-	from: "string",
-	body: "string",
-	sentAt: "number",
-});
-
-const checkpointSchema = type({
-	version: "3",
-	sliceId: "string",
-	agentId: "string",
-	generation: "0 | 1 | 2",
-	workflow: "string",
-	cancellationAcknowledged: "boolean",
-	results: type({ agentId: "string", output: "string", stderr: "string", "error?": "string" }).array(),
-	"dispatchReceipts?": dispatchReceiptSchema.array(),
-	"parentAmendments?": parentAmendmentSchema.array(),
-});
-
-export type SuccessorCheckpoint = typeof checkpointSchema.infer;
+export type SuccessorCheckpoint = typeof checkpointSchema.value.infer;
 
 /** Pin the selected task contract. A changed contract requires a new slice, not a silent migration. */
 export function successorWorkflow(input: {
@@ -92,7 +95,7 @@ export async function claimSuccessorCheckpoint(
 	const file = checkpointPath(directory, predecessorId);
 	let checkpoint: SuccessorCheckpoint;
 	try {
-		const parsed = checkpointSchema(JSON.parse(await fs.readFile(file, "utf8")));
+		const parsed = checkpointSchema.value(JSON.parse(await fs.readFile(file, "utf8")));
 		if (parsed instanceof type.errors || parsed.agentId !== predecessorId || parsed.cancellationAcknowledged !== true)
 			throw new Error("Invalid checkpoint");
 		checkpoint = parsed;
