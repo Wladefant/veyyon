@@ -186,6 +186,13 @@ resolve_workspace_relpath() {
 	printf '%s\n' "$rel"
 }
 
+has_cmd_metachars() {
+	case "$1" in
+	*'&'* | *'|'* | *'<'* | *'>'* | *'^'* | *'%'* | *'!'* | *'"'* | *$'\n'* | *$'\r'*) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
 link_entry() {
 	local src_path=$1
 	local dst_path=$2
@@ -195,16 +202,32 @@ link_entry() {
 		if MSYS=winsymlinks:nativestrict ln -sfn "$src_path" "$dst_path" 2>/dev/null; then
 			return 0
 		fi
-		if [ -d "$src_path" ] && command -v cmd >/dev/null 2>&1 && command -v cygpath >/dev/null 2>&1; then
-			if [ -L "$dst_path" ]; then
-				rm -f "$dst_path" || return 1
-			elif [ -d "$dst_path" ]; then
-				rmdir "$dst_path" || return 1
-			fi
-			win_dst=$(cygpath -w "$dst_path" 2>/dev/null || true)
-			win_src=$(cygpath -w "$src_path" 2>/dev/null || true)
-			if [ -n "$win_dst" ] && [ -n "$win_src" ] && MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' cmd /c mklink /J "$win_dst" "$win_src" >/dev/null 2>&1; then
-				return 0
+		if [ -d "$src_path" ] && command -v cygpath >/dev/null 2>&1; then
+			if command -v powershell.exe >/dev/null 2>&1 || command -v cmd >/dev/null 2>&1; then
+				if [ -L "$dst_path" ]; then
+					rm -f "$dst_path" || return 1
+				elif [ -d "$dst_path" ]; then
+					rmdir "$dst_path" || return 1
+				fi
+				win_dst=$(cygpath -w "$dst_path" 2>/dev/null || true)
+				win_src=$(cygpath -w "$src_path" 2>/dev/null || true)
+				if [ -n "$win_dst" ] && [ -n "$win_src" ]; then
+					if command -v powershell.exe >/dev/null 2>&1; then
+						if MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' VEYYON_JUNC_DST="$win_dst" VEYYON_JUNC_SRC="$win_src" powershell.exe -NoProfile -NonInteractive -InputFormat None -Command '$ErrorActionPreference="Stop"; $dst=$env:VEYYON_JUNC_DST; $src=$env:VEYYON_JUNC_SRC; $p=[System.IO.Path]::GetDirectoryName($dst); $n=[System.IO.Path]::GetFileName($dst); $null=New-Item -ItemType Junction -Path ([System.Management.Automation.WildcardPattern]::Escape($p)) -Name $n -Target ([System.Management.Automation.WildcardPattern]::Escape($src))' </dev/null >/dev/null 2>&1; then
+							return 0
+						fi
+					fi
+					if command -v cmd >/dev/null 2>&1; then
+						if has_cmd_metachars "$win_dst" || has_cmd_metachars "$win_src"; then
+							echo "pre-push: REFUSED. Cannot create NTFS junction via cmd.exe because path contains shell metacharacters: $dst_path -> $src_path" >&2
+							echo "          Ensure powershell.exe is on PATH, move the repository to a path without cmd.exe metacharacters, or push with VEYYON_SKIP_PREPUSH=1." >&2
+							return 1
+						fi
+						if MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' cmd /c mklink /J "$win_dst" "$win_src" </dev/null >/dev/null 2>&1; then
+							return 0
+						fi
+					fi
+				fi
 			fi
 		elif [ -f "$src_path" ]; then
 			if ln -f "$src_path" "$dst_path" 2>/dev/null; then
@@ -344,6 +367,7 @@ link_node_modules() {
 			return 1
 		fi
 		if [ ! -e "$1/$rel_target" ]; then
+			echo "pre-push: skipping @veyyon/$name -> $rel_target (target absent from checked-out commit; e.g. uncommitted package or nested worktree path)" >&2
 			continue
 		fi
 		link_entry "$1/$rel_target" "$dst/@veyyon/$name"
