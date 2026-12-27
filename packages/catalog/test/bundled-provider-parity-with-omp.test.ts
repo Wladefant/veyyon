@@ -94,11 +94,9 @@ const OMP_PROVIDER_OPT_OUTS: Readonly<Record<string, string>> = {
 	"cline-pass":
 		"needs the cline-enabled-false disable mode and the cline-pass wire model id transform in the model contract; no key to discover rows",
 	commandcode: 'same provider as the local "command-code" id; renaming would orphan saved credentials',
-	deepinfra: "open port, PR 354",
 	helmcode: "omp bundles keyed discovery rows hydrated from resold vendors and ships no static seed; no key here",
-	local: "open port, PR 351 (synthetic role provider)",
-	typesafe: "open port, PR 345",
-	web: "open port, PR 351 (synthetic role provider)",
+	typesafe:
+		"descriptor and runtime seed landed in PR 345; catalogDiscovery requires TYPESAFE_API_KEY and generate-models does not seed it offline",
 	"yolo-auto":
 		"its deepseek-flash-v4 row needs the chat-template thinking format, which the model contract here lacks",
 };
