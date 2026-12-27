@@ -1069,11 +1069,11 @@ export class AgentSession {
 					const text = contentText(message.content, { separator: "" });
 					if (text.trim()) lastAssistantText = text;
 				}
-				if (message.role !== "toolResult" || message.toolName !== "yield" || message.isError) continue;
+				if (message.role !== "toolResult" || message.toolName !== TOOL.yield || message.isError) continue;
 				const details = message.details as YieldDetails | undefined;
 				if (!details || (details.status !== "success" && details.status !== "aborted")) continue;
 				yields.push(details);
-				terminal = isTerminalYieldToolResult({ toolName: "yield", result: { details } });
+				terminal = isTerminalYieldToolResult({ toolName: TOOL.yield, result: { details } });
 				if (terminal) break;
 			}
 			return false;
@@ -1340,7 +1340,7 @@ export class AgentSession {
 		this.#config = config;
 		const previousBeforeToolCall = this.agent.beforeToolCall;
 		this.agent.beforeToolCall = async (context, signal) => {
-			if (context.toolCall.name !== "bash") {
+			if (context.toolCall.name !== TOOL.bash) {
 				return previousBeforeToolCall?.(context, signal);
 			}
 			const command =
@@ -2418,7 +2418,7 @@ export class AgentSession {
 			return {
 				soft: true,
 				id: head.id,
-				toolName: "resolve",
+				toolName: TOOL.resolve,
 				reminder: [buildResolveReminderMessage(head.sourceToolName)],
 			};
 		}
@@ -3117,7 +3117,12 @@ export class AgentSession {
 		) {
 			this.agent.abort(TERMINAL_TOOL_RESULT_ABORT_REASON);
 		}
-		if (ctx.toolCall.name === "bash" && !ctx.isError && isRecord(ctx.args) && typeof ctx.args.command === "string") {
+		if (
+			ctx.toolCall.name === TOOL.bash &&
+			!ctx.isError &&
+			isRecord(ctx.args) &&
+			typeof ctx.args.command === "string"
+		) {
 			const command = ctx.args.command.trim();
 			if (command && isGitPushCommand(command)) {
 				return this.#recordGitPushReceipt(ctx, command).then(() => this.#ttsr.afterToolCall(ctx));
@@ -3130,7 +3135,7 @@ export class AgentSession {
 		const headSha = await resolveGitPushHeadSha(command, this.sessionManager.getCwd());
 		if (!headSha) return;
 		const receipt = extractDispatchReceiptFromCall(
-			"bash",
+			TOOL.bash,
 			ctx.args,
 			contentText(ctx.result.content, { separator: "\n" }),
 			ctx.toolCall.id,

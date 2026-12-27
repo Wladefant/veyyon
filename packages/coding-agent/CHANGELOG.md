@@ -31,6 +31,7 @@
 - Load deferred process Git helpers in the terminal status row via top-level type imports and bundled `require` with no user-facing behavior change ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Select browser `:has-text()` innermost matches in reverse tree order with ancestor marking and cached `<head>` membership instead of pairwise containment scans ([Refs #1441](https://github.com/Wladefant/veyyon/issues/1441)).
 - Extract JSON payloads in commit and guided-goal text responses with a single-pass brace matcher, parsed-object traversal, and linear fallback validation instead of quadratic nested rescans ([Refs #1441](https://github.com/Wladefant/veyyon/issues/1441)).
+- Use canonical `TOOL` constants for `bash`, `yield`, and `resolve` tool-name references in `AgentSession` and mark the `"read"` `ToolTier` approval literal in `TaskTool.approval` with `not-a-tool-name:` so `tool-name-literals-have-one-owner` holds; no user-visible change ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 
 ### Fixed
 
