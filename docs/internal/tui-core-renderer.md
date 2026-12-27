@@ -179,7 +179,7 @@ scrolled reader could be looking at.
 | `#emitUpdate` → `#emitScrollAppend` | `\r\n` + new bottom rows + changed-row range | the rows leaving the screen are exactly the chunk, the previous window's top rows still hold that content, and nothing forced a rewrite |
 | `#emitUpdate` → `#emitWindowDiff` | relative move + changed-row range rewrite | nothing commits: cursor-only when nothing changed, and a top-clamped whole-window rewrite when the window slid without committing, an overlay is up, a frozen view repaints, or a forced repaint or in-place resize requires it |
 | `#emitUpdate` → `#emitSeamRewrite` | chunk rows + full window rewrite | a commit advance the scroll-append shape cannot carry: the hidden-gap backfill after an overlay closes, a chunk that is not exactly the scroll distance, a previous window whose top rows no longer match, or a forced rewrite |
-| `#emitAltFrame` | per-row viewport rewrite on the alternate screen | a fullscreen overlay's borrow, and every frame of the `alt-arrows` transport; never ED3, append-tail, or any native-scrollback byte |
+| `#emitAltFrame` | changed-row viewport rewrite on the alternate screen (full viewport on first alt paint or size change) | a fullscreen overlay's borrow, and every frame of the `alt-arrows` transport; never ED3, append-tail, or any native-scrollback byte |
 
 **ED3 (`CSI 3 J`) is emitted in exactly one place**, `#emitFullPaint` with
 `clearScrollback: true`, reached by user gestures: session
@@ -486,7 +486,10 @@ a non-answering terminal is detected when DA1 returns first. Replies can arrive
 - `#da1SentinelOwners` is a **typed FIFO** discriminated by `kind`
   (`keyboard`, `osc11`, `privateMode`, `osc99Probe`) so a keyboard DA1 cannot be
   mistaken for an OSC 11 background query, a DECRQM report, or the OSC 99
-  notification-capability probe.
+  notification-capability probe. Late terminal DA1 replies split across stdin
+  reads are swallowed rather than leaked to input, and exit drain uses a DA1
+  fence on terminals that answered DA1 during the session instead of waiting a
+  fixed quiet window.
 - DECRQM probes drive runtime feature gating: 2026 (synchronized output) gates
   the begin/end markers, 2048 (in-band resize) is enabled only once the terminal
   confirms it, 2031 (appearance change) drives mid-session theme tracking, and
@@ -736,4 +739,4 @@ thumb) and the attributes the terminal presents, through
 `VirtualTerminal#getViewportRowFaintColumns`. A byte assertion alone would still
 pass if a later reset in the same row cancelled the dim.
 
-*Verified against `7c10649879` on 2026-10-09.*
+*Verified against `e8092012db0ecd7c805b487c3069fdc39b583356` on 2026-12-27.*

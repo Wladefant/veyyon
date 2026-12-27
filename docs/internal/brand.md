@@ -29,20 +29,20 @@ Exact, restrained, technical. Name the product **Veyyon**. Prefer short factual 
 
 | Theme | Status | Ground | Primary text | Structure | Accent |
 | --- | --- | --- | --- | --- | --- |
-| Titanium (default) | Shipped | Pitch black `#000000` | Silver bright `#E6E9EE` | Silver `#C6CBD4` | Ember `#F0862E` |
-| Veyyon Dark | Shipped | Pitch black `#000000` | Terminal default | Silver `#B8BDC7` | Silver `#B8BDC7` (pre-ember; blue `#4A84C9` remains a secondary color) |
-| Light | Shipped | White `#FFFFFF` | Silver strong `#343B45` | Silver `#5C6470` | Ember `#F0862E` (glow `#FBE9D9`) |
+| Titanium (default) | Shipped | Transparent terminal ground (`""`; `#000000` in HTML export) | Terminal default (`""`; bright `#E6E9EE` on headings/code) | Silver `#C6CBD4` | Ember `#F0862E` (`borderAccent`, links, bullets; glow `#241510`) |
+| Veyyon Dark | Shipped (legacy) | Explicit pitch black `#000000` | `#FAFAFA` | Silver `#B8BDC7` | Silver `#B8BDC7` (pre-ember; blue `#4A84C9` on links) |
+| Light | Shipped | Explicit white `#FFFFFF` | Terminal default (`""`; strong `#343B45` on headings/code) | Silver `#5C6470` | Ember `#F0862E` (`borderAccent`, bullets) / `#B65E14` links (glow `#FBE9D9`) |
 
-The ground is **pitch black**. On it, two colors do two jobs, the same system the website ships (`apps/site/site.css` `:root` tokens):
+On controlled web and HTML-export surfaces the ground is **pitch black** (`apps/site/site.css` `:root` tokens); inside the terminal, Titanium leaves component backgrounds transparent (`""`) so they inherit the terminal's own ground rather than painting black slabs. Across both surfaces, two colors do two jobs:
 
 - **Silver is structure**: wordmark, labels, hairlines, progress, primary text hierarchy: `#C6CBD4` / bright `#E6E9EE` (same value on both surfaces).
 - **Ember is the single accent**: the sun: `#F0862E`, carried on the website by links, hover `#FB9E44`, and the focus ring; in the TUI (titanium) by links, the accent border, list bullets, and the selection glow (`emberDim #B8632A`, `emberGlow #241510`). One accent per view; never a primary fill.
 
-Green, amber, and red only when meaning fits (success, warning, error): `#7FB98A` / `#C9A24B` / `#D1706E` on both surfaces. Ember is the brand accent and stays distinct from the amber warning color. `apps/site/site.css` `:root` is the canonical token source; the titanium theme mirrors it, locked by `packages/coding-agent/test/brand-conformance.test.ts` (site.css parity test).
+Green, amber, and red only when meaning fits (success, warning, error): `#7FB98A` / `#C9A24B` / `#D1706E` on both surfaces. Ember is the brand accent and stays distinct from the amber warning color. `apps/site/site.css` `:root` is the canonical token source; the titanium theme mirrors it (including the Daybreak identity/state hues `--teal`, `--violet`, `--indigo`, `--rose`, `--gold`), locked by `packages/coding-agent/test/brand-conformance.test.ts` (site.css parity test).
 
-**Every background is pure black `#000000`.** Hierarchy comes from silver hairlines, text weight, and the ember accent, not raised panels or tinted fills. No cyan/purple/rainbow chrome. No gradients. Sharp edges. The only permitted glow is the ember selection tint (`emberGlow`).
+**No raised panels or tinted component fills.** On the website and HTML export every surface stays pure black `#000000`; in the terminal Titanium inherits the terminal ground on every non-selection surface. Hierarchy comes from silver hairlines, text weight, and the ember accent, not raised panels or tinted fills. No cyan/purple/rainbow chrome. No gradients. Sharp edges. The only permitted painted selection glow is the ember wash (`emberGlow`).
 
-Known drift (tracked in `BACKLOG.md`): `dark.json` (Veyyon Dark) predates the ember accent entirely (silver accent, blue secondary).
+Legacy note: `src/theme/dark.json` (Veyyon Dark) predates the ember accent and transparent-ground rules (explicit `#000000` fills, silver accent, blue links).
 
 ## Onboarding and installers
 
@@ -58,4 +58,4 @@ Session welcome is a single hero card (not a dual-column dashboard): wordmark, m
 
 See also: [Themes and identity](../handbook/src/using/themes.md), [TUI design language](./tui-design-language.md).
 
-*Verified against `4f46debeab` on 2026-09-01.*
+*Verified against `cac486715fd26cf7b598a20619571d4cb93adc55` on 2026-12-27.*

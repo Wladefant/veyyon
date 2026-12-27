@@ -541,8 +541,9 @@ fast feedback.
 
 The installer end-to-end jobs (`install_methods`, `install_ps1_e2e`) prove a
 release artifact and cost two of the account's five concurrent macOS slots, so
-they run on pull requests and on the release tag and are skipped on an ordinary
-`main` push. The monitors of the release already published
+they run on the release tag (and `workflow_dispatch`) and are skipped on an
+ordinary `main` push; pull requests use focused `OVH CI` rather than `ci.yml`.
+The monitors of the release already published
 (`install_binary_posix`, `install_ps1_binary`) run once a day from
 `published-release-monitor.yml`, which no push can reach.
 
@@ -582,4 +583,4 @@ the checked-in state. All three copies are gitignored and the assets are declare
 in `types/assets/index.d.ts`, so the generated state still type checks and cannot
 be committed by accident.
 
-*Verified against `9c904aa2db` on 2026-09-05.*
+*Verified against `e8092012db0ecd7c805b487c3069fdc39b583356` on 2026-12-27.*

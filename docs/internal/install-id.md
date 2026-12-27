@@ -1,6 +1,6 @@
 # Install ID
 
-A persistent per-install UUID that identifies a single Veyyon installation across sessions. Used as a stable correlation key for server-side dedup of telemetry-style pushes (currently the auto-QA grievance flush from `report_tool_issue`).
+A persistent per-install UUID that identifies a single Veyyon installation across sessions. Used as a stable correlation key for server-side dedup of telemetry-style pushes (such as the auto-QA grievance flush from `report_tool_issue`) and provider device/installation headers.
 
 ## API
 
@@ -11,27 +11,30 @@ Exported from `@veyyon/utils` (`packages/utils/src/dirs.ts`):
 | `getInstallId(): string`                | Returns the install ID, generating and persisting one on first call. Result is cached in-process for the lifetime of the runtime. |
 | `__resetInstallIdCacheForTests(): void` | Clears the in-process cache. Test-only, MUST NOT be called from production code.                                                 |
 
-Generated IDs are lowercase RFC 4122 UUIDs. Existing persisted values are accepted case-insensitively when they match `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$` with the regex `i` flag, and are returned exactly as stored.
+Generated IDs are lowercase RFC 4122 UUIDs. Existing persisted values are accepted case-insensitively when they match `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$` (`UUID_RE` / `isUuid` in `packages/utils/src/regex.ts`), and are returned trimmed exactly as stored.
 
 ## Storage
 
-- Path: `<base-config-root>/install-id`: i.e. `~/.veyyon/install-id` by default, respecting `VEYYON_CONFIG_DIR`. Resolved against the base config root (`getBaseConfigRoot()`) regardless of the active profile, so every profile on a host shares one install ID (install identity is per-install, not per-profile).
+- Path: `<global-config-root>/install-id`: i.e. `~/.veyyon/install-id` by default, respecting `VEYYON_CONFIG_DIR`. Resolved against the global config root (`getGlobalConfigRootDir()`) regardless of the active profile, so every profile on a host shares one install ID (install identity is per-install, not per-profile).
 - Format: a single UUID line (trailing `\n`).
 - Permissions: file is created with mode `0o600`.
 - Lifecycle: independent of `~/.veyyon/profiles/default/agent/`. Wiping agent state (sessions, settings, DB) does NOT regenerate the install ID; only deleting the `install-id` file itself does.
 
 ## Generation and lifecycle
 
-1. First call to `getInstallId()` reads the file. If contents parse as a valid UUID, that value is cached and returned.
+1. First call to `getInstallId()` reads the file. If contents parse as a valid UUID (`isUuid`), that value is cached and returned.
 2. Otherwise the helper calls `crypto.randomUUID()` (Node's CSPRNG-backed UUID v4) to mint a new ID.
 3. The new value is written via `open(O_WRONLY | O_CREAT | O_EXCL, 0o600)`. The exclusive-create guard means two processes hitting first-call simultaneously cannot both succeed: the loser sees `EEXIST`, re-reads the winner's file, and adopts that ID.
-4. If the existing file contained non-empty garbage (failed UUID regex), it is `unlink`ed before the exclusive create so `O_EXCL` does not trip on stale data.
-5. Any other write failure (read-only FS, permission error) is swallowed: the freshly generated UUID is still cached in-memory so the rest of the process sees a stable value, and subsequent process launches will retry persistence.
+4. If the existing file failed `isUuid()` — including a zero-length file left behind by a crash between create and write — it is `unlink`ed before the exclusive create so `O_EXCL` does not trip on stale data. Non-empty invalid contents emit a `VEYYON_INSTALL_ID_INVALID` warning via `process.emitWarning`, and non-ENOENT read errors emit `VEYYON_INSTALL_ID_UNREADABLE`.
+5. Any other write failure (read-only FS, permission error) emits `VEYYON_INSTALL_ID_NOT_PERSISTED` via `process.emitWarning`: the freshly generated UUID is still cached in-memory so the rest of the process sees a stable value, and subsequent process launches will retry persistence.
 6. Subsequent in-process calls return the cached value without touching disk. Mutating the file on disk after the first call has no effect until the process restarts (or tests call `__resetInstallIdCacheForTests`).
 
 ## Consumers
 
 - `packages/coding-agent/src/tools/agent/report-tool-issue.ts`: included as `installId` in the auto-QA grievance push body so the backend can deduplicate repeated reports from the same install. See `dev.autoqaPush.*` settings and `VEYYON_AUTO_QA_PUSH_*` env vars.
+- `packages/ai/src/providers/anthropic.ts` and `packages/coding-agent/src/session/agent-session-provider-request.ts`: derives the per-account Claude `device_id` via `deriveClaudeDeviceId(getInstallId(), ...)`.
+- `packages/ai/src/providers/openai-codex-responses.ts`: supplies `installationId` on Codex requests.
+- `packages/ai/src/usage/opencode-go.ts` and `packages/catalog/src/provider-models/openai-compat.ts`: supplies the install-scoped OpenCode request/session header values.
 
 New consumers MUST treat the value as opaque and MUST NOT derive PII from it; the helper does not mix in hostname, username, or any other host-identifying entropy.
 
@@ -40,4 +43,4 @@ New consumers MUST treat the value as opaque and MUST NOT derive PII from it; th
 - [../handbook/src/reference/environment-complete.md](../handbook/src/reference/environment-complete.md): `VEYYON_CONFIG_DIR` controls where `install-id` lives.
 - [../handbook/src/architecture/config.md](../handbook/src/architecture/config.md): broader config-root layout.
 
-*Verified against `d3e3db30` on 2026-07-23.*
+*Verified against `cac486715fd26cf7b598a20619571d4cb93adc55` on 2026-12-27.*

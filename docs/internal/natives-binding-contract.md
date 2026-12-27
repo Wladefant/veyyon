@@ -35,7 +35,7 @@ There is no current `NativeBindings` declaration-merging lifecycle and no full r
 
 ## Public export surface organization
 
-`natives/bridge/bindings/package.json` exposes the package root plus a `./sha256-sidecar` helper entry:
+`natives/bridge/bindings/package.json` exposes the package root plus `./loader-state` (loader helpers/notice sink) and `./sha256-sidecar` (release-provisioning helper):
 
 ```json
 {
@@ -46,6 +46,10 @@ There is no current `NativeBindings` declaration-merging lifecycle and no full r
       "types": "./native/index.d.ts",
       "import": "./native/index.js"
     },
+    "./loader-state": {
+      "types": "./native/loader-state.d.ts",
+      "import": "./native/loader-state.js"
+    },
     "./sha256-sidecar": {
       "types": "./src/sha256-sidecar.ts",
       "import": "./src/sha256-sidecar.ts"
@@ -54,7 +58,7 @@ There is no current `NativeBindings` declaration-merging lifecycle and no full r
 }
 ```
 
-The sidecar entry is a release-provisioning utility, not a native wrapper: there is still no `natives/bridge/bindings/src/<module>` wrapper layer over the N-API surface.
+Neither subpath is a native-API wrapper: there is still no `natives/bridge/bindings/src/<module>` wrapper layer over the N-API surface.
 
 Consumers in `packages/coding-agent` and `hosts/terminal/engine` import directly from `@veyyon/natives`.
 
@@ -74,19 +78,20 @@ Consumers in `packages/coding-agent` and `hosts/terminal/engine` import directly
 | PTY               | `new PtySession()`, `start/write/resize/kill`                                                             | `pty.rs`                                         | class / promises           |
 | Process           | `Process.fromPid/fromPath`, `status/children/killTree/terminate/waitForExit`                              | `ps.rs`                                          | class / mixed              |
 | Keys              | `parseKey`, `matchesKey`, Kitty/legacy helpers                                                            | `keys.rs`                                        | sync                       |
-| Text              | `wrapTextWithAnsi`, `truncateToWidth`, `sliceWithWidth`, `extractSegments`, `visibleWidth`                | `text.rs`                                        | sync                       |
-| Highlight         | `highlightCode`, `supportsLanguage`, `getSupportedLanguages`                                              | `highlight.rs`                                   | sync                       |
+| Text              | `wrapTextWithAnsi`, `truncateToWidth`, `sliceWithWidth`, `extractSegments`, `visibleWidth`, `setHangulCompatJamoWidthOverride` | `text.rs`                                        | sync                       |
+| Highlight         | `CodeHighlighter`, `highlightCode`, `highlightCodeBatch`, `supportsLanguage`, `getSupportedLanguages`     | `highlight.rs`                                   | class / sync               |
 | HTML              | `htmlToMarkdown(html, options?)`                                                                          | `html.rs`                                        | `Promise<string>`          |
 | SIXEL             | `encodeSixel`                                                                                             | `sixel.rs`                                       | sync                       |
 | Clipboard         | `copyToClipboard`, `readImageFromClipboard`                                                               | `clipboard.rs`                                   | sync / promise             |
 | Tokens            | `countTokens(input, encoding?)`                                                                           | `tokens.rs`                                      | sync                       |
-| System/isolation  | `detectMacOSAppearance`, `MacAppearanceObserver`, `MacOSPowerAssertion`, `getWorkProfile`, `iso*` helpers | `appearance.rs`, `power.rs`, `prof.rs`, `iso.rs` | mixed                      |
+| Session skim      | `skimSessionFile(fd, start, rules)`                                                                       | `session_skim.rs`                                | `Promise<SessionSkim>`     |
+| System/isolation  | `detectMacOSAppearance`, `MacAppearanceObserver`, `MacOSPowerAssertion`, `CpuBudgetGroup`, `getWorkProfile`, `readCommitMemory`, `releaseEmbeddedModulePages`, `releaseFreeHeapPages`, `installConsoleCtrlHandler`/`removeConsoleCtrlHandler`, `iso*` helpers | `appearance.rs`, `power.rs`, `cpu_budget.rs`, `prof.rs`, `commit_memory.rs`, `embedded_pages.rs`, `heap_pages.rs`, `console_ctrl.rs`, `iso.rs` | mixed                      |
 
 ## Sync vs async contract differences
 
 The contract preserves Rust/N-API call style:
 
-- **Promise-returning exports** for worker-thread or async runtime work (`grep`, `glob`, `fuzzyFind`, `astGrep`, `astMatch`, `astEdit`, `htmlToMarkdown`, shell/PTY runs, `isoStart`/`isoStop`/`isoDiff`, clipboard image read, workspace scan).
+- **Promise-returning exports** for worker-thread or async runtime work (`grep`, `glob`, `fuzzyFind`, `astGrep`, `astMatch`, `astEdit`, `htmlToMarkdown`, `skimSessionFile`, shell/PTY runs, `isoStart`/`isoStop`/`isoDiff`, clipboard image read, workspace scan).
 - **Synchronous exports** for deterministic in-memory transforms/parsers or direct system calls (`search`, `hasMatch`, highlighting, text utilities, token counting, process construction/status, `copyToClipboard`, `encodeSixel`, isolation probe/resolve helpers).
 - **Constructor exports** for stateful runtime objects (`Shell`, `PtySession`, `Process`, macOS observer/power handles).
 
@@ -140,4 +145,4 @@ When adding/changing an export, update all of:
 
 Do not add a parallel TS wrapper convention unless the package design intentionally moves back to wrappers; current consumers depend on the direct generated API.
 
-*Verified against `ad7ede4a` on 2026-07-28.*
+*Verified against `e2e6559fff58e4a7d05ac4e7cb7f92b42cdb8f50` on 2026-12-27.*

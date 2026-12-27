@@ -106,8 +106,10 @@ removes the live registration, not the transcript.
 
 ## Session collaborators
 
-`src/session/runtime/` holds the subsystems extracted from `AgentSession`. A collaborator owns
-every field of one subsystem and reaches the session through a host interface it declares itself.
+`src/session/runtime/` holds the subsystems extracted from `AgentSession` (the table below covers
+the initial extracted collaborators; subsequent extractions under `src/session/runtime/` follow the
+same rules). A collaborator owns every field of one subsystem and reaches the session through a host
+interface it declares itself.
 
 |Module|Owns|Host names|
 |---|---|---|
@@ -154,8 +156,8 @@ Three rules hold for a new one:
   through wholesale to another owner may hold it, because narrowing it there would only re-declare
   that owner's surface. `ThinkingRuntime` holds one because `classifyDifficulty` takes a `Settings`
   and reads rows the collaborator never names. `AdvisorRoster` holds one for the same reason:
-  `resolveModelOverride`, `resolveAdvisorRoleSelection` and `compactionModelCandidates` each take the
-  handle. `PromptCommands` holds the session as the `SessionCommandHost` that
+  `resolveModelOverride` and `resolveHelperModel` each take the handle (as
+  `compactionModelCandidates` does in the compaction collaborators). `PromptCommands` holds the session as the `SessionCommandHost` that
   `agent-session-commands.ts` declares, for the same reason: it reads `extensionRunner` alone and
   passes the rest to the context a custom command runs with.
 - **The collaborator owns its state.** Sibling modules sharing the session's `#private` fields is
@@ -241,7 +243,7 @@ Session files are JSONL: one JSON object per line.
 ```json
 {
   "type": "session",
-  "version": 3,
+  "version": 4,
   "id": "019c4fa2-17ab-7000-8000-123456789abc",
   "timestamp": "2026-02-16T10:20:30.000Z",
   "cwd": "/work/pi",
@@ -842,7 +844,7 @@ Because the fields are stable and named, a raw `grep '"outputTokensPerSec"'` or 
 
 ## Versioning and Migration
 
-Current session version: `3`.
+Current session version: `4` (`CURRENT_SESSION_VERSION` in `kernel/src/session/session-entries.ts`).
 
 ### v1 -> v2
 
@@ -859,6 +861,14 @@ Applied when header `version < 3`:
 
 - For `message` entries: rewrites legacy `message.role === "hookMessage"` to `"custom"`.
 - Sets header `version = 3`.
+
+### v3 -> v4
+
+Applied through `migrateToCurrentVersion` when header `version < 4`:
+
+- Structural migrations (`migrateSessionEntries`) run v1->v2 and v2->v3 without requiring storage, and advance `header.version` to `4` immediately when `hasPendingToolResultMigrations(entries)` is false.
+- When registered domain tool-result migrations are pending, `migrateToCurrentVersion` runs `migrateToolResultEntries(entries, context)` and publishes `header.version = 4` only after all pending domain migrations succeed.
+- A file written by a newer release (`version > CURRENT_SESSION_VERSION`) is never rewritten or downgraded.
 
 ### Migration Trigger and Persistence
 
@@ -1022,4 +1032,4 @@ Every listing reads a 4KB prefix per file through `readTextSlices(...)`, escalat
 
 Use session files for conversation graph/state replay; use `HistoryStorage` for prompt history UX.
 
-*Verified against `980793ac4160be113a4855f3b052a629d16f4b62` on 2026-10-27.*
+*Verified against `5607d0afd8eb674fca777c60b92f4e62f816fc27` on 2026-12-27.*

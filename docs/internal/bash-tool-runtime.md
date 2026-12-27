@@ -62,8 +62,9 @@ Default rule patterns (defined in code) target common misuses:
 
 - missing path -> `ToolError("Working directory does not exist: ...")`
 - non-directory -> `ToolError("Working directory is not a directory: ...")`
+- homedir package-manager guard -> refuses unsafe package-manager commands (`isHomedirUnsafePackageCommand`) when the resolved `cwd` equals `os.homedir()`
 
-`timeout: 0` disables the deadline. Any other value, or the 300-second default when omitted, is first capped by `tools.maxTimeout` when that setting is positive, then clamped to `[1, 3600]` seconds and converted to milliseconds. A clamped request adds a notice to the result.
+`timeout: 0` disables the deadline. Any other value, or the 300-second default when omitted, is first capped by `tools.maxTimeout` when that setting is positive, then clamped to `[1, 3600]` seconds and converted to milliseconds. A clamped request adds a notice to the result. The deadline is armed before setup so setup time counts against it and a pre-aborted signal settles immediately.
 
 Before anything spawns, `#admitSpawn()` applies the session's budget limits (`session.cpuLimitCores`, `session.cpuLimitKill` and the other session budget settings) and rejects the call while the session's budget group reports saturation.
 
@@ -87,7 +88,7 @@ If `pty` is requested but unavailable, the call falls back to non-PTY and append
 `BashTool.execute()` dispatches in this order:
 
 1. `async: true` starts a managed bash job and returns its job id.
-2. When the session's client advertises a terminal capability (`clientBridge.capabilities.terminal` + `createTerminal`) and `pty` is false, the command runs on a **client-bridge editor terminal** (streaming `terminalId` updates, killing on timeout, mapping a signalled death to exit code `128 + signal`, throwing when the signal cannot be resolved to a number). The bridge takes precedence over auto-backgrounding.
+2. When the session's client advertises a terminal capability (`clientBridge.capabilities.terminal` + `createTerminal`) and `pty` is false, the command runs on a **client-bridge editor terminal** (with `buildNonInteractiveEnv` applied and stdin closed, streaming `terminalId` updates, killing on timeout, mapping a signalled death to exit code `128 + signal`, throwing when the signal cannot be resolved to a number). The bridge takes precedence over auto-backgrounding.
 3. A non-PTY call with an async job manager below its running-job cap runs as a **managed foreground job** (see "Live tool updates and async jobs").
 4. Otherwise the call runs locally: the PTY overlay when eligible, else `executeBash()` directly. A call at the running-job cap takes this path.
 
@@ -176,9 +177,9 @@ Both PTY and non-PTY paths use `OutputSink`.
 
 ## OutputSink semantics
 
-The bash executor builds the sink with `headBytes` and `maxColumns` from settings (`resolveOutputSinkHeadBytes` / `resolveOutputMaxColumns`).
+The bash executor builds the sink with `artifactMaxBytes`, `{ headBytes, spillThreshold }`, and `maxColumns` from settings (`resolveOutputSinkArtifactMaxBytes`, `resolveOutputSinkWindow`, and `resolveOutputMaxColumns` in `src/tools/core/output-meta.ts`).
 
-- keeps a UTF-8-safe rolling **tail** window (`spillThreshold`) and, on overflow, trims to the tail (UTF-8 boundary safe) and marks `truncated`. The tool path passes `inlineBudgetFor(session)`: `tools.artifactSpillThreshold` (50KB by default) scaled down as the session's turn index grows, never below the `tools.inlineOutputFloor` fraction. The bang-command path uses the sink default,
+- keeps a UTF-8-safe rolling **tail** window (`spillThreshold`) and, on overflow, trims to the tail (UTF-8 boundary safe) and marks `truncated`. The tool path passes `inlineBudgetFor(session)` — the **total** inline budget (`tools.artifactSpillThreshold`, 50KB by default, scaled down as the session's turn index grows, never below the `tools.inlineOutputFloor` fraction) — into `resolveOutputSinkWindow(settings, budget)`, which fits head + elision marker + tail inside that total budget from `tools.artifactHeadBytes` (default 20KB) and `tools.artifactTailBytes` (default 20KB). The bang-command path passes `DEFAULT_MAX_BYTES` (50KB) as the budget,
 - when `headBytes > 0` (`tools.artifactHeadBytes`, default 20KB) it also retains a **head** window and elides the middle, splicing an elision marker between head and tail in `dump()`,
 - per-line column cap: when `maxColumns > 0` (`tools.outputMaxColumns`, default 768 bytes) over-wide lines are ellipsis-truncated at write time and the rest of the line is dropped,
 - tracks total bytes/lines seen,
@@ -197,7 +198,7 @@ The bash executor builds the sink with `headBytes` and `maxColumns` from setting
 
 ### Long-output caveat
 
-Runtime truncation is byte-threshold based in `OutputSink` (50KB tail window by default, plus an optional head window for middle elision). It does not enforce a hard line-count cap in this code path.
+Runtime truncation is byte-threshold based in `OutputSink` (50KB total inline budget by default — split by `resolveOutputSinkWindow` across the 20KB default head and 20KB default tail windows plus middle-elision marker space). It does not enforce a hard line-count cap in this code path.
 
 ### Shell output minimizer
 
@@ -231,9 +232,9 @@ After execution:
    - else -> throw `ToolError` (treated as tool failure).
 2. PTY `timedOut` -> throw `ToolError`.
 3. empty output becomes `(no output)`.
-4. append the call's notices (timeout clamp, unavailable PTY, unresolved skill scope, a CPU-budget kill report on SIGTERM) and, on a non-zero exit, the `formatExitCodeNotice()` line (`Command exited with code N`, or `Command was killed by SIGNAME (n); the shell reports this as exit code N` for a signalled death),
-5. cap the text at the inline budget with `enforceInlineByteCap()`, saving the full text as a `bash-original` artifact with a `[raw output: artifact://<id>]` footer when bytes were elided,
-6. attach truncation metadata via `toolResult(...).truncationFromSummary(result, { direction: "tail" })`.
+4. append the call's notices (timeout clamp, unavailable PTY, unresolved skill scope, a CPU-budget kill report on SIGTERM, incomplete output capture notice `Shell output capture is incomplete` when `outputIncomplete` is set, and `[formatArtifactErrorNotice(result.artifactError)]` when artifact capture failed) and, on a non-zero exit, the `formatExitCodeNotice()` line (`Command exited with code N`, or `Command was killed by SIGNAME (n); the shell reports this as exit code N` for a signalled death),
+5. cap the text at the inline budget with `enforceInlineByteCap()`, saving the full text as a `bash-original` artifact with a `[raw output: artifact://<id>]` footer when bytes were elided (unless capture is incomplete or artifact writing failed),
+6. attach truncation and artifact-error metadata (`details.meta.truncation`, `details.meta.artifactError`) via `toolResult(...).truncationFromSummary(result, { direction: "tail" })`.
 7. exit-code mapping:
    - missing exit code -> throw `ToolError("... missing exit status")`
    - non-zero exit -> error result with `details.exitCode` (and `details.signal` for a signalled death)
@@ -314,4 +315,4 @@ This component is wired by `CommandController.handleBashCommand()` and fed from 
 - [`src/modes/rpc/rpc-commands.ts`](../../packages/coding-agent/src/modes/rpc/rpc-commands.ts): RPC `bash` and `abort_bash` command surface.
 - [`src/internal-urls/artifact-protocol.ts`](../../packages/coding-agent/src/internal-urls/artifact-protocol.ts): `artifact://<id>` resolution.
 
-*Verified against `deea84f9a0` on 2026-10-06.*
+*Verified against `5607d0afd8eb674fca777c60b92f4e62f816fc27` on 2026-12-27.*

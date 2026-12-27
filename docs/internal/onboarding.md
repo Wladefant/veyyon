@@ -90,8 +90,10 @@ Testing rules and anti-patterns: [testing.md](testing.md).
 
 The `pre-push` hook activated above runs `bun run check:ts`, `bun run check:tools`
 and `bun run changelog:root:check`, and refuses the push when one of them fails.
-It also refuses a commit whose built handbook pages load a hashed asset the commit
-does not carry. The typecheck takes about 15 seconds on a warm cache.
+It also refuses any commit that tracks generated files under `docs/handbook/book/`,
+and when handbook sources (`docs/handbook/src/` or `docs/handbook/book.toml`)
+change it builds the book with `mdbook` and verifies every generated hashed asset
+exists. The typecheck takes about 15 seconds on a warm cache.
 
 It checks each pushed ref-tip SHA, not your working tree. That matters because
 this tree usually has in-flight work in it, and a hook that typechecked
@@ -130,9 +132,9 @@ are covered.
 
 ## Conventions
 
-Read the repo [`AGENTS.md`](../../AGENTS.md), it's the enforced convention set (Bun-
-over-Node, no silent fallbacks, one home per value, commit style, the changelog
-format). Match the surrounding code.
+Read the repo [`AGENTS.md`](../../AGENTS.md), it's the enforced convention set
+(portable language/`node:*` APIs ahead of Bun-specific APIs, no silent fallbacks,
+one home per value, commit style, the changelog format). Match the surrounding code.
 
 ## Opening a pull request
 
@@ -140,8 +142,9 @@ Pull requests are open to everyone, see [CONTRIBUTING.md](../../CONTRIBUTING.md)
 Every pull request needs an issue first, bug fixes included, and `Refs #N`
 in the body. Open the PR against `main`. Put your change under the affected
 package's `## [Unreleased]` changelog section, keep the PR description short (what
-broke, the fix), and make sure `bun run check` and the tests pass. Opening the PR
-runs `Checks` and `CI` against it; a maintainer makes the final call on whether an
-automated review is requested.
+broke, the fix), and make sure `bun run check` and the tests pass. Opening a pull
+request runs `Checks` and focused `OVH CI` (plus path-filtered `Docs`/`Site`),
+while `CI` (`ci.yml`) runs on `main` pushes and `v*` release tags; a maintainer
+makes the final call on whether an automated review is requested.
 
-*Verified against `f5f5469173` on 2026-10-20.*
+*Verified against `e8092012db0ecd7c805b487c3069fdc39b583356` on 2026-12-27.*

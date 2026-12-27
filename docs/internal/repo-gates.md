@@ -27,17 +27,18 @@ The cross-build does not exercise the executable on Windows.
 
 ## Historical hosted workflow layout
 
-`checks.yml` is the fast gate on every push to `main` and every PR. It runs on GitHub-hosted runners
-and covers workspace type checking and linting, Rust formatting and clippy, secret scanning of the
-commits the change adds, changelog coherence, global-state isolation on changed suites, and the repo
-script gates.
+`checks.yml` is the fast gate on every push to `main` and every PR. Its jobs currently target
+self-hosted Linux OVH runners (`[self-hosted, Linux, X64, ovh, veyyon]`) and cover Biome formatting
+and linting, Rust formatting and clippy, secret scanning of the commits the change adds, changelog
+coherence, global-state isolation on changed suites, and the repo script gates.
 
-`ci.yml` is the build and runtime gate on `main`, PRs and release dispatches, entirely on
-GitHub-hosted runners (`ubuntu-22.04`, `macos-14`, and the OS matrix — no self-hosted dependency). It
-compiles the product and native addons, runs the full test matrix, and exercises the installers and
-CLI runtime. Dispatched at a `v*` tag it also builds the per-platform binaries, verifies their
-SHA-256 sidecars and runtime smoke tests, publishes the GitHub release, and redeploys
-`veyyon.dev/changelog`. That is the whole published surface.
+`ci.yml` is the build and runtime gate on `main`, `v*` release tags, and manual dispatches (pull
+requests use focused `OVH CI` instead), running on GitHub-hosted runners (`ubuntu-22.04`,
+`macos-14`, and the OS matrix — no self-hosted dependency). It compiles the product and native
+addons, runs the full test matrix, and exercises the installers and CLI runtime. Dispatched at a
+`v*` tag it also builds the per-platform binaries, verifies their SHA-256 sidecars and runtime smoke
+tests, publishes the GitHub release, and redeploys `veyyon.dev/changelog`. That is the whole
+published surface.
 
 The seven TypeScript test buckets belong to `ci.yml` alone. `checks.yml` does not fire on a release
 tag, so `ci.yml` has to be self-sufficient anyway, and running the workspace bucket in both meant
@@ -53,9 +54,9 @@ add a second copy to a native job.
 ## A per-push cost must buy a per-push answer
 
 The installer end-to-end jobs — `install_methods` on three POSIX runners and `install_ps1_e2e` on
-Windows — build the product from source to prove a release artifact installs. They run on pull
-requests and on the release tag, are skipped on an ordinary push to `main` where nothing publishes,
-and still gate `release_binary`.
+Windows — build the product from source to prove a release artifact installs. They run on the
+release tag and `workflow_dispatch`, are skipped on an ordinary push to `main` where nothing
+publishes, and still gate `release_binary`.
 
 The two monitors of the release already published (`install_binary_posix`, `install_ps1_binary`) left
 `ci.yml` entirely and run once a day from `published-release-monitor.yml`, which no push or pull
@@ -98,5 +99,6 @@ HTML. The `Site` workflow builds the handbook before deploying to Cloudflare Pag
 
 The mdbook version is pinned to v0.5.2. A different version renders content-hashed filenames
 differently, so CI and local builds use the same pinned version.
-*Verified against `9c904aa2db` on 2026-09-05.*
+
+*Verified against `e8092012db0ecd7c805b487c3069fdc39b583356` on 2026-12-27.*
 

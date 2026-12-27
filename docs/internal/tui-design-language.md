@@ -303,4 +303,4 @@ sequence in an ordinary widget is a design-system bug. Keep any required raw seq
 component or terminal-protocol owner.
 
 
-*Verified against `3092eac38d895e4b9f3daa57e1d70add27b212fa` on 2026-10-28.*
+*Verified against `e8092012db0ecd7c805b487c3069fdc39b583356` on 2026-12-27.*

@@ -58,6 +58,7 @@ This mirrors notebook JSON conventions and avoids accidental line concatenation 
 
 - The first representation line must be a marker; text before the first marker, including a blank line, is rejected.
 - Markers must match `# %% [code|markdown|raw]` with optional `cell:N`.
+- Literal cell-marker lines inside cell source (`# %%+ [code|markdown|raw]...`) are escaped by prepending an extra `%` on read and unescaped on write so literal marker text survives round-tripping.
 - If `cell:N` points at an unused existing cell, that cell is cloned, its `cell_type` and `source` are updated, and unrelated metadata is preserved.
 - If no valid unused original index is present, a new cell is created.
 - Code cells ensure `execution_count` exists and `outputs` exists.
@@ -84,7 +85,7 @@ Kernel semantics are implemented in `executePython` / `PythonKernel` and apply t
 `PythonKernelMode`:
 
 - `session` (default)
-  - kernels are cached by `(session id, cwd, interpreter)`
+  - kernels are cached by `(session id, agent id, explicit interpreter or resolved project venv scope)` via `buildEvalSessionKey` (`src/eval/executor-base.ts`); raw `cwd` is not part of the key, because each cell applies its own `cwd` and keeps one kernel per conversation across directory changes within the same runtime/venv
   - multiple owners can share a retained kernel for the same key
   - execution is serialized by the tool's exclusive concurrency and backend execution path
   - dead kernels are replaced before execution
@@ -195,4 +196,4 @@ If a workflow needs both notebook mutation and execution:
 
 Current implementation does not provide a single tool that both mutates `.ipynb` and executes notebook cells through kernel context.
 
-*Verified against `4aaaffd0a` on 2026-08-30.*
+*Verified against `e8092012db0ecd7c805b487c3069fdc39b583356` on 2026-12-27.*
