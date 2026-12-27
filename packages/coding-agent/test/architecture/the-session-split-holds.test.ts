@@ -151,8 +151,13 @@ const FACADE = `${SESSION_DIR}/facade.ts`;
  * RE-MEASURED 2026-10-27 at 4548: how a custom message reaches the conversation, queued, held for
  * the next turn, run as a turn or appended, and the custom-message prompt with its keyword notices
  * moved into the `custom-messages.ts` collaborator (-144).
+ * RE-MEASURED 2026-12-27 at 6608: measured after the `5ea4e62841` upstream sync merge and subsequent
+ * fork additions (durable IRC continuation/phase outbox and session notices, cancellation fencing,
+ * cross-host writer lease and external-turn adoption, process heartbeat, advisor catch-up waits,
+ * automatic expensive-agent handoff, and terminal steering withdrawal). Keeps a tight ~0.6% margin
+ * (+42 lines) over the measured file so new growth still trips the ratchet (Refs #1244).
  */
-const RUNTIME_CEILING = 4_600;
+const RUNTIME_CEILING = 6_650;
 
 /** The one subdirectory `src/session/` holds: the collaborators. */
 const RUNTIME_DIR = "runtime";
@@ -165,8 +170,11 @@ const RUNTIME_DIR = "runtime";
 const COLLABORATORS = [
 	"advisor-roster.ts",
 	"checkpoint-runtime.ts",
+	"compaction-commit.ts",
+	"compaction-guard.ts",
 	"compaction-recovery.ts",
 	"compaction-runtime.ts",
+	"compaction-stages.ts",
 	"compaction-summarizer.ts",
 	"context-accounting.ts",
 	"conversation-release.ts",
@@ -196,7 +204,10 @@ const COLLABORATORS = [
 	"provider-wire.ts",
 	"queued-messages.ts",
 	"replan-title-refresh.ts",
+	"retry-classification.ts",
 	"retry-fallback.ts",
+	"retry-recovery-ledger.ts",
+	"retry-routing.ts",
 	"retry-runtime.ts",
 	"service-tiers.ts",
 	"session-approvals.ts",
