@@ -1507,6 +1507,15 @@ function codexFirstEventBudgetMs(options: Pick<SimpleStreamOptions, "streamFirst
 	return options.streamFirstEventTimeoutMs || getOpenAIStreamFirstEventTimeoutMs() || 300_000;
 }
 
+interface ResolvedTurnOptions {
+	readonly options: SimpleStreamOptions;
+	/**
+	 * The stored credential identity selected during pre-stream setup, or `undefined` when no stored
+	 * credential was reported or a post-seed resolver call ran inside `streamFn`.
+	 */
+	readonly initialCredentialId: () => string | undefined;
+}
+
 /**
  * The options one provider call goes out with. Each per-call value is resolved once per call, so a mid-run reasoning
  * change, priority scope, credential rotation or session move reaches the next call instead of the run finishing on
@@ -1518,7 +1527,7 @@ async function resolveTurnOptions(
 	model: Model,
 	turn: ProviderTurn,
 	onResponse: SimpleStreamOptions["onResponse"],
-): Promise<SimpleStreamOptions> {
+): Promise<ResolvedTurnOptions> {
 	const { config, signal } = run;
 	const reasoning = config.getReasoning?.() ?? config.reasoning;
 	const disableReasoning = config.getDisableReasoning?.() ?? config.disableReasoning;
@@ -1533,6 +1542,7 @@ async function resolveTurnOptions(
 	let requestApiKey: SimpleStreamOptions["apiKey"];
 	let resolvedApiKey: string | undefined;
 	let credentialId: string | undefined;
+	let postSeedResolved = false;
 	try {
 		const resolveCredential = async () => {
 			requestApiKey = (config.getApiKey ? await config.getApiKey(model) : undefined) ?? config.apiKey;
@@ -1563,32 +1573,44 @@ async function resolveTurnOptions(
 	} finally {
 		credentialDeadline?.cancel();
 	}
+	const resolver = isApiKeyResolver(requestApiKey) ? requestApiKey : undefined;
+	const apiKey = resolver
+		? seedApiKeyResolver(
+				resolvedApiKey,
+				ctx => {
+					postSeedResolved = true;
+					return resolver(ctx);
+				},
+				credentialId,
+			)
+		: requestApiKey;
 	return {
-		...config,
-		apiKey: isApiKeyResolver(requestApiKey)
-			? seedApiKeyResolver(resolvedApiKey, requestApiKey, credentialId)
-			: requestApiKey,
-		// Re-resolved after credential selection so the per-request value reflects the credential actually used, not
-		// the snapshot from AgentLoopConfig construction.
-		metadata: config.metadataResolver ? config.metadataResolver(model.provider) : config.metadata,
-		toolChoice: turn.toolChoice,
-		reasoning,
-		disableReasoning,
-		temperature:
-			state.harmonyRetryAttempt > 0 && config.temperature !== undefined
-				? config.temperature + 0.05
-				: config.temperature,
-		serviceTier,
-		// `getCwd` is read once per LLM call so a mid-run session move (`/move`) reaches workspace-scoped provider
-		// discovery; falls back to the static `cwd` when unset.
-		cwd: config.getCwd?.() ?? config.cwd,
-		signal: providerSignal,
-		onResponse,
-		// The handler `streamSimple` would select, wrapped so every result it returns is recorded for the ledger.
-		cursorOnToolResult: recordExecChannelResults(
-			run.execChannelResults,
-			config.cursorOnToolResult ?? config.cursorExecHandlers?.onToolResult,
-		),
+		options: {
+			...config,
+			apiKey,
+			// Re-resolved after credential selection so the per-request value reflects the credential actually used, not
+			// the snapshot from AgentLoopConfig construction.
+			metadata: config.metadataResolver ? config.metadataResolver(model.provider) : config.metadata,
+			toolChoice: turn.toolChoice,
+			reasoning,
+			disableReasoning,
+			temperature:
+				state.harmonyRetryAttempt > 0 && config.temperature !== undefined
+					? config.temperature + 0.05
+					: config.temperature,
+			serviceTier,
+			// `getCwd` is read once per LLM call so a mid-run session move (`/move`) reaches workspace-scoped provider
+			// discovery; falls back to the static `cwd` when unset.
+			cwd: config.getCwd?.() ?? config.cwd,
+			signal: providerSignal,
+			onResponse,
+			// The handler `streamSimple` would select, wrapped so every result it returns is recorded for the ledger.
+			cursorOnToolResult: recordExecChannelResults(
+				run.execChannelResults,
+				config.cursorOnToolResult ?? config.cursorExecHandlers?.onToolResult,
+			),
+		},
+		initialCredentialId: () => (postSeedResolved ? undefined : credentialId),
 	};
 }
 
@@ -1659,10 +1681,11 @@ async function streamAssistantResponse(run: LoopRun, state: LoopState): Promise<
 	// (`ChatUsageEvent.headers`, gateway auto-detection) without stealing them from the configured hook.
 	let responseHeaders: Readonly<Record<string, string>> | undefined;
 	const userOnResponse = config.onResponse;
-	let options = await resolveTurnOptions(run, state, model, turn, (response, modelInfo) => {
+	const resolvedTurn = await resolveTurnOptions(run, state, model, turn, (response, modelInfo) => {
 		responseHeaders = response.headers;
 		return userOnResponse?.(response, modelInfo);
 	});
+	let options = resolvedTurn.options;
 	if (experiment?.active) {
 		if (turn.inband) experiment.fail(new CompactionExperimentError("The experiment requires native tool calling."));
 		const prepared = await experiment.prepare(
@@ -1708,7 +1731,7 @@ async function streamAssistantResponse(run: LoopRun, state: LoopState): Promise<
 
 	try {
 		return await runInActiveSpan(chatSpan, async () => {
-			const reader = new AssistantTurnStream(run, model, options, finishChat);
+			const reader = new AssistantTurnStream(run, model, options, finishChat, resolvedTurn.initialCredentialId);
 			return reader.read(await openTurnResponse(run, model, turn, options, state));
 		});
 	} catch (err) {
@@ -1726,6 +1749,7 @@ class AssistantTurnStream {
 	readonly #run: LoopRun;
 	readonly #options: SimpleStreamOptions;
 	readonly #finishChat: (message: AssistantMessage) => Promise<void>;
+	readonly #initialCredentialId: () => string | undefined;
 	readonly #harmonyMitigation: boolean;
 	readonly #instrumentation: InstrumentationLevel;
 	/**
@@ -1746,10 +1770,12 @@ class AssistantTurnStream {
 		model: Model,
 		options: SimpleStreamOptions,
 		finishChat: (message: AssistantMessage) => Promise<void>,
+		initialCredentialId: () => string | undefined,
 	) {
 		this.#run = run;
 		this.#options = options;
 		this.#finishChat = finishChat;
+		this.#initialCredentialId = initialCredentialId;
 		this.#harmonyMitigation = isHarmonyLeakMitigationTarget(model);
 		this.#instrumentation = run.config.instrumentation ?? "off";
 		this.#requestStartedAt = this.#instrumentation === "off" ? 0 : Date.now();
@@ -1884,6 +1910,7 @@ class AssistantTurnStream {
 		);
 		this.#rejectHarmonyLeak(result);
 		let finalMessage = snapshotAssistantMessage(result);
+		this.#stampCredentialIdentity(finalMessage);
 		this.#stampInstrumentation(finalMessage, eventType === "error" || finalMessage.errorMessage ? "error" : "ok");
 		// Expand inline macros (and any other registered rewrite) on the finalized message before it reaches the
 		// context, the UI, or tool dispatch — so a single mutation is the source of truth for all three.
@@ -1909,6 +1936,7 @@ class AssistantTurnStream {
 		const trailing = snapshotAssistantMessage(
 			ensureUniqueToolCallIds(result, storedToolCallIds(this.#run.context.messages, this.#addedPartial)),
 		);
+		this.#stampCredentialIdentity(trailing);
 		const { context, stream } = this.#run;
 		if (this.#addedPartial) {
 			context.messages[context.messages.length - 1] = trailing;
@@ -1969,6 +1997,19 @@ class AssistantTurnStream {
 			this.#addedPartial = false;
 		}
 		throw new HarmonyLeakInterruption(detection, removed, recovered);
+	}
+
+	/**
+	 * Preserve the pre-stream credential identity on finalized turns emitted by a custom `streamFn`
+	 * that bypassed `streamSimple`'s own stamping. Never overwrites a stream-recorded identity and
+	 * never stamps a stale pre-rotation id after a post-seed resolver retry.
+	 */
+	#stampCredentialIdentity(message: AssistantMessage): void {
+		if (message.usage.credentialId !== undefined) return;
+		const credentialId = this.#initialCredentialId();
+		if (credentialId !== undefined) {
+			message.usage = { ...message.usage, credentialId };
+		}
 	}
 
 	/** Record the turn's metrics and the request it went out with on `message`; nothing at `off`. */
