@@ -314,7 +314,6 @@ const NAMED_BY_NO_TEST: readonly string[] = [
 	"packages/coding-agent/src/edit/hashline/params.ts",
 	"packages/coding-agent/src/eval/agent-bridge-name.ts",
 	"packages/coding-agent/src/eval/py/session-namespace.ts",
-	"packages/coding-agent/src/eval/session-id.ts",
 	"packages/coding-agent/src/export/markit/converters/docx.ts",
 	"packages/coding-agent/src/export/markit/converters/pptx.ts",
 	"packages/coding-agent/src/export/redact-snapshot.ts",

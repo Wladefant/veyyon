@@ -2,7 +2,7 @@
  * This drives real AgentSession instances, lineage registration and IrcBus; only the provider is scripted.
  * Gap: it proves the mock-provider turn path, not delivery through an external provider or host process.
  */
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import { readFile } from "node:fs/promises";
 import * as path from "node:path";
 import { setTimeout as delay, setImmediate } from "node:timers/promises";
@@ -12,7 +12,12 @@ import { AuthStorage } from "@veyyon/ai/auth-storage";
 import { createMockModel, type MockHandler } from "@veyyon/ai/providers/mock";
 import { OperatorNotices } from "@veyyon/kernel/session/operator-notices";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
-import { FileSessionStorage, withJournalLock } from "@veyyon/kernel/session/session-storage";
+import {
+	FileSessionStorage,
+	type SessionFileBody,
+	type WriteTextAtomicOptions,
+	withJournalLock,
+} from "@veyyon/kernel/session/session-storage";
 import { isRecord, TempDir } from "@veyyon/utils";
 import { type } from "arktype";
 import { ModelRegistry } from "../src/config/model-registry";
@@ -108,6 +113,15 @@ function durableIncomingBodies(sessionManager: SessionManager): string[] {
 		}
 		return typeof entry.details.message === "string" ? [entry.details.message] : [];
 	});
+}
+
+class RecordingPublishStorage extends FileSessionStorage {
+	readonly atomicWrites: string[] = [];
+
+	override writeTextAtomic(fpath: string, body: SessionFileBody, options?: WriteTextAtomicOptions): Promise<void> {
+		this.atomicWrites.push(fpath);
+		return super.writeTextAtomic(fpath, body, options);
+	}
 }
 
 describe("parent IRC delivery to an active child", () => {
@@ -231,8 +245,7 @@ describe("parent IRC delivery to an active child", () => {
 		const providerStarted = Promise.withResolvers<void>();
 		const releaseProvider = Promise.withResolvers<void>();
 		const parent = await makeSession("parent", { content: ["parent response"] });
-		const storage = new FileSessionStorage();
-		const publishFile = spyOn(storage, "writeTextAtomic");
+		const storage = new RecordingPublishStorage();
 		const child = await makeSession(
 			"child",
 			[
@@ -291,7 +304,7 @@ describe("parent IRC delivery to an active child", () => {
 				expect(await delivery).toEqual({ to: "child", outcome: "injected" });
 				expect(acknowledgedUnderLock).toBe(false);
 				await child.sessionManager.flush();
-				expect(publishFile).toHaveBeenCalledTimes(1);
+				expect(storage.atomicWrites).toEqual([journal]);
 			} finally {
 				releaseLock.resolve();
 				await lock;
@@ -369,7 +382,7 @@ describe("parent IRC delivery to an active child", () => {
 		}
 	});
 
-	it("delivers two distinct parent steers in order across successive requests in default one-at-a-time mode", async () => {
+	it("coalesces two distinct parent steers in order into the next request in default one-at-a-time mode", async () => {
 		AgentRegistry.resetGlobalForTests();
 		IrcBus.resetGlobalForTests();
 		const blocker = createBlockingTool();
@@ -381,11 +394,11 @@ describe("parent IRC delivery to an active child", () => {
 					content: [{ type: "toolCall", id: "block-seq-1", name: blocker.tool.name, arguments: {} }],
 					stopReason: "toolUse",
 				},
-				{ content: ["after first steer"], stopReason: "stop" },
-				{ content: ["after second steer"], stopReason: "stop" },
+				{ content: ["after coalesced steers"], stopReason: "stop" },
 			],
 			[blocker.tool],
 		);
+		expect(child.session.agent.getSteeringMode()).toBe("one-at-a-time");
 		const registry = AgentRegistry.global();
 		registry.register({ id: "parent", displayName: "Parent", kind: "main", scope: "test", session: parent.session });
 		registry.register({
@@ -408,13 +421,13 @@ describe("parent IRC delivery to an active child", () => {
 			blocker.release();
 			await child.session.waitForIdle();
 			await turn;
-			expect(child.mock.calls).toHaveLength(3);
+			expect(child.mock.calls).toHaveLength(2);
 			const secondReqTexts = child.mock.calls[1]!.context.messages.map(messageText);
-			const thirdReqTexts = child.mock.calls[2]!.context.messages.map(messageText);
-			expect(secondReqTexts.filter(text => text.includes(firstBody))).toHaveLength(1);
-			expect(secondReqTexts.filter(text => text.includes(secondBody))).toHaveLength(0);
-			expect(thirdReqTexts.filter(text => text.includes(firstBody))).toHaveLength(1);
-			expect(thirdReqTexts.filter(text => text.includes(secondBody))).toHaveLength(1);
+			const firstIndices = secondReqTexts.flatMap((text, index) => (text.includes(firstBody) ? [index] : []));
+			const secondIndices = secondReqTexts.flatMap((text, index) => (text.includes(secondBody) ? [index] : []));
+			expect(firstIndices).toHaveLength(1);
+			expect(secondIndices).toHaveLength(1);
+			expect(firstIndices[0]!).toBeLessThan(secondIndices[0]!);
 			expect(durableIncomingBodies(child.sessionManager)).toEqual([firstBody, secondBody]);
 		} finally {
 			blocker.release();

@@ -34,8 +34,12 @@ for (const statuses of [[503], [401, 502], [202]]) {
 			}
 			if (posts.length === statuses.length) posted.resolve();
 		});
+		const warnings: Array<{ message: string; fields: Record<string, unknown> }> = [];
 		const warning = Promise.withResolvers<void>();
-		const warn = vi.spyOn(logger, "warn").mockImplementation(() => warning.resolve());
+		const warn = vi.spyOn(logger, "warn").mockImplementation((message: string, fields?: Record<string, unknown>) => {
+			warnings.push({ message, fields: fields ?? {} });
+			warning.resolve();
+		});
 		let transport: HttpTransport | undefined;
 		try {
 			await once(server.listen(0, "127.0.0.1"), "listening");
@@ -43,8 +47,11 @@ for (const statuses of [[503], [401, 502], [202]]) {
 			if (!address || typeof address === "string") throw new Error("Expected a TCP listener");
 			const url = `http://127.0.0.1:${address.port}/mcp`;
 			transport = new HttpTransport({ type: "http", url, timeout });
-			const refresh = vi.fn(async () => ({ "X-Test-Refresh": "yes" }));
-			transport.onAuthError = refresh;
+			let refreshAttempts = 0;
+			transport.onAuthError = async () => {
+				refreshAttempts += 1;
+				return { "X-Test-Refresh": "yes" };
+			};
 			transport.onRequest = async () => answer.result;
 			await transport.connect();
 			await transport.startSSEListener();
@@ -53,27 +60,30 @@ for (const statuses of [[503], [401, 502], [202]]) {
 			const finalStatus = statuses.at(-1);
 			if (finalStatus === 202) {
 				await acknowledged.promise;
-				expect(warn).not.toHaveBeenCalled();
+				expect(warnings).toEqual([]);
 			} else {
 				await warning.promise;
-				expect(warn).toHaveBeenCalledTimes(1);
-				expect(warn).toHaveBeenCalledWith(
-					"Could not deliver a response to an MCP server request; the server is still waiting for it",
-					expect.objectContaining({
-						server: url,
-						requestId: question.id,
-						responseKind: "result",
-						error: `HTTP ${finalStatus}`,
-					}),
-				);
+				expect(warnings).toEqual([
+					{
+						message: "Could not deliver a response to an MCP server request; the server is still waiting for it",
+						fields: expect.objectContaining({
+							server: url,
+							requestId: question.id,
+							responseKind: "result",
+							error: `HTTP ${finalStatus}`,
+						}),
+					},
+				]);
+				expect(JSON.stringify(warnings)).not.toContain("peer diagnostic must stay out of the log");
 			}
-			expect(refresh).toHaveBeenCalledTimes(statuses.length - 1);
+			expect(refreshAttempts).toBe(statuses.length - 1);
 			expect(posts).toEqual(statuses.map((_, i) => ({ body: answer, refreshed: i === 0 ? undefined : "yes" })));
 		} finally {
 			await transport?.close();
-			const closed = new Promise<void>(resolve => server.close(() => resolve()));
+			const closed = Promise.withResolvers<void>();
+			server.close(() => closed.resolve());
 			server.closeAllConnections();
-			await closed;
+			await closed.promise;
 			warn.mockRestore();
 		}
 	});

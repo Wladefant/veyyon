@@ -249,7 +249,7 @@ runs:
       # --- cargo-nextest (native test runner; non-cross builds only) ----------
       - name: Install cargo-nextest
         if: inputs.target == ''
-        uses: taiki-e/install-action@7572810d7dd469b651bb7793945692cf78da5dd7 # v2.85.0
+        uses: taiki-e/install-action@82cd3e7658a6f96c86c0234aeeda1748937cb0a1 # v2.85.13
         with:
            tool: nextest
 
@@ -267,7 +267,7 @@ runs:
            version: 0.16.0
       - name: Install cargo-zigbuild (non-MSVC cross)
         if: steps.resolve.outputs.cross_target != '' && !endsWith(steps.resolve.outputs.cross_target, '-msvc')
-        uses: taiki-e/install-action@7572810d7dd469b651bb7793945692cf78da5dd7 # v2.85.0
+        uses: taiki-e/install-action@82cd3e7658a6f96c86c0234aeeda1748937cb0a1 # v2.85.13
         with:
            tool: cargo-zigbuild
       - name: Install LLVM tooling (MSVC cross)

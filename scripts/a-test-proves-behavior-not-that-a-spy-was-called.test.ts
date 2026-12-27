@@ -55,7 +55,7 @@ const GRANDFATHERED: Readonly<Record<string, number>> = {
 	"packages/agent/test/pause-abort-during-wait-does-not-enter-turn.test.ts": 2,
 	"packages/ai/src/registry/oauth/__tests__/success-page.test.ts": 1,
 	"packages/ai/src/registry/oauth/__tests__/xai-oauth.test.ts": 2,
-	"packages/ai/test/alibaba-endpoint-selection.test.ts": 3,
+	"packages/ai/test/alibaba-endpoint-selection.test.ts": 2,
 	"packages/ai/test/anthropic-oauth.test.ts": 6,
 	"packages/ai/test/anthropic-ping-keepalive.test.ts": 2,
 	"packages/ai/test/anthropic-stream-timeout.test.ts": 6,
