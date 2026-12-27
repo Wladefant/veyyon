@@ -8,6 +8,7 @@
 import * as AIError from "@veyyon/ai/error";
 import type { FetchImpl } from "@veyyon/ai/types";
 import { errorMessage, logger, trimTrailingSlashes } from "@veyyon/utils";
+import { withScopedTimeoutSignal } from "@veyyon/utils/scoped-timeout";
 import { MCPHttpFailure } from "./transports/http-failure";
 
 export interface OAuthEndpoints {
@@ -489,21 +490,23 @@ export async function fetchResourceMetadataScopes(
 ): Promise<string | undefined> {
 	const fetchImpl: FetchImpl = opts?.fetch ?? fetch;
 	try {
-		const resp = await fetchImpl(resourceMetadataUrl, {
-			method: "GET",
-			headers: { Accept: "application/json" },
-			redirect: "follow",
-			signal: AbortSignal.timeout(5_000),
-		});
-		if (!resp.ok) {
-			logger.warn("Protected-resource scopes could not be fetched", {
-				url: resourceMetadataUrl,
-				status: resp.status,
+		return await withScopedTimeoutSignal(5_000, async signal => {
+			const resp = await fetchImpl(resourceMetadataUrl, {
+				method: "GET",
+				headers: { Accept: "application/json" },
+				redirect: "follow",
+				signal,
 			});
-			return undefined;
-		}
-		const meta = (await resp.json()) as Record<string, unknown>;
-		return readMetadataScopes(meta);
+			if (!resp.ok) {
+				logger.warn("Protected-resource scopes could not be fetched", {
+					url: resourceMetadataUrl,
+					status: resp.status,
+				});
+				return undefined;
+			}
+			const meta = (await resp.json()) as Record<string, unknown>;
+			return readMetadataScopes(meta);
+		});
 	} catch (error) {
 		logger.warn("Protected-resource scopes could not be read", {
 			url: resourceMetadataUrl,

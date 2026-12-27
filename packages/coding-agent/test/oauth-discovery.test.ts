@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import {
 	analyzeAuthError,
 	discoverOAuthEndpoints,
@@ -417,6 +417,54 @@ describe("resource_metadata chain", () => {
 				fetch: emptyMeta,
 			}),
 		).toBeUndefined();
+	});
+
+	it("clears the resource_metadata timeout timer on settle and returns undefined on timeout", async () => {
+		vi.useFakeTimers();
+		try {
+			let settledSignal: AbortSignal | undefined;
+			const fastFetch = mockFetch((_input: FetchInput, init?: RequestInit) => {
+				settledSignal = init?.signal ?? undefined;
+				expect(vi.getTimerCount()).toBe(1);
+				return new Response(JSON.stringify({ scopes_supported: ["jit"] }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			});
+			expect(
+				await fetchResourceMetadataScopes("https://gateway.example.com/jit/.well-known/oauth-protected-resource", {
+					fetch: fastFetch,
+				}),
+			).toBe("jit");
+			expect(vi.getTimerCount()).toBe(0);
+			vi.advanceTimersByTime(10_000);
+			expect(settledSignal?.aborted).toBe(false);
+
+			const started = Promise.withResolvers<void>();
+			let stalledSignal: AbortSignal | undefined;
+			const stalledFetch = mockFetch((_input: FetchInput, init?: RequestInit) => {
+				stalledSignal = init?.signal ?? undefined;
+				started.resolve();
+				const pending = Promise.withResolvers<Response>();
+				init?.signal?.addEventListener("abort", () => pending.reject(init.signal?.reason), { once: true });
+				return pending.promise;
+			});
+			const request = fetchResourceMetadataScopes(
+				"https://gateway.example.com/jit/.well-known/oauth-protected-resource",
+				{ fetch: stalledFetch },
+			);
+			await started.promise;
+			expect(vi.getTimerCount()).toBe(1);
+			vi.advanceTimersByTime(4_999);
+			expect(stalledSignal?.aborted).toBe(false);
+			vi.advanceTimersByTime(1);
+			expect(await request).toBeUndefined();
+			expect(stalledSignal?.aborted).toBe(true);
+			expect((stalledSignal?.reason as Error | undefined)?.name).toBe("TimeoutError");
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("carries scopes_supported from resource metadata into discovered auth-server endpoints", async () => {

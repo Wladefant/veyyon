@@ -1,6 +1,7 @@
 import { dlopen, FFIType, type Pointer, ptr, read } from "bun:ffi";
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import * as path from "node:path";
+import { raceWithTimeout } from "./scoped-timeout";
 import { escapeTerminalText } from "./terminal-safe";
 import { errorMessage } from "./type-guards";
 
@@ -385,27 +386,19 @@ export async function withOwnerOnlyWindowsAclVerification<T>(
 	}
 	closing = true;
 	if (child !== undefined) {
-		let timer: NodeJS.Timeout | undefined;
 		try {
 			if (pending !== undefined) fail(new Error("The Windows ACL verifier has an unfinished request."), true);
 			if (!closed) {
 				child.stdin.end();
-				await Promise.race([
-					completion.promise,
-					new Promise<never>((_resolve, reject) => {
-						timer = setTimeout(() => {
-							const error = new Error("The Windows ACL verifier did not exit.");
-							fail(error, true);
-							reject(error);
-						}, getWindowsAclTimeoutMs());
-					}),
-				]);
+				await raceWithTimeout(completion.promise, getWindowsAclTimeoutMs(), () => {
+					const error = new Error("The Windows ACL verifier did not exit.");
+					fail(error, true);
+					return error;
+				});
 			}
 			if (failure !== undefined) throw failure;
 		} catch (error) {
 			if (outcome.ok) outcome = { ok: false, error };
-		} finally {
-			clearTimeout(timer);
 		}
 	}
 	if (outcome.ok) return outcome.value;

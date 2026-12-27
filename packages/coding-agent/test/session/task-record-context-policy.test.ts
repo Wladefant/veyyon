@@ -26,15 +26,19 @@ import taskRecordContext, {
 } from "@veyyon/coding-agent/extensibility/extensions/task-record-context";
 import type { LoadedExtension } from "@veyyon/coding-agent/extensibility/extensions/types";
 import type { SessionBeforeCompactEvent } from "@veyyon/coding-agent/extensibility/shared-events";
-import { sessionWorkerAccess } from "@veyyon/coding-agent/native-control/telegram-control-bridge";
 import { initializeExtensions } from "@veyyon/coding-agent/modes/runtime-init";
+import { sessionWorkerAccess } from "@veyyon/coding-agent/native-control/telegram-control-bridge";
 import { AgentSession } from "@veyyon/coding-agent/session/agent-session";
 import { EventBus } from "@veyyon/coding-agent/utils/event-bus";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { TempDir } from "@veyyon/utils";
 
 const USAGE = {
-	input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+	input: 0,
+	output: 0,
+	cacheRead: 0,
+	cacheWrite: 0,
+	totalTokens: 0,
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
 
@@ -54,18 +58,31 @@ describe("the opt-in task record policy preserves execution and evidence", () =>
 
 	function assistant(text: string): string {
 		const message: AssistantMessage = {
-			role: "assistant", api: "anthropic-messages", provider: "anthropic", model: "claude-sonnet-4-5",
-			content: [{ type: "text", text }], stopReason: "stop", usage: USAGE, timestamp: Date.now(),
+			role: "assistant",
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+			content: [{ type: "text", text }],
+			stopReason: "stop",
+			usage: USAGE,
+			timestamp: Date.now(),
 		};
 		return manager.appendMessage(message);
 	}
 
 	function event(signal = new AbortController().signal): SessionBeforeCompactEvent {
 		return {
-			type: "session_before_compact", branchEntries: manager.getBranch(), signal,
+			type: "session_before_compact",
+			branchEntries: manager.getBranch(),
+			signal,
 			preparation: {
-				firstKeptEntryId: tailId, tokensBefore: 4000, isSplitTurn: false,
-				messagesToSummarize: [], turnPrefixMessages: [], recentMessages: [], tailElisions: [],
+				firstKeptEntryId: tailId,
+				tokensBefore: 4000,
+				isSplitTurn: false,
+				messagesToSummarize: [],
+				turnPrefixMessages: [],
+				recentMessages: [],
+				tailElisions: [],
 				fileOps: { read: new Set(), written: new Set(), edited: new Set() },
 				settings: { enabled: true, strategy: "summary", keepRecentTokens: 1000 },
 			},
@@ -75,16 +92,27 @@ describe("the opt-in task record policy preserves execution and evidence", () =>
 	beforeEach(async () => {
 		temp = TempDir.createSync("@veyyon-task-record-");
 		manager = SessionManager.create(temp.path(), temp.path());
-		manager.appendMessage({ role: "user", content: "Keep the running job and verify its final result.", timestamp: Date.now() });
+		manager.appendMessage({
+			role: "user",
+			content: "Keep the running job and verify its final result.",
+			timestamp: Date.now(),
+		});
 		assistant("The job has been started once.");
 		resultId = manager.appendMessage({
-			role: "toolResult", toolName: "job", toolCallId: "job-start-1", isError: false,
+			role: "toolResult",
+			toolName: "job",
+			toolCallId: "job-start-1",
+			isError: false,
 			content: [{ type: "text", text: "  exact result\tΩ 😀\r\nSECRET-fixture" }],
-			details: { jobId: "job-1", status: "running" }, timestamp: Date.now(),
+			details: { jobId: "job-1", status: "running" },
+			timestamp: Date.now(),
 		});
 		recordText = JSON.stringify({
-			version: 1, objective: "Verify the running job result.", constraints: ["Do not start the job again."],
-			facts: ["SECRET-fixture"], completed: [{ id: "job-start-1", summary: "Job started.", evidence: [resultId] }],
+			version: 1,
+			objective: "Verify the running job result.",
+			constraints: ["Do not start the job again."],
+			facts: ["SECRET-fixture"],
+			completed: [{ id: "job-start-1", summary: "Job started.", evidence: [resultId] }],
 			pending: [{ id: "job-1", kind: "job", ownerSessionId: manager.getSessionId() }],
 			nextActions: ["Poll job-1 and verify its final result."],
 		});
@@ -94,21 +122,48 @@ describe("the opt-in task record policy preserves execution and evidence", () =>
 		originalFile = manager.getSessionFile()!;
 		auth = await AuthStorage.create(temp.join("auth.db"));
 		runtime = new ExtensionRuntime();
-		extension = await loadBuiltinExtension(taskRecordContext, temp.path(), new EventBus(), runtime, "task-record-context");
+		extension = await loadBuiltinExtension(
+			taskRecordContext,
+			temp.path(),
+			new EventBus(),
+			runtime,
+			"task-record-context",
+		);
 		runner = new ExtensionRunner([extension], runtime, temp.path(), manager, new ModelRegistry(auth));
 		abortCalls = 0;
-		runner.initialize({
-			sendMessage: () => {}, sendUserMessage: () => {},
-			appendEntry: (type, data) => { manager.appendCustomEntry(type, data); }, setLabel: () => {},
-			getActiveTools: () => [], getAllTools: () => [], setActiveTools: async () => {}, getCommands: () => [],
-			setModel: async () => false, getThinkingLevel: () => undefined, setThinkingLevel: () => {},
-			getSessionName: () => undefined, setSessionName: async () => {}, ...sessionWorkerAccess(() => undefined),
-		}, {
-			getModel: () => getBundledModel("anthropic", "claude-sonnet-4-5"), isIdle: () => true,
-			abort: () => { abortCalls++; }, hasPendingMessages: () => true, shutdown: () => {},
-			getContextUsage: () => undefined, compact: async () => {}, getSystemPrompt: () => [],
-			obfuscateProviderText: text => text.replaceAll("SECRET-fixture", "#REDACTED#"),
-		});
+		runner.initialize(
+			{
+				sendMessage: () => {},
+				sendUserMessage: () => {},
+				appendEntry: (type, data) => {
+					manager.appendCustomEntry(type, data);
+				},
+				setLabel: () => {},
+				getActiveTools: () => [],
+				getAllTools: () => [],
+				setActiveTools: async () => {},
+				getCommands: () => [],
+				setModel: async () => false,
+				getThinkingLevel: () => undefined,
+				setThinkingLevel: () => {},
+				getSessionName: () => undefined,
+				setSessionName: async () => {},
+				...sessionWorkerAccess(() => undefined),
+			},
+			{
+				getModel: () => getBundledModel("anthropic", "claude-sonnet-4-5"),
+				isIdle: () => true,
+				abort: () => {
+					abortCalls++;
+				},
+				hasPendingMessages: () => true,
+				shutdown: () => {},
+				getContextUsage: () => undefined,
+				compact: async () => {},
+				getSystemPrompt: () => [],
+				obfuscateProviderText: text => text.replaceAll("SECRET-fixture", "#REDACTED#"),
+			},
+		);
 	});
 
 	afterEach(async () => {
@@ -139,7 +194,14 @@ describe("the opt-in task record policy preserves execution and evidence", () =>
 		const bytes = await fs.readFile(path, "utf8");
 		expect(createHash("sha256").update(bytes).digest("hex")).toBe(summary.recovery.sha256);
 		expect(JSON.parse(bytes).entries).toEqual(before);
-		manager.appendCompaction(result.summary, undefined, result.firstKeptEntryId, result.tokensBefore, result.details, true);
+		manager.appendCompaction(
+			result.summary,
+			undefined,
+			result.firstKeptEntryId,
+			result.tokensBefore,
+			result.details,
+			true,
+		);
 		await manager.flush();
 		const reloaded = await SessionManager.open(originalFile, temp.path(), undefined, { suppressBreadcrumb: true });
 		try {
@@ -149,7 +211,9 @@ describe("the opt-in task record policy preserves execution and evidence", () =>
 			expect(context).toContain("task-record-retrieval");
 			expect(context).toContain("I will poll the existing job.");
 			expect(context).not.toContain("exact result");
-		} finally { await reloaded.close(); }
+		} finally {
+			await reloaded.close();
+		}
 		expect(manager.getSessionFile()).toBe(originalFile);
 		expect(abortCalls).toBe(0);
 	});
@@ -215,7 +279,8 @@ describe("the opt-in task record policy preserves execution and evidence", () =>
 			const before = JSON.stringify(manager.getBranch());
 			const file = await fs.readFile(originalFile, "utf8");
 			if (fault === "missing-id") vi.spyOn(manager, "saveArtifact").mockResolvedValue(undefined);
-			if (fault === "archive-write") vi.spyOn(manager, "saveArtifact").mockRejectedValue(new Error("fixture write failure"));
+			if (fault === "archive-write")
+				vi.spyOn(manager, "saveArtifact").mockRejectedValue(new Error("fixture write failure"));
 			if (fault === "missing-path") vi.spyOn(manager, "getArtifactPath").mockResolvedValue(null);
 			expect(await runner.emit(event())).toEqual({ cancel: true });
 			expect(JSON.stringify(manager.getBranch())).toBe(before);
@@ -241,7 +306,9 @@ describe("the opt-in task record policy preserves execution and evidence", () =>
 		try {
 			ephemeral.appendMessage({ role: "user", content: "A temporary task", timestamp: Date.now() });
 			expect(() => captureContinuityTaskRecord(ephemeral, recordText)).toThrow("persisted session");
-		} finally { await ephemeral.close(); }
+		} finally {
+			await ephemeral.close();
+		}
 	});
 
 	it("rejects branch and same-leaf content changes during archival", async () => {
@@ -249,19 +316,24 @@ describe("the opt-in task record policy preserves execution and evidence", () =>
 			manager.branch(tailId);
 			const pending = Promise.withResolvers<string | undefined>();
 			const entered = Promise.withResolvers<void>();
-			const save = vi.spyOn(manager, "saveArtifact").mockImplementation(async () => { entered.resolve(); return pending.promise; });
+			const save = vi.spyOn(manager, "saveArtifact").mockImplementation(async () => {
+				entered.resolve();
+				return pending.promise;
+			});
 			const path = vi.spyOn(manager, "getArtifactPath").mockResolvedValue("fixture-persisted-path");
 			const work = prepareTaskRecordCompaction(event(), manager);
 			await entered.promise;
 			if (change === "branch") manager.branch(resultId);
 			else {
 				const tail = manager.getEntry(tailId);
-				if (tail?.type !== "message" || tail.message.role !== "assistant") throw new Error("Expected assistant tail entry");
+				if (tail?.type !== "message" || tail.message.role !== "assistant")
+					throw new Error("Expected assistant tail entry");
 				tail.message.content = [{ type: "text", text: "changed during archive" }];
 			}
 			pending.resolve("fixture-archive");
 			await expect(work).rejects.toThrow("branch changed");
-			save.mockRestore(); path.mockRestore();
+			save.mockRestore();
+			path.mockRestore();
 		}
 	});
 
@@ -273,10 +345,16 @@ describe("the opt-in task record policy preserves execution and evidence", () =>
 		const replacement = { ...original, content: [{ type: "text" as const, text: "elided" }] };
 		current.message = replacement;
 		const prepared = event();
-		prepared.preparation.tailElisions = [{
-			entryId: resultId, toolName: "job", tokens: 1000, originalText: "exact text",
-			originalMessage: original, message: replacement,
-		}];
+		prepared.preparation.tailElisions = [
+			{
+				entryId: resultId,
+				toolName: "job",
+				tokens: 1000,
+				originalText: "exact text",
+				originalMessage: original,
+				message: replacement,
+			},
+		];
 		const result = (await prepareTaskRecordCompaction(prepared, manager)).compaction!;
 		const summary = JSON.parse(result.summary);
 		const path = await manager.getArtifactPath(summary.recovery.artifact.slice(11));
@@ -287,8 +365,9 @@ describe("the opt-in task record policy preserves execution and evidence", () =>
 	});
 
 	it("bounds task records, action identities, ownership and serialized archive size", async () => {
-		expect(() => parseContinuityTaskRecord(JSON.stringify({ ...JSON.parse(recordText), unexpected: true })))
-			.toThrow("schema 1");
+		expect(() => parseContinuityTaskRecord(JSON.stringify({ ...JSON.parse(recordText), unexpected: true }))).toThrow(
+			"schema 1",
+		);
 		const duplicate = JSON.parse(recordText);
 		duplicate.pending[0].id = duplicate.completed[0].id;
 		expect(() => parseContinuityTaskRecord(JSON.stringify(duplicate))).toThrow("unique");
@@ -306,7 +385,10 @@ describe("the opt-in task record policy preserves execution and evidence", () =>
 		const control = new AbortController();
 		const saving = Promise.withResolvers<string | undefined>();
 		const entered = Promise.withResolvers<void>();
-		vi.spyOn(manager, "saveArtifact").mockImplementation(async () => { entered.resolve(); return saving.promise; });
+		vi.spyOn(manager, "saveArtifact").mockImplementation(async () => {
+			entered.resolve();
+			return saving.promise;
+		});
 		const work = prepareTaskRecordCompaction(event(control.signal), manager);
 		await entered.promise;
 		control.abort();
@@ -315,14 +397,41 @@ describe("the opt-in task record policy preserves execution and evidence", () =>
 		expect(manager.getLeafId()).toBe(tailId);
 	});
 
+	it("clears the archive save timeout timer on settle and rejects stalled saves at 10s", async () => {
+		vi.useFakeTimers();
+		try {
+			vi.spyOn(manager, "saveArtifact").mockResolvedValue("fixture-archive");
+			vi.spyOn(manager, "getArtifactPath").mockResolvedValue("fixture-persisted-path");
+			const result = (await prepareTaskRecordCompaction(event(), manager)).compaction;
+			expect(result).toBeDefined();
+			expect(vi.getTimerCount()).toBe(0);
+
+			const stalled = Promise.withResolvers<string | undefined>();
+			const entered = Promise.withResolvers<void>();
+			vi.spyOn(manager, "saveArtifact").mockImplementation(async () => {
+				entered.resolve();
+				return stalled.promise;
+			});
+			const work = prepareTaskRecordCompaction(event(), manager);
+			await entered.promise;
+			expect(vi.getTimerCount()).toBe(1);
+			vi.advanceTimersByTime(10_000);
+			await expect(work).rejects.toThrow("Task-record archive was cancelled or timed out.");
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	for (const secret of ['fixture"quote', "fixture\\slash", "fixture\nnewline"]) {
 		it(`redacts escaped task strings without rewriting archived evidence: ${JSON.stringify(secret)}`, async () => {
 			const input = JSON.stringify({ ...JSON.parse(recordText), facts: [secret] });
 			const id = manager.appendCustomEntry(TASK_RECORD_TYPE, captureContinuityTaskRecord(manager, input));
 			const prepared = event();
 			prepared.preparation.firstKeptEntryId = id;
-			const result = (await prepareTaskRecordCompaction(prepared, manager, text => text.replaceAll(secret, "#REDACTED#")))
-				.compaction!;
+			const result = (
+				await prepareTaskRecordCompaction(prepared, manager, text => text.replaceAll(secret, "#REDACTED#"))
+			).compaction!;
 			const summary = JSON.parse(result.summary);
 			expect(summary.task.facts).toEqual(["#REDACTED#"]);
 			expect(summary.task.pending).toEqual(JSON.parse(recordText).pending);
@@ -356,22 +465,38 @@ describe("the opt-in task record policy preserves execution and evidence", () =>
 			if (!model) throw new Error("Expected local-compaction fixture model");
 			auth.setRuntimeApiKey(model.provider, "fixture-provider-boundary-key");
 			store.appendMessage({
-				role: "user", content: `Verify the pending result without restarting the job. ${"earlier context ".repeat(4096)}`,
+				role: "user",
+				content: `Verify the pending result without restarting the job. ${"earlier context ".repeat(4096)}`,
 				timestamp: 1,
 			});
 			store.appendMessage({
-				role: "assistant", api: model.api, provider: model.provider, model: model.id,
+				role: "assistant",
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
 				content: [{ type: "toolCall", id: "job-start-runtime", name: "job", arguments: { action: "start" } }],
-				stopReason: "toolUse", usage: USAGE, timestamp: 2,
+				stopReason: "toolUse",
+				usage: USAGE,
+				timestamp: 2,
 			});
 			const evidenceId = store.appendMessage({
-				role: "toolResult", toolName: "job", toolCallId: "job-start-runtime", isError: false,
+				role: "toolResult",
+				toolName: "job",
+				toolCallId: "job-start-runtime",
+				isError: false,
 				content: [{ type: "text", text: "  original receipt\tΩ\r\njob-runtime-1 running" }],
-				details: { jobId: "job-runtime-1", status: "running" }, timestamp: 3,
+				details: { jobId: "job-runtime-1", status: "running" },
+				timestamp: 3,
 			});
 			await store.flush();
 			const policyRuntime = new ExtensionRuntime();
-			const policyExtension = await loadBuiltinExtension(taskRecordContext, temp.path(), new EventBus(), policyRuntime, "runtime-task-record");
+			const policyExtension = await loadBuiltinExtension(
+				taskRecordContext,
+				temp.path(),
+				new EventBus(),
+				policyRuntime,
+				"runtime-task-record",
+			);
 			if (enabled) policyRuntime.flagValues.set(TASK_RECORD_FLAG, true);
 			const registry = new ModelRegistry(auth);
 			const policyRunner = new ExtensionRunner([policyExtension], policyRuntime, temp.path(), store, registry);
@@ -379,8 +504,14 @@ describe("the opt-in task record policy preserves execution and evidence", () =>
 			const continuationInputs: string[] = [];
 			const responseStream = (text: string) => {
 				const response: AssistantMessage = {
-					role: "assistant", api: model.api, provider: model.provider, model: model.id,
-					content: [{ type: "text", text }], stopReason: "stop", usage: USAGE, timestamp: 4,
+					role: "assistant",
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					content: [{ type: "text", text }],
+					stopReason: "stop",
+					usage: USAGE,
+					timestamp: 4,
 				};
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => {
@@ -391,27 +522,49 @@ describe("the opt-in task record policy preserves execution and evidence", () =>
 			};
 			const agent = new Agent({
 				getApiKey: () => "fixture-provider-boundary-key",
-				initialState: { model, systemPrompt: ["Keep the current execution session."], tools: [], messages: store.buildSessionContext().messages },
+				initialState: {
+					model,
+					systemPrompt: ["Keep the current execution session."],
+					tools: [],
+					messages: store.buildSessionContext().messages,
+				},
 				streamFn: (_model, context) => {
 					continuationInputs.push(JSON.stringify(context.messages));
 					return responseStream("Verified result=42 without restarting the job.");
 				},
 			});
 			const session = new AgentSession({
-				agent, sessionManager: store, modelRegistry: registry, extensionRunner: policyRunner,
+				agent,
+				sessionManager: store,
+				modelRegistry: registry,
+				extensionRunner: policyRunner,
 				settings: Settings.isolated({
-					"compaction.enabled": false, "compaction.remote": false, "compaction.keepRecentTokens": 1,
-					"todo.enabled": false, "todo.reminders": false, "retry.enabled": false,
+					"compaction.enabled": false,
+					"compaction.remote": false,
+					"compaction.keepRecentTokens": 1,
+					"todo.enabled": false,
+					"todo.reminders": false,
+					"retry.enabled": false,
 				}),
-				sideStreamFn: () => { summaryCalls++; return responseStream("Ordinary fixture summary."); },
+				sideStreamFn: () => {
+					summaryCalls++;
+					return responseStream("Ordinary fixture summary.");
+				},
 			});
 			try {
 				await initializeExtensions(session, {
-					reportSendError: (_action, error) => { throw error; },
-					reportRuntimeError: error => { throw new Error(JSON.stringify(error)); },
+					reportSendError: (_action, error) => {
+						throw error;
+					},
+					reportRuntimeError: error => {
+						throw new Error(JSON.stringify(error));
+					},
 				});
 				const task = JSON.stringify({
-					version: 1, objective: "Verify result=42.", constraints: ["Do not restart the job."], facts: [],
+					version: 1,
+					objective: "Verify result=42.",
+					constraints: ["Do not restart the job."],
+					facts: [],
 					completed: [{ id: "job-start-runtime", summary: "Job started once.", evidence: [evidenceId] }],
 					pending: [{ id: "job-runtime-1", kind: "job", ownerSessionId: store.getSessionId() }],
 					nextActions: ["Read the pending result."],

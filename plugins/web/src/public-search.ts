@@ -1,3 +1,4 @@
+import { withScopedTimeoutSignal } from "@veyyon/utils/scoped-timeout";
 import { isRecord } from "@veyyon/utils/type-guards";
 
 /**
@@ -283,39 +284,45 @@ async function searchUpstream(
 	url.searchParams.set("result_filter", "web");
 	url.searchParams.set("text_decorations", "false");
 
-	let upstream: Response;
-	try {
-		upstream = await fetchUpstream(url.href, {
-			method: "GET",
-			redirect: "error",
-			headers: { Accept: "application/json", "X-Subscription-Token": apiKey },
-			signal: AbortSignal.any([request.signal, AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)]),
-		});
-	} catch {
-		return errorResponse("upstream_failed");
-	}
-	if (upstream.status !== 200) {
-		upstream.body?.cancel().catch(() => undefined);
-		return errorResponse("upstream_failed");
-	}
+	return await withScopedTimeoutSignal(
+		UPSTREAM_TIMEOUT_MS,
+		async signal => {
+			let upstream: Response;
+			try {
+				upstream = await fetchUpstream(url.href, {
+					method: "GET",
+					redirect: "error",
+					headers: { Accept: "application/json", "X-Subscription-Token": apiKey },
+					signal,
+				});
+			} catch {
+				return errorResponse("upstream_failed");
+			}
+			if (upstream.status !== 200) {
+				upstream.body?.cancel().catch(() => undefined);
+				return errorResponse("upstream_failed");
+			}
 
-	let bytes: Uint8Array | null;
-	try {
-		bytes = await readBounded(upstream.body, UPSTREAM_MAX_BYTES);
-	} catch {
-		return errorResponse("upstream_failed");
-	}
-	if (bytes === null) return errorResponse("upstream_oversize");
+			let bytes: Uint8Array | null;
+			try {
+				bytes = await readBounded(upstream.body, UPSTREAM_MAX_BYTES);
+			} catch {
+				return errorResponse("upstream_failed");
+			}
+			if (bytes === null) return errorResponse("upstream_oversize");
 
-	let payload: unknown;
-	try {
-		payload = JSON.parse(UTF8.decode(bytes));
-	} catch {
-		return errorResponse("upstream_malformed");
-	}
-	const results = mapResults(payload);
-	if (results === null) return errorResponse("upstream_malformed");
-	return jsonResponse(200, { results });
+			let payload: unknown;
+			try {
+				payload = JSON.parse(UTF8.decode(bytes));
+			} catch {
+				return errorResponse("upstream_malformed");
+			}
+			const results = mapResults(payload);
+			if (results === null) return errorResponse("upstream_malformed");
+			return jsonResponse(200, { results });
+		},
+		request.signal,
+	);
 }
 
 /**

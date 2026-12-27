@@ -7,7 +7,7 @@
  * offline floor >= `0.177.1`, an atomic disk cache, an explicit env override, and background npm
  * refresh, while keeping discovery authoritative when the backend omits a model.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -81,6 +81,7 @@ describe("Codex client version resolver", () => {
 	});
 
 	afterEach(() => {
+		vi.useRealTimers();
 		if (savedEnv === undefined) {
 			delete process.env[ENV_KEY];
 		} else {
@@ -222,5 +223,56 @@ describe("Codex client version resolver", () => {
 			{ queryVersion: CODEX_CLIENT_VERSION, headerVersion: CODEX_CLIENT_VERSION },
 			{ queryVersion: CODEX_CLIENT_VERSION, headerVersion: CODEX_CLIENT_VERSION },
 		]);
+	});
+
+	it("clears the refresh timeout timer on settle and aborts stalled fetches at the deadline", async () => {
+		vi.useFakeTimers();
+		let settledSignal: AbortSignal | undefined;
+		__resetCodexClientVersionCacheForTests({
+			cachePath,
+			allowDynamic: true,
+			now: () => 10_000_000,
+			fetchFn: Object.assign(
+				async (_input: string | URL | Request, init?: RequestInit) => {
+					settledSignal = init?.signal ?? undefined;
+					expect(vi.getTimerCount()).toBe(1);
+					return new Response("unavailable", { status: 503 });
+				},
+				{ preconnect() {} },
+			),
+		});
+		expect(getCodexClientVersionInfo()).toEqual({ version: CODEX_CLIENT_VERSION, source: "pin" });
+		await __awaitCodexClientVersionRefreshForTests();
+		expect(vi.getTimerCount()).toBe(0);
+		vi.advanceTimersByTime(10_000);
+		expect(settledSignal?.aborted).toBe(false);
+
+		const started = Promise.withResolvers<void>();
+		let stalledSignal: AbortSignal | undefined;
+		__resetCodexClientVersionCacheForTests({
+			cachePath,
+			allowDynamic: true,
+			now: () => 10_000_000,
+			fetchFn: Object.assign(
+				async (_input: string | URL | Request, init?: RequestInit) => {
+					stalledSignal = init?.signal ?? undefined;
+					started.resolve();
+					const pending = Promise.withResolvers<Response>();
+					init?.signal?.addEventListener("abort", () => pending.reject(init.signal?.reason), { once: true });
+					return pending.promise;
+				},
+				{ preconnect() {} },
+			),
+		});
+		getCodexClientVersionInfo();
+		await started.promise;
+		expect(vi.getTimerCount()).toBe(1);
+		vi.advanceTimersByTime(4_999);
+		expect(stalledSignal?.aborted).toBe(false);
+		vi.advanceTimersByTime(1);
+		await __awaitCodexClientVersionRefreshForTests();
+		expect(stalledSignal?.aborted).toBe(true);
+		expect((stalledSignal?.reason as Error | undefined)?.name).toBe("TimeoutError");
+		expect(vi.getTimerCount()).toBe(0);
 	});
 });

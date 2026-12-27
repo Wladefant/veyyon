@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { withScopedTimeoutSignal } from "@veyyon/utils/scoped-timeout";
 import type { Settings } from "../config/settings";
 import { callTool, connectToServer, disconnectServer, listTools } from "../mcp/client";
 import type { MCPServerConnection } from "../mcp/types";
@@ -35,52 +36,56 @@ async function withBasicMemory<T>(
 		throw new Error("Basic Memory requires a nonempty command and project, and timeoutMs between 1000 and 300000.");
 	}
 	throwIfAborted(signal);
-	const deadline = AbortSignal.timeout(timeout);
-	const operationSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
 	const configDir = settings.get("memory.basicMemory.configDir")?.trim();
-	let connection: MCPServerConnection;
-	try {
-		connection = await connectToServer(
-			"basic-memory",
-			{
-				command,
-				args: ["mcp", "--project", project],
-				cwd,
-				timeout,
-				env: {
-					...(configDir ? { BASIC_MEMORY_CONFIG_DIR: configDir } : {}),
-					BASIC_MEMORY_FORCE_LOCAL: "true",
-					BASIC_MEMORY_SEMANTIC_SEARCH_ENABLED: "false",
-					BASIC_MEMORY_RERANKER_ENABLED: "false",
-					BASIC_MEMORY_AUTO_UPDATE: "false",
-					BASIC_MEMORY_INDEX_CHANGES: "false",
-					BASIC_MEMORY_SKIP_INITIALIZATION_SYNC: "true",
-					BASIC_MEMORY_ENSURE_FRONTMATTER_ON_SYNC: "false",
-					HF_HUB_OFFLINE: "1",
-					LITELLM_LOCAL_MODEL_COST_MAP: "true",
-					PYTHONIOENCODING: "utf-8",
-					PYTHONUTF8: "1",
-					NO_PROMOS: "1",
-				},
-			},
-			{ signal: operationSignal },
-		);
-	} catch (cause) {
-		throwIfAborted(signal);
-		throw new Error(
-			"Basic Memory is unavailable. Check memory.basicMemory.command, project, configDir and timeoutMs; install basic-memory==0.23.2. No fallback was used.",
-			{ cause },
-		);
-	}
-	try {
-		const tools = await listTools(connection, { signal: operationSignal });
-		if (REQUIRED_TOOLS.some(name => !tools.some(tool => tool.name === name))) {
-			throw new Error("Unsupported Basic Memory MCP tools. This backend requires basic-memory==0.23.2.");
-		}
-		return await operation(connection, project, operationSignal);
-	} finally {
-		await disconnectServer(connection);
-	}
+	return await withScopedTimeoutSignal(
+		timeout,
+		async operationSignal => {
+			let connection: MCPServerConnection;
+			try {
+				connection = await connectToServer(
+					"basic-memory",
+					{
+						command,
+						args: ["mcp", "--project", project],
+						cwd,
+						timeout,
+						env: {
+							...(configDir ? { BASIC_MEMORY_CONFIG_DIR: configDir } : {}),
+							BASIC_MEMORY_FORCE_LOCAL: "true",
+							BASIC_MEMORY_SEMANTIC_SEARCH_ENABLED: "false",
+							BASIC_MEMORY_RERANKER_ENABLED: "false",
+							BASIC_MEMORY_AUTO_UPDATE: "false",
+							BASIC_MEMORY_INDEX_CHANGES: "false",
+							BASIC_MEMORY_SKIP_INITIALIZATION_SYNC: "true",
+							BASIC_MEMORY_ENSURE_FRONTMATTER_ON_SYNC: "false",
+							HF_HUB_OFFLINE: "1",
+							LITELLM_LOCAL_MODEL_COST_MAP: "true",
+							PYTHONIOENCODING: "utf-8",
+							PYTHONUTF8: "1",
+							NO_PROMOS: "1",
+						},
+					},
+					{ signal: operationSignal },
+				);
+			} catch (cause) {
+				throwIfAborted(signal);
+				throw new Error(
+					"Basic Memory is unavailable. Check memory.basicMemory.command, project, configDir and timeoutMs; install basic-memory==0.23.2. No fallback was used.",
+					{ cause },
+				);
+			}
+			try {
+				const tools = await listTools(connection, { signal: operationSignal });
+				if (REQUIRED_TOOLS.some(name => !tools.some(tool => tool.name === name))) {
+					throw new Error("Unsupported Basic Memory MCP tools. This backend requires basic-memory==0.23.2.");
+				}
+				return await operation(connection, project, operationSignal);
+			} finally {
+				await disconnectServer(connection);
+			}
+		},
+		signal,
+	);
 }
 
 async function callJson(

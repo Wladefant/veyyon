@@ -24,6 +24,7 @@ import * as path from "node:path";
 import { atomicWriteFile } from "@veyyon/utils/atomic-write";
 import { getModelReferenceCachePath } from "@veyyon/utils/dirs";
 import * as logger from "@veyyon/utils/logger";
+import { withScopedTimeoutSignal } from "@veyyon/utils/scoped-timeout";
 import { compareSemver } from "@veyyon/utils/semver";
 import { CODEX_CLIENT_VERSION } from "./codex";
 
@@ -116,12 +117,14 @@ function readRecord(cachePath: string): VersionRecord | null {
 
 async function refreshRecord(cachePath: string): Promise<void> {
 	try {
-		const response = await activeFetch()(NPM_LATEST_URL, {
-			headers: { Accept: "application/json" },
-			signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+		const data: unknown = await withScopedTimeoutSignal(FETCH_TIMEOUT_MS, async signal => {
+			const response = await activeFetch()(NPM_LATEST_URL, {
+				headers: { Accept: "application/json" },
+				signal,
+			});
+			if (!response.ok) return undefined;
+			return await response.json();
 		});
-		if (!response.ok) return;
-		const data: unknown = await response.json();
 		const version = typeof data === "object" && data !== null ? Reflect.get(data, "version") : undefined;
 		if (typeof version !== "string" || !SEMVER_PATTERN.test(version)) return;
 		if (compareSemver(version, CODEX_CLIENT_VERSION) < 0) return;

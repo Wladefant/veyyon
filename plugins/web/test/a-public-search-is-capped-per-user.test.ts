@@ -6,7 +6,7 @@
 // (3) an error response never carries a key or a query. It does not cover durability or sharing:
 // a restart resets the in-memory budget, and two Worker instances each admit the full cap. A
 // shared, durable budget needs an atomic store, and a test of that belongs with the store.
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import {
 	BRAVE_WEB_SEARCH_URL,
 	type BraveKey,
@@ -460,6 +460,56 @@ describe("upstream request and response contract", () => {
 			const text = await res.text();
 			expect(text).not.toContain(KEY_MARKER);
 			expect(text).not.toContain(QUERY_MARKER);
+		}
+	});
+
+	it("clears the upstream timeout timer on settle and returns 502 when upstream stalls past the deadline", async () => {
+		vi.useFakeTimers();
+		try {
+			let settledSignal: AbortSignal | undefined;
+			const settled = harness({
+				upstream: {
+					calls: [],
+					fetch: async (_input, init) => {
+						settledSignal = init.signal ?? undefined;
+						expect(vi.getTimerCount()).toBe(1);
+						return okResponse([]);
+					},
+				},
+			});
+			expect((await send(settled, { query: "rust" })).status).toBe(200);
+			expect(vi.getTimerCount()).toBe(0);
+			vi.advanceTimersByTime(20_000);
+			expect(settledSignal?.aborted).toBe(false);
+
+			const started = Promise.withResolvers<void>();
+			let stalledSignal: AbortSignal | undefined;
+			const stalled = harness({
+				upstream: {
+					calls: [],
+					fetch: async (_input, init) => {
+						stalledSignal = init.signal ?? undefined;
+						started.resolve();
+						const pending = Promise.withResolvers<Response>();
+						init.signal?.addEventListener("abort", () => pending.reject(init.signal?.reason), { once: true });
+						return pending.promise;
+					},
+				},
+			});
+			const responsePromise = send(stalled, { query: "rust" });
+			await started.promise;
+			expect(vi.getTimerCount()).toBe(1);
+			vi.advanceTimersByTime(9_999);
+			expect(stalledSignal?.aborted).toBe(false);
+			vi.advanceTimersByTime(1);
+			const timedOut = await responsePromise;
+			expect(timedOut.status).toBe(502);
+			expect(await timedOut.json()).toEqual({ error: "upstream_failed" });
+			expect(stalledSignal?.aborted).toBe(true);
+			expect((stalledSignal?.reason as Error | undefined)?.name).toBe("TimeoutError");
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			vi.useRealTimers();
 		}
 	});
 });
