@@ -47,10 +47,9 @@ jobs:
           # clone every stamped commit reads as "does not exist", so 60-odd docs fail
           # for a reason that has nothing to do with the doc or the sweep.
           fetch-depth: 0
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-      # The composite generates src/export/html/tool-views.generated.js, which is
-      # gitignored: without it every suite reaching the html exporter dies at parse
-      # time and the tracer reports no leak verdict at all.
+      # The composite pins Bun from packageManager, installs dependencies, and generates
+      # src/export/html/tool-views.generated.js, which is gitignored: without it every
+      # suite reaching the html exporter dies at parse time and the tracer reports no leak verdict at all.
       - uses: ./.github/actions/bun-install
       - name: Build native addon
         # Suites that exercise grep/PTY/hashline through the compiled addon would fail to
@@ -79,9 +78,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-      # Same reason as the sweep: the codegen output is gitignored, and a suite that
-      # cannot parse reports no memory either.
+      # Same reason as the sweep: pins Bun from packageManager and generates the gitignored codegen output.
       - uses: ./.github/actions/bun-install
       - name: Build native addon
         # Same reason as the sweep: a suite that cannot load the addon does not run, and a

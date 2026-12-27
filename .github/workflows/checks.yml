@@ -315,9 +315,8 @@ jobs:
           # Blobless checkout keeps the commit graph without historical file blobs.
           fetch-depth: 0
           filter: blob:none
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-      # The composite generates src/export/html/tool-views.generated.js. That file is
-      # gitignored, and any suite reaching the html exporter dies at parse time without it.
+      # The composite pins Bun from packageManager, installs dependencies, and generates
+      # src/export/html/tool-views.generated.js (gitignored; required by html exporter tests).
       - uses: ./.github/actions/bun-install
       - name: Build the test sandbox image
         # Same reason as the `test` job: `bun run test:scripts` routes through

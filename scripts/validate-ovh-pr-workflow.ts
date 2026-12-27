@@ -603,6 +603,10 @@ function validate(workflow: Workflow): void {
 
 	check("shard preflight order", () => {
 		const steps = workflow.jobs.test.steps;
+		const setupStartIndex = steps.findIndex(
+			step => step.id === "setup_start" || step.name === "Mark shard setup start",
+		);
+		const checkoutIndex = steps.findIndex(step => step.uses?.startsWith("actions/checkout@"));
 		const installIndex = steps.findIndex(step => step.id === "install" || step.uses?.includes("bun-install"));
 		const downloadIndex = steps.findIndex(
 			step => step.uses?.startsWith("actions/download-artifact@") && step.with?.name?.includes("ovh-native-"),
@@ -617,11 +621,38 @@ function validate(workflow: Workflow): void {
 		const bwrapIndex = steps.findIndex(step => step.id === "bwrap" || step.name === "Prepare bwrap runtime");
 		const testIndex = steps.findIndex(step => step.name === "Run selected tests serially");
 
-		equal(installIndex !== -1, true);
+		equal(setupStartIndex !== -1, true);
+		equal(checkoutIndex > setupStartIndex, true);
+		equal(installIndex > checkoutIndex, true);
 		equal(downloadIndex > installIndex, true);
 		equal(verifyIndex > downloadIndex, true);
 		equal(bwrapIndex > verifyIndex, true);
 		equal(testIndex > bwrapIndex, true);
+	});
+
+	check("shards record fixed setup timings separately from test execution", () => {
+		const steps = workflow.jobs.test.steps;
+		const setupStart = steps.find(step => step.id === "setup_start");
+		const identity = steps.find(step => step.name === "Record checkout identity");
+		const verify = steps.find(step => step.name === "Verify native addon");
+		const bwrap = steps.find(step => step.id === "bwrap");
+		const runStep = steps.find(step => step.name === "Run selected tests serially");
+
+		equal(setupStart?.shell, "bash");
+		equal(setupStart?.run?.includes("OVH_SETUP_START_MS"), true);
+		equal(identity?.run?.includes("OVH_SETUP_CHECKOUT_MS"), true);
+		equal(verify?.run?.includes("OVH_SETUP_NATIVE_DOWNLOAD_MS"), true);
+		equal(verify?.run?.includes("OVH_SETUP_NATIVE_VERIFY_MS"), true);
+		equal(bwrap?.run?.includes("OVH_SETUP_BWRAP_MS"), true);
+		equal(bwrap?.run?.includes("OVH_SETUP_TOTAL_MS"), true);
+		equal(runStep?.run?.includes("OVH_SHARD_SETUP"), true);
+		equal(runStep?.run?.includes("setup-total-ms="), true);
+		equal(runStep?.run?.includes("setup-cache-source="), true);
+		equal(runStep?.run?.includes("setup-bun-source="), true);
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub Actions expression
+		equal(runStep?.env?.OVH_SETUP_CACHE_SOURCE, "${{ steps.install.outputs.cache-source }}");
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub Actions expression
+		equal(runStep?.env?.OVH_SETUP_BUN_SOURCE, "${{ steps.install.outputs.bun-source }}");
 	});
 }
 

@@ -10,6 +10,34 @@ inputs:
       description: Shell used to run this action's command steps
       required: false
       default: bash
+outputs:
+   bun-source:
+      description: Where the pinned Bun binary came from (path, tool-cache, or install)
+      value: ${{ steps.env.outputs.bun_source }}
+   cache-source:
+      description: How the Bun package store was satisfied (local-warm, actions-cache-hit, or actions-cache-miss)
+      value: ${{ steps.diag.outputs.cache_source }}
+   action-start-ms:
+      description: Epoch milliseconds when bun-install started
+      value: ${{ steps.env.outputs.action_start_ms }}
+   action-end-ms:
+      description: Epoch milliseconds when bun-install finished
+      value: ${{ steps.codegen.outputs.end_ms }}
+   bun-setup-ms:
+      description: Elapsed milliseconds spent detecting or installing Bun
+      value: ${{ steps.diag.outputs.bun_setup_ms }}
+   cache-restore-ms:
+      description: Elapsed milliseconds spent restoring the actions/cache Bun store (0 when local-warm)
+      value: ${{ steps.diag.outputs.cache_restore_ms }}
+   install-ms:
+      description: Elapsed milliseconds spent in bun install --frozen-lockfile
+      value: ${{ steps.deps.outputs.install_ms }}
+   codegen-ms:
+      description: Elapsed milliseconds spent generating source codegen
+      value: ${{ steps.codegen.outputs.codegen_ms }}
+   total-ms:
+      description: Total elapsed milliseconds inside bun-install
+      value: ${{ steps.codegen.outputs.total_ms }}
 runs:
    using: composite
    steps:
@@ -17,6 +45,14 @@ runs:
         id: env
         shell: ${{ inputs.shell }}
         run: |
+           now_ms() {
+             raw="$(date +%s%3N 2>/dev/null || true)"
+             case "$raw" in
+               *[!0-9]*|"") printf '%s000\n' "$(date +%s)" ;;
+               *) printf '%s\n' "$raw" ;;
+             esac
+           }
+           action_start_ms="$(now_ms)"
            # Read the only bun version pin from the root package manifest.
            version="$(sed -n 's/.*"packageManager"[[:space:]]*:[[:space:]]*"bun@\([^"]*\)".*/\1/p' package.json | head -n1)"
            if [ -z "$version" ]; then
@@ -35,11 +71,13 @@ runs:
            if [ "${RUNNER_OS:-}" = "Windows" ]; then
              workspace_dir="$(cygpath -u "${workspace_dir}")"
            fi
-           cache_home="$(cd "${workspace_dir}/.." && pwd -P)"
-           cache_dir="${cache_home%/}/.bun/install/cache"
+           cache_home_posix="$(cd "${workspace_dir}/.." && pwd -P)"
+           cache_dir_posix="${cache_home_posix%/}/.bun/install/cache"
+           cache_home="${cache_home_posix}"
+           cache_dir="${cache_dir_posix}"
            if [ "${RUNNER_OS:-}" = "Windows" ]; then
-             cache_home="$(cygpath -w "${cache_home}")"
-             cache_dir="$(cygpath -w "${cache_dir}")"
+             cache_home="$(cygpath -w "${cache_home_posix}")"
+             cache_dir="$(cygpath -w "${cache_dir_posix}")"
            fi
            echo "cache_home=${cache_home}" >> "$GITHUB_OUTPUT"
            echo "cache_dir=${cache_dir}" >> "$GITHUB_OUTPUT"
@@ -48,12 +86,57 @@ runs:
            if command -v bun >/dev/null 2>&1; then
              installed="$(bun --version)"
            fi
+           tool_bun_bin=""
+           if [ "$installed" != "$version" ] && [ -n "${RUNNER_TOOL_CACHE:-}" ] && [ -d "${RUNNER_TOOL_CACHE}" ] && [ -w "${RUNNER_TOOL_CACHE}" ] && [ ! -L "${RUNNER_TOOL_CACHE}" ]; then
+             tool_parent="${RUNNER_TOOL_CACHE}/veyyon-bun"
+             tool_dir="${tool_parent}/bun-${pin}"
+             if [ ! -L "$tool_parent" ] && [ -d "$tool_dir" ] && [ ! -L "$tool_dir" ]; then
+               candidate=""
+               if [ -f "${tool_dir}/bin/bun" ] && [ -x "${tool_dir}/bin/bun" ] && [ ! -L "${tool_dir}/bin/bun" ]; then
+                 candidate="${tool_dir}/bin/bun"
+               elif [ -f "${tool_dir}/bin/bun.exe" ] && [ -x "${tool_dir}/bin/bun.exe" ] && [ ! -L "${tool_dir}/bin/bun.exe" ]; then
+                 candidate="${tool_dir}/bin/bun.exe"
+               fi
+               if [ -n "$candidate" ]; then
+                 cached_version="$("$candidate" --version 2>/dev/null || true)"
+                 if [ "$cached_version" = "$version" ]; then
+                   # Ensure bunx is also present beside bun (repairing any pre-existing bun-only cache entry).
+                   if [ "$(basename "$candidate")" = "bun.exe" ]; then
+                     if [ ! -e "${tool_dir}/bin/bunx.exe" ]; then
+                       cp -p "$candidate" "${tool_dir}/bin/bunx.exe" 2>/dev/null || true
+                     fi
+                     if [ -f "${tool_dir}/bin/bunx.exe" ] && [ -x "${tool_dir}/bin/bunx.exe" ]; then
+                       tool_bun_bin="${tool_dir}/bin"
+                     fi
+                   else
+                     if [ ! -e "${tool_dir}/bin/bunx" ] && [ ! -L "${tool_dir}/bin/bunx" ]; then
+                       ln -s bun "${tool_dir}/bin/bunx" 2>/dev/null || true
+                     fi
+                     if [ -x "${tool_dir}/bin/bunx" ]; then
+                       tool_bun_bin="${tool_dir}/bin"
+                     fi
+                   fi
+                 fi
+               fi
+             fi
+           fi
            if [ "$installed" = "$version" ]; then
              echo "setup_bun=false" >> "$GITHUB_OUTPUT"
+             echo "bun_source=path" >> "$GITHUB_OUTPUT"
              echo "bun present at pinned version: $installed"
+           elif [ -n "$tool_bun_bin" ]; then
+             echo "setup_bun=false" >> "$GITHUB_OUTPUT"
+             echo "bun_source=tool-cache" >> "$GITHUB_OUTPUT"
+             if [ "${RUNNER_OS:-}" = "Windows" ]; then
+               cygpath -w "${tool_bun_bin}" >> "$GITHUB_PATH"
+             else
+               echo "${tool_bun_bin}" >> "$GITHUB_PATH"
+             fi
+             echo "bun present in tool cache at pinned version: $version (${tool_bun_bin})"
            else
              bun_install="${RUNNER_TEMP}/bun-${pin}"
              echo "setup_bun=true" >> "$GITHUB_OUTPUT"
+             echo "bun_source=install" >> "$GITHUB_OUTPUT"
              echo "BUN_INSTALL=${bun_install}" >> "$GITHUB_ENV"
              if [ "${RUNNER_OS:-}" = "Windows" ]; then
                cygpath -w "${bun_install}/bin" >> "$GITHUB_PATH"
@@ -62,10 +145,86 @@ runs:
              fi
              echo "bun ${installed:-missing}; installing pinned ${version} in job-local storage"
            fi
+           # Persistent self-hosted runners keep their isolated `../.bun/install/cache`
+           # directory on disk across jobs. Skip the ~393 MB actions/cache download/extract
+           # when this runner's own isolated store passed a frozen install for the exact
+           # bun.lock hash within the last 24h from its last real actions/cache restore.
+           # Keeping `.veyyon-warm-locks` under `cache_home` preserves per-runner isolation
+           # on hosts with co-located runners sharing HOME, and anchoring the TTL to the
+           # last real actions/cache restore ensures silent store corruption self-heals.
+           lock_hash=""
+           if [ -f "bun.lock" ]; then
+             raw_hash=""
+             if command -v sha256sum >/dev/null 2>&1; then
+               raw_hash="$(sha256sum bun.lock 2>/dev/null || true)"
+             elif command -v shasum >/dev/null 2>&1; then
+               raw_hash="$(shasum -a 256 bun.lock 2>/dev/null || true)"
+             fi
+             lock_hash="${raw_hash%% *}"
+             case "$lock_hash" in
+               *[!0-9a-fA-F]*|"") lock_hash="" ;;
+               *) [ "${#lock_hash}" -eq 64 ] || lock_hash="" ;;
+             esac
+           fi
+           warm_ttl_s="${VEYYON_BUN_WARM_TTL_S:-86400}"
+           case "$warm_ttl_s" in
+             ""|*[!0-9]*) warm_ttl_s=86400 ;;
+           esac
+           now_epoch_s="${VEYYON_BUN_NOW_EPOCH_S:-$(date +%s)}"
+           case "$now_epoch_s" in
+             ""|*[!0-9]*) now_epoch_s="$(date +%s)" ;;
+           esac
+           warm_file="${cache_home_posix%/}/.bun/install/.veyyon-warm-locks"
+           local_cache_warm=false
+           warm_expired=false
+           warm_age=""
+           if [ -n "$lock_hash" ] && [ -d "$cache_dir_posix" ] && [ ! -L "$cache_dir_posix" ] && [ -f "$warm_file" ] && [ ! -L "$warm_file" ] && [ -r "$warm_file" ]; then
+             if [ -n "$(ls -A "$cache_dir_posix" 2>/dev/null || true)" ]; then
+               restored_at=""
+               while IFS=' ' read -r entry_hash entry_ts _extra || [ -n "${entry_hash:-}" ]; do
+                 if [ "$entry_hash" = "$lock_hash" ]; then
+                   restored_at="${entry_ts:-}"
+                 fi
+               done < "$warm_file" 2>/dev/null || true
+               case "$restored_at" in
+                 ""|*[!0-9]*) ;;
+                 *)
+                   warm_age=$((now_epoch_s - restored_at))
+                   if [ "$warm_age" -ge 0 ] && [ "$warm_age" -lt "$warm_ttl_s" ]; then
+                     local_cache_warm=true
+                   elif [ "$warm_age" -ge "$warm_ttl_s" ]; then
+                     warm_expired=true
+                   fi
+                   ;;
+               esac
+             fi
+           fi
+           if [ "$local_cache_warm" = "true" ]; then
+             echo "restore_cache=false" >> "$GITHUB_OUTPUT"
+             echo "local_cache_warm=true" >> "$GITHUB_OUTPUT"
+             echo "local bun store already warm for lockfile ${lock_hash} (age=${warm_age}s < ${warm_ttl_s}s); skipping actions/cache restore"
+           else
+             echo "restore_cache=true" >> "$GITHUB_OUTPUT"
+             echo "local_cache_warm=false" >> "$GITHUB_OUTPUT"
+             if [ "$warm_expired" = "true" ]; then
+               echo "local bun store warm stamp expired for lockfile ${lock_hash} (age=${warm_age}s >= ${warm_ttl_s}s); refreshing via actions/cache"
+             fi
+           fi
+           echo "lock_hash=${lock_hash}" >> "$GITHUB_OUTPUT"
+           echo "action_start_ms=${action_start_ms}" >> "$GITHUB_OUTPUT"
+           echo "detect_end_ms=$(now_ms)" >> "$GITHUB_OUTPUT"
       - name: Install bun when absent or mismatched
+        id: install_bun
         if: steps.env.outputs.setup_bun == 'true'
         shell: ${{ inputs.shell }}
         run: |
+           now_ms() {
+             raw="$(date +%s%3N 2>/dev/null || true)"
+             case "$raw" in
+               *[!0-9]*|"") printf '%s000\n' "$(date +%s)" ;;
+               *) printf '%s\n' "$raw" ;;
+             esac
+           }
            # The version and install directory are selected by the detection
            # step from the root packageManager pin and RUNNER_TEMP.
            version="$(sed -n 's/.*"packageManager"[[:space:]]*:[[:space:]]*"bun@\([^"]*\)".*/\1/p' package.json | head -n1)"
@@ -93,9 +252,64 @@ runs:
            else
              echo "${BUN_INSTALL}/bin" >> "$GITHUB_PATH"
            fi
+           # Persist the pinned binary into per-runner tool cache when writable so
+           # later shards on a runner with a drifted system Bun skip the download.
+           if [ -n "${RUNNER_TOOL_CACHE:-}" ] && [ -d "${RUNNER_TOOL_CACHE}" ] && [ -w "${RUNNER_TOOL_CACHE}" ] && [ ! -L "${RUNNER_TOOL_CACHE}" ]; then
+             installed_bin=""
+             if [ -f "${BUN_INSTALL}/bin/bun" ] && [ -x "${BUN_INSTALL}/bin/bun" ]; then
+               installed_bin="${BUN_INSTALL}/bin/bun"
+             elif [ -f "${BUN_INSTALL}/bin/bun.exe" ] && [ -x "${BUN_INSTALL}/bin/bun.exe" ]; then
+               installed_bin="${BUN_INSTALL}/bin/bun.exe"
+             fi
+             if [ -n "$installed_bin" ]; then
+               tool_parent="${RUNNER_TOOL_CACHE}/veyyon-bun"
+               tool_dest="${tool_parent}/bun-${pin}"
+               if [ ! -L "$tool_parent" ] && [ ! -e "$tool_dest" ] && [ ! -L "$tool_dest" ]; then
+                 mkdir -p "$tool_parent" 2>/dev/null || true
+                 if [ -d "$tool_parent" ] && [ ! -L "$tool_parent" ]; then
+                   stage="$(mktemp -d "${tool_parent}/.tmp-${pin}.XXXXXX" 2>/dev/null || true)"
+                   if [ -n "$stage" ]; then
+                     mkdir -p "${stage}/bin"
+                     if cp -p "$installed_bin" "${stage}/bin/" 2>/dev/null; then
+                       staged_bin="${stage}/bin/$(basename "$installed_bin")"
+                       # Also publish bunx alongside bun so `bunx` on PATH always runs the exact
+                       # pinned Bun binary rather than falling back to a mismatched host bunx.
+                       bunx_ready=false
+                       if [ "$(basename "$installed_bin")" = "bun.exe" ]; then
+                         if [ -f "${BUN_INSTALL}/bin/bunx.exe" ]; then
+                           cp -p "${BUN_INSTALL}/bin/bunx.exe" "${stage}/bin/bunx.exe" 2>/dev/null && bunx_ready=true || true
+                         else
+                           cp -p "$staged_bin" "${stage}/bin/bunx.exe" 2>/dev/null && bunx_ready=true || true
+                         fi
+                       else
+                         if [ -L "${BUN_INSTALL}/bin/bunx" ]; then
+                           ln -s bun "${stage}/bin/bunx" 2>/dev/null && bunx_ready=true || true
+                         elif [ -f "${BUN_INSTALL}/bin/bunx" ] && [ -x "${BUN_INSTALL}/bin/bunx" ]; then
+                           cp -p "${BUN_INSTALL}/bin/bunx" "${stage}/bin/bunx" 2>/dev/null && bunx_ready=true || true
+                         else
+                           ln -s bun "${stage}/bin/bunx" 2>/dev/null && bunx_ready=true || true
+                         fi
+                       fi
+                       if [ "$bunx_ready" = "true" ] && [ "$("$staged_bin" --version 2>/dev/null || true)" = "$version" ] && [ ! -e "$tool_dest" ]; then
+                         mv "$stage" "$tool_dest" 2>/dev/null || rm -rf "$stage"
+                       else
+                         rm -rf "$stage"
+                       fi
+                     else
+                       rm -rf "$stage"
+                     fi
+                   fi
+                 fi
+               fi
+             fi
+           fi
+           if [ -n "${GITHUB_OUTPUT:-}" ] && [ -d "$(dirname "${GITHUB_OUTPUT}")" ]; then
+             echo "bun_install_end_ms=$(now_ms)" >> "$GITHUB_OUTPUT"
+           fi
 
       - name: Cache bun store
         id: cache
+        if: steps.env.outputs.restore_cache == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         env:
            HOME: ${{ steps.env.outputs.cache_home }}
@@ -114,12 +328,56 @@ runs:
              bun-ws-${{ runner.os }}-
 
       - name: Bun cache diagnostic
+        id: diag
         shell: ${{ inputs.shell }}
         env:
            CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
            EXPECTED_CACHE: ${{ steps.env.outputs.cache_dir }}
+           LOCAL_CACHE_WARM: ${{ steps.env.outputs.local_cache_warm }}
+           BUN_SOURCE: ${{ steps.env.outputs.bun_source }}
+           ACTION_START_MS: ${{ steps.env.outputs.action_start_ms }}
+           CACHE_START_MS: ${{ steps.install_bun.outputs.bun_install_end_ms || steps.env.outputs.detect_end_ms }}
            RUNNER_NAME: ${{ runner.name }}
         run: |
+           now_ms() {
+             raw="$(date +%s%3N 2>/dev/null || true)"
+             case "$raw" in
+               *[!0-9]*|"") printf '%s000\n' "$(date +%s)" ;;
+               *) printf '%s\n' "$raw" ;;
+             esac
+           }
+           diag_start_ms="$(now_ms)"
+           bun_setup_ms=0
+           cache_restore_ms=0
+           case "${ACTION_START_MS:-}" in
+             ""|*[!0-9]*) ;;
+             *)
+               case "${CACHE_START_MS:-}" in
+                 ""|*[!0-9]*) ;;
+                 *)
+                   bun_setup_ms=$((CACHE_START_MS - ACTION_START_MS))
+                   if [ "$bun_setup_ms" -lt 0 ]; then bun_setup_ms=0; fi
+                   if [ "${LOCAL_CACHE_WARM:-false}" != "true" ]; then
+                     cache_restore_ms=$((diag_start_ms - CACHE_START_MS))
+                     if [ "$cache_restore_ms" -lt 0 ]; then cache_restore_ms=0; fi
+                   fi
+                   ;;
+               esac
+               ;;
+           esac
+           if [ "${LOCAL_CACHE_WARM:-false}" = "true" ]; then
+             cache_source="local-warm"
+           elif [ "${CACHE_HIT:-false}" = "true" ]; then
+             cache_source="actions-cache-hit"
+           else
+             cache_source="actions-cache-miss"
+           fi
+           if [ -n "${GITHUB_OUTPUT:-}" ] && [ -d "$(dirname "${GITHUB_OUTPUT}")" ]; then
+             echo "cache_source=${cache_source}" >> "$GITHUB_OUTPUT"
+             echo "bun_setup_ms=${bun_setup_ms}" >> "$GITHUB_OUTPUT"
+             echo "cache_restore_ms=${cache_restore_ms}" >> "$GITHUB_OUTPUT"
+           fi
+
            # 1. Effective cache and environment inspection
            effective_cache="$(bun pm cache 2>/dev/null || true)"
            echo "bun pm cache: ${effective_cache:-<failed to query>}"
@@ -128,6 +386,8 @@ runs:
            echo "HOME=${HOME:-<unset>}"
            echo "RUNNER_NAME=${RUNNER_NAME:-<unset>}"
            echo "cache-hit: ${CACHE_HIT:-false}"
+           echo "cache-source: ${cache_source}"
+           echo "bun-source: ${BUN_SOURCE:-unknown}"
            expected_cache="${EXPECTED_CACHE:-${HOME}/.bun/install/cache}"
            cache_populated=false
            if [ -d "${expected_cache}" ] && [ -n "$(ls -A "${expected_cache}" 2>/dev/null || true)" ]; then
@@ -136,7 +396,7 @@ runs:
            echo "expected cached path: ${expected_cache}"
            echo "cache-populated: ${cache_populated}"
 
-           echo "::notice title=Bun cache diagnostic::effective_cache=${effective_cache:-unknown}, expected_cache=${expected_cache}, cache_hit=${CACHE_HIT:-false}, cache_populated=${cache_populated}, runner=${RUNNER_NAME:-unknown}, BUN_INSTALL=${BUN_INSTALL:-unset}"
+           echo "::notice title=Bun cache diagnostic::effective_cache=${effective_cache:-unknown}, expected_cache=${expected_cache}, cache_hit=${CACHE_HIT:-false}, cache_populated=${cache_populated}, cache_source=${cache_source}, bun_source=${BUN_SOURCE:-unknown}, bun_setup_ms=${bun_setup_ms}, cache_restore_ms=${cache_restore_ms}, runner=${RUNNER_NAME:-unknown}, BUN_INSTALL=${BUN_INSTALL:-unset}"
 
            # 2. Read only the allowed [install.cache] scalar settings.
            for cfg in "bunfig.toml" "${HOME}/.bunfig.toml"; do
@@ -188,9 +448,111 @@ runs:
            fi
 
       - name: Install dependencies
+        id: deps
         shell: ${{ inputs.shell }}
+        env:
+           LOCK_HASH: ${{ steps.env.outputs.lock_hash }}
+           CACHE_HOME: ${{ steps.env.outputs.cache_home }}
+           RESTORE_CACHE: ${{ steps.env.outputs.restore_cache }}
         run: |
+           now_ms() {
+             raw="$(date +%s%3N 2>/dev/null || true)"
+             case "$raw" in
+               *[!0-9]*|"") printf '%s000\n' "$(date +%s)" ;;
+               *) printf '%s\n' "$raw" ;;
+             esac
+           }
+           warm_parent_dir() {
+             if [ -n "${CACHE_HOME:-}" ]; then
+               ch="${CACHE_HOME}"
+               if [ "${RUNNER_OS:-}" = "Windows" ] && command -v cygpath >/dev/null 2>&1; then
+                 ch="$(cygpath -u "$ch" 2>/dev/null || printf '%s' "$ch")"
+               fi
+               printf '%s/.bun/install\n' "${ch%/}"
+             elif [ -n "${BUN_INSTALL_CACHE_DIR:-}" ]; then
+               cd_p="${BUN_INSTALL_CACHE_DIR}"
+               if [ "${RUNNER_OS:-}" = "Windows" ] && command -v cygpath >/dev/null 2>&1; then
+                 cd_p="$(cygpath -u "$cd_p" 2>/dev/null || printf '%s' "$cd_p")"
+               fi
+               dirname "${cd_p%/}"
+             elif [ -n "${HOME:-}" ]; then
+               printf '%s/.bun/install\n' "${HOME%/}"
+             fi
+           }
+           record_warm_lock() {
+             [ -n "${LOCK_HASH:-}" ] || return 0
+             # Preserve the original actions/cache restore timestamp across warm-skip runs
+             # so the 24h refresh TTL is anchored to the last real actions/cache restore.
+             if [ "${RESTORE_CACHE:-true}" = "false" ]; then
+               return 0
+             fi
+             warm_dir="$(warm_parent_dir 2>/dev/null || true)"
+             [ -n "$warm_dir" ] || return 0
+             cache_dir="${BUN_INSTALL_CACHE_DIR:-${warm_dir}/cache}"
+             if [ "${RUNNER_OS:-}" = "Windows" ] && command -v cygpath >/dev/null 2>&1; then
+               cache_dir="$(cygpath -u "$cache_dir" 2>/dev/null || printf '%s' "$cache_dir")"
+             fi
+             warm_file="${warm_dir}/.veyyon-warm-locks"
+             [ -d "$cache_dir" ] && [ ! -L "$cache_dir" ] || return 0
+             [ -n "$(ls -A "$cache_dir" 2>/dev/null || true)" ] || return 0
+             [ ! -L "$warm_dir" ] && [ ! -L "$warm_file" ] || return 0
+             mkdir -p "$warm_dir" 2>/dev/null || return 0
+             tmp_warm="$(mktemp "${warm_dir}/.veyyon-warm-locks.XXXXXX" 2>/dev/null || true)"
+             [ -n "$tmp_warm" ] || return 0
+             restored_at="${VEYYON_BUN_NOW_EPOCH_S:-$(date +%s 2>/dev/null || true)}"
+             case "$restored_at" in
+               ""|*[!0-9]*) restored_at="$(date +%s 2>/dev/null || true)" ;;
+             esac
+             case "$restored_at" in
+               ""|*[!0-9]*) rm -f "$tmp_warm" 2>/dev/null || true; return 0 ;;
+             esac
+             if [ -f "$warm_file" ] && [ -r "$warm_file" ]; then
+               kept=0
+               while IFS=' ' read -r existing_hash existing_ts _extra || [ -n "${existing_hash:-}" ]; do
+                 [ -n "${existing_hash:-}" ] || continue
+                 if [ "$existing_hash" = "$LOCK_HASH" ]; then continue; fi
+                 case "${existing_ts:-}" in
+                   ""|*[!0-9]*) continue ;;
+                 esac
+                 printf '%s %s\n' "$existing_hash" "$existing_ts" >> "$tmp_warm" 2>/dev/null || { rm -f "$tmp_warm" 2>/dev/null || true; return 0; }
+                 kept=$((kept + 1))
+                 if [ "$kept" -ge 15 ]; then break; fi
+               done < "$warm_file" 2>/dev/null || true
+             fi
+             printf '%s %s\n' "$LOCK_HASH" "$restored_at" >> "$tmp_warm" 2>/dev/null || { rm -f "$tmp_warm" 2>/dev/null || true; return 0; }
+             mv -f "$tmp_warm" "$warm_file" 2>/dev/null || rm -f "$tmp_warm" 2>/dev/null || true
+           }
+           evict_warm_lock() {
+             [ -n "${LOCK_HASH:-}" ] || return 0
+             warm_dir="$(warm_parent_dir 2>/dev/null || true)"
+             [ -n "$warm_dir" ] || return 0
+             warm_file="${warm_dir}/.veyyon-warm-locks"
+             [ -f "$warm_file" ] && [ ! -L "$warm_file" ] || return 0
+             if [ ! -r "$warm_file" ]; then
+               rm -f "$warm_file" 2>/dev/null || true
+               return 0
+             fi
+             tmp_warm="$(mktemp "${warm_dir}/.veyyon-warm-locks.XXXXXX" 2>/dev/null || true)"
+             [ -n "$tmp_warm" ] || { rm -f "$warm_file" 2>/dev/null || true; return 0; }
+             kept=0
+             while IFS=' ' read -r existing_hash existing_ts _extra || [ -n "${existing_hash:-}" ]; do
+               [ -n "${existing_hash:-}" ] || continue
+               if [ "$existing_hash" = "$LOCK_HASH" ]; then continue; fi
+               if [ -n "${existing_ts:-}" ]; then
+                 printf '%s %s\n' "$existing_hash" "$existing_ts" >> "$tmp_warm" 2>/dev/null || { rm -f "$tmp_warm" "$warm_file" 2>/dev/null || true; return 0; }
+               else
+                 printf '%s\n' "$existing_hash" >> "$tmp_warm" 2>/dev/null || { rm -f "$tmp_warm" "$warm_file" 2>/dev/null || true; return 0; }
+               fi
+               kept=$((kept + 1))
+             done < "$warm_file" 2>/dev/null || true
+             if [ "$kept" -gt 0 ]; then
+               mv -f "$tmp_warm" "$warm_file" 2>/dev/null || rm -f "$tmp_warm" 2>/dev/null || true
+             else
+               rm -f "$tmp_warm" "$warm_file" 2>/dev/null || true
+             fi
+           }
            start_date="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date 2>/dev/null || true)"
+           deps_start_ms="$(now_ms)"
            install_completed=false
            retried=false
            retry_cache=""
@@ -202,6 +564,12 @@ runs:
            on_signal() {
              status=$1
              elapsed=$SECONDS
+             deps_end_ms="$(now_ms)"
+             deps_ms=$((deps_end_ms - deps_start_ms))
+             if [ "$deps_ms" -lt 0 ]; then deps_ms=0; fi
+             if [ -n "${GITHUB_OUTPUT:-}" ] && [ -d "$(dirname "${GITHUB_OUTPUT}")" ]; then
+               echo "install_ms=${deps_ms}" >> "$GITHUB_OUTPUT" || true
+             fi
              cleanup_retry_cache
              echo "::notice title=Bun install timing::status=timeout/terminated (${status}) elapsed=${elapsed}s retried=${retried} (start=${start_date})"
              trap - HUP INT TERM EXIT
@@ -213,6 +581,12 @@ runs:
            on_exit() {
              status=$?
              elapsed=$SECONDS
+             deps_end_ms="$(now_ms)"
+             deps_ms=$((deps_end_ms - deps_start_ms))
+             if [ "$deps_ms" -lt 0 ]; then deps_ms=0; fi
+             if [ -n "${GITHUB_OUTPUT:-}" ] && [ -d "$(dirname "${GITHUB_OUTPUT}")" ]; then
+               echo "install_ms=${deps_ms}" >> "$GITHUB_OUTPUT" || true
+             fi
              trap - HUP INT TERM EXIT
              cleanup_retry_cache
              if [ "$install_completed" != "true" ] && [ "$status" -eq 0 ]; then
@@ -238,6 +612,7 @@ runs:
            # so a stalled install cannot burn the prepare budget twice.
            attempt1_status=0
            if bun install --frozen-lockfile; then
+             record_warm_lock || true
              install_completed=true
              exit 0
            else
@@ -247,6 +622,7 @@ runs:
              install_completed=true
              exit "$attempt1_status"
            fi
+           evict_warm_lock || true
            retried=true
            echo "::warning title=bun install retry::bun store install failed (exit ${attempt1_status}); retrying with a clean job-local cache"
            retry_cache="$(mktemp -d "${RUNNER_TEMP:-/tmp}/bun-cache-retry.XXXXXX")"
@@ -256,10 +632,42 @@ runs:
            exit "$attempt2_status"
 
       - name: Generate source codegen
+        id: codegen
         shell: ${{ inputs.shell }}
+        env:
+           ACTION_START_MS: ${{ steps.env.outputs.action_start_ms }}
         run: |
+           now_ms() {
+             raw="$(date +%s%3N 2>/dev/null || true)"
+             case "$raw" in
+               *[!0-9]*|"") printf '%s000\n' "$(date +%s)" ;;
+               *) printf '%s\n' "$raw" ;;
+             esac
+           }
            start_date="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date 2>/dev/null || true)"
-           trap 'status=$?; elapsed=$SECONDS; echo "::notice title=Source codegen timing::status=${status} elapsed=${elapsed}s (start=${start_date})"' EXIT
+           codegen_start_ms="$(now_ms)"
+           on_codegen_exit() {
+             status=$?
+             elapsed=$SECONDS
+             end_ms="$(now_ms)"
+             codegen_ms=$((end_ms - codegen_start_ms))
+             if [ "$codegen_ms" -lt 0 ]; then codegen_ms=0; fi
+             total_ms=0
+             case "${ACTION_START_MS:-}" in
+               ""|*[!0-9]*) ;;
+               *)
+                 total_ms=$((end_ms - ACTION_START_MS))
+                 if [ "$total_ms" -lt 0 ]; then total_ms=0; fi
+                 ;;
+             esac
+             if [ -n "${GITHUB_OUTPUT:-}" ] && [ -d "$(dirname "${GITHUB_OUTPUT}")" ]; then
+               echo "codegen_ms=${codegen_ms}" >> "$GITHUB_OUTPUT" || true
+               echo "total_ms=${total_ms}" >> "$GITHUB_OUTPUT" || true
+               echo "end_ms=${end_ms}" >> "$GITHUB_OUTPUT" || true
+             fi
+             echo "::notice title=Source codegen timing::status=${status} elapsed=${elapsed}s (start=${start_date})"
+           }
+           trap on_codegen_exit EXIT
            SECONDS=0
 
            # coding-agent's src/export/html/index.ts imports
