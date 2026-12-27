@@ -1,4 +1,4 @@
-﻿import { expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as veyyonModel from "@veyyon/model";
@@ -95,4 +95,10 @@ test.skipIf(process.platform !== "win32")("sandbox admission probe and sentinel 
 	const utilsResolved = import.meta.resolve("@veyyon/utils");
 	expect(utilsResolved.toLowerCase()).toContain("packages");
 	expect(veyyonModel).toBeDefined();
+
+	// Verify fixed resource limits apply in the guest environment
+	expect(process.env.UV_THREADPOOL_SIZE).toBe("2");
+	expect(process.env.GOMAXPROCS).toBe("2");
+	expect(process.env.GOMEMLIMIT).toBe("1500MiB");
+	expect(process.env.NODE_OPTIONS).toBe("--max-old-space-size=1536");
 });

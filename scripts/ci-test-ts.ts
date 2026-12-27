@@ -675,6 +675,7 @@ export const repoScriptTests = [
 	"cloud/shared-tools/admission-stops-unauthorized-tool-dispatch.test.ts",
 	"cloud/shared-tools/only-admitted-users-can-use-their-own-secrets.test.ts",
 	"scripts/check-ts-runs-workspaces-even-when-tools-fails.test.ts",
+	"scripts/test-sandbox/windows-run-bounds.test.ts",
 	// Static gates over the tree's doc comments, hooks, and duplicated sources. Unwired, a
 	// violation was invisible to every job.
 	"scripts/a-doc-comment-closes-before-the-code-it-documents.test.ts",
