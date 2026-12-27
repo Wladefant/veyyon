@@ -98,8 +98,11 @@ function listBlobShas(repoRoot: string, commit: string, paths?: readonly string[
  * Lists blob OIDs required for `commit` (scoped to `paths` when provided) that are absent from the
  * local object store, without triggering any promisor remote fetch.
  *
- * Walks the local commit object (`--no-walk`) instead of passing raw blob OIDs on stdin, because
- * Git < 2.44 rejects missing tip objects in `rev-list --missing=print` with `fatal: bad object`.
+ * Walks the local root tree (`${commit}^{tree}`, narrowed to `paths` when given) instead of passing
+ * raw blob OIDs on stdin, because Git < 2.44 rejects missing tip objects in
+ * `rev-list --missing=print` with `fatal: bad object`. Walking the tree object rather than
+ * `--no-walk <commit> -- <paths>` avoids commit-level pathspec pruning (TREESAME) when `commit`
+ * did not modify one of `paths` relative to its parent.
  */
 export function listMissingBaselineBlobs(
 	repoRoot: string,
@@ -108,7 +111,11 @@ export function listMissingBaselineBlobs(
 ): string[] {
 	const wanted = new Set(listBlobShas(repoRoot, commit, paths));
 	if (wanted.size === 0) return [];
-	const output = execFileSync("git", ["rev-list", "--no-walk", "--objects", "--missing=print", commit], {
+	const revListArgs = ["rev-list", "--objects", "--missing=print", `${commit}^{tree}`];
+	if (paths && paths.length > 0) {
+		revListArgs.push("--", ...paths);
+	}
+	const output = execFileSync("git", revListArgs, {
 		cwd: repoRoot,
 		encoding: "utf-8",
 		maxBuffer: 64 * 1024 * 1024,
@@ -183,6 +190,8 @@ export function fetchBaselineCommits(
 				[
 					"-c",
 					"protocol.version=2",
+					"-c",
+					"fetch.negotiationAlgorithm=noop",
 					"fetch",
 					"--no-tags",
 					"--no-write-fetch-head",
