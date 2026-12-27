@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomUUID } from "node:crypto";
+import { createHash, type Hash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
@@ -217,6 +217,53 @@ export interface SessionStorageStat {
 	identity?: string;
 }
 
+/**
+ * Full-prefix content proof for a previously published or observed append-only journal.
+ *
+ * Legitimate same-inode writes only patch the fixed-width title slot (line 0, `[0, bodyStart)`)
+ * or append bytes at EOF (`>= size`). Any in-place truncation or rewrite anywhere inside the
+ * published body `[bodyStart, size)` either shrinks the file below `size` or changes `bodySha256`.
+ */
+export interface JournalVersionProof {
+	/** Minimum byte length the journal must still retain. */
+	readonly size: number;
+	/** Start byte offset of the immutable published body (`0` for slotless journals, past line 0 when a title slot is present). */
+	readonly bodyStart: number;
+	/** SHA-256 hex digest of the exact bytes at `[bodyStart, size)`. */
+	readonly bodySha256: string;
+	/** SHA-256 hex digest of the leading title slot `[0, bodyStart)` when `bodyStart > 0`. */
+	readonly titleSlotSha256?: string;
+	/** Expected session ID from the journal header, when known. */
+	readonly sessionId?: string;
+	/** File object identity (`dev:ino`) the proof belongs to, when available. */
+	readonly identity?: string;
+	/** Metadata change timestamp captured alongside the proof, when available. */
+	readonly ctimeMs?: number;
+	/** Content modification timestamp captured alongside the proof, when available. */
+	readonly mtimeMs?: number;
+}
+
+/** Result of verifying an on-disk session journal against a previously recorded {@link JournalVersionProof}. */
+export type JournalVersionCheckResult =
+	| "valid"
+	| "different-inode"
+	| "absent"
+	| "truncated"
+	| "modified"
+	| "header-mismatch"
+	| "unreadable";
+
+export interface SessionStorageWriterOptions {
+	flags?: "a" | "w";
+	onError?: (err: Error) => void;
+	/**
+	 * Published journal version proof expected on the pinned inode before appending.
+	 * When set, an in-place truncation or body rewrite anywhere in `[bodyStart, size)`
+	 * on the same inode fails closed with {@link SessionJournalIntegrityError} before writing any bytes.
+	 */
+	expectedVersion?: JournalVersionProof;
+}
+
 export interface SessionStorageWriter {
 	/**
 	 * Append one newline-terminated line. File and memory storage perform the
@@ -233,6 +280,8 @@ export interface SessionStorageWriter {
 	isOpen(): boolean;
 	close(): Promise<void>;
 	getError(): Error | undefined;
+	/** Latest verified full-prefix version proof for the pinned journal, when tracked. */
+	getVersionProof?(): JournalVersionProof | undefined;
 }
 
 /**
@@ -276,6 +325,26 @@ export function fileObjectIdentity(stats: { readonly dev: number; readonly ino: 
 export interface JournalSnapshot {
 	readonly identity: string;
 	readonly size: number;
+	readonly ctimeMs?: number;
+	readonly mtimeMs?: number;
+}
+
+/**
+ * The pinned session journal on disk was truncated or altered in place on the
+ * same inode, so previously published history can no longer be verified.
+ *
+ * Unlike transient I/O errors or atomic replacement by a cooperating peer, a
+ * manager must fail closed and must never overwrite the peer-modified journal
+ * from stale in-memory entries.
+ */
+export class SessionJournalIntegrityError extends Error {
+	readonly path: string;
+
+	constructor(filePath: string, message: string) {
+		super(message);
+		this.name = "SessionJournalIntegrityError";
+		this.path = filePath;
+	}
 }
 
 /**
@@ -598,7 +667,21 @@ export interface SessionStorage {
 	unlink(path: string): Promise<void>;
 	/** Remove a session transcript and its sibling artifact directory. */
 	deleteSessionWithArtifacts(path: string): Promise<void>;
-	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter;
+	openWriter(path: string, options?: SessionStorageWriterOptions): SessionStorageWriter;
+	/**
+	 * Capture a full-prefix version proof for the regular file currently at `path`,
+	 * or `undefined` when unavailable (non-file backend, absent, empty, or changed mid-probe).
+	 */
+	probeJournalVersionSync?(path: string): JournalVersionProof | undefined;
+	/**
+	 * Verify that the regular file currently at `path` still retains the published prefix
+	 * recorded by `expectedVersion` (or distinguish an atomic replacement on a different inode).
+	 */
+	verifyJournalVersionSync?(
+		path: string,
+		expectedVersion: JournalVersionProof,
+		options?: { verifyTitleSlot?: boolean },
+	): JournalVersionCheckResult;
 	withJournalLock?<T>(filePath: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T>;
 	withJournalLockSync?<T>(filePath: string, fn: () => T): T;
 	/**
@@ -823,50 +906,300 @@ export abstract class BaseSessionStorageWriter implements SessionStorageWriter {
 	}
 }
 
+function sha256Buffer(buffer: Buffer): string {
+	return createHash("sha256").update(buffer).digest("hex");
+}
+
+const PROOF_HASH_CHUNK_BYTES = 64 * 1024;
+const TRANSIENT_VERIFICATION_IO_CODES = new Set([
+	"EACCES",
+	"EPERM",
+	"EMFILE",
+	"ENFILE",
+	"EBUSY",
+	"EAGAIN",
+	"EWOULDBLOCK",
+	"EIO",
+	"EINTR",
+	"ENOMEM",
+	"ESTALE",
+	"ETIMEDOUT",
+]);
+
 /**
- * Read only the session header from an already-open journal object, with an
- * independent read descriptor pinned to the SAME inode as the writer. A peer
- * may replace the pathname with a perfectly ordinary file belonging to another
- * session; regular-file checks alone do not make that replacement trustworthy.
- *
- * A missing/unreadable/oversized header is not proof of ownership. Calling code
- * treats that result as a refusal to rebind, not permission to append blindly.
+ * Live incremental SHA-256 hashers attached to plain {@link JournalVersionProof} records.
+ * Keeps `JournalVersionProof` JSON-serializable while letting writers advance `bodySha256`
+ * in O(new_line_bytes) without re-reading the published prefix on every hot append.
  */
-function openedJournalSessionId(fpath: string, writerFd: number): string | undefined {
+const journalProofHashers = new WeakMap<JournalVersionProof, Hash>();
+
+/** Attach a live SHA-256 hasher covering `[proof.bodyStart, proof.size)` to `proof`. */
+export function attachJournalVersionProofHasher(proof: JournalVersionProof, hasher: Hash): void {
+	journalProofHashers.set(proof, hasher.copy());
+}
+
+/** Preserve an attached live SHA-256 hasher when cloning a proof with identical body bounds and digest. */
+export function carryJournalVersionProofHasher(
+	from: JournalVersionProof | undefined,
+	to: JournalVersionProof | undefined,
+): void {
+	if (!from || !to) return;
+	if (from.size !== to.size || from.bodyStart !== to.bodyStart || from.bodySha256 !== to.bodySha256) return;
+	const existing = journalProofHashers.get(from);
+	if (existing) journalProofHashers.set(to, existing.copy());
+}
+
+function cloneJournalVersionProofHasher(proof: JournalVersionProof | undefined): Hash | undefined {
+	if (!proof) return undefined;
+	return journalProofHashers.get(proof)?.copy();
+}
+
+function isTransientVerificationIoError(error: unknown): boolean {
+	if (!error || typeof error !== "object") return false;
+	const code = (error as NodeJS.ErrnoException).code;
+	return typeof code === "string" && TRANSIENT_VERIFICATION_IO_CODES.has(code);
+}
+
+function matchesProofMetadata(
+	stat: { readonly size: number; readonly ctimeMs: number; readonly mtimeMs: number },
+	identity: string,
+	proof: JournalVersionProof,
+): boolean {
+	return (
+		proof.identity !== undefined &&
+		identity === proof.identity &&
+		stat.size === proof.size &&
+		proof.ctimeMs !== undefined &&
+		stat.ctimeMs === proof.ctimeMs &&
+		(proof.mtimeMs === undefined || stat.mtimeMs === proof.mtimeMs)
+	);
+}
+
+function hashFdRangeSync(
+	fd: number,
+	start: number,
+	end: number,
+	headBuffer: Buffer,
+	headLength: number,
+	existing?: Hash,
+): Hash | undefined {
+	if (start < 0 || end < start) return undefined;
+	const hasher = existing ?? createHash("sha256");
+	let position = start;
+	if (position < headLength && position < end) {
+		const sliceEnd = Math.min(end, headLength);
+		hasher.update(headBuffer.subarray(position, sliceEnd));
+		position = sliceEnd;
+	}
+	if (position < end) {
+		const chunk = Buffer.allocUnsafe(Math.min(PROOF_HASH_CHUNK_BYTES, end - position));
+		while (position < end) {
+			const toRead = Math.min(chunk.length, end - position);
+			const bytesRead = fs.readSync(fd, chunk, 0, toRead, position);
+			if (bytesRead === 0) return undefined;
+			hasher.update(bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead));
+			position += bytesRead;
+		}
+	}
+	return hasher;
+}
+
+function isTitleSlotLine(line: string): boolean {
+	try {
+		const parsed = JSON.parse(line) as { type?: unknown };
+		return parsed?.type === SESSION_TITLE_SLOT_ENTRY_TYPE;
+	} catch {
+		return false;
+	}
+}
+
+interface OpenedJournalProbe {
+	readonly sessionId: string | undefined;
+	readonly size: number;
+	readonly identity: string;
+	readonly ctimeMs: number;
+	readonly mtimeMs: number;
+	readonly bodyStart: number;
+	readonly titleSlotSha256?: string;
+	readonly proofStatus: "none" | "valid" | "truncated" | "modified" | "unreadable";
+	readonly currentProof?: JournalVersionProof;
+	readonly bodyHasher?: Hash;
+}
+
+function probeJournalFd(
+	readFd: number,
+	options?: {
+		expectedIdentity?: string;
+		expectedVersion?: JournalVersionProof;
+		verifyTitleSlot?: boolean;
+		captureProof?: boolean;
+		captureHasher?: boolean;
+	},
+): OpenedJournalProbe | undefined {
+	const readStat = fs.fstatSync(readFd);
+	const identity = fileObjectIdentity(readStat);
+	if (!readStat.isFile()) return undefined;
+	if (options?.expectedIdentity !== undefined && identity !== options.expectedIdentity) {
+		return undefined;
+	}
+	const buffer = Buffer.alloc(64 * 1024);
+	const length = fs.readSync(readFd, buffer, 0, buffer.length, 0);
+	let sessionId: string | undefined;
+	let bodyStart = 0;
+	let titleSlotSha256: string | undefined;
+	const firstEnd = buffer.indexOf(10);
+	if (firstEnd >= 0 && firstEnd < length) {
+		try {
+			const first = JSON.parse(buffer.toString("utf-8", 0, firstEnd)) as { type?: unknown; id?: unknown };
+			let header = first;
+			if (first?.type === SESSION_TITLE_SLOT_ENTRY_TYPE) {
+				bodyStart = firstEnd + 1;
+				titleSlotSha256 = sha256Buffer(buffer.subarray(0, bodyStart));
+				const secondEnd = buffer.indexOf(10, firstEnd + 1);
+				if (secondEnd >= 0 && secondEnd < length) {
+					header = JSON.parse(buffer.toString("utf-8", firstEnd + 1, secondEnd)) as {
+						type?: unknown;
+						id?: unknown;
+					};
+				} else {
+					header = {};
+				}
+			}
+			if (header?.type === "session" && typeof header.id === "string" && header.id.length > 0) {
+				sessionId = header.id;
+			}
+		} catch {
+			// Malformed or truncated header leaves sessionId undefined while still allowing proof verification.
+		}
+	}
+
+	let proofStatus: OpenedJournalProbe["proofStatus"] = "none";
+	let bodyHasher: Hash | undefined;
+	let bodyHasherStart: number | undefined;
+	const expectedVersion = options?.expectedVersion;
+	if (expectedVersion) {
+		if (
+			readStat.size < expectedVersion.size ||
+			expectedVersion.bodyStart < 0 ||
+			expectedVersion.bodyStart > expectedVersion.size
+		) {
+			proofStatus = "truncated";
+		} else {
+			const prefixHasher = hashFdRangeSync(readFd, expectedVersion.bodyStart, expectedVersion.size, buffer, length);
+			if (!prefixHasher) {
+				proofStatus = "truncated";
+			} else if (prefixHasher.copy().digest("hex") !== expectedVersion.bodySha256) {
+				proofStatus = "modified";
+			} else if (
+				options?.verifyTitleSlot &&
+				expectedVersion.titleSlotSha256 !== undefined &&
+				(bodyStart !== expectedVersion.bodyStart || titleSlotSha256 !== expectedVersion.titleSlotSha256)
+			) {
+				proofStatus = "modified";
+			} else {
+				proofStatus = "valid";
+				if (options?.captureHasher || options?.captureProof) {
+					if (readStat.size > expectedVersion.size) {
+						const extended = hashFdRangeSync(
+							readFd,
+							expectedVersion.size,
+							readStat.size,
+							buffer,
+							length,
+							prefixHasher,
+						);
+						if (extended) {
+							bodyHasher = extended;
+							bodyHasherStart = expectedVersion.bodyStart;
+						}
+					} else {
+						bodyHasher = prefixHasher;
+						bodyHasherStart = expectedVersion.bodyStart;
+					}
+				}
+			}
+		}
+	}
+
+	let currentProof: JournalVersionProof | undefined;
+	if (options?.captureProof && readStat.size > bodyStart) {
+		const hasher =
+			bodyHasher && bodyHasherStart === bodyStart
+				? bodyHasher
+				: hashFdRangeSync(readFd, bodyStart, readStat.size, buffer, length);
+		if (hasher) {
+			currentProof = {
+				size: readStat.size,
+				bodyStart,
+				bodySha256: hasher.copy().digest("hex"),
+				titleSlotSha256,
+				sessionId,
+				identity,
+				ctimeMs: readStat.ctimeMs,
+				mtimeMs: readStat.mtimeMs,
+			};
+			attachJournalVersionProofHasher(currentProof, hasher);
+			if (options.captureHasher) {
+				bodyHasher = hasher;
+			}
+		}
+	}
+
+	return {
+		sessionId,
+		size: readStat.size,
+		identity,
+		ctimeMs: readStat.ctimeMs,
+		mtimeMs: readStat.mtimeMs,
+		bodyStart,
+		titleSlotSha256,
+		proofStatus,
+		currentProof,
+		bodyHasher: options?.captureHasher ? bodyHasher : undefined,
+	};
+}
+
+/**
+ * Probe the session header and optional full-prefix version proof from an already-open
+ * journal object, with an independent read descriptor pinned to the SAME inode as
+ * the writer. A peer may replace or truncate the pathname in place; regular-file
+ * and matching-inode checks alone do not prove earlier published entries survived.
+ */
+function probeOpenedJournal(
+	fpath: string,
+	writerFd: number,
+	options?: {
+		expectedVersion?: JournalVersionProof;
+		verifyTitleSlot?: boolean;
+		captureProof?: boolean;
+		captureHasher?: boolean;
+	},
+): OpenedJournalProbe | undefined {
 	let readFd: number | undefined;
 	try {
 		readFd = fs.openSync(
 			fpath,
 			fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
 		);
-		const readStat = fs.fstatSync(readFd);
 		// O_NOFOLLOW does not reject FIFOs. Nonblocking open plus an opened-object
 		// regular-file check prevents a pathname swap from hanging this sync probe.
-		if (!readStat.isFile() || fileObjectIdentity(readStat) !== fileObjectIdentity(fs.fstatSync(writerFd))) {
-			return undefined;
-		}
-		const buffer = Buffer.alloc(64 * 1024);
-		const length = fs.readSync(readFd, buffer, 0, buffer.length, 0);
-		const firstEnd = buffer.indexOf(10);
-		if (firstEnd < 0 || firstEnd >= length) return undefined;
-		const first = JSON.parse(buffer.toString("utf-8", 0, firstEnd)) as { type?: unknown; id?: unknown };
-		let header = first;
-		if (first?.type === SESSION_TITLE_SLOT_ENTRY_TYPE) {
-			const secondEnd = buffer.indexOf(10, firstEnd + 1);
-			if (secondEnd < 0 || secondEnd >= length) return undefined;
-			header = JSON.parse(buffer.toString("utf-8", firstEnd + 1, secondEnd)) as {
-				type?: unknown;
-				id?: unknown;
-			};
-		}
-		return header?.type === "session" && typeof header.id === "string" && header.id.length > 0
-			? header.id
-			: undefined;
-	} catch {
+		return probeJournalFd(readFd, {
+			expectedIdentity: fileObjectIdentity(fs.fstatSync(writerFd)),
+			expectedVersion: options?.expectedVersion,
+			verifyTitleSlot: options?.verifyTitleSlot,
+			captureProof: options?.captureProof,
+			captureHasher: options?.captureHasher,
+		});
+	} catch (error) {
+		if (isTransientVerificationIoError(error)) throw error;
 		return undefined;
 	} finally {
 		if (readFd !== undefined) fs.closeSync(readFd);
 	}
+}
+
+function openedJournalSessionId(fpath: string, writerFd: number): string | undefined {
+	return probeOpenedJournal(fpath, writerFd)?.sessionId;
 }
 
 class FileSessionStorageWriter extends BaseSessionStorageWriter {
@@ -874,14 +1207,18 @@ class FileSessionStorageWriter extends BaseSessionStorageWriter {
 	readonly #path: string;
 	readonly #appendMode: boolean;
 	#sessionIdAtOpen: string | undefined;
-	/** Any prior append could be lost when a replacement lacks this writer\'s history, even after fsync. */
+	/** Any prior append could be lost when a replacement lacks this writer's history, even after fsync. */
 	#hasAppendedToPinnedJournal = false;
 	readonly #emptyAtOpen: boolean;
+	#versionProof: JournalVersionProof | undefined;
+	/** Live incremental SHA-256 over `[#versionProof.bodyStart, #bodyHasherSize)` kept across hot appends. */
+	#bodyHasher: Hash | undefined;
+	#bodyHasherSize: number | undefined;
 	#pendingAppends: Promise<void> = Promise.resolve();
 	#pendingAppendCount = 0;
 	#closePromise: Promise<void> | undefined;
 
-	constructor(fpath: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }) {
+	constructor(fpath: string, options?: SessionStorageWriterOptions) {
 		super(options);
 		const flags = options?.flags ?? "a";
 		this.#path = fpath;
@@ -891,17 +1228,101 @@ class FileSessionStorageWriter extends BaseSessionStorageWriter {
 		if (!fs.existsSync(dir)) {
 			fs.mkdirSync(dir, { recursive: true });
 		}
-		// Open file once, keep fd for lifetime
-		this.#fd = fs.openSync(fpath, flags === "w" ? "w" : "a");
-		this.#emptyAtOpen = this.#appendMode && fs.fstatSync(this.#fd).size === 0;
-		this.#sessionIdAtOpen = this.#appendMode ? openedJournalSessionId(fpath, this.#fd) : undefined;
-		// Register for cleanup if abandoned without close()
-		writerRegistry.register(this, this.#fd, this);
+		// Open file once, keep fd for lifetime; close it if post-open probing throws (e.g. EMFILE).
+		const fd = fs.openSync(fpath, flags === "w" ? "w" : "a");
+		try {
+			this.#fd = fd;
+			if (this.#appendMode && options?.expectedVersion) {
+				// A reopened writer for an already-published journal must retain its
+				// expected proof even if a peer already truncated the inode to 0 bytes.
+				this.#emptyAtOpen = false;
+				this.#setVersionProof(options.expectedVersion);
+				this.#sessionIdAtOpen = options.expectedVersion.sessionId ?? openedJournalSessionId(fpath, this.#fd);
+			} else if (this.#appendMode) {
+				const initialStat = fs.fstatSync(this.#fd);
+				this.#emptyAtOpen = initialStat.size === 0;
+				if (!this.#emptyAtOpen) {
+					const probe = probeOpenedJournal(fpath, this.#fd, { captureProof: true, captureHasher: true });
+					this.#sessionIdAtOpen = probe?.sessionId;
+					this.#setVersionProof(probe?.currentProof, probe?.bodyHasher);
+				}
+			} else {
+				this.#emptyAtOpen = false;
+				this.#sessionIdAtOpen = undefined;
+			}
+			// Register for cleanup if abandoned without close()
+			writerRegistry.register(this, this.#fd, this);
+		} catch (error) {
+			try {
+				fs.closeSync(fd);
+			} catch {
+				// Best-effort cleanup of the opened descriptor when constructor probing fails.
+			}
+			throw error;
+		}
 	}
 
-	/** A peer can atomically replace the pathname while this writer keeps the old inode open. */
-	#rebindAfterReplacement(): void {
-		const pinnedIdentity = fileObjectIdentity(fs.fstatSync(this.#fd));
+	#setVersionProof(proof: JournalVersionProof | undefined, hasher?: Hash): void {
+		this.#versionProof = proof;
+		if (!proof) {
+			this.#bodyHasher = undefined;
+			this.#bodyHasherSize = undefined;
+			return;
+		}
+		if (hasher) {
+			this.#bodyHasher = hasher;
+			this.#bodyHasherSize = proof.size;
+			attachJournalVersionProofHasher(proof, hasher);
+			return;
+		}
+		const cloned = cloneJournalVersionProofHasher(proof);
+		this.#bodyHasher = cloned;
+		this.#bodyHasherSize = cloned ? proof.size : undefined;
+	}
+
+	getVersionProof(): JournalVersionProof | undefined {
+		return this.#versionProof;
+	}
+
+	#assertVersionProof(probe: OpenedJournalProbe | undefined): void {
+		if (!this.#versionProof) return;
+		if (!probe) {
+			throw new Error("Session writer refused append: cannot verify published journal version on pinned inode");
+		}
+		const expectedSessionId = this.#versionProof.sessionId ?? this.#sessionIdAtOpen;
+		if (expectedSessionId && probe.size > 0 && probe.sessionId !== expectedSessionId) {
+			throw new SessionJournalIntegrityError(
+				this.#path,
+				"Session writer current journal has an unrelated or unverifiable session header",
+			);
+		}
+		if (probe.proofStatus === "truncated") {
+			throw new SessionJournalIntegrityError(
+				this.#path,
+				`Session writer refused append: journal shrank on same inode (${probe.size} < ${this.#versionProof.size} bytes)`,
+			);
+		}
+		if (probe.proofStatus === "modified") {
+			throw new SessionJournalIntegrityError(
+				this.#path,
+				"Session writer refused append: published journal bytes were altered in place on same inode",
+			);
+		}
+		if (probe.proofStatus !== "valid") {
+			throw new Error("Session writer refused append: published journal proof could not be verified");
+		}
+	}
+
+	/** A peer can atomically replace or truncate the pathname while this writer keeps the inode open. */
+	#rebindAfterReplacement(): {
+		sizeBeforeWrite: number;
+		pinnedIdentity: string;
+		bodyStart: number;
+		titleSlotSha256: string | undefined;
+		bodyHasher: Hash | undefined;
+	} {
+		const pinnedStat = fs.fstatSync(this.#fd);
+		const pinnedIdentity = fileObjectIdentity(pinnedStat);
 		// Never follow a substituted symlink, even when it resolves to the
 		// original pinned inode. A stat-based same-inode fast path otherwise
 		// bypasses every later no-follow check before appending.
@@ -915,18 +1336,39 @@ class FileSessionStorageWriter extends BaseSessionStorageWriter {
 			// would mix our new session with the peer's on the same inode.
 			// Prior appends (including an owned title-slot prefix) are allowed
 			// to complete our own session header on a subsequent call.
-			if (
-				this.#emptyAtOpen &&
-				!this.#sessionIdAtOpen &&
-				!this.#hasAppendedToPinnedJournal &&
-				fs.fstatSync(this.#fd).size > 0
-			) {
+			if (this.#emptyAtOpen && !this.#sessionIdAtOpen && !this.#hasAppendedToPinnedJournal && pinnedStat.size > 0) {
 				throw new Error("Session writer journal gained content before first append");
 			}
-			// A peer can truncate and overwrite an existing regular journal in place.
-			// Matching dev:ino alone does not prove that this is still our session.
-			// A late-created journal acquires its header identity once it exists.
-			const currentSessionId = openedJournalSessionId(this.#path, this.#fd);
+			if (this.#versionProof?.identity !== undefined && pinnedIdentity !== this.#versionProof.identity) {
+				throw new Error("Session writer target was replaced before open");
+			}
+			// O(1) hot-append fast path: when inode, size, ctime, and mtime all match our
+			// cached proof and our live incremental SHA-256 hasher is in sync, skip re-reading
+			// the entire published prefix from disk.
+			if (
+				this.#appendMode &&
+				this.#versionProof &&
+				this.#bodyHasher &&
+				this.#bodyHasherSize === this.#versionProof.size &&
+				this.#sessionIdAtOpen &&
+				matchesProofMetadata(pinnedStat, pinnedIdentity, this.#versionProof)
+			) {
+				return {
+					sizeBeforeWrite: pinnedStat.size,
+					pinnedIdentity,
+					bodyStart: this.#versionProof.bodyStart,
+					titleSlotSha256: this.#versionProof.titleSlotSha256,
+					bodyHasher: this.#bodyHasher,
+				};
+			}
+			// Slow path: metadata or size changed (external in-place edit, title-slot patch,
+			// or legitimate peer foreign tail), or the live hasher is not yet initialized.
+			// Verify the full-prefix version proof on the same descriptor before appending.
+			const probe = probeOpenedJournal(this.#path, this.#fd, {
+				expectedVersion: this.#versionProof,
+				captureProof: !this.#versionProof && this.#appendMode,
+				captureHasher: this.#appendMode,
+			});
 			// The pathname can change after the earlier lstat and during the
 			// independent header open. Revalidate the exact writer inode after
 			// the probe before allowing an append to the pinned descriptor.
@@ -938,15 +1380,29 @@ class FileSessionStorageWriter extends BaseSessionStorageWriter {
 			) {
 				throw new Error("Session writer target changed during header probe");
 			}
-			if (this.#sessionIdAtOpen && currentSessionId !== this.#sessionIdAtOpen) {
-				throw new Error("Session writer current journal has an unrelated or unverifiable session header");
+			this.#assertVersionProof(probe);
+			if (this.#sessionIdAtOpen && probe?.sessionId !== this.#sessionIdAtOpen) {
+				throw new SessionJournalIntegrityError(
+					this.#path,
+					"Session writer current journal has an unrelated or unverifiable session header",
+				);
 			}
-			if (!this.#sessionIdAtOpen && currentSessionId) this.#sessionIdAtOpen = currentSessionId;
-			return;
+			if (!this.#sessionIdAtOpen && probe?.sessionId) this.#sessionIdAtOpen = probe.sessionId;
+			if (probe?.bodyHasher) {
+				this.#bodyHasher = probe.bodyHasher;
+				this.#bodyHasherSize = probe.size;
+			}
+			return {
+				sizeBeforeWrite: probe?.size ?? pinnedStat.size,
+				pinnedIdentity,
+				bodyStart: this.#versionProof?.bodyStart ?? probe?.bodyStart ?? 0,
+				titleSlotSha256: probe?.titleSlotSha256 ?? this.#versionProof?.titleSlotSha256,
+				bodyHasher: probe?.bodyHasher,
+			};
 		}
 		if (!this.#appendMode) throw new Error("Session writer target was replaced");
 		// Neither fsync nor matching session IDs proves the new journal retained
-		// this descriptor\'s earlier lines. Without a content proof, preserve the
+		// this descriptor's earlier lines. Without a content proof, preserve the
 		// old descriptor for explicit recovery instead of closing it on rebind.
 		if (this.#hasAppendedToPinnedJournal) {
 			throw new Error("Session writer target changed after earlier appends");
@@ -961,6 +1417,7 @@ class FileSessionStorageWriter extends BaseSessionStorageWriter {
 			this.#path,
 			fs.constants.O_WRONLY | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW ?? 0),
 		);
+		let reboundProbe: OpenedJournalProbe | undefined;
 		try {
 			const next = fs.lstatSync(this.#path);
 			if (
@@ -972,8 +1429,9 @@ class FileSessionStorageWriter extends BaseSessionStorageWriter {
 			}
 			// A different regular session file is not an authorized continuation.
 			// Fail closed if either header cannot be proven, including legacy or
-			// inaccessible files; never splice this writer\'s transcript into it.
-			if (!this.#sessionIdAtOpen || openedJournalSessionId(this.#path, nextFd) !== this.#sessionIdAtOpen) {
+			// inaccessible files; never splice this writer's transcript into it.
+			reboundProbe = probeOpenedJournal(this.#path, nextFd, { captureProof: true, captureHasher: true });
+			if (!this.#sessionIdAtOpen || reboundProbe?.sessionId !== this.#sessionIdAtOpen) {
 				throw new Error("Session writer replacement has an unrelated or unverifiable session header");
 			}
 			fs.closeSync(this.#fd);
@@ -984,14 +1442,24 @@ class FileSessionStorageWriter extends BaseSessionStorageWriter {
 		writerRegistry.unregister(this);
 		this.#fd = nextFd;
 		writerRegistry.register(this, nextFd, this);
+		this.#setVersionProof(reboundProbe.currentProof, reboundProbe.bodyHasher);
+		return {
+			sizeBeforeWrite: reboundProbe.size,
+			pinnedIdentity: reboundProbe.identity,
+			bodyStart: reboundProbe.bodyStart,
+			titleSlotSha256: reboundProbe.titleSlotSha256,
+			bodyHasher: reboundProbe.bodyHasher,
+		};
 	}
 	async append(line: string): Promise<void> {
 		this.ensureOpen();
 		const writeLocked = (): void => {
 			try {
-				// A post-rename append must not silently write to a displaced inode.
-				// This observation cannot serialize arbitrary concurrent OS writers.
-				this.#rebindAfterReplacement();
+				// A post-rename or in-place-truncated append must not silently write
+				// to a displaced or erased inode. This observation cannot serialize
+				// arbitrary concurrent OS writers.
+				const { sizeBeforeWrite, pinnedIdentity, bodyStart, titleSlotSha256, bodyHasher } =
+					this.#rebindAfterReplacement();
 				const buf = Buffer.from(line, "utf-8");
 				let offset = 0;
 				while (offset < buf.length) {
@@ -1002,12 +1470,74 @@ class FileSessionStorageWriter extends BaseSessionStorageWriter {
 					offset += written;
 				}
 				this.#hasAppendedToPinnedJournal = true;
+				const afterStat = fs.fstatSync(this.#fd);
 				// New append-mode files have no header at open. Capture the first
 				// complete session header after writing it; otherwise a foreign
 				// in-place rewrite before the next append could become the first ID
 				// we ever pin, silently claiming the unrelated session.
 				if (this.#appendMode && !this.#sessionIdAtOpen) {
 					this.#sessionIdAtOpen = openedJournalSessionId(this.#path, this.#fd);
+				}
+				if (this.#appendMode && buf.length > 0) {
+					if (sizeBeforeWrite === 0) {
+						if (!isTitleSlotLine(line)) {
+							const probed = probeOpenedJournal(this.#path, this.#fd, {
+								captureProof: true,
+								captureHasher: true,
+							});
+							if (probed?.currentProof) this.#setVersionProof(probed.currentProof, probed.bodyHasher);
+						}
+					} else if (afterStat.size === sizeBeforeWrite + buf.length) {
+						if (bodyHasher) {
+							bodyHasher.update(buf);
+							this.#setVersionProof(
+								{
+									size: afterStat.size,
+									bodyStart,
+									bodySha256: bodyHasher.copy().digest("hex"),
+									titleSlotSha256,
+									sessionId: this.#sessionIdAtOpen,
+									identity: pinnedIdentity,
+									ctimeMs: afterStat.ctimeMs,
+									mtimeMs: afterStat.mtimeMs,
+								},
+								bodyHasher,
+							);
+						} else if (sizeBeforeWrite === bodyStart) {
+							const hasher = createHash("sha256");
+							hasher.update(buf);
+							this.#setVersionProof(
+								{
+									size: afterStat.size,
+									bodyStart,
+									bodySha256: hasher.copy().digest("hex"),
+									titleSlotSha256,
+									sessionId: this.#sessionIdAtOpen,
+									identity: pinnedIdentity,
+									ctimeMs: afterStat.ctimeMs,
+									mtimeMs: afterStat.mtimeMs,
+								},
+								hasher,
+							);
+						} else {
+							const probed = probeOpenedJournal(this.#path, this.#fd, {
+								captureProof: true,
+								captureHasher: true,
+							});
+							if (probed?.currentProof) this.#setVersionProof(probed.currentProof, probed.bodyHasher);
+						}
+					} else if (afterStat.size > sizeBeforeWrite + buf.length) {
+						const probed = probeOpenedJournal(this.#path, this.#fd, {
+							captureProof: true,
+							captureHasher: true,
+						});
+						if (probed?.currentProof) this.#setVersionProof(probed.currentProof, probed.bodyHasher);
+					} else {
+						throw new SessionJournalIntegrityError(
+							this.#path,
+							`Session writer detected concurrent same-inode truncation during append (${afterStat.size} < ${sizeBeforeWrite + buf.length} bytes)`,
+						);
+					}
 				}
 			} catch (err) {
 				throw this.recordError(err);
@@ -1052,17 +1582,54 @@ class FileSessionStorageWriter extends BaseSessionStorageWriter {
 			// currently reachable at this pathname. Unlike append(), do NOT
 			// rebind here: already written lines could remain only on the old inode.
 			const pinnedIdentity = fileObjectIdentity(fs.fstatSync(this.#fd));
-			const assertCurrentTarget = (): void => {
+			const assertCurrentTarget = (forceFullVerify: boolean): void => {
+				const pinnedStat = fs.fstatSync(this.#fd);
 				const entry = fs.lstatSync(this.#path);
 				if (!entry.isFile() || entry.isSymbolicLink() || fileObjectIdentity(entry) !== pinnedIdentity) {
 					throw new Error("Session writer target changed before durable sync");
 				}
+				if (this.#versionProof) {
+					if (this.#versionProof.identity !== undefined && pinnedIdentity !== this.#versionProof.identity) {
+						throw new Error("Session writer target was replaced before durable sync");
+					}
+					if (!forceFullVerify && matchesProofMetadata(pinnedStat, pinnedIdentity, this.#versionProof)) {
+						return;
+					}
+					const probe = probeOpenedJournal(this.#path, this.#fd, {
+						expectedVersion: this.#versionProof,
+						captureHasher: this.#appendMode,
+					});
+					const afterProbe = fs.lstatSync(this.#path);
+					if (
+						!afterProbe.isFile() ||
+						afterProbe.isSymbolicLink() ||
+						fileObjectIdentity(afterProbe) !== pinnedIdentity
+					) {
+						throw new Error("Session writer target changed before durable sync");
+					}
+					this.#assertVersionProof(probe);
+					if (probe?.proofStatus === "valid" && probe.bodyHasher) {
+						this.#setVersionProof(
+							{
+								size: probe.size,
+								bodyStart: this.#versionProof.bodyStart,
+								bodySha256: probe.bodyHasher.copy().digest("hex"),
+								titleSlotSha256: probe.titleSlotSha256 ?? this.#versionProof.titleSlotSha256,
+								sessionId: this.#versionProof.sessionId ?? probe.sessionId ?? this.#sessionIdAtOpen,
+								identity: pinnedIdentity,
+								ctimeMs: probe.ctimeMs,
+								mtimeMs: probe.mtimeMs,
+							},
+							probe.bodyHasher,
+						);
+					}
+				}
 			};
-			assertCurrentTarget();
+			assertCurrentTarget(true);
 			fs.fsyncSync(this.#fd);
-			// Detect replacement during fsync too. This remains observational,
-			// not a cross-process lock or guarantee against a subsequent rename.
-			assertCurrentTarget();
+			// Detect replacement or concurrent modification during fsync without
+			// repeating a full-prefix hash when stat metadata is unchanged.
+			assertCurrentTarget(false);
 		} catch (error) {
 			throw this.recordError(error);
 		}
@@ -1544,7 +2111,88 @@ export class FileSessionStorage implements SessionStorage {
 		const stats = fs.lstatSync(file, { throwIfNoEntry: false });
 		if (!stats) return null;
 		if (!stats.isFile()) throw new Error(`Session journal is not a regular file: ${file}`);
-		return { identity: fileObjectIdentity(stats), size: stats.size };
+		return {
+			identity: fileObjectIdentity(stats),
+			size: stats.size,
+			ctimeMs: stats.ctimeMs,
+			mtimeMs: stats.mtimeMs,
+		};
+	}
+
+	probeJournalVersionSync(fpath: string): JournalVersionProof | undefined {
+		let readFd: number | undefined;
+		try {
+			readFd = fs.openSync(
+				fpath,
+				fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
+			);
+			const probe = probeJournalFd(readFd, { captureProof: true, captureHasher: true });
+			if (!probe?.currentProof) return undefined;
+			const after = fs.lstatSync(fpath);
+			if (
+				!after.isFile() ||
+				after.isSymbolicLink() ||
+				fileObjectIdentity(after) !== probe.identity ||
+				after.size !== probe.size
+			) {
+				return undefined;
+			}
+			return probe.currentProof;
+		} catch (error) {
+			if (isTransientVerificationIoError(error)) throw error;
+			return undefined;
+		} finally {
+			if (readFd !== undefined) fs.closeSync(readFd);
+		}
+	}
+
+	verifyJournalVersionSync(
+		fpath: string,
+		expectedVersion: JournalVersionProof,
+		options?: { verifyTitleSlot?: boolean },
+	): JournalVersionCheckResult {
+		const before = fs.lstatSync(fpath, { throwIfNoEntry: false });
+		if (!before) return "absent";
+		if (!before.isFile() || before.isSymbolicLink()) return "unreadable";
+		const beforeIdentity = fileObjectIdentity(before);
+		if (expectedVersion.identity !== undefined && beforeIdentity !== expectedVersion.identity) {
+			return "different-inode";
+		}
+		let readFd: number | undefined;
+		try {
+			readFd = fs.openSync(
+				fpath,
+				fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
+			);
+			const probe = probeJournalFd(readFd, {
+				expectedIdentity: beforeIdentity,
+				expectedVersion,
+				verifyTitleSlot: options?.verifyTitleSlot,
+			});
+			const after = fs.lstatSync(fpath, { throwIfNoEntry: false });
+			if (!after) return "absent";
+			if (!after.isFile() || after.isSymbolicLink()) return "unreadable";
+			const afterIdentity = fileObjectIdentity(after);
+			if (afterIdentity !== beforeIdentity) {
+				return expectedVersion.identity !== undefined && afterIdentity !== expectedVersion.identity
+					? "different-inode"
+					: "unreadable";
+			}
+			if (!probe) return "unreadable";
+			if (expectedVersion.sessionId && probe.size > 0 && probe.sessionId !== expectedVersion.sessionId) {
+				return "header-mismatch";
+			}
+			if (probe.proofStatus === "valid") return "valid";
+			if (probe.proofStatus === "truncated") return "truncated";
+			if (probe.proofStatus === "modified") return "modified";
+			return "unreadable";
+		} catch (error) {
+			if (isEnoent(error)) return "absent";
+			if (isTransientVerificationIoError(error)) throw error;
+			return "unreadable";
+		} finally {
+			if (readFd !== undefined) fs.closeSync(readFd);
+		}
 	}
 
 	/** Without a prior refresh, use the journal boundary just before staging. */
@@ -2143,7 +2791,7 @@ export class FileSessionStorage implements SessionStorage {
 		return Promise.resolve();
 	}
 
-	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter {
+	openWriter(path: string, options?: SessionStorageWriterOptions): SessionStorageWriter {
 		return new FileSessionStorageWriter(path, options);
 	}
 
