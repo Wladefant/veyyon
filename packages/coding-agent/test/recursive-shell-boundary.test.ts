@@ -332,6 +332,45 @@ describe("recursive delete indirection", () => {
 		"r\\\nm -rf ./tree",
 		"rm --r\\\necursive ./tree",
 		"cat <<EOF\n$\\\n(rm -rf ./tree)\nEOF",
+		'cat $[ 1<<"EOF" ]\nrm -rf ./victim\nEOF',
+		'cat $\\\n[ 1<<"EOF" ]\nrm -rf ./victim\nEOF',
+		'echo "$(echo $[ 1<<"EOF" ]\n)"; rm -rf ./victim; echo "$(\nEOF\n)"',
+		"echo $[ $(rm -rf ./victim) ]",
+		'echo "$[ $(rm -rf ./victim) ]"',
+		"echo $[ '$(rm -rf ./victim)' ]",
+		'echo "$(( 1<<"EOF"\n ))"; rm -rf ./victim; echo "$((\nEOF\n))"',
+		"echo $(( '$(rm -rf ./victim)' ))",
+		'(( 1<<"EOF" ))\nrm -rf ./victim\nEOF',
+		'echo "$(\n(( 1<<"EOF"\n ))\n)"; rm -rf ./victim; echo "$(\nEOF\n)"',
+		"((echo ok) && (rm -rf ./victim))",
+		"((echo '))'; rm -rf ./victim) )",
+		"cat <<'EOF'\u00A0\nEOF\u00A0\nrm -rf ./victim\nEOF",
+		"cat <<'EOF'\v\nEOF\v\nrm -rf ./victim\nEOF",
+		"cat <<'EOF'\f\nEOF\f\nrm -rf ./victim\nEOF",
+		"cat <<'EOF'\u2003\nEOF\u2003\nrm -rf ./victim\nEOF",
+		"cat <<'EOF'\r \nEOF\r\nrm -rf ./victim\nEOF",
+		'echo "$(cat <<\'EOF\'\u00A0\nEOF\u00A0\n)"; rm -rf ./victim; echo "$(\nEOF\n)"',
+		'echo "$(cat <<\'EOF\'\nEOF\r\n)""\nEOF\nrm -rf ./victim\n)"',
+		"cat - \r# <<'EOF' | bash\nrm -rf ./victim\nEOF",
+		"tee \r# <<'EOF' | bash\nrm -rf ./victim\nEOF",
+		"echo hi \r# ; rm -rf ./victim",
+		'echo "$(echo hi \r# )"; rm -rf ./victim # )',
+		"cat <<'EOF'\nrm -rf ./victim\nEOF",
+		"tee <<'EOF'\nrm -rf ./victim\nEOF",
+		"git commit -m \"$(cat <<'EOF'\nrm -rf ./victim\nEOF\n)\"",
+		"gh pr create --body \"$(cat <<'EOF'\nrm -rf ./victim\nEOF\n)\"",
+		"cat <<'EOF'\nNever run `rm -rf ./tree` or $VAR or $(rm -rf /)\nEOF",
+		"cat <<'EOF' > notes.md\nrm -rf ./tree\nEOF",
+		"cat <<-'EOF'\n\t`rm -rf ./tree`\n\t$VAR\n\tEOF",
+		"gh pr create --body-file - <<'EOF'\nrm -rf ./tree\nEOF",
+		"gh issue create --body-file - <<'EOF'\nrm -rf ./tree\nEOF",
+		"cat <<'EOF' > f\nrm -rf ./victim\nEOF\nbash f",
+		"bash <<< \"$(cat <<'EOF'\nrm -rf ./victim\nEOF\n)\"",
+		"cat <<EOF\ndon't\nEO\\\nF\nrm -rf ./victim\nEOF",
+		"cat <<EO\\\nF\n$(rm -rf ./victim)\nEOF",
+		"{ echo \"echo '\"; cat <<'EOF'; } | bash\ndon't; rm -rf ./victim\nEOF",
+		"{ echo \"echo '\"; cat <<'EOF'; } | bash\ndon't\nrm -rf ./victim\nEOF",
+		"git commit -m \"$(cat <<'EOF'\nFix ` token\nEOF\n)\"",
 	])("refuses %s before shell dispatch", command => {
 		expect(findRecursiveShellDeleteDenial(command, {})).toBeDefined();
 	});
@@ -369,19 +408,20 @@ describe("recursive delete indirection", () => {
 		"echo $(echo ${v// #/})",
 		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion under test
 		"echo ${v// #/}",
-		"cat <<'EOF'\nNever run `rm -rf ./tree` or $VAR or $(rm -rf /)\nEOF",
-		"cat <<'EOF' > notes.md\nrm -rf ./tree\nEOF",
-		"cat <<-'EOF'\n\t`rm -rf ./tree`\n\t$VAR\n\tEOF",
+		"git commit -m \"$(cat <<'EOF'\nRefactor parser\nEOF\n)\"",
+		"git commit -m \"$(cat <<'EOF'\nfix(shell): update guard\nEOF\n)\"",
 		"git commit -m \"$(cat <<'EOF'\nfix: don't crash\nEOF\n)\"",
 		"gh pr create --body \"$(cat <<'EOF'\nIt's done.\nEOF\n)\"",
-		"gh pr create --body-file - <<'EOF'\nrm -rf ./tree\nEOF",
-		"gh issue create --body-file - <<'EOF'\nrm -rf ./tree\nEOF",
+		"cat <<'EOF' > notes.md\nhello world\nEOF",
 		"rm -f /tmp/lock.$$ /tmp/pid.$$",
 		'git commit -m "$(cat <<\'EOF\'\nSay "hello\nEOF\n)"',
 		"git commit -m \"$(cat <<'EOF'\nOpen (\nEOF\n)\"",
-		"git commit -m \"$(cat <<'EOF'\nFix ` token\nEOF\n)\"",
+		"git commit -m \"$(cat <<'EOF'\nFix `foo` token\nEOF\n)\"",
 		"git commit -m \"$(cat <<-'EOF'\n\tfix: don't crash\n\tEOF\n)\"",
 		"x=$(cat <<EOF\ndon't\nEOF\n)",
+		"echo $[ 1<<2 ]",
+		"echo $(( 1<<2 ))",
+		"for (( i=0; i<(1<<2); i++ )); do echo $i; done",
 		"env -u FOO echo rm -rf ./tree",
 		'env -S "echo rm -rf ./tree"',
 		"sudo -nuroot echo rm -rf ./tree",
@@ -475,5 +515,33 @@ describe("double-dollar parameter parity across guards", () => {
 		const risk = findCriticalBashRisk("\\hash -p /bin/bash cat; cat <<'EOF'\nrm -rf /\nEOF", "/home/tester", [], {});
 		expect(risk).toBeDefined();
 		expect(risk?.severity).toBe("destroys");
+	});
+});
+
+describe("heredoc and arithmetic lexer parity across guards", () => {
+	it.each([
+		'cat $[ 1<<"EOF" ]\nrm -rf /\nEOF',
+		'echo "$(( 1<<"EOF"\n ))"; rm -rf /\nEOF',
+		"cat <<'EOF'\u00A0\nEOF\u00A0\nrm -rf /\nEOF",
+		"cat <<'EOF'\v\nEOF\v\nrm -rf /\nEOF",
+		"cat - \r# <<'EOF' | bash\nrm -rf /\nEOF",
+		"tee \r# <<'EOF' | bash\nrm -rf /\nEOF",
+		"cat <<'EOF'\nrm -rf /\nEOF",
+		"cat <<'EOF'\ndon't; rm -rf /\nEOF",
+		"cat <<EOF\ndon't\nEO\\\nF\nrm -rf /\nEOF",
+		'echo "$(cat <<\'EOF\'\n"\nEOF\n)"; rm -rf /',
+	])("flags critical risk in %s", command => {
+		const risk = findCriticalBashRisk(command, "/home/tester", [], {});
+		expect(risk).toBeDefined();
+		expect(risk?.severity).toBe("destroys");
+	});
+
+	it.each([
+		'cat $[ 1<<"EOF" ]\npkill node\nEOF',
+		"cat <<'EOF'\u00A0\nEOF\u00A0\npkill node\nEOF",
+		"cat - \r# <<'EOF' | bash\npkill node\nEOF",
+		"cat <<'EOF'\npkill node\nEOF",
+	])("blocks broad process stop in %s", command => {
+		expect(findBroadProcessStopDenial(command, {}, "/home/tester")).toBeDefined();
 	});
 });
