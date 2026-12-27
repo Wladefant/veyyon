@@ -126,4 +126,71 @@ describe("BlobStore externalized text refs", () => {
 		expect(await resolveTextBlobRef(store, missing)).toBe(missing);
 		expect(resolveTextBlobRefSync(store, missing)).toBe(missing);
 	});
+
+	it("validates maxBytes and handles zero-byte bounds with accurate metadata", async () => {
+		using tempDir = TempDir.createSync("@veyyon-blob-store-maxbytes-");
+		const store = new BlobStore(tempDir.path());
+		const empty = store.putSync(Buffer.alloc(0));
+		const nonEmpty = store.putSync(Buffer.from("hello"));
+
+		for (const bad of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+			await expect(store.get(nonEmpty.hash, { maxBytes: bad })).rejects.toThrow(RangeError);
+		}
+
+		let emptyMeta: { totalBytes: number; truncated: boolean } | undefined;
+		const emptyBuf = await store.get(empty.hash, {
+			maxBytes: 0,
+			onMetadata: meta => {
+				emptyMeta = meta;
+			},
+		});
+		expect(emptyBuf?.byteLength).toBe(0);
+		expect(emptyMeta).toEqual({ totalBytes: 0, truncated: false });
+
+		let nonEmptyMeta: { totalBytes: number; truncated: boolean } | undefined;
+		const zeroBuf = await store.get(nonEmpty.hash, {
+			maxBytes: 0,
+			onMetadata: meta => {
+				nonEmptyMeta = meta;
+			},
+		});
+		expect(zeroBuf?.byteLength).toBe(0);
+		expect(nonEmptyMeta).toEqual({ totalBytes: 5, truncated: true });
+	});
+
+	it("trims incomplete 2-, 3-, and 4-byte UTF-8 tails at every partial maxBytes boundary", async () => {
+		using tempDir = TempDir.createSync("@veyyon-blob-store-utf8-");
+		const store = new BlobStore(tempDir.path());
+		const cases = [
+			{ text: "a\u00e9", partialCuts: [2], fullBytes: 3 }, // 2-byte UTF-8: é (C3 A9)
+			{ text: "a\u20ac", partialCuts: [2, 3], fullBytes: 4 }, // 3-byte UTF-8: € (E2 82 AC)
+			{ text: "a\ud83d\ude00", partialCuts: [2, 3, 4], fullBytes: 5 }, // 4-byte UTF-8: 😀 (F0 9F 98 80)
+		];
+
+		for (const { text, partialCuts, fullBytes } of cases) {
+			const stored = store.putSync(Buffer.from(text, "utf8"));
+			for (const maxBytes of partialCuts) {
+				let meta: { totalBytes: number; truncated: boolean } | undefined;
+				const buf = await store.get(stored.hash, {
+					maxBytes,
+					onMetadata: value => {
+						meta = value;
+					},
+				});
+				const decoded = buf?.toString("utf8");
+				expect(decoded).toBe("a");
+				expect(decoded).not.toContain("\ufffd");
+				expect(meta).toEqual({ totalBytes: fullBytes, truncated: true });
+			}
+			let fullMeta: { totalBytes: number; truncated: boolean } | undefined;
+			const fullBuf = await store.get(stored.hash, {
+				maxBytes: fullBytes,
+				onMetadata: value => {
+					fullMeta = value;
+				},
+			});
+			expect(fullBuf?.toString("utf8")).toBe(text);
+			expect(fullMeta).toEqual({ totalBytes: fullBytes, truncated: false });
+		}
+	});
 });

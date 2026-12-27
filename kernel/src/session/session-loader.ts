@@ -14,12 +14,15 @@ import {
 	blobsDirForSessionDir,
 	isBlobRef,
 	isTextBlobRef,
+	parseTextBlobRef,
+	type ResolvedTextBlob,
 	resolveImageData,
 	resolveImageDataSync,
 	resolveImageDataUrl,
 	resolveImageDataUrlSync,
-	resolveTextBlobRef,
 	resolveTextBlobRefSync,
+	resolveTextBlobRefWithMeta,
+	trimIncompleteUtf8Tail,
 } from "./blob-store";
 import { sanitizeRehydratedOpenAIResponsesAssistantMessage } from "./custom-message-payload";
 import type { OperatorNotices } from "./operator-notices";
@@ -978,11 +981,18 @@ interface LostPayloads {
  * container: an object plus a key, or an array plus an index. Nothing else in the
  * transcript is touched, which is what keeps the mutation-in-place contract.
  */
+export type TextBlobSiteMode = "budget" | "preview" | "skip";
+
+export type TextBlobSiteClassifier = (path: readonly (string | number)[], root: unknown) => TextBlobSiteMode;
+
+type TextBlobSite =
+	| { kind: "text"; owner: Record<string, unknown>; key: string; mode?: "budget" | "preview" }
+	| { kind: "text-item"; owner: unknown[]; index: number; mode?: "budget" | "preview" };
+
 type BlobSite =
 	| { kind: "image-data"; owner: { data: string } }
 	| { kind: "image-url"; owner: { image_url: string } }
-	| { kind: "text"; owner: Record<string, unknown>; key: string }
-	| { kind: "text-item"; owner: unknown[]; index: number };
+	| TextBlobSite;
 
 /**
  * Strings shorter than this are pooled per key, not by text. On a 372.7 MiB session of 107,918
@@ -1080,6 +1090,31 @@ function internShort(byKey: Map<string, Map<string, string> | null>, value: stri
 interface EntryScan {
 	sites: BlobSite[];
 	strings: StringPool;
+	skipImages: boolean;
+	skipText?: boolean;
+	classifyTextSite?: TextBlobSiteClassifier;
+	path?: (string | number)[];
+	root?: unknown;
+}
+
+function pushTextSite(
+	scan: EntryScan,
+	site:
+		| { kind: "text"; owner: Record<string, unknown>; key: string }
+		| { kind: "text-item"; owner: unknown[]; index: number },
+	segment: string | number,
+): void {
+	if (scan.skipText) return;
+	if (!scan.classifyTextSite) {
+		scan.sites.push(site);
+		return;
+	}
+	const currentPath = scan.path!;
+	currentPath.push(segment);
+	const mode = scan.classifyTextSite(currentPath, scan.root);
+	currentPath.pop();
+	if (mode === "skip") return;
+	scan.sites.push({ ...site, mode });
 }
 
 /**
@@ -1095,42 +1130,54 @@ interface EntryScan {
  */
 function scanEntryValue(value: unknown, scan: EntryScan, key?: string): void {
 	if (shouldResolveImagePayload(value, key)) {
-		scan.sites.push({ kind: "image-data", owner: value });
+		if (!scan.skipImages) scan.sites.push({ kind: "image-data", owner: value });
 		return;
 	}
 
 	if (Array.isArray(value)) {
+		const currentPath = scan.path;
 		for (let index = 0; index < value.length; index++) {
 			const item = value[index];
 			// A string child is recorded against the parent, because a resolver receives
 			// the string by value and cannot rewrite the slot it lives in.
 			if (typeof item === "string") {
-				if (isTextBlobRef(item)) scan.sites.push({ kind: "text-item", owner: value, index });
+				if (isTextBlobRef(item)) pushTextSite(scan, { kind: "text-item", owner: value, index }, index);
 				else {
 					const pooled = scan.strings.intern(item, key);
 					if (pooled !== undefined) value[index] = pooled;
 				}
-			} else if (typeof item === "object" && item !== null) scanEntryValue(item, scan, key);
+			} else if (typeof item === "object" && item !== null) {
+				if (currentPath) currentPath.push(index);
+				scanEntryValue(item, scan, key);
+				if (currentPath) currentPath.pop();
+			}
 		}
 		return;
 	}
 
 	if (typeof value !== "object" || value === null) return;
 
-	if (hasImageUrl(value) && isBlobRef(value.image_url)) scan.sites.push({ kind: "image-url", owner: value });
+	if (!scan.skipImages && hasImageUrl(value) && isBlobRef(value.image_url)) {
+		scan.sites.push({ kind: "image-url", owner: value });
+	}
 
 	const target = value as Record<string, unknown>;
+	const currentPath = scan.path;
 	for (const childKey of Object.keys(target)) {
 		const item = target[childKey];
 		// Externalized text (large tool results, text blocks) is a plain `blobtext:`
 		// string value at an arbitrary key; restore the full content in place.
 		if (typeof item === "string") {
-			if (isTextBlobRef(item)) scan.sites.push({ kind: "text", owner: target, key: childKey });
+			if (isTextBlobRef(item)) pushTextSite(scan, { kind: "text", owner: target, key: childKey }, childKey);
 			else {
 				const pooled = scan.strings.intern(item, childKey);
 				if (pooled !== undefined) target[childKey] = pooled;
 			}
-		} else if (typeof item === "object" && item !== null) scanEntryValue(item, scan, childKey);
+		} else if (typeof item === "object" && item !== null) {
+			if (currentPath) currentPath.push(childKey);
+			scanEntryValue(item, scan, childKey);
+			if (currentPath) currentPath.pop();
+		}
 	}
 }
 
@@ -1142,6 +1189,7 @@ function scanEntryValue(value: unknown, scan: EntryScan, key?: string): void {
  */
 function scanResidentValues(target: Record<string, unknown>, cold: readonly string[], scan: EntryScan): void {
 	let moved = 0;
+	const currentPath = scan.path;
 	for (const key of Object.keys(target)) {
 		if (key === cold[moved]) {
 			moved += 1;
@@ -1155,8 +1203,10 @@ function scanResidentValues(target: Record<string, unknown>, cold: readonly stri
 		}
 		if (typeof item !== "object" || item === null) continue;
 		const nested = coldFieldsOf(item);
+		if (currentPath) currentPath.push(key);
 		if (nested === undefined) scanEntryValue(item, scan, key);
 		else scanResidentValues(item as Record<string, unknown>, nested, scan);
+		if (currentPath) currentPath.pop();
 	}
 }
 
@@ -1226,28 +1276,46 @@ function settleBlobSite(
 interface BlobReads {
 	imageData: Map<string, Promise<string>>;
 	imageUrl: Map<string, Promise<string>>;
-	text: Map<string, Promise<string>>;
+	text: Map<string, Promise<ResolvedTextBlob>>;
 }
 
-function readBlobSite(
-	site: BlobSite,
+function validateByteBudget(name: string, value: number): number {
+	if (!Number.isSafeInteger(value) || value < 0) {
+		throw new RangeError(`${name} must be a non-negative safe integer, got ${value}`);
+	}
+	return value;
+}
+
+function readImageBlobSite(
+	site: Extract<BlobSite, { kind: "image-data" | "image-url" }>,
 	reference: string,
 	blobStore: BlobStore,
 	reads: BlobReads,
 	signal?: AbortSignal,
-	maxTextBytes?: number,
 ): Promise<string> {
-	const started =
-		site.kind === "image-data" ? reads.imageData : site.kind === "image-url" ? reads.imageUrl : reads.text;
+	const started = site.kind === "image-data" ? reads.imageData : reads.imageUrl;
 	let read = started.get(reference);
 	if (read === undefined) {
 		read =
 			site.kind === "image-data"
 				? resolveImageData(blobStore, reference, { signal })
-				: site.kind === "image-url"
-					? resolveImageDataUrl(blobStore, reference, { signal })
-					: resolveTextBlobRef(blobStore, reference, { signal, maxBytes: maxTextBytes });
+				: resolveImageDataUrl(blobStore, reference, { signal });
 		started.set(reference, read);
+	}
+	return read;
+}
+
+function readTextBlobSite(
+	reference: string,
+	blobStore: BlobStore,
+	reads: BlobReads,
+	signal?: AbortSignal,
+	maxTextBytes?: number,
+): Promise<ResolvedTextBlob> {
+	let read = reads.text.get(reference);
+	if (read === undefined) {
+		read = resolveTextBlobRefWithMeta(blobStore, reference, { signal, maxBytes: maxTextBytes });
+		reads.text.set(reference, read);
 	}
 	return read;
 }
@@ -1258,14 +1326,27 @@ async function resolveBlobSite(
 	lost: LostPayloads,
 	strings: StringPool,
 	reads: BlobReads,
-	signal?: AbortSignal,
-	maxTextBytes?: number,
+	options?: BlobResolutionOptions,
 ): Promise<void> {
 	const reference = siteReference(site);
 	if (reference === undefined) return;
-	const resolved = await readBlobSite(site, reference, blobStore, reads, signal, maxTextBytes);
+	const signal = options?.signal;
+	if (site.kind === "image-data" || site.kind === "image-url") {
+		const resolved = await readImageBlobSite(site, reference, blobStore, reads, signal);
+		signal?.throwIfAborted();
+		settleBlobSite(site, reference, resolved, lost, strings);
+		return;
+	}
+	const resolved = await readTextBlobSite(reference, blobStore, reads, signal, options?.maxTextBytes);
 	signal?.throwIfAborted();
-	settleBlobSite(site, reference, resolved, lost, strings);
+	if (resolved.truncated) {
+		options?.onTextTruncated?.({
+			reference,
+			readBytes: Buffer.byteLength(resolved.text, "utf8"),
+			totalBytes: resolved.totalBytes,
+		});
+	}
+	settleBlobSite(site, reference, resolved.text, lost, strings);
 }
 
 function resolveBlobSiteSync(site: BlobSite, blobStore: BlobStore, lost: LostPayloads, strings: StringPool): void {
@@ -1280,27 +1361,221 @@ function resolveBlobSiteSync(site: BlobSite, blobStore: BlobStore, lost: LostPay
 	settleBlobSite(site, reference, resolved, lost, strings);
 }
 
-async function resolveBlobSites(
-	scan: EntryScan,
+async function resolveSitesConcurrent(
+	sites: readonly BlobSite[],
 	blobStore: BlobStore,
 	lost: LostPayloads,
-	signal?: AbortSignal,
-	maxTextBytes?: number,
+	strings: StringPool,
+	reads: BlobReads,
+	options?: BlobResolutionOptions,
 ): Promise<void> {
-	const { sites, strings } = scan;
 	if (sites.length === 0) return;
-	const reads: BlobReads = { imageData: new Map(), imageUrl: new Map(), text: new Map() };
 	let next = 0;
 	const workers = Math.min(BLOB_READ_CONCURRENCY, sites.length);
 	await Promise.all(
 		Array.from({ length: workers }, async () => {
 			for (let index = next++; index < sites.length; index = next++) {
-				signal?.throwIfAborted();
+				options?.signal?.throwIfAborted();
 				const site = sites[index];
-				if (site) await resolveBlobSite(site, blobStore, lost, strings, reads, signal, maxTextBytes);
+				if (site) await resolveBlobSite(site, blobStore, lost, strings, reads, options);
 			}
 		}),
 	);
+}
+
+const DEFAULT_PREVIEW_TEXT_BYTES = 4096;
+
+async function resolveTextSitesWithTotalBudget(
+	textSites: readonly BlobSite[],
+	blobStore: BlobStore,
+	lost: LostPayloads,
+	strings: StringPool,
+	maxTotalTextBytes: number,
+	options: BlobResolutionOptions | undefined,
+	cachedText: Map<string, ResolvedTextBlob>,
+): Promise<void> {
+	const signal = options?.signal;
+	const maxTextBytes = options?.maxTextBytes;
+	const onTextTruncated = options?.onTextTruncated;
+	let remaining = maxTotalTextBytes;
+	for (const site of textSites) {
+		signal?.throwIfAborted();
+		const reference = siteReference(site);
+		if (reference === undefined) continue;
+		const siteCap = maxTextBytes !== undefined ? Math.min(maxTextBytes, remaining) : remaining;
+		const cached = cachedText.get(reference);
+		if (cached !== undefined) {
+			if (cached.text === reference) {
+				settleBlobSite(site, reference, reference, lost, strings);
+				continue;
+			}
+			const cachedBytes = Buffer.byteLength(cached.text, "utf8");
+			if (cachedBytes <= siteCap) {
+				remaining = Math.max(0, remaining - cachedBytes);
+				if (cached.truncated) {
+					onTextTruncated?.({ reference, readBytes: cachedBytes, totalBytes: cached.totalBytes });
+				}
+				settleBlobSite(site, reference, cached.text, lost, strings);
+			} else {
+				const sliced =
+					siteCap === 0
+						? ""
+						: trimIncompleteUtf8Tail(Buffer.from(cached.text, "utf8").subarray(0, siteCap)).toString("utf8");
+				const readBytes = Buffer.byteLength(sliced, "utf8");
+				remaining = Math.max(0, remaining - readBytes);
+				onTextTruncated?.({ reference, readBytes, totalBytes: cached.totalBytes ?? cachedBytes });
+				settleBlobSite(site, reference, sliced, lost, strings);
+			}
+			continue;
+		}
+		if (siteCap === 0) {
+			// Only omit well-formed blobtext refs; malformed refs stay untouched for confinement.
+			if (parseTextBlobRef(reference) !== null) {
+				onTextTruncated?.({ reference, readBytes: 0 });
+				settleBlobSite(site, reference, "", lost, strings);
+			} else {
+				settleBlobSite(site, reference, reference, lost, strings);
+			}
+			continue;
+		}
+		const resolved = await resolveTextBlobRefWithMeta(blobStore, reference, { signal, maxBytes: siteCap });
+		signal?.throwIfAborted();
+		cachedText.set(reference, resolved);
+		if (resolved.text === reference) {
+			settleBlobSite(site, reference, reference, lost, strings);
+			continue;
+		}
+		const readBytes = Buffer.byteLength(resolved.text, "utf8");
+		remaining = Math.max(0, remaining - readBytes);
+		if (resolved.truncated) {
+			onTextTruncated?.({ reference, readBytes, totalBytes: resolved.totalBytes });
+		}
+		settleBlobSite(site, reference, resolved.text, lost, strings);
+	}
+}
+
+async function resolvePreviewTextSites(
+	previewSites: readonly BlobSite[],
+	blobStore: BlobStore,
+	lost: LostPayloads,
+	strings: StringPool,
+	options: BlobResolutionOptions | undefined,
+	budgetCache: ReadonlyMap<string, ResolvedTextBlob>,
+	concurrentBudgetReads: ReadonlyMap<string, Promise<ResolvedTextBlob>>,
+): Promise<void> {
+	if (previewSites.length === 0) return;
+	const signal = options?.signal;
+	const perSiteCap = options?.maxPreviewTextBytes ?? DEFAULT_PREVIEW_TEXT_BYTES;
+	let remaining = options?.maxTotalPreviewTextBytes;
+	const previewCache = new Map<string, ResolvedTextBlob>();
+	for (const site of previewSites) {
+		signal?.throwIfAborted();
+		const reference = siteReference(site);
+		if (reference === undefined) continue;
+		const siteCap = remaining !== undefined ? Math.min(perSiteCap, remaining) : perSiteCap;
+		let cached = budgetCache.get(reference);
+		if (cached === undefined) {
+			const concurrentRead = concurrentBudgetReads.get(reference);
+			if (concurrentRead !== undefined) {
+				cached = await concurrentRead;
+				signal?.throwIfAborted();
+			}
+		}
+		if (cached !== undefined && cached.text !== reference) {
+			const cachedBytes = Buffer.byteLength(cached.text, "utf8");
+			if (cached.truncated && cachedBytes < siteCap) {
+				cached = undefined;
+			}
+		}
+		if (cached === undefined) {
+			cached = previewCache.get(reference);
+		}
+		if (cached !== undefined) {
+			if (cached.text === reference) {
+				settleBlobSite(site, reference, reference, lost, strings);
+				continue;
+			}
+			const cachedBytes = Buffer.byteLength(cached.text, "utf8");
+			if (cachedBytes <= siteCap) {
+				if (remaining !== undefined) remaining = Math.max(0, remaining - cachedBytes);
+				settleBlobSite(site, reference, cached.text, lost, strings);
+			} else {
+				const sliced =
+					siteCap === 0
+						? ""
+						: trimIncompleteUtf8Tail(Buffer.from(cached.text, "utf8").subarray(0, siteCap)).toString("utf8");
+				const readBytes = Buffer.byteLength(sliced, "utf8");
+				if (remaining !== undefined) remaining = Math.max(0, remaining - readBytes);
+				settleBlobSite(site, reference, sliced, lost, strings);
+			}
+			continue;
+		}
+		if (siteCap === 0) {
+			// Only omit well-formed blobtext refs; malformed refs stay untouched for confinement.
+			if (parseTextBlobRef(reference) !== null) {
+				settleBlobSite(site, reference, "", lost, strings);
+			} else {
+				settleBlobSite(site, reference, reference, lost, strings);
+			}
+			continue;
+		}
+		const resolved = await resolveTextBlobRefWithMeta(blobStore, reference, { signal, maxBytes: siteCap });
+		signal?.throwIfAborted();
+		previewCache.set(reference, resolved);
+		if (resolved.text === reference) {
+			settleBlobSite(site, reference, reference, lost, strings);
+			continue;
+		}
+		const readBytes = Buffer.byteLength(resolved.text, "utf8");
+		if (remaining !== undefined) remaining = Math.max(0, remaining - readBytes);
+		settleBlobSite(site, reference, resolved.text, lost, strings);
+	}
+}
+
+async function resolveBlobSites(
+	scan: EntryScan,
+	blobStore: BlobStore,
+	lost: LostPayloads,
+	options?: BlobResolutionOptions,
+): Promise<void> {
+	const { sites, strings } = scan;
+	if (sites.length === 0) return;
+	const reads: BlobReads = { imageData: new Map(), imageUrl: new Map(), text: new Map() };
+	const hasPreviewSites = sites.some(
+		site => (site.kind === "text" || site.kind === "text-item") && site.mode === "preview",
+	);
+	if (options?.maxTotalTextBytes === undefined && !hasPreviewSites) {
+		await resolveSitesConcurrent(sites, blobStore, lost, strings, reads, options);
+		return;
+	}
+	const imageSites: BlobSite[] = [];
+	const budgetTextSites: BlobSite[] = [];
+	const previewTextSites: BlobSite[] = [];
+	for (const site of sites) {
+		if (site.kind === "image-data" || site.kind === "image-url") {
+			imageSites.push(site);
+		} else if (site.mode === "preview") {
+			previewTextSites.push(site);
+		} else {
+			budgetTextSites.push(site);
+		}
+	}
+	await resolveSitesConcurrent(imageSites, blobStore, lost, strings, reads, options);
+	const budgetCache = new Map<string, ResolvedTextBlob>();
+	if (options?.maxTotalTextBytes !== undefined) {
+		await resolveTextSitesWithTotalBudget(
+			budgetTextSites,
+			blobStore,
+			lost,
+			strings,
+			options.maxTotalTextBytes,
+			options,
+			budgetCache,
+		);
+	} else {
+		await resolveSitesConcurrent(budgetTextSites, blobStore, lost, strings, reads, options);
+	}
+	await resolvePreviewTextSites(previewTextSites, blobStore, lost, strings, options, budgetCache, reads.text);
 }
 
 /**
@@ -1324,6 +1599,12 @@ function emitLostPayloadNotice(options: BlobResolutionOptions, lost: number): vo
 	);
 }
 
+export interface TextBlobTruncation {
+	reference: string;
+	readBytes: number;
+	totalBytes?: number;
+}
+
 /** Where a load reports a payload the blob store could not answer. */
 export interface BlobResolutionOptions {
 	source?: string;
@@ -1332,6 +1613,98 @@ export interface BlobResolutionOptions {
 	signal?: AbortSignal;
 	/** Optional upper bound on bytes read per externalized text blob. */
 	maxTextBytes?: number;
+	/**
+	 * Optional cumulative upper bound on UTF-8 bytes restored across all `"budget"` externalized text
+	 * blobs in this call. When set, budget text sites resolve sequentially in traversal order against
+	 * the shared budget so aggregate memory and I/O stay bounded.
+	 */
+	maxTotalTextBytes?: number;
+	/**
+	 * Optional classifier assigning each externalized text blob site to `"budget"` (uses the main
+	 * budget and reports truncation), `"preview"` (uses the separate preview cap without reporting
+	 * truncation), or `"skip"` (leaves the reference untouched without disk I/O).
+	 */
+	classifyTextSite?: TextBlobSiteClassifier;
+	/** Optional upper bound on UTF-8 bytes read per `"preview"` externalized text blob. */
+	maxPreviewTextBytes?: number;
+	/** Optional cumulative upper bound on UTF-8 bytes restored across all `"preview"` text blobs. */
+	maxTotalPreviewTextBytes?: number;
+	/** Skip restoring externalized image payloads (`image-data` and `image-url`). */
+	skipImages?: boolean;
+	/** Notified whenever a `"budget"` externalized text blob is clipped or omitted due to a byte budget. */
+	onTextTruncated?: (info: TextBlobTruncation) => void;
+}
+
+interface InternalBlobResolutionOptions extends BlobResolutionOptions {
+	/** Internal: resolve only image blobs without scanning or mutating text blob sites. */
+	skipText?: boolean;
+}
+
+function validateResolutionBudgets(options?: BlobResolutionOptions): void {
+	if (options?.maxTextBytes !== undefined) validateByteBudget("maxTextBytes", options.maxTextBytes);
+	if (options?.maxTotalTextBytes !== undefined) validateByteBudget("maxTotalTextBytes", options.maxTotalTextBytes);
+	if (options?.maxPreviewTextBytes !== undefined) {
+		validateByteBudget("maxPreviewTextBytes", options.maxPreviewTextBytes);
+	}
+	if (options?.maxTotalPreviewTextBytes !== undefined) {
+		validateByteBudget("maxTotalPreviewTextBytes", options.maxTotalPreviewTextBytes);
+	}
+}
+
+async function resolveBlobRefsInternal(
+	entries: FileEntry[],
+	blobStore: BlobStore,
+	options?: InternalBlobResolutionOptions,
+): Promise<number> {
+	validateResolutionBudgets(options);
+	const lost: LostPayloads = { count: 0 };
+	const classifyTextSite = options?.classifyTextSite;
+	const scan: EntryScan = {
+		sites: [],
+		strings: new StringPool(true),
+		skipImages: options?.skipImages === true,
+		skipText: options?.skipText === true,
+		classifyTextSite,
+		path: classifyTextSite ? [] : undefined,
+	};
+	const slice = new TimeSlice();
+	let hasCold = false;
+	options?.signal?.throwIfAborted();
+	try {
+		for (const entry of entries) {
+			options?.signal?.throwIfAborted();
+			if (slice.due) await slice.yield();
+			options?.signal?.throwIfAborted();
+			if (entry.type === "session") continue;
+			if (scan.path) {
+				scan.path.length = 0;
+				scan.root = entry;
+			}
+			const cold = coldFieldsOf(entry);
+			if (cold === undefined) {
+				scanEntryValue(entry, scan);
+			} else {
+				hasCold = true;
+				scanResidentValues(entry as unknown as Record<string, unknown>, cold, scan);
+			}
+		}
+		await resolveBlobSites(scan, blobStore, lost, options);
+	} finally {
+		// Each site holds the object its payload restores into, so a scan the engine keeps reachable
+		// past the load would hold every restored text of a session the caller has released.
+		scan.sites.length = 0;
+		scan.strings.clear();
+		scan.root = undefined;
+	}
+	options?.signal?.throwIfAborted();
+	if (!options?.skipText) {
+		restoreToolResultEntries(hasCold ? entries.filter(entry => coldFieldsOf(entry) === undefined) : entries);
+	}
+	if (lost.count > 0) {
+		logger.warn("Session payloads missing from the blob store", { source: options?.source, lost: lost.count });
+		if (options) emitLostPayloadNotice(options, lost.count);
+	}
+	return lost.count;
 }
 
 /**
@@ -1356,39 +1729,7 @@ export async function resolveBlobRefsInEntries(
 	blobStore: BlobStore,
 	options?: BlobResolutionOptions,
 ): Promise<number> {
-	const lost: LostPayloads = { count: 0 };
-	const scan: EntryScan = { sites: [], strings: new StringPool(true) };
-	const slice = new TimeSlice();
-	let hasCold = false;
-	options?.signal?.throwIfAborted();
-	try {
-		for (const entry of entries) {
-			options?.signal?.throwIfAborted();
-			if (slice.due) await slice.yield();
-			options?.signal?.throwIfAborted();
-			if (entry.type === "session") continue;
-			const cold = coldFieldsOf(entry);
-			if (cold === undefined) {
-				scanEntryValue(entry, scan);
-			} else {
-				hasCold = true;
-				scanResidentValues(entry as unknown as Record<string, unknown>, cold, scan);
-			}
-		}
-		await resolveBlobSites(scan, blobStore, lost, options?.signal, options?.maxTextBytes);
-	} finally {
-		// Each site holds the object its payload restores into, so a scan the engine keeps reachable
-		// past the load would hold every restored text of a session the caller has released.
-		scan.sites.length = 0;
-		scan.strings.clear();
-	}
-	options?.signal?.throwIfAborted();
-	restoreToolResultEntries(hasCold ? entries.filter(entry => coldFieldsOf(entry) === undefined) : entries);
-	if (lost.count > 0) {
-		logger.warn("Session payloads missing from the blob store", { source: options?.source, lost: lost.count });
-		if (options) emitLostPayloadNotice(options, lost.count);
-	}
-	return lost.count;
+	return resolveBlobRefsInternal(entries, blobStore, options);
 }
 
 /**
@@ -1399,7 +1740,7 @@ export async function resolveBlobRefsInEntries(
  */
 export function restoreEntryPayloadsSync(entry: FileEntry, blobStore: BlobStore): number {
 	const lost: LostPayloads = { count: 0 };
-	const scan: EntryScan = { sites: [], strings: new StringPool(false) };
+	const scan: EntryScan = { sites: [], strings: new StringPool(false), skipImages: false };
 	scanEntryValue(entry, scan);
 	for (const site of scan.sites) resolveBlobSiteSync(site, blobStore, lost, scan.strings);
 	restoreToolResultEntries([entry]);
@@ -1420,10 +1761,98 @@ export function restoreColdLine(line: string, blobs: BlobStore): SessionEntry {
 	return entry;
 }
 
+export interface PrepareHistoryMessageOptions {
+	/** Optional upper bound on bytes read per externalized text blob. */
+	maxTextBytes?: number;
+	/** Optional cumulative upper bound on UTF-8 bytes restored across `"budget"` text blobs in this message. */
+	maxTotalTextBytes?: number;
+	/** Optional classifier separating `"budget"`, `"preview"`, and `"skip"` text sites on this message. */
+	classifyTextSite?: TextBlobSiteClassifier;
+	/** Optional upper bound on UTF-8 bytes read per `"preview"` text blob site. */
+	maxPreviewTextBytes?: number;
+	/** Optional cumulative upper bound on UTF-8 bytes restored across `"preview"` text blob sites. */
+	maxTotalPreviewTextBytes?: number;
+	/** Skip restoring externalized image payloads. */
+	skipImages?: boolean;
+}
+
+export interface PrepareHistoryMessageResult {
+	/** True when any `"budget"` externalized text blob in this message was clipped or omitted by a byte cap. */
+	truncated: boolean;
+}
+
 export type ReadOnlySessionHistory = {
 	messages: AgentMessage[];
-	prepareMessage: (message: AgentMessage, opts?: { maxTextBytes?: number }) => Promise<void>;
+	prepareMessage: (message: AgentMessage, opts?: PrepareHistoryMessageOptions) => Promise<PrepareHistoryMessageResult>;
 };
+
+interface SavedTextBlobSite {
+	site: TextBlobSite;
+	reference: string;
+}
+
+interface NormalizedPrepareTextOptions {
+	maxTextBytes: number | undefined;
+	maxTotalTextBytes: number | undefined;
+	classifyTextSite: TextBlobSiteClassifier | undefined;
+	maxPreviewTextBytes: number | undefined;
+	maxTotalPreviewTextBytes: number | undefined;
+}
+
+interface PreparedMessageState {
+	originalTextSites: SavedTextBlobSite[] | undefined;
+	imagesRestored: boolean;
+	fullTextRestored: boolean;
+	lastTextOptions: NormalizedPrepareTextOptions | undefined;
+	lastResult: PrepareHistoryMessageResult;
+}
+
+function collectOriginalTextSites(value: unknown, out: SavedTextBlobSite[], seen: Set<object>, key?: string): void {
+	if (typeof value !== "object" || value === null) return;
+	if (shouldResolveImagePayload(value, key)) return;
+	if (seen.has(value)) return;
+	seen.add(value);
+	if (Array.isArray(value)) {
+		for (let index = 0; index < value.length; index++) {
+			const item = value[index];
+			if (typeof item === "string") {
+				if (isTextBlobRef(item)) out.push({ site: { kind: "text-item", owner: value, index }, reference: item });
+			} else if (typeof item === "object" && item !== null) {
+				collectOriginalTextSites(item, out, seen, key);
+			}
+		}
+		return;
+	}
+	const target = value as Record<string, unknown>;
+	for (const childKey of Object.keys(target)) {
+		const item = target[childKey];
+		if (typeof item === "string") {
+			if (isTextBlobRef(item)) out.push({ site: { kind: "text", owner: target, key: childKey }, reference: item });
+		} else if (typeof item === "object" && item !== null) {
+			collectOriginalTextSites(item, out, seen, childKey);
+		}
+	}
+}
+
+function readTextBlobSiteSlot(site: TextBlobSite): unknown {
+	return site.kind === "text" ? site.owner[site.key] : site.owner[site.index];
+}
+
+function writeTextBlobSiteSlot(site: TextBlobSite, value: unknown): void {
+	if (site.kind === "text") site.owner[site.key] = value;
+	else site.owner[site.index] = value;
+}
+
+function samePrepareTextOptions(a: NormalizedPrepareTextOptions | undefined, b: NormalizedPrepareTextOptions): boolean {
+	return (
+		a !== undefined &&
+		a.maxTextBytes === b.maxTextBytes &&
+		a.maxTotalTextBytes === b.maxTotalTextBytes &&
+		a.classifyTextSite === b.classifyTextSite &&
+		a.maxPreviewTextBytes === b.maxPreviewTextBytes &&
+		a.maxTotalPreviewTextBytes === b.maxTotalPreviewTextBytes
+	);
+}
 
 /**
  * Read-only message view of a session file: load entries, migrate to the
@@ -1434,32 +1863,150 @@ export type ReadOnlySessionHistory = {
 export async function loadSessionHistoryReadOnly(
 	filePath: string,
 	signal?: AbortSignal,
-	options: { deferPayloads?: boolean } = {},
+	options: { deferPayloads?: boolean; stream?: boolean; skipImages?: boolean } = {},
 ): Promise<ReadOnlySessionHistory> {
 	signal?.throwIfAborted();
-	const entries = await loadEntriesFromFile(filePath, undefined, { signal, stream: options.deferPayloads });
+	const entries = await loadEntriesFromFile(filePath, undefined, {
+		signal,
+		stream: options.stream ?? options.deferPayloads,
+	});
 	signal?.throwIfAborted();
 	const blobs = new BlobStore(blobsDirForSessionDir(path.dirname(filePath)));
-	if (!options.deferPayloads) await resolveBlobRefsInEntries(entries, blobs, { signal });
+	if (!options.deferPayloads) {
+		await resolveBlobRefsInEntries(entries, blobs, { signal, skipImages: options.skipImages });
+	}
 	signal?.throwIfAborted();
 	await migrateToCurrentVersion(entries);
 	signal?.throwIfAborted();
 	const sessionEntries = entries.filter((e): e is SessionEntry => e.type !== "session");
 	const context = buildSessionContext(sessionEntries);
-	const prepared = new WeakSet<AgentMessage>(options.deferPayloads ? [] : context.messages);
-	const prepareMessage = async (message: AgentMessage, prepareOpts?: { maxTextBytes?: number }): Promise<void> => {
-		signal?.throwIfAborted();
-		if (prepared.has(message)) return;
-		// Restoration reads only the payload, not event identity. This transient
-		// message view is never persisted and also covers generated summary messages.
-		await resolveBlobRefsInEntries(
-			[{ type: "message", id: "history-view", parentId: null, timestamp: "", message }],
-			blobs,
-			{ signal, maxTextBytes: prepareOpts?.maxTextBytes },
-		);
-		if (prepareOpts?.maxTextBytes === undefined) {
-			prepared.add(message);
+	const prepared = new WeakMap<AgentMessage, PreparedMessageState>();
+	if (!options.deferPayloads) {
+		const imagesRestored = options.skipImages !== true;
+		for (const message of context.messages) {
+			prepared.set(message, {
+				originalTextSites: undefined,
+				imagesRestored,
+				fullTextRestored: true,
+				lastTextOptions: undefined,
+				lastResult: { truncated: false },
+			});
 		}
+	}
+	const prepareMessage = async (
+		message: AgentMessage,
+		prepareOpts?: PrepareHistoryMessageOptions,
+	): Promise<PrepareHistoryMessageResult> => {
+		signal?.throwIfAborted();
+		validateResolutionBudgets(prepareOpts);
+		const effectiveSkipImages = (prepareOpts?.skipImages ?? options.skipImages) === true;
+		const textOptions: NormalizedPrepareTextOptions = {
+			maxTextBytes: prepareOpts?.maxTextBytes,
+			maxTotalTextBytes: prepareOpts?.maxTotalTextBytes,
+			classifyTextSite: prepareOpts?.classifyTextSite,
+			maxPreviewTextBytes: prepareOpts?.maxPreviewTextBytes,
+			maxTotalPreviewTextBytes: prepareOpts?.maxTotalPreviewTextBytes,
+		};
+		const isUnboundedText =
+			textOptions.maxTextBytes === undefined &&
+			textOptions.maxTotalTextBytes === undefined &&
+			textOptions.classifyTextSite === undefined;
+
+		const prior = prepared.get(message);
+		if (prior) {
+			const needImages = !effectiveSkipImages && !prior.imagesRestored;
+			const canReResolveText = prior.originalTextSites !== undefined;
+			const textAlreadyMatches =
+				(prior.fullTextRestored && isUnboundedText) || samePrepareTextOptions(prior.lastTextOptions, textOptions);
+			const needText = canReResolveText && !textAlreadyMatches;
+			if (!needImages && !needText) return prior.lastResult;
+			if (!needText) {
+				await resolveBlobRefsInternal(
+					[{ type: "message", id: "history-view", parentId: null, timestamp: "", message }],
+					blobs,
+					{ signal, skipImages: false, skipText: true },
+				);
+				prior.imagesRestored = true;
+				return prior.lastResult;
+			}
+			const savedSites = prior.originalTextSites!;
+			const previousValues = savedSites.map(({ site }) => readTextBlobSiteSlot(site));
+			for (const { site, reference } of savedSites) writeTextBlobSiteSlot(site, reference);
+			let truncated = false;
+			const callerClassify = textOptions.classifyTextSite;
+			const entryClassify: TextBlobSiteClassifier | undefined = callerClassify
+				? entryPath => (entryPath[0] === "message" ? callerClassify(entryPath.slice(1), message) : "budget")
+				: undefined;
+			try {
+				await resolveBlobRefsInternal(
+					[{ type: "message", id: "history-view", parentId: null, timestamp: "", message }],
+					blobs,
+					{
+						signal,
+						maxTextBytes: textOptions.maxTextBytes,
+						maxTotalTextBytes: textOptions.maxTotalTextBytes,
+						classifyTextSite: entryClassify,
+						maxPreviewTextBytes: textOptions.maxPreviewTextBytes,
+						maxTotalPreviewTextBytes: textOptions.maxTotalPreviewTextBytes,
+						skipImages: effectiveSkipImages || prior.imagesRestored,
+						onTextTruncated: () => {
+							truncated = true;
+						},
+					},
+				);
+			} catch (err) {
+				for (let index = 0; index < savedSites.length; index++) {
+					writeTextBlobSiteSlot(savedSites[index]!.site, previousValues[index]);
+				}
+				throw err;
+			}
+			const result: PrepareHistoryMessageResult = { truncated };
+			prior.imagesRestored = prior.imagesRestored || !effectiveSkipImages;
+			prior.fullTextRestored = isUnboundedText;
+			prior.lastTextOptions = textOptions;
+			prior.lastResult = result;
+			return result;
+		}
+
+		const originalTextSites: SavedTextBlobSite[] = [];
+		collectOriginalTextSites(message, originalTextSites, new Set());
+		let truncated = false;
+		const callerClassify = textOptions.classifyTextSite;
+		const entryClassify: TextBlobSiteClassifier | undefined = callerClassify
+			? entryPath => (entryPath[0] === "message" ? callerClassify(entryPath.slice(1), message) : "budget")
+			: undefined;
+		try {
+			// Restoration reads only the payload, not event identity. This transient
+			// message view is never persisted and also covers generated summary messages.
+			await resolveBlobRefsInternal(
+				[{ type: "message", id: "history-view", parentId: null, timestamp: "", message }],
+				blobs,
+				{
+					signal,
+					maxTextBytes: textOptions.maxTextBytes,
+					maxTotalTextBytes: textOptions.maxTotalTextBytes,
+					classifyTextSite: entryClassify,
+					maxPreviewTextBytes: textOptions.maxPreviewTextBytes,
+					maxTotalPreviewTextBytes: textOptions.maxTotalPreviewTextBytes,
+					skipImages: effectiveSkipImages,
+					onTextTruncated: () => {
+						truncated = true;
+					},
+				},
+			);
+		} catch (err) {
+			for (const { site, reference } of originalTextSites) writeTextBlobSiteSlot(site, reference);
+			throw err;
+		}
+		const result: PrepareHistoryMessageResult = { truncated };
+		prepared.set(message, {
+			originalTextSites,
+			imagesRestored: !effectiveSkipImages,
+			fullTextRestored: isUnboundedText,
+			lastTextOptions: textOptions,
+			lastResult: result,
+		});
+		return result;
 	};
 	signal?.throwIfAborted();
 	return { messages: context.messages, prepareMessage };
