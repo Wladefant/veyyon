@@ -2,33 +2,12 @@ import * as path from "node:path";
 import { getGlobalConfigRootDir } from "@veyyon/utils/config-root";
 import { getAgentDir, getProfileRootDir } from "@veyyon/utils/dirs";
 import { readCatalog } from "../shared-knowledge/catalog";
-import {
-	applyKnowledgeCatalog,
-	diffKnowledgeCatalog,
-	exportKnowledgeCatalog,
-} from "../shared-knowledge/syncer";
-import type {
-	KnowledgeCategory,
-} from "../shared-knowledge/types";
+import { applyKnowledgeCatalog, diffKnowledgeCatalog, exportKnowledgeCatalog } from "../shared-knowledge/syncer";
+import type { KnowledgeCategory } from "../shared-knowledge/types";
 
-export type KnowledgeAction =
-	| "export"
-	| "import"
-	| "apply"
-	| "pull"
-	| "diff"
-	| "status"
-	| "verify";
+export type KnowledgeAction = "export" | "import" | "apply" | "pull" | "diff" | "status" | "verify";
 
-export const KNOWLEDGE_ACTIONS: KnowledgeAction[] = [
-	"export",
-	"import",
-	"apply",
-	"pull",
-	"diff",
-	"status",
-	"verify",
-];
+export const KNOWLEDGE_ACTIONS: KnowledgeAction[] = ["export", "import", "apply", "pull", "diff", "status", "verify"];
 
 export interface KnowledgeCliArgs {
 	action: KnowledgeAction;
@@ -51,9 +30,7 @@ function resolveRoots(profile?: string): {
 	workflowsDir: string;
 } {
 	const globalDir = getGlobalConfigRootDir();
-	const agentDir = profile
-		? path.join(getProfileRootDir(profile), "agent")
-		: getAgentDir();
+	const agentDir = profile ? path.join(getProfileRootDir(profile), "agent") : getAgentDir();
 	const workflowsDir = path.join(globalDir, "workflows");
 
 	return { agentDir, globalDir, workflowsDir };
@@ -86,7 +63,8 @@ export async function runKnowledgeCliCommand(args: KnowledgeCliArgs): Promise<vo
 			} else {
 				console.log(`Exported ${result.exportedCount} reviewed knowledge items to ${outDir}`);
 				console.log(`Manifest created: ${path.join(outDir, "manifest.json")}`);
-				if (result.skippedPaths.length) console.log(`Skipped unreviewed paths:\n  - ${result.skippedPaths.join("\n  - ")}`);
+				if (result.skippedPaths.length)
+					console.log(`Skipped unreviewed paths:\n  - ${result.skippedPaths.join("\n  - ")}`);
 			}
 			break;
 		}
@@ -113,6 +91,9 @@ export async function runKnowledgeCliCommand(args: KnowledgeCliArgs): Promise<vo
 
 			if (args.json) {
 				console.log(JSON.stringify(result, null, 2));
+				if (!result.success) {
+					process.exitCode = 1;
+				}
 			} else if (result.success) {
 				console.log(`Successfully applied ${result.appliedCount} knowledge items from ${catalogDir}`);
 				if (result.writtenFiles.length > 0) {
@@ -149,6 +130,9 @@ export async function runKnowledgeCliCommand(args: KnowledgeCliArgs): Promise<vo
 
 			if (args.json) {
 				console.log(JSON.stringify(comparison, null, 2));
+				if (comparison.conflicts.length > 0) {
+					process.exitCode = 1;
+				}
 			} else {
 				console.log(`Comparison against catalog: ${catalogDir}`);
 				console.log(`  Can apply cleanly: ${comparison.canApply}`);

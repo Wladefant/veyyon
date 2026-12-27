@@ -2,10 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { withFileLock } from "@veyyon/utils/file-lock";
 import { loadYaml, syncYamlTextToSettings } from "@veyyon/utils/yaml-sync";
-import { assertSafePath, commitTransaction, recoverTransaction, type FileChange } from "./safe-fs";
-import {
-	validateSecurityAllowlist,
-} from "./allowlist";
+import { validateSecurityAllowlist } from "./allowlist";
 import {
 	buildManifest,
 	collectLocalKnowledge,
@@ -19,8 +16,11 @@ import { compareCatalogToTarget, type TargetPathResolver } from "./comparator";
 import {
 	applyHindsightReference,
 	extractHindsightReference,
+	hasHindsightReferenceFields,
 	isHindsightReferenceConfig,
+	resolveConfiguredMemoryBackend,
 } from "./hindsight-reference";
+import { assertSafePath, commitTransaction, type FileChange, recoverTransaction } from "./safe-fs";
 import {
 	type ApplyOptions,
 	type ApplyResult,
@@ -30,10 +30,40 @@ import {
 	KNOWLEDGE_CATEGORIES,
 	KNOWLEDGE_SCHEMA_VERSION,
 	type KnowledgeBaseline,
+	type KnowledgeCategory,
 	type KnowledgeManifest,
 } from "./types";
 
 const BASELINE_FILENAME = ".knowledge-baseline.json";
+
+/**
+ * Apply `updated` onto `raw` YAML while keeping comments that sat inside empty (`null`)
+ * `memory:` or `hindsight:` blocks before those blocks gained nested keys.
+ */
+function syncConfigYamlPreservingNullBlockComments(raw: string, updated: Record<string, unknown>): string {
+	const synced = syncYamlTextToSettings(raw, updated);
+	if (raw.trim() === "") return synced;
+	const yaml = loadYaml();
+	const beforeDoc = yaml.parseDocument(raw, { uniqueKeys: true });
+	const afterDoc = yaml.parseDocument(synced);
+	let modified = false;
+	for (const section of ["memory", "hindsight"] as const) {
+		const prevNode = beforeDoc.getIn([section], true);
+		if (!yaml.isScalar(prevNode) || prevNode.value !== null) continue;
+		const carried = [prevNode.commentBefore, prevNode.comment]
+			.filter((comment): comment is string => typeof comment === "string" && comment.length > 0)
+			.join("\n");
+		if (!carried) continue;
+		const nextNode = afterDoc.getIn([section], true);
+		if (!yaml.isMap(nextNode) || nextNode.items.length === 0) continue;
+		const firstKey = nextNode.items[0]?.key;
+		if (yaml.isNode(firstKey)) {
+			firstKey.commentBefore = firstKey.commentBefore ? `${carried}\n${firstKey.commentBefore}` : carried;
+			modified = true;
+		}
+	}
+	return modified ? afterDoc.toString() : synced;
+}
 
 /**
  * Resolves where a catalog item lands on the local target filesystem.
@@ -99,21 +129,35 @@ export async function exportKnowledgeCatalog(
 		await fs.mkdir(planRoot, { recursive: true });
 		await withFileLock(path.join(planRoot, ".knowledge-apply"), async () => {
 			await recoverTransaction(planRoot);
-			await commitTransaction(planRoot, [{ root: planRoot, target: planPath, content: `${JSON.stringify(manifest, null, 2)}\n` }]);
+			await commitTransaction(planRoot, [
+				{ root: planRoot, target: planPath, content: `${JSON.stringify(manifest, null, 2)}\n` },
+			]);
 		});
 		return { manifest, exportedCount: 0, skippedPaths: [] };
 	}
 	const validated = await validateReviewedPlan(options.reviewedPlanPath!, collected.items);
 	const items = validated.items;
 	const skippedPaths = [...new Set([...collected.skippedPaths, ...validated.skippedPaths])];
-	const files = new Map(items.map(item => [item.relativePath, collected.files.get(item.relativePath)!]));
-	const hindsightReference = items.some(item => item.relativePath === "config/hindsight-reference.json") ? collected.hindsightReference : undefined;
+	const files = new Map<string, string>();
+	for (const item of items) {
+		const content = collected.files.get(item.relativePath);
+		if (content === undefined) {
+			throw new Error(`Missing verified export content for ${item.relativePath}`);
+		}
+		files.set(item.relativePath, content);
+	}
+	const hindsightReference = items.some(item => item.relativePath === "config/hindsight-reference.json")
+		? collected.hindsightReference
+		: undefined;
 	const outDir = path.resolve(options.outDir);
 	await assertSafePath(outDir, outDir);
 
 	// Pre-flight security validation of all files to be exported
 	for (const item of items) {
-		const content = files.get(item.relativePath) ?? "";
+		const content = files.get(item.relativePath);
+		if (content === undefined) {
+			throw new Error(`Missing verified export content for ${item.relativePath}`);
+		}
 		const allowCheck = await validateSecurityAllowlist(item.relativePath, { content });
 		if (!allowCheck.valid) {
 			throw new Error(`Export rejected by security allowlist for ${item.relativePath}: ${allowCheck.reason}`);
@@ -124,7 +168,10 @@ export async function exportKnowledgeCatalog(
 	// Write each asset file into outDir
 	const changes: FileChange[] = [];
 	for (const item of items) {
-		const content = files.get(item.relativePath) ?? "";
+		const content = files.get(item.relativePath);
+		if (content === undefined) {
+			throw new Error(`Missing verified export content for ${item.relativePath}`);
+		}
 		const destPath = path.join(outDir, item.relativePath);
 		await assertSafePath(outDir, destPath);
 		changes.push({ root: outDir, target: destPath, content });
@@ -150,15 +197,24 @@ export async function readBaseline(baselinePath: string): Promise<KnowledgeBasel
 	if (path.extname(baselinePath).toLowerCase() !== ".json") throw new Error("Baseline must be a JSON file");
 	try {
 		const parsed = JSON.parse(await fs.readFile(baselinePath, "utf-8")) as KnowledgeBaseline;
-		if (parsed.schemaVersion !== KNOWLEDGE_SCHEMA_VERSION || !parsed.items || typeof parsed.items !== "object" || Array.isArray(parsed.items)) throw new Error("Invalid knowledge baseline");
-		if (parsed.hindsightReference && !isHindsightReferenceConfig(parsed.hindsightReference)) throw new Error("Invalid baseline reference");
+		if (
+			parsed.schemaVersion !== KNOWLEDGE_SCHEMA_VERSION ||
+			!parsed.items ||
+			typeof parsed.items !== "object" ||
+			Array.isArray(parsed.items)
+		)
+			throw new Error("Invalid knowledge baseline");
+		if (parsed.hindsightReference && !isHindsightReferenceConfig(parsed.hindsightReference))
+			throw new Error("Invalid baseline reference");
 		for (const [relativePath, hash] of Object.entries(parsed.items)) {
 			const check = await validateSecurityAllowlist(relativePath);
-			if (!check.valid || typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash)) throw new Error("Invalid baseline ownership");
+			if (!check.valid || typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash))
+				throw new Error("Invalid baseline ownership");
 		}
 		for (const [key, value] of Object.entries(parsed.itemDetails ?? {})) {
 			const item = await validateCatalogItem(value);
-			if (item.relativePath !== key || item.sha256 !== parsed.items[key]) throw new Error("Invalid baseline item identity");
+			if (item.relativePath !== key || item.sha256 !== parsed.items[key])
+				throw new Error("Invalid baseline item identity");
 		}
 		return parsed;
 	} catch (error) {
@@ -182,7 +238,8 @@ function baselineText(manifest: KnowledgeManifest): string {
 export async function writeBaseline(baselinePath: string, manifest: KnowledgeManifest): Promise<void> {
 	if (path.extname(baselinePath).toLowerCase() !== ".json") throw new Error("Baseline must be a JSON file");
 	for (const item of manifest.items) await validateCatalogItem(item);
-	if (manifest.hindsightReference && !isHindsightReferenceConfig(manifest.hindsightReference)) throw new Error("Invalid baseline reference");
+	if (manifest.hindsightReference && !isHindsightReferenceConfig(manifest.hindsightReference))
+		throw new Error("Invalid baseline reference");
 	const root = path.dirname(path.resolve(baselinePath));
 	await assertSafePath(root, baselinePath);
 	await fs.mkdir(root, { recursive: true });
@@ -209,25 +266,39 @@ export async function applyKnowledgeCatalog(options: ApplyOptions): Promise<Appl
 	await assertSafePath(roots.agentDir, baselinePath);
 	const configPath = path.join(roots.agentDir, "config.yml");
 	const selected = options.categories ?? [...KNOWLEDGE_CATEGORIES];
-	if (selected.some(category => !KNOWLEDGE_CATEGORIES.includes(category))) throw new Error("Unknown knowledge category");
+	if (selected.some(category => !KNOWLEDGE_CATEGORIES.includes(category)))
+		throw new Error("Unknown knowledge category");
 	const manifest: KnowledgeManifest = {
 		...complete,
 		items: complete.items.filter(item => selected.includes(item.category)),
 		hindsightReference: selected.includes("config") ? complete.hindsightReference : undefined,
 	};
-	const rootFor = (item: CatalogItem): string => item.category === "workflows" ? roots.workflowsDir : item.relativePath === "rules/global-AGENTS.md" ? roots.globalDir : roots.agentDir;
+	const rootFor = (item: CatalogItem): string =>
+		item.category === "workflows"
+			? roots.workflowsDir
+			: item.relativePath === "rules/global-AGENTS.md"
+				? roots.globalDir
+				: roots.agentDir;
 	const resolver = createTargetPathResolver(roots);
 	const execute = async (): Promise<ApplyResult> => {
 		if (!options.dryRun) await recoverTransaction(roots.agentDir, Object.values(roots));
 		const fullBaseline = await readBaseline(baselinePath);
-		const baseline = fullBaseline ? {
-			...fullBaseline,
-			items: Object.fromEntries(Object.entries(fullBaseline.items).filter(([key]) => {
-				const item = fullBaseline.itemDetails?.[key];
-				return item && selected.includes(item.category);
-			})),
-		} : undefined;
-		const allItems = [...manifest.items, ...Object.values(baseline?.itemDetails ?? {}).filter(item => selected.includes(item.category))];
+		const baseline = fullBaseline
+			? {
+					...fullBaseline,
+					items: Object.fromEntries(
+						Object.entries(fullBaseline.items).filter(([key]) => {
+							const item = fullBaseline.itemDetails?.[key];
+							const category = item?.category ?? (key.split("/")[0] as KnowledgeCategory);
+							return selected.includes(category);
+						}),
+					),
+				}
+			: undefined;
+		const allItems = [
+			...manifest.items,
+			...Object.values(baseline?.itemDetails ?? {}).filter(item => selected.includes(item.category)),
+		];
 		const destinations = new Set<string>();
 		for (const item of allItems) {
 			const check = await validateSecurityAllowlist(item.relativePath, { content: files.get(item.relativePath) });
@@ -252,23 +323,44 @@ export async function applyKnowledgeCatalog(options: ApplyOptions): Promise<Appl
 			if (!isHindsightReferenceConfig(manifest.hindsightReference)) throw new Error("Invalid Hindsight reference");
 			let raw = "";
 			let configExists = true;
-			try { raw = await fs.readFile(configPath, "utf-8"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; configExists = false; }
+			try {
+				raw = await fs.readFile(configPath, "utf-8");
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+				configExists = false;
+			}
 			const yaml = loadYaml();
 			const doc = yaml.parseDocument(raw, { uniqueKeys: true });
 			configExpectedHash = configExists ? computeSha256(raw) : null;
-			if (doc.errors.length || doc.warnings.length || (doc.contents !== null && !yaml.isMap(doc.contents))) throw new Error("Invalid configuration YAML");
+			if (doc.errors.length || doc.warnings.length || (doc.contents !== null && !yaml.isMap(doc.contents)))
+				throw new Error("Invalid configuration YAML");
 			const current = (doc.toJS({ maxAliasCount: 0 }) ?? {}) as Record<string, unknown>;
 			const localReference = extractHindsightReference(current);
 			const incoming = manifest.hindsightReference;
 			const oldReference = fullBaseline?.hindsightReference;
-			const memory = current.memory as Record<string, unknown> | undefined;
-			const configuredBackend = current["memory.backend"] ?? memory?.backend;
-			if ((!localReference && oldReference && JSON.stringify(incoming) !== JSON.stringify(oldReference)) ||
-				(!oldReference && configuredBackend !== undefined && configuredBackend !== "hindsight")) throw new Error("Local memory backend conflict");
-			if (localReference && JSON.stringify(localReference) !== JSON.stringify(incoming)) {
-				if (!oldReference || (JSON.stringify(localReference) !== JSON.stringify(oldReference) && JSON.stringify(incoming) !== JSON.stringify(oldReference))) throw new Error("Local Hindsight configuration conflict");
+			const configuredBackend = resolveConfiguredMemoryBackend(current);
+			if (
+				(!localReference && oldReference && JSON.stringify(incoming) !== JSON.stringify(oldReference)) ||
+				(!oldReference && configuredBackend !== undefined && configuredBackend !== "hindsight")
+			) {
+				throw new Error("Local memory backend conflict");
 			}
-			if (!oldReference || JSON.stringify(incoming) !== JSON.stringify(oldReference)) configContent = syncYamlTextToSettings(raw, applyHindsightReference(incoming, current));
+			if (localReference && JSON.stringify(localReference) !== JSON.stringify(incoming)) {
+				const initialConflict = !oldReference && hasHindsightReferenceFields(localReference);
+				const divergentEdit =
+					oldReference !== undefined &&
+					JSON.stringify(localReference) !== JSON.stringify(oldReference) &&
+					JSON.stringify(incoming) !== JSON.stringify(oldReference);
+				if (initialConflict || divergentEdit) {
+					throw new Error("Local Hindsight configuration conflict");
+				}
+			}
+			if (!oldReference || JSON.stringify(incoming) !== JSON.stringify(oldReference)) {
+				configContent = syncConfigYamlPreservingNullBlockComments(
+					raw,
+					applyHindsightReference(incoming, current, oldReference),
+				);
+			}
 		}
 		if (comparison.hasConflicts) {
 			const conflictFiles: string[] = [];
@@ -282,32 +374,88 @@ export async function applyKnowledgeCatalog(options: ApplyOptions): Promise<Appl
 				}
 				await commitTransaction(roots.agentDir, changes, options.transaction);
 			}
-			return { success: false, appliedCount: 0, conflictCount: comparison.conflicts.length, comparison, writtenFiles: [], conflictFiles, errors: ["Divergent edits detected; target files preserved"] };
+			return {
+				success: false,
+				appliedCount: 0,
+				conflictCount: comparison.conflicts.length,
+				comparison,
+				writtenFiles: [],
+				conflictFiles,
+				errors: ["Divergent edits detected; target files preserved"],
+			};
 		}
 		const applied = [...comparison.creates, ...comparison.updates];
-		if (options.dryRun) return { success: true, appliedCount: applied.length, conflictCount: 0, comparison, writtenFiles: [], conflictFiles: [], errors: [] };
+		if (options.dryRun)
+			return {
+				success: true,
+				appliedCount: applied.length,
+				conflictCount: 0,
+				comparison,
+				writtenFiles: [],
+				conflictFiles: [],
+				errors: [],
+			};
 		for (const op of applied) {
 			const content = files.get(op.item.relativePath);
 			if (content === undefined) throw new Error("Missing verified catalog content");
-			changes.push({ root: rootFor(op.item), target: resolver(op.item), content, expectedHash: op.targetSha256 ?? null });
+			changes.push({
+				root: rootFor(op.item),
+				target: resolver(op.item),
+				content,
+				expectedHash: op.targetSha256 ?? null,
+			});
 		}
-		for (const op of comparison.deletes) changes.push({ root: rootFor(op.item), target: resolver(op.item), expectedHash: op.targetSha256 ?? null });
-		if (configContent !== undefined) changes.push({ root: roots.agentDir, target: configPath, content: configContent, expectedHash: configExpectedHash });
+		for (const op of comparison.deletes)
+			changes.push({ root: rootFor(op.item), target: resolver(op.item), expectedHash: op.targetSha256 ?? null });
+		if (configContent !== undefined)
+			changes.push({
+				root: roots.agentDir,
+				target: configPath,
+				content: configContent,
+				expectedHash: configExpectedHash,
+			});
 		const retained = Object.values(fullBaseline?.itemDetails ?? {}).filter(item => !selected.includes(item.category));
-		const owned = manifest.items.filter(item => !comparison.shadowed.some(op => op.item.relativePath === item.relativePath));
-		const nextManifest = { ...complete, items: [...retained, ...owned], hindsightReference: selected.includes("config") ? manifest.hindsightReference : fullBaseline?.hindsightReference };
+		const owned = manifest.items.filter(
+			item => !comparison.shadowed.some(op => op.item.relativePath === item.relativePath),
+		);
+		const nextManifest = {
+			...complete,
+			items: [...retained, ...owned],
+			hindsightReference: selected.includes("config")
+				? manifest.hindsightReference
+				: fullBaseline?.hindsightReference,
+		};
 		const nextBaseline = JSON.parse(baselineText(nextManifest)) as KnowledgeBaseline;
 		for (const [key, hash] of Object.entries(fullBaseline?.items ?? {})) {
-			if (!fullBaseline?.itemDetails?.[key]) nextBaseline.items[key] = hash;
+			if (!fullBaseline?.itemDetails?.[key] && !Object.hasOwn(nextBaseline.items, key)) {
+				nextBaseline.items[key] = hash;
+			}
 		}
-		changes.push({ root: roots.agentDir, target: baselinePath, content: `${JSON.stringify(nextBaseline, null, 2)}\n` });
+		changes.push({
+			root: roots.agentDir,
+			target: baselinePath,
+			content: `${JSON.stringify(nextBaseline, null, 2)}\n`,
+		});
 		await commitTransaction(roots.agentDir, changes, options.transaction);
-		return { success: true, appliedCount: applied.length, conflictCount: 0, comparison, writtenFiles: changes.map(change => change.target), conflictFiles: [], errors: [] };
+		return {
+			success: true,
+			appliedCount: applied.length,
+			conflictCount: 0,
+			comparison,
+			writtenFiles: changes.map(change => change.target),
+			conflictFiles: [],
+			errors: [],
+		};
 	};
 	for (const root of Object.values(roots)) await assertSafePath(root, root);
 	if (options.dryRun) return execute();
 	for (const root of Object.values(roots)) await fs.mkdir(root, { recursive: true });
-	const lockPaths = [...new Set(Object.values(roots).map(root => path.join(root, ".knowledge-apply"))), configPath, baselinePath].sort();
-	const locked = async (index: number): Promise<ApplyResult> => index === lockPaths.length ? execute() : withFileLock(lockPaths[index], () => locked(index + 1));
+	const lockPaths = [
+		...new Set(Object.values(roots).map(root => path.join(root, ".knowledge-apply"))),
+		configPath,
+		baselinePath,
+	].sort();
+	const locked = async (index: number): Promise<ApplyResult> =>
+		index === lockPaths.length ? execute() : withFileLock(lockPaths[index], () => locked(index + 1));
 	return locked(0);
 }

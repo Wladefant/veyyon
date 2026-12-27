@@ -1,25 +1,26 @@
 import { errorMessage } from "@veyyon/utils";
 import { Args, Command, Flags } from "@veyyon/utils/cli";
-import { KNOWLEDGE_CATEGORIES, type KnowledgeCategory } from "../shared-knowledge/types";
 import {
 	KNOWLEDGE_ACTIONS,
 	type KnowledgeAction,
 	type KnowledgeCliArgs,
 	runKnowledgeCliCommand,
 } from "../cli/shared-knowledge-cli";
+import { KNOWLEDGE_CATEGORIES, type KnowledgeCategory } from "../shared-knowledge/types";
 
 function parseCategories(value?: string): KnowledgeCategory[] | undefined {
 	if (value === undefined) return undefined;
-	const categories = value.split(",").map((category) => category.trim());
+	const categories = value.split(",").map(category => category.trim());
 	if (
 		categories.length === 0 ||
-		categories.some((category) => !KNOWLEDGE_CATEGORIES.includes(category as KnowledgeCategory))
+		categories.some(category => !KNOWLEDGE_CATEGORIES.includes(category as KnowledgeCategory))
 	) {
-		throw new Error(`Invalid --categories value. Expected comma-separated values from: ${KNOWLEDGE_CATEGORIES.join(", ")}`);
+		throw new Error(
+			`Invalid --categories value. Expected comma-separated values from: ${KNOWLEDGE_CATEGORIES.join(", ")}`,
+		);
 	}
 	return [...new Set(categories)] as KnowledgeCategory[];
 }
-
 
 export default class Knowledge extends Command {
 	static description = "Manage and synchronize shared text knowledge (skills, rules, workflows, lessons, config)";
@@ -49,10 +50,13 @@ export default class Knowledge extends Command {
 			description: "Comma-separated knowledge categories to export or apply",
 		}),
 		profile: Flags.string({ description: "Target profile name (defaults to active profile)" }),
-		dryRun: Flags.boolean({ description: "Simulate operations without writing changes to disk", default: false }),
-		preserveConflicts: Flags.boolean({
+		"dry-run": Flags.boolean({
+			aliases: ["dryRun"],
+			description: "Simulate operations without writing changes to disk",
+		}),
+		"preserve-conflicts": Flags.boolean({
+			aliases: ["preserveConflicts"],
 			description: "Preserve conflicting files as .conflict.<hash> files alongside target",
-			default: true,
 		}),
 		json: Flags.boolean({ description: "Output results formatted as JSON", default: false }),
 	};
@@ -80,8 +84,8 @@ export default class Knowledge extends Command {
 			baseline: flags.baseline,
 			categories: parseCategories(flags.categories),
 			profile: flags.profile,
-			dryRun: flags.dryRun,
-			preserveConflicts: flags.preserveConflicts,
+			dryRun: flags["dry-run"] ?? false,
+			preserveConflicts: flags["preserve-conflicts"] ?? true,
 			json: flags.json,
 		};
 

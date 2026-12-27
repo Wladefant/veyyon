@@ -95,7 +95,12 @@ export function validateRelativePath(relPath: string): ValidationResult {
 	}
 
 	// Reject absolute paths and Windows drive letters
-	if (path.isAbsolute(relPath) || /^[a-zA-Z]:/.test(relPath) || relPath.startsWith("//") || relPath.startsWith("\\\\")) {
+	if (
+		path.isAbsolute(relPath) ||
+		/^[a-zA-Z]:/.test(relPath) ||
+		relPath.startsWith("//") ||
+		relPath.startsWith("\\\\")
+	) {
 		return { valid: false, reason: `Absolute or UNC paths are forbidden: ${relPath}` };
 	}
 
@@ -119,7 +124,7 @@ export function isForbiddenDatabaseFile(relPath: string): boolean {
 	const normalized = normalizeRelativePath(relPath);
 	const basename = path.basename(normalized).toLowerCase();
 
-	if (basename in FORBIDDEN_DB_BASENAMES) {
+	if (Object.hasOwn(FORBIDDEN_DB_BASENAMES, basename)) {
 		return true;
 	}
 
@@ -183,7 +188,7 @@ export function isForbiddenRuntimeFile(relPath: string): boolean {
 
 	const segments = normalized.split("/");
 	for (const seg of segments) {
-		if (seg.toLowerCase() in FORBIDDEN_RUNTIME_SEGMENTS) {
+		if (Object.hasOwn(FORBIDDEN_RUNTIME_SEGMENTS, seg.toLowerCase())) {
 			return true;
 		}
 	}
@@ -253,12 +258,17 @@ export async function validateSecurityAllowlist(
 	const segments = normalized.split("/");
 	const extension = path.extname(normalized).toLowerCase();
 	const category = segments[0];
-	const allowed = normalized === "config/hindsight-reference.json" ||
-		(normalized === "lessons/learned.md") ||
+	const allowed =
+		normalized === "config/hindsight-reference.json" ||
+		normalized === "lessons/learned.md" ||
 		(["skills", "managed-skills", "rules"].includes(category) && [".md", ".mdc"].includes(extension)) ||
 		(category === "workflows" && [".md", ".py", ".mjs", ".sh"].includes(extension));
-	if (!allowed || normalized !== relPath || !/^[a-zA-Z0-9_./-]+$/.test(normalized) ||
-		segments.some(segment => segment.endsWith(".") || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(segment))) {
+	if (
+		!allowed ||
+		normalized !== relPath ||
+		!/^[a-zA-Z0-9_./-]+$/.test(normalized) ||
+		segments.some(segment => segment.endsWith(".") || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(segment))
+	) {
 		return { valid: false, reason: "Path or file type is not syncable" };
 	}
 
