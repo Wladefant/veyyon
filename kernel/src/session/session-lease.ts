@@ -55,6 +55,43 @@ const inProcessLeases = new Map<string, SessionLeaseHandle>();
 const inProcessPending = new Set<string>();
 const inProcessReleasing = new Map<string, Promise<void>>();
 const inProcessDeferredReleases = new Map<string, DeferredAsyncRelease>();
+const inProcessIdleYields = new Map<string, Set<() => void>>();
+
+/**
+ * Register a synchronous yield hook for an idle temporary session lease.
+ * Invoked immediately before any in-process {@link acquireSessionLease} or
+ * {@link acquireSessionLeaseSync} checks contention for `key`, allowing an
+ * idle synchronous burst lease to relinquish the lock before contention occurs.
+ */
+export function registerIdleSessionLeaseYield(key: string, onYield: () => void): () => void {
+	let hooks = inProcessIdleYields.get(key);
+	if (!hooks) {
+		hooks = new Set();
+		inProcessIdleYields.set(key, hooks);
+	}
+	hooks.add(onYield);
+	return () => {
+		const current = inProcessIdleYields.get(key);
+		if (!current) return;
+		current.delete(onYield);
+		if (current.size === 0) inProcessIdleYields.delete(key);
+	};
+}
+
+function yieldIdleSessionLeases(key: string): void {
+	const hooks = inProcessIdleYields.get(key);
+	if (!hooks || hooks.size === 0) return;
+	for (const hook of [...hooks]) {
+		try {
+			hook();
+		} catch (error) {
+			logger.debug("session-lease: idle yield hook failed", {
+				key,
+				error: errorMessage(error),
+			});
+		}
+	}
+}
 
 function leaseKey(canonicalPath: string): string {
 	return process.platform === "win32" ? canonicalPath.toLowerCase() : canonicalPath;
@@ -333,6 +370,7 @@ export async function acquireSessionLease(sessionFile: string): Promise<SessionL
 		throw new Error(`Cannot resolve session lease path for ${escapeTerminalText(sessionFile)}`);
 	}
 	const key = leaseKey(canonical);
+	yieldIdleSessionLeases(key);
 	if (inProcessPending.has(key) || inProcessLeases.has(key)) {
 		throw leaseBusyError(canonical, process.pid);
 	}
@@ -369,6 +407,7 @@ export function acquireSessionLeaseSync(sessionFile: string): SessionLeaseHandle
 		throw new Error(`Cannot resolve session lease path for ${escapeTerminalText(sessionFile)}`);
 	}
 	const key = leaseKey(canonical);
+	yieldIdleSessionLeases(key);
 	if (inProcessPending.has(key) || inProcessLeases.has(key) || inProcessReleasing.has(key)) {
 		throw leaseBusyError(canonical, process.pid);
 	}

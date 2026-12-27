@@ -30,6 +30,7 @@ import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import {
 	FileSessionStorage,
 	type SessionFileBody,
+	type SessionStorageWriter,
 	type WriteTextAtomicOptions,
 } from "@veyyon/kernel/session/session-storage";
 import type { SessionTitleUpdate } from "@veyyon/kernel/session/session-title-slot";
@@ -842,5 +843,318 @@ describe("cross-host session-lifetime exclusive lease", () => {
 		} finally {
 			await manager.close();
 		}
+	});
+
+	it("coalesces synchronous append bursts on non-leased managers while yielding immediately to contenders and releasing on the next microtask", async () => {
+		using tempDir = TempDir.createSync("session-lease-burst-yield-");
+		const dir = tempDir.path();
+		const file = await seedSession(dir);
+		const canonical = await fs.realpath(file);
+
+		let blockedContenderDuringWrite = false;
+		class ActiveWriteProbingStorage extends FileSessionStorage {
+			override openWriter(fpath: string, options?: { onError?: (err: Error) => void }): SessionStorageWriter {
+				const inner = super.openWriter(fpath, options);
+				return {
+					append(line: string): Promise<void> {
+						if (!blockedContenderDuringWrite) {
+							let sawLeaseError = false;
+							try {
+								const probe = acquireSessionLeaseSync(file);
+								probe.releaseSync();
+							} catch (error) {
+								sawLeaseError = error instanceof SessionLeaseError;
+							}
+							expect(sawLeaseError).toBe(true);
+							blockedContenderDuringWrite = true;
+						}
+						return inner.append(line);
+					},
+					flush: () => inner.flush(),
+					sync: () => inner.sync(),
+					close: () => inner.close(),
+					getError: () => inner.getError(),
+					isOpen: () => inner.isOpen(),
+				};
+			}
+		}
+
+		const manager = await SessionManager.open(file, dir, new ActiveWriteProbingStorage(), {
+			suppressBreadcrumb: true,
+		});
+		try {
+			// Tight synchronous burst: on-disk lock stays active while writing (depth > 0),
+			// then remains cached as an idle burst lease until the next microtask or yield.
+			for (let i = 0; i < 300; i++) {
+				manager.appendMessage(userMessage(`burst-sync-${i}`));
+			}
+			expect(blockedContenderDuringWrite).toBe(true);
+
+			// An immediate same-tick synchronous contender forces the idle burst lease to yield.
+			const syncContender = acquireSessionLeaseSync(file);
+			syncContender.releaseSync();
+
+			// A subsequent burst also yields cleanly to an async contender before the microtask.
+			for (let i = 0; i < 50; i++) {
+				manager.appendMessage(userMessage(`burst-async-${i}`));
+			}
+			const asyncContender = await acquireSessionLease(file);
+			await asyncContender.release();
+
+			// Without any contender, the idle burst lease releases automatically on the next microtask.
+			for (let i = 0; i < 50; i++) {
+				manager.appendMessage(userMessage(`burst-microtask-${i}`));
+			}
+			await Promise.resolve();
+			await expect(fs.lstat(sessionLeaseLockDirectory(canonical))).rejects.toThrow();
+
+			// A genuine active foreign holder still refuses later appends.
+			const foreign = await acquireSessionLease(file);
+			try {
+				manager.appendMessage(userMessage("blocked-after-burst"));
+				await expect(manager.flush()).rejects.toThrow(SessionLeaseError);
+			} finally {
+				await foreign.release();
+			}
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it("caches canonical lease keys across leased append bursts and invalidates on materialization and file switches", async () => {
+		using tempDir = TempDir.createSync("session-lease-cached-key-");
+		const dir = tempDir.path();
+		const fileB = await seedSession(dir);
+
+		const fresh = SessionManager.create(dir, dir, undefined, { writerLease: true });
+		try {
+			const fileA = fresh.getSessionFile()!;
+			fresh.appendMessage(userMessage("initial user"));
+			fresh.appendMessage(assistantMessage("materializes session on disk"));
+			for (let i = 0; i < 300; i++) {
+				fresh.appendMessage(userMessage(`leased-burst-${i}`));
+			}
+			await fresh.flush();
+			expect(fresh.hasWriterLease()).toBe(true);
+			await expect(acquireSessionLease(fileA)).rejects.toThrow(SessionLeaseError);
+
+			// Switching invalidates the cached key for fileA, releases fileA, and leases fileB.
+			await fresh.setSessionFile(fileB);
+			const checkA = await acquireSessionLease(fileA);
+			await checkA.release();
+			await expect(acquireSessionLease(fileB)).rejects.toThrow(SessionLeaseError);
+			for (let i = 0; i < 50; i++) {
+				fresh.appendMessage(userMessage(`after-switch-${i}`));
+			}
+			await fresh.flush();
+		} finally {
+			await fresh.close();
+		}
+	});
+
+	it("aborts adoption and releases target leases when close() races setSessionFile() (normal and preAcquiredLease)", async () => {
+		using tempDir = TempDir.createSync("session-lease-close-during-switch-");
+		const dir = tempDir.path();
+		const fileA = await seedSession(dir);
+		const fileB = await seedSession(dir);
+
+		// 1. Normal path: immediate close() right after setSessionFile(fileB) — must neither
+		// throw TypeError reading #writerLease.key nor leave fileB locked.
+		{
+			const manager = await SessionManager.open(fileA, dir, undefined, {
+				suppressBreadcrumb: true,
+				writerLease: true,
+			});
+			const switchOutcome = manager.setSessionFile(fileB).then(
+				() => undefined,
+				error => error,
+			);
+			await manager.close();
+			const switchError = await switchOutcome;
+			expect(switchError).toBeInstanceOf(Error);
+			expect(switchError).not.toBeInstanceOf(TypeError);
+			expect((switchError as Error).message).toMatch(/closed/i);
+			expect(manager.hasWriterLease()).toBe(false);
+			// Calling close() again on an already-closed manager stays clean.
+			await manager.close();
+			const probeA = await acquireSessionLease(fileA);
+			await probeA.release();
+			const probeB = await acquireSessionLease(fileB);
+			await probeB.release();
+		}
+
+		// 2. Normal path: close() after fileB's lease is already acquired (gated inside #switchToLoadedFile).
+		{
+			const enteredTitleRead = Promise.withResolvers<void>();
+			const resumeTitleRead = Promise.withResolvers<void>();
+			class GatedTitleReadStorage extends FileSessionStorage {
+				override async readTextSlices(
+					fpath: string,
+					headBytes: number,
+					tailBytes: number,
+				): Promise<[string, string]> {
+					if (path.resolve(fpath) === path.resolve(fileB)) {
+						enteredTitleRead.resolve();
+						await resumeTitleRead.promise;
+					}
+					return super.readTextSlices(fpath, headBytes, tailBytes);
+				}
+			}
+			const manager = await SessionManager.open(fileA, dir, new GatedTitleReadStorage(), {
+				suppressBreadcrumb: true,
+				writerLease: true,
+			});
+			const switchOutcome = manager.setSessionFile(fileB).then(
+				() => undefined,
+				error => error,
+			);
+			await enteredTitleRead.promise;
+			await manager.close();
+			resumeTitleRead.resolve();
+			const switchError = await switchOutcome;
+			expect(switchError).toBeInstanceOf(Error);
+			expect(switchError).not.toBeInstanceOf(TypeError);
+			expect((switchError as Error).message).toMatch(/closed/i);
+			expect(manager.hasWriterLease()).toBe(false);
+			const probeA = await acquireSessionLease(fileA);
+			await probeA.release();
+			const probeB = await acquireSessionLease(fileB);
+			await probeB.release();
+		}
+
+		// 3. preAcquiredLease path: immediate close() right after setSessionFile(fileB, { preAcquiredLease }).
+		{
+			const manager = await SessionManager.open(fileA, dir, undefined, {
+				suppressBreadcrumb: true,
+				writerLease: true,
+			});
+			const leaseB = await acquireSessionLease(fileB);
+			const switchOutcome = manager.setSessionFile(fileB, { preAcquiredLease: leaseB }).then(
+				() => undefined,
+				error => error,
+			);
+			await manager.close();
+			const switchError = await switchOutcome;
+			expect(switchError).toBeInstanceOf(Error);
+			expect(switchError).not.toBeInstanceOf(TypeError);
+			expect((switchError as Error).message).toMatch(/closed/i);
+			expect(manager.hasWriterLease()).toBe(false);
+			expect(leaseB.isReleased).toBe(true);
+			const probeA = await acquireSessionLease(fileA);
+			await probeA.release();
+			const probeB = await acquireSessionLease(fileB);
+			await probeB.release();
+		}
+
+		// 4. preAcquiredLease path: close() after load starts and #switchToLoadedFile holds preAcquiredLease.
+		{
+			const enteredTitleRead = Promise.withResolvers<void>();
+			const resumeTitleRead = Promise.withResolvers<void>();
+			class GatedTitleReadStorage extends FileSessionStorage {
+				override async readTextSlices(
+					fpath: string,
+					headBytes: number,
+					tailBytes: number,
+				): Promise<[string, string]> {
+					if (path.resolve(fpath) === path.resolve(fileB)) {
+						enteredTitleRead.resolve();
+						await resumeTitleRead.promise;
+					}
+					return super.readTextSlices(fpath, headBytes, tailBytes);
+				}
+			}
+			const manager = await SessionManager.open(fileA, dir, new GatedTitleReadStorage(), {
+				suppressBreadcrumb: true,
+				writerLease: true,
+			});
+			const leaseB = await acquireSessionLease(fileB);
+			const switchOutcome = manager.setSessionFile(fileB, { preAcquiredLease: leaseB }).then(
+				() => undefined,
+				error => error,
+			);
+			await enteredTitleRead.promise;
+			await manager.close();
+			resumeTitleRead.resolve();
+			const switchError = await switchOutcome;
+			expect(switchError).toBeInstanceOf(Error);
+			expect(switchError).not.toBeInstanceOf(TypeError);
+			expect((switchError as Error).message).toMatch(/closed/i);
+			expect(manager.hasWriterLease()).toBe(false);
+			expect(leaseB.isReleased).toBe(true);
+			const probeA = await acquireSessionLease(fileA);
+			await probeA.release();
+			const probeB = await acquireSessionLease(fileB);
+			await probeB.release();
+		}
+	});
+
+	it("does not throw TypeError when ensureOnDisk() runs one microtask after newSession() or when close() races dropSession()", async () => {
+		using tempDir = TempDir.createSync("session-lease-writer-lease-race-");
+		const dir = tempDir.path();
+
+		// 1. Cached lease-key path: newSession() followed one microtask later by ensureOnDisk().
+		const fileA1 = await seedSession(dir);
+		const manager1 = await SessionManager.open(fileA1, dir, undefined, {
+			suppressBreadcrumb: true,
+			writerLease: true,
+		});
+		try {
+			const newSessionPromise = manager1.newSession();
+			await Promise.resolve();
+			const ensurePromise = manager1.ensureOnDisk();
+			const [newFile] = await Promise.all([newSessionPromise, ensurePromise]);
+			expect(newFile).toBeDefined();
+			expect(newFile).not.toBe(fileA1);
+
+			const probeOld = await acquireSessionLease(fileA1);
+			await probeOld.release();
+
+			await manager1.ensureOnDisk();
+			expect(manager1.hasWriterLease()).toBe(true);
+			await expect(acquireSessionLease(newFile!)).rejects.toThrow(SessionLeaseError);
+		} finally {
+			await manager1.close();
+		}
+
+		// 2. Uncached lease-key path (forces async resolveSessionLeaseKey across newSession()'s lease release).
+		const fileA2 = await seedSession(dir);
+		const manager2 = await SessionManager.open(fileA2, dir, undefined, {
+			suppressBreadcrumb: true,
+			writerLease: true,
+		});
+		try {
+			manager2.restoreState(manager2.captureState());
+			const newSessionPromise = manager2.newSession();
+			await Promise.resolve();
+			const ensurePromise = manager2.ensureOnDisk();
+			const [newFile] = await Promise.all([newSessionPromise, ensurePromise]);
+			expect(newFile).toBeDefined();
+			expect(newFile).not.toBe(fileA2);
+
+			const probeOld = await acquireSessionLease(fileA2);
+			await probeOld.release();
+
+			expect(manager2.hasWriterLease()).toBe(true);
+			await expect(acquireSessionLease(newFile!)).rejects.toThrow(SessionLeaseError);
+		} finally {
+			await manager2.close();
+		}
+
+		// 3. close() immediately after dropSession() must not throw TypeError reading #writerLease.key.
+		const fileA3 = await seedSession(dir);
+		const manager3 = await SessionManager.open(fileA3, dir, undefined, {
+			suppressBreadcrumb: true,
+			writerLease: true,
+		});
+		const dropOutcome = manager3.dropSession(fileA3).then(
+			() => undefined,
+			error => error,
+		);
+		await manager3.close();
+		const dropError = await dropOutcome;
+		if (dropError !== undefined) {
+			expect(dropError).not.toBeInstanceOf(TypeError);
+		}
+		expect(manager3.hasWriterLease()).toBe(false);
 	});
 });
