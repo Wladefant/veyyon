@@ -7,6 +7,7 @@
 import { Spacer, Text } from "@veyyon/tui";
 import type { MCPServerConnection } from "../../../mcp/types";
 import { MCP_ADD_USAGE, MCP_SEARCH_USAGE } from "../../../slash-commands/helpers/mcp-args";
+import { withIcon } from "../../../theme/icon-label";
 import { theme } from "../../../theme/theme-binding";
 import { shortenPath } from "../../../tools/core/render-utils";
 import { ChatBlock } from "../components/transcript/chat-block";
@@ -214,4 +215,59 @@ export function reauthorizedMessage(name: string, scope: string, state: McpConne
 	return ["", theme.fg("success", `ok Reauthorized "${name}" (${scope} config)`), "", `  Status: ${status}`, ""].join(
 		"\n",
 	);
+}
+
+/** Refusal shown when `/mcp add` targets a server provided by `--mcp-config` for the current run. */
+export function runtimeServerAddRefusal(name: string): string {
+	return `MCP server "${name}" is provided by --mcp-config for this run and cannot be added to profile mcp.json. Choose a different server name.`;
+}
+
+/** Refusal shown when `/mcp unauth` or `/mcp reauth` targets a run-only `--mcp-config` server. */
+export function runtimeServerModifyRefusal(name: string): string {
+	return `MCP server "${name}" is provided by --mcp-config for this run and cannot be modified in profile mcp.json. Update the --mcp-config file instead.`;
+}
+
+/** Refusal shown when `/mcp remove` targets a run-only `--mcp-config` server not stored in `filePath`. */
+export function runtimeServerRemoveRefusal(name: string, filePath: string): string {
+	return `MCP server "${name}" is provided by --mcp-config for this run and is not stored in ${shortenPath(filePath)}.`;
+}
+
+/** Error shown when `/mcp enable` or `/mcp disable` names a server that no loaded config declares. */
+export function discoveredServerNotFoundError(name: string, enabled: boolean, userConfigPath: string): string {
+	return (
+		`MCP server "${name}" is not configured, so there is nothing to ${enabled ? "enable" : "disable"}. ` +
+		`Veyyon reads MCP servers from ${shortenPath(userConfigPath)} and from the editor configs ` +
+		`${theme.fg("accent", "/mcp list")} names; a repository's own mcp.json, .mcp.json or .veyyon/mcp.json is never loaded. ` +
+		`Fix: run ${theme.fg("accent", `/mcp add ${name} run <command...>`)} to configure it for this profile.`
+	);
+}
+
+export function removedServerMessage(name: string, filePath: string): string {
+	return ["", theme.fg("success", `- Removed server "${name}" from ${shortenPath(filePath)}`), ""].join("\n");
+}
+
+export function disabledServerMessage(label: string): string {
+	return ["", theme.fg("muted", `${theme.status.disabled} Disabled ${label}`), ""].join("\n");
+}
+
+export function clearedAuthMessage(name: string, scope: string): string {
+	return ["", theme.fg("success", `- Cleared auth for "${name}" (${scope} config)`), ""].join("\n");
+}
+
+export function reloadCompleteMessage(connectedCount: number): string {
+	return [
+		"",
+		theme.fg("success", withIcon(theme.icon.loop, "MCP reload complete")),
+		`  Connected servers: ${connectedCount}`,
+		"",
+	].join("\n");
+}
+
+export function reconnectedServerMessage(name: string, toolCount: number): string {
+	return [
+		"\n",
+		theme.fg("success", `${theme.status.enabled} Reconnected to "${name}"`),
+		`  Tools: ${toolCount}`,
+		"\n",
+	].join("\n");
 }

@@ -4,14 +4,12 @@ import { CompactionCancelledError, type CompactionOutcome } from "@veyyon/agent-
 import type { UsageReport } from "@veyyon/ai";
 import type { CompactMode } from "@veyyon/kernel/session/compact-modes";
 import type { NewSessionOptions } from "@veyyon/kernel/session/session-entries";
-import type { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { formatShakeSummary, type ShakeMode, type ShakeResult } from "@veyyon/kernel/session/shake-types";
 
-import { Loader, type OverlayHandle, Spacer, Text } from "@veyyon/tui";
+import { Loader, Spacer, Text } from "@veyyon/tui";
 import {
 	APP_NAME,
 	CHANGELOG_URL,
-	directoryExists,
 	errorMessage,
 	formatDuration,
 	isAbortError,
@@ -21,7 +19,7 @@ import {
 	stripAnsi,
 } from "@veyyon/utils";
 import { advisorStatusNextStep } from "../../../advisor/messages";
-import { type BashResult, isPersistentShellCdCommand } from "../../../exec/bash-executor";
+import { isPersistentShellCdCommand } from "../../../exec/bash-executor";
 import { type CustomShareResult, type LoadedCustomShare, loadCustomShare } from "../../../export/custom-share";
 import { shareSession } from "../../../export/share";
 import type { CompactOptions } from "../../../extensibility/extensions/types";
@@ -33,13 +31,11 @@ import { computeContextBreakdown } from "../../../session/context-usage";
 import type { OutputSummary } from "../../../session/streaming-output";
 import { getSymbolTheme, theme } from "../../../theme/theme";
 import { outputMeta } from "../../../tools/core/output-meta";
-import { resolveToCwd, stripOuterDoubleQuotes } from "../../../tools/core/path-utils";
 import { replaceTabs, truncateToWidth } from "../../../tools/core/render-utils";
 import { copyToClipboard } from "../../../utils/clipboard";
 import { openPath } from "../../../utils/open";
 import { setSessionTerminalTitle } from "../../../utils/title-generator";
 import { ComposerLoader } from "../components/composer/composer-loader";
-import { MoveOverlay, type MoveOverlayResult } from "../components/selectors/move-overlay";
 import { BashExecutionComponent } from "../components/transcript/bash-execution";
 import { EvalExecutionComponent } from "../components/transcript/eval-execution";
 import { mountTranscriptBlock, transcriptBlockText } from "../components/transcript/transcript-block-chrome";
@@ -51,6 +47,7 @@ import { buildToolsMarkdown } from "../utils/tools-markdown";
 import { showMarkdownPanel } from "./command-controller-shared";
 import { MemoryCommandController } from "./memory-command-controller";
 import { renderSessionInfo } from "./session-info-view";
+import { SessionMoveController } from "./session-move-controller";
 import { renderUsageReports } from "./usage-report-view";
 /**
  * The slice of the interactive context this controller uses: 36 members of the
@@ -126,9 +123,11 @@ function compactionRequest(
 
 export class CommandController {
 	readonly #memory: MemoryCommandController;
+	readonly #move: SessionMoveController;
 
 	constructor(private readonly ctx: CommandControllerContext) {
 		this.#memory = new MemoryCommandController(ctx, loadHindsight);
+		this.#move = new SessionMoveController(ctx);
 	}
 
 	openInBrowser(urlOrPath: string): void {
@@ -608,139 +607,8 @@ export class CommandController {
 		]);
 	}
 
-	/**
-	 * Floating ModalShell card for the `/move` path picker, hosted fullscreen
-	 * (like the extensions dashboard / copy picker) so the transcript stays
-	 * visible around it and SGR mouse tracking is enabled for its lifetime.
-	 */
-	#showMoveOverlay(): Promise<MoveOverlayResult | undefined> {
-		const { promise, resolve } = Promise.withResolvers<MoveOverlayResult | undefined>();
-		let overlayHandle: OverlayHandle | undefined;
-		let closed = false;
-		const overlay = new MoveOverlay(this.ctx.sessionManager.getCwd(), result => {
-			if (closed) return;
-			closed = true;
-			overlayHandle?.hide();
-			// The suggestion band lives on the shared clock; hiding the overlay does not tell
-			// it that, and a band still travelling would keep asking for frames.
-			overlay.dispose();
-			this.ctx.focusActiveEditorArea();
-			this.ctx.ui.requestRender();
-			resolve(result);
-		});
-		overlay.setOnRequestRender(() => this.ctx.ui.requestRender());
-		overlayHandle = this.ctx.ui.showOverlay(overlay, {
-			anchor: "top-left",
-			width: "100%",
-			maxHeight: "100%",
-			margin: 0,
-			fullscreen: true,
-		});
-		this.ctx.ui.setFocus(overlay);
-		this.ctx.ui.requestRender();
-		return promise;
-	}
-
-	/**
-	 * `/move` — relocate the current session to a different directory.
-	 *
-	 * With no `targetPath` (TUI only), opens an autocomplete overlay so the user
-	 * can pick or type a directory. With a `targetPath`, resolves it directly.
-	 * If the target directory does not exist, the user is asked whether to create
-	 * it. The active session file and artifacts are moved into the target
-	 * directory's session bucket so `/resume` from that directory can find it.
-	 */
-	async handleMoveCommand(targetPath?: string): Promise<void> {
-		if (this.ctx.session.isStreaming) {
-			this.ctx.showWarning("Wait for the current response to finish or abort it before moving.");
-			return;
-		}
-
-		let input: string | undefined = targetPath?.trim() || undefined;
-
-		// No argument in TUI mode: open the path autocomplete overlay.
-		if (!input) {
-			const result = await this.#showMoveOverlay();
-			if (!result) return; // cancelled
-			input = result.directory;
-		}
-
-		const unquoted = stripOuterDoubleQuotes(input);
-		if (!unquoted) {
-			this.ctx.showError("Usage: /move <path>");
-			return;
-		}
-
-		const cwd = this.ctx.sessionManager.getCwd();
-		const resolvedPath = resolveToCwd(unquoted, cwd);
-
-		const moved = await this.#withSessionMove(async () => {
-			if (!(await this.#ensureMoveTarget(resolvedPath))) return false;
-			return this.#relocateSession(resolvedPath);
-		});
-
-		if (moved) {
-			this.ctx.present([
-				new Spacer(1),
-				new Text(`${theme.fg("accent", `${theme.status.success} Moved to ${resolvedPath}`)}`, 1, 1),
-			]);
-		}
-	}
-
-	/** Save source settings before acquiring the gate for the complete relocation operation. */
-	async #withSessionMove(operation: () => Promise<boolean>): Promise<boolean> {
-		try {
-			await this.ctx.settings.flush();
-		} catch (err) {
-			this.ctx.showError(`Failed to save settings: ${errorMessage(err)}`);
-			return false;
-		}
-
-		if (this.ctx.withBtwSessionMove) {
-			return this.ctx.withBtwSessionMove(operation);
-		}
-		return operation();
-	}
-
-	/** Relocate only while #withSessionMove holds the BTW gate; false means no successful move. */
-	async #relocateSession(resolvedPath: string): Promise<boolean> {
-		if (resolvedPath === path.resolve(this.ctx.sessionManager.getCwd())) return false;
-
-		// AgentSession owns storage, runtime re-scoping, rollback and the cwd_changed event. The
-		// event drives applyCwdChange, so this controller only refreshes terminal-only state.
-		try {
-			await this.ctx.session.moveToCwd(resolvedPath);
-		} catch (err) {
-			this.ctx.showError(`Move failed: ${errorMessage(err)}`);
-			return false;
-		}
-
-		this.ctx.updateEditorBorderColor();
-		await this.ctx.reloadTodos();
-		return true;
-	}
-
-
-	/**
-	 * Whether `resolvedPath` is a directory the session can move into. A missing directory is created once the
-	 * "Create directory?" prompt is confirmed, and only when its parent exists; a `false` result has already been
-	 * reported, except a declined prompt.
-	 */
-	async #ensureMoveTarget(resolvedPath: string): Promise<boolean> {
-		if (await directoryExists(resolvedPath)) return true;
-		const name = path.basename(resolvedPath);
-		if (!(await directoryExists(path.dirname(resolvedPath)))) {
-			this.ctx.showError(`Cannot create "${name}": parent directory does not exist`);
-			return false;
-		}
-		if (!(await this.ctx.showHookConfirm("Create directory?", `"${name}" does not exist. Create it?`))) return false;
-		try {
-			await fs.mkdir(resolvedPath, { recursive: true });
-			return true;
-		} catch (err) {
-			this.ctx.showError(`Failed to create directory: ${errorMessage(err)}`);
-			return false;
-		}
+	handleMoveCommand(targetPath?: string): Promise<void> {
+		return this.#move.handleMove(targetPath);
 	}
 
 	async handleRenameCommand(title: string): Promise<void> {
@@ -766,7 +634,9 @@ export class CommandController {
 		}
 
 		if (shouldPersistCwd) {
-			await this.#withSessionMove(() => this.#executeBashCommand(command, excludeFromContext, isDeferred, true));
+			await this.#move.withSessionMove(() =>
+				this.#executeBashCommand(command, excludeFromContext, isDeferred, true),
+			);
 		} else {
 			await this.#executeBashCommand(command, excludeFromContext, isDeferred, false);
 		}
@@ -810,7 +680,7 @@ export class CommandController {
 				});
 			}
 			try {
-				if (shouldPersistCwd) return await this.#applyBashResultCwd(result);
+				if (shouldPersistCwd) return await this.#move.applyBashResultCwd(result);
 			} catch (error) {
 				this.ctx.showError(
 					`Bash command completed, but ${APP_NAME} failed to update its working directory: ${errorMessage(error)}`,
@@ -826,24 +696,6 @@ export class CommandController {
 			this.ctx.ui.requestRender();
 		}
 		return false;
-	}
-
-	async #applyBashResultCwd(result: BashResult): Promise<boolean> {
-		if (result.cancelled || result.exitCode !== 0 || !result.workingDir) return false;
-		if (!path.isAbsolute(result.workingDir)) return false;
-
-		const resolvedPath = path.resolve(result.workingDir);
-		if (resolvedPath === path.resolve(this.ctx.sessionManager.getCwd())) return false;
-
-		let isDirectory = false;
-		try {
-			isDirectory = (await fs.stat(resolvedPath)).isDirectory();
-		} catch {
-			isDirectory = false;
-		}
-		if (!isDirectory) return false;
-
-		return this.#relocateSession(resolvedPath);
 	}
 
 	async handlePythonCommand(code: string, excludeFromContext = false): Promise<void> {
@@ -1086,5 +938,6 @@ function formatJobStatus(status: AsyncJobSnapshotItem["status"]): string {
 	if (status === "cancelled") return theme.fg("dim", "cancelled");
 	return theme.fg("error", "failed");
 }
+
 export { renderProviderSection } from "./session-info-view";
 export { renderUsageReports } from "./usage-report-view";
