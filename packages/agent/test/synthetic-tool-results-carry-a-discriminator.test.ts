@@ -130,6 +130,9 @@ async function runInterruptedBatch(variant: SkipVariant, siblings = 1): Promise<
 		description: "writes the board",
 		parameters: schema,
 		concurrency: "exclusive",
+		// Peer IRC interrupts only abort or skip interruptible calls (PR #1660), leaving
+		// queued non-interruptible tools to execute to completion.
+		...(variant === "irc" ? { interruptible: true } : {}),
 		async execute(_id, params, signal) {
 			if (params.n === 1) {
 				interruptArmed = true;

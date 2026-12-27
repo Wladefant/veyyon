@@ -70,6 +70,9 @@ async function realSkippedTodoResults(source: SkipSource, siblings: number): Pro
 		description: "writes the board",
 		parameters: todoSchema,
 		concurrency: "exclusive",
+		// Peer IRC interrupts only skip interruptible calls (PR #1660), so mark the
+		// mock tool interruptible for the IRC arm to emit genuine `__skipped` results.
+		...(source === "irc" ? { interruptible: true } : {}),
 		async execute(_id, params, signal) {
 			if (!interruptArmed) {
 				interruptArmed = true;
@@ -121,6 +124,12 @@ async function realSkippedTodoResults(source: SkipSource, siblings: number): Pro
 	);
 	if (skips.length !== siblings) {
 		throw new Error(`expected ${siblings} placeholders for ${source}, got ${skips.length}`);
+	}
+	for (const skip of skips) {
+		const details = skip.details as { __skipped?: unknown; source?: unknown } | undefined;
+		if (details?.__skipped !== true || details.source !== source) {
+			throw new Error(`expected __skipped placeholder for ${source}, got ${JSON.stringify(skip.details)}`);
+		}
 	}
 	return skips;
 }
