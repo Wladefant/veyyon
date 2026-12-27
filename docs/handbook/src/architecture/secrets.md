@@ -111,9 +111,9 @@ does not promise detection of arbitrary encodings, transformed values, or
 exfiltration through other host behavior.
 
 The runtime contract is covered by
-[`private-values-stay-redacted-across-leases.test.ts`](../../../packages/coding-agent/test/secrets/private-values-stay-redacted-across-leases.test.ts);
+[`private-values-stay-redacted-across-leases.test.ts`](../../../../packages/coding-agent/test/secrets/private-values-stay-redacted-across-leases.test.ts);
 producer-owner scoping is covered by
-[`producer-secret-owner.test.ts`](../../../packages/coding-agent/test/secrets/producer-secret-owner.test.ts).
+[`producer-secret-owner.test.ts`](../../../../packages/coding-agent/test/secrets/producer-secret-owner.test.ts).
 These tests do not establish installed-host or shell end-to-end coverage.
 
 Two modes control what happens to each secret:

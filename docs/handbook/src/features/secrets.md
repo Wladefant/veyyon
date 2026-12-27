@@ -838,9 +838,9 @@ the exact value. This protection covers known literal values, not arbitrary
 encodings or transformed values.
 
 The runtime contract is tested in
-[`private-values-stay-redacted-across-leases.test.ts`](../../../packages/coding-agent/test/secrets/private-values-stay-redacted-across-leases.test.ts).
+[`private-values-stay-redacted-across-leases.test.ts`](../../../../packages/coding-agent/test/secrets/private-values-stay-redacted-across-leases.test.ts).
 Owner scoping is tested in
-[`producer-secret-owner.test.ts`](../../../packages/coding-agent/test/secrets/producer-secret-owner.test.ts).
+[`producer-secret-owner.test.ts`](../../../../packages/coding-agent/test/secrets/producer-secret-owner.test.ts).
 These tests do not prove installed-host configuration or shell end-to-end behavior.
 
 ## What this does not protect
