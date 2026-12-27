@@ -95,7 +95,6 @@ import { renderSecretInventory } from "./system-prompt-builder/secret-inventory"
 import { delegationStrength } from "./task/agent-settings";
 import { AgentOutputManager } from "./task/output-manager";
 import { wrapStreamFnWithProviderConcurrency } from "./task/provider-concurrency";
-import { type ClaimedTicket, TopicReplenishmentEngine } from "./task/topic-replenishment";
 import { shouldDisableReasoning, toReasoningEffort } from "./thinking";
 import {
 	BUILTIN_TOOLS,
@@ -257,6 +256,7 @@ import {
 	recordNewSessionDefaults,
 	recordNewSessionStart,
 } from "./session/startup-records";
+import { SessionReplenishment } from "./session/startup-replenishment";
 import {
 	createLeasedStreamFn,
 	createRequestHooks,
@@ -352,7 +352,7 @@ class SessionStartup {
 	#session: AgentSession | undefined;
 	#agent: Agent | undefined;
 	readonly #secretIntakeCleanup: Array<() => void> = [];
-	#replenishmentEngine: TopicReplenishmentEngine | null = null;
+	#replenishment!: SessionReplenishment;
 	readonly #sessionPolicy = () => this.#toolContextStore.getContext();
 
 	// Set by a step of `run` before any reader runs.
@@ -499,7 +499,7 @@ class SessionStartup {
 		}
 		this.#recordSessionStart(session);
 		this.#attachSession(session);
-		this.#startReplenishment();
+		this.#replenishment.start(this.#toolRegistry.get(TOOL.task));
 		const lspServers = await this.#startBackgroundWork(session);
 		return {
 			session,
@@ -514,75 +514,6 @@ class SessionStartup {
 			lspServers,
 			eventBus: this.#eventBus,
 		};
-	}
-
-	#startReplenishment(): void {
-		const options = this.#options;
-		if (isInProcessChildSession(options) || isSubagentSession(options)) return;
-		const taskTool = this.#toolRegistry.get(TOOL.task);
-		const productionExecutor =
-			options.replenishmentExecutor ??
-			(taskTool
-				? async (ticket: ClaimedTicket) => {
-						if (this.#session?.isDisposed) {
-							throw new Error(`Session disposed before dispatching ${ticket.id}`);
-						}
-						const toolCallId = `replenish-${ticket.id}-${Date.now().toString(36)}`;
-						const result = await taskTool.execute(
-							toolCallId,
-							{
-								task: ticket.prompt,
-								ticketId: ticket.id,
-								runId: ticket.runId,
-								ledgerPath: ticket.ledgerPath,
-							},
-							undefined,
-							undefined,
-							this.#toolContextStore.getContext(),
-						);
-						const resultsCount = result.details?.results?.length ?? 0;
-						const hasAsync = result.details?.async !== undefined;
-						if (result.isError && resultsCount === 0) {
-							const message = result.content
-								.filter(part => part.type === "text")
-								.map(part => part.text)
-								.join("\n");
-							throw new Error(message || `Native replenishment did not spawn a worker for ${ticket.id}`);
-						}
-						if (
-							!result.isError &&
-							!hasAsync &&
-							resultsCount === 0 &&
-							(result.details?.progress?.length ?? 0) === 0
-						) {
-							throw new Error(`Native replenishment did not spawn a worker for ${ticket.id}`);
-						}
-						return result;
-					}
-				: undefined);
-
-		const engine =
-			options.replenishmentEngine ??
-			new TopicReplenishmentEngine({
-				executor: productionExecutor,
-			});
-		if (options.replenishmentEngine && !engine.executor && productionExecutor) {
-			engine.setNativeExecutor(productionExecutor);
-		}
-		this.#replenishmentEngine = engine;
-
-		const activeRoster = this.#agentRegistry.list().map(ref => ({
-			id: ref.id,
-			status: ref.status,
-			role: ref.kind,
-			agentName: ref.displayName,
-			task: ref.activity,
-		}));
-		void engine.onSessionRecovery(activeRoster).catch(err => {
-			logger.warn("TopicReplenishmentEngine: session recovery failed", {
-				error: errorMessage(err),
-			});
-		});
 	}
 
 	/**
@@ -895,7 +826,12 @@ class SessionStartup {
 					],
 				}
 			: options;
-		const pendingDetachedReplenish = new Set<string>();
+		this.#replenishment = new SessionReplenishment({
+			options,
+			agentRegistry: this.#agentRegistry,
+			session: () => this.#session,
+			getToolContext: () => this.#toolContextStore.getContext(),
+		});
 		this.#tools = await createSessionToolSession({
 			options: toolSessionOptions,
 			sessionManager,
@@ -927,82 +863,7 @@ class SessionStartup {
 				authStorage: this.#authStorage,
 				modelRegistry: this.#modelRegistry,
 				asyncJobManager: this.#scopedAsyncJobManager,
-				onSubagentStart: record => {
-					this.#replenishmentEngine?.onWorkerStart(record);
-				},
-				onSubagentStartFailed: async record => {
-					const engine = this.#replenishmentEngine;
-					if (!engine) return;
-					await engine.onWorkerStartFailed(record);
-					if (record.ticketId) return;
-					if (record.detached) {
-						pendingDetachedReplenish.add(record.agentId);
-						return;
-					}
-					if (this.#session?.isDisposed) return;
-					const activeRoster = this.#agentRegistry.list().map(ref => ({
-						id: ref.id,
-						status: ref.status,
-						role: ref.kind,
-						agentName: ref.displayName,
-						task: ref.activity,
-					}));
-					void engine.replenish(activeRoster).catch(err => {
-						logger.warn("TopicReplenishmentEngine: failed task recovery failed", {
-							error: errorMessage(err),
-						});
-					});
-				},
-				onSubagentComplete: async (record, options) => {
-					const engine = this.#replenishmentEngine;
-					if (!engine) return;
-					const activeRoster = this.#agentRegistry.list().map(ref => ({
-						id: ref.id,
-						status: ref.status,
-						role: ref.kind,
-						agentName: ref.displayName,
-						task: ref.activity,
-					}));
-					await engine.onWorkerComplete(
-						{
-							agentId: record.agentId,
-							agentName: record.agentName,
-							task: record.task,
-							status: record.status,
-							exitCode: record.exitCode,
-							durationMs: record.durationMs,
-							error: record.error,
-							ticketId: record.ticketId,
-							runId: record.runId,
-							structuredResult: record.structuredResult,
-						},
-						activeRoster,
-						options?.detached ? { deferReplenish: true } : undefined,
-					);
-					if (options?.detached) {
-						pendingDetachedReplenish.add(record.agentId);
-					}
-				},
-				onSubagentSettled: async record => {
-					if (!pendingDetachedReplenish.delete(record.agentId)) return;
-					const engine = this.#replenishmentEngine;
-					if (!engine || this.#session?.isDisposed) return;
-					const activeRoster = this.#agentRegistry
-						.list()
-						.filter(ref => ref.id !== record.agentId)
-						.map(ref => ({
-							id: ref.id,
-							status: ref.status,
-							role: ref.kind,
-							agentName: ref.displayName,
-							task: ref.activity,
-						}));
-					await engine.replenish(activeRoster).catch(err => {
-						logger.warn("TopicReplenishmentEngine: post-settlement replenishment failed", {
-							error: errorMessage(err),
-						});
-					});
-				},
+				...this.#replenishment.toolSessionHooks(),
 			},
 		});
 		if (prepared) {
