@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto";
 import type { Settings } from "../config/settings";
 import { callTool, connectToServer, disconnectServer, listTools } from "../mcp/client";
 import type { MCPServerConnection } from "../mcp/types";
+import { memoriesPrompts } from "../prompts/memories/rows";
 import { abortedPartway } from "../tools/core/aborted-partway";
 import { throwIfAborted } from "../tools/core/tool-errors";
-import instructions from "./basic-memory-instructions.md" with { type: "text" };
 import type {
 	MemoryBackend,
 	MemoryBackendSaveInput,
@@ -269,7 +269,7 @@ export const basicMemoryBackend: MemoryBackend = {
 	id: "basic-memory",
 	start() {}, // Explicit tools own connections; no background sync or automatic retention.
 	async buildDeveloperInstructions() {
-		return instructions;
+		return memoriesPrompts["memories/basic-memory-instructions"].text;
 	},
 	async clear() {
 		throw new Error(

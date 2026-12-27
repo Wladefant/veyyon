@@ -8,6 +8,7 @@ import { InternalUrlRouter } from "../src/internal-urls";
 import { basicMemoryBackend, readBasicMemory, retainBasicMemory, searchBasicMemory } from "../src/memory/basic-memory";
 import { resolveMemoryBackend } from "../src/memory/resolve";
 import { createMemoryRuntimeContext } from "../src/memory/runtime";
+import { memoriesPrompts } from "../src/prompts/memories/rows";
 import { MemoryRecallTool } from "../src/tools/agent/memory-recall";
 import { MemoryReflectTool } from "../src/tools/agent/memory-reflect";
 import { MemoryRetainTool } from "../src/tools/agent/memory-retain";
@@ -230,9 +231,9 @@ describe("Basic Memory stdio MCP query propagation", () => {
 			searchable: true,
 			scope: "pilot-vault",
 		});
-		await expect(basicMemoryBackend.buildDeveloperInstructions(directory, settings)).resolves.toContain(
-			"source notes for you to synthesize",
-		);
+		const developerInstructions = await basicMemoryBackend.buildDeveloperInstructions(directory, settings);
+		expect(developerInstructions).toBe(memoriesPrompts["memories/basic-memory-instructions"].text);
+		expect(developerInstructions).toContain("source notes for you to synthesize");
 		await expect(basicMemoryBackend.clear(directory, directory)).rejects.toThrow(/not deleted by \/memory clear/i);
 		await expect(basicMemoryBackend.enqueue(directory, directory)).rejects.toThrow(/no automatic session retention/i);
 	}, 20_000);

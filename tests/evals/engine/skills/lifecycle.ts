@@ -1,16 +1,15 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { createHash } from "node:crypto";
-import revisionPrompt from "./revision-prompt.md" with { type: "text" };
 import { prompt } from "@veyyon/utils";
-import { InProcessClient, discoverSharedInfra } from "../../backends/in-process/client";
-import { splitTasks } from "../task-splits";
+import { discoverSharedInfra, InProcessClient } from "../../backends/in-process/client";
 import type { TaskDescriptor } from "../contracts";
-import type { FrozenSkillArm } from "./arms";
-import { markFinalSkillSelectionVerified } from "./final-use";
 import { canonicalizeConfig, computeVariantFingerprint } from "../plan/variant-matrix";
+import { splitTasks } from "../task-splits";
 import { parseModelId } from "../trial/model";
-import { buildSkillArms } from "./arms";
+import { buildSkillArms, type FrozenSkillArm } from "./arms";
+import { markFinalSkillSelectionVerified } from "./final-use";
+import { SKILL_LIFECYCLE_PROMPTS } from "./prompts/registry";
 
 function digest(value: string): string {
 	return createHash("sha256").update(value).digest("hex");
@@ -619,7 +618,7 @@ export function buildFeedbackOnlyPrompt(input: {
 		if (outcome.reward === null || outcome.error) throw new Error(`Feedback task ${task.id} has no graded outcome.`);
 		return { taskId: task.id, reward: outcome.reward, feedback: outcome.feedback ?? "" };
 	});
-	return prompt.render(revisionPrompt, {
+	return prompt.render(SKILL_LIFECYCLE_PROMPTS["revision-prompt"].text, {
 		skillName: input.skillName,
 		content: input.content,
 		feedback: JSON.stringify(feedback),

@@ -95,6 +95,7 @@ export const PROMPT_IDS: readonly string[] = [
 	"goals/goal-todo-context",
 	"goals/guided-goal-interview",
 	"goals/guided-goal-system",
+	"memories/basic-memory-instructions",
 	"memories/consolidation",
 	"memories/consolidation-short",
 	"memories/consolidation_system",
