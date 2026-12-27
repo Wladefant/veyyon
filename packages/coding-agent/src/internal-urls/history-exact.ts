@@ -12,7 +12,7 @@ import { createReadStream } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import type { SessionEntry } from "@veyyon/kernel/session/session-entries";
-import { isAbortError } from "@veyyon/utils";
+import { isAbortError } from "@veyyon/utils/abortable";
 
 const DEFAULT_PAGE_CHARACTERS = 8_000;
 const MAX_PAGE_CHARACTERS = 12_000;
@@ -205,8 +205,10 @@ function scanTopLevelMembers(raw: string): TopLevelMemberScan {
 					let valueStart = next + 1;
 					while (/\s/.test(raw[valueStart] ?? "")) valueStart++;
 					const member = readBoundedJsonString(raw, valueStart)?.value;
-					if ((key === "type" && member === "session") ||
-						(key === "id" && typeof member === "string" && ADDRESSABLE_HISTORY_ID.test(member))) {
+					if (
+						(key === "type" && member === "session") ||
+						(key === "id" && typeof member === "string" && ADDRESSABLE_HISTORY_ID.test(member))
+					) {
 						nestedIdentityCandidate = true;
 					}
 				}
@@ -281,8 +283,10 @@ function scanTopLevelMembers(raw: string): TopLevelMemberScan {
 						if (raw[valueCursor - 1] === '"' && valueCursor - valueStart <= MAX_ID_MEMBER_JSON_CHARACTERS) {
 							try {
 								const member = JSON.parse(raw.slice(valueStart, valueCursor)) as unknown;
-								if ((key === "type" && member === "session") ||
-									(key === "id" && typeof member === "string" && ADDRESSABLE_HISTORY_ID.test(member))) {
+								if (
+									(key === "type" && member === "session") ||
+									(key === "id" && typeof member === "string" && ADDRESSABLE_HISTORY_ID.test(member))
+								) {
 									arrayIdentityCandidate = true;
 								}
 							} catch {
@@ -297,8 +301,7 @@ function scanTopLevelMembers(raw: string): TopLevelMemberScan {
 		// Before the first root member, an object/array/scalar opener cannot be
 		// a valid JSON object prefix. Do not let it shift later identity keys
 		// into a nested depth where the scanner would mistake them for metadata.
-		if (depth === 1 && arrayDepth === 0 && !rootMemberSeen &&
-			char.trim().length > 0 && char !== "}") {
+		if (depth === 1 && arrayDepth === 0 && !rootMemberSeen && char.trim().length > 0 && char !== "}") {
 			identityAmbiguous = true;
 		}
 		if (char === "{" || char === "[") {
@@ -341,8 +344,12 @@ function inspectMalformedIdentitySuffix(line: string): { invalidIdentity: boolea
 	const objectStart = trimmed.indexOf("{");
 	if (objectStart < 0) return { invalidIdentity: false };
 	const scanned = scanTopLevelMembers(trimmed.slice(objectStart));
-	const invalidIdentity = scanned.identityAmbiguous || scanned.sessionTypeMember ||
-		scanned.duplicates.has("type") || scanned.duplicates.has("id") || scanned.duplicates.has("parentId");
+	const invalidIdentity =
+		scanned.identityAmbiguous ||
+		scanned.sessionTypeMember ||
+		scanned.duplicates.has("type") ||
+		scanned.duplicates.has("id") ||
+		scanned.duplicates.has("parentId");
 	return {
 		invalidIdentity,
 		claimedId: invalidIdentity ? undefined : scanned.claimedId,
@@ -351,13 +358,15 @@ function inspectMalformedIdentitySuffix(line: string): { invalidIdentity: boolea
 
 /** Whether a bounded structural scan found an identity-bearing claim. */
 function hasBrokenIdentity(scanned: TopLevelMemberScan): boolean {
-	return scanned.sessionTypeMember ||
+	return (
+		scanned.sessionTypeMember ||
 		scanned.arrayIdentityCandidate ||
 		scanned.duplicates.has("type") ||
 		scanned.duplicates.has("id") ||
 		scanned.duplicates.has("parentId") ||
 		scanned.claimedId !== undefined ||
-		(scanned.identityAmbiguous && scanned.nestedIdentityCandidate);
+		(scanned.identityAmbiguous && scanned.nestedIdentityCandidate)
+	);
 }
 
 /** Reject identity-bearing fragments before a valid session header. */
@@ -374,11 +383,7 @@ function resemblesBrokenHeader(line: string): boolean {
 	return objectStart >= 0 && hasBrokenIdentity(scanTopLevelMembers(trimmed.slice(objectStart)));
 }
 
-function isBraceLeadingLegacyTitle(
-	line: string,
-	admission: StoredAdmissionState,
-	initialPlainTitle: boolean,
-): boolean {
+function isBraceLeadingLegacyTitle(line: string, admission: StoredAdmissionState, initialPlainTitle: boolean): boolean {
 	if (admission.headerSeen || admission.entrySeen || admission.titleSeen || initialPlainTitle) return false;
 	if (!line.trimStart().startsWith("{")) return false;
 	try {
@@ -404,8 +409,13 @@ function decodeStoredRecord(raw: string, state: StoredAdmissionState): StoredRec
 			// Duplicate identity members are never safe to ignore, even in a
 			// sibling. A repeated session header is an identity boundary even
 			// when its duplicated member is otherwise unrelated metadata.
-			if (!state.headerSeen || sessionTypeMember ||
-				duplicates.has("type") || duplicates.has("id") || duplicates.has("parentId")) {
+			if (
+				!state.headerSeen ||
+				sessionTypeMember ||
+				duplicates.has("type") ||
+				duplicates.has("id") ||
+				duplicates.has("parentId")
+			) {
 				state.invalidIdentity = true;
 				state.sessionId = undefined;
 			}
@@ -502,7 +512,8 @@ function isStoredEntry(entry: StoredEntryShape): entry is { type: string; id: st
 		typeof entry.type === "string" &&
 		entry.type.trim().length > 0 &&
 		entry.type.length <= MAX_RECORD_TYPE_CHARACTERS &&
-		(entry.parentId === undefined || entry.parentId === null ||
+		(entry.parentId === undefined ||
+			entry.parentId === null ||
 			(typeof entry.parentId === "string" && ADDRESSABLE_HISTORY_ID.test(entry.parentId)))
 	);
 }
@@ -742,13 +753,14 @@ export async function readStoredHistoryEntry(
 					}
 					if (suffix.claimedId) {
 						const detail = claimedIdError(suffix.claimedId, parents, malformedClaims);
-						if (detail) return {
-							status: "unavailable",
-							entryId: request.entryId,
-							sessionId,
-							source: "stored-jsonl",
-							detail,
-						};
+						if (detail)
+							return {
+								status: "unavailable",
+								entryId: request.entryId,
+								sessionId,
+								source: "stored-jsonl",
+								detail,
+							};
 						malformedClaims.add(suffix.claimedId);
 					}
 				} else if (initialPlainTitle) {
@@ -769,13 +781,14 @@ export async function readStoredHistoryEntry(
 				// parent field is otherwise invalid.
 				if (decoded.claimedId) {
 					const detail = claimedIdError(decoded.claimedId, parents, malformedClaims);
-					if (detail) return {
-						status: "unavailable",
-						entryId: request.entryId,
-						sessionId,
-						source: "stored-jsonl",
-						detail,
-					};
+					if (detail)
+						return {
+							status: "unavailable",
+							entryId: request.entryId,
+							sessionId,
+							source: "stored-jsonl",
+							detail,
+						};
 					malformedClaims.add(decoded.claimedId);
 				}
 				continue;
@@ -901,7 +914,7 @@ async function measureEntryBytesBounded(
 	const ancestors = new Set<object>();
 	const frames: TraversalFrame[] = [];
 
-	let current: unknown = root;
+	const current: unknown = root;
 	let hasCurrent = true;
 
 	while (hasCurrent || frames.length > 0) {
@@ -1202,14 +1215,15 @@ export async function searchStoredHistoryEntries(
 					}
 					if (suffix.claimedId) {
 						const detail = claimedIdError(suffix.claimedId, parents, malformedClaims);
-						if (detail) return {
-							status: "unavailable",
-							sessionId,
-							query: request.query,
-							source: "stored-jsonl",
-							matches: [],
-							detail,
-						};
+						if (detail)
+							return {
+								status: "unavailable",
+								sessionId,
+								query: request.query,
+								source: "stored-jsonl",
+								matches: [],
+								detail,
+							};
 						malformedClaims.add(suffix.claimedId);
 					}
 				} else if (initialPlainTitle) {
@@ -1237,14 +1251,15 @@ export async function searchStoredHistoryEntries(
 				}
 				if (decoded.claimedId) {
 					const detail = claimedIdError(decoded.claimedId, parents, malformedClaims);
-					if (detail) return {
-						status: "unavailable",
-						sessionId,
-						query: request.query,
-						source: "stored-jsonl",
-						matches: [],
-						detail,
-					};
+					if (detail)
+						return {
+							status: "unavailable",
+							sessionId,
+							query: request.query,
+							source: "stored-jsonl",
+							matches: [],
+							detail,
+						};
 					malformedClaims.add(decoded.claimedId);
 				}
 				continue;

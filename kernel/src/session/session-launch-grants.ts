@@ -1,6 +1,6 @@
 import { isUtf8 } from "node:buffer";
 import path from "node:path";
-import { stringifyJson } from "@veyyon/utils";
+import { stringifyJson } from "@veyyon/utils/json";
 import { isRecord } from "@veyyon/utils/type-guards";
 import { SUBAGENT_LAUNCH_GRANT_ENTRY_TYPE, type SubagentLaunchGrant } from "./session-entries";
 
@@ -74,7 +74,8 @@ function isRepoList(value: unknown): value is string[] {
 			!/^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]+$(?![\s\S])/u.test(repo) ||
 			repo.endsWith("/.") ||
 			repo.endsWith("/..")
-		) return false;
+		)
+			return false;
 		const scope = repo.toLowerCase();
 		if (seen.has(scope)) return false;
 		seen.add(scope);
@@ -83,7 +84,12 @@ function isRepoList(value: unknown): value is string[] {
 }
 
 export function isSubagentRepoGrants(value: unknown): value is SubagentLaunchGrant["grants"] {
-	return isRecord(value) && hasExactKeys(value, GRANT_KEYS) && isRepoList(value.mergeRepos) && isRepoList(value.dismissRepos);
+	return (
+		isRecord(value) &&
+		hasExactKeys(value, GRANT_KEYS) &&
+		isRepoList(value.mergeRepos) &&
+		isRepoList(value.dismissRepos)
+	);
 }
 
 function bad(problem: string): SubagentLaunchGrantCheck {
@@ -116,10 +122,13 @@ export function validateSubagentLaunchGrant(value: unknown): SubagentLaunchGrant
 	if (!hasExactKeys(value, RECEIPT_KEYS)) return bad("the record keys are not exactly the v1 receipt keys");
 	if (value.type !== SUBAGENT_LAUNCH_GRANT_ENTRY_TYPE) return bad("the record type is not subagent_launch_grant");
 	if (value.version !== 1) return bad("the receipt version is not 1");
-	if (typeof value.rootSessionId !== "string" || !SESSION_ID.test(value.rootSessionId)) return bad("`rootSessionId` is not a UUID");
+	if (typeof value.rootSessionId !== "string" || !SESSION_ID.test(value.rootSessionId))
+		return bad("`rootSessionId` is not a UUID");
 	if (!isNonEmptyString(value.agentId)) return bad("`agentId` is not a non-empty string");
-	if (typeof value.childSessionId !== "string" || !SESSION_ID.test(value.childSessionId)) return bad("`childSessionId` is not a UUID");
-	if (typeof value.sessionFile !== "string" || !path.isAbsolute(value.sessionFile)) return bad("`sessionFile` is not absolute");
+	if (typeof value.childSessionId !== "string" || !SESSION_ID.test(value.childSessionId))
+		return bad("`childSessionId` is not a UUID");
+	if (typeof value.sessionFile !== "string" || !path.isAbsolute(value.sessionFile))
+		return bad("`sessionFile` is not absolute");
 	const grants = value.grants;
 	if (!isSubagentRepoGrants(grants)) return bad("both grant actions must list distinct OWNER/REPO scopes");
 	return {

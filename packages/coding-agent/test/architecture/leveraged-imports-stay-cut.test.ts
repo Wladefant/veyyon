@@ -1071,7 +1071,7 @@ describe("a cheap value is owned by a leaf, and a file that wants only it names 
 			.map(specifier => path.relative(SRC, path.resolve(SRC, "modes/terminal", specifier)));
 
 		expect(resolved).not.toContain("task");
-		expect(resolved).toContain("task/types");
+		expect(resolved).toContain(path.join("task", "types"));
 	});
 
 	it("nobody calls MCPManager.instance() to read the slot", () => {

@@ -25,7 +25,7 @@ import type { FileHandle } from "node:fs/promises";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { loadSessionHistoryReadOnly, type ReadOnlySessionHistory } from "@veyyon/kernel/session/session-loader";
-import { isAbortError } from "@veyyon/utils";
+import { isAbortError } from "@veyyon/utils/abortable";
 import type { AgentRef } from "../registry/agent-registry";
 import { AgentRegistry } from "../registry/agent-registry";
 import { formatSessionHistoryMarkdownDetailedAsync } from "../session/session-history-format";

@@ -24,7 +24,7 @@ import {
 	getExtensionUISelectOptionLabel,
 } from "../extensibility/extensions/types";
 import { APPROVAL_SELECT_OPTIONS } from "../extensibility/extensions/wrapper";
-import { theme } from "../theme/theme";
+import { theme } from "../theme/theme-binding";
 import { writeFrame } from "./frames";
 import type {
 	ApprovalInteraction,
