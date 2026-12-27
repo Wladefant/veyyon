@@ -1954,21 +1954,23 @@ function collectConditionalHashOffsets(
 				}
 				continue;
 			}
-			const afterOpen = skipPosixLineContinuations(line, i + 1);
-			if (line[afterOpen] === "(") {
-				const arith = arithmeticDoubleParenEnd(line, i, undefined, undefined, false, cache);
-				if (arith !== undefined) {
-					markCaseStarted();
-					cmdPos = false;
-					wordStart = false;
-					prefixMod = undefined;
-					i = arith.end - 1;
-					continue;
+			const prevCh = prevNonLineContinuationChar(line, i);
+			const isWordParen = prevCh === "=" || prevCh === "<" || prevCh === ">";
+			if (!isWordParen) {
+				const afterOpen = skipPosixLineContinuations(line, i + 1);
+				if (line[afterOpen] === "(") {
+					const arith = arithmeticDoubleParenEnd(line, i, undefined, undefined, false, cache);
+					if (arith !== undefined) {
+						markCaseStarted();
+						cmdPos = false;
+						wordStart = false;
+						prefixMod = undefined;
+						i = arith.end - 1;
+						continue;
+					}
 				}
 			}
 			markCaseStarted();
-			const prevCh = prevNonLineContinuationChar(line, i);
-			const isWordParen = prevCh === "=" || prevCh === "<" || prevCh === ">";
 			frameStack.push(isWordParen ? { kind: "wordparen" } : { kind: "group" });
 			cmdPos = true;
 			wordStart = true;
