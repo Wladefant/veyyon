@@ -282,11 +282,18 @@ The desktop binary supports offscreen rendering for visual verification:
 ```sh
 cargo run -p veyyon-desktop -- scene render 'capability-gate/turn-control-*' --out desktop-scenes
 cargo run -p veyyon-desktop -- scene render '*' --contact-sheet --out desktop-scenes
+cargo run -p veyyon-desktop -- scene render 'whole-window/*' --out desktop-scenes --atlas-manifest desktop-scenes/desktop-run.json
 ```
 
 `scene list` prints the scene catalogue. `scene render` writes PNG files for the
 matching scenes. Capability scenes include draft text, so submission controls
 are actionable when the host capability is available.
+
+`--atlas-manifest <path>` opts in to writing a deterministic `pinthread-atlas`
+`desktop-run.json` manifest listing every rendered capture (`view`, `title`,
+`screenshot`, `os`, `dpiScale`, `theme`, `viewport`). Screenshot paths under
+the manifest's directory are recorded as POSIX relative paths; paths outside it
+fall back to canonical POSIX paths.
 
 `--contact-sheet` tiles the matched scenes into one captioned sheet. A set too
 large for one texture and one readback buffer is split across

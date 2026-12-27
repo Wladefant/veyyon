@@ -99,6 +99,11 @@ pub struct RenderCommand {
 	/// Directory the PNGs are written under.
 	#[arg(long, default_value = "target/desktop-scenes")]
 	pub out: PathBuf,
+
+	/// Write a `pinthread-atlas` `desktop-run.json` manifest listing every
+	/// rendered capture at this path.
+	#[arg(long, value_name = "PATH")]
+	pub atlas_manifest: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

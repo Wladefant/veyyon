@@ -6,6 +6,7 @@
 //! line of measurements per frame so a judgement is made on numbers beside
 //! the image rather than on the image alone.
 
+pub mod atlas;
 pub mod build;
 pub mod render;
 pub mod seed;
@@ -20,6 +21,10 @@ use veyyon_desktop_scene::{
 use veyyon_desktop_tokens::{Theme, TokenError, Tokens, dump_to_dir};
 
 pub use self::{
+	atlas::{
+		AtlasCapture, AtlasManifest, AtlasManifestError, AtlasViewport, current_os,
+		resolve_screenshot_path, title_for_scene, validate_manifest_path, write_atlas_manifest,
+	},
 	build::{SceneBuildError, SceneRoot, build},
 	render::{Assets, Rendered, SceneRenderError, SceneWindow, matching},
 	seed::{Built, SCENE_CLOCK_MS, Seed},
@@ -163,6 +168,9 @@ fn render(
 	registry: &SceneRegistry,
 	command: &RenderCommand,
 ) -> Result<(), Box<dyn std::error::Error>> {
+	if let Some(manifest_path) = &command.atlas_manifest {
+		validate_manifest_path(manifest_path)?;
+	}
 	let scenes = matching(registry, &command.pattern)?;
 	let theme = command.frame.theme(bundle)?;
 	let assets = Assets {
@@ -173,6 +181,7 @@ fn render(
 	let options = command.frame.options();
 	let mut cx = headless_context()?;
 	let mut cells = Vec::with_capacity(scenes.len());
+	let mut captures = Vec::new();
 	let mut rendered = 0usize;
 	let mut window = SceneWindow::open(&mut cx, &options)?;
 	for scene in &scenes {
@@ -195,6 +204,15 @@ fn render(
 			let path = png_path(&command.out, &scene.name);
 			write_png(&sheet_cell.frame, &path)?;
 			println!("\t-> {}", path.display());
+			if let Some(manifest_path) = &command.atlas_manifest {
+				captures.push(AtlasCapture::for_scene(
+					&scene.name,
+					&path,
+					manifest_path,
+					&options,
+					&theme.appearance,
+				)?);
+			}
 		}
 	}
 	if rendered == 0 {
@@ -202,9 +220,34 @@ fn render(
 	}
 	drop(window);
 	if command.contact_sheet {
-		write_sheets(&mut cx, cells, command)?;
+		let sheets = write_sheets(&mut cx, cells, command)?;
+		if let Some(manifest_path) = &command.atlas_manifest {
+			for sheet in sheets {
+				captures.push(AtlasCapture::for_contact_sheet(
+					&sheet.view,
+					&sheet.title,
+					&sheet.path,
+					manifest_path,
+					sheet.viewport,
+					options.scale_factor,
+					&theme.appearance,
+				)?);
+			}
+		}
+	}
+	if let Some(manifest_path) = &command.atlas_manifest {
+		let manifest = AtlasManifest::new(captures)?;
+		write_atlas_manifest(&manifest, manifest_path)?;
+		println!("atlas manifest -> {}", manifest_path.display());
 	}
 	Ok(())
+}
+
+struct WrittenSheet {
+	view:     String,
+	title:    String,
+	path:     PathBuf,
+	viewport: AtlasViewport,
 }
 
 /// Writes the sheet set the cells need.
@@ -216,28 +259,40 @@ fn write_sheets(
 	cx: &mut veyyon_gpui::HeadlessAppContext,
 	cells: Vec<SheetCell>,
 	command: &RenderCommand,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<Vec<WrittenSheet>, Box<dyn std::error::Error>> {
 	let grid = SheetGrid::new(command.columns);
 	let options = command.frame.options();
 	let pages = page(cells, grid, options.scale_factor);
 	let paged = pages.len() > 1;
+	let mut written = Vec::with_capacity(pages.len());
 	for (index, cells) in pages.into_iter().enumerate() {
 		let count = cells.len();
 		let sheet = tile(cx, cells, grid, options.scale_factor)?;
-		let name = if paged {
-			format!("contact-sheet-{:02}.png", index + 1)
+		let (view, title, name) = if paged {
+			let page_no = index + 1;
+			(
+				format!("contact-sheet-{page_no:02}"),
+				format!("Contact Sheet {page_no:02}"),
+				format!("contact-sheet-{page_no:02}.png"),
+			)
 		} else {
-			"contact-sheet.png".to_owned()
+			("contact-sheet".to_owned(), "Contact Sheet".to_owned(), "contact-sheet.png".to_owned())
 		};
 		let path = command.out.join(name);
 		write_png(&sheet, &path)?;
 		println!("{count} cells -> {}", path.display());
+		let viewport = AtlasViewport::new(
+			sheet.logical_width().round().max(1.0) as u32,
+			sheet.logical_height().round().max(1.0) as u32,
+		)?;
+		written.push(WrittenSheet { view, title, path, viewport });
 	}
-	Ok(())
+	Ok(written)
 }
 
 /// `out/<surface>/<state>.png`.
-fn png_path(out: &Path, scene_name: &str) -> PathBuf {
+#[must_use]
+pub fn png_path(out: &Path, scene_name: &str) -> PathBuf {
 	let mut path = out.to_path_buf();
 	for part in scene_name.split('/') {
 		path.push(part);
