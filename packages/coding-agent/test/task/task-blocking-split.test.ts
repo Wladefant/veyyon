@@ -18,6 +18,7 @@
  *    and reports the failed spawn.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as os from "node:os";
 import { AsyncJobManager } from "@veyyon/coding-agent/async/job-manager";
 import { Settings } from "@veyyon/coding-agent/config/settings";
 import { AgentLifecycleManager } from "@veyyon/coding-agent/registry/agent-lifecycle";
@@ -63,7 +64,7 @@ const BLOCKING_AGENT_ENABLED = { "agent.agents": { scout: { enabled: true } } } 
 
 function createSession(options: { manager?: AsyncJobManager; settings?: Record<string, unknown> } = {}): ToolSession {
 	return makeToolSession({
-		cwd: "/tmp",
+		cwd: os.tmpdir(),
 		hasUI: false,
 		settings: Settings.isolated({
 			"async.enabled": true,
@@ -133,6 +134,8 @@ describe("task per-item blocking split", () => {
 		const started: string[] = [];
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
 			const id = options.id ?? "?";
+			// Mirror runSubprocess reporting "ready" so detached progress flips from "pending" to "running".
+			options.onStartupPhase?.("ready");
 			started.push(id);
 			const gate = Promise.withResolvers<void>();
 			gates.set(id, gate);
@@ -191,6 +194,8 @@ describe("task per-item blocking split", () => {
 		const started: string[] = [];
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
 			const id = options.id ?? "?";
+			// Mirror runSubprocess reporting "ready" so detached progress flips from "pending" to "running".
+			options.onStartupPhase?.("ready");
 			started.push(id);
 			const gate = Promise.withResolvers<void>();
 			gates.set(id, gate);
