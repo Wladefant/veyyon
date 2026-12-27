@@ -8,6 +8,7 @@ import {
 	atomicWriteFileSync,
 	atomicWriteFileWith,
 	atomicWriteJson,
+	retryWindowsRename,
 } from "../src/atomic-write";
 import { type FsError, isFsError } from "../src/fs-error";
 import { TempDir } from "../src/temp";
@@ -1364,5 +1365,101 @@ describe("atomicWriteFile retryRename", () => {
 		expect(attempts).toBe(1);
 		expect(movedTarget).toBe(false);
 		expect(fs.readFileSync(target, "utf8")).toBe("before\n");
+	});
+});
+
+describe("retryWindowsRename", () => {
+	it("retries transient Windows denials with an active AbortSignal and returns the succeeding value", async () => {
+		setPlatform("win32");
+		const controller = new AbortController();
+		let attempts = 0;
+		try {
+			const result = await retryWindowsRename(() => {
+				attempts++;
+				if (attempts < 3) {
+					throw Object.assign(new Error(`transient denial ${attempts}`), {
+						code: attempts === 1 ? "EBUSY" : "EPERM",
+					});
+				}
+				return "published";
+			}, controller.signal);
+
+			expect(result).toBe("published");
+			expect(attempts).toBe(3);
+			// Aborting after completion must not affect the already-settled retry.
+			controller.abort("late-abort");
+		} finally {
+			restorePlatform();
+		}
+	});
+
+	it("rejects immediately with the exact abort reason when the signal is already aborted", async () => {
+		setPlatform("win32");
+		const controller = new AbortController();
+		controller.abort("pre-aborted");
+		let attempts = 0;
+		try {
+			const thrown = await retryWindowsRename(() => {
+				attempts++;
+				throw Object.assign(new Error("transient EPERM"), { code: "EPERM" });
+			}, controller.signal).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+
+			expect(Object.is(thrown, "pre-aborted")).toBe(true);
+			expect(attempts).toBe(1);
+		} finally {
+			restorePlatform();
+		}
+	});
+
+	it("cancels an in-flight retry backoff and surfaces the exact abort reason", async () => {
+		setPlatform("win32");
+		const controller = new AbortController();
+		let attempts = 0;
+		try {
+			const pending = retryWindowsRename(() => {
+				attempts++;
+				if (attempts === 2) {
+					queueMicrotask(() => controller.abort("cancelled-mid-backoff"));
+				}
+				throw Object.assign(new Error("transient EACCES"), { code: "EACCES" });
+			}, controller.signal);
+
+			const thrown = await pending.then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			expect(Object.is(thrown, "cancelled-mid-backoff")).toBe(true);
+			expect(attempts).toBe(2);
+		} finally {
+			restorePlatform();
+		}
+	});
+
+	it("surfaces default AbortError when aborted without a custom reason", async () => {
+		setPlatform("win32");
+		const controller = new AbortController();
+		let attempts = 0;
+		try {
+			const pending = retryWindowsRename(() => {
+				attempts++;
+				if (attempts === 2) {
+					queueMicrotask(() => controller.abort());
+				}
+				throw Object.assign(new Error("transient EEXIST"), { code: "EEXIST" });
+			}, controller.signal);
+
+			const thrown = await pending.then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			expect(Object.is(thrown, controller.signal.reason)).toBe(true);
+			expect((thrown as Error).name).toBe("AbortError");
+			expect(attempts).toBe(2);
+		} finally {
+			restorePlatform();
+		}
 	});
 });

@@ -16,6 +16,7 @@
 
 ### Changed
 
+- Avoid importing `node:timers/promises` at module load in `@veyyon/utils/atomic-write` by using global `setTimeout` for Windows rename retry backoff, keeping the first-frame import graph free of cold timer runtimes ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Fold the private Win32 native ACL helper (`windows-acl-native`) into `windows-acl` to keep the `@veyyon/utils` barrel narrow ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Allow journal writers to cancel file lock waits and Windows rename backoff (Refs #1225).
 
