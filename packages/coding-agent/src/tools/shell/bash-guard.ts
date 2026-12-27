@@ -503,11 +503,26 @@ export interface CommandSpan {
 	readonly end: number;
 }
 
+interface ExtractedSubstitution {
+	readonly text: string;
+	readonly unclosed: boolean;
+	readonly ownerSpanIndex: number;
+	readonly start?: number;
+}
+
+interface SubstitutionScanBudget {
+	chars: number;
+	readonly limit: number;
+	exceeded: boolean;
+	readonly seen: Map<string, number>;
+}
+
 interface QuotedHeredocBody {
 	readonly body: string;
 	readonly bodyStart: number;
 	readonly bodyEnd: number;
 	readonly proseSink: boolean;
+	readonly substitutions?: readonly ExtractedSubstitution[];
 }
 
 interface HeredocBudget {
@@ -523,6 +538,9 @@ interface CommandSpanState {
 	heredocLimitExceeded?: boolean;
 	heredocRestartOffsets?: number[];
 	quotedHeredocBodies?: QuotedHeredocBody[];
+	keepQuotedHeredocSpans?: boolean;
+	topLevelSpans?: CommandSpan[];
+	extractedSubstitutions?: ExtractedSubstitution[];
 	substitutionSpanIndices?: number[];
 	continuePastUnclosed?: boolean;
 	visitedFreshLineStarts?: Set<number>;
@@ -567,9 +585,20 @@ const MAX_ARITH_SCAN_DEPTH = 128;
 const MAX_HEREDOC_BODY_DEPTH = 8;
 const MAX_HEREDOC_OPENERS = 48;
 const MAX_FLAT_HEREDOC_RESTARTS = 48;
+const MAX_SUBSTITUTION_DEPTH = 16;
+const MAX_UNCLOSED_SUBSTITUTION_DEPTH = 2;
 
 function maxFlatScanChars(commandLength: number): number {
 	return Math.max(commandLength * 4, 32_768);
+}
+
+function createSubstitutionScanBudget(commandLength: number): SubstitutionScanBudget {
+	return {
+		chars: 0,
+		limit: Math.max(commandLength * 4, 32_768),
+		exceeded: false,
+		seen: new Map(),
+	};
 }
 
 function createScanCache(line: string, heredocBudget: HeredocBudget = { openers: 0, exceeded: false }): ScanCache {
@@ -792,9 +821,10 @@ function legacyArithmeticEnd(
 	const localState: CommandSpanState = {};
 	const finish = (end: number): number => {
 		const unclosed = localState.unclosed === true || cache.depthExceeded;
-		bucket.set(openBracket, { end, substitutions: localSubs, unclosed });
-		if (substitutions !== undefined && localSubs.length > 0) {
-			substitutions.push(...localSubs);
+		const emitted = end === -1 ? [] : localSubs;
+		bucket.set(openBracket, { end, substitutions: emitted, unclosed });
+		if (substitutions !== undefined && emitted.length > 0) {
+			substitutions.push(...emitted);
 		}
 		if (state && unclosed) state.unclosed = true;
 		return end;
@@ -1249,8 +1279,20 @@ function extractUnquotedHeredocSubstitutions(
 	substitutions?: string[],
 	state?: CommandSpanState,
 	heredocBudget?: HeredocBudget,
+	extracted?: ExtractedSubstitution[],
 ): void {
 	const cache = createScanCache(body, heredocBudget);
+	const pushSub = (text: string, unclosed: boolean): void => {
+		substitutions?.push(text);
+		extracted?.push({ text, unclosed, ownerSpanIndex: -1 });
+	};
+	const collectClosed = <T>(run: (target: string[] | undefined) => T): T => {
+		if (substitutions === undefined && extracted === undefined) return run(undefined);
+		const target: string[] = [];
+		const result = run(target);
+		for (const item of target) pushSub(item, false);
+		return result;
+	};
 	for (let i = 0; i < body.length; i += 1) {
 		if (cache.heredocBudget.exceeded) break;
 		const ch = body[i]!;
@@ -1271,7 +1313,9 @@ function extractUnquotedHeredocSubstitutions(
 			if (next === "(") {
 				const afterOpen = skipPosixLineContinuations(body, afterDollar + 1);
 				if (body[afterOpen] === "(") {
-					const arith = arithmeticDoubleParenEnd(body, afterDollar, substitutions, state, true, cache);
+					const arith = collectClosed(target =>
+						arithmeticDoubleParenEnd(body, afterDollar, target, state, true, cache),
+					);
 					if (arith !== undefined) {
 						i = arith.end - 1;
 						continue;
@@ -1280,14 +1324,14 @@ function extractUnquotedHeredocSubstitutions(
 				const found = commandSubstitutionEnd(body, afterDollar, "posix", true, cache);
 				if (found === -1 && state) state.unclosed = true;
 				const stop = found === -1 ? body.length : found;
-				if (substitutions !== undefined) {
-					substitutions.push(body.slice(afterDollar + 1, found === -1 ? stop : stop - 1));
-				}
+				pushSub(body.slice(afterDollar + 1, found === -1 ? stop : stop - 1), found === -1);
 				i = stop - 1;
 				continue;
 			}
 			if (next === "[") {
-				const found = legacyArithmeticEnd(body, afterDollar, false, substitutions, state, true, cache);
+				const found = collectClosed(target =>
+					legacyArithmeticEnd(body, afterDollar, false, target, state, true, cache),
+				);
 				if (found !== -1) {
 					i = found - 1;
 					continue;
@@ -1298,9 +1342,7 @@ function extractUnquotedHeredocSubstitutions(
 			const end = backtickEnd(body, i + 1);
 			if (end === -1 && state) state.unclosed = true;
 			const stop = end === -1 ? body.length : end + 1;
-			if (substitutions !== undefined) {
-				substitutions.push(body.slice(i + 1, end === -1 ? body.length : end).replace(/\\([$\\`])/g, "$1"));
-			}
+			pushSub(body.slice(i + 1, end === -1 ? body.length : end).replace(/\\([$\\`])/g, "$1"), end === -1);
 			i = stop - 1;
 		}
 	}
@@ -2310,6 +2352,31 @@ export function splitCommandSpans(
 			state.substitutionSpanIndices.push(state.substitutionSpanIndices.length >= beforeCount ? spanIndex : -1);
 		}
 	};
+	const absBase = state?.absoluteOffset ?? 0;
+	const recordSubstitution = (text: string, unclosed: boolean, ownerSpanIndex: number, startOffset?: number): void => {
+		if (substitutions !== undefined) {
+			const before = substitutions.length;
+			substitutions.push(text);
+			padSubSpanIndices(before, ownerSpanIndex);
+		}
+		if (state?.extractedSubstitutions !== undefined && text.trim() !== "") {
+			state.extractedSubstitutions.push({
+				text,
+				unclosed,
+				ownerSpanIndex,
+				...(startOffset !== undefined ? { start: absBase + startOffset } : {}),
+			});
+		}
+	};
+	const collectClosedSubstitutions = <T>(run: (target: string[] | undefined) => T, startOffset?: number): T => {
+		if (substitutions === undefined && state?.extractedSubstitutions === undefined) {
+			return run(undefined);
+		}
+		const target: string[] = [];
+		const result = run(target);
+		for (const item of target) recordSubstitution(item, false, -1, startOffset);
+		return result;
+	};
 	let current = "";
 	let start = 0;
 	let chunkStart = 0;
@@ -2338,7 +2405,11 @@ export function splitCommandSpans(
 			if (pending.segmentEnd === undefined) pending.segmentEnd = end;
 		}
 		const text = getCurrent(end).trim();
-		if (text !== "") spans.push({ text, start, end });
+		if (text !== "") {
+			const span: CommandSpan = { text, start, end };
+			spans.push(span);
+			state?.topLevelSpans?.push(span);
+		}
 		current = "";
 		start = end + 1;
 		chunkStart = end + 1;
@@ -2373,7 +2444,7 @@ export function splitCommandSpans(
 				if (!proseSink) {
 					cache.sawNonProseHeredoc = true;
 				}
-				if (heredoc.quoted && state?.quotedHeredocBodies !== undefined) {
+				if (heredoc.quoted && state?.quotedHeredocBodies !== undefined && !state.keepQuotedHeredocSpans) {
 					state.quotedHeredocBodies.push({
 						body,
 						bodyStart: consumed.bodyStart,
@@ -2382,11 +2453,19 @@ export function splitCommandSpans(
 					});
 					continue;
 				}
-				if (!heredoc.quoted && substitutions !== undefined) {
-					const beforeSub = substitutions.length;
-					extractUnquotedHeredocSubstitutions(body, substitutions, state, heredocBudget);
+				if (!heredoc.quoted && (substitutions !== undefined || state?.extractedSubstitutions !== undefined)) {
+					const beforeSub = substitutions?.length ?? 0;
+					const extractBudget = substitutions === undefined ? { openers: 0, exceeded: false } : heredocBudget;
+					extractUnquotedHeredocSubstitutions(
+						body,
+						substitutions,
+						state,
+						extractBudget,
+						state?.extractedSubstitutions,
+					);
 					padSubSpanIndices(beforeSub, -1);
-					if (heredocBudget.exceeded) {
+					if (extractBudget.exceeded) {
+						heredocBudget.exceeded = true;
 						cache.heredocLimitExceeded = true;
 						break;
 					}
@@ -2396,6 +2475,9 @@ export function splitCommandSpans(
 					cache.heredocLimitExceeded = true;
 					break;
 				}
+				const collectQuotedBodySubs = heredoc.quoted && state?.quotedHeredocBodies !== undefined;
+				const quotedBodySubs: ExtractedSubstitution[] | undefined =
+					collectQuotedBodySubs && state?.extractedSubstitutions !== undefined ? [] : undefined;
 				// Always scan heredoc bodies fail-closed (never skip them for data sinks,
 				// because a persistent shell session can redefine commands like `cat` or
 				// `tee` across calls). If a body ends with an unclosed quote, also scan
@@ -2404,12 +2486,15 @@ export function splitCommandSpans(
 				let nestedTailCount = 0;
 				while (bodyOffset <= body.length) {
 					const beforeNestedSubs = substitutions?.length ?? 0;
-					const nestedState: CommandSpanState = { heredocBudget };
+					const nestedState: CommandSpanState = {
+						heredocBudget,
+						...(quotedBodySubs !== undefined ? { extractedSubstitutions: quotedBodySubs } : {}),
+					};
 					const nestedSpans = splitCommandSpans(
 						bodyOffset === 0 ? body : body.slice(bodyOffset),
 						ignoreComments,
 						syntax,
-						substitutions,
+						heredoc.quoted && !collectQuotedBodySubs ? substitutions : undefined,
 						nestedState,
 						heredocs,
 						heredocDepth + 1,
@@ -2441,6 +2526,15 @@ export function splitCommandSpans(
 					nestedTailCount += 1;
 					if (nestedTailCount > MAX_UNCLOSED_QUOTE_TAIL_RESTARTS) break;
 					bodyOffset += nestedState.unclosedQuoteIndex + 1;
+				}
+				if (collectQuotedBodySubs) {
+					state.quotedHeredocBodies?.push({
+						body,
+						bodyStart: consumed.bodyStart,
+						bodyEnd: consumed.bodyEnd,
+						proseSink,
+						...(quotedBodySubs !== undefined ? { substitutions: quotedBodySubs } : {}),
+					});
 				}
 			}
 			start = bodyPos;
@@ -2532,10 +2626,11 @@ export function splitCommandSpans(
 				if (syntax === "posix") {
 					const afterOpen = skipPosixLineContinuations(line, afterDollar + 1);
 					if (line[afterOpen] === "(") {
-						const beforeArithSubs = substitutions?.length ?? 0;
-						const arith = arithmeticDoubleParenEnd(line, afterDollar, substitutions, state, heredocs, cache);
+						const arith = collectClosedSubstitutions(
+							target => arithmeticDoubleParenEnd(line, afterDollar, target, state, heredocs, cache),
+							index,
+						);
 						if (arith !== undefined) {
-							padSubSpanIndices(beforeArithSubs, -1);
 							if (afterDollar > index + 1) appendReplacement(index, "$", afterDollar);
 							index = arith.end - 1;
 							continue;
@@ -2557,9 +2652,12 @@ export function splitCommandSpans(
 					}
 				}
 				const stop = found === -1 ? line.length : found;
-				const beforeSub = substitutions?.length ?? 0;
-				substitutions?.push(line.slice(afterDollar + 1, found === -1 ? stop : stop - 1));
-				padSubSpanIndices(beforeSub, spans.length);
+				recordSubstitution(
+					line.slice(afterDollar + 1, found === -1 ? stop : stop - 1),
+					found === -1,
+					spans.length,
+					index,
+				);
 				if (afterDollar > index + 1) appendReplacement(index, "$", afterDollar);
 				index = stop - 1;
 				continue;
@@ -2568,9 +2666,10 @@ export function splitCommandSpans(
 				wordStart = false;
 				prevUnescapedRedirect = false;
 				prevUnescapedGt = false;
-				const beforeLegacySubs = substitutions?.length ?? 0;
-				const found = legacyArithmeticEnd(line, afterDollar, quote === '"', substitutions, state, heredocs, cache);
-				padSubSpanIndices(beforeLegacySubs, -1);
+				const found = collectClosedSubstitutions(
+					target => legacyArithmeticEnd(line, afterDollar, quote === '"', target, state, heredocs, cache),
+					index,
+				);
 				if (found !== -1) {
 					if (afterDollar > index + 1) appendReplacement(index, "$", afterDollar);
 					index = found - 1;
@@ -2619,9 +2718,12 @@ export function splitCommandSpans(
 				}
 			}
 			const stop = end === -1 ? line.length : end + 1;
-			const beforeBt = substitutions?.length ?? 0;
-			substitutions?.push(line.slice(index + 1, end === -1 ? line.length : end).replace(/\\([$\\`])/g, "$1"));
-			padSubSpanIndices(beforeBt, -1);
+			recordSubstitution(
+				line.slice(index + 1, end === -1 ? line.length : end).replace(/\\([$\\`])/g, "$1"),
+				end === -1,
+				-1,
+				index,
+			);
 			index = stop - 1;
 			continue;
 		}
@@ -2677,14 +2779,17 @@ export function splitCommandSpans(
 		) {
 			const afterOpen = skipPosixLineContinuations(line, index + 1);
 			if (line[afterOpen] === "(") {
-				const beforeArithSubs = substitutions?.length ?? 0;
-				const arith = arithmeticDoubleParenEnd(line, index, substitutions, state, heredocs, cache);
+				const arith = collectClosedSubstitutions(
+					target => arithmeticDoubleParenEnd(line, index, target, state, heredocs, cache),
+					index,
+				);
 				if (arith !== undefined) {
-					padSubSpanIndices(beforeArithSubs, -1);
 					push(index);
 					const innerText = line.slice(arith.innerStart, arith.innerEnd).trim();
 					if (innerText !== "") {
-						spans.push({ text: innerText, start: arith.innerStart, end: arith.innerEnd });
+						const span: CommandSpan = { text: innerText, start: arith.innerStart, end: arith.innerEnd };
+						spans.push(span);
+						state?.topLevelSpans?.push(span);
 					}
 					start = arith.end;
 					chunkStart = arith.end;
@@ -2848,6 +2953,9 @@ function commandSubstitutionEnd(
 		cache.cmdSub.set(open, -1);
 		return -1;
 	}
+	if (line[open + 1] === ")") {
+		return open + 2;
+	}
 	if (syntax === "posix") {
 		const afterOpen = skipPosixLineContinuations(line, open + 1);
 		if (line[afterOpen] === "(") {
@@ -2863,6 +2971,7 @@ function commandSubstitutionEnd(
 		{ kind: "cmdsub", openIndex: open, cmdPos: true, wordStart: true, pendingHeredocs: [] },
 	];
 	const failClosed = (): -1 => {
+		if (cache.sawHeredoc) cache.sawNonProseHeredoc = true;
 		for (const item of stack) {
 			if (item.kind === "cmdsub" && item.openIndex !== undefined) {
 				cache.cmdSub.set(item.openIndex, -1);
@@ -3733,6 +3842,14 @@ export const SHELL_MAINTAINED_VARIABLES: ReadonlySet<string> = new Set([
 	"REPLY",
 ]);
 
+function isAsciiIdentStart(code: number): boolean {
+	return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
+}
+
+function isAsciiIdentContinue(code: number): boolean {
+	return isAsciiIdentStart(code) || (code >= 48 && code <= 57);
+}
+
 /**
  * Any `${…}` form carrying an OPERATOR, which this module does not model.
  *
@@ -3742,8 +3859,35 @@ export const SHELL_MAINTAINED_VARIABLES: ReadonlySet<string> = new Set([
  * with `/`, and `judgeDeleteTarget` waved them past: `rm -rf ${VAR:-/}` with
  * VAR unset runs `rm -rf /`. Treated as unknown, which is what every other
  * expansion the guard cannot resolve is.
+ *
+ * Implemented as a single linear pass instead of a backtracking regex so inputs
+ * with many unclosed `${...` sequences and no closing `}` stay O(n).
  */
-const OPERATOR_EXPANSION = /\$\{[^}]*[^A-Za-z0-9_}][^}]*\}|\$\{[^A-Za-z_]/;
+function hasOperatorExpansion(text: string): boolean {
+	let pos = text.indexOf("${");
+	if (pos === -1) return false;
+	let noMoreClosingBraces = false;
+	while (pos !== -1) {
+		const start = pos + 2;
+		if (start >= text.length) return false;
+		if (!isAsciiIdentStart(text.charCodeAt(start))) return true;
+		if (noMoreClosingBraces) {
+			pos = text.indexOf("${", start);
+			continue;
+		}
+		const close = text.indexOf("}", start);
+		if (close === -1) {
+			noMoreClosingBraces = true;
+			pos = text.indexOf("${", start);
+			continue;
+		}
+		for (let i = start + 1; i < close; i += 1) {
+			if (!isAsciiIdentContinue(text.charCodeAt(i))) return true;
+		}
+		pos = text.indexOf("${", close + 1);
+	}
+	return false;
+}
 
 /**
  * Expand the parts of a word whose value is knowable, and say so when a part is
@@ -3813,7 +3957,7 @@ export function expandWord(
 		// before any substitution so a `${VAR:-/}` cannot be partly rewritten.
 		// `unmodelled` because the form carries its own value: `${VAR:-/}` with
 		// VAR unset IS `/`, which the text says outright.
-		if (OPERATOR_EXPANSION.test(text)) return { text, unknown: true, emptied: false, unmodelled: true };
+		if (hasOperatorExpansion(text)) return { text, unknown: true, emptied: false, unmodelled: true };
 
 		text = text.replace(/\$\{HOME\}|\$HOME\b/g, home);
 		let emptiedByEnv = false;
@@ -4471,18 +4615,148 @@ export function isHostIsolatedContainerRun(words: readonly ExpandedWord[]): bool
  * length instead: every other character stays where it was, and blanking can
  * only remove text, never spell a match the line did not contain.
  */
+function collectGuardSubstitutions(
+	spans: readonly CommandSpan[],
+	extracted: readonly ExtractedSubstitution[],
+	quotedBodies: readonly QuotedHeredocBody[],
+	prosePreChecksPass: boolean,
+): ExtractedSubstitution[] {
+	const collected: ExtractedSubstitution[] = [];
+	for (const sub of extracted) {
+		if (prosePreChecksPass && !sub.unclosed && sub.ownerSpanIndex >= 0) {
+			const ownerSpan = spans[sub.ownerSpanIndex];
+			if (
+				ownerSpan !== undefined &&
+				isAllowedProseSubHostSpan(ownerSpan.text) &&
+				isSingleBareCatQuotedHeredoc(sub.text)
+			) {
+				continue;
+			}
+		}
+		collected.push(sub);
+	}
+	for (const entry of quotedBodies) {
+		if (prosePreChecksPass && entry.proseSink) continue;
+		if (entry.substitutions !== undefined && entry.substitutions.length > 0) {
+			collected.push(...entry.substitutions);
+		}
+	}
+	return collected;
+}
+
+function filterFlatGuardSubstitutions(
+	subs: readonly ExtractedSubstitution[],
+	quotedBodies: readonly QuotedHeredocBody[],
+	prosePreChecksPass: boolean,
+): ExtractedSubstitution[] {
+	if (!prosePreChecksPass || subs.length === 0) return [...subs];
+	const proseRanges = quotedBodies.filter(entry => entry.proseSink && entry.bodyEnd > entry.bodyStart);
+	if (proseRanges.length === 0) return [...subs];
+	return subs.filter(sub => {
+		if (sub.start === undefined) return true;
+		return !proseRanges.some(range => sub.start! >= range.bodyStart && sub.start! < range.bodyEnd);
+	});
+}
+
+type SubstitutionVisitOutcome<T> = { readonly hit: T } | { readonly limitExceeded: true } | undefined;
+
+function visitGuardSubstitutions<T>(
+	substitutions: readonly ExtractedSubstitution[],
+	subDepth: number,
+	unclosedDepth: number,
+	budget: SubstitutionScanBudget,
+	check: (
+		subText: string,
+		nextSubDepth: number,
+		nextUnclosedDepth: number,
+		budget: SubstitutionScanBudget,
+	) => T | undefined,
+	shouldStop: (value: T) => boolean = () => true,
+	interpretedDepth = 0,
+): SubstitutionVisitOutcome<T> {
+	let fallback: T | undefined;
+	for (const sub of substitutions) {
+		if (sub.text.trim() === "") continue;
+		const nextUnclosedDepth = sub.unclosed ? unclosedDepth + 1 : unclosedDepth;
+		if (sub.unclosed && nextUnclosedDepth > MAX_UNCLOSED_SUBSTITUTION_DEPTH) {
+			continue;
+		}
+		const nextSubDepth = sub.unclosed ? subDepth : subDepth + 1;
+		if (!sub.unclosed && nextSubDepth > MAX_SUBSTITUTION_DEPTH) {
+			budget.exceeded = true;
+			return { limitExceeded: true };
+		}
+		budget.chars += sub.text.length + 1;
+		if (budget.chars > budget.limit) {
+			if (!sub.unclosed) {
+				budget.exceeded = true;
+				return { limitExceeded: true };
+			}
+			continue;
+		}
+		const seenKey =
+			interpretedDepth === 0 && nextUnclosedDepth === 0
+				? sub.text
+				: `${interpretedDepth}\0${nextUnclosedDepth}\0${sub.text}`;
+		const seenDepth = budget.seen.get(seenKey);
+		if (seenDepth !== undefined && seenDepth >= nextSubDepth) continue;
+		const result = check(sub.text, nextSubDepth, nextUnclosedDepth, budget);
+		if (budget.exceeded) return { limitExceeded: true };
+		if (result !== undefined) {
+			if (shouldStop(result)) return { hit: result };
+			fallback ??= result;
+		}
+		budget.seen.set(seenKey, nextSubDepth);
+	}
+	return fallback !== undefined ? { hit: fallback } : undefined;
+}
+
+function hostReachableCommandInner(
+	command: string,
+	home: string,
+	env: NodeJS.ProcessEnv,
+	subDepth: number,
+	unclosedDepth: number,
+	budget: SubstitutionScanBudget,
+): string {
+	let result = command;
+	const exposedSubs: string[] = [];
+	for (const span of splitCommandSpans(command)) {
+		const words = splitWords(span.text).map(word => expandWord(word, home, env));
+		if (words.length === 0 || !isHostIsolatedContainerRun(words)) continue;
+		result = result.slice(0, span.start) + " ".repeat(span.end - span.start) + result.slice(span.end);
+		if (!span.text.includes("$") && !span.text.includes("`")) continue;
+		const spanSubs: ExtractedSubstitution[] = [];
+		const spanState: CommandSpanState = { extractedSubstitutions: spanSubs };
+		splitCommandSpans(span.text, false, "posix", undefined, spanState, true);
+		for (const sub of spanSubs) {
+			if (sub.text.trim() === "") continue;
+			const nextUnclosedDepth = sub.unclosed ? unclosedDepth + 1 : unclosedDepth;
+			if (sub.unclosed && nextUnclosedDepth > MAX_UNCLOSED_SUBSTITUTION_DEPTH) continue;
+			const nextSubDepth = sub.unclosed ? subDepth : subDepth + 1;
+			if (!sub.unclosed && nextSubDepth > MAX_SUBSTITUTION_DEPTH) {
+				exposedSubs.push(sub.text);
+				continue;
+			}
+			budget.chars += sub.text.length + 1;
+			if (budget.chars > budget.limit) {
+				if (!sub.unclosed) exposedSubs.push(sub.text);
+				continue;
+			}
+			const hostSub = hostReachableCommandInner(sub.text, home, env, nextSubDepth, nextUnclosedDepth, budget);
+			if (hostSub.trim() !== "") exposedSubs.push(hostSub);
+		}
+	}
+	if (exposedSubs.length === 0) return result;
+	return `${result}\n${exposedSubs.join("\n")}`;
+}
+
 export function hostReachableCommand(
 	command: string,
 	home: string = resolveGuardHome(),
 	env: NodeJS.ProcessEnv = process.env,
 ): string {
-	let result = command;
-	for (const span of splitCommandSpans(command)) {
-		const words = splitWords(span.text).map(word => expandWord(word, home, env));
-		if (words.length === 0 || !isHostIsolatedContainerRun(words)) continue;
-		result = result.slice(0, span.start) + " ".repeat(span.end - span.start) + result.slice(span.end);
-	}
-	return result;
+	return hostReachableCommandInner(command, home, env, 0, 0, createSubstitutionScanBudget(command.length));
 }
 
 const PROCESS_STOP_PREFIX = /^(?:command|exec|builtin|then|do|else|if|elif|while|until|!|\{)$/;
@@ -4572,6 +4846,7 @@ function splitFlatCommandSpansWithTails(
 	command: string,
 	ignoreComments: boolean,
 	initialOffsets?: readonly number[],
+	extractedSubstitutions?: ExtractedSubstitution[],
 ): { spans: CommandSpan[]; limitExceeded: boolean } {
 	const all: CommandSpan[] = [];
 	const visitedFreshLineStarts = new Set<number>();
@@ -4598,6 +4873,7 @@ function splitFlatCommandSpansWithTails(
 			visitedFreshLineStarts,
 			absoluteOffset: offset,
 			stopAtVisitedFresh: true,
+			...(extractedSubstitutions !== undefined ? { extractedSubstitutions } : {}),
 		};
 		const spans = splitCommandSpans(slice, ignoreComments, "posix", undefined, sliceState, false);
 		charsScanned += sliceState.charsScanned ?? slice.length;
@@ -4608,7 +4884,16 @@ function splitFlatCommandSpansWithTails(
 			const condSlice = neutralizeConditionalHashes(slice, false);
 			if (condSlice.limitExceeded) return { spans: all, limitExceeded: true };
 			if (condSlice.masked !== undefined) {
-				const condSpans = splitCommandSpans(condSlice.masked, ignoreComments, "posix", undefined, undefined, false);
+				const condFlatState: CommandSpanState | undefined =
+					extractedSubstitutions !== undefined ? { extractedSubstitutions, absoluteOffset: offset } : undefined;
+				const condSpans = splitCommandSpans(
+					condSlice.masked,
+					ignoreComments,
+					"posix",
+					undefined,
+					condFlatState,
+					false,
+				);
 				for (const span of condSpans) {
 					all.push({ text: span.text, start: offset + span.start, end: offset + span.end });
 				}
@@ -4626,6 +4911,106 @@ function splitFlatCommandSpansWithTails(
 	return { spans: all, limitExceeded: false };
 }
 
+const BUILD_SLOT_SUB_LIMIT_DENIAL = "Refused command exceeding the shell substitution inspection limit.";
+
+function findBuildSlotDenialInner(
+	command: string,
+	canonical: string,
+	home: string,
+	env: NodeJS.ProcessEnv,
+	callEnv: Readonly<Record<string, string>> | undefined,
+	allowProseSink: boolean,
+	subDepth: number,
+	unclosedDepth: number,
+	budget: SubstitutionScanBudget,
+): string | undefined {
+	const primarySubs: ExtractedSubstitution[] = [];
+	const quotedHeredocBodies: QuotedHeredocBody[] = [];
+	const topLevelSpans: CommandSpan[] = [];
+	const state: CommandSpanState = {
+		extractedSubstitutions: primarySubs,
+		quotedHeredocBodies,
+		keepQuotedHeredocSpans: true,
+		topLevelSpans,
+	};
+	const primarySpans = splitCommandSpans(command, true, "posix", undefined, state, true);
+	if (state.heredocLimitExceeded) {
+		return "Refused command exceeding the shell heredoc inspection limit.";
+	}
+	const primary = findBuildSlotDenialInSpans(primarySpans, canonical, home, env, callEnv);
+	if (primary) return primary;
+	const prosePreChecksPass =
+		allowProseSink &&
+		state.sawHeredoc === true &&
+		(quotedHeredocBodies.length > 0 || primarySubs.length > 0) &&
+		passesProseSinkWholeCommandPreChecks(command, topLevelSpans);
+	const checkSubs = (subs: readonly ExtractedSubstitution[]): string | undefined => {
+		const outcome = visitGuardSubstitutions(
+			subs,
+			subDepth,
+			unclosedDepth,
+			budget,
+			(subText, nextSub, nextUnclosed, b) =>
+				findBuildSlotDenialInner(subText, canonical, home, env, callEnv, false, nextSub, nextUnclosed, b),
+		);
+		if (outcome && "limitExceeded" in outcome) return BUILD_SLOT_SUB_LIMIT_DENIAL;
+		return outcome?.hit;
+	};
+	const primarySubDenial = checkSubs(
+		collectGuardSubstitutions(primarySpans, primarySubs, quotedHeredocBodies, prosePreChecksPass),
+	);
+	if (primarySubDenial) return primarySubDenial;
+	if (state.sawHeredoc) {
+		const collectFlatSubs = !(prosePreChecksPass && !state.sawNonProseHeredoc);
+		const flatSubs: ExtractedSubstitution[] | undefined = collectFlatSubs ? [] : undefined;
+		const flat = splitFlatCommandSpansWithTails(command, true, collectFlatRestartOffsets(command, state), flatSubs);
+		if (flat.limitExceeded) {
+			return "Refused command exceeding the shell heredoc inspection limit.";
+		}
+		const flatDenial = findBuildSlotDenialInSpans(flat.spans, canonical, home, env, callEnv);
+		if (flatDenial) return flatDenial;
+		if (flatSubs !== undefined) {
+			const flatSubDenial = checkSubs(
+				filterFlatGuardSubstitutions(flatSubs, quotedHeredocBodies, prosePreChecksPass),
+			);
+			if (flatSubDenial) return flatSubDenial;
+		}
+	}
+	if (command.includes("#")) {
+		const cond = neutralizeConditionalHashes(command, true);
+		if (cond.limitExceeded) {
+			return "Refused command exceeding the shell conditional inspection limit.";
+		}
+		if (cond.masked !== undefined) {
+			const condSubs: ExtractedSubstitution[] = [];
+			const condQuotedBodies: QuotedHeredocBody[] = [];
+			const condTopLevelSpans: CommandSpan[] = [];
+			const condState: CommandSpanState = {
+				extractedSubstitutions: condSubs,
+				quotedHeredocBodies: condQuotedBodies,
+				keepQuotedHeredocSpans: true,
+				topLevelSpans: condTopLevelSpans,
+			};
+			const condSpans = splitCommandSpans(cond.masked, true, "posix", undefined, condState, true);
+			if (condState.heredocLimitExceeded) {
+				return "Refused command exceeding the shell heredoc inspection limit.";
+			}
+			const condDenial = findBuildSlotDenialInSpans(condSpans, canonical, home, env, callEnv);
+			if (condDenial) return condDenial;
+			const condProsePass =
+				allowProseSink &&
+				condState.sawHeredoc === true &&
+				(condQuotedBodies.length > 0 || condSubs.length > 0) &&
+				passesProseSinkWholeCommandPreChecks(cond.masked, condTopLevelSpans);
+			const condSubDenial = checkSubs(
+				collectGuardSubstitutions(condSpans, condSubs, condQuotedBodies, condProsePass),
+			);
+			if (condSubDenial) return condSubDenial;
+		}
+	}
+	return undefined;
+}
+
 export function findBuildSlotDenial(
 	command: string,
 	helperPath: string,
@@ -4635,37 +5020,17 @@ export function findBuildSlotDenial(
 	const canonicalPath = helperPath.replaceAll("\\", "/");
 	const canonical = process.platform === "win32" ? canonicalPath.toLowerCase() : canonicalPath;
 	const home = resolveGuardHome(env);
-	const state: CommandSpanState = {};
-	const primarySpans = splitCommandSpans(command, true, "posix", undefined, state, true);
-	if (state.heredocLimitExceeded) {
-		return "Refused command exceeding the shell heredoc inspection limit.";
-	}
-	const primary = findBuildSlotDenialInSpans(primarySpans, canonical, home, env, callEnv);
-	if (primary) return primary;
-	if (state.sawHeredoc) {
-		const flat = splitFlatCommandSpansWithTails(command, true, collectFlatRestartOffsets(command, state));
-		if (flat.limitExceeded) {
-			return "Refused command exceeding the shell heredoc inspection limit.";
-		}
-		const flatDenial = findBuildSlotDenialInSpans(flat.spans, canonical, home, env, callEnv);
-		if (flatDenial) return flatDenial;
-	}
-	if (command.includes("#")) {
-		const cond = neutralizeConditionalHashes(command, true);
-		if (cond.limitExceeded) {
-			return "Refused command exceeding the shell conditional inspection limit.";
-		}
-		if (cond.masked !== undefined) {
-			const condState: CommandSpanState = {};
-			const condSpans = splitCommandSpans(cond.masked, true, "posix", undefined, condState, true);
-			if (condState.heredocLimitExceeded) {
-				return "Refused command exceeding the shell heredoc inspection limit.";
-			}
-			const condDenial = findBuildSlotDenialInSpans(condSpans, canonical, home, env, callEnv);
-			if (condDenial) return condDenial;
-		}
-	}
-	return undefined;
+	return findBuildSlotDenialInner(
+		command,
+		canonical,
+		home,
+		env,
+		callEnv,
+		true,
+		0,
+		0,
+		createSubstitutionScanBudget(command.length),
+	);
 }
 
 const PROCESS_STOP_DENIAL = "Stopping processes by name or pattern is blocked. Use a verified process ID (PID).";
@@ -4675,6 +5040,9 @@ function findBroadProcessStopInSpans(
 	env: NodeJS.ProcessEnv,
 	home: string,
 	depth: number,
+	subDepth: number,
+	unclosedDepth: number,
+	budget: SubstitutionScanBudget,
 ): string | undefined {
 	for (const { text } of spans) {
 		const words = splitWords(text).map(word => expandWord(word, home, env));
@@ -4708,8 +5076,110 @@ function findBroadProcessStopInSpans(
 			const executable = processCommandName(words[scriptIndex + offset]?.text ?? "");
 			if (isBroadProcessStop(executable, words, scriptIndex + offset + 1)) return PROCESS_STOP_DENIAL;
 		}
-		const inner = findBroadProcessStopDenial(script, env, home, depth + 1);
+		const inner = findBroadProcessStopDenialInner(
+			script,
+			env,
+			home,
+			depth + 1,
+			false,
+			subDepth,
+			unclosedDepth,
+			budget,
+		);
 		if (inner) return inner;
+	}
+	return undefined;
+}
+
+function findBroadProcessStopDenialInner(
+	command: string,
+	env: NodeJS.ProcessEnv,
+	home: string,
+	depth: number,
+	allowProseSink: boolean,
+	subDepth: number,
+	unclosedDepth: number,
+	budget: SubstitutionScanBudget,
+): string | undefined {
+	if (depth > MAX_INTERPRETED_SHELL_DEPTH) return undefined;
+	if (command === "") return undefined;
+	const primarySubs: ExtractedSubstitution[] = [];
+	const quotedHeredocBodies: QuotedHeredocBody[] = [];
+	const topLevelSpans: CommandSpan[] = [];
+	const state: CommandSpanState = {
+		extractedSubstitutions: primarySubs,
+		quotedHeredocBodies,
+		keepQuotedHeredocSpans: true,
+		topLevelSpans,
+	};
+	const primarySpans = splitCommandSpans(command, true, "posix", undefined, state, true);
+	if (state.heredocLimitExceeded) return PROCESS_STOP_DENIAL;
+	const primary = findBroadProcessStopInSpans(primarySpans, env, home, depth, subDepth, unclosedDepth, budget);
+	if (primary) return primary;
+	const prosePreChecksPass =
+		allowProseSink &&
+		state.sawHeredoc === true &&
+		(quotedHeredocBodies.length > 0 || primarySubs.length > 0) &&
+		passesProseSinkWholeCommandPreChecks(command, topLevelSpans);
+	const checkSubs = (subs: readonly ExtractedSubstitution[]): string | undefined => {
+		const outcome = visitGuardSubstitutions(
+			subs,
+			subDepth,
+			unclosedDepth,
+			budget,
+			(subText, nextSub, nextUnclosed, b) =>
+				findBroadProcessStopDenialInner(subText, env, home, depth, false, nextSub, nextUnclosed, b),
+			() => true,
+			depth,
+		);
+		if (outcome && "limitExceeded" in outcome) return PROCESS_STOP_DENIAL;
+		return outcome?.hit;
+	};
+	const primarySubDenial = checkSubs(
+		collectGuardSubstitutions(primarySpans, primarySubs, quotedHeredocBodies, prosePreChecksPass),
+	);
+	if (primarySubDenial) return primarySubDenial;
+	if (state.sawHeredoc) {
+		const collectFlatSubs = !(prosePreChecksPass && !state.sawNonProseHeredoc);
+		const flatSubs: ExtractedSubstitution[] | undefined = collectFlatSubs ? [] : undefined;
+		const flat = splitFlatCommandSpansWithTails(command, true, collectFlatRestartOffsets(command, state), flatSubs);
+		if (flat.limitExceeded) return PROCESS_STOP_DENIAL;
+		const flatDenial = findBroadProcessStopInSpans(flat.spans, env, home, depth, subDepth, unclosedDepth, budget);
+		if (flatDenial) return flatDenial;
+		if (flatSubs !== undefined) {
+			const flatSubDenial = checkSubs(
+				filterFlatGuardSubstitutions(flatSubs, quotedHeredocBodies, prosePreChecksPass),
+			);
+			if (flatSubDenial) return flatSubDenial;
+		}
+	}
+	if (command.includes("#")) {
+		const cond = neutralizeConditionalHashes(command, true);
+		if (cond.limitExceeded) return PROCESS_STOP_DENIAL;
+		if (cond.masked !== undefined) {
+			const condSubs: ExtractedSubstitution[] = [];
+			const condQuotedBodies: QuotedHeredocBody[] = [];
+			const condTopLevelSpans: CommandSpan[] = [];
+			const condState: CommandSpanState = {
+				extractedSubstitutions: condSubs,
+				quotedHeredocBodies: condQuotedBodies,
+				keepQuotedHeredocSpans: true,
+				topLevelSpans: condTopLevelSpans,
+			};
+			const condSpans = splitCommandSpans(cond.masked, true, "posix", undefined, condState, true);
+			if (condState.heredocLimitExceeded) return PROCESS_STOP_DENIAL;
+			const condDenial = findBroadProcessStopInSpans(condSpans, env, home, depth, subDepth, unclosedDepth, budget);
+			if (condDenial) return condDenial;
+			const condProsePass =
+				allowProseSink &&
+				condState.sawHeredoc === true &&
+				(condQuotedBodies.length > 0 || condSubs.length > 0) &&
+				passesProseSinkWholeCommandPreChecks(cond.masked, condTopLevelSpans);
+			const condSubDenial = checkSubs(
+				collectGuardSubstitutions(condSpans, condSubs, condQuotedBodies, condProsePass),
+			);
+			if (condSubDenial) return condSubDenial;
+		}
 	}
 	return undefined;
 }
@@ -4721,31 +5191,16 @@ export function findBroadProcessStopDenial(
 	home: string = resolveGuardHome(),
 	depth = 0,
 ): string | undefined {
-	if (depth > MAX_INTERPRETED_SHELL_DEPTH) return undefined;
-	if (command === "") return undefined;
-	const state: CommandSpanState = {};
-	const primarySpans = splitCommandSpans(command, true, "posix", undefined, state, true);
-	if (state.heredocLimitExceeded) return PROCESS_STOP_DENIAL;
-	const primary = findBroadProcessStopInSpans(primarySpans, env, home, depth);
-	if (primary) return primary;
-	if (state.sawHeredoc) {
-		const flat = splitFlatCommandSpansWithTails(command, true, collectFlatRestartOffsets(command, state));
-		if (flat.limitExceeded) return PROCESS_STOP_DENIAL;
-		const flatDenial = findBroadProcessStopInSpans(flat.spans, env, home, depth);
-		if (flatDenial) return flatDenial;
-	}
-	if (command.includes("#")) {
-		const cond = neutralizeConditionalHashes(command, true);
-		if (cond.limitExceeded) return PROCESS_STOP_DENIAL;
-		if (cond.masked !== undefined) {
-			const condState: CommandSpanState = {};
-			const condSpans = splitCommandSpans(cond.masked, true, "posix", undefined, condState, true);
-			if (condState.heredocLimitExceeded) return PROCESS_STOP_DENIAL;
-			const condDenial = findBroadProcessStopInSpans(condSpans, env, home, depth);
-			if (condDenial) return condDenial;
-		}
-	}
-	return undefined;
+	return findBroadProcessStopDenialInner(
+		command,
+		env,
+		home,
+		depth,
+		true,
+		0,
+		0,
+		createSubstitutionScanBudget(command.length),
+	);
 }
 
 function processCommandName(word: string): string {
@@ -7041,6 +7496,9 @@ function findCriticalBashRiskInSpans(
 	env: NodeJS.ProcessEnv,
 	cwd: string,
 	depth: number,
+	subDepth: number,
+	unclosedDepth: number,
+	budget: SubstitutionScanBudget,
 ): CriticalBashRisk | undefined {
 	// Names this command line assigned from a `mktemp` substitution, carried
 	// across segments as provenance with no value attached. See isMktempCreation.
@@ -7052,6 +7510,7 @@ function findCriticalBashRiskInSpans(
 	// either. See carriedValue for what makes a value resolvable.
 	const carried = new Map<string, string | undefined>();
 	const stagedValues = new Map<string, string | undefined>();
+	let fallback: CriticalBashRisk | undefined;
 	for (const { text: segment } of spans) {
 		for (const entry of staged) {
 			if (entry.created) selfCreatedTemp.add(entry.name);
@@ -7150,7 +7609,10 @@ function findCriticalBashRiskInSpans(
 		if (isHostIsolatedContainerRun(words)) continue;
 
 		const overwrite = findTruncatingWriteRisk(words, home);
-		if (overwrite) return overwrite;
+		if (overwrite) {
+			if (overwrite.severity === "destroys") return overwrite;
+			fallback ??= overwrite;
+		}
 
 		// EVERY WORD IS A POSSIBLE COMMAND. This used to read `argv[0]` after
 		// stepping over `sudo` and friends, so anything else standing where the
@@ -7162,8 +7624,22 @@ function findCriticalBashRiskInSpans(
 		// position instead. A word that is not a delete command answers no, which
 		// is what the old scan did once and now does n times.
 		for (let position = 0; position < words.length; position += 1) {
-			const interpreted = findRiskInInterpretedShell(words, position, home, extraProtectedPaths, env, cwd, depth);
-			if (interpreted) return interpreted;
+			const interpreted = findRiskInInterpretedShell(
+				words,
+				position,
+				home,
+				extraProtectedPaths,
+				env,
+				cwd,
+				depth,
+				subDepth,
+				unclosedDepth,
+				budget,
+			);
+			if (interpreted) {
+				if (interpreted.severity === "destroys") return interpreted;
+				fallback ??= interpreted;
+			}
 			const commandName = basename(words[position]!.text);
 			if (!DESTRUCTIVE_VERBS.has(commandName)) continue;
 			const argv = words.slice(position);
@@ -7179,39 +7655,52 @@ function findCriticalBashRiskInSpans(
 				// destroy more of than it made. Judged on the RAW word, because the
 				// ambient value of the name is stale the moment the assignment ran.
 				if (namesSelfCreatedTemp(rawWords[position + index]!, selfCreatedTemp)) continue;
-				return {
+				const risk: CriticalBashRisk = {
 					command: commandName,
 					argument: candidate.text,
 					...(candidate.unknown ? {} : { target: normalizeAbsolutePath(candidate.text) }),
 					reason: `${commandName} would recursively remove ${verdict.reason}`,
 					severity: verdict.severity,
 				};
+				if (risk.severity === "destroys") return risk;
+				fallback ??= risk;
 			}
 		}
 	}
-	return undefined;
+	return fallback;
 }
 
-export function findCriticalBashRisk(
+function substitutionLimitRisk(): CriticalBashRisk {
+	return {
+		command: "substitution",
+		argument: "$(",
+		reason: "command exceeds the command substitution inspection limit, so there is no telling what it deletes",
+		severity: "destroys",
+	};
+}
+
+function findCriticalBashRiskInner(
 	command: string,
-	home: string = resolveGuardHome(),
-	extraProtectedPaths: readonly string[] = [],
-	env: NodeJS.ProcessEnv = process.env,
-	/**
-	 * Directory a relative delete target resolves against: the call's own `cwd`
-	 * argument when it has one, else the session's. Empty leaves relative targets
-	 * unjudged, which is the old behaviour.
-	 */
-	cwd = "",
-	/**
-	 * How many `sh -c` / `eval` strings deep this scan already is. A script
-	 * argument is shell text and has to be judged as shell text, so the scan
-	 * re-enters itself; the bound stops a self-referential command line from
-	 * spinning and is far above any real nesting.
-	 */
-	depth = 0,
+	home: string,
+	extraProtectedPaths: readonly string[],
+	env: NodeJS.ProcessEnv,
+	cwd: string,
+	depth: number,
+	allowProseSink: boolean,
+	inspectSubstitutions: boolean,
+	subDepth: number,
+	unclosedDepth: number,
+	budget: SubstitutionScanBudget,
 ): CriticalBashRisk | undefined {
-	const state: CommandSpanState = {};
+	const primarySubs: ExtractedSubstitution[] = [];
+	const quotedHeredocBodies: QuotedHeredocBody[] = [];
+	const topLevelSpans: CommandSpan[] = [];
+	const state: CommandSpanState = {
+		...(inspectSubstitutions ? { extractedSubstitutions: primarySubs } : {}),
+		quotedHeredocBodies,
+		keepQuotedHeredocSpans: true,
+		topLevelSpans,
+	};
 	const spans = splitCommandSpans(command, false, "posix", undefined, state, true);
 	if (state.heredocLimitExceeded) {
 		return {
@@ -7221,10 +7710,60 @@ export function findCriticalBashRisk(
 			severity: "destroys",
 		};
 	}
-	const primary = findCriticalBashRiskInSpans(spans, home, extraProtectedPaths, env, cwd, depth);
+	const primary = findCriticalBashRiskInSpans(
+		spans,
+		home,
+		extraProtectedPaths,
+		env,
+		cwd,
+		depth,
+		subDepth,
+		unclosedDepth,
+		budget,
+	);
 	if (primary?.severity === "destroys") return primary;
 	let fallback: CriticalBashRisk | undefined = primary;
+	const prosePreChecksPass =
+		allowProseSink &&
+		state.sawHeredoc === true &&
+		(quotedHeredocBodies.length > 0 || primarySubs.length > 0) &&
+		passesProseSinkWholeCommandPreChecks(command, topLevelSpans);
+	const checkSubs = (subs: readonly ExtractedSubstitution[]): CriticalBashRisk | undefined => {
+		if (!inspectSubstitutions || subs.length === 0) return undefined;
+		const outcome = visitGuardSubstitutions(
+			subs,
+			subDepth,
+			unclosedDepth,
+			budget,
+			(subText, nextSub, nextUnclosed, b) =>
+				findCriticalBashRiskInner(
+					subText,
+					home,
+					extraProtectedPaths,
+					env,
+					cwd,
+					depth,
+					false,
+					true,
+					nextSub,
+					nextUnclosed,
+					b,
+				),
+			risk => risk.severity === "destroys",
+			depth,
+		);
+		if (outcome && "limitExceeded" in outcome) return substitutionLimitRisk();
+		return outcome?.hit;
+	};
+	if (inspectSubstitutions) {
+		const primarySubRisk = checkSubs(
+			collectGuardSubstitutions(spans, primarySubs, quotedHeredocBodies, prosePreChecksPass),
+		);
+		if (primarySubRisk?.severity === "destroys") return primarySubRisk;
+		fallback ??= primarySubRisk;
+	}
 	if (state.sawHeredoc) {
+		const collectFlatSubs = inspectSubstitutions && !(prosePreChecksPass && !state.sawNonProseHeredoc);
 		const visitedFreshLineStarts = new Set<number>();
 		const visitedFreshWithEquals = new Set<number>();
 		const initialOffsets = collectFlatRestartOffsets(command, state);
@@ -7252,18 +7791,37 @@ export function findCriticalBashRisk(
 				visitedFreshLineStarts.add(flatOffset);
 			}
 			const slice = flatOffset === 0 ? command : command.slice(flatOffset);
+			const flatSubs: ExtractedSubstitution[] | undefined = collectFlatSubs ? [] : undefined;
 			const flatState: CommandSpanState = {
 				visitedFreshLineStarts,
 				visitedFreshWithEquals,
 				absoluteOffset: flatOffset,
 				stopAtVisitedFresh: true,
 				useEqualsVisitedFresh: equalsRestarts >= MAX_EQUALS_CARRIED_RESTARTS,
+				...(flatSubs !== undefined ? { extractedSubstitutions: flatSubs } : {}),
 			};
 			const flatSpans = splitCommandSpans(slice, false, "posix", undefined, flatState, false);
 			charsScanned += flatState.charsScanned ?? slice.length;
-			const flat = findCriticalBashRiskInSpans(flatSpans, home, extraProtectedPaths, env, cwd, depth);
+			const flat = findCriticalBashRiskInSpans(
+				flatSpans,
+				home,
+				extraProtectedPaths,
+				env,
+				cwd,
+				depth,
+				subDepth,
+				unclosedDepth,
+				budget,
+			);
 			if (flat?.severity === "destroys") return flat;
 			fallback ??= flat;
+			if (flatSubs !== undefined) {
+				const flatSubRisk = checkSubs(
+					filterFlatGuardSubstitutions(flatSubs, quotedHeredocBodies, prosePreChecksPass),
+				);
+				if (flatSubRisk?.severity === "destroys") return flatSubRisk;
+				fallback ??= flatSubRisk;
+			}
 			if (slice.includes("#")) {
 				const condSlice = neutralizeConditionalHashes(slice, false);
 				if (condSlice.limitExceeded) {
@@ -7275,10 +7833,32 @@ export function findCriticalBashRisk(
 					};
 				}
 				if (condSlice.masked !== undefined) {
-					const condSpans = splitCommandSpans(condSlice.masked, false, "posix", undefined, undefined, false);
-					const condFlat = findCriticalBashRiskInSpans(condSpans, home, extraProtectedPaths, env, cwd, depth);
+					const condFlatSubs: ExtractedSubstitution[] | undefined = collectFlatSubs ? [] : undefined;
+					const condFlatState: CommandSpanState | undefined =
+						condFlatSubs !== undefined
+							? { extractedSubstitutions: condFlatSubs, absoluteOffset: flatOffset }
+							: undefined;
+					const condSpans = splitCommandSpans(condSlice.masked, false, "posix", undefined, condFlatState, false);
+					const condFlat = findCriticalBashRiskInSpans(
+						condSpans,
+						home,
+						extraProtectedPaths,
+						env,
+						cwd,
+						depth,
+						subDepth,
+						unclosedDepth,
+						budget,
+					);
 					if (condFlat?.severity === "destroys") return condFlat;
 					fallback ??= condFlat;
+					if (condFlatSubs !== undefined) {
+						const condFlatSubRisk = checkSubs(
+							filterFlatGuardSubstitutions(condFlatSubs, quotedHeredocBodies, prosePreChecksPass),
+						);
+						if (condFlatSubRisk?.severity === "destroys") return condFlatSubRisk;
+						fallback ??= condFlatSubRisk;
+					}
 				}
 			}
 			if (slice.includes("=")) equalsRestarts += 1;
@@ -7303,7 +7883,15 @@ export function findCriticalBashRisk(
 			};
 		}
 		if (cond.masked !== undefined) {
-			const condState: CommandSpanState = {};
+			const condSubs: ExtractedSubstitution[] = [];
+			const condQuotedBodies: QuotedHeredocBody[] = [];
+			const condTopLevelSpans: CommandSpan[] = [];
+			const condState: CommandSpanState = {
+				...(inspectSubstitutions ? { extractedSubstitutions: condSubs } : {}),
+				quotedHeredocBodies: condQuotedBodies,
+				keepQuotedHeredocSpans: true,
+				topLevelSpans: condTopLevelSpans,
+			};
 			const condSpans = splitCommandSpans(cond.masked, false, "posix", undefined, condState, true);
 			if (condState.heredocLimitExceeded) {
 				return {
@@ -7313,12 +7901,68 @@ export function findCriticalBashRisk(
 					severity: "destroys",
 				};
 			}
-			const condRisk = findCriticalBashRiskInSpans(condSpans, home, extraProtectedPaths, env, cwd, depth);
+			const condRisk = findCriticalBashRiskInSpans(
+				condSpans,
+				home,
+				extraProtectedPaths,
+				env,
+				cwd,
+				depth,
+				subDepth,
+				unclosedDepth,
+				budget,
+			);
 			if (condRisk?.severity === "destroys") return condRisk;
 			fallback ??= condRisk;
+			if (inspectSubstitutions) {
+				const condProsePass =
+					allowProseSink &&
+					condState.sawHeredoc === true &&
+					(condQuotedBodies.length > 0 || condSubs.length > 0) &&
+					passesProseSinkWholeCommandPreChecks(cond.masked, condTopLevelSpans);
+				const condSubRisk = checkSubs(
+					collectGuardSubstitutions(condSpans, condSubs, condQuotedBodies, condProsePass),
+				);
+				if (condSubRisk?.severity === "destroys") return condSubRisk;
+				fallback ??= condSubRisk;
+			}
 		}
 	}
 	return fallback;
+}
+
+export function findCriticalBashRisk(
+	command: string,
+	home: string = resolveGuardHome(),
+	extraProtectedPaths: readonly string[] = [],
+	env: NodeJS.ProcessEnv = process.env,
+	/**
+	 * Directory a relative delete target resolves against: the call's own `cwd`
+	 * argument when it has one, else the session's. Empty leaves relative targets
+	 * unjudged, which is the old behaviour.
+	 */
+	cwd = "",
+	/**
+	 * How many `sh -c` / `eval` strings deep this scan already is. A script
+	 * argument is shell text and has to be judged as shell text, so the scan
+	 * re-enters itself; the bound stops a self-referential command line from
+	 * spinning and is far above any real nesting.
+	 */
+	depth = 0,
+): CriticalBashRisk | undefined {
+	return findCriticalBashRiskInner(
+		command,
+		home,
+		extraProtectedPaths,
+		env,
+		cwd,
+		depth,
+		true,
+		true,
+		0,
+		0,
+		createSubstitutionScanBudget(command.length),
+	);
 }
 
 /**
@@ -7514,6 +8158,9 @@ function findRiskInInterpretedShell(
 	env: NodeJS.ProcessEnv,
 	cwd: string,
 	depth: number,
+	subDepth: number,
+	unclosedDepth: number,
+	budget: SubstitutionScanBudget,
 ): CriticalBashRisk | undefined {
 	const name = basename(words[position]!.text);
 	const shape = INTERPRETED_SCRIPT_COMMANDS.get(name);
@@ -7545,15 +8192,30 @@ function findRiskInInterpretedShell(
 		};
 	}
 
-	const inner = findCriticalBashRisk(script.text, home, extraProtectedPaths, env, cwd, depth + 1);
-	if (inner) return inner;
-	if (!script.unknown || !namesUnparsedDestructiveVerb(script.text)) return undefined;
-	return {
-		command: name,
-		argument: script.text,
-		reason: `${name} would run a delete this guard cannot read, so there is no telling what it removes`,
-		severity: "destroys",
-	};
+	const preferUnreadableMessage = script.unknown && namesUnparsedDestructiveVerb(script.text);
+	const inner = findCriticalBashRiskInner(
+		script.text,
+		home,
+		extraProtectedPaths,
+		env,
+		cwd,
+		depth + 1,
+		false,
+		!preferUnreadableMessage,
+		subDepth,
+		unclosedDepth,
+		budget,
+	);
+	if (inner?.severity === "destroys") return inner;
+	if (preferUnreadableMessage) {
+		return {
+			command: name,
+			argument: script.text,
+			reason: `${name} would run a delete this guard cannot read, so there is no telling what it removes`,
+			severity: "destroys",
+		};
+	}
+	return inner;
 }
 
 /**
@@ -7580,13 +8242,17 @@ function findRiskInInterpretedShell(
  * Writes into those directories are already covered (`findTruncatingWriteRisk`);
  * this is the READ half, which nothing covered.
  */
-export function bashCredentialTargets(command: string, env: NodeJS.ProcessEnv = process.env): string[] {
-	if (typeof command !== "string" || command === "") return [];
-	const home = resolveGuardHome(env);
-	if (home === "") return [];
-	const normalizedHome = normalizeAbsolutePath(home);
-	const directories = SECRET_HOME_DIRECTORIES.map(secret => `${normalizedHome}/${secret}`);
-	const found = new Set<string>();
+function collectBashCredentialTargets(
+	command: string,
+	home: string,
+	directories: readonly string[],
+	env: NodeJS.ProcessEnv,
+	found: Set<string>,
+	allowProseSink: boolean,
+	subDepth: number,
+	unclosedDepth: number,
+	budget: SubstitutionScanBudget,
+): void {
 	const collect = (spans: readonly CommandSpan[]): void => {
 		for (const { text: segment } of spans) {
 			for (const word of splitWords(segment)) {
@@ -7600,17 +8266,91 @@ export function bashCredentialTargets(command: string, env: NodeJS.ProcessEnv = 
 			}
 		}
 	};
-	const state: CommandSpanState = {};
-	collect(splitCommandSpans(command, false, "posix", undefined, state, true));
-	if (state.sawHeredoc && !state.heredocLimitExceeded) {
-		collect(splitFlatCommandSpansWithTails(command, false, collectFlatRestartOffsets(command, state)).spans);
-	}
-	if (!state.heredocLimitExceeded && command.includes("#")) {
-		const cond = neutralizeConditionalHashes(command, true);
-		if (cond.masked !== undefined) {
-			collect(splitCommandSpans(cond.masked, false, "posix", undefined, undefined, true));
+	const primarySubs: ExtractedSubstitution[] = [];
+	const quotedHeredocBodies: QuotedHeredocBody[] = [];
+	const topLevelSpans: CommandSpan[] = [];
+	const state: CommandSpanState = {
+		extractedSubstitutions: primarySubs,
+		quotedHeredocBodies,
+		keepQuotedHeredocSpans: true,
+		topLevelSpans,
+	};
+	const primarySpans = splitCommandSpans(command, false, "posix", undefined, state, true);
+	collect(primarySpans);
+	if (state.heredocLimitExceeded) return;
+	const prosePreChecksPass =
+		allowProseSink &&
+		state.sawHeredoc === true &&
+		(quotedHeredocBodies.length > 0 || primarySubs.length > 0) &&
+		passesProseSinkWholeCommandPreChecks(command, topLevelSpans);
+	const inspectSubs = (subs: readonly ExtractedSubstitution[]): void => {
+		if (budget.exceeded || subs.length === 0) return;
+		visitGuardSubstitutions(
+			subs,
+			subDepth,
+			unclosedDepth,
+			budget,
+			(subText, nextSub, nextUnclosed, b) => {
+				collectBashCredentialTargets(subText, home, directories, env, found, false, nextSub, nextUnclosed, b);
+				return undefined;
+			},
+			() => false,
+		);
+	};
+	inspectSubs(collectGuardSubstitutions(primarySpans, primarySubs, quotedHeredocBodies, prosePreChecksPass));
+	if (state.sawHeredoc) {
+		const collectFlatSubs = !budget.exceeded && !(prosePreChecksPass && !state.sawNonProseHeredoc);
+		const flatSubs: ExtractedSubstitution[] | undefined = collectFlatSubs ? [] : undefined;
+		const flat = splitFlatCommandSpansWithTails(command, false, collectFlatRestartOffsets(command, state), flatSubs);
+		collect(flat.spans);
+		if (!flat.limitExceeded && flatSubs !== undefined) {
+			inspectSubs(filterFlatGuardSubstitutions(flatSubs, quotedHeredocBodies, prosePreChecksPass));
 		}
 	}
+	if (command.includes("#")) {
+		const cond = neutralizeConditionalHashes(command, true);
+		if (cond.masked !== undefined) {
+			const condSubs: ExtractedSubstitution[] = [];
+			const condQuotedBodies: QuotedHeredocBody[] = [];
+			const condTopLevelSpans: CommandSpan[] = [];
+			const condState: CommandSpanState = {
+				extractedSubstitutions: condSubs,
+				quotedHeredocBodies: condQuotedBodies,
+				keepQuotedHeredocSpans: true,
+				topLevelSpans: condTopLevelSpans,
+			};
+			const condSpans = splitCommandSpans(cond.masked, false, "posix", undefined, condState, true);
+			collect(condSpans);
+			if (!condState.heredocLimitExceeded) {
+				const condProsePass =
+					allowProseSink &&
+					condState.sawHeredoc === true &&
+					(condQuotedBodies.length > 0 || condSubs.length > 0) &&
+					passesProseSinkWholeCommandPreChecks(cond.masked, condTopLevelSpans);
+				inspectSubs(collectGuardSubstitutions(condSpans, condSubs, condQuotedBodies, condProsePass));
+			}
+		}
+	}
+}
+
+export function bashCredentialTargets(command: string, env: NodeJS.ProcessEnv = process.env): string[] {
+	if (typeof command !== "string" || command === "") return [];
+	const home = resolveGuardHome(env);
+	if (home === "") return [];
+	const normalizedHome = normalizeAbsolutePath(home);
+	const directories = SECRET_HOME_DIRECTORIES.map(secret => `${normalizedHome}/${secret}`);
+	const found = new Set<string>();
+	collectBashCredentialTargets(
+		command,
+		home,
+		directories,
+		env,
+		found,
+		true,
+		0,
+		0,
+		createSubstitutionScanBudget(command.length),
+	);
 	return Array.from(found);
 }
 /**
@@ -7664,27 +8404,88 @@ function hasHomedirUnsafePackageInSpans(spans: readonly CommandSpan[]): boolean 
 	return false;
 }
 
-export function isHomedirUnsafePackageCommand(command: string): boolean {
-	const state: CommandSpanState = {};
+function isHomedirUnsafePackageCommandInner(
+	command: string,
+	allowProseSink: boolean,
+	subDepth: number,
+	unclosedDepth: number,
+	budget: SubstitutionScanBudget,
+): boolean {
+	const primarySubs: ExtractedSubstitution[] = [];
+	const quotedHeredocBodies: QuotedHeredocBody[] = [];
+	const topLevelSpans: CommandSpan[] = [];
+	const state: CommandSpanState = {
+		extractedSubstitutions: primarySubs,
+		quotedHeredocBodies,
+		keepQuotedHeredocSpans: true,
+		topLevelSpans,
+	};
 	const primarySpans = splitCommandSpans(command, false, "posix", undefined, state, true);
 	if (state.heredocLimitExceeded) return true;
 	if (hasHomedirUnsafePackageInSpans(primarySpans)) {
 		return true;
 	}
+	const prosePreChecksPass =
+		allowProseSink &&
+		state.sawHeredoc === true &&
+		(quotedHeredocBodies.length > 0 || primarySubs.length > 0) &&
+		passesProseSinkWholeCommandPreChecks(command, topLevelSpans);
+	const checkSubs = (subs: readonly ExtractedSubstitution[]): boolean => {
+		const outcome = visitGuardSubstitutions(
+			subs,
+			subDepth,
+			unclosedDepth,
+			budget,
+			(subText, nextSub, nextUnclosed, b) =>
+				isHomedirUnsafePackageCommandInner(subText, false, nextSub, nextUnclosed, b) ? true : undefined,
+		);
+		return outcome !== undefined;
+	};
+	if (checkSubs(collectGuardSubstitutions(primarySpans, primarySubs, quotedHeredocBodies, prosePreChecksPass))) {
+		return true;
+	}
 	if (state.sawHeredoc) {
-		const flat = splitFlatCommandSpansWithTails(command, false, collectFlatRestartOffsets(command, state));
+		const collectFlatSubs = !(prosePreChecksPass && !state.sawNonProseHeredoc);
+		const flatSubs: ExtractedSubstitution[] | undefined = collectFlatSubs ? [] : undefined;
+		const flat = splitFlatCommandSpansWithTails(command, false, collectFlatRestartOffsets(command, state), flatSubs);
 		if (flat.limitExceeded || hasHomedirUnsafePackageInSpans(flat.spans)) return true;
+		if (
+			flatSubs !== undefined &&
+			checkSubs(filterFlatGuardSubstitutions(flatSubs, quotedHeredocBodies, prosePreChecksPass))
+		) {
+			return true;
+		}
 	}
 	if (command.includes("#")) {
 		const cond = neutralizeConditionalHashes(command, true);
 		if (cond.limitExceeded) return true;
 		if (cond.masked !== undefined) {
-			const condState: CommandSpanState = {};
+			const condSubs: ExtractedSubstitution[] = [];
+			const condQuotedBodies: QuotedHeredocBody[] = [];
+			const condTopLevelSpans: CommandSpan[] = [];
+			const condState: CommandSpanState = {
+				extractedSubstitutions: condSubs,
+				quotedHeredocBodies: condQuotedBodies,
+				keepQuotedHeredocSpans: true,
+				topLevelSpans: condTopLevelSpans,
+			};
 			const condSpans = splitCommandSpans(cond.masked, false, "posix", undefined, condState, true);
 			if (condState.heredocLimitExceeded || hasHomedirUnsafePackageInSpans(condSpans)) {
+				return true;
+			}
+			const condProsePass =
+				allowProseSink &&
+				condState.sawHeredoc === true &&
+				(condQuotedBodies.length > 0 || condSubs.length > 0) &&
+				passesProseSinkWholeCommandPreChecks(cond.masked, condTopLevelSpans);
+			if (checkSubs(collectGuardSubstitutions(condSpans, condSubs, condQuotedBodies, condProsePass))) {
 				return true;
 			}
 		}
 	}
 	return false;
+}
+
+export function isHomedirUnsafePackageCommand(command: string): boolean {
+	return isHomedirUnsafePackageCommandInner(command, true, 0, 0, createSubstitutionScanBudget(command.length));
 }

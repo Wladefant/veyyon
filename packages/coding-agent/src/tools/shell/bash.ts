@@ -223,11 +223,11 @@ export function bashApprovalDecision(
 	// Same split as the flagged patterns below: `critical` is the floor yolo
 	// keeps; `override` is a prompt every rung below yolo raises. For requests
 	// not already denied above, the risk classifier distinguishes a known
-	// destructive target from one that depends on an unproven expansion.
-	if (risk) {
-		return risk.severity === "destroys"
-			? { tier: "exec", critical: true, reason: risk.reason }
-			: { tier: "exec", override: true, reason: risk.reason };
+	// destructive target from one that depends on an unproven expansion. A
+	// `dangerous` risk must never shadow a `destroys` flagged pattern on the
+	// same line (for example `mkfs.ext4 /dev/sdb1 && echo $(chown -R me "$D")`).
+	if (risk?.severity === "destroys") {
+		return { tier: "exec", critical: true, reason: risk.reason };
 	}
 	// The patterns are about TEXT, so they are matched against the part of the
 	// line that can reach this host. A `curl … | sh` inside a throwaway container
@@ -235,13 +235,17 @@ export function bashApprovalDecision(
 	// business; the same pipeline outside one is still flagged.
 	const hostText = command === "" ? "" : hostReachableCommand(command, undefined, judgementEnv);
 	const flagged = findFlaggedBashPattern(hostText);
-	if (flagged) {
+	if (flagged?.severity === "destroys") {
 		// `critical` is the floor yolo keeps; `override` is a prompt every rung
 		// below yolo raises and yolo does not. Splitting them is what stops yolo
 		// from asking about an install the operator typed: see `BashRiskSeverity`.
-		return flagged.severity === "destroys"
-			? { tier: "exec", critical: true, reason: flagged.reason }
-			: { tier: "exec", override: true, reason: flagged.reason };
+		return { tier: "exec", critical: true, reason: flagged.reason };
+	}
+	if (risk) {
+		return { tier: "exec", override: true, reason: risk.reason };
+	}
+	if (flagged) {
+		return { tier: "exec", override: true, reason: flagged.reason };
 	}
 	// A session grant covers the pattern alone, so a call that also sets its own
 	// environment or working directory reports none: `ls` with `LD_PRELOAD`, or
