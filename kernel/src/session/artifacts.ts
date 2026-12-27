@@ -15,6 +15,7 @@ import {
 	fsyncDirEntrySync,
 	isAtomicWriteTempName,
 } from "@veyyon/utils/atomic-write";
+import { exponentialBackoffDelay } from "@veyyon/utils/backoff";
 import { withFileLockSync } from "@veyyon/utils/file-lock";
 import { hasFsCode, isEnoent } from "@veyyon/utils/fs-error";
 import { tryParseJson } from "@veyyon/utils/json";
@@ -255,7 +256,14 @@ function retryWindowsRenameSync<T>(attempt: () => T): T {
 			const remaining = deadline - Date.now();
 			if (remaining <= 0) throw error;
 			sleepUtils.sleepSync(
-				Math.min(remaining, WINDOWS_RENAME_RETRY_MAX_MS, WINDOWS_RENAME_RETRY_INITIAL_MS * 2 ** failures),
+				Math.min(
+					remaining,
+					exponentialBackoffDelay(failures, {
+						baseMs: WINDOWS_RENAME_RETRY_INITIAL_MS,
+						maxMs: WINDOWS_RENAME_RETRY_MAX_MS,
+						jitter: 0,
+					}),
+				),
 			);
 		}
 	}

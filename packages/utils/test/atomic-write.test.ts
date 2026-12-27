@@ -1462,4 +1462,41 @@ describe("retryWindowsRename", () => {
 			restorePlatform();
 		}
 	});
+
+	it("schedules capped exponential backoff delays via the shared backoff helper and clamps to remaining budget", async () => {
+		setPlatform("win32");
+		let now = 1_000;
+		const scheduledDelays: number[] = [];
+		const dateNowSpy = spyOn(Date, "now").mockImplementation(() => now);
+		const realSetTimeout = globalThis.setTimeout;
+		const fakeSetTimeout = ((callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+			const delayMs = ms ?? 0;
+			scheduledDelays.push(delayMs);
+			now += delayMs;
+			queueMicrotask(() => callback(...args));
+			return 0 as unknown as NodeJS.Timeout;
+		}) as typeof setTimeout;
+		globalThis.setTimeout = fakeSetTimeout;
+		let attempts = 0;
+		try {
+			const thrown = await retryWindowsRename(() => {
+				attempts++;
+				throw Object.assign(new Error("persistent EPERM"), { code: "EPERM" });
+			}).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			expect(thrown).toBeInstanceOf(Error);
+			expect((thrown as NodeJS.ErrnoException).code).toBe("EPERM");
+			// 5 + 10 + 20 + 40 + 80 = 155ms, then 18 full 100ms steps (1955ms), then 45ms remainder = 2000ms budget.
+			expect(scheduledDelays.slice(0, 7)).toEqual([5, 10, 20, 40, 80, 100, 100]);
+			expect(scheduledDelays[scheduledDelays.length - 1]).toBe(45);
+			expect(scheduledDelays.reduce((sum, ms) => sum + ms, 0)).toBe(2_000);
+			expect(attempts).toBe(scheduledDelays.length + 1);
+		} finally {
+			globalThis.setTimeout = realSetTimeout;
+			dateNowSpy.mockRestore();
+			restorePlatform();
+		}
+	});
 });

@@ -10,6 +10,7 @@
 
 ### Changed
 
+- Compute synchronous Windows rename retry delays in `@veyyon/kernel/session/artifacts` through `exponentialBackoffDelay` from `@veyyon/utils/backoff` ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Match stray artifact-sequence staging files through `isAtomicWriteTempName` from `@veyyon/utils/atomic-write` instead of duplicating temp-filename regexes ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 
 ### Fixed
