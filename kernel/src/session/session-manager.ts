@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, type Hash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentMessage } from "@veyyon/agent-core";
@@ -115,13 +115,18 @@ import {
 } from "./session-paths";
 import { prepareEntryForPersistence } from "./session-persistence";
 import {
+	attachJournalVersionProofHasher,
+	carryJournalVersionProofHasher,
 	FileSessionStorage,
 	fileObjectIdentity,
 	JournalLockBusyError,
 	type JournalSnapshot,
+	type JournalVersionCheckResult,
+	type JournalVersionProof,
 	MemorySessionStorage,
 	type PinnedSessionReader,
 	type SessionFileBody,
+	SessionJournalIntegrityError,
 	type SessionStorage,
 	type SessionStorageStat,
 	type SessionStorageWriter,
@@ -506,7 +511,20 @@ export interface SessionManagerStateSnapshot {
 	grants: SubagentLaunchGrant[];
 	grantsAmbiguous: string | undefined;
 	expectedDiskSize?: number | null;
-	publishedFileState?: { size: number; identity?: string; lines?: PublishedLines; ownedIds?: Set<string> } | null;
+	publishedFileState?: {
+		size: number;
+		identity?: string;
+		ctimeMs?: number;
+		versionProof?: JournalVersionProof;
+		lines?: PublishedLines;
+		ownedIds?: Set<string>;
+	} | null;
+	loadedVersionProof?: JournalVersionProof;
+	unverifiedPublishedFloor?: {
+		readonly path: string;
+		readonly identity: string;
+		readonly size: number;
+	} | null;
 }
 
 interface ForeignLineRefreshResult {
@@ -648,6 +666,10 @@ export class SessionManager {
 	#diskTail: Promise<void> = Promise.resolve();
 	#diskFailure: Error | undefined;
 	#diskFailureLogged = false;
+	/** Non-retriable same-inode integrity refusal; never heal by rewriting stale memory over peer bytes. */
+	#integrityFault: SessionJournalIntegrityError | undefined;
+	/** Independent operator-notice latch so a prior transient disk error cannot suppress a terminal integrity notice. */
+	#integrityFaultLogged = false;
 	/** Bumped on every sync rewrite / chain reset so stale queued tasks become no-ops. */
 	#diskEpoch = 0;
 	/** Most recently queued atomic rewrite, until its disk work starts. */
@@ -709,10 +731,33 @@ export class SessionManager {
 	#publishedFileState: {
 		size: number;
 		identity?: string;
+		ctimeMs?: number;
+		versionProof?: JournalVersionProof;
 		lines?: PublishedLines;
 		ownedIds?: Set<string>;
 		/** Start of the first receipt appended after an entry. Loaded layouts exclude such receipts. */
 		firstNonHeadReceiptOffset?: number;
+	} | null = null;
+	/**
+	 * Integrity proof for an opened file-backed journal that did not adopt a full
+	 * `#publishedFileState` layout (slotless or containing lines the loader skipped).
+	 * Keeping this separate ensures the first rewrite still runs foreign-line refresh
+	 * while appends, syncs, rewrites, and relocations remain protected against same-inode
+	 * truncation or in-place alteration.
+	 */
+	#loadedVersionProof: JournalVersionProof | undefined;
+	/**
+	 * Lightweight `{ path, identity, size }` truncation floor retained when a file-backed
+	 * publish or load succeeded on disk, `statSync` observed the inode and size, and
+	 * capturing the full SHA-256 version proof failed (for example, transient `EMFILE`).
+	 * Guards against same-inode truncation during the idle window before the next full
+	 * rewrite re-establishes a verified hash proof; cleared whenever a full proof is
+	 * established or the manager switches, deletes, or closes the file.
+	 */
+	#unverifiedPublishedFloor: {
+		readonly path: string;
+		readonly identity: string;
+		readonly size: number;
 	} | null = null;
 	/** Receipt lines in file order, published in the journal head. */
 	#receiptLines: string[] = [];
@@ -731,6 +776,8 @@ export class SessionManager {
 	#lastBodyLines: PublishedLines | undefined;
 	/** Owned entries actually serialized by a full rewrite with a foreign tail (no reusable offset layout). */
 	#lastBodyOwnedIds: Set<string> | undefined;
+	/** Full-prefix version proof computed from the most recent full-file body pass. */
+	#lastBodyProof: JournalVersionProof | undefined;
 	/**
 	 * Index in `#entries` of the earliest entry an in-place update may have changed since a rewrite
 	 * last started serializing, or `Infinity` when none has. Each rewrite takes it and resets it, so
@@ -1378,6 +1425,8 @@ export class SessionManager {
 	#clearDiskError(): void {
 		this.#diskFailure = undefined;
 		this.#diskFailureLogged = false;
+		this.#integrityFault = undefined;
+		this.#integrityFaultLogged = false;
 	}
 
 	/**
@@ -1401,6 +1450,7 @@ export class SessionManager {
 	 * it, and a fault that is still there simply latches again.
 	 */
 	#retryPersistenceAfterFailure(): boolean {
+		if (this.#integrityFault) return false;
 		if (!this.#diskFailure) return false;
 		// Unlatch, but leave `#diskFailureLogged` alone. A broken disk retries on every
 		// entry, and clearing the reported flag here would put one notice on screen per
@@ -1414,18 +1464,30 @@ export class SessionManager {
 
 	#noteDiskFailure(errorLike: unknown): Error {
 		const error = toError(errorLike);
-		if (!this.#diskFailure) this.#diskFailure = error;
+		const isIntegrityError = error instanceof SessionJournalIntegrityError;
+		if (isIntegrityError && !this.#integrityFault) {
+			this.#integrityFault = error;
+		}
+		if (!this.#diskFailure || isIntegrityError) {
+			this.#diskFailure = this.#integrityFault ?? error;
+		}
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = true;
 		// What reached the file is no longer known, so the next rewrite writes all of it.
 		this.#firstUpdatedEntry = 0;
 
-		if (!this.#diskFailureLogged) {
+		const shouldNotifyIntegrity = this.#integrityFault !== undefined && !this.#integrityFaultLogged;
+		const shouldNotifyTransient = this.#integrityFault === undefined && !this.#diskFailureLogged;
+		if (shouldNotifyIntegrity || shouldNotifyTransient) {
+			if (shouldNotifyIntegrity) {
+				this.#integrityFaultLogged = true;
+			}
 			this.#diskFailureLogged = true;
+			const reportedError = shouldNotifyIntegrity ? this.#integrityFault! : error;
 			logger.error("Session persistence error.", {
 				sessionFile: this.#sessionFile,
-				error: error.message,
-				stack: error.stack,
+				error: reportedError.message,
+				stack: reportedError.stack,
 			});
 			// The log alone reaches nobody: the default transports are file-only and a
 			// TUI cannot use the console. The conversation continuing on screen while
@@ -1433,9 +1495,12 @@ export class SessionManager {
 			// told about, so it goes to the channel a surface renders. Once per fault:
 			// `#clearDiskError` resets this, so a fresh fault after a recovery speaks
 			// again and a fault that stays put does not repeat itself every entry.
+			const guidance = shouldNotifyIntegrity
+				? "The file on disk was modified in place and was left untouched; reopen the session to recover."
+				: "It is still complete in this window and the whole file is rewritten on the next attempt.";
 			this.#operatorNotices?.error(
 				"session",
-				`could not write this conversation to ${this.#sessionFile ?? "its transcript"} (${error.message}). It is still complete in this window and the whole file is rewritten on the next attempt.`,
+				`could not write this conversation to ${this.#sessionFile ?? "its transcript"} (${reportedError.message}). ${guidance}`,
 			);
 		}
 
@@ -1459,7 +1524,8 @@ export class SessionManager {
 			// A discarded stage left the old journal intact. Do not latch a
 			// persistence failure or force the next append to rewrite the file.
 			if (options.stagingSignal?.aborted && Object.is(err, options.stagingSignal.reason)) throw err;
-			throw this.#noteDiskFailure(err);
+			const error = this.#noteDiskFailure(err);
+			throw options.ignorePriorError ? toError(err) : error;
 		});
 		// `reported` is returned and carries the failure (and `#noteDiskFailure` records it); the tail only
 		// orders the next write.
@@ -1481,6 +1547,143 @@ export class SessionManager {
 		}
 	}
 
+	#activeVersionProof(): JournalVersionProof | undefined {
+		return this.#publishedFileState?.versionProof ?? this.#loadedVersionProof;
+	}
+
+	#syncPublishedProofFromWriter(writer: SessionStorageWriter): void {
+		if (writer.getError()) return;
+		const proof = writer.getVersionProof?.();
+		if (!proof) return;
+		const state = this.#publishedFileState;
+		if (state === null) {
+			const previous = this.#loadedVersionProof;
+			if (!previous) return;
+			if (previous.identity !== undefined && proof.identity !== undefined && proof.identity !== previous.identity) {
+				return;
+			}
+			if (proof.size < previous.size) return;
+			const grew = proof.size > previous.size || proof.bodySha256 !== previous.bodySha256;
+			const nextProof: JournalVersionProof = {
+				...proof,
+				titleSlotSha256:
+					!grew && previous.titleSlotSha256 !== undefined
+						? previous.titleSlotSha256
+						: (proof.titleSlotSha256 ?? previous.titleSlotSha256),
+				ctimeMs:
+					!grew &&
+					previous.ctimeMs !== undefined &&
+					(proof.ctimeMs === undefined || previous.ctimeMs > proof.ctimeMs)
+						? previous.ctimeMs
+						: proof.ctimeMs,
+				mtimeMs:
+					!grew &&
+					previous.mtimeMs !== undefined &&
+					(proof.mtimeMs === undefined || previous.mtimeMs > proof.mtimeMs)
+						? previous.mtimeMs
+						: proof.mtimeMs,
+			};
+			carryJournalVersionProofHasher(grew ? proof : previous, nextProof);
+			this.#loadedVersionProof = nextProof;
+			return;
+		}
+		if (state.identity !== undefined && proof.identity !== undefined && proof.identity !== state.identity) return;
+		const previous = state.versionProof;
+		if (previous && proof.size < previous.size) return;
+		const grew = !previous || proof.size > previous.size || proof.bodySha256 !== previous.bodySha256;
+		const titleSlotSha256 =
+			!grew && previous?.titleSlotSha256 !== undefined
+				? previous.titleSlotSha256
+				: (proof.titleSlotSha256 ?? previous?.titleSlotSha256);
+		let nextCtimeMs: number | undefined;
+		if (proof.size !== state.size) {
+			nextCtimeMs = undefined;
+		} else if (grew || state.ctimeMs === undefined) {
+			nextCtimeMs = proof.ctimeMs;
+		} else if (proof.ctimeMs !== undefined && proof.ctimeMs > state.ctimeMs) {
+			nextCtimeMs = proof.ctimeMs;
+		} else {
+			nextCtimeMs = state.ctimeMs;
+		}
+		const nextMtimeMs =
+			!grew && previous?.mtimeMs !== undefined && (proof.mtimeMs === undefined || previous.mtimeMs > proof.mtimeMs)
+				? previous.mtimeMs
+				: proof.mtimeMs;
+		const nextProof: JournalVersionProof = {
+			...proof,
+			titleSlotSha256,
+			ctimeMs: nextCtimeMs ?? proof.ctimeMs,
+			mtimeMs: nextMtimeMs,
+		};
+		carryJournalVersionProofHasher(grew ? proof : (previous ?? proof), nextProof);
+		state.versionProof = nextProof;
+		state.ctimeMs = nextCtimeMs;
+	}
+
+	/**
+	 * Verify that an already-published file-backed journal still retains its verified
+	 * published prefix on the same inode before mutating, relocating, or rewriting it.
+	 * Atomic replacements on a different inode are left to the foreign-line merge / CAS path.
+	 * Transient I/O errors (such as EMFILE or EACCES) surface as retryable disk failures
+	 * without latching a permanent integrity fault.
+	 */
+	#assertPublishedJournalIntact(filePath = this.#sessionFile): void {
+		if (!this.#persist || !filePath || !(this.#storage instanceof FileSessionStorage)) return;
+		if (this.#integrityFault) throw this.#integrityFault;
+		const state = this.#publishedFileState;
+		const proof = this.#activeVersionProof();
+		if (state !== null && state.size > 0 && !proof) {
+			throw this.#noteDiskFailure(
+				new SessionJournalIntegrityError(
+					filePath,
+					"Session journal refused mutation: published journal version proof is unavailable",
+				),
+			);
+		}
+		if (!proof) {
+			const floor = this.#unverifiedPublishedFloor;
+			if (floor !== null && path.resolve(filePath) === floor.path) {
+				// Guards same-inode truncation during the unverified-probe window after a
+				// transient post-publish or load-time probe failure; same-size in-place edits
+				// without a hash proof are outside this window until the next full rewrite
+				// re-establishes the hash.
+				let current: SessionStorageStat;
+				try {
+					current = this.#storage.statSync(filePath);
+				} catch (error) {
+					if (isEnoent(error)) return;
+					throw this.#noteDiskFailure(error);
+				}
+				if (current.identity === floor.identity && current.size < floor.size) {
+					throw this.#noteDiskFailure(
+						new SessionJournalIntegrityError(
+							filePath,
+							`Session journal refused mutation: journal shrank on same inode (${current.size} < ${floor.size} bytes)`,
+						),
+					);
+				}
+			}
+			return;
+		}
+		let status: JournalVersionCheckResult;
+		try {
+			status = this.#storage.verifyJournalVersionSync(filePath, proof);
+		} catch (error) {
+			throw this.#noteDiskFailure(error);
+		}
+		if (status === "valid" || status === "different-inode" || status === "absent") return;
+		if (status === "unreadable") {
+			throw this.#noteDiskFailure(new Error("Session journal could not be verified due to an unreadable target"));
+		}
+		const message =
+			status === "truncated"
+				? `Session journal refused mutation: journal shrank on same inode (< ${proof.size} bytes)`
+				: status === "modified"
+					? "Session journal refused mutation: published journal bytes were altered in place on same inode"
+					: "Session journal refused mutation: current journal has an unrelated or unverifiable session header";
+		throw this.#noteDiskFailure(new SessionJournalIntegrityError(filePath, message));
+	}
+
 	#closeWriterEventually(): void {
 		const writer = this.#writer;
 		this.#writer = undefined;
@@ -1488,6 +1691,7 @@ export class SessionManager {
 		// JSONL: a close that fails can mean buffered entries never reached disk. Reported so a truncated
 		// session file has an explanation.
 		if (writer) {
+			this.#syncPublishedProofFromWriter(writer);
 			void writer.close().catch((error: unknown) => {
 				logger.warn("session writer close failed; buffered entries may be lost", {
 					error: errorMessage(error),
@@ -1500,6 +1704,7 @@ export class SessionManager {
 		const writer = this.#writer;
 		if (!writer) return;
 		this.#writer = undefined;
+		this.#syncPublishedProofFromWriter(writer);
 		await writer.close();
 	}
 
@@ -1511,6 +1716,7 @@ export class SessionManager {
 		this.#writer = this.#storage.openWriter(this.#sessionFile, {
 			flags: "a",
 			onError: err => this.#noteDiskFailure(err),
+			expectedVersion: this.#activeVersionProof(),
 		});
 		return this.#writer;
 	}
@@ -1566,24 +1772,45 @@ export class SessionManager {
 		this.#lastBodyBytes = 0;
 		this.#lastBodyLines = undefined;
 		this.#lastBodyOwnedIds = undefined;
+		this.#lastBodyProof = undefined;
+		const titleSlot = this.#titleSlotLine();
+		const titleSlotBuf = Buffer.from(titleSlot, "utf-8");
+		const titleSlotSha256 = createHash("sha256").update(titleSlotBuf).digest("hex");
+		const bodyHasher = createHash("sha256");
 		const header = this.#headerLine();
 		const foreign = this.#foreignLines;
 		const lines: PublishedLines = { base: this.#entries, baseLength: 0, appended: [], entryOffsets: [] };
-		yield this.#titleSlotLine();
+		yield titleSlot;
+		bodyHasher.update(header, "utf-8");
 		yield header;
 		let offset = SESSION_TITLE_SLOT_BYTES + Buffer.byteLength(header, "utf-8");
 		for (const receipt of this.#receiptLines) {
 			const line = `${receipt}\n`;
 			offset += Buffer.byteLength(line, "utf-8");
+			bodyHasher.update(line, "utf-8");
 			yield line;
 		}
-		let bytes = yield* this.#entryLines(lines, 0, offset);
+		let bytes = yield* this.#entryLines(lines, 0, offset, bodyHasher);
 		for (const raw of foreign) {
 			const line = raw.endsWith("\n") ? raw : `${raw}\n`;
 			bytes += Buffer.byteLength(line, "utf-8");
+			bodyHasher.update(line, "utf-8");
 			yield line;
 		}
 		this.#lastBodyBytes = bytes;
+		this.#lastBodyProof =
+			bytes > titleSlotBuf.length
+				? {
+						size: bytes,
+						bodyStart: titleSlotBuf.length,
+						bodySha256: bodyHasher.copy().digest("hex"),
+						titleSlotSha256,
+						sessionId: this.#sessionId,
+					}
+				: undefined;
+		if (this.#lastBodyProof) {
+			attachJournalVersionProofHasher(this.#lastBodyProof, bodyHasher);
+		}
 		if (foreign.length === 0) {
 			this.#lastBodyLines = lines;
 		} else {
@@ -1601,7 +1828,7 @@ export class SessionManager {
 	 * and its offset is recorded in `lines`: as a longer run of the base when the base is this
 	 * `#entries` and ends at `from`, otherwise appended. Returns the offset after the last line.
 	 */
-	*#entryLines(lines: PublishedLines, from: number, offset: number): Generator<string, number> {
+	*#entryLines(lines: PublishedLines, from: number, offset: number, bodyHasher?: Hash): Generator<string, number> {
 		const entries = this.#entries;
 		const extendsBase = lines.base === entries && lines.baseLength === from && lines.appended.length === 0;
 		for (let i = from; i < entries.length; i++) {
@@ -1611,6 +1838,7 @@ export class SessionManager {
 			else lines.appended.push(entry);
 			lines.entryOffsets.push(offset);
 			offset += Buffer.byteLength(line, "utf-8");
+			bodyHasher?.update(line, "utf-8");
 			yield line;
 		}
 		return offset;
@@ -1625,6 +1853,7 @@ export class SessionManager {
 		this.#lastBodyBytes = 0;
 		this.#lastBodyLines = undefined;
 		this.#lastBodyOwnedIds = undefined;
+		this.#lastBodyProof = undefined;
 		// The plan matched every kept entry against `#entries`, so while the base is still that array the
 		// kept entries are its first `keep`, appended ones included.
 		if (this.#entries === lines.base || keep <= lines.baseLength) {
@@ -1752,6 +1981,8 @@ export class SessionManager {
 		// A different file: how many bytes are at the new path is not known until we
 		// publish it.
 		this.#publishedFileState = null;
+		this.#loadedVersionProof = undefined;
+		this.#unverifiedPublishedFloor = null;
 		this.#expectedDiskSize = null;
 	}
 
@@ -1765,7 +1996,9 @@ export class SessionManager {
 	 * unknown identity (a backend that reports none) answers `false` and pays for
 	 * the read.
 	 */
-	#fileIsExactlyAsPublished(current?: Pick<SessionStorageStat, "identity" | "size">): boolean {
+	#fileIsExactlyAsPublished(
+		current?: Pick<SessionStorageStat, "identity" | "size" | "ctimeMs"> & { readonly mtimeMs?: number },
+	): boolean {
 		const expected = this.#publishedFileState;
 		if (expected === null || !this.#sessionFile) return false;
 		if (expected.identity === undefined) return false;
@@ -1774,7 +2007,37 @@ export class SessionManager {
 		} catch {
 			return false;
 		}
-		return current.identity === expected.identity && current.size === expected.size;
+		if (current.identity !== expected.identity || current.size !== expected.size) return false;
+		if (expected.ctimeMs !== undefined && current.ctimeMs !== undefined && current.ctimeMs === expected.ctimeMs) {
+			return true;
+		}
+		// Metadata-only updates (such as fs.utimesSync) and in-place title-slot patches advance
+		// ctime while keeping the same inode and byte length. Verify the actual content proof
+		// instead of falsely declaring the journal stale on a ctime difference alone.
+		if (expected.versionProof && this.#storage.verifyJournalVersionSync) {
+			let status: JournalVersionCheckResult;
+			try {
+				status = this.#storage.verifyJournalVersionSync(this.#sessionFile, expected.versionProof, {
+					verifyTitleSlot: expected.versionProof.titleSlotSha256 !== undefined,
+				});
+			} catch {
+				return false;
+			}
+			if (status !== "valid") return false;
+			if (current.ctimeMs !== undefined) {
+				const previousProof = expected.versionProof;
+				expected.ctimeMs = current.ctimeMs;
+				const refreshedProof: JournalVersionProof = {
+					...previousProof,
+					ctimeMs: current.ctimeMs,
+					mtimeMs: current.mtimeMs ?? previousProof.mtimeMs,
+				};
+				carryJournalVersionProofHasher(previousProof, refreshedProof);
+				expected.versionProof = refreshedProof;
+			}
+			return true;
+		}
+		return true;
 	}
 
 	/**
@@ -2236,18 +2499,24 @@ export class SessionManager {
 	 * yielding carries only the foreign lines the last atomic publish learned
 	 * about, which is all a synchronous path can do there.
 	 */
-	#rewriteSynchronously(deferOnContention = false): void {
-		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
-		if (this.#closed) {
-			this.#noteDiskFailure(new Error("Cannot write to a closed SessionManager"));
-			return;
-		}
-		this.#invalidateLeaseKeyCache();
+	#rewriteSynchronously(deferOnContention = false): Error | undefined {
+		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return undefined;
 		const sessionFile = this.#sessionFile;
 		const repairingFailedFork = this.#abortedForkLifecycleLinesByFile.has(sessionFile);
+		if (this.#integrityFault && !repairingFailedFork) {
+			return this.#noteDiskFailure(this.#integrityFault);
+		}
+		if (this.#closed) {
+			return this.#noteDiskFailure(new Error("Cannot write to a closed SessionManager"));
+		}
+		this.#invalidateLeaseKeyCache();
+		let rewriteError: Error | undefined;
 		const runRewrite = (): void => {
 			try {
 				this.#assertCanPublishReceiptLines();
+				if (!repairingFailedFork) {
+					this.#assertPublishedJournalIntact(sessionFile);
+				}
 				const fileStorage = this.#storage instanceof FileSessionStorage ? this.#storage : undefined;
 				const sourceSnapshot = fileStorage?.snapshotJournal(sessionFile);
 				// Strict failed-fork repair must recheck the original object at publication,
@@ -2261,6 +2530,10 @@ export class SessionManager {
 					}
 				}
 				const expectedDiskSize = this.#refreshForeignLinesSync(sourceSnapshot);
+				if (repairingFailedFork) {
+					if (this.#integrityFault) throw this.#integrityFault;
+					this.#assertPublishedJournalIntact(sessionFile);
+				}
 				const refreshed = fileStorage?.snapshotJournal(sessionFile);
 				if (sourceSnapshot?.identity !== refreshed?.identity || sourceSnapshot?.size !== refreshed?.size) {
 					throw new SessionWriteConflictError(sessionFile, sourceSnapshot?.size ?? null, refreshed?.size ?? null);
@@ -2296,16 +2569,23 @@ export class SessionManager {
 				this.#firstUpdatedEntry = Number.POSITIVE_INFINITY;
 				this.#atomicRewriteDirty = false;
 				this.#atomicRewritePassDirty = false;
-				this.#notePublishedFile();
-				// The file matches memory again, so the fault episode is over and a later one
-				// is a new thing to report.
-				this.#clearDiskError();
-				this.#fileIsCurrent = true;
+				const proofReady = this.#notePublishedFile();
 				this.#materializeBreadcrumb();
-				this.#rewriteRequired = false;
-				this.#coolUnreachablePayloads();
+				if (proofReady) {
+					// The file matches memory again, so the fault episode is over and a later one
+					// is a new thing to report.
+					this.#clearDiskError();
+					this.#fileIsCurrent = true;
+					this.#rewriteRequired = false;
+					this.#coolUnreachablePayloads();
+				} else {
+					this.#fileIsCurrent = false;
+					this.#rewriteRequired = true;
+					this.#firstUpdatedEntry = 0;
+				}
 			} catch (err) {
-				this.#noteDiskFailure(err);
+				const recorded = this.#noteDiskFailure(err);
+				rewriteError = repairingFailedFork ? toError(err) : recorded;
 			}
 		};
 		const executeRewrite = (): void => {
@@ -2317,7 +2597,7 @@ export class SessionManager {
 						this.#publishInBackground();
 						return;
 					}
-					this.#noteDiskFailure(err);
+					rewriteError = this.#noteDiskFailure(err);
 				}
 			} else {
 				runRewrite();
@@ -2325,13 +2605,14 @@ export class SessionManager {
 		};
 		if (deferOnContention && this.#hasInFlightTempLeaseTransition(sessionFile)) {
 			this.#publishInBackground();
-			return;
+			return undefined;
 		}
 		try {
 			this.#withMutationLeaseSync(sessionFile, executeRewrite);
 		} catch (err) {
-			this.#noteDiskFailure(err);
+			rewriteError = this.#noteDiskFailure(err);
 		}
+		return rewriteError;
 	}
 
 	/**
@@ -2353,6 +2634,8 @@ export class SessionManager {
 	): Promise<void> {
 		if (this.#closed) throw new Error("Cannot mutate a closed SessionManager");
 		if (!this.#persist || !this.#sessionFile) return;
+		const repairingFailedFork = this.#abortedForkLifecycleLinesByFile.has(this.#sessionFile);
+		if (this.#integrityFault && !repairingFailedFork) throw this.#integrityFault;
 		this.#invalidateLeaseKeyCache();
 		// Keep a cancellable edit local to its own pass. An abort while
 		// waiting for the lock must not invalidate the published prefix.
@@ -2367,6 +2650,9 @@ export class SessionManager {
 		this.#queuedAtomicRewrite = options;
 		await this.#scheduleDiskWork(async () => {
 			if (this.#queuedAtomicRewrite === options) this.#queuedAtomicRewrite = undefined;
+			const repairing =
+				this.#sessionFile !== undefined && this.#abortedForkLifecycleLinesByFile.has(this.#sessionFile);
+			if (this.#integrityFault && !repairing) throw this.#integrityFault;
 			if (updatedFrom === "if-needed") {
 				// A publish ahead of this request may already have made the journal current.
 				if (this.#fileIsCurrent && !this.#rewriteRequired) return;
@@ -2425,6 +2711,7 @@ export class SessionManager {
 		let publishedAny = false;
 		const runRewrite = async (): Promise<boolean> => {
 			try {
+				let proofReady = true;
 				do {
 					stagingSignal?.throwIfAborted();
 					const dirtyBeforePass = this.#atomicRewriteDirty;
@@ -2437,6 +2724,9 @@ export class SessionManager {
 						if (this.#writer) await this.#closeWriterHandle();
 						if (!this.#sessionFile || this.#sessionFile !== sessionFile) return false;
 						if (this.#diskEpoch !== epoch) return false;
+						if (!repairingFailedFork) {
+							this.#assertPublishedJournalIntact(sessionFile);
+						}
 						let originalState: SessionStorageStat | undefined;
 						if (repairingFailedFork) {
 							try {
@@ -2464,8 +2754,12 @@ export class SessionManager {
 							}
 						};
 						const refresh = await this.#refreshForeignLines(repairingFailedFork);
-						if (repairingFailedFork && !sourceUnchanged()) {
-							throw new Error("Original journal changed during failed-fork repair");
+						if (repairingFailedFork) {
+							if (this.#integrityFault) throw this.#integrityFault;
+							this.#assertPublishedJournalIntact(sessionFile);
+							if (!sourceUnchanged()) {
+								throw new Error("Original journal changed during failed-fork repair");
+							}
 						}
 						if (this.#diskEpoch !== epoch) return false;
 						pendingFrom = this.#firstUpdatedEntry;
@@ -2498,10 +2792,11 @@ export class SessionManager {
 						publishedAny = true;
 						stagingSignal = undefined;
 						stagedFrom = Number.POSITIVE_INFINITY;
-						this.#notePublishedFile();
+						proofReady = this.#notePublishedFile();
 						this.#rebaseColdPayloads(coldIdentity, shift);
 						published = true;
 						if (
+							proofReady &&
 							this.#atomicRewriteDirty &&
 							!repairingFailedFork &&
 							this.#storage.withJournalLock &&
@@ -2524,6 +2819,14 @@ export class SessionManager {
 						}
 					}
 				} while (this.#atomicRewriteDirty);
+				if (!proofReady) {
+					this.#fileIsCurrent = false;
+					this.#rewriteRequired = true;
+					this.#firstUpdatedEntry = 0;
+					this.#materializeBreadcrumb();
+					this.#hasTitleSlot = true;
+					return false;
+				}
 				this.#fileIsCurrent = true;
 				this.#rewriteRequired = false;
 				return true;
@@ -2616,9 +2919,10 @@ export class SessionManager {
 			for (; next < end; next++) {
 				const entry = this.#entries[next]!;
 				const line = this.#lineFor(entry);
-				await this.#appendWriter().append(line);
+				const writer = this.#appendWriter();
+				await writer.append(line);
 				if (this.#diskEpoch !== epoch || this.#sessionFile !== sessionFile) return false;
-				this.#notePublishedAppend(entry, line);
+				this.#notePublishedAppend(entry, line, writer.getVersionProof?.());
 			}
 		}
 	}
@@ -2633,6 +2937,7 @@ export class SessionManager {
 			this.#noteDiskFailure(new Error("Cannot write to a closed SessionManager"));
 			return;
 		}
+		if (this.#integrityFault) return;
 		// A latched fault does not refuse this entry: it makes the entry the reason to
 		// try the file again, with a publish of the whole transcript rather than one line
 		// appended to a file that is missing everything since the fault.
@@ -2705,6 +3010,22 @@ export class SessionManager {
 			return;
 		}
 
+		// Fail closed when a published file-backed journal has no verifiable version proof.
+		if (
+			this.#storage instanceof FileSessionStorage &&
+			this.#publishedFileState !== null &&
+			this.#publishedFileState.size > 0 &&
+			!this.#publishedFileState.versionProof
+		) {
+			this.#noteDiskFailure(
+				new SessionJournalIntegrityError(
+					this.#sessionFile,
+					"Session writer refused append: published journal version proof is unavailable",
+				),
+			);
+			return;
+		}
+
 		// Hot path: append synchronously so the entry is durable the instant this
 		// returns (file/memory writers perform the write in-body). Never routed
 		// through the async disk chain — durability must hold without a flush().
@@ -2713,10 +3034,19 @@ export class SessionManager {
 		const line = this.#lineFor(entry);
 		try {
 			this.#withMutationLeaseSync(this.#sessionFile, () => {
-				void this.#appendWriter()
-					.append(line)
-					.catch(err => this.#noteDiskFailure(err));
-				this.#notePublishedAppend(entry, line);
+				const writer = this.#appendWriter();
+				const priorProof = writer.getVersionProof?.();
+				void writer.append(line).then(
+					() => {
+						this.#syncPublishedProofFromWriter(writer);
+					},
+					err => this.#noteDiskFailure(err),
+				);
+				if (!this.#integrityFault && !writer.getError()) {
+					const afterProof = writer.getVersionProof?.();
+					const completedSync = afterProof !== undefined && afterProof !== priorProof;
+					this.#notePublishedAppend(entry, line, completedSync ? afterProof : undefined);
+				}
 			});
 		} catch (err) {
 			this.#noteDiskFailure(err);
@@ -2728,18 +3058,36 @@ export class SessionManager {
 	 * the same synchronous step as `append`: file and memory writers write in-body and indexed writers
 	 * queue in call order, so the line starts where the file ended when `append` was called.
 	 */
-	#notePublishedAppend(entry: SessionEntry, line: string): void {
+	#notePublishedAppend(entry: SessionEntry, line: string, writerProof?: JournalVersionProof): void {
 		const length = Buffer.byteLength(line, "utf-8");
 		if (this.#expectedDiskSize !== null) {
 			this.#expectedDiskSize += length;
 		}
 		const state = this.#publishedFileState;
-		if (state === null) return;
+		if (state === null) {
+			if (
+				writerProof &&
+				this.#loadedVersionProof &&
+				(this.#loadedVersionProof.identity === undefined ||
+					writerProof.identity === undefined ||
+					writerProof.identity === this.#loadedVersionProof.identity) &&
+				writerProof.size >= this.#loadedVersionProof.size
+			) {
+				this.#loadedVersionProof = writerProof;
+			}
+			return;
+		}
 		const offset = state.size;
 		state.lines?.appended.push(entry);
 		state.lines?.entryOffsets.push(offset);
 		state.ownedIds?.add(entry.id);
 		state.size += length;
+		if (writerProof && (state.identity === undefined || writerProof.identity === state.identity)) {
+			state.versionProof = writerProof;
+			state.ctimeMs = writerProof.size === state.size ? writerProof.ctimeMs : undefined;
+		} else if (writerProof === undefined) {
+			state.ctimeMs = undefined;
+		}
 		if (RECORD_ONLY_ENTRY_TYPES.has(entry.type)) this.#coolAppendedRecord(entry, line, offset, length);
 	}
 
@@ -2776,22 +3124,84 @@ export class SessionManager {
 	/**
 	 * Record the body the last {@link #fileLines} or {@link #tailLines} pass produced as what is
 	 * at the session path, so the next append can tell it is still there.
+	 *
+	 * Returns `false` when a file-backed publish succeeded on disk but capturing its post-publish
+	 * version proof failed (for example, a transient `EMFILE` after a tail rewrite), leaving
+	 * `#publishedFileState` unset and requiring a full rewrite on the next write instead of
+	 * latching a false integrity refusal.
 	 */
-	#notePublishedFile(): void {
-		if (!this.#sessionFile) return;
+	#notePublishedFile(): boolean {
+		if (!this.#sessionFile) return true;
 		const wasOnDisk = this.#publishedFileState !== null;
 		let identity: string | undefined;
+		let ctimeMs: number | undefined;
+		let mtimeMs: number | undefined;
+		let actualSize: number | undefined;
+		let statFailed = false;
 		try {
-			identity = this.#storage.statSync(this.#sessionFile).identity;
+			const stat = this.#storage.statSync(this.#sessionFile);
+			identity = stat.identity;
+			ctimeMs = stat.ctimeMs;
+			mtimeMs = stat.mtimeMs;
+			actualSize = stat.size;
 		} catch {
+			statFailed = true;
 			identity = undefined;
+			ctimeMs = undefined;
+			mtimeMs = undefined;
+			actualSize = undefined;
 		}
+		const bodyProof = this.#lastBodyProof;
+		let versionProof: JournalVersionProof | undefined;
+		let probeError: unknown;
+		if (bodyProof && bodyProof.size === this.#lastBodyBytes && actualSize === this.#lastBodyBytes) {
+			versionProof = { ...bodyProof, identity, ctimeMs, mtimeMs };
+			carryJournalVersionProofHasher(bodyProof, versionProof);
+		} else {
+			try {
+				versionProof = this.#storage.probeJournalVersionSync?.(this.#sessionFile);
+			} catch (error) {
+				probeError = error;
+				versionProof = undefined;
+			}
+		}
+		if (this.#storage instanceof FileSessionStorage && this.#lastBodyBytes > 0 && !versionProof) {
+			this.#publishedFileState = null;
+			this.#loadedVersionProof = undefined;
+			const floorSize = actualSize ?? this.#lastBodyBytes;
+			this.#unverifiedPublishedFloor =
+				!statFailed && identity !== undefined && floorSize > 0
+					? {
+							path: path.resolve(this.#sessionFile),
+							identity,
+							size: floorSize,
+						}
+					: null;
+			this.#expectedDiskSize = this.#lastBodyBytes;
+			if (!wasOnDisk || !this.#cachedLeaseKeyOnDisk) {
+				this.#invalidateLeaseKeyCache();
+			}
+			this.#abortedForkLifecycleLinesByFile.delete(this.#sessionFile);
+			if (probeError !== undefined) {
+				this.#noteDiskFailure(probeError);
+			} else {
+				this.#fileIsCurrent = false;
+				this.#rewriteRequired = true;
+				this.#firstUpdatedEntry = 0;
+			}
+			return false;
+		}
+		const resolvedIdentity = statFailed ? versionProof?.identity : identity;
 		this.#publishedFileState = {
 			size: this.#lastBodyBytes,
-			identity,
+			identity: resolvedIdentity,
+			ctimeMs: versionProof?.ctimeMs ?? ctimeMs,
+			versionProof,
 			lines: this.#lastBodyLines,
 			ownedIds: this.#lastBodyOwnedIds,
 		};
+		this.#loadedVersionProof = undefined;
+		this.#unverifiedPublishedFloor = null;
 		this.#expectedDiskSize = this.#lastBodyBytes;
 		if (!wasOnDisk || !this.#cachedLeaseKeyOnDisk) {
 			this.#invalidateLeaseKeyCache();
@@ -2799,6 +3209,7 @@ export class SessionManager {
 		// The old file has now been durably republished without our cancelled
 		// lifecycle marker; later genuine foreign entries still remain intact.
 		this.#abortedForkLifecycleLinesByFile.delete(this.#sessionFile);
+		return true;
 	}
 
 	/**
@@ -3003,16 +3414,54 @@ export class SessionManager {
 				await this.#withMutationLease(sessionFile, async () => {
 					try {
 						if (!fenced || !(published?.ownedIds?.has(entry.id) || published?.lines?.appended.includes(entry))) {
-							const appended = this.#appendWriter().append(line);
+							const writer = this.#appendWriter();
+							const appended = writer.append(line);
 							// An immediate append may have reached disk ahead of this queued entry.
-							this.#notePublishedAppend(entry, line);
 							await appended;
+							this.#notePublishedAppend(entry, line, writer.getVersionProof?.());
 						}
 						await this.#storage.updateSessionTitle(sessionFile, update);
+						const titleSlotSha256 = createHash("sha256")
+							.update(serializeTitleSlot(update), "utf-8")
+							.digest("hex");
+						let nextCtimeMs: number | undefined;
+						let nextMtimeMs: number | undefined;
+						try {
+							const stat = this.#storage.statSync(sessionFile);
+							nextCtimeMs = stat.ctimeMs;
+							nextMtimeMs = stat.mtimeMs;
+						} catch {
+							// Next check will verify content proof if stat fails.
+						}
+						if (this.#publishedFileState === published && published !== null) {
+							published.ctimeMs = nextCtimeMs ?? published.ctimeMs;
+							if (published.versionProof) {
+								const previousProof = published.versionProof;
+								const updatedProof: JournalVersionProof = {
+									...previousProof,
+									titleSlotSha256,
+									ctimeMs: nextCtimeMs ?? previousProof.ctimeMs,
+									mtimeMs: nextMtimeMs ?? previousProof.mtimeMs,
+								};
+								carryJournalVersionProofHasher(previousProof, updatedProof);
+								published.versionProof = updatedProof;
+							}
+						} else if (this.#publishedFileState === null && this.#loadedVersionProof) {
+							const previousProof = this.#loadedVersionProof;
+							const updatedProof: JournalVersionProof = {
+								...previousProof,
+								titleSlotSha256,
+								ctimeMs: nextCtimeMs ?? previousProof.ctimeMs,
+								mtimeMs: nextMtimeMs ?? previousProof.mtimeMs,
+							};
+							carryJournalVersionProofHasher(previousProof, updatedProof);
+							this.#loadedVersionProof = updatedProof;
+						}
 						if (this.#diskEpoch === epoch && !this.#atomicRewriteDirty && !this.#rewriteRequired) {
 							this.#fileIsCurrent = true;
 						}
-					} catch {
+					} catch (error) {
+						if (error instanceof SessionJournalIntegrityError) throw error;
 						this.#firstUpdatedEntry = 0;
 						if (!(await this.#runFencedAtomicRewrite(epoch))) return;
 						this.#clearDiskError();
@@ -3358,6 +3807,8 @@ export class SessionManager {
 				? {
 						size: this.#publishedFileState.size,
 						identity: this.#publishedFileState.identity,
+						ctimeMs: this.#publishedFileState.ctimeMs,
+						versionProof: this.#publishedFileState.versionProof,
 						ownedIds: (() => {
 							if (this.#publishedFileState?.ownedIds) {
 								return new Set(this.#publishedFileState.ownedIds);
@@ -3378,6 +3829,8 @@ export class SessionManager {
 						})(),
 					}
 				: null,
+			loadedVersionProof: this.#loadedVersionProof,
+			unverifiedPublishedFloor: this.#unverifiedPublishedFloor ? { ...this.#unverifiedPublishedFloor } : null,
 		};
 	}
 
@@ -3410,17 +3863,30 @@ export class SessionManager {
 			needsFreshLease && snapshot.sessionFile ? acquireSessionLeaseSync(snapshot.sessionFile) : undefined;
 
 		try {
+			const preservedIntegrityFault =
+				this.#integrityFault &&
+				snapshot.sessionFile !== undefined &&
+				path.resolve(snapshot.sessionFile) === path.resolve(this.#integrityFault.path)
+					? this.#integrityFault
+					: undefined;
+			const preservedIntegrityLogged = preservedIntegrityFault !== undefined ? this.#integrityFaultLogged : false;
 			this.#closeWriterEventually();
 			this.#diskTail = Promise.resolve();
 			this.#clearDiskError();
+			if (preservedIntegrityFault) {
+				this.#integrityFault = preservedIntegrityFault;
+				this.#integrityFaultLogged = preservedIntegrityLogged;
+				this.#diskFailure = preservedIntegrityFault;
+				this.#diskFailureLogged = true;
+			}
 
 			// A snapshot is plain data a caller can build; the `#cwd` setter resolves it like every other
 			// write to the field.
 			this.#cwd = snapshot.cwd;
 			this.#sessionDir = snapshot.sessionDir;
 			this.#sessionFile = snapshot.sessionFile;
-			this.#fileIsCurrent = snapshot.onDisk;
-			this.#rewriteRequired = snapshot.needsRewrite;
+			this.#fileIsCurrent = preservedIntegrityFault ? false : snapshot.onDisk;
+			this.#rewriteRequired = preservedIntegrityFault ? true : snapshot.needsRewrite;
 			this.#deferredLegacyRewrite = snapshot.deferredLegacyRewrite ?? false;
 			this.#forceFileCreation = snapshot.onDisk;
 			this.#draftOnlySessionCleanupArmed = snapshot.draftOnlySessionCleanupArmed;
@@ -3439,6 +3905,10 @@ export class SessionManager {
 						}
 					: null;
 			}
+			this.#loadedVersionProof = snapshot.loadedVersionProof;
+			this.#unverifiedPublishedFloor = snapshot.unverifiedPublishedFloor
+				? { ...snapshot.unverifiedPublishedFloor }
+				: null;
 			if (snapshot.expectedDiskSize !== undefined) {
 				this.#expectedDiskSize = snapshot.expectedDiskSize;
 			} else if (snapshot.publishedFileState) {
@@ -3724,10 +4194,65 @@ export class SessionManager {
 			this.#rewriteRequired = true;
 			this.#deferredLegacyRewrite = false;
 		}
-		if (layout && this.#hasTitleSlot && !this.#rewriteRequired) this.#adoptLoadedLayout(layout);
+		if (layout && this.#hasTitleSlot && !this.#rewriteRequired) {
+			this.#adoptLoadedLayout(layout, readOnly);
+		} else if (sourceSize !== null && sourceSize > 0 && this.#storage instanceof FileSessionStorage) {
+			// Keep `#publishedFileState = null` so the first rewrite still runs foreign-line
+			// refresh and preserves lines the loader skipped (e.g. unknown or malformed-shape
+			// records), while retaining a version proof for same-inode integrity checks.
+			const probed = this.#probeJournalVersionForLoad(resolvedSessionFile, readOnly);
+			if (probed && probed.size === sourceSize) {
+				this.#loadedVersionProof = probed;
+				this.#unverifiedPublishedFloor = null;
+			} else {
+				this.#loadedVersionProof = undefined;
+				this.#captureUnverifiedFloor(resolvedSessionFile, probed?.identity, probed?.size);
+			}
+		}
 		if (!readOnly) this.#startLifecycle("resumed");
 		this.#coolUnreachablePayloads();
 		await this.#releaseOrStashPreviousLease(previousLease);
+	}
+
+	#probeJournalVersionForLoad(filePath: string, readOnly = false): JournalVersionProof | undefined {
+		if (!this.#storage.probeJournalVersionSync) return undefined;
+		try {
+			return this.#storage.probeJournalVersionSync(filePath);
+		} catch (error) {
+			if (!readOnly) {
+				// Transient I/O errors during post-load proof capture must not fail an
+				// already-loaded open or leave a proofless `#publishedFileState`; force a
+				// full rewrite on the next write to establish an in-memory version proof.
+				this.#rewriteRequired = true;
+				this.#deferredLegacyRewrite = false;
+				this.#firstUpdatedEntry = 0;
+			}
+			logger.warn("Session version proof probe failed during load", {
+				sessionFile: filePath,
+				error: errorMessage(error),
+			});
+			return undefined;
+		}
+	}
+
+	#captureUnverifiedFloor(filePath: string, identity?: string, size?: number): void {
+		if (!(this.#storage instanceof FileSessionStorage)) {
+			this.#unverifiedPublishedFloor = null;
+			return;
+		}
+		if (identity !== undefined && size !== undefined && size > 0) {
+			this.#unverifiedPublishedFloor = { path: path.resolve(filePath), identity, size };
+			return;
+		}
+		try {
+			const stat = this.#storage.statSync(filePath);
+			this.#unverifiedPublishedFloor =
+				stat.identity !== undefined && stat.size > 0
+					? { path: path.resolve(filePath), identity: stat.identity, size: stat.size }
+					: null;
+		} catch {
+			this.#unverifiedPublishedFloor = null;
+		}
 	}
 
 	/**
@@ -3738,10 +4263,36 @@ export class SessionManager {
 	 * its own publish. A header that serializes differently from its line is caught by the rewrite
 	 * plan, which then writes the whole file.
 	 */
-	#adoptLoadedLayout(layout: SessionFileLayout): void {
+	#adoptLoadedLayout(layout: SessionFileLayout, readOnly = false): void {
+		const probed = this.#sessionFile ? this.#probeJournalVersionForLoad(this.#sessionFile, readOnly) : undefined;
+		if (
+			this.#storage instanceof FileSessionStorage &&
+			layout.size > 0 &&
+			(!probed || probed.identity !== layout.identity || probed.size !== layout.size)
+		) {
+			if (this.#sessionFile) {
+				let floorIdentity: string | undefined;
+				let floorSize: number | undefined;
+				if (probed && probed.identity !== undefined && probed.identity !== layout.identity) {
+					floorIdentity = probed.identity;
+					floorSize = probed.size;
+				} else if (layout.identity !== undefined) {
+					floorIdentity = layout.identity;
+					floorSize =
+						probed && probed.identity === layout.identity ? Math.max(probed.size, layout.size) : layout.size;
+				} else {
+					floorIdentity = probed?.identity;
+					floorSize = probed?.size;
+				}
+				this.#captureUnverifiedFloor(this.#sessionFile, floorIdentity, floorSize);
+			}
+			return;
+		}
 		this.#publishedFileState = {
 			size: layout.size,
 			identity: layout.identity,
+			ctimeMs: probed?.ctimeMs,
+			versionProof: probed,
 			lines: {
 				base: this.#entries,
 				baseLength: this.#entries.length,
@@ -3749,6 +4300,8 @@ export class SessionManager {
 				entryOffsets: layout.entryOffsets,
 			},
 		};
+		this.#loadedVersionProof = undefined;
+		this.#unverifiedPublishedFloor = null;
 	}
 
 	/** Start a new session. Drains and closes any existing writer first. */
@@ -3851,6 +4404,8 @@ export class SessionManager {
 		if (isCurrentFile) {
 			this.#invalidateLeaseKeyCache();
 			this.#publishedFileState = null;
+			this.#loadedVersionProof = undefined;
+			this.#unverifiedPublishedFloor = null;
 			this.#expectedDiskSize = null;
 		}
 	}
@@ -4427,6 +4982,7 @@ export class SessionManager {
 	 */
 	async fork(): Promise<{ oldSessionFile: string; newSessionFile: string } | undefined> {
 		if (this.#isClosingOrClosed()) throw new Error("Cannot mutate a closed SessionManager");
+		if (this.#integrityFault) throw this.#integrityFault;
 		if (!this.#persist || !this.#sessionFile) return undefined;
 		this.#releaseAllIdleTempMutationLeasesSync();
 
@@ -4480,9 +5036,23 @@ export class SessionManager {
 				if (nextLease && !nextLease.isReleased) await nextLease.release();
 				throw new Error("Cannot mutate a closed SessionManager");
 			}
+			if (this.#integrityFault) throw this.#integrityFault;
+			this.#assertPublishedJournalIntact(oldSessionFile);
 		} catch (error) {
 			if (nextLease && !nextLease.isReleased) await nextLease.release();
 			if (this.#isClosingOrClosed()) throw error;
+			if (error instanceof SessionJournalIntegrityError) {
+				const copiedArtifactsDir = artifactsDirectoryFor(nextSessionFile);
+				if (copiedArtifactsDir && path.resolve(copiedArtifactsDir) !== path.resolve(sessionArtifactDir)) {
+					try {
+						fs.rmSync(copiedArtifactsDir, { recursive: true, force: true });
+					} catch {
+						// Best-effort cleanup of uncommitted fork artifact copy.
+					}
+				}
+				this.restoreState(beforeSwitch);
+				throw error;
+			}
 			// A close error may occur after the end marker has reached the old file,
 			// but before either identity or path changes. Ordinary AgentSession
 			// identity guards cannot detect that abandoned lifecycle transition.
@@ -4520,13 +5090,13 @@ export class SessionManager {
 				? sourceEndEntry.id
 				: undefined;
 		const sourceEndLine = sourceEndId && sourceEndEntry ? this.#lineFor(sourceEndEntry) : undefined;
-		this.#clearDiskError();
 		this.#entries = retainedEntries;
 		this.#index.rebuild(this.#entries);
 		this.#clearSubagentLaunchGrants();
 
 		this.#setSessionId(nextSessionId);
 		this.#sessionFile = nextSessionFile;
+		this.#clearDiskError();
 		this.#header = {
 			type: "session",
 			version: CURRENT_SESSION_VERSION,
@@ -4641,6 +5211,7 @@ export class SessionManager {
 					? computeDefaultSessionDir(resolvedCwd, this.#storage, managedRoot)
 					: computeDefaultSessionDir(resolvedCwd, this.#storage));
 
+		if (this.#integrityFault) throw this.#integrityFault;
 		if (this.#persist && this.#sessionFile && this.#storage instanceof FileSessionStorage) {
 			const nextFile = path.join(nextSessionDir, path.basename(this.#sessionFile));
 			const sourceDir = sessionFileStem(this.#sessionFile);
@@ -4703,8 +5274,11 @@ export class SessionManager {
 		const previousFileIsCurrent = this.#fileIsCurrent;
 		const previousRewriteRequired = this.#rewriteRequired;
 		const previousExpectedDiskSize = this.#expectedDiskSize;
+		const previousUnverifiedPublishedFloor = this.#unverifiedPublishedFloor;
 		const previousDiskFailure = this.#diskFailure;
 		const previousDiskFailureLogged = this.#diskFailureLogged;
+		const previousIntegrityFault = this.#integrityFault;
+		const previousIntegrityFaultLogged = this.#integrityFaultLogged;
 		const previousLease = this.#writerLease;
 		let sourceLease: SessionLeaseHandle | undefined;
 		let relocatedLease: SessionLeaseHandle | undefined;
@@ -4713,10 +5287,12 @@ export class SessionManager {
 		let storageMoved = false;
 
 		try {
+			if (this.#integrityFault) throw this.#integrityFault;
 			if (this.#persist && this.#sessionFile) {
-				this.#storage.ensureDirSync(nextSessionDir);
 				await this.#drainAndCloseWriter();
 				if (this.#isClosingOrClosed()) throw new Error("Cannot mutate a closed SessionManager");
+				this.#assertPublishedJournalIntact(this.#sessionFile);
+				this.#storage.ensureDirSync(nextSessionDir);
 				this.#clearDiskError();
 
 				oldSessionFile = this.#sessionFile;
@@ -4742,6 +5318,16 @@ export class SessionManager {
 				if (this.#isClosingOrClosed()) throw new Error("Cannot mutate a closed SessionManager");
 				const targetLease = relocatedLease ?? sourceLease;
 				this.#sessionFile = newSessionFile;
+				if (
+					this.#unverifiedPublishedFloor !== null &&
+					oldSessionFile !== newSessionFile &&
+					this.#unverifiedPublishedFloor.path === path.resolve(oldSessionFile)
+				) {
+					this.#unverifiedPublishedFloor = {
+						...this.#unverifiedPublishedFloor,
+						path: path.resolve(newSessionFile),
+					};
+				}
 				this.#invalidateLeaseKeyCache();
 				if (targetLease !== undefined) {
 					this.#setWriterLease(targetLease, sessionFileExisted ? newSessionFile : undefined);
@@ -4818,8 +5404,13 @@ export class SessionManager {
 			this.#fileIsCurrent = previousFileIsCurrent;
 			this.#rewriteRequired = previousRewriteRequired;
 			this.#expectedDiskSize = previousExpectedDiskSize;
-			this.#diskFailure = previousDiskFailure;
-			this.#diskFailureLogged = previousDiskFailureLogged;
+			this.#unverifiedPublishedFloor = previousUnverifiedPublishedFloor;
+			if (!this.#integrityFault) {
+				this.#diskFailure = previousDiskFailure;
+				this.#diskFailureLogged = previousDiskFailureLogged;
+				this.#integrityFault = previousIntegrityFault;
+				this.#integrityFaultLogged = previousIntegrityFaultLogged;
+			}
 			this.#diskTail = Promise.resolve();
 
 			if (rollbackError) {
@@ -4837,6 +5428,7 @@ export class SessionManager {
 	 */
 	async ensureOnDisk(): Promise<void> {
 		if (this.#isClosingOrClosed()) throw new Error("Cannot mutate a closed SessionManager");
+		if (this.#integrityFault) throw this.#integrityFault;
 		if (!this.#persist || !this.#sessionFile) return;
 		const targetFile = this.#sessionFile;
 		if (this.#writerLeaseEnabled && this.#usesFileSessionLease()) {
@@ -4862,6 +5454,8 @@ export class SessionManager {
 			return;
 		}
 		try {
+			const repairingFailedFork = this.#abortedForkLifecycleLinesByFile.has(this.#sessionFile);
+			if (this.#integrityFault && !repairingFailedFork) throw this.#integrityFault;
 			// A flush is a request to make the file match memory, so a latched fault takes
 			// its attempt here instead of being rethrown at a caller who asked for the
 			// opposite of a refusal.
@@ -4884,7 +5478,10 @@ export class SessionManager {
 				this.#deferredLegacyRewrite = false;
 			}
 			await this.#scheduleDiskWork(async () => {
-				if (this.#writer?.isOpen()) await this.#writer.flush();
+				if (this.#writer?.isOpen()) {
+					await this.#writer.flush();
+					this.#syncPublishedProofFromWriter(this.#writer);
+				}
 			});
 			// Drain any fire-and-forget backing writes (e.g. `writeTextSync` queued
 			// on IndexedSessionStorage during `flushSync`) so callers relying on
@@ -4904,7 +5501,9 @@ export class SessionManager {
 		if (!this.#persist || !this.#sessionFile) throw new Error("Cannot make a non-persistent session durable");
 		await this.flush();
 		await this.#scheduleDiskWork(async () => {
-			await this.#appendWriter().sync();
+			const writer = this.#appendWriter();
+			await writer.sync();
+			this.#syncPublishedProofFromWriter(writer);
 		});
 		await this.#storage.drain();
 		if (this.#diskFailure) throw this.#diskFailure;
@@ -4923,6 +5522,8 @@ export class SessionManager {
 			return;
 		}
 		try {
+			const repairingFailedFork = this.#abortedForkLifecycleLinesByFile.has(this.#sessionFile);
+			if (this.#integrityFault && !repairingFailedFork) throw this.#integrityFault;
 			// The exit path, and the last chance the transcript gets. A latched fault takes
 			// its attempt here because there is no later publish to carry the entries: the
 			// divergent-file branch below writes the whole transcript, and the throw at the
@@ -4933,8 +5534,9 @@ export class SessionManager {
 				if (writerError) throw writerError;
 				return;
 			}
-			this.#rewriteSynchronously();
-			if (this.#diskFailure) throw this.#diskFailure;
+			const syncError = this.#rewriteSynchronously();
+			const failure = syncError ?? this.#diskFailure;
+			if (failure) throw failure;
 		} finally {
 			this.#releaseAllIdleTempMutationLeasesSync();
 		}
@@ -4950,6 +5552,7 @@ export class SessionManager {
 	 */
 	async assertReplayJournalCurrent(): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
+		if (this.#integrityFault) throw this.#integrityFault;
 		if (this.#foreignLines.length > 0)
 			throw new Error("Operator-answer journal is stale; reopen session before accepting");
 		if (this.#fileIsExactlyAsPublished()) return;
@@ -4968,6 +5571,7 @@ export class SessionManager {
 				for (;;) {
 					const publishedSize = this.#publishedFileState?.size;
 					await Promise.race([writer.flush(), timeout.promise]);
+					this.#syncPublishedProofFromWriter(writer);
 					if (this.#sessionFile !== sessionFile || this.getSessionId() !== sessionId)
 						throw new Error("Operator-answer session changed before journaling");
 					if (this.#foreignLines.length > 0)
@@ -5082,7 +5686,22 @@ export class SessionManager {
 			this.#rewriteRequired = true;
 			this.#deferredLegacyRewrite = false;
 		}
-		if (loaded.layout && this.#hasTitleSlot && !this.#rewriteRequired) this.#adoptLoadedLayout(loaded.layout);
+		if (loaded.layout && this.#hasTitleSlot && !this.#rewriteRequired) {
+			this.#adoptLoadedLayout(loaded.layout, false);
+		} else if (
+			this.#expectedDiskSize !== null &&
+			this.#expectedDiskSize > 0 &&
+			this.#storage instanceof FileSessionStorage
+		) {
+			const probed = this.#probeJournalVersionForLoad(resolvedSessionFile, false);
+			if (probed && probed.size === this.#expectedDiskSize) {
+				this.#loadedVersionProof = probed;
+				this.#unverifiedPublishedFloor = null;
+			} else {
+				this.#loadedVersionProof = undefined;
+				this.#captureUnverifiedFloor(resolvedSessionFile, probed?.identity, probed?.size);
+			}
+		}
 		this.#coolUnreachablePayloads();
 		return adopted.map(entry => entry.id);
 	}
@@ -5162,6 +5781,7 @@ export class SessionManager {
 	 * ensureOnDisk() records (ACP session/new, handoff) stay resumable.
 	 */
 	async #dropIfEmptyAndNoDraft(): Promise<void> {
+		if (this.#integrityFault) return;
 		if (!this.#draftOnlySessionCleanupArmed) return;
 		const sessionFile = this.#sessionFile;
 		// `!== "present"` disarms on both absent and unreachable. Falling through is the branch that
@@ -5209,6 +5829,8 @@ export class SessionManager {
 				this.#hasTitleSlot = false;
 				this.#draftOnlySessionCleanupArmed = false;
 				this.#publishedFileState = null;
+				this.#loadedVersionProof = undefined;
+				this.#unverifiedPublishedFloor = null;
 				this.#expectedDiskSize = null;
 			});
 		} catch (err) {
@@ -5227,6 +5849,7 @@ export class SessionManager {
 			if (!owner.closing) {
 				owner.closing = this.#close().finally(async () => {
 					this.#closed = true;
+					this.#unverifiedPublishedFloor = null;
 					try {
 						await this.#releaseWriterLease();
 					} finally {
@@ -5248,6 +5871,7 @@ export class SessionManager {
 		}
 		this.#writerLeaseClosing = this.#close().finally(async () => {
 			this.#closed = true;
+			this.#unverifiedPublishedFloor = null;
 			try {
 				await this.#releaseWriterLease();
 			} finally {
@@ -5313,6 +5937,11 @@ export class SessionManager {
 	async #close(): Promise<void> {
 		this.#endLifecycle("closed");
 		if (!this.#persist) return;
+		if (this.#integrityFault) {
+			await this.#drainAndCloseWriter();
+			await this.#storage.drain();
+			throw this.#integrityFault;
+		}
 		// A fault latched earlier in the session leaves entries that reached memory and
 		// never reached the file, and this is the last call that can carry them. The
 		// publish is conditional on there having BEEN a fault so a session that closes
@@ -5444,8 +6073,15 @@ export class SessionManager {
 		const previousFileIsCurrent = this.#fileIsCurrent;
 		const previousRewriteRequired = this.#rewriteRequired;
 		const previousExpectedDiskSize = this.#expectedDiskSize;
+		const previousUnverifiedPublishedFloor = this.#unverifiedPublishedFloor;
 		const previousDiskFailure = this.#diskFailure;
 		const previousDiskFailureLogged = this.#diskFailureLogged;
+		const previousIntegrityFault = this.#integrityFault;
+		const previousIntegrityFaultLogged = this.#integrityFaultLogged;
+		if (this.#integrityFault) throw this.#integrityFault;
+		if (this.#persist && this.#sessionFile && this.#storage.existsStateSync(this.#sessionFile) !== "absent") {
+			this.#assertPublishedJournalIntact(this.#sessionFile);
+		}
 		this.#cwd = resolvedCwd;
 		this.#header.cwd = resolvedCwd;
 
@@ -5467,8 +6103,13 @@ export class SessionManager {
 			this.#fileIsCurrent = previousFileIsCurrent;
 			this.#rewriteRequired = previousRewriteRequired;
 			this.#expectedDiskSize = previousExpectedDiskSize;
-			this.#diskFailure = previousDiskFailure;
-			this.#diskFailureLogged = previousDiskFailureLogged;
+			this.#unverifiedPublishedFloor = previousUnverifiedPublishedFloor;
+			if (!this.#integrityFault) {
+				this.#diskFailure = previousDiskFailure;
+				this.#diskFailureLogged = previousDiskFailureLogged;
+				this.#integrityFault = previousIntegrityFault;
+				this.#integrityFaultLogged = previousIntegrityFaultLogged;
+			}
 			throw error;
 		}
 
@@ -5898,13 +6539,14 @@ export class SessionManager {
 						published.size += lineBytes;
 						if (this.#expectedDiskSize !== null) this.#expectedDiskSize += lineBytes;
 					}
+					this.#syncPublishedProofFromWriter(writer);
 					// Drain entries that arrive during sync under the same journal lock.
 					do {
 						for (; entryCount < this.#entries.length; entryCount++) {
 							const entry = this.#entries[entryCount]!;
 							const line = this.#lineFor(entry);
 							await writer.append(line);
-							this.#notePublishedAppend(entry, line);
+							this.#notePublishedAppend(entry, line, writer.getVersionProof?.());
 						}
 						await writer.sync();
 						if (this.#diskEpoch !== epoch || this.#sessionFile !== sessionFile || this.#sessionId !== rootId) {
