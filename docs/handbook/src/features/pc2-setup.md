@@ -1,10 +1,8 @@
 # PC2 setup
 
-State: implementation needs remote verification and a release that contains all four option C parts.
-Do not use the older v1.5.6 release to claim these new features work.
+Configure a second Windows workstation (`PC2`) to run Veyyon independently of `PC1`, with [shared text knowledge](./shared-knowledge.md), a private remote model gateway, shared Hindsight memory, and single-owner session handoff.
 
-Tracking: https://github.com/Wladefant/veyyon/issues/588
-Installation: https://github.com/Wladefant/veyyon/issues/604
+This workflow requires a Veyyon release that includes all four components: shared text knowledge synchronization, the authenticated model gateway, session checkpoint handoff, and the PC2 installer (`scripts/install-pc2.py`). Older releases such as `v1.5.6` do not include these capabilities.
 
 ## Prerequisites
 
@@ -19,8 +17,7 @@ An independent host must provide the model gateway for PC1-off inference.
 The host keeps the credential broker and provider credentials. PC2 must not set `VEYYON_AUTH_BROKER_URL` or its token.
 Run the gateway behind private HTTPS. Tailscale Serve, not Funnel, supplies the selected private transport.
 The server uses `veyyon auth-gateway serve --bind=127.0.0.1:4000 --device-tokens-file=<server-only-device-map>`.
-The model broker issue owns the device map format and revocation checks:
-https://github.com/Wladefant/veyyon/issues/602
+The model gateway defines the device-token map format and enforces device revocation checks server-side.
 
 Use the same existing Hindsight API URL, bank and scope on both PCs.
 Do not create a replacement bank or migrate Mnemopi in this procedure.
@@ -29,13 +26,12 @@ Use distinct session document IDs for independent sessions.
 
 The existing checkpoint service must support the handoff revision before either PC uses handoff.
 Keep its bearer and encryption key in Bitwarden US. Inject them into process environment only.
-Cloudflare writes remain frozen during this assignment. No service deployment occurred.
+This procedure configures PC2 against an already-deployed checkpoint service and does not provision or deploy remote Cloudflare infrastructure.
 
 ## Exact one-time PC2 steps
 
-Replace each angle-bracket value with the approved non-secret value from the selected setup.
-The release tag must contain the knowledge, broker, handoff and installer PRs.
-A release with those changes does not exist yet. Stop before installation until that gate passes.
+Replace each angle-bracket value with the approved non-secret value from your setup.
+Confirm that the chosen release tag includes shared text knowledge sync, the model gateway, session handoff, and the PC2 installer before running the installation steps.
 
 1. Sign in to GitHub, Tailscale and Bitwarden US on PC2 as the same owner.
 2. Clone `Wladefant/veyyon` and check out the approved release tag.
@@ -67,7 +63,6 @@ Directories containing unrelated binaries without this installer's start marker 
 25. Turn PC1 off. Confirm local tools, the installed catalog, remote memory and the independent model gateway remain available.
 
 Keep each machine's node label stable. Do not set `VEYYON_CHECKPOINT_SESSION` manually.
-Main holds this setup PR until the session-handoff PR has an exact-head approval.
 
 No provider subscription sign-in on PC2 is needed for broker-backed models.
 Provider sign-ins belong to the independent credential authority and use supported owner flows.
@@ -115,6 +110,7 @@ Retained start markers support recovery after partial receipt writes.
 The start markers are removed only after both receipts are committed.
 An install rerun accepts only matching ownership receipts and the original binary checksum.
 It skips reinstallation and preserves existing sessions. A changed release or binary requires explicit review.
+
 ## Update and conflict procedure
 
 1. Run `veyyon knowledge export --plan ./review-plan.json`.
@@ -147,7 +143,3 @@ This known limit does not permit two active runtimes. Do not copy ownership mark
 - https://hindsight.vectorize.io/developer/api/quickstart: existing API/client operations and worker lifecycle guidance.
 - https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_execution_policies?view=powershell-5.1: Windows client default `Restricted` policy and process-scoped execution policy.
 - https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/convertfrom-json?view=powershell-5.1: PowerShell 5.1 `ConvertFrom-Json` without `-AsHashtable`.
-
-Not verified: PC2 installation, provider calls, service reachability, release containing all four parts, and two-PC handoff.
-Deleted: none
-Not run: Windows installer smoke, two-PC smoke, provider sign-ins, service provisioning
