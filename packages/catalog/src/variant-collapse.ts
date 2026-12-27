@@ -420,6 +420,48 @@ function geminiLevelFamily(
 	};
 }
 
+const GEMINI_4_CCA_EFFORTS: readonly (Effort.Low | Effort.Medium | Effort.High | Effort.XHigh)[] = [
+	Effort.Low,
+	Effort.Medium,
+	Effort.High,
+	Effort.XHigh,
+];
+
+/**
+ * Gemini 4 named-tier deployments on Cloud Code Assist (`neon`, `carbon`,
+ * `hydrogen`, `helium`) ship per-tier wire ids (`-{low,medium,high,xhigh}`)
+ * and take `thinkingLevel` in the request body (`google-level`), except
+ * `gemini-4-hydrogen-xhigh`, whose provider request omits `thinkingConfig`.
+ * `liveTiersOnly` restricts each logical row's efforts to the tier deployments
+ * discovery actually returned so absent tiers are never advertised.
+ */
+function gemini4LevelFamily(
+	id: string,
+	name: string,
+	efforts: readonly (Effort.Low | Effort.Medium | Effort.High | Effort.XHigh)[] = GEMINI_4_CCA_EFFORTS,
+): EffortVariantFamily {
+	const routing: Partial<Record<Effort, string>> = {};
+	const members: string[] = [];
+	for (const effort of efforts) {
+		const wireId = `${id}-${effort}`;
+		members.push(wireId);
+		routing[effort] = wireId;
+	}
+	const medium = `${id}-medium`;
+	return {
+		id,
+		name,
+		members: members.includes(medium) ? [medium, ...members.filter(member => member !== medium)] : members,
+		liveTiersOnly: true,
+		routing,
+		thinking: {
+			mode: "google-level",
+			efforts,
+			defaultLevel: Effort.Medium,
+		},
+	};
+}
+
 /** CCA families shared verbatim by both providers (transport-agnostic, or one transport both endpoints speak). */
 const SHARED_CCA_FAMILIES: readonly EffortVariantFamily[] = [
 	{
@@ -437,6 +479,10 @@ const SHARED_CCA_FAMILIES: readonly EffortVariantFamily[] = [
 			defaultLevel: Effort.Medium,
 		},
 	},
+	gemini4LevelFamily("gemini-4-neon", "Gemini 4 Neon"),
+	gemini4LevelFamily("gemini-4-carbon", "Gemini 4 Carbon"),
+	gemini4LevelFamily("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+	gemini4LevelFamily("gemini-4-helium", "Gemini 4 Helium"),
 	tierFamily("gemini-3.6-flash", "Gemini 3.6 Flash", GEMINI_3_FLASH_FAMILY_EFFORTS),
 	tierFamily("claude-opus-5-5", "Claude Opus 5.5", [Effort.Low, Effort.Medium, Effort.High]),
 	tierFamily("claude-sonnet-5-5", "Claude Sonnet 5.5", [Effort.Low, Effort.Medium, Effort.High]),
@@ -1075,8 +1121,12 @@ function familyThinkingConfig(
 	const thinking: ThinkingConfig = { ...family.thinking };
 	if (effortRouting !== undefined) {
 		thinking.effortRouting = effortRouting;
-		if (family.liveTiersOnly)
+		if (family.liveTiersOnly) {
 			thinking.efforts = thinking.efforts?.filter(effort => effortRouting[effort] !== undefined);
+			if (thinking.defaultLevel !== undefined && !thinking.efforts?.includes(thinking.defaultLevel)) {
+				delete thinking.defaultLevel;
+			}
+		}
 	}
 	if (family.suppressWhenOff) thinking.suppressWhenOff = true;
 	return thinking;
