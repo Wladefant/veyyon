@@ -247,6 +247,9 @@ function validate(workflow: Workflow): void {
 
 	check("PR shard plans reserve two minutes for setup while manual plans keep their budget", () => {
 		const planner = workflow.jobs.prepare!.steps.find(step => step.id === "planner");
+		const testStep = workflow.jobs.test!.steps.find(step => step.name === "Run selected tests serially");
+		equal(planner?.env?.OVH_FILE_CAP_MS, "120000");
+		equal(testStep?.run?.includes("timeout --verbose --kill-after=5s 120s "), true);
 		const dir = mkdtempSync(join(tmpdir(), "ovh-shard-budget-"));
 		try {
 			const input = join(dir, "selected.txt");
@@ -258,12 +261,27 @@ function validate(workflow: Workflow): void {
 			] as const) {
 				const limit = evaluate(planner?.env?.OVH_TARGET_SHARD_MS, context({ event }));
 				const run = spawnSync("node", ["scripts/ovh-test-shards.mjs", "--input", input, "--output", output], {
-					env: { ...process.env, GITHUB_OUTPUT: "", OVH_TARGET_SHARD_MS: String(limit) },
+					env: {
+						...process.env,
+						GITHUB_OUTPUT: "",
+						GITHUB_STEP_SUMMARY: "",
+						OVH_TARGET_SHARD_MS: String(limit),
+						OVH_FILE_CAP_MS: String(planner?.env?.OVH_FILE_CAP_MS ?? ""),
+					},
 					encoding: "utf8",
 					timeout: 10_000,
 				});
 				if (run.status !== 0) throw new Error(run.stderr || "Shard planner failed");
 				equal(JSON.parse(readFileSync(join(output, "plan.json"), "utf8")).targetDurationMs, expected);
+				const balance = JSON.parse(readFileSync(join(output, "balance.json"), "utf8")) as {
+					perFileCapMs: number;
+					totalFiles: number;
+					emptyShardCount: number;
+				};
+				equal(balance.perFileCapMs, 120_000);
+				equal(balance.totalFiles, 1);
+				equal(balance.emptyShardCount, 0);
+				equal(run.stdout?.includes("OVH_SHARD_BALANCE "), true);
 			}
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
@@ -562,11 +580,22 @@ function validate(workflow: Workflow): void {
 				run.stdout?.includes("OVH_FILE_TOTAL selected=3 started=3 finished=3 zero_case=1 timed_out=1 skip=1"),
 				true,
 			);
-			equal(readFileSync(receipt, "utf8").match(/^started-test=.*$/gm), [
+			const receiptText = readFileSync(receipt, "utf8");
+			equal(receiptText.match(/^started-test=.*$/gm), [
 				"started-test=hang.test.ts",
 				"started-test=skip.test.ts",
 				"started-test=zero.test.ts",
 			]);
+			const testReceiptLines = receiptText.match(/^test=.*$/gm) ?? [];
+			equal(testReceiptLines.length, 3);
+			equal(
+				testReceiptLines.map(line => line.replace(/elapsed_ms=\d+/, "elapsed_ms=<ms>")),
+				[
+					"test=hang.test.ts pass=0 fail=0 ran=0 exit=137 elapsed_ms=<ms> timeout=1",
+					"test=skip.test.ts pass=0 fail=0 ran=1 exit=0 elapsed_ms=<ms> timeout=0",
+					"test=zero.test.ts pass=0 fail=0 ran=0 exit=0 elapsed_ms=<ms> timeout=0",
+				],
+			);
 		} finally {
 			rmSync(sandbox, { recursive: true, force: true });
 		}
