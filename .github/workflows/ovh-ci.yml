@@ -395,6 +395,13 @@ jobs:
       NODE_OPTIONS: --max-old-space-size=4096
       OVH_MATRIX_INDEX: ${{ matrix.index }}
     steps:
+      - name: Mark shard setup start
+        id: setup_start
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "OVH_SETUP_START_MS=$(date +%s%3N)" >> "$GITHUB_ENV"
+          echo "OVH_SETUP_CARGO_MS=0" >> "$GITHUB_ENV"
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           fetch-depth: 0
@@ -404,12 +411,20 @@ jobs:
         env:
           EXPECTED_SHA: ${{ inputs.target_sha || (github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha) }}
         run: |
+          checkout_end_ms="$(date +%s%3N)"
           if [[ -n "$EXPECTED_SHA" ]]; then
             [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::Target must be a full SHA'; exit 1; }
             [[ "$(git rev-parse HEAD)" == "$EXPECTED_SHA" ]] || { echo '::error::Target checkout mismatch'; exit 1; }
           fi
           echo "checked-out SHA: $(git rev-parse HEAD)"
           echo "runner.name: ${RUNNER_NAME}"
+          checkout_ms=0
+          if [[ "${OVH_SETUP_START_MS:-}" =~ ^[0-9]+$ ]]; then
+            checkout_ms=$((checkout_end_ms - OVH_SETUP_START_MS))
+            (( checkout_ms >= 0 )) || checkout_ms=0
+          fi
+          echo "OVH_SETUP_CHECKOUT_MS=$checkout_ms" >> "$GITHUB_ENV"
+          echo "OVH_PLAN_START_MS=$checkout_end_ms" >> "$GITHUB_ENV"
       - name: Download prepared plan
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -435,6 +450,13 @@ jobs:
         shell: bash scripts/ovh-process-group.sh bash --noprofile --norc -eo pipefail {0}
         run: |
           set -euo pipefail
+          cargo_start_ms="$(date +%s%3N)"
+          record_cargo_ms() {
+            local cargo_ms=$(( $(date +%s%3N) - cargo_start_ms ))
+            (( cargo_ms >= 0 )) || cargo_ms=0
+            echo "OVH_SETUP_CARGO_MS=$cargo_ms" >> "$GITHUB_ENV"
+          }
+          trap record_cargo_ms EXIT
           package_names="$(node -e "const p=JSON.parse(process.env.CARGO_PACKAGES);if(!Array.isArray(p)||p.length===0||p.length>10||p.some(x=>typeof x!=='string'||!/^[A-Za-z0-9_-]+$/.test(x)))throw new Error('cargo_packages needs 1..10 crate names');console.log(p.join('\n'))")"
           mapfile -t packages <<< "$package_names"
           args=(); for p in "${packages[@]}"; do args+=(-p "$p"); done
@@ -453,8 +475,15 @@ jobs:
         env:
           FILES: ${{ matrix.files }}
           NATIVE_READY: ${{ needs.prepare.outputs.native_ready }}
+          INSTALL_END_MS: ${{ steps.install.outputs.action-end-ms }}
         run: |
           set -euo pipefail
+          verify_start_ms="$(date +%s%3N)"
+          native_download_ms=0
+          if [[ "$NATIVE_READY" == "true" && "${INSTALL_END_MS:-}" =~ ^[0-9]+$ ]]; then
+            native_download_ms=$((verify_start_ms - INSTALL_END_MS - ${OVH_SETUP_CARGO_MS:-0}))
+            (( native_download_ms >= 0 )) || native_download_ms=0
+          fi
           if [[ "$FILES" != "0" && "$NATIVE_READY" != "true" ]]; then
             echo '::error::Nonempty shard requires prepared native artifact'
             exit 1
@@ -462,19 +491,45 @@ jobs:
           if [[ "$NATIVE_READY" == "true" ]]; then
             bun -e 'import { getSupportedLanguages } from "@veyyon/natives"; getSupportedLanguages();'
           fi
+          verify_end_ms="$(date +%s%3N)"
+          native_verify_ms=$((verify_end_ms - verify_start_ms))
+          (( native_verify_ms >= 0 )) || native_verify_ms=0
+          echo "OVH_SETUP_NATIVE_DOWNLOAD_MS=$native_download_ms" >> "$GITHUB_ENV"
+          echo "OVH_SETUP_NATIVE_VERIFY_MS=$native_verify_ms" >> "$GITHUB_ENV"
       - name: Prepare bwrap runtime
         id: bwrap
         if: steps.install.outcome == 'success'
+        env:
+          INSTALL_START_MS: ${{ steps.install.outputs.action-start-ms }}
         run: |
           set -euo pipefail
+          bwrap_start_ms="$(date +%s%3N)"
           mkdir -p .ovh-tools/bin /var/tmp
-          cp -L "$(bun -p 'process.execPath')" .ovh-tools/bin/bun
+          bun_bin="$(command -v bun)"
+          [[ -n "$bun_bin" && -x "$bun_bin" ]] || { echo '::error::bun executable not found on PATH'; exit 1; }
+          cp --reflink=auto -L "$bun_bin" .ovh-tools/bin/bun
           alias_root="$(mktemp -d /var/tmp/veyyon-ovh-XXXXXX)"
           ln -s "$GITHUB_WORKSPACE" "$alias_root/repo"
+          bwrap_end_ms="$(date +%s%3N)"
+          bwrap_ms=$((bwrap_end_ms - bwrap_start_ms))
+          (( bwrap_ms >= 0 )) || bwrap_ms=0
+          plan_ms=0
+          if [[ "${OVH_PLAN_START_MS:-}" =~ ^[0-9]+$ && "${INSTALL_START_MS:-}" =~ ^[0-9]+$ ]]; then
+            plan_ms=$((INSTALL_START_MS - OVH_PLAN_START_MS))
+            (( plan_ms >= 0 )) || plan_ms=0
+          fi
+          setup_total_ms=0
+          if [[ "${OVH_SETUP_START_MS:-}" =~ ^[0-9]+$ ]]; then
+            setup_total_ms=$((bwrap_end_ms - OVH_SETUP_START_MS - ${OVH_SETUP_CARGO_MS:-0}))
+            (( setup_total_ms >= 0 )) || setup_total_ms=0
+          fi
           echo "VEYYON_SANDBOX_REPO_ROOT=$alias_root/repo" >> "$GITHUB_ENV"
           echo 'VEYYON_SANDBOX_REMOTE=0' >> "$GITHUB_ENV"
           echo 'VEYYON_SANDBOX_RUNG=bwrap' >> "$GITHUB_ENV"
           echo 'VEYYON_SANDBOX_TIMEOUT=600' >> "$GITHUB_ENV"
+          echo "OVH_SETUP_PLAN_MS=$plan_ms" >> "$GITHUB_ENV"
+          echo "OVH_SETUP_BWRAP_MS=$bwrap_ms" >> "$GITHUB_ENV"
+          echo "OVH_SETUP_TOTAL_MS=$setup_total_ms" >> "$GITHUB_ENV"
       - name: Run selected tests serially
         if: ${{ !cancelled() && steps.bwrap.outcome == 'success' }}
         shell: bash scripts/ovh-process-group.sh bash --noprofile --norc -eo pipefail {0}
@@ -482,10 +537,35 @@ jobs:
           RECEIPT: ${{ runner.temp }}/ovh-receipt.txt
           SHARD_FILE: ${{ runner.temp }}/ovh-shards/shard-${{ matrix.index }}.txt
           FLEET_ADAPTER: ${{ inputs.fleet_adapter }}
+          OVH_SETUP_INSTALL_MS: ${{ steps.install.outputs.total-ms }}
+          OVH_SETUP_BUN_MS: ${{ steps.install.outputs.bun-setup-ms }}
+          OVH_SETUP_CACHE_MS: ${{ steps.install.outputs.cache-restore-ms }}
+          OVH_SETUP_DEPS_MS: ${{ steps.install.outputs.install-ms }}
+          OVH_SETUP_CODEGEN_MS: ${{ steps.install.outputs.codegen-ms }}
+          OVH_SETUP_BUN_SOURCE: ${{ steps.install.outputs.bun-source }}
+          OVH_SETUP_CACHE_SOURCE: ${{ steps.install.outputs.cache-source }}
         run: |
           set -uo pipefail
           shard_start=$(date +%s)
           head_sha="$(git rev-parse HEAD)"
+          setup_total_ms="${OVH_SETUP_TOTAL_MS:-0}"
+          setup_checkout_ms="${OVH_SETUP_CHECKOUT_MS:-0}"
+          setup_plan_ms="${OVH_SETUP_PLAN_MS:-0}"
+          setup_install_ms="${OVH_SETUP_INSTALL_MS:-0}"
+          setup_bun_ms="${OVH_SETUP_BUN_MS:-0}"
+          setup_cache_ms="${OVH_SETUP_CACHE_MS:-0}"
+          setup_deps_ms="${OVH_SETUP_DEPS_MS:-0}"
+          setup_codegen_ms="${OVH_SETUP_CODEGEN_MS:-0}"
+          setup_native_download_ms="${OVH_SETUP_NATIVE_DOWNLOAD_MS:-0}"
+          setup_native_verify_ms="${OVH_SETUP_NATIVE_VERIFY_MS:-0}"
+          setup_bwrap_ms="${OVH_SETUP_BWRAP_MS:-0}"
+          setup_bun_source="${OVH_SETUP_BUN_SOURCE:-unknown}"
+          setup_cache_source="${OVH_SETUP_CACHE_SOURCE:-unknown}"
+          printf 'OVH_SHARD_SETUP total_ms=%s checkout_ms=%s plan_ms=%s install_ms=%s bun_setup_ms=%s cache_restore_ms=%s deps_ms=%s codegen_ms=%s native_download_ms=%s native_verify_ms=%s bwrap_ms=%s bun_source=%s cache_source=%s\n' \
+            "$setup_total_ms" "$setup_checkout_ms" "$setup_plan_ms" "$setup_install_ms" \
+            "$setup_bun_ms" "$setup_cache_ms" "$setup_deps_ms" "$setup_codegen_ms" \
+            "$setup_native_download_ms" "$setup_native_verify_ms" "$setup_bwrap_ms" \
+            "$setup_bun_source" "$setup_cache_source"
 
           {
             echo "sha=$head_sha"
@@ -496,6 +576,19 @@ jobs:
             echo "selected-tests=${{ matrix.files }}"
             echo "projected_ms=${{ matrix.projected_ms }}"
             echo "runner.name=${RUNNER_NAME:-}"
+            echo "setup-total-ms=$setup_total_ms"
+            echo "setup-checkout-ms=$setup_checkout_ms"
+            echo "setup-plan-ms=$setup_plan_ms"
+            echo "setup-install-ms=$setup_install_ms"
+            echo "setup-bun-ms=$setup_bun_ms"
+            echo "setup-cache-ms=$setup_cache_ms"
+            echo "setup-deps-ms=$setup_deps_ms"
+            echo "setup-codegen-ms=$setup_codegen_ms"
+            echo "setup-native-download-ms=$setup_native_download_ms"
+            echo "setup-native-verify-ms=$setup_native_verify_ms"
+            echo "setup-bwrap-ms=$setup_bwrap_ms"
+            echo "setup-bun-source=$setup_bun_source"
+            echo "setup-cache-source=$setup_cache_source"
             echo "shard-start=$shard_start"
             echo "shard-end=0"
             echo "shard-elapsed=0"
@@ -520,6 +613,7 @@ jobs:
                 echo "### OVH CI Test Shard ${{ matrix.index }} of ${{ matrix.count }}"
                 echo "- Status: no related tests"
                 echo "- Coverage: complete related coverage"
+                echo "- Setup: ${setup_total_ms}ms (checkout=${setup_checkout_ms}ms, plan=${setup_plan_ms}ms, install=${setup_install_ms}ms [bun=${setup_bun_ms}ms/${setup_bun_source}, cache=${setup_cache_ms}ms/${setup_cache_source}, deps=${setup_deps_ms}ms, codegen=${setup_codegen_ms}ms], native=${setup_native_download_ms}ms+${setup_native_verify_ms}ms, bwrap=${setup_bwrap_ms}ms)"
                 echo "- Start: $shard_start"
                 echo "- End: $shard_end"
                 echo "- Elapsed: ${shard_elapsed}s"
@@ -540,13 +634,36 @@ jobs:
             (
               set -e
               # Use the checkout-local runtime path already passed to bwrap for Bun.
-              archive="$(mktemp "$RUNNER_TEMP/mdbook.XXXXXXXX")"
-              trap 'rm -f -- "$archive"' EXIT
-              curl -fsSL --max-time 60 \
-                https://github.com/rust-lang/mdBook/releases/download/v0.5.2/mdbook-v0.5.2-x86_64-unknown-linux-musl.tar.gz \
-                -o "$archive"
-              printf '%s  %s\n' '8e9d802bbecea34380aabfc65bec4fdba23c07453ef2c7e06fa34c282082e2c4' "$archive" | sha256sum --check
-              tar -xzf "$archive" -C .ovh-tools/bin mdbook
+              mdbook_sha='8e9d802bbecea34380aabfc65bec4fdba23c07453ef2c7e06fa34c282082e2c4'
+              tool_cache_dir=""
+              cached_archive=""
+              if [[ -n "${RUNNER_TOOL_CACHE:-}" && -d "$RUNNER_TOOL_CACHE" && -w "$RUNNER_TOOL_CACHE" && ! -L "$RUNNER_TOOL_CACHE" ]]; then
+                tool_cache_dir="$RUNNER_TOOL_CACHE/veyyon-tools"
+                if [[ ! -L "$tool_cache_dir" ]]; then
+                  cached_archive="$tool_cache_dir/mdbook-v0.5.2-x86_64-unknown-linux-musl.tar.gz"
+                fi
+              fi
+              if [[ -n "$cached_archive" && -f "$cached_archive" && ! -L "$cached_archive" ]] && \
+                 printf '%s  %s\n' "$mdbook_sha" "$cached_archive" | sha256sum --check >/dev/null 2>&1; then
+                tar -xzf "$cached_archive" -C .ovh-tools/bin mdbook
+              else
+                archive="$(mktemp "$RUNNER_TEMP/mdbook.XXXXXXXX")"
+                trap 'rm -f -- "$archive"' EXIT
+                curl -fsSL --max-time 60 \
+                  https://github.com/rust-lang/mdBook/releases/download/v0.5.2/mdbook-v0.5.2-x86_64-unknown-linux-musl.tar.gz \
+                  -o "$archive"
+                printf '%s  %s\n' "$mdbook_sha" "$archive" | sha256sum --check
+                tar -xzf "$archive" -C .ovh-tools/bin mdbook
+                if [[ -n "$cached_archive" ]]; then
+                  mkdir -p "$tool_cache_dir" 2>/dev/null || true
+                  if [[ -d "$tool_cache_dir" && ! -L "$tool_cache_dir" ]]; then
+                    tmp_cached="$(mktemp "$tool_cache_dir/.mdbook-v0.5.2.XXXXXXXX" 2>/dev/null || true)"
+                    if [[ -n "$tmp_cached" ]]; then
+                      cp "$archive" "$tmp_cached" 2>/dev/null && mv -f "$tmp_cached" "$cached_archive" 2>/dev/null || rm -f "$tmp_cached"
+                    fi
+                  fi
+                fi
+              fi
             )
             (( $? == 0 )) || exit 1
             version="$(timeout --kill-after=5s 30s bash scripts/test-sandbox/run.sh --rung=bwrap /bin/sh -c 'export PATH="$1:$PATH"; exec mdbook --version' _ "$runtime_bin")" || exit "$?"
@@ -559,8 +676,31 @@ jobs:
             (
               set -e
               asset=.ovh-tools/bin/omp-19.4.11
-              curl -fsSL --max-time 90 https://github.com/can1357/oh-my-pi/releases/download/v19.4.11/omp-linux-x64 -o "$asset"
-              printf '%s  %s\n' '677e13a5741fbb7b5485799f90e2c5493d3aec9cc22ccb98bd8fe81cdac344e7' "$asset" | sha256sum --check
+              omp_sha='677e13a5741fbb7b5485799f90e2c5493d3aec9cc22ccb98bd8fe81cdac344e7'
+              tool_cache_dir=""
+              cached_asset=""
+              if [[ -n "${RUNNER_TOOL_CACHE:-}" && -d "$RUNNER_TOOL_CACHE" && -w "$RUNNER_TOOL_CACHE" && ! -L "$RUNNER_TOOL_CACHE" ]]; then
+                tool_cache_dir="$RUNNER_TOOL_CACHE/veyyon-tools"
+                if [[ ! -L "$tool_cache_dir" ]]; then
+                  cached_asset="$tool_cache_dir/omp-19.4.11"
+                fi
+              fi
+              if [[ -n "$cached_asset" && -f "$cached_asset" && ! -L "$cached_asset" ]] && \
+                 printf '%s  %s\n' "$omp_sha" "$cached_asset" | sha256sum --check >/dev/null 2>&1; then
+                cp --reflink=auto "$cached_asset" "$asset"
+              else
+                curl -fsSL --max-time 90 https://github.com/can1357/oh-my-pi/releases/download/v19.4.11/omp-linux-x64 -o "$asset"
+                printf '%s  %s\n' "$omp_sha" "$asset" | sha256sum --check
+                if [[ -n "$cached_asset" ]]; then
+                  mkdir -p "$tool_cache_dir" 2>/dev/null || true
+                  if [[ -d "$tool_cache_dir" && ! -L "$tool_cache_dir" ]]; then
+                    tmp_cached="$(mktemp "$tool_cache_dir/.omp-19.4.11.XXXXXXXX" 2>/dev/null || true)"
+                    if [[ -n "$tmp_cached" ]]; then
+                      cp "$asset" "$tmp_cached" 2>/dev/null && mv -f "$tmp_cached" "$cached_asset" 2>/dev/null || rm -f "$tmp_cached"
+                    fi
+                  fi
+                fi
+              fi
               chmod 0500 "$asset"
             )
             (( $? == 0 )) || exit 1
@@ -632,6 +772,7 @@ jobs:
             {
               echo "### OVH CI Test Shard ${{ matrix.index }} of ${{ matrix.count }}"
               echo "- Coverage: $coverage"
+              echo "- Setup: ${setup_total_ms}ms (checkout=${setup_checkout_ms}ms, plan=${setup_plan_ms}ms, install=${setup_install_ms}ms [bun=${setup_bun_ms}ms/${setup_bun_source}, cache=${setup_cache_ms}ms/${setup_cache_source}, deps=${setup_deps_ms}ms, codegen=${setup_codegen_ms}ms], native=${setup_native_download_ms}ms+${setup_native_verify_ms}ms, bwrap=${setup_bwrap_ms}ms)"
               echo "- Start: $shard_start"
               echo "- End: $shard_end"
               echo "- Elapsed: ${shard_elapsed}s"
