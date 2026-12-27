@@ -5,9 +5,11 @@ import * as path from "node:path";
 import { runAntigravityCliTurn } from "@veyyon/coding-agent/cli/antigravity-cli";
 import { runAntigravityTask } from "@veyyon/coding-agent/task/antigravity-executor";
 import { type Process, ProcessStatus } from "@veyyon/natives";
+import { TempDir } from "@veyyon/utils";
 import { processHandle } from "@veyyon/utils/native-process";
 import { useAntigravityFixture } from "../helpers/antigravity-stdio";
 import { hermeticSpawnEnv } from "../helpers/hermetic-spawn-env";
+import { runModuleCensus } from "../helpers/module-census";
 
 const cliEntry = path.resolve(import.meta.dirname, "../../src/cli.ts");
 
@@ -459,3 +461,46 @@ it("rejects a malformed fingerprint before reading the native profile or startin
 	expect(statuses).toHaveLength(1);
 	expect(statuses[0]).toContain("account fingerprint");
 });
+
+it("keeps @agentclientprotocol/sdk and zod unevaluated on module import and pre-spawn refusal", async () => {
+	const antigravityCli = path.resolve(import.meta.dirname, "../../src/cli/antigravity-cli.ts");
+	const antigravityExecutor = path.resolve(import.meta.dirname, "../../src/task/antigravity-executor.ts");
+	using scratch = TempDir.createSync("@antigravity-lazy-acp-");
+	interface AntigravityCensus {
+		readonly atRest: string[];
+		readonly afterPreflight: string[];
+		readonly afterDirectLoad: string[];
+		readonly validBinary: boolean;
+		readonly refusalCode: number;
+	}
+	const census = await runModuleCensus<AntigravityCensus>(
+		scratch.path(),
+		`import { createRequire } from "node:module";
+import { isAntigravityExecutablePath, runAntigravityCliTurn } from ${JSON.stringify(antigravityCli)};
+import ${JSON.stringify(antigravityExecutor)};
+const ACP_OR_ZOD = /[\\\\/]node_modules[\\\\/](?:@agentclientprotocol[\\\\/]sdk|zod)[\\\\/]/;
+const matched = () => Object.keys(require.cache).filter(file => ACP_OR_ZOD.test(file));
+const atRest = matched();
+const validBinary = isAntigravityExecutablePath(process.platform === "win32" ? "C:\\\\bin\\\\agy.exe" : "/usr/local/bin/agy");
+const refusalCode = await runAntigravityCliTurn({
+	binary: "unreachable",
+	cwd: ${JSON.stringify(scratch.path())},
+	profile: { directory: ${JSON.stringify(scratch.path())}, accountSha256: "invalid" },
+	model: "gemini-4-neon",
+	prompt: "Do not send",
+	signal: new AbortController().signal,
+	text: () => {},
+	status: () => {},
+});
+const afterPreflight = matched();
+createRequire(${JSON.stringify(antigravityCli)})("@agentclientprotocol/sdk");
+const afterDirectLoad = matched();
+report({ atRest, afterPreflight, afterDirectLoad, validBinary, refusalCode });`,
+	);
+	expect(census.validBinary).toBe(true);
+	expect(census.refusalCode).toBe(1);
+	expect(census.atRest).toEqual([]);
+	expect(census.afterPreflight).toEqual([]);
+	expect(census.afterDirectLoad.some(file => /[\\/]@agentclientprotocol[\\/]sdk[\\/]/.test(file))).toBe(true);
+	expect(census.afterDirectLoad.some(file => /[\\/]zod[\\/]/.test(file))).toBe(true);
+}, 30_000);
