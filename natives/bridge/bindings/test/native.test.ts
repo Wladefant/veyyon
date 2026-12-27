@@ -2,6 +2,7 @@ import { beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import {
 	AstMatchStrictness,
 	astEdit,
@@ -874,6 +875,27 @@ describe("veyyon-natives", () => {
 			if (!(root instanceof Process)) throw new Error("PTY session did not publish a stable process handle");
 			expect(root.pid).toBe(childPid);
 			expect(root.status()).toBe(ProcessStatus.Running);
+			expect(session.process).toBe(root);
+
+			let overlappingError: unknown;
+			try {
+				await session.startArgv(
+					{
+						application: process.execPath,
+						args: [scriptPath],
+						cwd: testDir,
+						timeoutMs: 10_000,
+						cols: 80,
+						rows: 24,
+					},
+					undefined,
+				);
+			} catch (error) {
+				overlappingError = error;
+			}
+			expect(overlappingError).toBeInstanceOf(Error);
+			expect((overlappingError as Error).message).toContain("PTY session already running");
+			expect(session.process).toBe(root);
 
 			session.kill();
 			const result = await run;
@@ -885,6 +907,52 @@ describe("veyyon-natives", () => {
 			const exitDeadline = Date.now() + 5_000;
 			while (root.status() === "running" && Date.now() < exitDeadline) await Bun.sleep(25);
 			expect(root.status()).toBe(ProcessStatus.Exited);
+
+			const secondAnnounced = Promise.withResolvers<number>();
+			let secondOutput = "";
+			const secondRun = session.startArgv(
+				{
+					application: process.execPath,
+					args: [scriptPath],
+					cwd: testDir,
+					timeoutMs: 10_000,
+					cols: 80,
+					rows: 24,
+				},
+				(error, chunk) => {
+					if (error) {
+						secondAnnounced.reject(error);
+						return;
+					}
+					secondOutput += chunk;
+					const match = /PID:(\d+)\r?\n/.exec(secondOutput);
+					if (match) secondAnnounced.resolve(Number(match[1]));
+				},
+			);
+			expect(session.process).not.toBe(root);
+			secondRun.then(
+				() => secondAnnounced.reject(new Error(`Second PTY run ended before announcing its PID: ${secondOutput}`)),
+				error => secondAnnounced.reject(error),
+			);
+
+			const secondChildPid = await secondAnnounced.promise;
+			const secondRoot = session.process;
+			expect(secondRoot).toBeInstanceOf(Process);
+			if (!(secondRoot instanceof Process))
+				throw new Error("Second PTY run did not publish a stable process handle");
+			expect(secondRoot).not.toBe(root);
+			expect(secondRoot.pid).toBe(secondChildPid);
+			expect(secondRoot.status()).toBe(ProcessStatus.Running);
+			expect(session.process).toBe(secondRoot);
+
+			session.kill();
+			const secondResult = await secondRun;
+			expect(secondResult.cancelled).toBeTrue();
+			expect(session.process).toBe(secondRoot);
+
+			const secondExitDeadline = Date.now() + 5_000;
+			while (secondRoot.status() === ProcessStatus.Running && Date.now() < secondExitDeadline) await delay(25);
+			expect(secondRoot.status()).toBe(ProcessStatus.Exited);
 		});
 
 		it("should time out detached background workloads without hanging", async () => {
