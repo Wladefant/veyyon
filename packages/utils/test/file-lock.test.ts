@@ -651,7 +651,7 @@ describe("acquireFileLock lease handle (F5)", () => {
 					async () => {
 						bodyRuns += 1;
 					},
-					{ retries: 5, retryDelayMs: 5_000, signal: controller.signal },
+					{ retries: 5, retryDelayMs: 3_000, signal: controller.signal },
 				),
 			).rejects.toBe(reason);
 			expect(performance.now() - started).toBeLessThan(2_000);
@@ -661,6 +661,52 @@ describe("acquireFileLock lease handle (F5)", () => {
 			wait.mockRestore();
 			await releaseLock(lockPath, lease);
 		}
+	});
+
+	test("cancels an in-flight async contention deadline wait when options.signal aborts", async () => {
+		const root = await mkRoot();
+		const target = path.join(root, "abort-during-deadline.json");
+		const lockPath = getLockPath(target);
+		const lease = await tryAcquireLock(lockPath);
+		if (lease === null) throw new Error("lock acquisition unexpectedly failed");
+		const controller = new AbortController();
+		const reason = new Error("cancelled-lock-deadline");
+		let bodyRuns = 0;
+		const waitDelays: number[] = [];
+		const realWait = scheduler.wait.bind(scheduler);
+		const wait = spyOn(scheduler, "wait").mockImplementation((ms, options) => {
+			waitDelays.push(Number(ms));
+			const waiting = realWait(ms, options);
+			queueMicrotask(() => controller.abort(reason));
+			return waiting;
+		});
+		try {
+			const started = performance.now();
+			await expect(
+				withFileLock(
+					target,
+					async () => {
+						bodyRuns += 1;
+					},
+					{ retries: 1, retryDelayMs: 4_000, contentionTimeoutMs: 3_000, signal: controller.signal },
+				),
+			).rejects.toBe(reason);
+			expect(performance.now() - started).toBeLessThan(2_000);
+			expect(waitDelays).toHaveLength(1);
+			expect(waitDelays[0]).toBeGreaterThan(0);
+			expect(waitDelays[0]).toBeLessThanOrEqual(3_000);
+			expect(bodyRuns).toBe(0);
+			expect((await readLockInfo(lockPath))?.token).toBe(lease.token);
+			expect(await fs.readdir(root)).toEqual([path.basename(lockPath)]);
+		} finally {
+			wait.mockRestore();
+			await releaseLock(lockPath, lease);
+		}
+		expect(await fs.readdir(root)).toEqual([]);
+		expect(await withFileLock(target, async () => "acquired-after-abort", { retries: 1, retryDelayMs: 0 })).toBe(
+			"acquired-after-abort",
+		);
+		expect(await fs.readdir(root)).toEqual([]);
 	});
 });
 
