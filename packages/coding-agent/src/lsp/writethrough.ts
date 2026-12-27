@@ -6,6 +6,7 @@
 import { atomicWriteFilePreservingMode, errorMessage, lazy, logger, settleWithin, untilAborted } from "@veyyon/utils";
 import { isTimeoutError } from "@veyyon/utils/abortable";
 import { scopedTimeoutSignal } from "@veyyon/utils/scoped-timeout";
+import { atomicWriteWindowsFilePreservingDacl } from "@veyyon/utils/windows-file-replace";
 import { formatPathRelativeToCwd } from "../tools/core/path-utils";
 import { ToolAbortError, throwIfAborted } from "../tools/core/tool-errors";
 import {
@@ -243,7 +244,11 @@ async function commitFileContentAtomic(dst: string, content: string, signal?: Ab
 	// Atomicity is the guarantee, not instantaneous cancellation.
 	throwIfAborted(signal);
 	try {
-		await atomicWriteFilePreservingMode(dst, content, { fsync: false, preserveWindowsDacl: true });
+		if (process.platform === "win32") {
+			await atomicWriteWindowsFilePreservingDacl(dst, content, { fsync: false });
+		} else {
+			await atomicWriteFilePreservingMode(dst, content, { fsync: false });
+		}
 	} catch (error) {
 		// The temp-path rewrite that used to live here now belongs to
 		// `atomicWriteFile` itself, so EVERY caller gets a message naming the file

@@ -26,7 +26,6 @@ import {
 	isValidSemver,
 	logger,
 	postmortem,
-	RELEASE_REPOSITORY,
 	readPipeText,
 	removeTempPath,
 	stripWindowsExtendedLengthPathPrefix,
@@ -35,6 +34,7 @@ import {
 	withFileLock,
 } from "@veyyon/utils";
 import { isTimeoutError } from "@veyyon/utils/abortable";
+import { RELEASE_REPOSITORY } from "@veyyon/utils/release-source";
 import { scopedTimeoutSignal, withScopedTimeoutSignal } from "@veyyon/utils/scoped-timeout";
 import { $ } from "bun";
 import chalk from "chalk";

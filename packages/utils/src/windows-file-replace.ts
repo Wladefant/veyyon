@@ -13,8 +13,10 @@
  */
 import { dlopen, FFIType as ffi, type Pointer, ptr, read, toArrayBuffer } from "bun:ffi";
 import { randomUUID } from "node:crypto";
+import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { lazy } from "./abortable";
+import { fsyncDirEntry, resolveWriteTarget } from "./atomic-write";
 
 const FILE_OBJECT = 1;
 const OWNER_GROUP_DACL_LABEL = 0x17;
@@ -493,4 +495,26 @@ export function closeWindowsWriteStage(write: WindowsWriteStage): void {
 	kernel.CloseHandle(write.stage);
 	if (write.original !== undefined) kernel.CloseHandle(write.original);
 	kernel.CloseHandle(write.parent);
+}
+
+/** Stage with the destination's security descriptor and publish via one atomic NTFS replacement; subpath-only. */
+export async function atomicWriteWindowsFilePreservingDacl(
+	filePath: string,
+	data: string | NodeJS.ArrayBufferView,
+	options: { defaultMode?: number; fsync?: boolean } = {},
+): Promise<void> {
+	const { defaultMode = 0o644, fsync = true } = options;
+	const { target, viaSymlink } = await resolveWriteTarget(filePath);
+	const dir = path.dirname(target);
+	if (!viaSymlink) await fsp.mkdir(dir, { recursive: true });
+	const bytes =
+		typeof data === "string" ? Buffer.from(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+	const stage = reserveWindowsWriteStage(path.resolve(target), { readOnly: (defaultMode & 0o200) === 0 });
+	try {
+		writeWindowsWriteStage(stage, bytes, fsync);
+		publishWindowsWriteStage(stage);
+	} finally {
+		closeWindowsWriteStage(stage);
+	}
+	if (fsync) await fsyncDirEntry(dir);
 }

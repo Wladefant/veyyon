@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Remove the `./release-source` and `./telegram-delivery-trace` re-exports from the `@veyyon/utils` root barrel (import from `@veyyon/utils/release-source` and `@veyyon/utils/telegram-delivery-trace` instead), and remove the `preserveWindowsDacl` option from `atomicWriteFilePreservingMode` in favor of `atomicWriteWindowsFilePreservingDacl` exported from `@veyyon/utils/windows-file-replace` ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+
 ### Added
 
 - Support `exitOnly`, `deadlineMs`, and `waitMessage` registration options on `postmortem.register()` so long-running exit-only teardown can hold signal shutdown open past the default 10-second cleanup deadline ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
@@ -11,6 +15,7 @@
 
 ### Changed
 
+- Fold the private Win32 native ACL helper (`windows-acl-native`) into `windows-acl` to keep the `@veyyon/utils` barrel narrow ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Allow journal writers to cancel file lock waits and Windows rename backoff (Refs #1225).
 
 - Reduced memory use and repeated work when comparing edits and suggesting mistyped settings or commands ([#1441](https://github.com/Wladefant/veyyon/issues/1441)).

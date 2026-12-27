@@ -16,6 +16,7 @@ import { STREAM_LOAD_THRESHOLD_BYTES } from "@veyyon/kernel/session/session-load
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { FileSessionStorage } from "@veyyon/kernel/session/session-storage";
 import * as utils from "@veyyon/utils";
+import type { TelegramDeliveryTraceData } from "@veyyon/utils/telegram-delivery-trace";
 import { type as arkType } from "arktype";
 import { ModelRegistry } from "../src/config/model-registry";
 import { resetSettingsForTest, Settings } from "../src/config/settings";
@@ -164,7 +165,7 @@ async function compactionClient(mode: InteractiveMode, root: string) {
 		cleanup.push(await startTerminalControl(mode));
 		const target = await binding.promise;
 		return {
-			async steer(text: string, messageId: string, telegramTrace: utils.TelegramDeliveryTraceData) {
+			async steer(text: string, messageId: string, telegramTrace: TelegramDeliveryTraceData) {
 				const sessionId = target.identity().sessionId;
 				const options = { telegramTrace };
 				expect(await target.recordSteering?.(sessionId, messageId, text, "steer", options)).toBe("recorded");
@@ -178,7 +179,7 @@ async function compactionClient(mode: InteractiveMode, root: string) {
 	cleanup.push(await startTerminalControl(mode));
 	const client = connect(await readOwner(root));
 	return {
-		async steer(text: string, messageId: string, telegramTrace: utils.TelegramDeliveryTraceData) {
+		async steer(text: string, messageId: string, telegramTrace: TelegramDeliveryTraceData) {
 			client.send({ id: "steer", op: "deliver", mode: "steer", text, messageId, ack: true, telegramTrace });
 			expect(await client.next(frame => frame.id === "steer")).toMatchObject({
 				ok: true,
@@ -400,7 +401,7 @@ describe("telegram delivery tracing end-to-end", () => {
 		armInput();
 
 		const SECRET_PROMPT_TEXT = "super-secret-user-prompt-12345";
-		const traceData: utils.TelegramDeliveryTraceData = {
+		const traceData: TelegramDeliveryTraceData = {
 			updateId: 9001,
 			messageId: 42,
 			chatId: "-1001999888",
@@ -640,12 +641,12 @@ describe("telegram delivery tracing end-to-end", () => {
 		await toolRunning;
 		expect(session.isStreaming).toBe(true);
 
-		const steerTrace: utils.TelegramDeliveryTraceData = {
+		const steerTrace: TelegramDeliveryTraceData = {
 			updateId: 7001,
 			messageId: 101,
 			chatId: "-100222333",
 		};
-		const followUpTrace: utils.TelegramDeliveryTraceData = {
+		const followUpTrace: TelegramDeliveryTraceData = {
 			updateId: 7002,
 			messageId: 102,
 			chatId: "-100222333",
@@ -872,7 +873,7 @@ describe("telegram delivery tracing end-to-end", () => {
 		const owner = await readOwner(tempDir);
 		const client = connect(owner);
 
-		const hostileTrace: utils.TelegramDeliveryTraceData = {
+		const hostileTrace: TelegramDeliveryTraceData = {
 			updateId: 9999,
 			messageId: 55,
 			chatId: "-100888",

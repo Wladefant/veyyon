@@ -28,6 +28,7 @@ import { fileToUri } from "@veyyon/coding-agent/lsp/utils";
 import { createLspWritethrough } from "@veyyon/coding-agent/lsp/writethrough";
 import * as utils from "@veyyon/utils";
 import { atomicWriteFileSync, TempDir } from "@veyyon/utils";
+import * as windowsFileReplace from "@veyyon/utils/windows-file-replace";
 import { driveFakeTime, installFakeTime } from "../../../utils/test/helpers/fake-time";
 import { type FakeLspServer, installFakeLsp } from "../helpers/fake-lsp";
 
@@ -107,6 +108,9 @@ describe("a write's diagnostics", () => {
 		installFakeTime();
 		// A blocking disk commit spends no fake time; an asynchronous one would spend the write's budget.
 		vi.spyOn(utils, "atomicWriteFilePreservingMode").mockImplementation(async (filePath, data) =>
+			atomicWriteFileSync(filePath, data, { fsync: false, mode: 0o644 }),
+		);
+		vi.spyOn(windowsFileReplace, "atomicWriteWindowsFilePreservingDacl").mockImplementation(async (filePath, data) =>
 			atomicWriteFileSync(filePath, data, { fsync: false, mode: 0o644 }),
 		);
 		const write = createLspWritethrough(dir, { enableFormat: false, enableDiagnostics: true });

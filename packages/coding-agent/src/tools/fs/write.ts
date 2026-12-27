@@ -13,7 +13,6 @@ import { toolSchema } from "@veyyon/ai/utils/schema/tool-schema";
 import { BARE_LITERAL_VALUE_RE, formatHashlineHeader } from "@veyyon/hashline";
 import {
 	atomicWriteFile,
-	atomicWriteFilePreservingMode,
 	BINARY_SNIFF_BYTES,
 	errorMessage,
 	isEnoent,
@@ -25,6 +24,7 @@ import {
 	urlScheme,
 } from "@veyyon/utils";
 import { readFileText } from "@veyyon/utils/fs-io";
+import { atomicWriteWindowsFilePreservingDacl } from "@veyyon/utils/windows-file-replace";
 
 import { allLineNumbers, canonicalSnapshotKey, getFileSnapshotStore } from "../../edit/file-snapshot-store";
 import { detectLineEnding, normalizeToLF, restoreLineEndings } from "../../edit/normalize";
@@ -641,7 +641,7 @@ export class WriteTool implements AgentTool<typeof writeSchema.value, WriteToolD
 		try {
 			const bytes = await serializeArchive(format, entries);
 			if (process.platform === "win32") {
-				await atomicWriteFilePreservingMode(finalPath, bytes, { preserveWindowsDacl: true, defaultMode: 0o600 });
+				await atomicWriteWindowsFilePreservingDacl(finalPath, bytes, { defaultMode: 0o600 });
 			} else {
 				await atomicWriteFile(finalPath, bytes);
 			}

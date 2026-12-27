@@ -1,7 +1,12 @@
 import { readColdEntry } from "@veyyon/kernel/session/session-cold-payloads";
 import type { SessionEntry } from "@veyyon/kernel/session/session-entries";
 import type { SessionManager } from "@veyyon/kernel/session/session-manager";
-import { logger, logTelegramDeliveryTrace, parseTelegramTrace, type TelegramDeliveryTraceData } from "@veyyon/utils";
+import { logger } from "@veyyon/utils";
+import {
+	logTelegramDeliveryTrace,
+	parseTelegramTrace,
+	type TelegramDeliveryTraceData,
+} from "@veyyon/utils/telegram-delivery-trace";
 import type { InteractiveMode } from "../modes/terminal/interactive-mode";
 import type { SecretIntakeResult } from "../secrets/intake-broker";
 import {

@@ -121,8 +121,18 @@ const reachable = moduleReach(BARREL);
  * import was already on this graph, so the barrel pays three modules and no edge. A caller that
  * needs only the config root now loads `moduleReach("config-root.ts")`, 6 modules, where `dirs.ts`
  * reaches 17.
+ *
+ * RE-MEASURED 2026-12-27 at 95. Four barrel regressions were removed (`release-source.ts` and
+ * `telegram-delivery-trace.ts` moved to subpath imports, `windows-acl-native.ts` folded into its
+ * sole caller `windows-acl.ts`, and `windows-file-replace.ts` decoupled from `atomic-write.ts` onto
+ * `@veyyon/utils/windows-file-replace`), bringing the reach down from 99 to 95. The one remaining
+ * module above `1a4d6116`'s 94 is `owner-only-read.ts`, which arrived on `main` after `1a4d6116`
+ * measured 94 and whose exports (`readOwnerOnlyFile`, `readOwnerOnlyFileSync`) are pinned in
+ * `scripts/package-exports-baseline.json` (lines 4467-4468); a subpath cannot move it off the graph
+ * without dropping published root exports, and every module it imports (`./fs-error`, `./windows-acl`)
+ * was already on this graph, so the barrel pays one module and zero extra dependencies.
  */
-const BARREL_CEILING = 94;
+const BARREL_CEILING = 95;
 
 describe("the @veyyon/utils barrel", () => {
 	/** The number that multiplies by six hundred realms. */
@@ -148,6 +158,20 @@ describe("the @veyyon/utils barrel", () => {
 	});
 
 	/**
+	 * Narrow-consumer modules and Win32 NTFS staging stay off the barrel so unrelated importers and
+	 * CLI boot paths do not evaluate them. Callers import them by subpath instead.
+	 */
+	it("does not reach subpath-only release-source, telegram-delivery-trace, or windows-file-replace", () => {
+		const forbidden = ["release-source.ts", "telegram-delivery-trace.ts", "windows-file-replace.ts"];
+		const present = forbidden.filter(name => reachable.has(path.join(SRC, name)));
+
+		expect(
+			present,
+			"subpath-only modules are back on the @veyyon/utils barrel — import them via @veyyon/utils/<module>",
+		).toEqual([]);
+	});
+
+	/**
 	 * NON-VACUITY. Both assertions above are satisfied by a resolver that finds nothing, which is
 	 * exactly what a broken specifier regex would produce. These pin that the walk really happened
 	 * and that the renderer is still reachable by its own path, so the second case is testing where
@@ -159,6 +183,9 @@ describe("the @veyyon/utils barrel", () => {
 
 		const direct = moduleReach(path.join(SRC, "mermaid-ascii.ts"));
 		expect(direct.size).toBeGreaterThan(30);
+		for (const subpathModule of ["release-source.ts", "telegram-delivery-trace.ts", "windows-file-replace.ts"]) {
+			expect(fs.existsSync(path.join(SRC, subpathModule)), subpathModule).toBe(true);
+		}
 	});
 
 	/**
