@@ -704,6 +704,90 @@ if Path(sys.argv[0]).name == "native-ledger-bridge.py" and operation in keys:
 		expect(callCount).toBe(2);
 	}, 15_000);
 
+	it("replenishes immediately when one worker completes while sibling bound workers stay running in AgentRegistry", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [taskAgent],
+			projectAgentsDir: null,
+		});
+		const firstEntered = Promise.withResolvers<void>();
+		const secondEntered = Promise.withResolvers<void>();
+		const thirdEntered = Promise.withResolvers<void>();
+		const firstGate = Promise.withResolvers<void>();
+		const secondGate = Promise.withResolvers<void>();
+		cleanups.push(() => {
+			firstGate.resolve();
+			secondGate.resolve();
+		});
+
+		const registry = AgentRegistry.global();
+		let callCount = 0;
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			callCount++;
+			const currentCall = callCount;
+			registry.register({
+				id: options.id,
+				displayName: options.agent.name,
+				kind: "sub",
+				session: null,
+				status: "running",
+			});
+			if (currentCall === 1) {
+				firstEntered.resolve();
+				await firstGate.promise;
+			} else if (currentCall === 2) {
+				secondEntered.resolve();
+				await secondGate.promise;
+			} else if (currentCall === 3) {
+				thirdEntered.resolve();
+			}
+			registry.setStatus(options.id, "idle");
+			return makePassResult(options, "review");
+		});
+
+		const harness = await setupHarness({
+			settings: { "async.enabled": true, "agent.maxConcurrency": 3, "async.maxJobs": 5 },
+			targetCount: 2,
+			initialRequests: {
+				"ticket-multi-1": {
+					prompt: "First concurrent worker ticket",
+					state: "review",
+					authorization: AUTHORIZATION,
+				},
+				"ticket-multi-2": {
+					prompt: "Second concurrent worker ticket",
+					state: "review",
+					authorization: AUTHORIZATION,
+				},
+				"ticket-multi-3": {
+					prompt: "Third ticket replenished while sibling stays running",
+					state: "review",
+					authorization: AUTHORIZATION,
+				},
+			},
+		});
+
+		const outcome = await harness.engine.replenish([]);
+		expect(outcome.status).toBe("replenished");
+		expect(outcome.dispatchedCount).toBe(2);
+
+		await Promise.all([firstEntered.promise, secondEntered.promise]);
+		// Release the first worker while the second remains registered as running in AgentRegistry.
+		firstGate.resolve();
+		await thirdEntered.promise;
+
+		secondGate.resolve();
+		await harness.session.asyncJobManager!.waitForAll();
+		await pollUntil(async () => {
+			const ledger = await harness.readLedger();
+			return (
+				ledger.requests["ticket-multi-1"].state === "awaiting authorization" &&
+				ledger.requests["ticket-multi-2"].state === "awaiting authorization" &&
+				ledger.requests["ticket-multi-3"].state === "awaiting authorization"
+			);
+		});
+		expect(callCount).toBe(3);
+	}, 15_000);
+
 	it("persists successor checkpoint before recordSpawn and prevents canonical ledger advancement on checkpoint failure", async () => {
 		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
 			agents: [taskAgent],

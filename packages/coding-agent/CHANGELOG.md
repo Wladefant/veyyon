@@ -36,6 +36,7 @@
 
 ### Fixed
 
+- Deduplicate in-flight topic replenishment reservations against already-running roster workers by bound worker, run, or ticket identity so multi-worker lanes (`targetCount >= 2`) replenish immediately when a worker completes ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Include `skillLifecyclePrompts` in `scripts/prompt-inventory.ts` and normalize inventory paths to POSIX separators so `tests/evals/engine/skills/prompts/revision-prompt.md` resolves without dangling references ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Attribute outer quota refusals in `CompactionSummarizer` and `AdvisorRoster` strictly to the failed request's positive integer `credentialId`, passing an explicit nonmatching `NaN` target whenever request identity is absent or invalid so neither path guesses or parks an unrelated sticky credential ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Replace bare `AbortSignal.timeout` calls and uncancellable `Promise.race` sleep arms in `browser-extension`, `task-record-context`, `oauth-discovery`, `basic-memory`, `antigravity-cli`, and `eval/kernel-base` with `withScopedTimeoutSignal` and `settleWithin` from `@veyyon/utils/scoped-timeout` so timeout timers are cancelled on settle ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
