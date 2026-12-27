@@ -2,28 +2,44 @@ import { expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
 import * as path from "node:path";
 import { describeRequiringTool } from "../../../utils/test/helpers/requires-tool";
+import { hermeticSpawnEnv } from "../helpers/hermetic-spawn-env";
 
-const python = process.platform === "win32" ? "python" : "python3";
+const pythonTool = process.platform === "win32" ? "python" : "python3";
 const runner = path.join(import.meta.dirname, "../../src/eval/py/runner.py");
 
 // Drive the runner's shared namespace without requiring the native host addon.
 function runRunner(script: string, cells: string[] = []) {
-	const result = spawnSync(
-		python,
-		[
-			"-c",
-			`import asyncio, json, runpy, sys
+	const { home, env, cleanup } = hermeticSpawnEnv();
+	try {
+		const result = spawnSync(
+			process.platform === "win32" ? "python" : "python3",
+			[
+				"-I",
+				"-B",
+				"-X",
+				"utf8",
+				"-c",
+				`import asyncio, json, runpy, sys
 runner = runpy.run_path(sys.argv[1])
 state = runner["_STATE"]
 async def execute(source):
     await runner["_exec_source_async"](runner["transform_cell"](source), state.user_ns)
 ${script}
 asyncio.run(main())`,
-			runner,
-		],
-		{ input: JSON.stringify(cells), encoding: "utf8", timeout: 15_000 },
-	);
-	expect(result.status, result.error?.message ?? result.stderr).toBe(0);
+				runner,
+			],
+			{
+				cwd: home,
+				env: { ...env, USERPROFILE: home },
+				input: JSON.stringify(cells),
+				encoding: "utf8",
+				timeout: 15_000,
+			},
+		);
+		expect(result.status, result.error?.message ?? result.stderr).toBe(0);
+	} finally {
+		cleanup();
+	}
 }
 
 function runCells(...cells: string[]) {
@@ -35,7 +51,7 @@ function runCells(...cells: string[]) {
 	);
 }
 
-describeRequiringTool(python, "Python eval cell source", () => {
+describeRequiringTool(pythonTool, "Python eval cell source", () => {
 	it("retains functions and classes across same-line redefinitions", () => {
 		const first = "def answer():\n    return 41\n\nclass Example:\n    value = 41";
 		const second = first.replaceAll("41", "42");
