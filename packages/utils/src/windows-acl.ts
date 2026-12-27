@@ -1,8 +1,113 @@
-import { type ChildProcessWithoutNullStreams, spawn, spawnSync } from "node:child_process";
+import { dlopen, FFIType, type Pointer, ptr, read } from "bun:ffi";
+import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import * as path from "node:path";
 import { escapeTerminalText } from "./terminal-safe";
 import { errorMessage } from "./type-guards";
-import { verifyNativeOwnerOnlyWindowsAcl } from "./windows-acl-native";
+
+interface NativeSecurityApi {
+	security: {
+		GetNamedSecurityInfoW(
+			target: Buffer,
+			kind: number,
+			info: number,
+			owner: BigUint64Array,
+			group: null,
+			dacl: BigUint64Array,
+			sacl: null,
+			descriptor: BigUint64Array,
+		): number;
+		GetTokenInformation(token: bigint, kind: number, buffer: Buffer, length: number, returned: Uint32Array): number;
+		GetSecurityDescriptorControl(descriptor: Pointer, control: Uint16Array, revision: Uint32Array): number;
+		GetAce(dacl: Pointer, index: number, ace: BigUint64Array): number;
+		EqualSid(left: Pointer, right: Pointer): number;
+		IsWellKnownSid(sid: Pointer, kind: number): number;
+	};
+	kernel: { GetFileAttributesW(target: Buffer): number; GetLastError(): number; LocalFree(pointer: Pointer): unknown };
+}
+
+let nativeSecurityApi: NativeSecurityApi | undefined;
+
+function loadSecurityApi(): NativeSecurityApi {
+	const { ptr: p, u32, u64, i32 } = FFIType;
+	const security = dlopen("advapi32.dll", {
+		GetNamedSecurityInfoW: { args: [p, u32, u32, p, p, p, p, p], returns: u32 },
+		GetTokenInformation: { args: [u64, u32, p, u32, p], returns: i32 },
+		GetSecurityDescriptorControl: { args: [p, p, p], returns: i32 },
+		GetAce: { args: [p, u32, p], returns: i32 },
+		EqualSid: { args: [p, p], returns: i32 },
+		IsWellKnownSid: { args: [p, u32], returns: i32 },
+	});
+	const kernel = dlopen("kernel32.dll", {
+		GetFileAttributesW: { args: [p], returns: u32 },
+		GetLastError: { args: [], returns: u32 },
+		LocalFree: { args: [p], returns: p },
+	});
+	return { security: security.symbols, kernel: kernel.symbols };
+}
+
+function pointerAt(buffer: BigUint64Array): Pointer {
+	return Number(buffer[0]) as Pointer;
+}
+
+function nativeAclFailure(operation: string, code: number): Error {
+	return new Error(`${operation} failed (Win32 error ${code}).`);
+}
+
+/** Read-only Win32 ACL verification: current user owner, protected DACL, exactly user + SYSTEM full control. */
+function verifyNativeOwnerOnlyWindowsAcl(filePath: string): void {
+	nativeSecurityApi ??= loadSecurityApi();
+	const { security, kernel } = nativeSecurityApi;
+	const target = Buffer.from(`${filePath}\0`, "utf16le");
+	const attributes = kernel.GetFileAttributesW(target);
+	if (attributes === 0xffff_ffff) throw nativeAclFailure("GetFileAttributesW", kernel.GetLastError());
+	if (attributes & 0x400) throw new Error("ACL target is a reparse point");
+
+	// GetCurrentProcessToken() pseudo-handle (HANDLE)-4 must not be closed; TOKEN_USER fits in 256 bytes.
+	const tokenUser = Buffer.alloc(256);
+	if (!security.GetTokenInformation(0xffff_ffff_ffff_fffcn, 1, tokenUser, tokenUser.length, new Uint32Array(1))) {
+		throw nativeAclFailure("GetTokenInformation", kernel.GetLastError());
+	}
+	const user = Number(tokenUser.readBigUInt64LE()) as Pointer;
+	const ownerOut = new BigUint64Array(1);
+	const daclOut = new BigUint64Array(1);
+	const sdOut = new BigUint64Array(1);
+	// SE_FILE_OBJECT; OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION. Never request the SACL.
+	const result = security.GetNamedSecurityInfoW(target, 1, 5, ownerOut, null, daclOut, null, sdOut);
+	if (result !== 0) throw nativeAclFailure("GetNamedSecurityInfoW", result);
+	const descriptor = pointerAt(sdOut);
+	try {
+		const owner = pointerAt(ownerOut);
+		const dacl = pointerAt(daclOut);
+		if (!owner || !security.EqualSid(owner, user)) throw new Error("ACL owner is not the current user");
+		const control = new Uint16Array(1);
+		if (!security.GetSecurityDescriptorControl(descriptor, control, new Uint32Array(1))) {
+			throw nativeAclFailure("GetSecurityDescriptorControl", kernel.GetLastError());
+		}
+		if (!(control[0] & 0x1000)) throw new Error("ACL inheritance is enabled"); // SE_DACL_PROTECTED
+		if (!dacl || read.u16(dacl, 4) !== 2) throw new Error("ACL does not contain exactly two access rules");
+		const expectedFlags = attributes & 0x10 ? 3 : 0; // directory: OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+		let userRules = 0;
+		let systemRules = 0;
+		const aceOut = new BigUint64Array(1);
+		for (let index = 0; index < 2; index++) {
+			if (!security.GetAce(dacl, index, aceOut)) throw nativeAclFailure("GetAce", kernel.GetLastError());
+			const ace = pointerAt(aceOut);
+			// ACCESS_ALLOWED_ACE: 4-byte header, 4-byte mask, then the SID. Refuse every other ACE type.
+			if (read.u8(ace, 0) !== 0) throw new Error("ACL principal rule is not an allow rule");
+			if (read.u8(ace, 1) !== expectedFlags) throw new Error("ACL principal rule has unexpected inheritance flags");
+			if (read.u32(ace, 4) !== 0x001f_01ff) throw new Error("ACL principal rule is not exactly full control");
+			const sid = (ace + 8) as Pointer;
+			if (security.EqualSid(sid, user)) userRules++;
+			else if (security.IsWellKnownSid(sid, 22))
+				systemRules++; // WinLocalSystemSid
+			else throw new Error("ACL grants another identity access");
+		}
+		if (userRules !== 1 || systemRules !== 1) throw new Error("ACL is missing an expected principal rule");
+		ptr(tokenUser); // Keep token buffer live until all native SID comparisons finish.
+	} finally {
+		if (descriptor) kernel.LocalFree(descriptor);
+	}
+}
 
 const MAX_COMMAND_OUTPUT_BYTES = 16 * 1024;
 export const WINDOWS_ACL_TIMEOUT_MS = 60_000;
@@ -149,11 +254,7 @@ export async function withOwnerOnlyWindowsAclVerification<T>(
 	operation: (options: WindowsAclOptions) => Promise<T>,
 	options: WindowsAclOptions = {},
 ): Promise<T> {
-	if (
-		(options.platform ?? process.platform) !== "win32" ||
-		options.run !== undefined ||
-		options.spawn === undefined
-	)
+	if ((options.platform ?? process.platform) !== "win32" || options.run !== undefined || options.spawn === undefined)
 		return operation(options);
 	let child: ChildProcessWithoutNullStreams | undefined;
 	let closing = false;
@@ -473,7 +574,6 @@ async function defaultWindowsAclRunner(
 	}, getWindowsAclTimeoutMs());
 	return await promise;
 }
-
 
 function boundedDiagnostic(value: string): string {
 	const inert = escapeTerminalText(value);

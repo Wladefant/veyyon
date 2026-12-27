@@ -64,8 +64,6 @@ import { carryRequiredToolCall } from "@veyyon/ai/utils/tool-choice";
 import { preferredDialect } from "@veyyon/catalog/identity";
 import { emptyUsage } from "@veyyon/catalog/models";
 import {
-	type ConsumedTelegramTrace,
-	consumeTelegramTrace,
 	errorMessage,
 	estimateTokensFromText,
 	formatCount,
@@ -73,13 +71,17 @@ import {
 	isRecord,
 	LoopRace,
 	logger,
-	logTelegramDeliveryTrace,
 	sanitizeText,
 	structuredCloneJSON,
-	transferTelegramTrace,
 } from "@veyyon/utils";
 import { untilAborted } from "@veyyon/utils/abortable";
 import { scopedTimeoutSignal } from "@veyyon/utils/scoped-timeout";
+import {
+	type ConsumedTelegramTrace,
+	consumeTelegramTrace,
+	logTelegramDeliveryTrace,
+	transferTelegramTrace,
+} from "@veyyon/utils/telegram-delivery-trace";
 import { CompactionExperimentError } from "./compaction/errors";
 import { type AgentPauseGate, agentPauseGate } from "./pause";
 import { type AgentRunCoverage, type AgentRunSummary, ToolCallBlockedError } from "./run-collector";

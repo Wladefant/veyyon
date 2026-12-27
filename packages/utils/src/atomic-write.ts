@@ -29,12 +29,6 @@ import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { isEnoent, isFsError, nonRegularKind } from "./fs-error";
-import {
-	closeWindowsWriteStage,
-	publishWindowsWriteStage,
-	reserveWindowsWriteStage,
-	writeWindowsWriteStage,
-} from "./windows-file-replace";
 
 export interface AtomicWriteOptions {
 	/**
@@ -176,10 +170,13 @@ function isRetryableWindowsRenameError(error: unknown): boolean {
 // fsync. These three helpers are that single home; both public writers call them
 // so the behavior can only ever be defined once.
 
-// Follow every basename symlink ourselves instead of using realpath. realpath
-// cannot return the resolved prefix of a dangling chain; falling back to a
-// single readlink hop would then rename over the next link and destroy it.
-async function resolveWriteTarget(filePath: string): Promise<{ target: string; viaSymlink: boolean }> {
+/**
+ * Follow every basename symlink ourselves instead of using `realpath`, and refuse
+ * non-regular targets. `realpath` cannot return the resolved prefix of a dangling
+ * chain; falling back to a single `readlink` hop would rename over the next link
+ * and destroy it.
+ */
+export async function resolveWriteTarget(filePath: string): Promise<{ target: string; viaSymlink: boolean }> {
 	let target = filePath;
 	let viaSymlink = false;
 	const seen = new Set<string>();
@@ -514,18 +511,9 @@ export async function atomicWriteFilePreservingMode(
 		fsync?: boolean;
 		defaultMode?: number;
 		requireAtomicReplace?: boolean;
-		/**
-		 * On Windows, stage with the existing destination's security and publish with a single NTFS rename.
-		 * No retry or fallback displaces the old file on failure. This does not compare-and-swap the leaf name.
-		 */
-		preserveWindowsDacl?: boolean;
 	} = {},
 ): Promise<void> {
-	const { fsync = true, defaultMode = 0o644, requireAtomicReplace = false, preserveWindowsDacl = false } = options;
-	if (process.platform === "win32" && preserveWindowsDacl) {
-		await writeWindowsFile(filePath, data, defaultMode, fsync);
-		return;
-	}
+	const { fsync = true, defaultMode = 0o644, requireAtomicReplace = false } = options;
 	let mode = defaultMode;
 	let existed = true;
 	try {
@@ -535,27 +523,6 @@ export async function atomicWriteFilePreservingMode(
 		existed = false;
 	}
 	await atomicWriteBytes(filePath, data, mode, fsync, existed, requireAtomicReplace);
-}
-
-async function writeWindowsFile(
-	filePath: string,
-	data: string | NodeJS.ArrayBufferView,
-	defaultMode: number,
-	fsync: boolean,
-): Promise<void> {
-	const { target, viaSymlink } = await resolveWriteTarget(filePath);
-	const dir = path.dirname(target);
-	if (!viaSymlink) await fsp.mkdir(dir, { recursive: true });
-	const bytes =
-		typeof data === "string" ? Buffer.from(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-	const stage = reserveWindowsWriteStage(path.resolve(target), { readOnly: (defaultMode & 0o200) === 0 });
-	try {
-		writeWindowsWriteStage(stage, bytes, fsync);
-		publishWindowsWriteStage(stage);
-	} finally {
-		closeWindowsWriteStage(stage);
-	}
-	if (fsync) await fsyncDirEntry(dir);
 }
 
 /**

@@ -4,8 +4,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { atomicWriteFilePreservingMode, removeWithRetries } from "@veyyon/utils";
+import { removeWithRetries } from "@veyyon/utils";
 import {
+	atomicWriteWindowsFilePreservingDacl,
 	closeWindowsWriteStage,
 	publishWindowsWriteStage,
 	reserveWindowsWriteStage,
@@ -223,9 +224,7 @@ describe.skipIf(process.platform !== "win32")("Windows security-preserving file 
 		const file = path.join(dir, "streams.txt");
 		fs.writeFileSync(file, "initial\n");
 		fs.writeFileSync(`${file}:Zone.Identifier`, "[ZoneTransfer]\r\nZoneId=3\r\n");
-		await expect(atomicWriteFilePreservingMode(file, "updated\n", { preserveWindowsDacl: true })).rejects.toThrow(
-			/alternate data streams/,
-		);
+		await expect(atomicWriteWindowsFilePreservingDacl(file, "updated\n")).rejects.toThrow(/alternate data streams/);
 		expect(fs.readFileSync(file, "utf8")).toBe("initial\n");
 		expect(fs.readFileSync(`${file}:Zone.Identifier`, "utf8")).toContain("ZoneId=3");
 		expect(leftovers()).toEqual([]);
@@ -272,7 +271,7 @@ describe.skipIf(process.platform !== "win32")("Windows security-preserving file 
 			const { file, original } = restrictedFile("read-open.txt");
 			const reader = fs.openSync(file, "r");
 			try {
-				await atomicWriteFilePreservingMode(file, "replacement\n", { preserveWindowsDacl: true });
+				await atomicWriteWindowsFilePreservingDacl(file, "replacement\n");
 				expect(fs.readFileSync(reader, "utf8")).toBe("initial\n");
 				expect(fs.readFileSync(file, "utf8")).toBe("replacement\n");
 				expect(dacl(file)).toBe(original);
@@ -323,9 +322,9 @@ process.exit(23);
 		const target = path.join(dir, "destination");
 		fs.mkdirSync(target);
 		fs.writeFileSync(path.join(target, "entry.txt"), "keep\n");
-		await expect(
-			atomicWriteFilePreservingMode(target, "replacement\n", { preserveWindowsDacl: true }),
-		).rejects.toThrow(/it is a directory, and an atomic write would replace it with a regular file/);
+		await expect(atomicWriteWindowsFilePreservingDacl(target, "replacement\n")).rejects.toThrow(
+			/it is a directory, and an atomic write would replace it with a regular file/,
+		);
 		expect(() => reserveWindowsWriteStage(target)).toThrow(/NtCreateFile.*Win32 error/);
 		expect(fs.readdirSync(target)).toEqual(["entry.txt"]);
 		expect(fs.readFileSync(path.join(target, "entry.txt"), "utf8")).toBe("keep\n");
@@ -383,7 +382,7 @@ process.exit(23);
 			const reference = path.join(dir, "reference.txt");
 			fs.writeFileSync(reference, "");
 			const file = path.join(dir, "fresh.txt");
-			await atomicWriteFilePreservingMode(file, "fresh\n", { preserveWindowsDacl: true });
+			await atomicWriteWindowsFilePreservingDacl(file, "fresh\n");
 			expect(fs.readFileSync(file, "utf8")).toBe("fresh\n");
 			expect(dacl(file)).toBe(dacl(reference));
 			expect(leftovers()).toEqual([]);

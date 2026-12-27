@@ -11,6 +11,7 @@ import type { DeferredDiagnosticsEntry, ToolSession } from "@veyyon/coding-agent
 import { WriteTool } from "@veyyon/coding-agent/tools/fs/write";
 import * as utils from "@veyyon/utils";
 import { atomicWriteFileSync, type ptree, TempDir } from "@veyyon/utils";
+import * as windowsFileReplace from "@veyyon/utils/windows-file-replace";
 import { driveFakeTime, installFakeTime } from "../../../utils/test/helpers/fake-time";
 
 const TEST_SERVER: ServerConfig = {
@@ -68,6 +69,9 @@ function publishDiagnostics(client: LspClient, uri: string, diagnostics: Diagnos
 function installFakeClock(): void {
 	installFakeTime();
 	vi.spyOn(utils, "atomicWriteFilePreservingMode").mockImplementation(async (filePath, data) =>
+		atomicWriteFileSync(filePath, data, { fsync: false, mode: 0o644 }),
+	);
+	vi.spyOn(windowsFileReplace, "atomicWriteWindowsFilePreservingDacl").mockImplementation(async (filePath, data) =>
 		atomicWriteFileSync(filePath, data, { fsync: false, mode: 0o644 }),
 	);
 }

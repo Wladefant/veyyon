@@ -77,7 +77,6 @@ import type { SideCompleteImpl } from "@veyyon/kernel/session/side-complete";
 import { ToolChoiceQueue } from "@veyyon/kernel/session/tool-choice-queue";
 import { YieldQueue } from "@veyyon/kernel/session/yield-queue";
 import {
-	attachTelegramTrace,
 	errorMessage,
 	isRecord,
 	logger,
@@ -91,6 +90,7 @@ import { contentText } from "@veyyon/utils/content-text";
 import { clearToolCallInFlight, markToolCallInFlight, reportAbandonedToolCalls } from "@veyyon/utils/inflight-marker";
 import { type HeartbeatHandle, joinHeartbeat, reportSilentDeaths } from "@veyyon/utils/session-heartbeat";
 import { startupMarker } from "@veyyon/utils/startup-marker";
+import { attachTelegramTrace } from "@veyyon/utils/telegram-delivery-trace";
 import type { ArgotSession } from "argot";
 import type { AdvisorConfig } from "../advisor";
 import { expandAgentReturn, expandSessionContext } from "../argot-wire";

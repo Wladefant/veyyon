@@ -25,8 +25,8 @@ import {
 	TERMINAL,
 	Text,
 } from "@veyyon/tui";
-import { RELEASE_REPOSITORY } from "@veyyon/utils";
 import { hsvToRgb } from "@veyyon/utils/color";
+import { RELEASE_REPOSITORY } from "@veyyon/utils/release-source";
 import { encodeTextSized, type TextSizingScale } from "@veyyon/utils/text-sizing";
 import { COMPOSER_INSET_COLS } from "../modes/terminal/components/composer/composer-chrome";
 import { TOOL_OUTPUT_IMAGE_THEME } from "../theme/image-theme";

@@ -9,12 +9,14 @@ import {
 	getConfigRootDir,
 	isCompiledBinary,
 	isRecord,
+	postmortem,
+} from "@veyyon/utils";
+import {
 	logTelegramDeliveryTrace,
 	normalizeDeliveryOutcome,
 	parseTelegramTrace,
-	postmortem,
 	type TelegramDeliveryTraceData,
-} from "@veyyon/utils";
+} from "@veyyon/utils/telegram-delivery-trace";
 import type { SecretRequestMetadata, SecretSubmission } from "../secrets/intake-wire";
 import { operatorAnswerQuestionId } from "../session/operator-answer-inbox";
 import { durableTerminalDeliveryId } from "../session/terminal-input";

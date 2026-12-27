@@ -1,5 +1,6 @@
 import type { SessionManager } from "@veyyon/kernel/session/session-manager";
-import { logger, type TelegramDeliveryTraceData } from "@veyyon/utils";
+import { logger } from "@veyyon/utils";
+import type { TelegramDeliveryTraceData } from "@veyyon/utils/telegram-delivery-trace";
 
 const ENTRY_TYPE = "terminal:operator-answer";
 const ANSWER_MARKER = /^\[operator-answer question=([^\s\]]{1,256}) event=[^\s\]]{1,256}\](?:\s|$)/;

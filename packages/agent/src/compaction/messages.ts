@@ -9,8 +9,8 @@ import type {
 	UserMessage,
 	VideoContent,
 } from "@veyyon/ai";
-import { transferTelegramTrace } from "@veyyon/utils";
 import * as prompt from "@veyyon/utils/prompt";
+import { transferTelegramTrace } from "@veyyon/utils/telegram-delivery-trace";
 import { AGENT_PROMPTS } from "../prompts/registry";
 import type { AgentMessage } from "../types";
 

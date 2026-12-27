@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Import Telegram delivery tracing utilities directly from `@veyyon/utils/telegram-delivery-trace` instead of the `@veyyon/utils` root barrel ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+
 ### Fixed
 
 - Throwing aside thunks no longer interrupt sibling messages, and agent loop startup errors now reject the stream result ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).

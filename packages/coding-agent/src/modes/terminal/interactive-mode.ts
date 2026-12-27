@@ -30,18 +30,12 @@ import {
 	TUI,
 } from "@veyyon/tui";
 import { isInsideTerminalMultiplexer } from "@veyyon/tui/terminal-capabilities";
-import {
-	APP_NAME,
-	errorMessage,
-	getProjectDir,
-	logger,
-	postmortem,
-	type TelegramDeliveryTraceData,
-} from "@veyyon/utils";
+import { APP_NAME, errorMessage, getProjectDir, logger, postmortem } from "@veyyon/utils";
 import type { AutocompleteProvider, SlashCommand } from "@veyyon/utils/autocomplete";
 import { matchesKey } from "@veyyon/utils/keys";
 import type { MouseRoutable } from "@veyyon/utils/mouse";
 import { planPaintGround } from "@veyyon/utils/paint-ground";
+import type { TelegramDeliveryTraceData } from "@veyyon/utils/telegram-delivery-trace";
 import { setTuiTight } from "@veyyon/utils/tight-mode";
 import chalk from "chalk";
 import type { CollabGuestLink } from "../../collab/guest";

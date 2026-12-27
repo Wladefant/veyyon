@@ -57,7 +57,7 @@ export * from "./regex";
 // imports `@veyyon/utils` for `errorMessage` or `logger` was instantiating a Mermaid parser, and
 // the test runner gives each file its own realm, so that cost is paid per file rather than once:
 // 664 test files import this barrel. Import it as `@veyyon/utils/mermaid-ascii` instead.
-export * from "./release-source";
+// Also kept off the barrel: `./release-source` and `./telegram-delivery-trace` (use subpath imports).
 export * from "./ring";
 export * from "./runtime-install";
 export * from "./sanitize-text";
@@ -74,7 +74,6 @@ export * from "./strings";
 export * from "./strip-ansi";
 export * from "./tab-spacing";
 export * from "./tab-width";
-export * from "./telegram-delivery-trace";
 export * from "./temp";
 export * from "./terminal-safe";
 export * from "./theme-store";

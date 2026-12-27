@@ -9,7 +9,7 @@
 // JSON-RPC 2.0 Types
 // =============================================================================
 
-import { RELEASE_REPOSITORY } from "@veyyon/utils";
+import { RELEASE_REPOSITORY } from "@veyyon/utils/release-source";
 import type { SourceMeta } from "../discovery/capability/types";
 
 export interface JsonRpcRequest {
