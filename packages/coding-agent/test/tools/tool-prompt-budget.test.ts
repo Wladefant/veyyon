@@ -68,7 +68,8 @@ const TOOL_PROMPT_CEILINGS: Record<string, number> = {
 	todo: 2880,
 	// 3450 -> 3901: detached child startup roster (#1289) and queued-message cancellation (#1407).
 	irc: 3901,
-	launch: 3605,
+	// 3605 -> 3688: shells accept signals only via launch send (#1189).
+	launch: 3688,
 	task: 2720,
 	debug: 2350,
 	search: 3420,
