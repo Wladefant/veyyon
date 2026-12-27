@@ -1,12 +1,8 @@
 /**
  * Every workspace package is actually covered by the workspace typecheck.
  *
- * WHY THIS SUITE EXISTS. The root gate is
- * `check:ts` = `bun run --workspaces --if-present check:types`, and `--if-present`
- * means a package with no `check:types` script is skipped in silence. So a
- * package opts out of type checking by omission, and the gate still reports
- * success: the run prints a green line per package that HAS the script and says
- * nothing at all about the ones that do not. Absence reads as coverage.
+ * The sequential check:ts runner discovers only members declaring check:types.
+ * A missing script would silently omit the entire member from the gate.
  *
  * That is not hypothetical. The DeepSWE bench had no `check:types` while it was its
  * own package, and a

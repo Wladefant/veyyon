@@ -96,9 +96,9 @@ test.skipIf(process.platform !== "win32")("sandbox admission probe and sentinel 
 	expect(utilsResolved.toLowerCase()).toContain("packages");
 	expect(veyyonModel).toBeDefined();
 
-	// Verify bounded resource defaults are present in the guest environment
-	expect(process.env.UV_THREADPOOL_SIZE).toBeDefined();
-	expect(process.env.GOMAXPROCS).toBeDefined();
-	expect(process.env.GOMEMLIMIT).toBeDefined();
-	expect(process.env.NODE_OPTIONS).toContain("--max-old-space-size=");
+	// Verify fixed resource limits apply in the guest environment
+	expect(process.env.UV_THREADPOOL_SIZE).toBe("2");
+	expect(process.env.GOMAXPROCS).toBe("2");
+	expect(process.env.GOMEMLIMIT).toBe("1500MiB");
+	expect(process.env.NODE_OPTIONS).toBe("--max-old-space-size=1536");
 });

@@ -1,5 +1,6 @@
+import { Database } from "bun:sqlite";
 import { spawn } from "node:child_process";
-import { constants as fsConstants, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -11,23 +12,15 @@ export type StepRunner = (command: string[]) => Promise<number>;
 export const DEFAULT_GOMAXPROCS = "2";
 export const DEFAULT_GOMEMLIMIT = "1500MiB";
 export const DEFAULT_LOCK_POLL_INTERVAL_MS = 100;
-export const DEFAULT_LOCK_STALE_MS = 30 * 60 * 1000;
-const UNREADABLE_LOCK_GRACE_MS = 1000;
 
 export interface CheckTsLockOptions {
 	lockPath?: string;
 	pollIntervalMs?: number;
-	staleMs?: number;
 }
 
 export interface CheckTsOptions extends CheckTsLockOptions {
 	repoRoot?: string;
 	workspaceDirs?: readonly string[];
-}
-
-interface LockMetadata {
-	pid: number;
-	startedAt: string;
 }
 
 /**
@@ -75,141 +68,47 @@ export function resolveCheckTsLockPath(
 	}
 	if (platform === "win32" && !env.VEYYON_TEST_SANDBOX) {
 		const programData = env.ProgramData?.trim() || "C:\\ProgramData";
-		return path.join(programData, "veyyon-check-ts", "veyyon-check-ts.lock");
+		return path.join(programData, "veyyon-check-ts", "veyyon-check-ts.sqlite");
 	}
-	return path.join(os.tmpdir(), "veyyon-check-ts.lock");
+	return path.join(os.tmpdir(), "veyyon-check-ts.sqlite");
 }
 
-function isErrnoCode(error: unknown, code: string): boolean {
-	return typeof error === "object" && error !== null && "code" in error && (error as { code?: unknown }).code === code;
-}
-
-function isPidAlive(pid: number): boolean {
-	if (!Number.isInteger(pid) || pid <= 0) {
-		return false;
-	}
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error) {
-		if (isErrnoCode(error, "ESRCH")) {
-			return false;
-		}
-		// EPERM means the process exists under another privilege context.
-		return true;
-	}
-}
-
-function parseLockMetadata(raw: string): LockMetadata | null {
-	try {
-		const parsed: unknown = JSON.parse(raw);
-		if (typeof parsed !== "object" || parsed === null) return null;
-		const candidate = parsed as { pid?: unknown; startedAt?: unknown };
-		if (typeof candidate.pid !== "number" || typeof candidate.startedAt !== "string") {
-			return null;
-		}
-		return { pid: candidate.pid, startedAt: candidate.startedAt };
-	} catch {
-		return null;
-	}
-}
-
-async function isLockStale(lockPath: string, staleMs: number): Promise<boolean> {
-	let raw: string;
-	try {
-		raw = await fs.readFile(lockPath, "utf8");
-	} catch (error) {
-		return isErrnoCode(error, "ENOENT");
-	}
-
-	const metadata = parseLockMetadata(raw);
-	if (metadata) {
-		if (!isPidAlive(metadata.pid)) {
-			return true;
-		}
-		const startedAtMs = Date.parse(metadata.startedAt);
-		if (!Number.isNaN(startedAtMs) && Date.now() - startedAtMs >= staleMs) {
-			return true;
-		}
-		return false;
-	}
-
-	// Lockfile may be mid-write by a concurrent creator; only reclaim if past grace period.
-	try {
-		const stat = await fs.stat(lockPath);
-		return Date.now() - stat.mtimeMs >= Math.min(UNREADABLE_LOCK_GRACE_MS, staleMs);
-	} catch (error) {
-		return isErrnoCode(error, "ENOENT");
-	}
-}
-
-async function acquireCheckTsLock(lockPath: string, pollIntervalMs: number, staleMs: number): Promise<void> {
-	await fs.mkdir(path.dirname(lockPath), { recursive: true });
-	const payload = JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() });
-
-	while (true) {
-		try {
-			const handle = await fs.open(lockPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
-			try {
-				await handle.writeFile(payload, "utf8");
-			} finally {
-				await handle.close();
-			}
-			return;
-		} catch (error) {
-			if (!isErrnoCode(error, "EEXIST")) {
-				throw error;
-			}
-			if (await isLockStale(lockPath, staleMs)) {
-				try {
-					await fs.unlink(lockPath);
-				} catch (unlinkError) {
-					if (!isErrnoCode(unlinkError, "ENOENT")) {
-						throw unlinkError;
-					}
-				}
-				continue;
-			}
-			await delay(pollIntervalMs);
-		}
-	}
-}
-
-async function releaseCheckTsLock(lockPath: string): Promise<void> {
-	try {
-		await fs.unlink(lockPath);
-	} catch (error) {
-		if (!isErrnoCode(error, "ENOENT")) {
-			throw error;
-		}
-	}
-}
+// node:fs has no portable cross-process flock. SQLite's default rollback journal
+// uses OS locks that disappear on process exit. Never unlink the shared file.
+const lockQueues = new Map<string, Promise<void>>();
 
 export async function withCheckTsLock<T>(fn: () => Promise<T>, options: CheckTsLockOptions = {}): Promise<T> {
-	let lockPath = options.lockPath ?? resolveCheckTsLockPath();
-	const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_LOCK_POLL_INTERVAL_MS;
-	const staleMs = options.staleMs ?? DEFAULT_LOCK_STALE_MS;
-
+	const lockPath = path.resolve(options.lockPath ?? resolveCheckTsLockPath());
+	const key = process.platform === "win32" ? lockPath.toLowerCase() : lockPath;
+	const previous = lockQueues.get(key);
+	const turn = Promise.withResolvers<void>();
+	lockQueues.set(key, turn.promise);
 	try {
-		await acquireCheckTsLock(lockPath, pollIntervalMs, staleMs);
-	} catch (error) {
-		// Inside restricted sandboxes (e.g., Windows AppContainer), ProgramData is read-only.
-		// Fall back to os.tmpdir() only when no explicit lockPath/VEYYON_CHECK_TS_LOCK_PATH was supplied.
-		if (
-			!options.lockPath &&
-			!process.env.VEYYON_CHECK_TS_LOCK_PATH?.trim() &&
-			(isErrnoCode(error, "EACCES") || isErrnoCode(error, "EPERM"))
-		) {
-			lockPath = path.join(os.tmpdir(), "veyyon-check-ts.lock");
-			await acquireCheckTsLock(lockPath, pollIntervalMs, staleMs);
-		} else {
-			throw error;
+		await previous;
+		await fs.mkdir(path.dirname(lockPath), { recursive: true });
+		const db = new Database(lockPath, { create: true, readwrite: true });
+		try {
+			db.run("PRAGMA busy_timeout = 0");
+			for (;;) {
+				try {
+					db.run("BEGIN EXCLUSIVE");
+					break;
+				} catch (error) {
+					if (!(error instanceof Error && "code" in error && error.code === "SQLITE_BUSY")) throw error;
+					await delay(options.pollIntervalMs ?? DEFAULT_LOCK_POLL_INTERVAL_MS);
+				}
+			}
+			try {
+				return await fn();
+			} finally {
+				db.run("ROLLBACK");
+			}
+		} finally {
+			db.close();
 		}
-	}
-	try {
-		return await fn();
 	} finally {
-		await releaseCheckTsLock(lockPath);
+		turn.resolve();
+		if (lockQueues.get(key) === turn.promise) lockQueues.delete(key);
 	}
 }
 

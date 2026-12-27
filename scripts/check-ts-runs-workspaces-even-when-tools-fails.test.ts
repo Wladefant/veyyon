@@ -1,19 +1,24 @@
 import { describe, expect, it } from "bun:test";
+import { execFile } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
 import {
 	buildCheckTsEnv,
 	DEFAULT_GOMAXPROCS,
 	DEFAULT_GOMEMLIMIT,
 	listWorkspaceCheckTypeDirs,
 	runCheckTs,
+	withCheckTsLock,
 } from "./check-ts";
 
 const SAMPLE_WORKSPACES = ["contracts/model", "packages/utils", "packages/ai"] as const;
 
 async function withTempLockPath<T>(fn: (lockPath: string) => Promise<T>): Promise<T> {
+	// Windows can redirect AppContainer TEMP to a directory created on first use.
+	await fs.mkdir(os.tmpdir(), { recursive: true });
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "check-ts-lock-test-"));
 	try {
 		return await fn(path.join(dir, "check-ts.lock"));
@@ -145,66 +150,69 @@ describe("buildCheckTsEnv", () => {
 	});
 });
 
-describe("runCheckTs cross-process lock", () => {
-	it("serializes concurrent callers on the same lockfile and releases it afterwards", async () => {
+describe("withCheckTsLock", () => {
+	it("admits only one of four concurrent callers in each of ten trials", async () => {
 		await withTempLockPath(async lockPath => {
-			const events: string[] = [];
-			const firstStarted = Promise.withResolvers<void>();
-			const releaseFirst = Promise.withResolvers<void>();
-
-			const first = runCheckTs(
-				async command => {
-					if (command[2] === "check:types") {
-						events.push("first:start");
-						firstStarted.resolve();
-						await releaseFirst.promise;
-						events.push("first:end");
-					}
-					return 0;
-				},
-				{ lockPath, pollIntervalMs: 10, workspaceDirs: ["packages/utils"] },
-			);
-
-			await firstStarted.promise;
-
-			const second = runCheckTs(
-				async command => {
-					if (command[2] === "check:types") {
-						events.push("second:start");
-						events.push("second:end");
-					}
-					return 0;
-				},
-				{ lockPath, pollIntervalMs: 10, workspaceDirs: ["packages/utils"] },
-			);
-
-			await delay(50);
-			expect(events).toEqual(["first:start"]);
-
-			releaseFirst.resolve();
-			expect(await first).toBe(0);
-			expect(await second).toBe(0);
-			expect(events).toEqual(["first:start", "first:end", "second:start", "second:end"]);
-
-			await expect(fs.stat(lockPath)).rejects.toThrow();
+			for (let trial = 0; trial < 10; trial++) {
+				let active = 0;
+				let maxConcurrent = 0;
+				await Promise.all(
+					Array.from({ length: 4 }, () =>
+						withCheckTsLock(
+							async () => {
+								maxConcurrent = Math.max(maxConcurrent, ++active);
+								await delay(5);
+								active--;
+							},
+							{ lockPath },
+						),
+					),
+				);
+				expect(maxConcurrent).toBe(1);
+			}
 		});
 	});
 
-	it("recovers from a stale lockfile left by a dead PID", async () => {
+	it("releases the transaction and queue after a rejected step", async () => {
 		await withTempLockPath(async lockPath => {
-			await fs.writeFile(
-				lockPath,
-				JSON.stringify({ pid: 999_999_999, startedAt: new Date(0).toISOString() }),
-				"utf8",
-			);
-
-			const code = await runCheckTs(async () => 0, {
-				lockPath,
-				pollIntervalMs: 10,
-				workspaceDirs: ["packages/utils"],
-			});
-			expect(code).toBe(0);
-			await expect(fs.stat(lockPath)).rejects.toThrow();
+			await expect(
+				withCheckTsLock(
+					async () => {
+						throw new Error("step failed");
+					},
+					{ lockPath },
+				),
+			).rejects.toThrow("step failed");
+			expect(await withCheckTsLock(async () => 42, { lockPath })).toBe(42);
 		});
 	});
+
+	it("serializes four separate Bun processes", async () => {
+		await withTempLockPath(async lockPath => {
+			const events = `${lockPath}.events`;
+			const script = `
+				import { withCheckTsLock } from "./check-ts.ts";
+				import { appendFileSync } from "node:fs";
+				import { setTimeout as delay } from "node:timers/promises";
+				await withCheckTsLock(async () => {
+					appendFileSync(process.env.EVENTS, "+");
+					await delay(100);
+					appendFileSync(process.env.EVENTS, "-");
+				}, {pollIntervalMs: 10});
+			`;
+			const run = promisify(execFile);
+			const results = await Promise.all(
+				Array.from({ length: 4 }, () =>
+					run(process.execPath, ["-e", script], {
+						cwd: import.meta.dirname,
+						env: { ...process.env, VEYYON_CHECK_TS_LOCK_PATH: lockPath, EVENTS: events },
+						windowsHide: true,
+						timeout: 15000,
+					}),
+				),
+			);
+			for (const result of results) expect(result.stderr).not.toContain("EPERM");
+			expect(await fs.readFile(events, "utf8")).toBe("+-+-+-+-");
+		});
+	}, 20000);
 });

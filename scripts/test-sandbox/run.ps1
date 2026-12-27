@@ -286,12 +286,45 @@ $exitCode = 1
 $cleanupFailed = $false
 $secondaryScratch = $null
 $secondaryScratchHandle = $null
-$runSem = New-Object System.Threading.Semaphore($maxConcurrent, $maxConcurrent, "Local\VeyyonTestSandboxRunSem")
-$runSemAcquired = $false
+$lockTimeoutSec = 600
+$parsedTimeout = 0
+if ([int]::TryParse($env:VEYYON_TEST_SANDBOX_LOCK_TIMEOUT_SEC, [ref]$parsedTimeout) -and $parsedTimeout -gt 0) {
+    $lockTimeoutSec = $parsedTimeout
+}
 
+function Wait-SandboxMutex([System.Threading.Mutex[]]$mutexes, [string]$label) {
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    $sliceMs = 0
+    while ($true) {
+        try {
+            $index = [System.Threading.WaitHandle]::WaitAny($mutexes, $sliceMs)
+        } catch [System.Threading.AbandonedMutexException] {
+            # WaitAny already transferred ownership from the terminated runner.
+            $index = $_.Exception.GetBaseException().MutexIndex
+            if ($index -lt 0) { throw }
+        }
+        if ($index -ne [System.Threading.WaitHandle]::WaitTimeout) { return $index }
+        if ($sliceMs -eq 0) { Log-Message "waiting for sandbox $label..." }
+        $remaining = [long]$lockTimeoutSec * 1000 - $timer.ElapsedMilliseconds
+        if ($remaining -le 0) { throw "Timed out waiting for sandbox $label after $lockTimeoutSec seconds" }
+        $sliceMs = [int][Math]::Min([long]500, $remaining)
+    }
+}
+
+$runSlot = $null
 try {
-    # 0. Cap concurrent sandbox executions across processes
-    $runSemAcquired = $runSem.WaitOne()
+    # A terminated process abandons its mutex, whereas a semaphore loses a permit.
+    $slotMutexes = @()
+    try {
+        for ($i = 0; $i -lt $maxConcurrent; $i++) {
+            $slotMutexes += [System.Threading.Mutex]::new($false, "Local\VeyyonTestSandboxRunSlot_$i")
+        }
+        $runSlot = $slotMutexes[(Wait-SandboxMutex $slotMutexes "run slot")]
+    } finally {
+        foreach ($slot in $slotMutexes) {
+            if ($slot -ne $runSlot) { $slot.Dispose() }
+        }
+    }
 
     # 1. Create AppContainer Profile
     $sidStr = [AppContainerLauncher]::CreateProfile($profileName, [ref]$pSid)
@@ -344,12 +377,8 @@ try {
     $stageMutex = New-Object System.Threading.Mutex($false, "Local\VeyyonTestSandboxStageMutex")
     $stageMutexAcquired = $false
     try {
-        try {
-            $stageMutexAcquired = $stageMutex.WaitOne()
-        } catch [System.Threading.AbandonedMutexException] {
-            # Previous holder exited abruptly; ownership has been transferred to this thread.
-            $stageMutexAcquired = $true
-        }
+        [void](Wait-SandboxMutex @($stageMutex) "staging mutex")
+        $stageMutexAcquired = $true
 
         # Stage explicit allowlist of root runtime/build configuration files (never stage .env, .npmrc, etc.)
         $allowedRootFiles = @(
@@ -589,10 +618,10 @@ process.env.VEYYON_TEST_HOST_SENTINEL = sentinelPath;
 const [exe, ...cmdArgs] = config.args;
 // On Windows, child processes must inherit clean environment with redirected home
 const childEnv = Object.assign({}, process.env);
-if (!childEnv.UV_THREADPOOL_SIZE) childEnv.UV_THREADPOOL_SIZE = '2';
-if (!childEnv.GOMAXPROCS) childEnv.GOMAXPROCS = '2';
-if (!childEnv.GOMEMLIMIT) childEnv.GOMEMLIMIT = '1500MiB';
-if (!childEnv.NODE_OPTIONS) childEnv.NODE_OPTIONS = '--max-old-space-size=1536';
+childEnv.UV_THREADPOOL_SIZE = '2';
+childEnv.GOMAXPROCS = '2';
+childEnv.GOMEMLIMIT = '1500MiB';
+childEnv.NODE_OPTIONS = '--max-old-space-size=1536';
 
 const child = child_process.spawn(exe, cmdArgs, {
   cwd: config.repoRoot,
@@ -631,10 +660,10 @@ child.on('error', (err) => {
     $cleanEnv["LOCALAPPDATA"] = $guestLocalAppData
     $cleanEnv["TMP"] = $guestTmp
     $cleanEnv["TEMP"] = $guestTmp
-    $cleanEnv["UV_THREADPOOL_SIZE"] = if ($env:UV_THREADPOOL_SIZE) { $env:UV_THREADPOOL_SIZE } else { "2" }
-    $cleanEnv["GOMAXPROCS"] = if ($env:GOMAXPROCS) { $env:GOMAXPROCS } else { "2" }
-    $cleanEnv["GOMEMLIMIT"] = if ($env:GOMEMLIMIT) { $env:GOMEMLIMIT } else { "1500MiB" }
-    $cleanEnv["NODE_OPTIONS"] = if ($env:NODE_OPTIONS) { $env:NODE_OPTIONS } else { "--max-old-space-size=1536" }
+    $cleanEnv["UV_THREADPOOL_SIZE"] = "2"
+    $cleanEnv["GOMAXPROCS"] = "2"
+    $cleanEnv["GOMEMLIMIT"] = "1500MiB"
+    $cleanEnv["NODE_OPTIONS"] = "--max-old-space-size=1536"
     if ($secondaryScratch) {
         $cleanEnv["VEYYON_TEST_SECONDARY_TEMP"] = $secondaryScratch
         $cleanEnv["VEYYON_TEST_PACKAGE_SID"] = $sidStr
@@ -697,12 +726,8 @@ child.on('error', (err) => {
             $cleanupFailed = $true
         }
     }
-    if ($runSemAcquired -and $null -ne $runSem) {
-        try { [void]$runSem.Release() } catch {}
-        $runSemAcquired = $false
-    }
-    if ($null -ne $runSem) {
-        try { $runSem.Dispose() } catch {}
+    if ($null -ne $runSlot) {
+        try { $runSlot.ReleaseMutex() } finally { $runSlot.Dispose() }
     }
 }
 
