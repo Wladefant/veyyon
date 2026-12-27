@@ -54,13 +54,12 @@ import {
 } from "./cli/args";
 import { EXIT_FAILURE, EXIT_OK, EXIT_USAGE } from "./cli/exit-codes";
 import { applyExtensionFlags, type ExtensionFlagSink } from "./cli/extension-flags";
-import { processFileArguments } from "./cli/file-processor";
 import { buildInitialMessage, type InitialMessageResult } from "./cli/initial-message";
 import { opensSessionPicker } from "./cli/launch-card-eligibility";
 import { type StartupPrologue, takeStartupPrologue } from "./cli/prologue-handoff";
 import type { selectSession } from "./cli/session-picker";
 import { applySessionWorkdir, applyStartupCwd } from "./cli/startup-cwd";
-import { getLatestRelease, type ReleaseInfo, runAutoUpdate } from "./cli/update-cli";
+import type { ReleaseInfo } from "./cli/update-cli";
 import { missingCredentialsMessage } from "./config/missing-credentials";
 import { normalizeModelPatternList } from "./config/model-pattern-list";
 import { ModelRegistry } from "./config/model-registry";
@@ -147,6 +146,7 @@ export async function checkForNewVersion(currentVersion: string): Promise<Releas
 		return undefined;
 	}
 	try {
+		const { getLatestRelease } = await import("./cli/update-cli");
 		const release = await getLatestRelease(STARTUP_VERSION_CHECK_TIMEOUT_MS);
 		return compareSemver(release.version, currentVersion) > 0 ? release : undefined;
 	} catch (error) {
@@ -666,6 +666,7 @@ async function announceRelease(mode: InteractiveMode, release: ReleaseInfo): Pro
 	// `runAutoUpdate` enforces the opt-out settings (`startup.autoUpdate`,
 	// `updates.auto`, `VEYYON_NO_AUTO_UPDATE`) and refuses to replace custom
 	// or local builds, recording any skip in update-history.
+	const { runAutoUpdate } = await import("./cli/update-cli");
 	const outcome = await runAutoUpdate(VERSION, release, undefined, undefined, undefined, undefined, settings);
 	if (outcome.status === "updated") {
 		mode.showUpdateReadyNotification(outcome.version, outcome.warnings);
@@ -2179,11 +2180,12 @@ async function loadLaunchExtensions(
 async function buildLaunchPrompt(launch: RootLaunch, initialArgs: Args): Promise<InitialMessageResult> {
 	const processedFiles =
 		initialArgs.fileArgs.length > 0
-			? await logger.time("processFileArguments", () =>
-					processFileArguments(initialArgs.fileArgs, {
+			? await logger.time("processFileArguments", async () => {
+					const { processFileArguments } = await import("./cli/file-processor");
+					return processFileArguments(initialArgs.fileArgs, {
 						autoResizeImages: launch.settings.get("images.autoResize"),
-					}),
-				)
+					});
+				})
 			: undefined;
 	const { initialMessage, initialImages } = buildInitialMessage({
 		parsed: initialArgs,

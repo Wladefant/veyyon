@@ -31,6 +31,9 @@ export const GOOGLE_THINKING_BUDGETS: ThinkingBudgetSchedule = {
 	max: 32_768,
 };
 
+/** Output tokens reserved beyond an explicit Anthropic thinking budget. */
+export const OUTPUT_FALLBACK_BUFFER = 4000;
+
 /** Resolve one transport's budget with caller and model metadata taking precedence over defaults. */
 export function resolveThinkingBudget(
 	effort: Effort,

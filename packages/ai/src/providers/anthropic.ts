@@ -42,6 +42,7 @@ import { renderDemotedThinking } from "../dialect/demotion";
 import { XML_THINKING_CLOSE, XML_THINKING_OPEN } from "../dialect/wire-tags";
 import { getEnvApiKey } from "../env-api-key";
 import * as AIError from "../error";
+import { OUTPUT_FALLBACK_BUFFER } from "../reasoning-budget";
 import type {
 	AnthropicFallbackContent,
 	Api,
@@ -3686,7 +3687,7 @@ function disableThinkingIfToolChoiceForced(
 	}
 }
 
-export const OUTPUT_FALLBACK_BUFFER = 4000;
+export { OUTPUT_FALLBACK_BUFFER };
 
 function ensureMaxTokensForThinking(params: MessageCreateParamsStreaming, maxAllowedTokens: number): void {
 	const thinking = params.thinking;

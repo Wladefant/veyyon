@@ -593,8 +593,70 @@ const AGGREGATE = path.join(SRC, "prompts", "all-registries.ts");
  * - `packages/coding-agent/src/prompts/tools/isolation-error.md` (PR #408): error prompt row for task
  *   isolation failures in `prompts/tools/rows.ts`, alongside `isolation-summary.md` and
  *   `isolation-recovery-hint.md`.
+ *
+ * 1533 to 1601 (Refs #1244), re-measured 2026-12-27 after cutting 40 unnecessary static modules
+ * from origin/main's 1641 down to 1601:
+ * - Cut 15 modules by moving `OUTPUT_FALLBACK_BUFFER` out of `ai/src/providers/anthropic.ts` into
+ *   `ai/src/reasoning-budget.ts` so `ai/src/stream.ts` no longer loads the lazy Anthropic client,
+ *   prompt-cache tracker, and stream debug/retry helpers statically.
+ * - Cut 1 module (`ai/src/providers/transform-messages.ts`) by moving the pure string helpers
+ *   `MAX_TOOL_CALL_ID_LENGTH`, `appendDuplicateSuffix` and `redactSensitiveCredentials` into
+ *   `ai/src/utils.ts` (re-exported by `transform-messages.ts`), restoring exact launch-provider
+ *   parity in `a-launch-loads-no-provider-client.test.ts`.
+ * - Cut 12 modules by deferring `./executor` and `./native-transcript` beside `../sdk` inside
+ *   `task/persisted-revive.ts` (already an allowed lazy boundary), keeping the cold-revive
+ *   executor and the `review`/`yield` tool modules off startup.
+ * - Cut 9 modules by deferring `./cli/file-processor` (only when `@file` CLI args are passed) and
+ *   `./cli/update-cli` (only inside `checkForNewVersion`/`announceRelease`) in `main.ts` (already
+ *   an allowed lazy boundary), keeping markit/MuPDF and the self-updater off startup.
+ * - Cut 3 modules (`commit/utils/{index,exclusions,test-paths}.ts`) by importing
+ *   `extractTextContent` from its owner `commit/utils/analysis.ts` in
+ *   `utils/image-vision-fallback.ts`.
+ *
+ * Exact net delta from upstream 3203d18f4e (1533) to 1601 (+97 added, -29 removed = +68):
+ * - Added (97) across legitimate fork and post-merge runtime subsystems already wired into launch:
+ *   - Session ownership, leases, grants and Windows durability (5): `contracts/session/src/checkpoint-ownership.ts`,
+ *     `kernel/src/session/{session-launch-grants,session-lease,terminal-ownership,windows-write-through-rename}.ts`.
+ *   - Provider registry and catalog additions (21): `ai/src/{github-copilot-client-id,shared-project-providers}.ts`,
+ *     `ai/src/registry/{abliteration,chatgpt-web,deepinfra,gmi-cloud,local,meta,muse-code,stepfun,typesafe,web}.ts`,
+ *     `ai/src/registry/oauth/muse-code.ts`, `ai/src/utils/{kimi-headers,opencode-headers}.ts`,
+ *     `catalog/src/{compat/google,context-window,wire/codex-version}.ts`,
+ *     `catalog/src/provider-models/{chatgpt-web,codex-subscription,models-dev-policies}.ts`.
+ *   - Agent compaction and session runtime features and splits (22): `agent/src/compaction/recap-request.ts`,
+ *     `coding-agent/src/async/{async-delivery,auto-background}.ts`,
+ *     `coding-agent/src/checkpoints/{cloud-checkpoints,session-ownership-marker,synchronized-session}.ts`,
+ *     `coding-agent/src/cursor-bridge-tools.ts`, `coding-agent/src/launch/{broker-lease,build-info,session-notices}.ts`,
+ *     `coding-agent/src/registry/successor-claim.ts`,
+ *     `coding-agent/src/session/{reactive-mcp,screenshot-compaction,startup-replenishment,terminal-input}.ts`
+ *     (`startup-replenishment.ts` extracted from `sdk.ts` in #1794),
+ *     `coding-agent/src/session/runtime/{compaction-commit,compaction-guard,compaction-stages,max-concurrency-runtime,retry-classification,retry-recovery-ledger,retry-routing}.ts`
+ *     (the six compaction/retry collaborators split out of `compaction-runtime.ts` and `retry-runtime.ts` in #1796).
+ *   - Project trust, discovery, internal URLs, MCP webhooks/config and Basic Memory (15):
+ *     `coding-agent/src/config/{bounded-folder-hash,mcp-schema.json,project-plugin-registry-trust,project-skill-trust}.ts`,
+ *     `coding-agent/src/discovery/project-skills.ts`,
+ *     `coding-agent/src/internal-urls/{history-caller,history-directory-index,history-exact}.ts`,
+ *     `coding-agent/src/mcp/{events-webhook,events-webhook-host,incoming-message,runtime-config}.ts`,
+ *     `coding-agent/src/memory/basic-memory.ts`,
+ *     `coding-agent/src/native-control/{telegram-control-bridge,telegram-control-host}.ts`.
+ *   - Secret intake, output sanitization, tool guards, prompts and task coordination (27):
+ *     `coding-agent/src/eval/json-sanitizer.ts`,
+ *     `coding-agent/src/prompts/agent/stall-recovery.md`,
+ *     `coding-agent/src/prompts/memories/basic-memory-instructions.md`,
+ *     `coding-agent/src/prompts/session/lane-continuity-state.md`,
+ *     `coding-agent/src/prompts/tools/{irc-list,isolation-error,isolation-recovery-hint,isolation-summary}.md`,
+ *     `coding-agent/src/secrets/{intake-broker,intake-crypto,intake-host,intake-session,intake-vault,intake-wire,producer-output,producer-owner,protected-resources}.ts`,
+ *     `coding-agent/src/task/{continuity-receipts,native-lane-capacity,native-ledger-bridge.py,spawn-semaphore,topic-replenishment}.ts`,
+ *     `coding-agent/src/tools/core/{aborted-partway,execution-registry,refusal-fence,windows-ntfs-stream}.ts`,
+ *     `coding-agent/src/tools/shell/eval-display.ts`.
+ *   - Shared utils leaves (7): `utils/src/{commit-memory,inflight-marker,owner-only-read,release-source,request-telemetry,session-heartbeat,telegram-delivery-trace}.ts`.
+ * - Removed (29): the 21 newly deferred/cut modules above (9 from `main.ts`, 9 of the 12 from
+ *   `persisted-revive.ts` that already existed at 3203d18f4e, 3 from `commit/utils`), plus 8 that
+ *   left since 3203d18f4e (`contracts/view/src/index.ts`, `ai/src/registry/oauth/kimi.ts`,
+ *   `ai/src/registry/opencode-go-api-key.ts`, `catalog/src/discovery/{gemini,gitlab-duo-workflow}.ts`,
+ *   `catalog/src/wire/opencode-go.ts`, `coding-agent/src/extensibility/extensions/session-actions.ts`,
+ *   `coding-agent/src/mcp/unattributable-error.ts`).
  */
-const LAUNCH_REACH_CEILING = 1533;
+const LAUNCH_REACH_CEILING = 1601;
 
 /**
  * Measured at 498, down from 538 at the merge base and 718 before the aggregate edge was cut. The
@@ -635,8 +697,18 @@ const LAUNCH_REACH_CEILING = 1533;
  * 492 to 493: `ai/src/utils/schema/tool-schema.ts`, for the reason the launch ceiling above records.
  *
  * 493 to 494: `utils/src/build-store.ts`, for the reason the launch ceiling above records.
+ *
+ * 494 to 467 (Refs #1244), re-measured 2026-12-27 after cutting 37 unnecessary barrel modules from
+ * origin/main's 504 down to 467:
+ * - `system-prompt.ts` imports `shortenPath` from `./tools/core/shorten-path` instead of
+ *   `./tools/core/render-utils` (-11 modules: tool renderer, keybindings, image resize and width/wrap).
+ * - `task/prompt-policy.ts`, `config/dialect-format.ts`, `ai/src/dialect/demotion.ts` and
+ *   `ai/src/dialect/inventory.ts` import directly from `@veyyon/catalog/identity/classify` and
+ *   `@veyyon/catalog/identity/dialect` instead of the `@veyyon/catalog/identity` barrel (-26 modules:
+ *   `identity/bundled.ts`, `models.ts`, `models.json`, `build.ts`, `compat/*`, `types.ts` and
+ *   `contracts/model/src/{model,service-tier}.ts`).
  */
-const ASSEMBLER_REACH_CEILING = 494;
+const ASSEMBLER_REACH_CEILING = 467;
 
 function reached(entry: string): string[] {
 	return [...moduleReach(entry, RESOLUTION, CACHE)].map(file => path.relative(REPO_ROOT, file)).sort();

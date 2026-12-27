@@ -15,7 +15,7 @@
 
 import type { Model } from "@veyyon/ai";
 import type { Dialect } from "@veyyon/ai/dialect";
-import { FALLBACK_DIALECT, preferredDialect } from "@veyyon/catalog/identity";
+import { FALLBACK_DIALECT, preferredDialect } from "@veyyon/catalog/identity/dialect";
 
 /** What `tools.format` may be set to: pick automatically, force native, or name a dialect. */
 export type DialectFormat = "auto" | "native" | Dialect;

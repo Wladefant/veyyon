@@ -38,7 +38,6 @@ import { AUTHENTICATED_API_KEY_SENTINEL } from "./provider-env-keys";
 import { resolveProviderInFlightLimit } from "./provider-inflight-limits";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
 import type { AnthropicOptions } from "./providers/anthropic";
-import { OUTPUT_FALLBACK_BUFFER } from "./providers/anthropic";
 import { mapAnthropicToolChoice } from "./providers/anthropic-tool-choice";
 import type { CursorOptions } from "./providers/cursor";
 import type { DevinOptions } from "./providers/devin";
@@ -82,6 +81,7 @@ import {
 	ANTHROPIC_THINKING_BUDGETS,
 	BEDROCK_CLAUDE_THINKING_BUDGETS,
 	GOOGLE_THINKING_BUDGETS,
+	OUTPUT_FALLBACK_BUFFER,
 	resolveThinkingBudget,
 } from "./reasoning-budget";
 

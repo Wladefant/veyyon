@@ -1,4 +1,4 @@
-import { preferredDialect } from "@veyyon/catalog/identity";
+import { preferredDialect } from "@veyyon/catalog/identity/dialect";
 import { getDialectDefinition } from "./factory";
 import { THINK_CLOSE, THINK_OPEN } from "./wire-tags";
 
