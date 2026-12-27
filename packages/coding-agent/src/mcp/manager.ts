@@ -86,6 +86,7 @@ import {
 	type MCPToolDefinition,
 	type MCPTransport,
 } from "./types";
+import { findUnresolvedEventSubscriptionPlaceholder } from "./unresolved-placeholder";
 
 type ActiveMCPEventSubscription = {
 	controller: AbortController;
@@ -777,6 +778,29 @@ export class MCPManager {
 			return;
 		const eventsConfig = config;
 		this.#eventStartupControllers.get(serverName)?.abort();
+		const validSubscriptions: MCPServerEventSubscriptionConfig[] = [];
+		for (let index = 0; index < eventsConfig.subscriptions.length; index++) {
+			const requested = eventsConfig.subscriptions[index];
+			const key = this.#eventKey(serverName, requested);
+			const unresolved = findUnresolvedEventSubscriptionPlaceholder(requested, index);
+			if (unresolved) {
+				const reason = `The ${unresolved.field} for MCP server "${serverName}" still contains \${${unresolved.variable}}, because that environment variable is not set, so the event subscription was not started. Fix: export ${unresolved.variable}, or write a default in the config as \${${unresolved.variable}:-value}.`;
+				this.#eventSubscriptionFailures.set(key, reason);
+				logger.warn("MCP event subscription failed", {
+					path: `mcp:${serverName}`,
+					event: requested.name,
+					field: unresolved.field,
+					environmentVariable: unresolved.variable,
+					reason,
+				});
+				const active = this.#activeEvents.get(key);
+				if (active) this.#stopEvent(key, active);
+				continue;
+			}
+			this.#eventSubscriptionFailures.delete(key);
+			validSubscriptions.push(requested);
+		}
+		if (validSubscriptions.length === 0) return;
 		const controller = new AbortController();
 		this.#eventStartupControllers.set(serverName, controller);
 		const promise = (async () => {
@@ -805,7 +829,7 @@ export class MCPManager {
 			// An old key-based unsubscribe may be held while other keys need
 			// to enroll. Independent launches must not inherit that latency.
 			await Promise.all(
-				eventsConfig.subscriptions.map(async requested => {
+				validSubscriptions.map(async requested => {
 					const key = this.#eventKey(serverName, requested);
 					const stopBarrier = this.#eventConsumerStopBarriers.get(key);
 					if (stopBarrier) await stopBarrier;
@@ -874,7 +898,9 @@ export class MCPManager {
 		if (!webhook || subscription.controller.signal.aborted) return;
 		const reference = webhook.secretRef;
 		if (!/^\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})$/.test(reference)) {
-			logger.error("MCP webhook secretRef must be an explicit environment reference", { path: `mcp:${serverName}` });
+			const reason = "MCP webhook secretRef must be an explicit environment reference";
+			this.#eventSubscriptionFailures.set(key, reason);
+			logger.error(reason, { path: `mcp:${serverName}` });
 			this.#stopEvent(key, subscription, false);
 			return;
 		}
