@@ -9,7 +9,7 @@
  * `InMemorySpanExporter`) and `@veyyon/utils/logger`.
  *
  * Gap it leaves: live OTLP collector ingestion and post-deploy production query
- * verification require an operator-approved collector and deploy.
+ * verification require a provisioned live collector and deploy.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
