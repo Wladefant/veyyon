@@ -17,6 +17,7 @@
 
 ### Changed
 
+- Deduplicate Windows extended-length prefix and drive-letter path canonicalization in `memory/paths` by importing `normalizeWindowsDriveLetter` and `stripWindowsExtendedLengthPathPrefix` directly from `@veyyon/utils/path` with zero marginal module reach ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Keep leveraged module-graph cuts intact: import `theme` from `theme/theme-binding` in `gui-host/interactions`, inline Windows extended-length and drive-letter path canonicalization in `memory/paths` so it stays a two-import leaf, switch `internal-urls/history-protocol` and `internal-urls/history-exact` to `@veyyon/utils/abortable`, and route Basic Memory URL reads through `memory/resolve` so `tools/fs/read` stays off the `@veyyon/utils` barrel and MCP client ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Extract session directory relocation (`/move` and persistent-cd cwd adoption) out of `command-controller.ts` into `session-move-controller.ts`, and move MCP quick-add OAuth login and subcommand message helpers out of `mcp-command-controller.ts` into `mcp-oauth-login.ts` and `mcp-command-output.ts` so both controllers stay under the 1,000-line ceiling; no user-visible change ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Extract session startup topic replenishment wiring and subagent lifecycle hooks from `src/sdk.ts` into `src/session/startup-replenishment.ts` with no public export or runtime behavior change ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).

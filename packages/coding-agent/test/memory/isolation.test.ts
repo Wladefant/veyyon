@@ -340,11 +340,16 @@ describe("Windows drive-letter case preservation in local memory", () => {
 			"c:/projects/alpha",
 			"c:",
 			"\\\\?\\c:\\projects\\alpha",
+			"\\\\?\\c:/projects/alpha",
 			"\\\\??\\c:\\projects\\alpha",
+			"\\\\??\\c:/projects/alpha",
 			"//?/c:/projects/alpha",
 			"\\\\?\\UNC\\server\\share\\alpha",
+			"\\\\?\\unc\\server\\share\\alpha",
 			"\\\\??\\UNC\\server\\share\\alpha",
+			"\\\\??\\Unc\\server\\share\\alpha",
 			"//?/UNC/server/share/alpha",
+			"//?/unc/server/share/alpha",
 			"a:1-2",
 			"c:relative",
 			"/projects/alpha",
@@ -355,11 +360,18 @@ describe("Windows drive-letter case preservation in local memory", () => {
 			expect(getMemoryRoot("/agent", input)).toBe(getMemoryRoot("/agent", canonical));
 		}
 
+		expect(path.basename(getMemoryRoot("/agent", "c:\\projects\\alpha"))).toBe("--C--projects-alpha--");
+		expect(path.basename(getMemoryRoot("/agent", "c:"))).toBe("--C---");
+		expect(getMemoryRoot("/agent", "c:")).toBe(getMemoryRoot("/agent", "C:"));
 		expect(getMemoryRoot("/agent", "\\\\??\\c:\\projects\\alpha")).toBe(
 			getMemoryRoot("/agent", "C:\\projects\\alpha"),
 		);
+		expect(getMemoryRoot("/agent", "\\\\?\\c:/projects/alpha")).toBe(getMemoryRoot("/agent", "C:/projects/alpha"));
 		expect(getMemoryRoot("/agent", "//?/c:/projects/alpha")).toBe(getMemoryRoot("/agent", "C:/projects/alpha"));
 		expect(getMemoryRoot("/agent", "\\\\?\\UNC\\server\\share\\alpha")).toBe(
+			getMemoryRoot("/agent", "\\\\server\\share\\alpha"),
+		);
+		expect(getMemoryRoot("/agent", "\\\\?\\unc\\server\\share\\alpha")).toBe(
 			getMemoryRoot("/agent", "\\\\server\\share\\alpha"),
 		);
 		expect(getMemoryRoot("/agent", "\\\\??\\UNC\\server\\share\\alpha")).toBe(
@@ -368,12 +380,32 @@ describe("Windows drive-letter case preservation in local memory", () => {
 		expect(getMemoryRoot("/agent", "//?/UNC/server/share/alpha")).toBe(
 			getMemoryRoot("/agent", "//server/share/alpha"),
 		);
-		expect(getMemoryRoot("/agent", "a:1-2")).not.toBe(getMemoryRoot("/agent", "A:1-2"));
-
-		setPlatform("linux");
-		expect(getMemoryRoot("/agent", "c:\\projects\\alpha")).not.toBe(getMemoryRoot("/agent", "C:\\projects\\alpha"));
-		expect(getMemoryRoot("/agent", "\\\\?\\c:\\projects\\alpha")).not.toBe(
-			getMemoryRoot("/agent", "C:\\projects\\alpha"),
+		expect(getMemoryRoot("/agent", "//?/unc/server/share/alpha")).toBe(
+			getMemoryRoot("/agent", "//server/share/alpha"),
 		);
+		expect(path.basename(getMemoryRoot("/agent", "\\\\?\\UNC\\server\\share\\alpha"))).toBe(
+			"---server-share-alpha--",
+		);
+		expect(getMemoryRoot("/agent", "a:1-2")).not.toBe(getMemoryRoot("/agent", "A:1-2"));
+		expect(getMemoryRoot("/agent", "c:relative")).not.toBe(getMemoryRoot("/agent", "C:relative"));
+
+		for (const posixPlatform of ["linux", "darwin"] as const) {
+			setPlatform(posixPlatform);
+			expect(getMemoryRoot("/agent", "c:\\projects\\alpha")).not.toBe(
+				getMemoryRoot("/agent", "C:\\projects\\alpha"),
+			);
+			expect(getMemoryRoot("/agent", "c:")).not.toBe(getMemoryRoot("/agent", "C:"));
+			expect(getMemoryRoot("/agent", "\\\\?\\c:\\projects\\alpha")).not.toBe(
+				getMemoryRoot("/agent", "C:\\projects\\alpha"),
+			);
+			expect(getMemoryRoot("/agent", "//?/c:/projects/alpha")).not.toBe(
+				getMemoryRoot("/agent", "C:/projects/alpha"),
+			);
+			expect(getMemoryRoot("/agent", "\\\\?\\UNC\\server\\share\\alpha")).not.toBe(
+				getMemoryRoot("/agent", "\\\\server\\share\\alpha"),
+			);
+			expect(path.basename(getMemoryRoot("/agent", "/projects/alpha"))).toBe("--projects-alpha--");
+			expect(path.basename(getMemoryRoot("/agent", "projects/alpha"))).toBe("--projects-alpha--");
+		}
 	});
 });

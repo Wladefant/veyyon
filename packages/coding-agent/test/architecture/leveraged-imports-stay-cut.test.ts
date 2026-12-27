@@ -13,7 +13,7 @@ import {
 	moduleSpecifiersIn,
 	withoutComments,
 } from "@veyyon/utils/module-reach";
-import { PACKAGES, RESOLUTION, reach, reachedNames, SRC } from "../helpers/module-reach-gate";
+import { CACHE, PACKAGES, RESOLUTION, reach, reachedNames, SRC } from "../helpers/module-reach-gate";
 
 /**
  * Contracts: the modules the most test files import stay cheap ACROSS packages, stated as NAMED
@@ -862,18 +862,27 @@ describe("reading a local file does not load the MCP client, the skill loader or
 	/**
 	 * The four leaves, each asserted to import NOTHING at runtime. That is what makes them leaves and it
 	 * is the whole reason they exist: a slot that imports the thing it holds is not a slot, it is the
-	 * thing. `memory/paths` is the exception at one import, `@veyyon/utils` for `getMemoriesDir`, and
-	 * its number says so.
+	 * thing. `memory/paths` is the exception for its two `@veyyon/utils` subpath owners (`dirs` for
+	 * `getMemoriesDir`, plus `path` which `dirs` already imports so it adds zero marginal reach).
 	 */
 	it("the four leaves import nothing at runtime", () => {
 		expect(runtimeImportsOf(path.join(SRC, "mcp/manager-instance.ts"))).toEqual([]);
 		expect(runtimeImportsOf(path.join(SRC, "extensibility/active-skills.ts"))).toEqual([]);
 		expect(runtimeImportsOf(path.join(SRC, "tools/core/tool-ui-status.ts"))).toEqual([]);
-		// `node:path` and one utils name for the directory it joins under. Node builtins are not part of
-		// the graph this file measures, and they are listed here so the assertion stays exact.
-		// `@veyyon/utils/dirs` (15) rather than the barrel (74), for `getMemoriesDir`. Safe to name directly
-		// since `dirs.ts` applies `$HOME/.env` itself; see `packages/utils/test/dotenv-*.test.ts`. 75 -> 18.
-		expect(runtimeImportsOf(path.join(SRC, "memory/paths.ts"))).toEqual(["node:path", "@veyyon/utils/dirs"]);
+		// `node:path` and two `@veyyon/utils` leaf owners rather than the barrel (74): `@veyyon/utils/dirs`
+		// for `getMemoriesDir` and `@veyyon/utils/path` (1 module, already imported by `dirs.ts`) for
+		// Windows path canonicalization. Safe to name directly since `dirs.ts` applies `$HOME/.env` itself;
+		// see `packages/utils/test/dotenv-*.test.ts`.
+		expect(runtimeImportsOf(path.join(SRC, "memory/paths.ts"))).toEqual([
+			"node:path",
+			"@veyyon/utils/dirs",
+			"@veyyon/utils/path",
+		]);
+		expect(reachedNames("memory/paths.ts")).not.toContain(path.join("utils", "src", "index.ts"));
+		expect(moduleReachCount(path.join(PACKAGES, "utils", "src", "path.ts"), RESOLUTION, CACHE)).toBe(1);
+		expect(reach("memory/paths.ts")).toBe(
+			moduleReachCount(path.join(PACKAGES, "utils", "src", "dirs.ts"), RESOLUTION, CACHE) + 1,
+		);
 
 		expect(reach("mcp/manager-instance.ts")).toBe(1);
 		expect(reach("extensibility/active-skills.ts")).toBe(1);
@@ -1022,9 +1031,14 @@ describe("a cheap value is owned by a leaf, and a file that wants only it names 
 		expect(runtimeImportsOf(path.join(SRC, "extensibility/active-skills.ts"))).toEqual([]);
 		expect(runtimeImportsOf(path.join(SRC, "tools/core/tool-ui-status.ts"))).toEqual([]);
 		expect(runtimeImportsOf(path.join(SRC, "theme/theme-binding.ts"))).toEqual([]);
-		// `@veyyon/utils/dirs` (15) rather than the barrel (74), for `getMemoriesDir`. Safe to name directly
-		// since `dirs.ts` applies `$HOME/.env` itself; see `packages/utils/test/dotenv-*.test.ts`. 75 -> 18.
-		expect(runtimeImportsOf(path.join(SRC, "memory/paths.ts"))).toEqual(["node:path", "@veyyon/utils/dirs"]);
+		// `@veyyon/utils/dirs` and `@veyyon/utils/path` (already reached by `dirs.ts`, zero marginal
+		// reach) rather than the barrel (74). Safe to name directly since `dirs.ts` applies `$HOME/.env`
+		// itself; see `packages/utils/test/dotenv-*.test.ts`.
+		expect(runtimeImportsOf(path.join(SRC, "memory/paths.ts"))).toEqual([
+			"node:path",
+			"@veyyon/utils/dirs",
+			"@veyyon/utils/path",
+		]);
 	});
 
 	it.each(LEAF_OWNERS)(
