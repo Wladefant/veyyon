@@ -21,6 +21,7 @@
 ### Fixed
 
 - Arm the terminal steering stall timer only while accepted steering is pending, and disarm it once pending steering drains ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- Verify Windows NTFS stream-shaped file and directory paths with a read-only open across literal-existence, delimited-path, read-stat, search-scope, and file-search probes so missing colon suffixes and semicolon range lists do not masquerade as literal entries ([Refs #753](https://github.com/Wladefant/veyyon/issues/753)).
 - Default `GuiHostServer` and `parseEndpoint` to `tcp:127.0.0.1:0` on Windows (`win32`) when no endpoint scheme is provided, with per-start challenge-response 256-bit HMAC-SHA256 mutual TCP authentication and owner-only `gui-host.endpoint` publication ([Refs #1724](https://github.com/Wladefant/veyyon/issues/1724)).
 - Guard standalone binary builds against unsupported Bun runtimes before codegen, pin child Bun commands to the active executable, reset generated build artifacts on codegen failure, and isolate the legacy-Pi export prepass in a short-lived subprocess ([Refs #1014](https://github.com/Wladefant/veyyon/issues/1014)).
 - Apply the session display copy (display-permitted secret restoration and Argot handle expansion) during ACP `session/load` full history replay while keeping withheld credentials redacted and hidden custom messages omitted ([Refs #990](https://github.com/Wladefant/veyyon/issues/990)).

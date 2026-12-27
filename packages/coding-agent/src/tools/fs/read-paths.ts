@@ -16,6 +16,7 @@ import { parseArchivePathCandidates } from "../../utils/zip";
 import { findTopLevelPathDelimiter, isReadableUrlPath, resolveReadPath } from "../core/path-utils";
 import { isSqliteFile, parseSqlitePathCandidates } from "../core/sqlite-reader";
 import { ToolError, throwIfAborted } from "../core/tool-errors";
+import { assertWindowsStreamOpenable } from "../core/windows-ntfs-stream";
 
 // A new target can start with a relative filename, a rooted path, or a URI
 // scheme. A query/matrix assignment such as `lang=en` is not a path start.
@@ -208,6 +209,7 @@ export async function statCandidateWithSuffix(
 	let stat: Stats;
 	try {
 		stat = await fs.stat(absolutePath);
+		await assertWindowsStreamOpenable(absolutePath, stat);
 	} catch (error) {
 		if (!isMissingPath(error)) {
 			if (options.throwNonMissing) throw error;

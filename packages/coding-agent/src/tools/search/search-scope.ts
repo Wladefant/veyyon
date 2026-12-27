@@ -18,6 +18,7 @@ import {
 	resolveToCwd,
 } from "../core/path-utils";
 import { ToolError } from "../core/tool-errors";
+import { assertWindowsStreamOpenable } from "../core/windows-ntfs-stream";
 
 /**
  * The shared path-input pipeline for the text and structure search engines and
@@ -134,7 +135,9 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 			// (any other stat error means the path exists — let the local
 			// pipeline surface it).
 			try {
-				await fs.promises.stat(resolveToCwd(rawPath, cwd));
+				const resolvedCandidate = resolveToCwd(rawPath, cwd);
+				const stat = await fs.promises.stat(resolvedCandidate);
+				await assertWindowsStreamOpenable(resolvedCandidate, stat);
 			} catch (err) {
 				externalUrl = isMissingPath(err);
 			}
@@ -231,7 +234,8 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 
 	let isDirectory: boolean;
 	try {
-		const stat = await Bun.file(searchPath).stat();
+		const stat = await fs.promises.stat(searchPath);
+		await assertWindowsStreamOpenable(searchPath, stat);
 		isDirectory = stat.isDirectory();
 	} catch (err) {
 		// Only a genuinely-missing path is "Path not found". A permission error

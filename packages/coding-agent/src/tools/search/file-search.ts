@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentToolResult, AgentToolUpdateCallback } from "@veyyon/agent-core";
 import * as natives from "@veyyon/natives";
-import { formatGroupedPaths, isCancellation, isEnoent, trimTrailingSlashes, untilAborted } from "@veyyon/utils";
+import { formatGroupedPaths, isEnoent, trimTrailingSlashes, untilAborted } from "@veyyon/utils";
 import { isTimeoutError } from "@veyyon/utils/abortable";
 import { scopedTimeoutSignal } from "@veyyon/utils/scoped-timeout";
 import { InternalUrlRouter } from "../../internal-urls";
@@ -29,8 +29,9 @@ import {
 	resolveToCwd,
 	toPathList,
 } from "../core/path-utils";
-import { ToolError, throwIfAborted, toolAbort } from "../core/tool-errors";
+import { ToolError, throwIfAborted } from "../core/tool-errors";
 import { toolResult } from "../core/tool-result";
+import { assertWindowsStreamOpenable } from "../core/windows-ntfs-stream";
 
 export interface FileSearchInput {
 	path?: string;
@@ -483,6 +484,7 @@ export async function executeFileSearch(
 			let stat: fs.Stats;
 			try {
 				stat = await fs.promises.stat(target.searchPath);
+				await assertWindowsStreamOpenable(target.searchPath, stat);
 			} catch (err) {
 				if (isEnoent(err)) {
 					if (isSingle) throw new ToolError(`Path not found: ${scopePath}`);
