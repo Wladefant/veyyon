@@ -324,6 +324,8 @@ jobs:
           RECEIPT: ${{ runner.temp }}/ovh-receipt.txt
           # Reserve time for checkout, dependencies, artifacts and cleanup.
           OVH_TARGET_SHARD_MS: ${{ github.event_name == 'pull_request' && '180000' || '' }}
+          # Match the 120s per-file sandbox timeout in the test job so oversized files surface in the plan.
+          OVH_FILE_CAP_MS: "120000"
         run: |
           set -euo pipefail
           mkdir -p "$OUTPUT_DIR"
@@ -609,7 +611,7 @@ jobs:
             total_skip=$((total_skip+skip))
             total_pass=$((total_pass+pass)); total_fail=$((total_fail+fail)); total_ran=$((total_ran+ran))
             if ((rc!=0||ran==0||fail!=0)); then echo "::error::Test failed or ran zero cases: $file exit=$rc ran=$ran fail=$fail"; status=1; fi
-            printf 'test=%s pass=%s fail=%s ran=%s exit=%s\n' "$file" "$pass" "$fail" "$ran" "$rc" >> "$RECEIPT"
+            printf 'test=%s pass=%s fail=%s ran=%s exit=%s elapsed_ms=%s timeout=%s\n' "$file" "$pass" "$fail" "$ran" "$rc" "$elapsed_ms" "$deadline" >> "$RECEIPT"
             finished=$((finished+1))
             printf 'OVH_FILE_END ordinal=%s exit=%s elapsed_ms=%s pass=%s skip=%s fail=%s ran=%s timeout=%s file=%s\n' "$finished" "$rc" "$elapsed_ms" "$pass" "$skip" "$fail" "$ran" "$deadline" "$file"
           done < "$SHARD_FILE"
