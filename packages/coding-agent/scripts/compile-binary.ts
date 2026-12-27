@@ -1,13 +1,135 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import { promisify } from "node:util";
-import { randomUUID } from "node:crypto";
 import { bundledCatalogDigest } from "@veyyon/catalog/models";
+import { MIN_BUN_VERSION } from "@veyyon/utils/dirs";
+import { compareSemver } from "@veyyon/utils/semver";
 import { buildPayloadDefines } from "./generate-docs-index";
 import { createLegacyPiVirtualModulePlugin } from "./legacy-pi-virtual-module";
 import { createPrecompiledPromptPlugin } from "./precompiled-prompts";
 
 const execFileAsync = promisify(execFile);
+
+/** Subprocess command and environment resolved to the active Bun executable. */
+export interface ResolvedBunSubprocess {
+	readonly command: string[];
+	readonly env: NodeJS.ProcessEnv;
+}
+
+/** Options for {@link runBunSubprocess}. */
+export interface RunBunSubprocessOptions {
+	readonly cwd?: string;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly execPath?: string;
+}
+
+/**
+ * Refuse to compile a standalone binary when the active Bun runtime is older
+ * than the CLI's startup floor (`MIN_BUN_VERSION`). `Bun.build({ compile })`
+ * embeds the running Bun version into the output executable, so building on an
+ * older runtime succeeds only to produce a binary that exits 1 at launch.
+ */
+export function assertSupportedBunVersion(
+	bunVersion: string = Bun.version,
+	minVersion: string = MIN_BUN_VERSION,
+): void {
+	if (compareSemver(bunVersion, minVersion) < 0) {
+		throw new Error(
+			`Bun runtime must be >= ${minVersion} to build a startable veyyon binary (found v${bunVersion}). Upgrade or invoke Bun >= ${minVersion} before building.`,
+		);
+	}
+}
+
+/**
+ * Resolve a build child command so `"bun"` runs the active `execPath` rather
+ * than whatever `bun` appears first on `PATH`, and prepend `dirname(execPath)`
+ * to the child `PATH` so nested `package.json` scripts resolve the same runtime.
+ */
+export function resolveBunSubprocess(
+	command: readonly string[],
+	baseEnv: NodeJS.ProcessEnv = process.env,
+	execPath: string = process.execPath,
+	platform: NodeJS.Platform = process.platform,
+): ResolvedBunSubprocess {
+	const pathApi = platform === "win32" ? path.win32 : path.posix;
+	const execDir = pathApi.dirname(execPath);
+	const resolvedCommand = command.length > 0 && command[0] === "bun" ? [execPath, ...command.slice(1)] : [...command];
+	const env: NodeJS.ProcessEnv = { ...baseEnv };
+
+	let pathKey: string | undefined;
+	const existingValues: string[] = [];
+	for (const key of Object.keys(env)) {
+		const isPathKey = platform === "win32" ? key.toLowerCase() === "path" : key === "PATH";
+		if (!isPathKey) continue;
+		pathKey ??= key;
+		const value = env[key];
+		if (value) existingValues.push(value);
+		delete env[key];
+	}
+	pathKey ??= "PATH";
+
+	// On Windows, callers commonly construct `{ ...process.env, PATH: override }`,
+	// placing an inherited `Path` before the explicit `PATH` override. Order later
+	// keys ahead of earlier ones and deduplicate case-insensitively so explicit
+	// overrides take precedence cleanly without repeating inherited segments.
+	const orderedValues = platform === "win32" ? [...existingValues].reverse() : existingValues;
+	const normalizeEntry = (entry: string): string => {
+		const trimmed = entry.replace(/[\\/]+$/, "") || entry;
+		return platform === "win32" ? trimmed.toLowerCase() : trimmed;
+	};
+	const seenEntries = new Set<string>();
+	const entries: string[] = [];
+	for (const value of orderedValues) {
+		for (const rawEntry of value.split(pathApi.delimiter)) {
+			if (!rawEntry) continue;
+			const normalized = normalizeEntry(rawEntry);
+			if (seenEntries.has(normalized)) continue;
+			seenEntries.add(normalized);
+			entries.push(rawEntry);
+		}
+	}
+	const shouldPrependExecDir = pathApi.isAbsolute(execPath) && execDir.length > 0;
+	const normalizedExecDir = normalizeEntry(execDir);
+	const alreadyFirst = shouldPrependExecDir && entries.length > 0 && normalizeEntry(entries[0]!) === normalizedExecDir;
+	const nextEntries =
+		shouldPrependExecDir && !alreadyFirst
+			? [execDir, ...entries.filter(entry => normalizeEntry(entry) !== normalizedExecDir)]
+			: entries;
+	if (nextEntries.length > 0 || existingValues.length > 0) {
+		env[pathKey] = nextEntries.join(pathApi.delimiter);
+	}
+
+	return { command: resolvedCommand, env };
+}
+
+/** Spawn a build subprocess with `"bun"` pinned to the active Bun executable. */
+export async function runBunSubprocess(
+	command: readonly string[],
+	options: RunBunSubprocessOptions = {},
+): Promise<void> {
+	const resolved = resolveBunSubprocess(command, options.env ?? process.env, options.execPath ?? process.execPath);
+	const [executable, ...args] = resolved.command;
+	if (!executable) {
+		throw new Error("runBunSubprocess requires a non-empty command");
+	}
+	const { promise, resolve, reject } = Promise.withResolvers<void>();
+	const child = spawn(executable, args, {
+		cwd: options.cwd,
+		env: resolved.env,
+		stdio: "inherit",
+	});
+	child.once("error", reject);
+	child.once("close", (code, signal) => {
+		if (code === 0) {
+			resolve();
+			return;
+		}
+		const reason = signal ? `signal ${signal}` : `exit code ${code ?? "unknown"}`;
+		reject(new Error(`Command failed with ${reason}: ${resolved.command.join(" ")}`));
+	});
+	await promise;
+}
 
 /** Native runtime dependencies always resolved from the on-demand install instead of embedded into compiled binaries. */
 export const COMPILED_EXTERNAL_DEPENDENCIES: readonly string[] = Object.freeze(["fastembed", "onnxruntime-node"]);
@@ -42,6 +164,8 @@ export interface CodingAgentCompileOptions {
 	readonly buildTag?: string;
 	/** Optional full source commit SHA; defaults to resolveBuildSha(). */
 	readonly buildSha?: string;
+	/** Minimum Bun runtime version required for the compiled binary; defaults to MIN_BUN_VERSION. */
+	readonly minBunVersion?: string;
 }
 
 /**
@@ -157,6 +281,7 @@ export async function resolveBuildSha(repoRoot: string): Promise<string | undefi
  * graph supplied by an in-memory build plugin rather than generated files.
  */
 export async function compileCodingAgent(options: CodingAgentCompileOptions): Promise<void> {
+	assertSupportedBunVersion(Bun.version, options.minBunVersion ?? MIN_BUN_VERSION);
 	// Compiled binaries can only serve the stats dashboard from the embedded
 	// archive; an empty placeholder compiles fine and 500s at runtime, so fail
 	// the build instead. Callers (build-binary.ts, ci-release-build-binaries.ts)
