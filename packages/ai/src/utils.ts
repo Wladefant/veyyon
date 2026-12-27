@@ -1,7 +1,6 @@
 import { $env } from "@veyyon/utils/env";
 import { isRecord } from "@veyyon/utils/type-guards";
 import type { ResponseInput, ResponseInputItem } from "./providers/openai-responses-wire";
-import { redactSensitiveCredentials } from "./providers/transform-messages";
 import type { CacheRetention, OpenAIResponsesHistoryPayload, ProviderPayload } from "./types";
 
 type OpenAIResponsesReplayItem = ResponseInput[number];
@@ -369,4 +368,72 @@ export function resolveCacheRetention(
 	const env = $env.VEYYON_CACHE_RETENTION ?? $env.PI_CACHE_RETENTION;
 	if (env === "long" || env === "short" || env === "none") return env;
 	return fallback;
+}
+
+/**
+ * Maximum tool-call id length the strictest replay provider accepts.
+ *
+ * Anthropic requires `^[a-zA-Z0-9_-]+$` with a 64-char cap; Google and Codex
+ * `normalizeToolCallId` implementations cap individual id segments to the same
+ * 64-char ceiling. Replacement ids minted here flow back through
+ * `convertAnthropicMessages` (and friends) unchanged, so the `_dupN` suffix
+ * MUST not push a normalized id past this bound.
+ */
+export const MAX_TOOL_CALL_ID_LENGTH = 64;
+
+export function appendDuplicateSuffix(originalId: string, suffix: string, maxLength: number): string {
+	// Responses-family ids are composites (`callId|itemId`): the wire call_id is
+	// the FIRST segment (normalizeResponsesToolCallId splits on `|`), so the
+	// suffix must land on every segment or the duplicate collapses back onto the
+	// original call_id at encode time. The length budget applies per segment,
+	// matching the per-segment caps of the provider normalizers.
+	if (originalId.includes("|")) {
+		return originalId
+			.split("|")
+			.map(segment => appendSegmentDuplicateSuffix(segment, suffix, maxLength))
+			.join("|");
+	}
+	return appendSegmentDuplicateSuffix(originalId, suffix, maxLength);
+}
+
+function appendSegmentDuplicateSuffix(segment: string, suffix: string, maxLength: number): string {
+	if (segment.length + suffix.length <= maxLength) return `${segment}${suffix}`;
+	const prefixBudget = Math.max(0, maxLength - suffix.length);
+	return `${segment.slice(0, prefixBudget)}${suffix}`;
+}
+
+const SENSITIVE_TOKEN_RE =
+	/(?<![a-zA-Z0-9_*-])(gh[opusr]_[a-zA-Z0-9_*]{36,}|github_pat_[a-zA-Z0-9_*]{36,}|glpat-[a-zA-Z0-9_*-]{20,}|sk-proj-[a-zA-Z0-9_*-]{36,}|sk-ant-[a-zA-Z0-9_*-]{36,}|sk-[a-zA-Z0-9_*-]{48,})(?![a-zA-Z0-9_*-])/gi;
+
+function hasPlausibleCredentialEntropy(token: string): boolean {
+	const lower = token.toLowerCase();
+	const prefixLen = lower.startsWith("github_pat_")
+		? 11
+		: lower.startsWith("glpat-")
+			? 6
+			: lower.startsWith("sk-proj-")
+				? 8
+				: lower.startsWith("sk-ant-")
+					? 7
+					: lower.startsWith("gh")
+						? 4
+						: 3;
+	const secret = token.slice(prefixLen);
+	return /^\*+$/.test(secret) || [/[a-z]/, /[A-Z]/, /\d/, /[_-]/].filter(p => p.test(secret)).length >= 2;
+}
+
+export function redactSensitiveCredentials(text: string): string {
+	return text.replace(SENSITIVE_TOKEN_RE, match => {
+		if (!hasPlausibleCredentialEntropy(match)) return match;
+		const lower = match.toLowerCase();
+		const tag =
+			lower.startsWith("gh") || lower.startsWith("github_pat_")
+				? "github"
+				: lower.startsWith("glpat-")
+					? "gitlab"
+					: lower.startsWith("sk-ant-")
+						? "anthropic"
+						: "openai";
+		return `[${tag}_token_redacted]`;
+	});
 }

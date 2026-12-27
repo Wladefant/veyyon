@@ -36,11 +36,11 @@ import {
 	captureAssistantTurnRequest,
 	captureToolCallMetrics,
 } from "@veyyon/ai/instrumentation";
-import { appendDuplicateSuffix, MAX_TOOL_CALL_ID_LENGTH } from "@veyyon/ai/providers/transform-messages";
 import { streamSimple } from "@veyyon/ai/stream";
 // The deep path, not the package entry point: this is one string beside the type it
 // fills in, and the entry point re-exports the whole of `@veyyon/ai`.
 import { EMPTY_ERROR_TOOL_RESULT_TEXT } from "@veyyon/ai/types";
+import { appendDuplicateSuffix, MAX_TOOL_CALL_ID_LENGTH } from "@veyyon/ai/utils";
 import {
 	type CursorExecResolvedCarrier,
 	clearStreamingPartialJson,

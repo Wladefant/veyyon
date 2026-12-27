@@ -70,7 +70,7 @@ import {
 import { normalizeConcurrencyLimit } from "./task/parallel";
 import { usesCodexTaskPrompt } from "./task/prompt-policy";
 import type { ContextFileEntry } from "./tools";
-import { shortenPath } from "./tools/core/render-utils";
+import { shortenPath } from "./tools/core/shorten-path";
 import { isNonProjectRoot, NON_PROJECT_REASON_TEXT, type NonProjectReason } from "./tools/fs/reroot-hint";
 import { type ActiveRepoContext, resolveActiveRepoContext } from "./utils/active-repo-context";
 import { getCachedGpu, getCpuModel, getEnvironmentInfo } from "./utils/host-environment";

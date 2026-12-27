@@ -15,7 +15,7 @@ import * as path from "node:path";
 import { type AgentTelemetryConfig, instrumentedCompleteSimple, resolveTelemetry } from "@veyyon/agent-core";
 import type { Api, completeSimple, ImageContent, Model, SimpleStreamOptions, TextContent } from "@veyyon/ai";
 import { logger, prompt, toError } from "@veyyon/utils";
-import { extractTextContent } from "../commit/utils";
+import { extractTextContent } from "../commit/utils/analysis";
 import { normalizeModelPatternList } from "../config/model-pattern-list";
 import type { ModelRegistry } from "../config/model-registry";
 import { getModelMatchPreferences, resolveModelFromString } from "../config/model-resolver";

@@ -12,8 +12,6 @@ import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 // 54-module cycle.
 import type { AgentSession } from "../session/agent-session";
 import type { EventBus } from "../utils/event-bus";
-import { createMCPProxyTools, createSubagentSettingsForCwd } from "./executor";
-import { openNativeTranscript, readNativeReviveInit } from "./native-transcript";
 
 /**
  * Ambient context the reviver needs at revive time. The parent artifact
@@ -82,8 +80,9 @@ export function createPersistedAgentReviverFactory(ctx: PersistedAgentReviveCont
 			taskDepth++;
 			parentId = parent?.parentId;
 		}
-		return () =>
-			openNativeTranscript(sessionFile, peek.cwd, async reopened => {
+		return async () => {
+			const { openNativeTranscript, readNativeReviveInit } = await import("./native-transcript");
+			return openNativeTranscript(sessionFile, peek.cwd, async reopened => {
 				// Read the current contract under the same ownership that protects the live session.
 				const init = await readNativeReviveInit(reopened, ref.id);
 				const runtimeCwd = reopened.getCwd();
@@ -92,8 +91,11 @@ export function createPersistedAgentReviverFactory(ctx: PersistedAgentReviveCont
 				// Reuse the parent's live MCP connections via proxy tools (no
 				// re-discovery), exactly as the executor does for live agents.
 				const mcpManager = mcpManagerInstance();
+				const [{ createAgentSession }, { createMCPProxyTools, createSubagentSettingsForCwd }] = await Promise.all([
+					import("../sdk"),
+					import("./executor"),
+				]);
 				const mcpProxyTools = mcpManager ? createMCPProxyTools(mcpManager) : [];
-				const { createAgentSession } = await import("../sdk");
 				const { session } = await createAgentSession({
 					cwd: runtimeCwd,
 					authStorage: ctx.authStorage,
@@ -142,6 +144,7 @@ export function createPersistedAgentReviverFactory(ctx: PersistedAgentReviveCont
 				syncStatusWithTurns(registry, ref.id, session);
 				return session;
 			});
+		};
 	};
 }
 

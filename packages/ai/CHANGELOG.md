@@ -8,6 +8,10 @@
 - Add opt-in `compat.base64SkipThoughtSignature` support to send Google's `skip_thought_signature_validator` bypass sentinel base64-encoded for gateways that decode `thoughtSignature` as base64 and reject the raw literal with HTTP 400 ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 8a4a370cfc80).
 - Wire W3C `traceparent`/`tracestate` propagation and single-shot `request.complete` wide events across `startAuthGateway`, `startAuthBroker`, and `AuthBrokerClient` ([Refs #979](https://github.com/Wladefant/veyyon/issues/979)).
 
+### Changed
+
+- Move `OUTPUT_FALLBACK_BUFFER` to `reasoning-budget.ts`, move `MAX_TOOL_CALL_ID_LENGTH`, `appendDuplicateSuffix`, and `redactSensitiveCredentials` to `utils.ts` (keeping re-exports from `providers/anthropic.ts` and `providers/transform-messages.ts`), and import `preferredDialect` directly from `@veyyon/catalog/identity/dialect` in dialect helpers so startup does not eagerly evaluate provider clients or the bundled model catalog; no user-facing behavior change ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+
 ### Fixed
 
 - Treat every effort-routed wire model ID on Cloud Code Assist as belonging to its logical canonical model ID during `modelVersion` verification while preserving the dedicated `gemini-4-hydrogen-xhigh` thinking-config omission ([Refs #1284](https://github.com/Wladefant/veyyon/issues/1284)).

@@ -1,4 +1,4 @@
-import { preferredDialect } from "@veyyon/catalog/identity";
+import { preferredDialect } from "@veyyon/catalog/identity/dialect";
 import { jsonSchemaToTypeScript, toolWireSchema } from "../utils/schema";
 import { renderToolExamples } from "./examples";
 import type { InbandTool } from "./types";
