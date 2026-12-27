@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Agents can recall shared project episodes and cited architectural facts, track replacements and retractions, and exchange versioned JSONL snapshots. ([Refs #1853](https://github.com/Wladefant/veyyon/issues/1853))
+
 ### Fixed
 
 - The sanitizer extracts only explicitly base64-encoded data URIs, accepts MIME parameters, mixed-case schemes and wrapped payloads, and measures entropy per Unicode code point. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))

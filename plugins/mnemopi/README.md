@@ -29,6 +29,42 @@ console.log(id, results[0]?.content);
 memory.close();
 ```
 
+## Shared episodes and architectural truths
+
+Use `memory.shared` on a `Mnemopi` instance to share structured records between agents in the same bank. It uses the bank's SQLite connection and needs no embedding service. Ordinary `remember` and text `recall` keep their existing behavior.
+
+```ts
+import { Mnemopi } from "@veyyon/mnemopi";
+
+const memory = new Mnemopi({ dbPath: "./team.db", noEmbeddings: true });
+const createdAt = new Date().toISOString();
+memory.shared.recordEpisode({
+	id: "review-42", agentId: "reviewer", sessionId: "session-7", project: "editor",
+	summary: "Reviewed the cache policy.", decisions: ["Keep the cache local."],
+	files: ["src/cache.ts"], issueRefs: ["editor#42"], outcome: "accepted",
+	confidence: 0.9, createdAt, tags: ["storage"],
+});
+memory.shared.recordTruth({
+	id: "cache-1", project: "editor", subject: "cache", predicate: "scope", object: "local",
+	provenance: [{ kind: "file", ref: "src/cache.ts" }, { kind: "issue", ref: "editor#42" }],
+	status: "active", confidence: 0.9, createdAt, updatedAt: createdAt, tags: ["storage"],
+});
+const decisions = memory.shared.recallEpisodes({ project: "editor", tag: "storage", limit: 5 });
+const facts = memory.shared.queryTruths({ subject: "cache", issueRef: "editor#42" });
+const snapshot = memory.shared.exportJsonl();
+memory.close();
+```
+
+- Supply stable IDs per record kind, UTC timestamps in `Date.toISOString()` format and confidence from 0 to 1. Each provenance item has a `kind` of `file`, `symbol`, `issue`, `pr` or `agent` and a nonblank `ref`. Omit a truth's project for a bank-wide fact. Use a project filter for project-only recall.
+- Retry identical writes by ID. You can edit a current local episode under the same ID while keeping its agent, session, project, creation time and predecessor. To revise an episode that another bank already holds, record a new ID with `supersedesId` pointing to the current episode in that project. For a truth, one object is active per project, subject and predicate. Update its evidence or confidence under the same ID with a later `updatedAt`. Replace a conflicting fact with `recordTruth(newFact, { supersedesId: oldId })`, or withdraw it with `retractTruth(id, updatedAt)`. Each transition must be newer than its predecessor.
+- Both queries accept `project`, `tag`, `issueRef`, inclusive `since` and `minConfidence`, and `limit`. Matches are exact. Results rank by descending confidence, newest timestamp (episode creation or truth update), then ascending ID. Set `includeHistory: true` to see earlier revisions and withdrawals.
+
+### Snapshot format
+
+Pass the string from `exportJsonl()` to another bank's `shared.importJsonl(snapshot)`. The first line is `{"format":"veyyon.shared-memory","version":1,"episodes":1,"truths":1}` with the actual record counts. Each following line contains `{"kind":"episode","record":...}` or `{"kind":"truth","record":...}`. Export includes all history, sorted by kind then ID, with LF line endings. Share only banks whose contents the recipient may read.
+
+Imports accept either record order. Every link must have its target in the snapshot. Malformed input, conflicting identities and forks reject the entire batch. Importing the same snapshot again leaves the bank unchanged. Older versions of a truth cannot bring a retired fact back into recall.
+
 ## Configuration
 
 `Mnemopi` accepts LLM and embedding options directly. `MNEMOPI_*` environment variables remain fallbacks/defaults when the matching constructor option is omitted.
