@@ -2,6 +2,8 @@
  * The session picker and the moves it starts: resuming a session (a live background one or a saved
  * file), and deleting one, including the session on screen.
  */
+import * as path from "node:path";
+import { resolveSessionLeaseKey, withSessionLease } from "@veyyon/kernel/session/session-lease";
 import type { SessionInfo } from "@veyyon/kernel/session/session-listing";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { FileSessionStorage } from "@veyyon/kernel/session/session-storage";
@@ -61,20 +63,7 @@ export class SessionFlows {
 				},
 				{
 					running: runningConversations(BackgroundSessions.global(), USER_INTERRUPT_LABEL),
-					onDelete: async (session: SessionInfo) => {
-						if (!(await this.#detachActiveSessionBeforeDeletion(session.path))) {
-							return false;
-						}
-						const storage = new FileSessionStorage();
-						try {
-							await storage.deleteSessionWithArtifacts(session.path);
-							return true;
-						} catch (err) {
-							throw new Error(`Failed to delete session: ${errorMessage(err)}`, {
-								cause: err,
-							});
-						}
-					},
+					onDelete: async (session: SessionInfo) => await this.deleteSession(session.path),
 					historyMatcher,
 					loadAllSessions: () => SessionManager.listAll(),
 					getTerminalRows: () => this.#ctx.ui.terminal.rows,
@@ -94,9 +83,43 @@ export class SessionFlows {
 		setSessionTerminalTitle(sessionManager.getSessionName?.(), sessionManager.getCwd());
 	}
 
-	async #detachActiveSessionBeforeDeletion(sessionPath: string): Promise<boolean> {
+	/**
+	 * Delete a saved session and its artifacts directory while respecting the cross-host writer lease.
+	 * Detaches first if `sessionPath` is the session currently open on screen, releasing our own lease.
+	 */
+	async deleteSession(sessionPath: string): Promise<boolean> {
+		if (!(await this.#detachActiveSessionBeforeDeletion(sessionPath))) {
+			return false;
+		}
+		const storage = new FileSessionStorage();
+		try {
+			await withSessionLease(sessionPath, () => storage.deleteSessionWithArtifacts(sessionPath));
+			return true;
+		} catch (err) {
+			throw new Error(`Failed to delete session: ${errorMessage(err)}`, {
+				cause: err,
+			});
+		}
+	}
+
+	async #isCurrentSession(sessionPath: string): Promise<boolean> {
 		const currentSessionFile = this.#ctx.sessionManager.getSessionFile();
-		if (currentSessionFile !== sessionPath) {
+		if (!currentSessionFile) return false;
+		if (
+			normalizePathForComparison(path.resolve(currentSessionFile)) ===
+			normalizePathForComparison(path.resolve(sessionPath))
+		) {
+			return true;
+		}
+		const [currentKey, targetKey] = await Promise.all([
+			resolveSessionLeaseKey(currentSessionFile),
+			resolveSessionLeaseKey(sessionPath),
+		]);
+		return currentKey !== undefined && currentKey === targetKey;
+	}
+
+	async #detachActiveSessionBeforeDeletion(sessionPath: string): Promise<boolean> {
+		if (!(await this.#isCurrentSession(sessionPath))) {
 			return true;
 		}
 
@@ -190,8 +213,14 @@ export class SessionFlows {
 			return;
 		}
 
-		// Delete the session file and artifacts directory
-		await storage.deleteSessionWithArtifacts(sessionFile);
+		// Delete the session file and artifacts directory under the session writer lease
+		// (detaching the active session above released our own manager's lease first).
+		try {
+			await withSessionLease(sessionFile, () => storage.deleteSessionWithArtifacts(sessionFile));
+		} catch (err) {
+			this.#ctx.showError(`Failed to delete session: ${errorMessage(err)}`);
+			return;
+		}
 
 		// Show session selector
 		this.#ctx.showStatus("Session deleted");

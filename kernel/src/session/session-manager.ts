@@ -84,7 +84,6 @@ import {
 	resolveSessionLeaseKeySync,
 	type SessionLeaseHandle,
 	withSessionLease,
-	withSessionLeaseSync,
 } from "./session-lease";
 import {
 	findMostRecentSession,
@@ -447,6 +446,30 @@ interface SessionOpenOptions extends SessionManagerNoticeOptions {
 	requireNew?: boolean;
 }
 
+export interface SessionWriterLeaseTransaction {
+	/** Release outgoing leases that are no longer active after the switch succeeded. */
+	commit(): Promise<void>;
+	/** Release any leases acquired during the aborted switch that are no longer active. */
+	rollback(): Promise<void>;
+}
+
+interface WriterLeaseTransactionState {
+	stashedLeases: SessionLeaseHandle[];
+	finished: boolean;
+}
+
+interface TempMutationLeaseEntry {
+	readonly key: string;
+	readonly handle: SessionLeaseHandle;
+	depth: number;
+}
+
+interface PendingTempLeaseAcquisition {
+	readonly trackingKey: string;
+	readonly promise: Promise<TempMutationLeaseEntry>;
+	claimants: number;
+}
+
 export interface SessionManagerStateSnapshot {
 	cwd: string;
 	sessionDir: string;
@@ -457,6 +480,7 @@ export interface SessionManagerStateSnapshot {
 	titleUpdatedAt: string;
 	hasTitleSlot: boolean;
 	onDisk: boolean;
+	hadWriterLease?: boolean;
 	needsRewrite: boolean;
 	deferredLegacyRewrite?: boolean;
 	draftOnlySessionCleanupArmed: boolean;
@@ -596,7 +620,12 @@ export class SessionManager {
 	#writerLeaseEnabled = false;
 	#writerLease: SessionLeaseHandle | undefined;
 	#writerLeaseClosing: Promise<void> | undefined;
-	#tempMutationLeases = new Map<string, { handle: SessionLeaseHandle; depth: number }>();
+	#closed = false;
+	#pendingLeaseAcquires = new Map<string, Promise<void>>();
+	#writerLeaseTxStack: WriterLeaseTransactionState[] = [];
+	#tempMutationLeases = new Map<string, TempMutationLeaseEntry>();
+	#tempMutationAcquiring = new Map<string, PendingTempLeaseAcquisition>();
+	#tempMutationReleasing = new Map<string, Promise<void>>();
 	/** Serializes async disk work (flush/close/atomic rewrite). Appends are synchronous and bypass it. */
 	#diskTail: Promise<void> = Promise.resolve();
 	#diskFailure: Error | undefined;
@@ -763,6 +792,9 @@ export class SessionManager {
 		if (this.#readOnly) {
 			throw new Error("Cannot enable writer lease on a read-only SessionManager");
 		}
+		if (this.#closed) {
+			throw new Error("Cannot enable writer lease on a closed SessionManager");
+		}
 		this.#writerLeaseEnabled = true;
 	}
 
@@ -776,6 +808,9 @@ export class SessionManager {
 	}
 
 	async #acquireLeaseForFile(sessionFile: string): Promise<SessionLeaseHandle | undefined> {
+		if (this.#closed) {
+			throw new Error("Cannot acquire session lease on a closed SessionManager");
+		}
 		if (!this.#usesFileSessionLease()) return undefined;
 		if (this.#writerLease && !this.#writerLease.isReleased) {
 			const targetKey = await resolveSessionLeaseKey(sessionFile);
@@ -787,18 +822,46 @@ export class SessionManager {
 	}
 
 	async #ensurePersistentWriterLease(sessionFile: string): Promise<void> {
-		if (!this.#usesFileSessionLease() || !this.#writerLeaseEnabled) return;
-		if (this.#writerLease && !this.#writerLease.isReleased) {
-			const targetKey = await resolveSessionLeaseKey(sessionFile);
-			if (targetKey !== undefined && targetKey === this.#writerLease.key) return;
+		if (this.#closed) {
+			throw new Error("Cannot acquire session lease on a closed SessionManager");
 		}
-		const nextLease = await acquireSessionLease(sessionFile);
-		const previousLease = this.#writerLease;
-		this.#writerLease = nextLease;
-		if (previousLease && previousLease !== nextLease) await previousLease.release();
+		if (!this.#usesFileSessionLease() || !this.#writerLeaseEnabled) return;
+		const pendingKey = this.#tempLeaseLookupKey(sessionFile);
+		const inflight = this.#pendingLeaseAcquires.get(pendingKey);
+		if (inflight) {
+			await inflight;
+			return;
+		}
+		const acquirePromise = (async () => {
+			if (this.#writerLease && !this.#writerLease.isReleased) {
+				const targetKey = await resolveSessionLeaseKey(sessionFile);
+				if (targetKey !== undefined && targetKey === this.#writerLease.key) return;
+			}
+			const nextLease = await acquireSessionLease(sessionFile);
+			if (this.#closed) {
+				await nextLease.release();
+				throw new Error("Cannot acquire session lease on a closed SessionManager");
+			}
+			if (this.#sessionFile && this.#tempLeaseLookupKey(this.#sessionFile) !== pendingKey) {
+				await nextLease.release();
+				return;
+			}
+			const previousLease = this.#writerLease;
+			this.#writerLease = nextLease;
+			if (previousLease && previousLease !== nextLease) await previousLease.release();
+		})().finally(() => {
+			if (this.#pendingLeaseAcquires.get(pendingKey) === acquirePromise) {
+				this.#pendingLeaseAcquires.delete(pendingKey);
+			}
+		});
+		this.#pendingLeaseAcquires.set(pendingKey, acquirePromise);
+		await acquirePromise;
 	}
 
 	#ensurePersistentWriterLeaseSync(sessionFile: string): void {
+		if (this.#closed) {
+			throw new Error("Cannot acquire session lease on a closed SessionManager");
+		}
 		if (!this.#usesFileSessionLease() || !this.#writerLeaseEnabled) return;
 		if (this.#writerLease && !this.#writerLease.isReleased) {
 			const targetKey = resolveSessionLeaseKeySync(sessionFile);
@@ -810,47 +873,206 @@ export class SessionManager {
 		if (previousLease && previousLease !== nextLease) previousLease.releaseSync();
 	}
 
+	/**
+	 * Hold outgoing writer leases across a multi-step session switch until the
+	 * caller commits or rolls back. While active, switching from A to B keeps A's
+	 * lease held so another writer cannot claim A before rollback completes.
+	 */
+	beginWriterLeaseTransaction(): SessionWriterLeaseTransaction {
+		const tx: WriterLeaseTransactionState = { stashedLeases: [], finished: false };
+		this.#writerLeaseTxStack.push(tx);
+		const finish = async (): Promise<void> => {
+			if (tx.finished) return;
+			tx.finished = true;
+			const idx = this.#writerLeaseTxStack.lastIndexOf(tx);
+			if (idx >= 0) this.#writerLeaseTxStack.splice(idx, 1);
+			const toRelease = tx.stashedLeases.splice(0);
+			let firstError: unknown;
+			for (const lease of toRelease) {
+				if (lease === this.#writerLease || lease.isReleased) continue;
+				if (this.#writerLeaseTxStack.some(other => other.stashedLeases.includes(lease))) continue;
+				try {
+					await lease.release();
+				} catch (error) {
+					firstError ??= error;
+				}
+			}
+			if (firstError !== undefined) throw firstError;
+		};
+		return {
+			commit: finish,
+			rollback: finish,
+		};
+	}
+
+	async #releaseOrStashPreviousLease(previousLease: SessionLeaseHandle | undefined): Promise<void> {
+		if (!previousLease || previousLease === this.#writerLease || previousLease.isReleased) return;
+		const activeTx = this.#writerLeaseTxStack.at(-1);
+		if (activeTx) {
+			if (!activeTx.stashedLeases.includes(previousLease)) {
+				activeTx.stashedLeases.push(previousLease);
+			}
+			return;
+		}
+		await previousLease.release();
+	}
+
+	#findStashedTransactionLease(key: string): SessionLeaseHandle | undefined {
+		for (let i = this.#writerLeaseTxStack.length - 1; i >= 0; i--) {
+			const lease = this.#writerLeaseTxStack[i]!.stashedLeases.find(
+				candidate => !candidate.isReleased && candidate.key === key,
+			);
+			if (lease) return lease;
+		}
+		return undefined;
+	}
+
+	#takeStashedTransactionLease(lease: SessionLeaseHandle): void {
+		for (const tx of this.#writerLeaseTxStack) {
+			const idx = tx.stashedLeases.indexOf(lease);
+			if (idx >= 0) tx.stashedLeases.splice(idx, 1);
+		}
+	}
+
+	#tempLeaseLookupKey(sessionFile: string): string {
+		const resolved = path.resolve(sessionFile);
+		return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+	}
+
+	#hasInFlightTempLeaseTransition(sessionFile: string): boolean {
+		if (this.#writerLeaseEnabled || !this.#usesFileSessionLease()) return false;
+		const canonicalKey = resolveSessionLeaseKeySync(sessionFile);
+		if (
+			canonicalKey !== undefined &&
+			(this.#tempMutationAcquiring.has(canonicalKey) || this.#tempMutationReleasing.has(canonicalKey))
+		) {
+			return true;
+		}
+		const lookupKey = this.#tempLeaseLookupKey(sessionFile);
+		return this.#tempMutationAcquiring.has(lookupKey) || this.#tempMutationReleasing.has(lookupKey);
+	}
+
+	async #releaseTempMutationLease(entry: TempMutationLeaseEntry): Promise<void> {
+		entry.depth--;
+		if (entry.depth > 0) return;
+		if (this.#tempMutationLeases.get(entry.key) === entry) {
+			this.#tempMutationLeases.delete(entry.key);
+		}
+		const releasePromise = entry.handle.release().finally(() => {
+			if (this.#tempMutationReleasing.get(entry.key) === releasePromise) {
+				this.#tempMutationReleasing.delete(entry.key);
+			}
+		});
+		this.#tempMutationReleasing.set(entry.key, releasePromise);
+		await releasePromise;
+	}
+
+	#releaseTempMutationLeaseSync(entry: TempMutationLeaseEntry): void {
+		entry.depth--;
+		if (entry.depth > 0) return;
+		if (this.#tempMutationLeases.get(entry.key) === entry) {
+			this.#tempMutationLeases.delete(entry.key);
+		}
+		entry.handle.releaseSync();
+	}
+
 	async #withMutationLease<T>(sessionFile: string, fn: () => Promise<T>): Promise<T> {
+		if (this.#closed) {
+			throw new Error("Cannot acquire session lease on a closed SessionManager");
+		}
 		if (!this.#usesFileSessionLease()) return await fn();
 		if (this.#writerLeaseEnabled) {
 			await this.#ensurePersistentWriterLease(sessionFile);
 			return await fn();
 		}
-		const existingKey = await resolveSessionLeaseKey(sessionFile);
+		const syncKey = resolveSessionLeaseKeySync(sessionFile);
 		if (
-			existingKey !== undefined &&
+			syncKey !== undefined &&
 			this.#writerLease &&
 			!this.#writerLease.isReleased &&
-			this.#writerLease.key === existingKey
+			this.#writerLease.key === syncKey
 		) {
 			return await fn();
 		}
-		if (existingKey !== undefined) {
-			const activeTemp = this.#tempMutationLeases.get(existingKey);
+		if (syncKey !== undefined) {
+			const activeTemp = this.#tempMutationLeases.get(syncKey);
 			if (activeTemp && !activeTemp.handle.isReleased) {
 				activeTemp.depth++;
 				try {
 					return await fn();
 				} finally {
-					activeTemp.depth--;
+					await this.#releaseTempMutationLease(activeTemp);
 				}
 			}
 		}
-		return await withSessionLease(sessionFile, async lease => {
-			const entry = { handle: lease, depth: 1 };
-			this.#tempMutationLeases.set(lease.key, entry);
+		const trackingKey = syncKey ?? this.#tempLeaseLookupKey(sessionFile);
+		const existingPending = this.#tempMutationAcquiring.get(trackingKey);
+		if (existingPending) {
+			existingPending.claimants++;
+			const entry = await existingPending.promise;
 			try {
 				return await fn();
 			} finally {
-				entry.depth--;
-				if (this.#tempMutationLeases.get(lease.key) === entry) {
-					this.#tempMutationLeases.delete(lease.key);
-				}
+				await this.#releaseTempMutationLease(entry);
 			}
-		});
+		}
+
+		const { promise, resolve, reject } = Promise.withResolvers<TempMutationLeaseEntry>();
+		const newPending: PendingTempLeaseAcquisition = {
+			trackingKey,
+			claimants: 1,
+			promise,
+		};
+		this.#tempMutationAcquiring.set(trackingKey, newPending);
+		void (async () => {
+			try {
+				const releasing = this.#tempMutationReleasing.get(trackingKey);
+				if (releasing !== undefined) {
+					await releasing.catch(() => undefined);
+				}
+				const canonicalKey = syncKey ?? (await resolveSessionLeaseKey(sessionFile));
+				if (canonicalKey !== undefined) {
+					const existingAfterRelease = this.#tempMutationLeases.get(canonicalKey);
+					if (existingAfterRelease && !existingAfterRelease.handle.isReleased) {
+						existingAfterRelease.depth += newPending.claimants;
+						if (this.#tempMutationAcquiring.get(trackingKey) === newPending) {
+							this.#tempMutationAcquiring.delete(trackingKey);
+						}
+						resolve(existingAfterRelease);
+						return;
+					}
+				}
+				const lease = await acquireSessionLease(sessionFile);
+				const entry: TempMutationLeaseEntry = {
+					key: lease.key,
+					handle: lease,
+					depth: newPending.claimants,
+				};
+				this.#tempMutationLeases.set(lease.key, entry);
+				if (this.#tempMutationAcquiring.get(trackingKey) === newPending) {
+					this.#tempMutationAcquiring.delete(trackingKey);
+				}
+				resolve(entry);
+			} catch (error) {
+				if (this.#tempMutationAcquiring.get(trackingKey) === newPending) {
+					this.#tempMutationAcquiring.delete(trackingKey);
+				}
+				reject(error);
+			}
+		})();
+
+		const entry = await promise;
+		try {
+			return await fn();
+		} finally {
+			await this.#releaseTempMutationLease(entry);
+		}
 	}
 
 	#withMutationLeaseSync<T>(sessionFile: string, fn: () => T): T {
+		if (this.#closed) {
+			throw new Error("Cannot acquire session lease on a closed SessionManager");
+		}
 		if (!this.#usesFileSessionLease()) return fn();
 		if (this.#writerLeaseEnabled) {
 			this.#ensurePersistentWriterLeaseSync(sessionFile);
@@ -872,28 +1094,49 @@ export class SessionManager {
 				try {
 					return fn();
 				} finally {
-					activeTemp.depth--;
+					this.#releaseTempMutationLeaseSync(activeTemp);
 				}
 			}
 		}
-		return withSessionLeaseSync(sessionFile, lease => {
-			const entry = { handle: lease, depth: 1 };
-			this.#tempMutationLeases.set(lease.key, entry);
-			try {
-				return fn();
-			} finally {
-				entry.depth--;
-				if (this.#tempMutationLeases.get(lease.key) === entry) {
-					this.#tempMutationLeases.delete(lease.key);
-				}
-			}
-		});
+		const lease = acquireSessionLeaseSync(sessionFile);
+		const entry: TempMutationLeaseEntry = {
+			key: lease.key,
+			handle: lease,
+			depth: 1,
+		};
+		this.#tempMutationLeases.set(lease.key, entry);
+		try {
+			return fn();
+		} finally {
+			this.#releaseTempMutationLeaseSync(entry);
+		}
 	}
 
 	async #releaseWriterLease(): Promise<void> {
 		const lease = this.#writerLease;
 		this.#writerLease = undefined;
-		if (lease) await lease.release();
+		const stashed: SessionLeaseHandle[] = [];
+		for (const tx of this.#writerLeaseTxStack.splice(0)) {
+			tx.finished = true;
+			stashed.push(...tx.stashedLeases.splice(0));
+		}
+		let firstError: unknown;
+		if (lease) {
+			try {
+				await lease.release();
+			} catch (error) {
+				firstError ??= error;
+			}
+		}
+		for (const extra of stashed) {
+			if (extra === lease || extra.isReleased) continue;
+			try {
+				await extra.release();
+			} catch (error) {
+				firstError ??= error;
+			}
+		}
+		if (firstError !== undefined) throw firstError;
 	}
 
 	get #blobs(): BlobStore {
@@ -1784,6 +2027,10 @@ export class SessionManager {
 	 */
 	#rewriteSynchronously(deferOnContention = false): void {
 		if (!this.#persist || !this.#sessionFile || !this.#shouldHaveSessionFile()) return;
+		if (this.#closed) {
+			this.#noteDiskFailure(new Error("Cannot write to a closed SessionManager"));
+			return;
+		}
 		const sessionFile = this.#sessionFile;
 		const repairingFailedFork = this.#abortedForkLifecycleLinesByFile.has(sessionFile);
 		const runRewrite = (): void => {
@@ -1864,6 +2111,10 @@ export class SessionManager {
 				runRewrite();
 			}
 		};
+		if (deferOnContention && this.#hasInFlightTempLeaseTransition(sessionFile)) {
+			this.#publishInBackground();
+			return;
+		}
 		try {
 			this.#withMutationLeaseSync(sessionFile, executeRewrite);
 		} catch (err) {
@@ -1888,6 +2139,7 @@ export class SessionManager {
 		stagingSignal?: AbortSignal,
 		rollback?: () => void,
 	): Promise<void> {
+		if (this.#closed) throw new Error("Cannot mutate a closed SessionManager");
 		if (!this.#persist || !this.#sessionFile) return;
 		// Keep a cancellable edit local to its own pass. An abort while
 		// waiting for the lock must not invalidate the published prefix.
@@ -2164,6 +2416,10 @@ export class SessionManager {
 
 	#appendToSessionFile(entry: SessionEntry): void {
 		if (!this.#persist || !this.#sessionFile) return;
+		if (this.#closed) {
+			this.#noteDiskFailure(new Error("Cannot write to a closed SessionManager"));
+			return;
+		}
 		// A latched fault does not refuse this entry: it makes the entry the reason to
 		// try the file again, with a publish of the whole transcript rather than one line
 		// appended to a file that is missing everything since the fault.
@@ -2188,6 +2444,17 @@ export class SessionManager {
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = true;
 			this.#atomicRewriteDirty = true;
+			return;
+		}
+
+		// When this manager is mid-way through an async temporary lease acquire/release or
+		// persistent writer-lease acquire on this path, route this synchronous append onto
+		// the background atomic publish chain instead of racing our own in-flight lock transition.
+		if (
+			this.#hasInFlightTempLeaseTransition(this.#sessionFile) ||
+			this.#pendingLeaseAcquires.has(this.#tempLeaseLookupKey(this.#sessionFile))
+		) {
+			this.#publishInBackground();
 			return;
 		}
 
@@ -2469,6 +2736,7 @@ export class SessionManager {
 	}
 
 	async #persistTitleChangeEntry(entry: TitleChangeEntry, update: SessionTitleUpdate): Promise<void> {
+		if (this.#closed) throw new Error("Cannot mutate a closed SessionManager");
 		if (!this.#persist || !this.#sessionFile) return;
 		this.#retryPersistenceAfterFailure();
 
@@ -2521,7 +2789,9 @@ export class SessionManager {
 							await appended;
 						}
 						await this.#storage.updateSessionTitle(sessionFile, update);
-						if (this.#diskEpoch === epoch) this.#fileIsCurrent = true;
+						if (this.#diskEpoch === epoch && !this.#atomicRewriteDirty && !this.#rewriteRequired) {
+							this.#fileIsCurrent = true;
+						}
 					} catch {
 						this.#firstUpdatedEntry = 0;
 						if (!(await this.#runFencedAtomicRewrite(epoch))) return;
@@ -2847,6 +3117,7 @@ export class SessionManager {
 			hasTitleSlot: this.#hasTitleSlot,
 			sessionFile: this.#sessionFile,
 			onDisk: this.#fileIsCurrent,
+			hadWriterLease: this.hasWriterLease(),
 			needsRewrite: this.#rewriteRequired,
 			deferredLegacyRewrite: this.#deferredLegacyRewrite,
 			draftOnlySessionCleanupArmed: this.#draftOnlySessionCleanupArmed,
@@ -2890,79 +3161,121 @@ export class SessionManager {
 	}
 
 	restoreState(snapshot: SessionManagerStateSnapshot): void {
-		this.#closeWriterEventually();
-		this.#diskTail = Promise.resolve();
-		this.#clearDiskError();
-
-		// A snapshot is plain data a caller can build; the `#cwd` setter resolves it like every other
-		// write to the field.
-		this.#cwd = snapshot.cwd;
-		this.#sessionDir = snapshot.sessionDir;
-		this.#sessionFile = snapshot.sessionFile;
-		this.#fileIsCurrent = snapshot.onDisk;
-		this.#rewriteRequired = snapshot.needsRewrite;
-		this.#deferredLegacyRewrite = snapshot.deferredLegacyRewrite ?? false;
-		this.#forceFileCreation = snapshot.onDisk;
-		this.#draftOnlySessionCleanupArmed = snapshot.draftOnlySessionCleanupArmed;
-		this.#applyEntries(snapshot.header, snapshot.entries.slice());
-		this.#receiptLines = snapshot.receiptLines.slice();
-		this.#invalidReceiptEncoding = snapshot.invalidReceiptEncoding;
-		this.#grants = snapshot.grants.slice();
-		this.#grantsAmbiguous = snapshot.grantsAmbiguous;
-		if (snapshot.publishedFileState !== undefined) {
-			this.#publishedFileState = snapshot.publishedFileState
-				? {
-						...snapshot.publishedFileState,
-						ownedIds: snapshot.publishedFileState.ownedIds
-							? new Set(snapshot.publishedFileState.ownedIds)
-							: undefined,
-					}
-				: null;
-		}
-		if (snapshot.expectedDiskSize !== undefined) {
-			this.#expectedDiskSize = snapshot.expectedDiskSize;
-		} else if (snapshot.publishedFileState) {
-			this.#expectedDiskSize = snapshot.publishedFileState.size;
-		}
-		this.#nextSequence = snapshot.nextSequence;
-		this.#lifecycleStarted = snapshot.lifecycleStarted;
-		this.#lifecycleEnded = snapshot.lifecycleEnded;
-		this.#sessionName = snapshot.sessionName;
-		this.#titleSource = snapshot.titleSource;
-		this.#titleUpdatedAt = snapshot.titleUpdatedAt;
-		this.#hasTitleSlot = snapshot.hasTitleSlot;
-		this.#artifactManager = null;
-		this.#artifactManagerSessionFile = null;
-		this.#adoptedArtifactManager = null;
-
+		if (this.#closed) throw new Error("Cannot mutate a closed SessionManager");
+		const currentLease = this.#writerLease && !this.#writerLease.isReleased ? this.#writerLease : undefined;
 		const snapshotKey = snapshot.sessionFile ? resolveSessionLeaseKeySync(snapshot.sessionFile) : undefined;
-		let releasedDifferentLease = false;
-		if (this.#writerLease && !this.#writerLease.isReleased && snapshotKey !== this.#writerLease.key) {
-			this.#writerLease.releaseSync();
-			this.#writerLease = undefined;
-			releasedDifferentLease = true;
-		}
-		if (
+		const keepsCurrentLease =
+			currentLease !== undefined && snapshotKey !== undefined && snapshotKey === currentLease.key;
+		const stashedLease =
+			!keepsCurrentLease && snapshotKey !== undefined ? this.#findStashedTransactionLease(snapshotKey) : undefined;
+		const replacingDifferentLease = currentLease !== undefined && !keepsCurrentLease;
+		const snapshotNeedsLease =
+			snapshot.hadWriterLease === true ||
+			snapshot.onDisk ||
+			(snapshot.hadWriterLease === undefined && replacingDifferentLease);
+		const needsFreshLease =
+			!keepsCurrentLease &&
+			stashedLease === undefined &&
 			this.#writerLeaseEnabled &&
 			this.#usesFileSessionLease() &&
-			snapshot.sessionFile &&
-			(!this.#writerLease || this.#writerLease.isReleased) &&
-			(releasedDifferentLease || snapshot.onDisk)
-		) {
-			this.#writerLease = acquireSessionLeaseSync(snapshot.sessionFile);
+			snapshot.sessionFile !== undefined &&
+			snapshotNeedsLease;
+
+		// Acquire the target snapshot's lease BEFORE mutating any manager state or
+		// releasing the current lease so a contention error leaves the manager intact.
+		const freshLease =
+			needsFreshLease && snapshot.sessionFile ? acquireSessionLeaseSync(snapshot.sessionFile) : undefined;
+
+		try {
+			this.#closeWriterEventually();
+			this.#diskTail = Promise.resolve();
+			this.#clearDiskError();
+
+			// A snapshot is plain data a caller can build; the `#cwd` setter resolves it like every other
+			// write to the field.
+			this.#cwd = snapshot.cwd;
+			this.#sessionDir = snapshot.sessionDir;
+			this.#sessionFile = snapshot.sessionFile;
+			this.#fileIsCurrent = snapshot.onDisk;
+			this.#rewriteRequired = snapshot.needsRewrite;
+			this.#deferredLegacyRewrite = snapshot.deferredLegacyRewrite ?? false;
+			this.#forceFileCreation = snapshot.onDisk;
+			this.#draftOnlySessionCleanupArmed = snapshot.draftOnlySessionCleanupArmed;
+			this.#applyEntries(snapshot.header, snapshot.entries.slice());
+			this.#receiptLines = snapshot.receiptLines.slice();
+			this.#invalidReceiptEncoding = snapshot.invalidReceiptEncoding;
+			this.#grants = snapshot.grants.slice();
+			this.#grantsAmbiguous = snapshot.grantsAmbiguous;
+			if (snapshot.publishedFileState !== undefined) {
+				this.#publishedFileState = snapshot.publishedFileState
+					? {
+							...snapshot.publishedFileState,
+							ownedIds: snapshot.publishedFileState.ownedIds
+								? new Set(snapshot.publishedFileState.ownedIds)
+								: undefined,
+						}
+					: null;
+			}
+			if (snapshot.expectedDiskSize !== undefined) {
+				this.#expectedDiskSize = snapshot.expectedDiskSize;
+			} else if (snapshot.publishedFileState) {
+				this.#expectedDiskSize = snapshot.publishedFileState.size;
+			}
+			this.#nextSequence = snapshot.nextSequence;
+			this.#lifecycleStarted = snapshot.lifecycleStarted;
+			this.#lifecycleEnded = snapshot.lifecycleEnded;
+			this.#sessionName = snapshot.sessionName;
+			this.#titleSource = snapshot.titleSource;
+			this.#titleUpdatedAt = snapshot.titleUpdatedAt;
+			this.#hasTitleSlot = snapshot.hasTitleSlot;
+			this.#artifactManager = null;
+			this.#artifactManagerSessionFile = null;
+			this.#adoptedArtifactManager = null;
+		} catch (error) {
+			freshLease?.releaseSync();
+			throw error;
 		}
+
+		if (stashedLease !== undefined) {
+			this.#takeStashedTransactionLease(stashedLease);
+		}
+		const nextLease = keepsCurrentLease ? currentLease : (stashedLease ?? freshLease);
+		if (currentLease !== undefined && currentLease !== nextLease) {
+			const activeTx = this.#writerLeaseTxStack.at(-1);
+			if (activeTx) {
+				if (!activeTx.stashedLeases.includes(currentLease)) {
+					activeTx.stashedLeases.push(currentLease);
+				}
+			} else {
+				currentLease.releaseSync();
+			}
+		}
+		this.#writerLease = nextLease;
 
 		if (this.#sessionFile) this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
 	}
 
 	/** Switch to a different session file (resume / branch). */
-	async setSessionFile(sessionFile: string): Promise<void> {
+	async setSessionFile(sessionFile: string, options?: { preAcquiredLease?: SessionLeaseHandle }): Promise<void> {
+		if (this.#closed) throw new Error("Cannot mutate a closed SessionManager");
 		const resolvedSessionFile = path.resolve(sessionFile);
-		const acquiredLease =
-			this.#writerLeaseEnabled && this.#usesFileSessionLease()
-				? await this.#acquireLeaseForFile(resolvedSessionFile)
-				: undefined;
-		const ownsNewLease = acquiredLease !== undefined && acquiredLease !== this.#writerLease;
+		let acquiredLease: SessionLeaseHandle | undefined;
+		if (this.#writerLeaseEnabled && this.#usesFileSessionLease()) {
+			const preAcquired = options?.preAcquiredLease;
+			if (preAcquired && !preAcquired.isReleased) {
+				const targetKey = await resolveSessionLeaseKey(resolvedSessionFile);
+				if (targetKey === undefined || targetKey !== preAcquired.key) {
+					throw new Error("Pre-acquired session lease does not match target session file");
+				}
+				acquiredLease = preAcquired;
+			} else {
+				acquiredLease = await this.#acquireLeaseForFile(resolvedSessionFile);
+			}
+		}
+		const ownsNewLease =
+			acquiredLease !== undefined &&
+			acquiredLease !== this.#writerLease &&
+			acquiredLease !== options?.preAcquiredLease;
 		try {
 			await assertNotTerminalOwned(resolvedSessionFile);
 			const loaded = await loadSessionFile(resolvedSessionFile, this.#storage, {
@@ -2977,12 +3290,12 @@ export class SessionManager {
 				!this.#shouldHaveSessionFile() &&
 				this.#storage.existsStateSync(resolvedSessionFile) === "absent"
 			) {
-				if (ownsNewLease) await acquiredLease.release();
+				if (ownsNewLease && acquiredLease) await acquiredLease.release();
 				return;
 			}
 			await this.#switchToLoadedFile(resolvedSessionFile, loaded, acquiredLease);
 		} catch (error) {
-			if (ownsNewLease && acquiredLease !== this.#writerLease) {
+			if (ownsNewLease && acquiredLease && acquiredLease !== this.#writerLease) {
 				await acquiredLease.release();
 			}
 			throw error;
@@ -3090,7 +3403,7 @@ export class SessionManager {
 			}
 			this.#fileIsCurrent = true;
 			this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
-			if (previousLease && previousLease !== this.#writerLease) await previousLease.release();
+			await this.#releaseOrStashPreviousLease(previousLease);
 			return;
 		}
 
@@ -3125,7 +3438,7 @@ export class SessionManager {
 		if (layout && this.#hasTitleSlot && !this.#rewriteRequired) this.#adoptLoadedLayout(layout);
 		if (!readOnly) this.#startLifecycle("resumed");
 		this.#coolUnreachablePayloads();
-		if (previousLease && previousLease !== this.#writerLease) await previousLease.release();
+		await this.#releaseOrStashPreviousLease(previousLease);
 	}
 
 	/**
@@ -3151,11 +3464,22 @@ export class SessionManager {
 
 	/** Start a new session. Drains and closes any existing writer first. */
 	async newSession(options?: NewSessionOptions): Promise<string | undefined> {
+		if (this.#closed) throw new Error("Cannot mutate a closed SessionManager");
 		this.#endLifecycle("new_session");
 		await this.#drainAndCloseWriter();
-		await this.#releaseWriterLease();
-		const sessionFile = this.#resetToNewSession(options);
-		this.#startLifecycle("created");
+		const previousLease = this.#writerLease;
+		this.#writerLease = undefined;
+		let sessionFile: string | undefined;
+		try {
+			sessionFile = this.#resetToNewSession(options);
+			this.#startLifecycle("created");
+		} finally {
+			try {
+				if (previousLease) await previousLease.release();
+			} finally {
+				await this.#releaseWriterLease();
+			}
+		}
 		return sessionFile;
 	}
 
@@ -3163,6 +3487,9 @@ export class SessionManager {
 	async dropSession(sessionPath: string): Promise<void> {
 		if (this.#readOnly) {
 			throw new Error("Cannot drop a session from a read-only SessionManager");
+		}
+		if (this.#closed) {
+			throw new Error("Cannot drop a session from a closed SessionManager");
 		}
 		const isCurrentFile =
 			this.#sessionFile !== undefined && path.resolve(sessionPath) === path.resolve(this.#sessionFile);
@@ -3771,6 +4098,7 @@ export class SessionManager {
 	 * @returns the old and new session file paths, or undefined when not persisting.
 	 */
 	async fork(): Promise<{ oldSessionFile: string; newSessionFile: string } | undefined> {
+		if (this.#closed) throw new Error("Cannot mutate a closed SessionManager");
 		if (!this.#persist || !this.#sessionFile) return undefined;
 
 		const oldSessionFile = this.#sessionFile;
@@ -3879,7 +4207,6 @@ export class SessionManager {
 		this.#nextSequence = nextSessionSequence(this.#entries);
 		this.#lifecycleStarted = false;
 		this.#lifecycleEnded = false;
-		this.#startLifecycle("created");
 		this.#artifactManager = null;
 		this.#artifactManagerSessionFile = null;
 		// Same-sidecar adoption was scoped to the original session. Later
@@ -3895,6 +4222,7 @@ export class SessionManager {
 		this.#breadcrumbFresh = true;
 		if (nextLease !== undefined) this.#writerLease = nextLease;
 		try {
+			this.#startLifecycle("created");
 			await this.#rewriteAtomically();
 		} catch (error) {
 			if (nextLease !== undefined) {
@@ -3919,6 +4247,7 @@ export class SessionManager {
 	 * artifacts on disk, update internal references, and rewrite the header cwd.
 	 */
 	async moveTo(newCwd: string, targetSessionDir?: string): Promise<void> {
+		if (this.#closed) throw new Error("Cannot mutate a closed SessionManager");
 		// Same single-authority rule as setCwd: a relative target resolves against
 		// the session cwd, not `process.cwd()`. (targetSessionDir is a storage path,
 		// independent of the session cwd, so it keeps the plain process-relative
@@ -4121,6 +4450,7 @@ export class SessionManager {
 	 * session/new must create a discoverable file immediately).
 	 */
 	async ensureOnDisk(): Promise<void> {
+		if (this.#closed) throw new Error("Cannot mutate a closed SessionManager");
 		if (!this.#persist || !this.#sessionFile) return;
 		if (this.#writerLeaseEnabled && this.#usesFileSessionLease()) {
 			await this.#ensurePersistentWriterLease(this.#sessionFile);
@@ -4134,6 +4464,10 @@ export class SessionManager {
 	/** Flush pending writes. Call before switching sessions or on shutdown. */
 	async flush(): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
+		if (this.#closed) {
+			if (this.#diskFailure) throw this.#diskFailure;
+			return;
+		}
 		// A flush is a request to make the file match memory, so a latched fault takes
 		// its attempt here instead of being rethrown at a caller who asked for the
 		// opposite of a refusal.
@@ -4167,6 +4501,7 @@ export class SessionManager {
 
 	/** Flush session writes and fsync the current journal before acknowledging durable receipts. */
 	async sync(): Promise<void> {
+		if (this.#closed) throw new Error("Cannot sync a closed SessionManager");
 		if (!this.#persist || !this.#sessionFile) throw new Error("Cannot make a non-persistent session durable");
 		await this.flush();
 		await this.#scheduleDiskWork(async () => {
@@ -4183,6 +4518,10 @@ export class SessionManager {
 	 */
 	flushSync(): void {
 		if (!this.#persist || !this.#sessionFile) return;
+		if (this.#closed) {
+			if (this.#diskFailure) throw this.#diskFailure;
+			return;
+		}
 		// The exit path, and the last chance the transcript gets. A latched fault takes
 		// its attempt here because there is no later publish to carry the entries: the
 		// divergent-file branch below writes the whole transcript, and the throw at the
@@ -4451,19 +4790,21 @@ export class SessionManager {
 		// about the turns that window appended to it. Dropping the session then
 		// deletes a real conversation, from a process that never held it and cannot
 		// report the loss.
-		if (!(await this.#canDropDraftJournal(sessionFile))) {
-			await this.#clearDraftOnlySessionMarker();
-			this.#draftOnlySessionCleanupArmed = false;
-			return;
-		}
 		try {
-			await this.#storage.deleteSessionWithArtifacts(sessionFile);
-			this.#fileIsCurrent = false;
-			this.#forceFileCreation = false;
-			this.#hasTitleSlot = false;
-			this.#draftOnlySessionCleanupArmed = false;
-			this.#publishedFileState = null;
-			this.#expectedDiskSize = null;
+			await this.#withMutationLease(sessionFile, async () => {
+				if (!(await this.#canDropDraftJournal(sessionFile))) {
+					await this.#clearDraftOnlySessionMarker();
+					this.#draftOnlySessionCleanupArmed = false;
+					return;
+				}
+				await this.#storage.deleteSessionWithArtifacts(sessionFile);
+				this.#fileIsCurrent = false;
+				this.#forceFileCreation = false;
+				this.#hasTitleSlot = false;
+				this.#draftOnlySessionCleanupArmed = false;
+				this.#publishedFileState = null;
+				this.#expectedDiskSize = null;
+			});
 		} catch (err) {
 			if (!isEnoent(err)) {
 				logger.warn("Failed to drop empty session on close", { sessionFile, error: String(err) });
@@ -4477,6 +4818,7 @@ export class SessionManager {
 		if (owner) {
 			if (!owner.closing) {
 				owner.closing = this.#close().finally(async () => {
+					this.#closed = true;
 					try {
 						await this.#releaseWriterLease();
 					} finally {
@@ -4486,9 +4828,10 @@ export class SessionManager {
 			}
 			return owner.closing;
 		}
-		if (!this.#writerLease) return this.#close();
+		if (this.#closed) return Promise.resolve();
 		if (!this.#writerLeaseClosing) {
 			this.#writerLeaseClosing = this.#close().finally(async () => {
+				this.#closed = true;
 				try {
 					await this.#releaseWriterLease();
 				} finally {
@@ -4506,6 +4849,12 @@ export class SessionManager {
 	 */
 	async closeAndTransferWriterLeaseTo(target: SessionManager): Promise<void> {
 		if (target === this) return;
+		if (this.#closed) {
+			throw new Error("Cannot transfer writer lease from a closed SessionManager");
+		}
+		if (target.#closed) {
+			throw new Error("Cannot transfer writer lease to a closed SessionManager");
+		}
 		if (this.#exclusiveOwner) {
 			throw new Error("Cannot transfer writer lease from an exclusively owned SessionManager");
 		}
@@ -4519,9 +4868,11 @@ export class SessionManager {
 		try {
 			await this.#close();
 		} catch (error) {
+			this.#closed = true;
 			await this.#releaseWriterLease();
 			throw error;
 		}
+		this.#closed = true;
 		if (lease && !lease.isReleased && this.#writerLease === lease) {
 			this.#writerLease = undefined;
 			target.#writerLeaseEnabled = true;
@@ -4877,6 +5228,7 @@ export class SessionManager {
 	 *   Auto titles are ignored once the user has set a name.
 	 */
 	async setSessionName(name: string, source: SessionTitleSource = "auto", trigger?: string): Promise<boolean> {
+		if (this.#closed) throw new Error("Cannot mutate a closed SessionManager");
 		if (this.#titleSource === "user" && source === "auto") return false;
 
 		const title = cleanTitle(name);
@@ -5511,6 +5863,7 @@ export class SessionManager {
 	 * Returns the new file path, or undefined when not persisting.
 	 */
 	createBranchedSession(leafId: string): string | undefined {
+		if (this.#closed) throw new Error("Cannot mutate a closed SessionManager");
 		const sourceSessionFile = this.#sessionFile;
 		if (!this.#index.has(leafId)) throw new Error(`Entry ${leafId} not found`);
 		const branchPath = this.getBranch(leafId);

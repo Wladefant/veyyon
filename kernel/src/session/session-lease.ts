@@ -200,22 +200,23 @@ class DeferredAsyncRelease {
 			this.#releasePromise = Promise.resolve();
 			return this.#releasePromise;
 		}
-		const releasePromise = fileLock
-			.release()
-			.catch((error: unknown) => {
-				logger.debug("session-lease: async release from sync path failed", {
-					sessionFile: this.#canonicalPath,
-					error: errorMessage(error),
-				});
-			})
-			.finally(() => {
-				if (inProcessReleasing.get(this.#key) === releasePromise) {
-					inProcessReleasing.delete(this.#key);
-				}
-			});
+		const releasePromise = fileLock.release().finally(() => {
+			if (inProcessReleasing.get(this.#key) === releasePromise) {
+				inProcessReleasing.delete(this.#key);
+			}
+		});
 		this.#releasePromise = releasePromise;
 		inProcessReleasing.set(this.#key, releasePromise);
 		return releasePromise;
+	}
+
+	startDetached(): void {
+		void this.start().catch((error: unknown) => {
+			logger.debug("session-lease: async release from sync path failed", {
+				sessionFile: this.#canonicalPath,
+				error: errorMessage(error),
+			});
+		});
 	}
 }
 
@@ -240,18 +241,20 @@ class AsyncSessionLeaseHandle implements SessionLeaseHandle {
 	}
 
 	release(): Promise<void> {
+		if (this.#releasePromise !== undefined) return this.#releasePromise;
 		if (this.#deferredRelease !== undefined) {
-			return this.#deferredRelease.start();
+			this.#releasePromise = this.#deferredRelease.start();
+			return this.#releasePromise;
 		}
-		if (!this.#releasePromise) {
-			this.#released = true;
-			const releasePromise = this.#fileLock.release().finally(() => {
-				if (inProcessLeases.get(this.key) === this) inProcessLeases.delete(this.key);
-				if (inProcessReleasing.get(this.key) === releasePromise) inProcessReleasing.delete(this.key);
-			});
-			this.#releasePromise = releasePromise;
-			inProcessReleasing.set(this.key, releasePromise);
-		}
+		this.#released = true;
+		if (inProcessLeases.get(this.key) === this) inProcessLeases.delete(this.key);
+		const deferred = new DeferredAsyncRelease(this.key, this.canonicalPath, this.#fileLock);
+		this.#deferredRelease = deferred;
+		inProcessDeferredReleases.set(this.key, deferred);
+		// Defer the on-disk unlock by one microtask so a same-tick sync handoff
+		// (`acquireSessionLeaseSync`) can reclaim the live lock handle, while async
+		// handoffs (`acquireSessionLease`) start and await the unlock immediately.
+		this.#releasePromise = Promise.resolve().then(() => deferred.start());
 		return this.#releasePromise;
 	}
 
@@ -263,7 +266,7 @@ class AsyncSessionLeaseHandle implements SessionLeaseHandle {
 		this.#deferredRelease = deferred;
 		inProcessDeferredReleases.set(this.key, deferred);
 		queueMicrotask(() => {
-			void deferred.start();
+			deferred.startDetached();
 		});
 	}
 }
@@ -337,11 +340,12 @@ export async function acquireSessionLease(sessionFile: string): Promise<SessionL
 	try {
 		const deferred = inProcessDeferredReleases.get(key);
 		if (deferred !== undefined) {
-			await deferred.start();
-		}
-		const releasing = inProcessReleasing.get(key);
-		if (releasing !== undefined) {
-			await releasing.catch(() => undefined);
+			await deferred.start().catch(() => undefined);
+		} else {
+			const releasing = inProcessReleasing.get(key);
+			if (releasing !== undefined) {
+				await releasing.catch(() => undefined);
+			}
 		}
 		const fileLock = await acquireFileLock(sessionLeaseLockTarget(canonical), LEASE_LOCK_OPTIONS);
 		const handle = new AsyncSessionLeaseHandle(sessionFile, canonical, key, fileLock);
@@ -365,7 +369,7 @@ export function acquireSessionLeaseSync(sessionFile: string): SessionLeaseHandle
 		throw new Error(`Cannot resolve session lease path for ${escapeTerminalText(sessionFile)}`);
 	}
 	const key = leaseKey(canonical);
-	if (inProcessPending.has(key) || inProcessLeases.has(key)) {
+	if (inProcessPending.has(key) || inProcessLeases.has(key) || inProcessReleasing.has(key)) {
 		throw leaseBusyError(canonical, process.pid);
 	}
 	inProcessPending.add(key);

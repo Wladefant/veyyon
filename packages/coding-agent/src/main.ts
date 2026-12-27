@@ -15,6 +15,7 @@ import type { Model } from "@veyyon/ai";
 import type { AuthStorage } from "@veyyon/ai/auth-storage";
 import { describePendingToolCalls } from "@veyyon/kernel/session/exit-diagnostics";
 import { formatNotice, OperatorNotices, stderrNoticeSink } from "@veyyon/kernel/session/operator-notices";
+import { SessionLeaseError } from "@veyyon/kernel/session/session-lease";
 import {
 	foreignSessionFileProfile,
 	listSessionsReadOnly,
@@ -1028,7 +1029,22 @@ async function autoResumeSession(
 		// Default case (new session) returns undefined, SDK will create one
 		return undefined;
 	}
-	const manager = await SessionManager.continueRecent(cwd, parsed.sessionDir, undefined, { writerLease: true });
+	let manager: SessionManager;
+	try {
+		manager = await SessionManager.continueRecent(cwd, parsed.sessionDir, undefined, { writerLease: true });
+	} catch (error) {
+		if (error instanceof SessionLeaseError) {
+			// Implicit auto-resume must not crash a second terminal opened in the same
+			// project while another host holds the recent session's lease; start a fresh
+			// session instead. Explicit `--continue` / `--resume` still fail loudly.
+			logger.debug("Skipping auto-resume because the most recent session is held by another active writer", {
+				sessionFile: error.sessionFile,
+				ownerPid: error.ownerPid,
+			});
+			return undefined;
+		}
+		throw error;
+	}
 	if (manager.getEntries().length > 0) {
 		parsed.continue = true;
 	}

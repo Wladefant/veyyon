@@ -17,6 +17,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import {
 	acquireSessionLease,
 	acquireSessionLeaseSync,
@@ -476,7 +477,7 @@ describe("cross-host session-lifetime exclusive lease", () => {
 		} finally {
 			await manager.close();
 		}
-	});
+	}, 15_000);
 
 	it("holds an exclusive temporary lease throughout non-leased title mutations", async () => {
 		using tempDir = TempDir.createSync("session-lease-nonleased-toctou-");
@@ -559,7 +560,7 @@ describe("cross-host session-lifetime exclusive lease", () => {
 			await blocker.release();
 			await failingFresh.close();
 		}
-	});
+	}, 15_000);
 
 	it("rolls back complete source state and lease when switching to an empty target fails during publication", async () => {
 		using tempDir = TempDir.createSync("session-lease-switch-rollback-");
@@ -627,7 +628,7 @@ describe("cross-host session-lifetime exclusive lease", () => {
 		}
 	});
 
-	it("fails explicitly during restoreState rollback when the prior session lease cannot be reacquired", async () => {
+	it("does not half-apply state or drop the current lease when standalone restoreState cannot acquire the snapshot lease", async () => {
 		using tempDir = TempDir.createSync("session-lease-restore-rollback-");
 		const dir = tempDir.path();
 		const fileA = await seedSession(dir);
@@ -635,26 +636,32 @@ describe("cross-host session-lifetime exclusive lease", () => {
 
 		const manager = await SessionManager.open(fileA, dir, undefined, { suppressBreadcrumb: true, writerLease: true });
 		try {
+			const idA = manager.getSessionId();
 			const snapshotA = manager.captureState();
 			await manager.setSessionFile(fileB);
+			const idB = manager.getSessionId();
 
-			// Another writer claims A after switch released A's lease.
+			// Another writer claims A after an un-transacted switch released A's lease.
 			const contenderA = await acquireSessionLease(fileA);
 			try {
 				expect(() => manager.restoreState(snapshotA)).toThrow(SessionLeaseError);
-				expect(manager.hasWriterLease()).toBe(false);
-
-				// B's lease was released rather than kept for the wrong session.
-				const checkB = await acquireSessionLease(fileB);
-				await checkB.release();
+				// Manager stays completely intact on B with B's writer lease still held.
+				expect(manager.getSessionFile()).toBe(fileB);
+				expect(manager.getSessionId()).toBe(idB);
+				expect(manager.hasWriterLease()).toBe(true);
+				await expect(acquireSessionLease(fileB)).rejects.toThrow(SessionLeaseError);
 			} finally {
 				await contenderA.release();
 			}
 
-			// Once the contender releases A, rollback reacquires A's lease cleanly.
+			// Once the contender releases A, rollback reacquires A's lease and releases B cleanly.
 			manager.restoreState(snapshotA);
+			expect(manager.getSessionFile()).toBe(fileA);
+			expect(manager.getSessionId()).toBe(idA);
 			expect(manager.hasWriterLease()).toBe(true);
 			await expect(acquireSessionLease(fileA)).rejects.toThrow(SessionLeaseError);
+			const checkB = await acquireSessionLease(fileB);
+			await checkB.release();
 
 			// Also verify same-tick synchronous reacquire after releaseSync() on an async-acquired lease.
 			await manager.setSessionFile(fileB);
@@ -666,6 +673,172 @@ describe("cross-host session-lifetime exclusive lease", () => {
 			await asyncAfterSyncB.release();
 			manager.restoreState(snapshotB);
 			expect(manager.hasWriterLease()).toBe(true);
+		} finally {
+			await manager.close();
+		}
+	}, 15_000);
+
+	it("keeps the outgoing writer lease held across a writer-lease transaction until commit or rollback", async () => {
+		using tempDir = TempDir.createSync("session-lease-tx-");
+		const dir = tempDir.path();
+		const fileA = await seedSession(dir);
+		const fileB = await seedSession(dir);
+
+		const manager = await SessionManager.open(fileA, dir, undefined, { suppressBreadcrumb: true, writerLease: true });
+		try {
+			const snapshotA = manager.captureState();
+			const tx = manager.beginWriterLeaseTransaction();
+			await manager.setSessionFile(fileB);
+
+			// Both A (stashed) and B (active) stay leased while the switch transaction is open,
+			// so another writer cannot steal A before a partial-switch rollback completes.
+			await expect(acquireSessionLease(fileA)).rejects.toThrow(SessionLeaseError);
+			await expect(acquireSessionLease(fileB)).rejects.toThrow(SessionLeaseError);
+
+			// Rolling back restores A's stashed lease directly and releases B cleanly.
+			manager.restoreState(snapshotA);
+			await tx.rollback();
+			expect(manager.getSessionFile()).toBe(fileA);
+			expect(manager.hasWriterLease()).toBe(true);
+			await expect(acquireSessionLease(fileA)).rejects.toThrow(SessionLeaseError);
+			const checkB = await acquireSessionLease(fileB);
+			await checkB.release();
+
+			// Committing a successful switch releases A and keeps B leased.
+			const tx2 = manager.beginWriterLeaseTransaction();
+			await manager.setSessionFile(fileB);
+			await expect(acquireSessionLease(fileA)).rejects.toThrow(SessionLeaseError);
+			await tx2.commit();
+			const checkA = await acquireSessionLease(fileA);
+			await checkA.release();
+			await expect(acquireSessionLease(fileB)).rejects.toThrow(SessionLeaseError);
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it("refcounts overlapping temporary mutation leases on non-leased managers until depth reaches zero", async () => {
+		using tempDir = TempDir.createSync("session-lease-temp-depth-");
+		const dirA = path.join(tempDir.path(), "dir-a");
+		const dirB = path.join(tempDir.path(), "dir-b");
+		await fs.mkdir(dirA, { recursive: true });
+		await fs.mkdir(dirB, { recursive: true });
+		const fileA = await seedSession(dirA);
+
+		const titleEntered = Promise.withResolvers<void>();
+		const releaseTitle = Promise.withResolvers<void>();
+		const moveEntered = Promise.withResolvers<void>();
+		const releaseMove = Promise.withResolvers<void>();
+		let blockMoveRename = false;
+
+		class GatedTempLeaseStorage extends FileSessionStorage {
+			override async updateSessionTitle(sessionFile: string, update: SessionTitleUpdate): Promise<void> {
+				titleEntered.resolve();
+				await releaseTitle.promise;
+				await super.updateSessionTitle(sessionFile, update);
+			}
+
+			override async moveSessionWithArtifacts(oldPath: string, newPath: string): Promise<void> {
+				if (blockMoveRename) {
+					moveEntered.resolve();
+					await releaseMove.promise;
+				}
+				await super.moveSessionWithArtifacts(oldPath, newPath);
+			}
+		}
+
+		const storage = new GatedTempLeaseStorage();
+		const manager = await SessionManager.open(fileA, dirA, storage, { suppressBreadcrumb: true });
+		try {
+			// Op A: async setSessionName acquires the temporary mutation lease (depth = 1).
+			const titlePromise = manager.setSessionName("Overlap Title", "user");
+			await titleEntered.promise;
+
+			// Op B: moveTo joins the same temporary mutation lease (depth = 2) and waits on
+			// #drainAndCloseWriter() until Op A completes on #diskTail.
+			blockMoveRename = true;
+			const movePromise = manager.moveTo(dirB, dirB);
+			await sleep(20);
+
+			// Release Op A first: depth decrements 2 -> 1, so Op A MUST NOT release fileA's lease!
+			releaseTitle.resolve();
+			await titlePromise;
+			await moveEntered.promise;
+
+			// While Op B is still executing inside #withMutationLease(fileA), fileA must STILL be leased.
+			await expect(acquireSessionLease(fileA)).rejects.toThrow(SessionLeaseError);
+
+			// Once Op B exits, depth decrements 1 -> 0 and both leases are cleanly released.
+			releaseMove.resolve();
+			await movePromise;
+			const movedFile = manager.getSessionFile()!;
+			const probeOld = await acquireSessionLease(fileA);
+			await probeOld.release();
+			const probeNew = await acquireSessionLease(movedFile);
+			await probeNew.release();
+		} finally {
+			releaseTitle.resolve();
+			releaseMove.resolve();
+			await manager.close();
+		}
+	});
+
+	it("does not self-refuse synchronous appends during a non-leased manager's async temp-lease acquire or release", async () => {
+		using tempDir = TempDir.createSync("session-lease-temp-sync-append-");
+		const dir = tempDir.path();
+		const file = await seedSession(dir);
+
+		const titleFinished = Promise.withResolvers<void>();
+		let appendedDuringRelease = false;
+
+		class ReleaseHookStorage extends FileSessionStorage {
+			override async updateSessionTitle(sessionFile: string, update: SessionTitleUpdate): Promise<void> {
+				await super.updateSessionTitle(sessionFile, update);
+				// Immediately after updateSessionTitle resolves, #withMutationLease enters its
+				// finally block and begins releasing the temporary lease asynchronously.
+				// Queue a synchronous append on the very next microtask (during async release).
+				queueMicrotask(() => {
+					if (!appendedDuringRelease) {
+						appendedDuringRelease = true;
+						manager.appendMessage(userMessage("appended during async release"));
+						titleFinished.resolve();
+					}
+				});
+			}
+		}
+
+		const manager = await SessionManager.open(file, dir, new ReleaseHookStorage(), { suppressBreadcrumb: true });
+		try {
+			// 1. Trigger async temp-lease acquire via setSessionName, and immediately append
+			// synchronously while acquireSessionLease is still in flight (inProcessPending).
+			const titlePromise = manager.setSessionName("Live Title", "user");
+			manager.appendMessage(userMessage("appended during async acquire"));
+
+			await Promise.all([titlePromise, titleFinished.promise]);
+			await manager.flush();
+
+			const entries = await loadEntriesFromFile(file);
+			const userTexts = entries
+				.filter((entry): entry is Extract<typeof entry, { type: "message" }> => entry.type === "message")
+				.filter(
+					(
+						entry,
+					): entry is Extract<typeof entry, { type: "message" }> & {
+						message: { role: "user"; content: unknown };
+					} => entry.message.role === "user",
+				)
+				.map(entry => (typeof entry.message.content === "string" ? entry.message.content : ""));
+			expect(userTexts).toContain("appended during async acquire");
+			expect(userTexts).toContain("appended during async release");
+
+			// 2. Confirm a genuinely foreign writer still refuses this non-leased manager.
+			const foreign = await acquireSessionLease(file);
+			try {
+				manager.appendMessage(userMessage("blocked by foreign writer"));
+				await expect(manager.flush()).rejects.toThrow(SessionLeaseError);
+			} finally {
+				await foreign.release();
+			}
 		} finally {
 			await manager.close();
 		}

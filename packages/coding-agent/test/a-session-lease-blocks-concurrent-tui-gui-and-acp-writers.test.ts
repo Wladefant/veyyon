@@ -17,24 +17,40 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentSideConnection, ClientCapabilities } from "@agentclientprotocol/sdk";
-import type { AgentMessage } from "@veyyon/agent-core";
+import { Agent, type AgentMessage } from "@veyyon/agent-core";
 import type { Model } from "@veyyon/ai";
 import { AuthStorage } from "@veyyon/ai/auth-storage";
 import { closeModelCache } from "@veyyon/catalog/model-cache";
 import { type Args, parseArgs } from "@veyyon/coding-agent/cli/args";
+import { deletePickedSession } from "@veyyon/coding-agent/cli/session-picker";
+import { ModelRegistry } from "@veyyon/coding-agent/config/model-registry";
 import { Settings } from "@veyyon/coding-agent/config/settings";
 import { exportFromFile } from "@veyyon/coding-agent/export/html";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@veyyon/coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@veyyon/coding-agent/extensibility/extensions/runner";
 import { createSessionManager, runRootCommand } from "@veyyon/coding-agent/main";
 import { AcpAgent } from "@veyyon/coding-agent/modes/acp/acp-agent";
-import type { AgentSession } from "@veyyon/coding-agent/session/agent-session";
+import { SessionSelectorComponent } from "@veyyon/coding-agent/modes/terminal/components/selectors/session-selector";
+import {
+	SelectorController,
+	type SelectorControllerContext,
+} from "@veyyon/coding-agent/modes/terminal/controllers/selector-controller";
+import { SessionFlows } from "@veyyon/coding-agent/modes/terminal/controllers/session-flows";
+import { AgentSession } from "@veyyon/coding-agent/session/agent-session";
+import { convertToLlm } from "@veyyon/coding-agent/session/messages";
+import type { SwitchSessionOptions } from "@veyyon/coding-agent/session/runtime/session-switch";
+import { initTheme } from "@veyyon/coding-agent/theme/theme";
+import { EventBus } from "@veyyon/coding-agent/utils/event-bus";
 import { AgentStorage } from "@veyyon/kernel/session/agent-storage";
 import type { SessionEntry } from "@veyyon/kernel/session/session-entries";
-import { acquireSessionLease, SessionLeaseError } from "@veyyon/kernel/session/session-lease";
+import { acquireSessionLease, acquireSessionLeaseSync, SessionLeaseError } from "@veyyon/kernel/session/session-lease";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { computeDefaultSessionDir } from "@veyyon/kernel/session/session-paths";
 import { FileSessionStorage } from "@veyyon/kernel/session/session-storage";
+import type { Component } from "@veyyon/tui";
 import { getProjectDir, setAgentDir, setProjectDir, TempDir } from "@veyyon/utils";
 import { setTransports } from "@veyyon/utils/logger";
+import { requireBundledModel } from "../../agent/test/helpers";
 import { type GuiHostServer, startGuiHostServer } from "../src/gui-host";
 import { type RequestFrame, TestSocketClient } from "./gui-host/test-client";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
@@ -135,7 +151,10 @@ class MinimalAcpSession {
 		return false;
 	}
 
-	async switchSession(sessionPath: string): Promise<boolean> {
+	lastSwitchOptions: SwitchSessionOptions | undefined;
+
+	async switchSession(sessionPath: string, options?: SwitchSessionOptions): Promise<boolean> {
+		this.lastSwitchOptions = options;
 		await this.sessionManager.setSessionFile(sessionPath);
 		this.sessionId = this.sessionManager.getSessionId();
 		this.agent.sessionId = this.sessionId;
@@ -392,6 +411,8 @@ describe("cross-host session-lifetime exclusive lease across TUI, GUI, and ACP",
 		acpControllers.push(abortController);
 		let leaseHeldBeforeSwitch = false;
 		let forkedFilePath: string | undefined;
+		let observedSwitchOptions: SwitchSessionOptions | undefined;
+		let observedForkedHeaderCacheKey: string | undefined;
 
 		const connection = {
 			signal: abortController.signal,
@@ -401,8 +422,9 @@ describe("cross-host session-lifetime exclusive lease across TUI, GUI, and ACP",
 		const agent = new AcpAgent(connection, async cwd => {
 			const session = new MinimalAcpSession(cwd, sessionDir);
 			const originalSwitch = session.switchSession.bind(session);
-			session.switchSession = async (targetPath: string) => {
+			session.switchSession = async (targetPath: string, options?: SwitchSessionOptions) => {
 				forkedFilePath = targetPath;
+				observedSwitchOptions = options;
 				// Before switchSession calls setSessionFile, the forked file must ALREADY
 				// be continuously leased so no contender can slip into the handoff gap.
 				try {
@@ -412,7 +434,9 @@ describe("cross-host session-lifetime exclusive lease across TUI, GUI, and ACP",
 				} catch (error) {
 					leaseHeldBeforeSwitch = error instanceof SessionLeaseError;
 				}
-				return await originalSwitch(targetPath);
+				const ok = await originalSwitch(targetPath, options);
+				observedForkedHeaderCacheKey = session.sessionManager.getHeader()?.providerPromptCacheKey;
+				return ok;
 			};
 			return session as unknown as AgentSession;
 		});
@@ -423,6 +447,8 @@ describe("cross-host session-lifetime exclusive lease across TUI, GUI, and ACP",
 			expect(forked.sessionId).not.toBe(sessionId);
 			expect(forkedFilePath).toBeDefined();
 			expect(leaseHeldBeforeSwitch).toBe(true);
+			expect(observedSwitchOptions).toEqual({ reason: "fork", previousSessionFile: sessionFile });
+			expect(observedForkedHeaderCacheKey).toBe(sessionId);
 
 			// Forked session continues holding its writer lease until closed.
 			await expect(acquireSessionLease(forkedFilePath!)).rejects.toThrow(SessionLeaseError);
@@ -432,6 +458,299 @@ describe("cross-host session-lifetime exclusive lease across TUI, GUI, and ACP",
 			await afterClose.release();
 		} finally {
 			await sourceHolder.close();
+		}
+	});
+
+	it("preserves the original error, agent state, and continuous source lease on partial SessionSwitch rollback", async () => {
+		const sessionA = await seedSession();
+		const sessionB = await seedSession();
+		const authStorage = await AuthStorage.create(path.join(tempDir, "switch-rollback-auth.db"));
+		authStorage.setRuntimeApiKey("anthropic", "test-key");
+		const modelRegistry = new ModelRegistry(authStorage);
+		const model = requireBundledModel("anthropic", "claude-sonnet-4-5");
+		const manager = await SessionManager.open(sessionA.sessionFile, sessionDir, undefined, {
+			suppressBreadcrumb: true,
+			writerLease: true,
+		});
+		const runtime = new ExtensionRuntime();
+		let sourceStillLeasedMidSwitch = false;
+		const beforeSwitchReasons: string[] = [];
+		const switchEvents: Array<{ reason: string; previousSessionFile: string | undefined }> = [];
+
+		const extension = await loadExtensionFromFactory(
+			pi => {
+				pi.on("session_before_switch", async event => {
+					beforeSwitchReasons.push(event.reason);
+					return undefined;
+				});
+				pi.on("session_switch", async event => {
+					switchEvents.push({ reason: event.reason, previousSessionFile: event.previousSessionFile });
+				});
+			},
+			tempDir,
+			new EventBus(),
+			runtime,
+			"switch-rollback-guard",
+		);
+		const extensionRunner = new ExtensionRunner([extension], runtime, tempDir, manager, modelRegistry);
+		const agent = new Agent({
+			initialState: { systemPrompt: ["test"], model, thinkingLevel: undefined, tools: [] },
+			convertToLlm,
+		});
+		const agentSession = new AgentSession({
+			agent,
+			sessionManager: manager,
+			settings: Settings.isolated({}),
+			modelRegistry,
+			extensionRunner,
+		});
+
+		const originalBuildContext = agentSession.buildDisplaySessionContext.bind(agentSession);
+		let failOnce = true;
+		agentSession.buildDisplaySessionContext = () => {
+			if (failOnce) {
+				failOnce = false;
+				// At this point `setSessionFile(sessionB)` already succeeded. Session A's lease
+				// must STILL be held by the switch transaction so another writer cannot steal A.
+				try {
+					const probe = acquireSessionLeaseSync(sessionA.sessionFile);
+					probe.releaseSync();
+					sourceStillLeasedMidSwitch = false;
+				} catch (error) {
+					sourceStillLeasedMidSwitch = error instanceof SessionLeaseError;
+				}
+				throw new Error("simulated mid-switch failure");
+			}
+			return originalBuildContext();
+		};
+
+		try {
+			await expect(agentSession.switchSession(sessionB.sessionFile)).rejects.toThrow("simulated mid-switch failure");
+			expect(sourceStillLeasedMidSwitch).toBe(true);
+			// Rollback kept A active with A's continuous lease and released B cleanly.
+			expect(manager.getSessionFile()).toBe(sessionA.sessionFile);
+			expect(manager.hasWriterLease()).toBe(true);
+			await expect(acquireSessionLease(sessionA.sessionFile)).rejects.toThrow(SessionLeaseError);
+			const probeB = await acquireSessionLease(sessionB.sessionFile);
+			await probeB.release();
+
+			// Also verify fork-attributed switch emits reason: "fork" and preserves previousSessionFile.
+			beforeSwitchReasons.length = 0;
+			switchEvents.length = 0;
+			const switched = await agentSession.switchSession(sessionB.sessionFile, {
+				reason: "fork",
+				previousSessionFile: sessionA.sessionFile,
+			});
+			expect(switched).toBe(true);
+			expect(beforeSwitchReasons).toEqual(["fork"]);
+			expect(switchEvents).toEqual([{ reason: "fork", previousSessionFile: sessionA.sessionFile }]);
+		} finally {
+			await agentSession.dispose();
+			authStorage.close();
+		}
+	}, 15_000);
+
+	it("guards TUI session-flows deletion and standalone CLI picker deletion against active leases", async () => {
+		await initTheme();
+		const activeSeed = await seedSession();
+		const otherSeed = await seedSession();
+		const otherArtifacts = otherSeed.sessionFile.slice(0, -".jsonl".length);
+		await fs.mkdir(otherArtifacts, { recursive: true });
+		await fs.writeFile(path.join(otherArtifacts, "note.txt"), "keep me", "utf8");
+
+		const activeArtifacts = activeSeed.sessionFile.slice(0, -".jsonl".length);
+		await fs.mkdir(activeArtifacts, { recursive: true });
+		await fs.writeFile(path.join(activeArtifacts, "active.txt"), "active artifact", "utf8");
+
+		// External writer (GUI/ACP) holds a lease on otherSeed.
+		const externalHolder = await SessionManager.open(otherSeed.sessionFile, sessionDir, undefined, {
+			suppressBreadcrumb: true,
+			writerLease: true,
+		});
+		// TUI holds its own writer lease on activeSeed.
+		const tuiManager = await SessionManager.open(activeSeed.sessionFile, sessionDir, undefined, {
+			suppressBreadcrumb: true,
+			writerLease: true,
+		});
+
+		try {
+			// 1. Standalone CLI session picker refuses deleting the leased session.
+			await expect(deletePickedSession(otherSeed.sessionFile)).rejects.toThrow(SessionLeaseError);
+			expect(await fs.readFile(otherSeed.sessionFile, "utf8")).toContain("seeded reply");
+			expect(await fs.readFile(path.join(otherArtifacts, "note.txt"), "utf8")).toBe("keep me");
+
+			// 2. TUI SessionFlows picker onDelete refuses deleting the leased session.
+			const log: string[] = [];
+			const overlays: Component[] = [];
+			const ctx = {
+				sessionManager: tuiManager,
+				historyStorage: undefined,
+				ui: {
+					showOverlay: (component: Component) => {
+						overlays.push(component);
+						return { hide: () => {} };
+					},
+					setFocus: () => {},
+					requestRender: () => {},
+					terminal: { rows: 40 },
+				},
+				session: {
+					newSession: async () => {
+						await tuiManager.newSession();
+						return true;
+					},
+					switchSession: async (targetPath: string) => {
+						await tuiManager.setSessionFile(targetPath);
+						return true;
+					},
+				},
+				shutdown: async () => {},
+				attachMainSession: () => {},
+				applyCwdChange: async () => {},
+				clearTransientSessionUi: () => {},
+				statusLine: { invalidate: () => {}, resetActiveTime: () => {} },
+				updateEditorBorderColor: () => {},
+				renderInitialMessages: () => {},
+				reloadTodos: async () => {},
+				showStatus: (message: string) => log.push(`status ${message}`),
+				showError: (message: string) => log.push(`error ${message}`),
+				showHookConfirm: async () => true,
+				editorContainer: { clear: () => {}, addChild: () => {} },
+				editor: {},
+			} as unknown as SelectorControllerContext;
+			const controller = new SelectorController(ctx);
+			const flows = new SessionFlows(ctx, controller);
+
+			// 2. TUI SessionFlows picker deletion (`onDelete` -> `deleteSession`) refuses
+			// deleting a session held by another active writer and keeps file + artifacts intact.
+			await expect(flows.deleteSession(otherSeed.sessionFile)).rejects.toThrow(
+				/already held by another active writer/,
+			);
+			expect(await fs.readFile(otherSeed.sessionFile, "utf8")).toContain("seeded reply");
+			expect(await fs.readFile(path.join(otherArtifacts, "note.txt"), "utf8")).toBe("keep me");
+			// The picker modal still opens cleanly with the refused session intact.
+			await controller.showSessionSelector();
+			const selector = overlays[0] as SessionSelectorComponent;
+			expect(selector).toBeInstanceOf(SessionSelectorComponent);
+			const listed = await SessionManager.list(tempDir, sessionDir);
+			expect(listed.some(s => path.resolve(s.path) === path.resolve(otherSeed.sessionFile))).toBe(true);
+
+			// 3. TUI /session delete refuses deleting a session held by another active writer
+			// (e.g. a non-leased manager whose file another host leased) and reports the error.
+			const nonLeasedLog: string[] = [];
+			const nonLeasedManager = await SessionManager.open(otherSeed.sessionFile, sessionDir, undefined, {
+				suppressBreadcrumb: true,
+			});
+			try {
+				const nonLeasedCtx = {
+					...ctx,
+					sessionManager: nonLeasedManager,
+					session: {
+						newSession: async () => {
+							await nonLeasedManager.newSession();
+							return true;
+						},
+						switchSession: async (targetPath: string) => {
+							await nonLeasedManager.setSessionFile(targetPath);
+							return true;
+						},
+					},
+					showStatus: (message: string) => nonLeasedLog.push(`status ${message}`),
+					showError: (message: string) => nonLeasedLog.push(`error ${message}`),
+				} as unknown as SelectorControllerContext;
+				const nonLeasedController = new SelectorController(nonLeasedCtx);
+				await nonLeasedController.handleSessionDeleteCommand();
+				expect(nonLeasedLog.some(line => line.includes("already held by another active writer"))).toBe(true);
+				expect(nonLeasedLog).not.toContain("status Session deleted");
+				expect(await fs.readFile(otherSeed.sessionFile, "utf8")).toContain("seeded reply");
+				expect(await fs.readFile(path.join(otherArtifacts, "note.txt"), "utf8")).toBe("keep me");
+			} finally {
+				await nonLeasedManager.close();
+			}
+
+			// 4. TUI /session delete on its own active leased session detaches (releasing its own lease)
+			// and deletes cleanly without self-deadlocking.
+			await controller.handleSessionDeleteCommand();
+			expect(log).toContain("status Session deleted");
+			await expect(fs.access(activeSeed.sessionFile)).rejects.toThrow();
+			await expect(fs.access(activeArtifacts)).rejects.toThrow();
+
+			// 5. Once external writer closes, CLI picker deletion succeeds cleanly.
+			await externalHolder.close();
+			expect(await deletePickedSession(otherSeed.sessionFile)).toBe(true);
+			await expect(fs.access(otherSeed.sessionFile)).rejects.toThrow();
+			await expect(fs.access(otherArtifacts)).rejects.toThrow();
+		} finally {
+			await externalHolder.close();
+			await tuiManager.close();
+		}
+	}, 15_000);
+
+	it("preserves the current GUI session and its lease when OpenSession fails on a leased target without a live AgentSession", async () => {
+		const sessionA = await seedSession();
+		const sessionB = await seedSession();
+		const guiClient = await connectGuiClient();
+
+		// Open session A in GUI (no live AgentSession yet — only a SessionManager).
+		const openA = await guiClient.request(1, { OpenSession: { session: sessionA.sessionId } });
+		expect(openA.outcome).toEqual({ RequestSucceeded: { request: 1 } });
+		await expect(acquireSessionLease(sessionA.sessionFile)).rejects.toThrow(SessionLeaseError);
+
+		// Another writer holds session B.
+		const holderB = await SessionManager.open(sessionB.sessionFile, sessionDir, undefined, {
+			suppressBreadcrumb: true,
+			writerLease: true,
+		});
+		try {
+			const openB = (await guiClient.request(2, { OpenSession: { session: sessionB.sessionId } })) as {
+				outcome: RequestFrame;
+			};
+			expect(openB.outcome.RequestFailed?.error.message).toContain("already held by another active writer");
+
+			// GUI must STILL hold session A's lease instead of leaving the client with no session.
+			await expect(acquireSessionLease(sessionA.sessionFile)).rejects.toThrow(SessionLeaseError);
+		} finally {
+			await holderB.close();
+		}
+	});
+
+	it("fails explicitly on --continue when the recent session is leased, while autoResume falls back cleanly to a fresh session", async () => {
+		const { sessionFile } = await seedSession();
+		const holder = await SessionManager.open(sessionFile, sessionDir, undefined, {
+			suppressBreadcrumb: true,
+			writerLease: true,
+		});
+		const autoResumeSettings = {
+			get: (key: string) => (key === "autoResume" ? true : undefined),
+		} as unknown as Settings;
+		try {
+			// Explicit --continue must fail loudly with SessionLeaseError.
+			const continueArgs: Args = {
+				continue: true,
+				sessionDir,
+				messages: [],
+				fileArgs: [],
+				unknownFlags: new Map(),
+				unrecognizedFlags: [],
+			};
+			await expect(createSessionManager(continueArgs, tempDir, autoResumeSettings)).rejects.toThrow(
+				SessionLeaseError,
+			);
+
+			// Implicit autoResume (second terminal opened in same project with no --continue flag)
+			// must cleanly start a fresh session (returning undefined) without mutating the leased one.
+			const bareArgs: Args = {
+				messages: [],
+				fileArgs: [],
+				unknownFlags: new Map(),
+				unrecognizedFlags: [],
+			};
+			const resolved = await createSessionManager(bareArgs, tempDir, autoResumeSettings);
+			expect(resolved).toBeUndefined();
+			expect(bareArgs.continue).toBeUndefined();
+			await expect(acquireSessionLease(sessionFile)).rejects.toThrow(SessionLeaseError);
+		} finally {
+			await holder.close();
 		}
 	});
 });

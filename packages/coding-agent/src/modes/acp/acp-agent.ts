@@ -1204,7 +1204,10 @@ export class AcpAgent implements Agent {
 			}
 			await forkedManager.closeAndTransferWriterLeaseTo(session.sessionManager);
 			forkedManager = undefined;
-			const success = await session.switchSession(forkedPath);
+			const success = await session.switchSession(forkedPath, {
+				reason: "fork",
+				previousSessionFile: sourcePath,
+			});
 			if (!success) {
 				throw new Error(`ACP session fork was cancelled: ${params.sessionId}`);
 			}
