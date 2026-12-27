@@ -19,16 +19,17 @@
  * - history://<agentId>?entry=<entryId>&offset=0&limit=8000 - Exact stored record page
  */
 
-import { constants as fsConstants, type Stats } from "node:fs";
-import * as fs from "node:fs/promises";
-import type { FileHandle } from "node:fs/promises";
-import * as path from "node:path";
 import { createHash } from "node:crypto";
+import { constants as fsConstants, type Stats } from "node:fs";
+import type { FileHandle } from "node:fs/promises";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { loadSessionHistoryReadOnly, type ReadOnlySessionHistory } from "@veyyon/kernel/session/session-loader";
 import { isAbortError } from "@veyyon/utils";
 import type { AgentRef } from "../registry/agent-registry";
 import { AgentRegistry } from "../registry/agent-registry";
-import { formatSessionHistoryMarkdownAsync } from "../session/session-history-format";
+import { formatSessionHistoryMarkdownDetailedAsync } from "../session/session-history-format";
+import { type ResolvedHistoryCaller, resolveHistoryCallerCapability } from "./history-caller";
 import {
 	type ExactHistoryRequest,
 	type HistorySearchRequest,
@@ -39,8 +40,7 @@ import {
 	searchLiveHistoryEntries,
 	searchStoredHistoryEntries,
 } from "./history-exact";
-import { scanSessionFilesFromDisk, type SessionFileScan, sessionFilesFromDisk } from "./registry-helpers";
-import { resolveHistoryCallerCapability, type ResolvedHistoryCaller } from "./history-caller";
+import { type SessionFileScan, scanSessionFilesFromDisk, sessionFilesFromDisk } from "./registry-helpers";
 import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext, UrlCompletion } from "./types";
 
 /** Humanize a last-activity timestamp as `Ns/Nm/Nh/Nd ago`. */
@@ -463,6 +463,8 @@ async function resolveArchivedHistory(
  * and unregistered agents alike.
  */
 const HISTORY_RESOLVE_DEADLINE_MS = 5000;
+const TRUNCATED_PAYLOAD_NOTE =
+	"Some stored text payloads exceeded the bounded history budget and were truncated; inspect exact records via ?entry=<id> or ?q=<term>";
 
 export class HistoryProtocolHandler implements ProtocolHandler {
 	readonly scheme = "history";
@@ -664,7 +666,9 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			notes.push("Source: live session");
 		} else if (ref.sessionFile) {
 			const history = await loadSessionHistoryReadOnly(ref.sessionFile, signal, {
-				deferPayloads: context?.historyMaxLines !== undefined,
+				deferPayloads: true,
+				stream: context?.historyMaxLines !== undefined,
+				skipImages: true,
 			});
 			messages = history.messages;
 			prepareMessage = history.prepareMessage;
@@ -679,19 +683,19 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			throw new Error(`Agent ${ref.id} has no transcript: session is gone and no session file was retained`);
 		}
 
-		const content = await formatSessionHistoryMarkdownAsync(
+		const formatted = await formatSessionHistoryMarkdownDetailedAsync(
 			messages,
 			{ title: `${ref.id} (${ref.status})`, maxLines: context?.historyMaxLines, prepareMessage },
 			signal,
 		);
+		if (formatted.payloadTruncated) notes.push(TRUNCATED_PAYLOAD_NOTE);
 		return {
 			url: url.href,
-			content,
+			content: formatted.content,
 			contentType: "text/markdown",
-			size: Buffer.byteLength(content, "utf-8"),
+			size: Buffer.byteLength(formatted.content, "utf-8"),
 			sourcePath: ref.sessionFile ?? undefined,
-			contentIncomplete:
-				context?.historyMaxLines !== undefined && content.split("\n").length > context.historyMaxLines,
+			contentIncomplete: formatted.incomplete,
 			notes,
 		};
 	}
@@ -752,20 +756,26 @@ async function resolveFromDisk(
 		}
 	}
 	if (!matchedId || !sessionFile) return undefined;
-	const history = await loadSessionHistoryReadOnly(sessionFile, signal, { deferPayloads: maxLines !== undefined });
-	const content = await formatSessionHistoryMarkdownAsync(
+	const history = await loadSessionHistoryReadOnly(sessionFile, signal, {
+		deferPayloads: true,
+		stream: maxLines !== undefined,
+		skipImages: true,
+	});
+	const formatted = await formatSessionHistoryMarkdownDetailedAsync(
 		history.messages,
 		{ title: `${matchedId} (on disk)`, maxLines, prepareMessage: history.prepareMessage },
 		signal,
 	);
+	const notes = ["Source: session file (read-only, unregistered)"];
+	if (formatted.payloadTruncated) notes.push(TRUNCATED_PAYLOAD_NOTE);
 	return {
 		url: "",
-		content,
+		content: formatted.content,
 		contentType: "text/markdown",
-		size: Buffer.byteLength(content, "utf-8"),
+		size: Buffer.byteLength(formatted.content, "utf-8"),
 		sourcePath: sessionFile,
-		contentIncomplete: maxLines !== undefined && content.split("\n").length > maxLines,
-		notes: ["Source: session file (read-only, unregistered)"],
+		contentIncomplete: formatted.incomplete,
+		notes,
 	};
 }
 

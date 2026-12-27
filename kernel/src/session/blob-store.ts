@@ -27,11 +27,26 @@ export interface BlobPutOptions {
 	extension?: string;
 }
 
+export interface BlobReadMetadata {
+	/** Total byte size of the stored blob file on disk. */
+	totalBytes: number;
+	/** True when the stored blob exceeded `maxBytes` and only a UTF-8-safe prefix was returned. */
+	truncated: boolean;
+}
+
 export interface BlobGetOptions {
 	/** Caller's abort signal. */
 	signal?: AbortSignal;
 	/** Optional upper bound on bytes read from the blob file. */
 	maxBytes?: number;
+	/** Optional observer notified with the blob's size and truncation status when read. */
+	onMetadata?: (meta: BlobReadMetadata) => void;
+}
+
+export interface ResolvedTextBlob {
+	text: string;
+	truncated: boolean;
+	totalBytes?: number;
 }
 
 export interface BlobPutResult {
@@ -199,21 +214,44 @@ export class BlobStore {
 	/** Read blob by hash, returns Buffer or null if not found. */
 	async get(hash: string, options?: BlobGetOptions): Promise<Buffer | null> {
 		options?.signal?.throwIfAborted();
+		const maxBytes = options?.maxBytes !== undefined ? validateMaxBytes(options.maxBytes) : undefined;
 		const blobPath = path.join(this.dir, hash);
 		try {
-			if (options?.maxBytes === undefined) {
-				return await fsp.readFile(blobPath, { signal: options?.signal });
+			if (maxBytes === undefined) {
+				const data = await fsp.readFile(blobPath, { signal: options?.signal });
+				options?.onMetadata?.({ totalBytes: data.byteLength, truncated: false });
+				return data;
 			}
-			const maxBytes = Math.max(0, options.maxBytes);
 			const fh = await fsp.open(blobPath, "r");
 			try {
+				options?.signal?.throwIfAborted();
 				const stat = await fh.stat();
+				options?.signal?.throwIfAborted();
 				if (stat.size <= maxBytes) {
-					return await fh.readFile({ signal: options.signal });
+					const data = await fh.readFile({ signal: options?.signal });
+					if (data.byteLength <= maxBytes) {
+						options?.onMetadata?.({ totalBytes: data.byteLength, truncated: false });
+						return data;
+					}
+					options?.onMetadata?.({ totalBytes: data.byteLength, truncated: true });
+					return trimIncompleteUtf8Tail(data.subarray(0, maxBytes));
+				}
+				if (maxBytes === 0) {
+					options?.onMetadata?.({ totalBytes: stat.size, truncated: true });
+					return Buffer.alloc(0);
 				}
 				const buf = Buffer.allocUnsafe(maxBytes);
-				const { bytesRead } = await fh.read(buf, 0, maxBytes, 0);
-				return trimIncompleteUtf8Tail(buf.subarray(0, bytesRead));
+				let filled = 0;
+				while (filled < maxBytes) {
+					options?.signal?.throwIfAborted();
+					const { bytesRead } = await fh.read(buf, filled, maxBytes - filled, filled);
+					if (bytesRead === 0) break;
+					filled += bytesRead;
+				}
+				options?.signal?.throwIfAborted();
+				const truncated = filled < stat.size;
+				options?.onMetadata?.({ totalBytes: stat.size, truncated });
+				return truncated ? trimIncompleteUtf8Tail(buf.subarray(0, filled)) : buf.subarray(0, filled);
 			} finally {
 				await fh.close();
 			}
@@ -362,7 +400,15 @@ function reportMissingBlob(blobStore: BlobStore, hash: string, warningMessage: s
 	logger.warn(warningMessage, { hash, dir: blobStore.dir });
 }
 
-function trimIncompleteUtf8Tail(buf: Buffer): Buffer {
+function validateMaxBytes(maxBytes: number): number {
+	if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+		throw new RangeError(`maxBytes must be a non-negative safe integer, got ${maxBytes}`);
+	}
+	return maxBytes;
+}
+
+/** Drop a trailing incomplete multibyte UTF-8 sequence after slicing a byte buffer. */
+export function trimIncompleteUtf8Tail(buf: Buffer): Buffer {
 	let end = buf.length;
 	let continuations = 0;
 	while (end > 0 && continuations < 3 && (buf[end - 1]! & 0xc0) === 0x80) {
@@ -417,6 +463,37 @@ function resolveBlobBufferSync(
 }
 
 /**
+ * Resolve a `blobtext:` reference back to its UTF-8 string along with truncation
+ * metadata when `options.maxBytes` clipped the stored blob. Non-refs and missing
+ * blobs return `data` unchanged with `truncated: false`.
+ */
+export async function resolveTextBlobRefWithMeta(
+	blobStore: BlobStore,
+	data: string,
+	options?: BlobGetOptions,
+): Promise<ResolvedTextBlob> {
+	let meta: BlobReadMetadata | undefined;
+	const buffer = await resolveBlobBuffer(
+		blobStore,
+		data,
+		parseTextBlobRef,
+		"Blob not found for persisted text reference",
+		{
+			...options,
+			onMetadata: readMeta => {
+				meta = readMeta;
+				options?.onMetadata?.(readMeta);
+			},
+		},
+	);
+	return {
+		text: buffer ? buffer.toString("utf8") : data,
+		truncated: meta?.truncated ?? false,
+		totalBytes: meta?.totalBytes,
+	};
+}
+
+/**
  * Resolve a `blobtext:` reference back to its original UTF-8 string. Non-refs pass
  * through unchanged. A missing blob logs a warning and returns the reference as-is
  * rather than crashing the load.
@@ -426,14 +503,7 @@ export async function resolveTextBlobRef(
 	data: string,
 	options?: BlobGetOptions,
 ): Promise<string> {
-	const buffer = await resolveBlobBuffer(
-		blobStore,
-		data,
-		parseTextBlobRef,
-		"Blob not found for persisted text reference",
-		options,
-	);
-	return buffer ? buffer.toString("utf8") : data;
+	return (await resolveTextBlobRefWithMeta(blobStore, data, options)).text;
 }
 
 /** Synchronous variant of {@link resolveTextBlobRef}. */

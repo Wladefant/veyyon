@@ -9,6 +9,13 @@
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import type { AgentMessage } from "@veyyon/agent-core";
 import type { AssistantMessage, ImageContent, TextContent, ToolResultMessage, VideoContent } from "@veyyon/ai";
+import { isTextBlobRef } from "@veyyon/kernel/session/blob-store";
+import type {
+	PrepareHistoryMessageOptions,
+	PrepareHistoryMessageResult,
+	TextBlobSiteClassifier,
+	TextBlobSiteMode,
+} from "@veyyon/kernel/session/session-loader";
 // Owners, not the `@veyyon/utils` barrel: 3 modules against 74.
 import { collapseWhitespace } from "@veyyon/utils/collapse-whitespace";
 import { contentText } from "@veyyon/utils/content-text";
@@ -25,6 +32,19 @@ import type {
 } from "./messages";
 export const MAX_RECORD_BYTES = 8 * 1024 * 1024;
 export const MAX_INDEX_ENTRIES = 100_000;
+const BOUNDED_FRAMING_HEADROOM = 4096;
+const PREVIEW_TEXT_BLOB_CAP_BYTES = 4096;
+const MAX_TOTAL_PREVIEW_TEXT_BYTES = 64 * 1024;
+const TRUNCATED_PAYLOAD_NOTICE =
+	"[truncated: stored text exceeded bounded history budget; read exact record with ?entry=<id> or search with ?q=<term>]";
+
+export interface FormattedSessionHistory {
+	content: string;
+	/** True when rendering stopped at `maxLines` or any stored text payload was truncated. */
+	incomplete: boolean;
+	/** True when at least one stored text payload exceeded the bounded history budget. */
+	payloadTruncated: boolean;
+}
 
 export interface HistoryFormatOptions {
 	/** Optional H1 prepended to the transcript. */
@@ -55,7 +75,10 @@ export interface HistoryFormatOptions {
 	/** Stop after this many markdown lines without rendering later messages. */
 	maxLines?: number;
 	/** Restore stored payloads only when the requested view reaches this message. */
-	prepareMessage?: (message: AgentMessage, opts?: { maxTextBytes?: number }) => Promise<void>;
+	prepareMessage?: (
+		message: AgentMessage,
+		opts?: PrepareHistoryMessageOptions,
+	) => Promise<PrepareHistoryMessageResult> | Promise<void>;
 }
 
 /** Max length of the primary-arg summary inside `→ tool(...)` lines. */
@@ -382,6 +405,7 @@ function* toolCallLine(
 	result: ToolResultMessage | undefined,
 	includeToolIntent?: boolean,
 	expandEditDiffs?: boolean,
+	truncatedMessages?: WeakSet<AgentMessage>,
 ): Generator<void | AgentMessage, string> {
 	const head = `→ ${name}(${primaryArg(name, args)})`;
 	let base: string;
@@ -390,7 +414,7 @@ function* toolCallLine(
 	} else {
 		yield result;
 		const { lines, firstLine } = yield* summarizeToolResult(result);
-		const count = formatCount("line", lines);
+		const count = truncatedMessages?.has(result) ? `${lines}+ lines (truncated)` : formatCount("line", lines);
 		if (result.isError) {
 			base = firstLine ? `${head} ⇒ error · ${count} — ${firstLine}` : `${head} ⇒ error · ${count}`;
 		} else {
@@ -418,6 +442,7 @@ function* executionLine(
 	kind: "bash" | "python",
 	source: string,
 	msg: BashExecutionMessage | PythonExecutionMessage,
+	truncatedMessages?: WeakSet<AgentMessage>,
 ): Generator<undefined, string> {
 	const status = msg.cancelled
 		? "cancelled"
@@ -425,7 +450,8 @@ function* executionLine(
 			? `error · exit ${msg.exitCode}`
 			: "ok";
 	const lines = yield* scanTextLines(msg.output);
-	return `→ ${kind}! ${oneLine(source)} ⇒ ${status} · ${formatCount("line", lines)}`;
+	const count = truncatedMessages?.has(msg) ? `${lines}+ lines (truncated)` : formatCount("line", lines);
+	return `→ ${kind}! ${oneLine(source)} ⇒ ${status} · ${count}`;
 }
 
 /**
@@ -491,6 +517,7 @@ function customOneLiner(msg: CustomMessage | HookMessage): string {
 function* historyMarkdownSteps(
 	messages: unknown[],
 	opts?: HistoryFormatOptions,
+	truncatedMessages?: WeakSet<AgentMessage>,
 ): Generator<string | AgentMessage | void, void> {
 	const typed = (messages ?? []) as AgentMessage[];
 	if (opts?.title) {
@@ -520,22 +547,26 @@ function* historyMarkdownSteps(
 			case "user":
 			case "developer": {
 				const text = contentToText(msg.content);
-				if (!text.trim()) break;
+				const isTruncated = truncatedMessages?.has(msg) === true;
+				if (!text.trim() && !isTruncated) break;
 				if (opts?.watchedRoles) {
 					const label = `**${msg.role}**:`;
 					if (lastWatchedLabel === label) {
-						yield text;
+						if (text) yield text;
+						if (isTruncated) yield TRUNCATED_PAYLOAD_NOTICE;
 						yield "";
 					} else {
 						yield label;
-						yield text;
+						if (text) yield text;
+						if (isTruncated) yield TRUNCATED_PAYLOAD_NOTICE;
 						yield "";
 						lastWatchedLabel = label;
 					}
 				} else {
 					yield `## ${msg.role}`;
 					yield "";
-					yield text;
+					if (text) yield text;
+					if (isTruncated) yield TRUNCATED_PAYLOAD_NOTICE;
 					yield "";
 				}
 				break;
@@ -543,6 +574,20 @@ function* historyMarkdownSteps(
 			case "assistant": {
 				const assistantMsg = msg as AssistantMessage;
 				let headerEmitted = false;
+				const emitAssistantHeader = function* (): Generator<string, void> {
+					if (headerEmitted) return;
+					headerEmitted = true;
+					if (opts?.watchedRoles) {
+						const label = "**agent**:";
+						if (lastWatchedLabel !== label) {
+							yield label;
+							lastWatchedLabel = label;
+						}
+					} else {
+						yield "## assistant";
+						yield "";
+					}
+				};
 				for (const block of assistantMsg.content) {
 					yield undefined;
 					let line: string | undefined;
@@ -550,36 +595,26 @@ function* historyMarkdownSteps(
 						if (block.text.trim()) line = block.text;
 					} else if (block.type === "toolCall") {
 						const result = yield* resultForCall(block.id);
-						if (result) {
-							consumed.add(block.id);
-							yield result;
-						}
+						if (result) consumed.add(block.id);
 						line = yield* toolCallLine(
 							block.name,
 							block.arguments,
 							result,
 							opts?.includeToolIntent,
 							opts?.expandEditDiffs,
+							truncatedMessages,
 						);
 					} else if (opts?.includeThinking && block.type === "thinking" && block.thinking.trim()) {
 						line = `_thinking:_ ${block.thinking}`;
 					}
 					if (line) {
-						if (!headerEmitted) {
-							headerEmitted = true;
-							if (opts?.watchedRoles) {
-								const label = "**agent**:";
-								if (lastWatchedLabel !== label) {
-									yield label;
-									lastWatchedLabel = label;
-								}
-							} else {
-								yield "## assistant";
-								yield "";
-							}
-						}
+						yield* emitAssistantHeader();
 						yield line;
 					}
+				}
+				if (truncatedMessages?.has(msg)) {
+					yield* emitAssistantHeader();
+					yield TRUNCATED_PAYLOAD_NOTICE;
 				}
 				if (headerEmitted) {
 					yield "";
@@ -594,6 +629,7 @@ function* historyMarkdownSteps(
 					msg,
 					opts?.includeToolIntent,
 					opts?.expandEditDiffs,
+					truncatedMessages,
 				);
 				yield line;
 				yield "";
@@ -603,7 +639,7 @@ function* historyMarkdownSteps(
 			case "bashExecution": {
 				const bashMsg = msg as BashExecutionMessage;
 				if (bashMsg.excludeFromContext) break;
-				const line = yield* executionLine("bash", bashMsg.command, bashMsg);
+				const line = yield* executionLine("bash", bashMsg.command, bashMsg, truncatedMessages);
 				yield line;
 				yield "";
 				lastWatchedLabel = undefined;
@@ -612,7 +648,7 @@ function* historyMarkdownSteps(
 			case "pythonExecution": {
 				const pythonMsg = msg as PythonExecutionMessage;
 				if (pythonMsg.excludeFromContext) break;
-				const line = yield* executionLine("python", pythonMsg.code, pythonMsg);
+				const line = yield* executionLine("python", pythonMsg.code, pythonMsg, truncatedMessages);
 				yield line;
 				yield "";
 				lastWatchedLabel = undefined;
@@ -634,10 +670,15 @@ function* historyMarkdownSteps(
 						yield `<primary-context kind="${custom.customType}">`;
 						yield escapeXmlText(text);
 						yield "</primary-context>";
+						if (truncatedMessages?.has(msg)) yield TRUNCATED_PAYLOAD_NOTICE;
+						yield "";
+					} else if (truncatedMessages?.has(msg)) {
+						yield TRUNCATED_PAYLOAD_NOTICE;
 						yield "";
 					}
 				} else {
 					yield customOneLiner(custom);
+					if (truncatedMessages?.has(msg)) yield TRUNCATED_PAYLOAD_NOTICE;
 					yield "";
 				}
 				lastWatchedLabel = undefined;
@@ -646,6 +687,7 @@ function* historyMarkdownSteps(
 			case "branchSummary": {
 				const branchMsg = msg as BranchSummaryMessage;
 				yield `[branch] from ${branchMsg.fromId}: ${oneLine(branchMsg.summary)}`;
+				if (truncatedMessages?.has(msg)) yield TRUNCATED_PAYLOAD_NOTICE;
 				yield "";
 				lastWatchedLabel = undefined;
 				break;
@@ -653,6 +695,7 @@ function* historyMarkdownSteps(
 			case "compactionSummary": {
 				const compactMsg = msg as CompactionSummaryMessage;
 				yield `[compaction] ${oneLine(compactMsg.summary)}`;
+				if (truncatedMessages?.has(msg)) yield TRUNCATED_PAYLOAD_NOTICE;
 				yield "";
 				lastWatchedLabel = undefined;
 				break;
@@ -681,16 +724,198 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 	return `${lines.join("\n").trim()}\n`;
 }
 
+function isContentTextBlockPath(path: readonly (string | number)[], content: unknown): boolean {
+	if (path.length === 1 && path[0] === "content") return true;
+	if (path.length !== 3 || path[0] !== "content" || typeof path[1] !== "number" || path[2] !== "text") {
+		return false;
+	}
+	if (!Array.isArray(content)) return false;
+	const block = content[path[1]];
+	return Boolean(block && typeof block === "object" && (block as { type?: unknown }).type === "text");
+}
+
+function classifyHistoryMessageTextSite(
+	path: readonly (string | number)[],
+	root: unknown,
+	includeThinking: boolean,
+	expandEditDiffs: boolean,
+	expandPrimaryContext: boolean,
+): TextBlobSiteMode {
+	if (!root || typeof root !== "object" || !("role" in root)) return "skip";
+	const msg = root as AgentMessage;
+	switch (msg.role) {
+		case "user":
+		case "developer":
+			return isContentTextBlockPath(path, msg.content) ? "budget" : "skip";
+		case "assistant": {
+			if (path[0] === "content" && typeof path[1] === "number") {
+				const content = (msg as AssistantMessage).content;
+				const block = Array.isArray(content) ? content[path[1]] : undefined;
+				if (block && typeof block === "object") {
+					if (block.type === "text" && path.length === 3 && path[2] === "text") return "budget";
+					if (block.type === "thinking" && path.length === 3 && path[2] === "thinking") {
+						return includeThinking ? "budget" : "skip";
+					}
+					if (block.type === "toolCall" && path[2] === "arguments") {
+						return "preview";
+					}
+				}
+			}
+			return "skip";
+		}
+		case "toolResult": {
+			if (isContentTextBlockPath(path, msg.content)) return "budget";
+			if (expandEditDiffs && path.length === 2 && path[0] === "details" && path[1] === "diff") {
+				return "budget";
+			}
+			return "skip";
+		}
+		case "bashExecution": {
+			const bashMsg = msg as BashExecutionMessage;
+			if (bashMsg.excludeFromContext) return "skip";
+			if (path.length === 1 && path[0] === "output") return "budget";
+			if (path.length === 1 && path[0] === "command") return "preview";
+			return "skip";
+		}
+		case "pythonExecution": {
+			const pythonMsg = msg as PythonExecutionMessage;
+			if (pythonMsg.excludeFromContext) return "skip";
+			if (path.length === 1 && path[0] === "output") return "budget";
+			if (path.length === 1 && path[0] === "code") return "preview";
+			return "skip";
+		}
+		case "custom":
+		case "hookMessage": {
+			const custom = msg as CustomMessage | HookMessage;
+			if (
+				custom.display === false &&
+				!PRIMARY_CONTEXT_CUSTOM_TYPES.has(custom.customType) &&
+				CONTEXTUAL_NON_PRIMARY_HIDDEN_CUSTOM_TYPES[custom.customType] !== true
+			) {
+				return "skip";
+			}
+			if (expandPrimaryContext && PRIMARY_CONTEXT_CUSTOM_TYPES.has(custom.customType)) {
+				return isContentTextBlockPath(path, custom.content) ? "budget" : "skip";
+			}
+			if (path[0] === "details") return "preview";
+			if (
+				path[0] === "content" &&
+				custom.customType !== "irc:incoming" &&
+				custom.customType !== "irc:relay" &&
+				custom.customType !== "async-result"
+			) {
+				return "preview";
+			}
+			return "skip";
+		}
+		case "branchSummary":
+		case "compactionSummary":
+			return path.length === 1 && path[0] === "summary" ? "budget" : "skip";
+		case "fileMention":
+			return path.length === 3 && path[0] === "files" && typeof path[1] === "number" && path[2] === "path"
+				? "preview"
+				: "skip";
+		default:
+			return "skip";
+	}
+}
+
+const HISTORY_TEXT_SITE_CLASSIFIERS = new Map<number, TextBlobSiteClassifier>();
+
+function historyTextSiteClassifier(opts?: HistoryFormatOptions): TextBlobSiteClassifier {
+	const includeThinking = opts?.includeThinking === true;
+	const expandEditDiffs = opts?.expandEditDiffs === true;
+	const expandPrimaryContext = opts?.expandPrimaryContext === true;
+	const key = (includeThinking ? 1 : 0) | (expandEditDiffs ? 2 : 0) | (expandPrimaryContext ? 4 : 0);
+	let classifier = HISTORY_TEXT_SITE_CLASSIFIERS.get(key);
+	if (!classifier) {
+		classifier = (path, root) =>
+			classifyHistoryMessageTextSite(path, root, includeThinking, expandEditDiffs, expandPrimaryContext);
+		HISTORY_TEXT_SITE_CLASSIFIERS.set(key, classifier);
+	}
+	return classifier;
+}
+
+function measureInlineMessageBytes(msg: AgentMessage, opts?: HistoryFormatOptions): number {
+	let total = 0;
+	if ("content" in msg) {
+		const content = msg.content;
+		if (typeof content === "string") {
+			if (!isTextBlobRef(content)) total += Buffer.byteLength(content, "utf8");
+		} else if (Array.isArray(content)) {
+			// Account for per-part join newlines and preflightContentBytes's +1 per part.
+			total += content.length;
+			for (const part of content) {
+				if (!part || typeof part !== "object") continue;
+				if (part.type === "text" && "text" in part && typeof part.text === "string" && !isTextBlobRef(part.text)) {
+					total += Buffer.byteLength(part.text, "utf8");
+				} else if (
+					msg.role === "assistant" &&
+					opts?.includeThinking &&
+					part.type === "thinking" &&
+					"thinking" in part &&
+					typeof part.thinking === "string" &&
+					!isTextBlobRef(part.thinking)
+				) {
+					total += Buffer.byteLength(part.thinking, "utf8");
+				}
+			}
+		}
+	}
+	if (msg.role === "toolResult" && opts?.expandEditDiffs) {
+		const diff = (msg.details as { diff?: unknown } | undefined)?.diff;
+		if (typeof diff === "string" && !isTextBlobRef(diff)) {
+			total += Buffer.byteLength(diff, "utf8");
+		}
+	}
+	if ("summary" in msg && typeof msg.summary === "string" && !isTextBlobRef(msg.summary)) {
+		total += Buffer.byteLength(msg.summary, "utf8");
+	}
+	if ("output" in msg && typeof msg.output === "string" && !isTextBlobRef(msg.output)) {
+		total += Buffer.byteLength(msg.output, "utf8");
+	}
+	return total;
+}
+
+function messageTextBlobBudget(msg: AgentMessage, emittedBytes: number, opts?: HistoryFormatOptions): number {
+	const inlineBytes = measureInlineMessageBytes(msg, opts);
+	const summaryOnly =
+		(msg.role === "toolResult" && !opts?.expandEditDiffs) ||
+		msg.role === "bashExecution" ||
+		msg.role === "pythonExecution";
+	const cap = summaryOnly ? MAX_RECORD_BYTES : Math.max(0, MAX_RECORD_BYTES - emittedBytes - BOUNDED_FRAMING_HEADROOM);
+	return Math.max(0, cap - inlineBytes);
+}
+
 async function preflightHistoryMessage(
 	msg: AgentMessage,
 	opts?: HistoryFormatOptions,
 	signal?: AbortSignal,
-): Promise<void> {
-	if (!msg || typeof msg !== "object") return;
-	await opts?.prepareMessage?.(msg, { maxTextBytes: Math.floor(MAX_RECORD_BYTES / 2) });
+	boundedEmittedBytes?: number,
+): Promise<boolean> {
+	if (!msg || typeof msg !== "object") return false;
+	const classifyTextSite = historyTextSiteClassifier(opts);
+	const prepareOpts: PrepareHistoryMessageOptions =
+		boundedEmittedBytes !== undefined
+			? {
+					maxTotalTextBytes: messageTextBlobBudget(msg, boundedEmittedBytes, opts),
+					maxPreviewTextBytes: PREVIEW_TEXT_BLOB_CAP_BYTES,
+					maxTotalPreviewTextBytes: MAX_TOTAL_PREVIEW_TEXT_BYTES,
+					classifyTextSite,
+					skipImages: true,
+				}
+			: {
+					maxPreviewTextBytes: PREVIEW_TEXT_BLOB_CAP_BYTES,
+					maxTotalPreviewTextBytes: MAX_TOTAL_PREVIEW_TEXT_BYTES,
+					classifyTextSite,
+					skipImages: true,
+				};
+	const prepared = await opts?.prepareMessage?.(msg, prepareOpts);
+	const truncated = prepared?.truncated === true;
 	if ("content" in msg) await preflightContentBytes(msg.content, MAX_RECORD_BYTES, signal);
-	if (msg.role !== "assistant" || !Array.isArray(msg.content)) return;
+	if (msg.role !== "assistant" || !Array.isArray(msg.content)) return truncated;
 	let totalAssistantText = 0;
+	let totalArgumentBytes = 0;
 	for (let bi = 0; bi < msg.content.length; bi++) {
 		if ((bi & 255) === 0) {
 			await yieldToEventLoop();
@@ -703,35 +928,45 @@ async function preflightHistoryMessage(
 		} else if (opts?.includeThinking && block.type === "thinking" && typeof block.thinking === "string") {
 			totalAssistantText += block.thinking.length;
 		} else if (block.type === "toolCall") {
-			totalAssistantText += await preflightArgumentBytes(block.arguments, signal);
+			totalArgumentBytes += await preflightArgumentBytes(block.arguments, signal);
 		}
-		if (totalAssistantText > MAX_RECORD_BYTES) {
+		if (totalAssistantText > MAX_RECORD_BYTES || totalArgumentBytes > MAX_RECORD_BYTES) {
 			throw new Error(`Session history formatting exceeded the ${MAX_RECORD_BYTES} byte output cap`);
 		}
 	}
+	return truncated;
 }
 
 async function formatHistoryPrefix(
 	messages: unknown[],
 	opts: HistoryFormatOptions,
 	signal?: AbortSignal,
-): Promise<string> {
+): Promise<FormattedSessionHistory> {
 	const limit = opts.maxLines!;
 	if (messages.length > MAX_INDEX_ENTRIES) {
 		throw new Error(`Session history formatting exceeded the ${MAX_INDEX_ENTRIES} message entry cap`);
 	}
 	if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("Invalid history line limit");
 	const parts: string[] = [];
+	const preflighted = new WeakSet<AgentMessage>();
+	const truncatedMessages = new WeakSet<AgentMessage>();
+	let payloadTruncated = false;
 	let lines = 0;
 	let bytes = 0;
 	let started = false;
 	let steps = 0;
-	for (const part of historyMarkdownSteps(messages, opts)) {
+	for (const part of historyMarkdownSteps(messages, opts, truncatedMessages)) {
 		signal?.throwIfAborted();
 		if (++steps % 64 === 0) await yieldToEventLoop();
 		if (part === undefined) continue;
 		if (typeof part !== "string") {
-			if (part) await preflightHistoryMessage(part, opts, signal);
+			if (part && !preflighted.has(part)) {
+				preflighted.add(part);
+				if (await preflightHistoryMessage(part, opts, signal, bytes)) {
+					truncatedMessages.add(part);
+					payloadTruncated = true;
+				}
+			}
 			continue;
 		}
 		const text = started ? part : part.trimStart();
@@ -742,24 +977,43 @@ async function formatHistoryPrefix(
 			const newline = text.indexOf("\n", from);
 			const end = newline === -1 ? text.length : newline;
 			const line = text.slice(from, end);
-			bytes += Buffer.byteLength(line, "utf8") + 1;
-			if (bytes > MAX_RECORD_BYTES)
+			const nextBytes = bytes + Buffer.byteLength(line, "utf8") + 1;
+			if (nextBytes > MAX_RECORD_BYTES) {
+				if (payloadTruncated) {
+					return {
+						content: `${parts.join("\n").trimEnd()}\n`,
+						incomplete: true,
+						payloadTruncated: true,
+					};
+				}
 				throw new Error(`Session history formatting exceeded the ${MAX_RECORD_BYTES} byte output cap`);
+			}
+			bytes = nextBytes;
 			parts.push(line);
-			if (++lines >= limit) return `${parts.join("\n")}\n`;
+			if (++lines >= limit) {
+				return {
+					content: `${parts.join("\n")}\n`,
+					incomplete: true,
+					payloadTruncated,
+				};
+			}
 			if (newline === -1) break;
 			from = newline + 1;
 		}
 	}
-	return `${parts.join("\n").trimEnd()}\n`;
+	return {
+		content: `${parts.join("\n").trimEnd()}\n`,
+		incomplete: payloadTruncated,
+		payloadTruncated,
+	};
 }
 
-/** Yield between rendering batches so cancellation and deadline timers can run. */
-export async function formatSessionHistoryMarkdownAsync(
+/** Yield between rendering batches so cancellation and deadline timers can run, returning truncation metadata. */
+export async function formatSessionHistoryMarkdownDetailedAsync(
 	messages: unknown[],
 	opts?: HistoryFormatOptions,
 	signal?: AbortSignal,
-): Promise<string> {
+): Promise<FormattedSessionHistory> {
 	signal?.throwIfAborted();
 	if (opts?.maxLines !== undefined) return formatHistoryPrefix(messages, opts, signal);
 	const rawMessages: unknown = messages;
@@ -778,15 +1032,20 @@ export async function formatSessionHistoryMarkdownAsync(
 		throw new Error(`Session history formatting exceeded the ${MAX_INDEX_ENTRIES} message entry cap`);
 	}
 
+	const truncatedMessages = new WeakSet<AgentMessage>();
+	let payloadTruncated = false;
 	for (let mi = 0; mi < (Array.isArray(messages) ? messages.length : 0); mi++) {
 		if ((mi & 255) === 0) {
 			await yieldToEventLoop();
 			signal?.throwIfAborted();
 		}
 		const msg = (messages as AgentMessage[])[mi]!;
-		await preflightHistoryMessage(msg, opts, signal);
+		if (await preflightHistoryMessage(msg, opts, signal)) {
+			truncatedMessages.add(msg);
+			payloadTruncated = true;
+		}
 	}
-	const steps = historyMarkdownSteps(messages, opts);
+	const steps = historyMarkdownSteps(messages, opts, truncatedMessages);
 	const lines: string[] = [];
 	let totalOutputBytes = 0;
 	let count = 0;
@@ -813,5 +1072,18 @@ export async function formatSessionHistoryMarkdownAsync(
 	if (totalOutputBytes > MAX_RECORD_BYTES) {
 		throw new Error(`Session history formatting exceeded the ${MAX_RECORD_BYTES} byte output cap`);
 	}
-	return `${lines.join("\n").trim()}\n`;
+	return {
+		content: `${lines.join("\n").trim()}\n`,
+		incomplete: payloadTruncated,
+		payloadTruncated,
+	};
+}
+
+/** Yield between rendering batches so cancellation and deadline timers can run. */
+export async function formatSessionHistoryMarkdownAsync(
+	messages: unknown[],
+	opts?: HistoryFormatOptions,
+	signal?: AbortSignal,
+): Promise<string> {
+	return (await formatSessionHistoryMarkdownDetailedAsync(messages, opts, signal)).content;
 }
