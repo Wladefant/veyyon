@@ -288,8 +288,6 @@ describe("the conversation engine does not instantiate the TUI package", () => {
 		"packages/coding-agent/src/modes/terminal/components/dialogs/pause-screen.ts -> @veyyon/tui",
 		"packages/coding-agent/src/modes/terminal/draw/hyperlink.ts -> @veyyon/tui/terminal-capabilities",
 		"packages/coding-agent/src/theme/color.ts -> @veyyon/tui/terminal-capabilities",
-		"packages/coding-agent/src/theme/theme-class.ts -> @veyyon/tui/terminal-capabilities",
-		"packages/coding-agent/src/theme/theme.ts -> @veyyon/tui/terminal-capabilities",
 	];
 
 	/** Files print mode loads at runtime, and the TUI edges among them. */
