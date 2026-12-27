@@ -1456,18 +1456,31 @@ function recordHeredocOpenerOffsets(line: string, openerIndex: number, cache: Sc
 	}
 }
 
+const MAX_COND_SCAN_DEPTH = 48;
+
 interface CondMaskBudget {
 	chars: number;
 	readonly limit: number;
 	exceeded: boolean;
 }
 
+type CondScanFrame =
+	| { kind: "cmdsub"; outerQuote: '"' | "'" | undefined }
+	| { kind: "group" }
+	| { kind: "wordparen" }
+	| { kind: "case"; phase: "word" | "in" | "pattern" | "body"; started: boolean; extglob: number };
+
 function scanCondClose(
 	line: string,
 	secondOpenBracket: number,
 	budget: CondMaskBudget,
 	cache: ScanCache,
+	depth = 0,
 ): { end: number; hashes: number[] } | undefined {
+	if (depth >= MAX_COND_SCAN_DEPTH) {
+		budget.exceeded = true;
+		return undefined;
+	}
 	const afterOpen = skipPosixLineContinuations(line, secondOpenBracket + 1);
 	if (afterOpen < line.length && !isPosixBlankOrNewline(line, afterOpen)) return undefined;
 	const parenStack: ("group" | "regex" | "extglob")[] = [];
@@ -1512,6 +1525,11 @@ function scanCondClose(
 		if (quote !== "'" && ch === "$") {
 			const afterDollar = skipPosixLineContinuations(line, pos + 1);
 			const nextChar = line[afterDollar];
+			if (nextChar === "$") {
+				if (!quote && braceDepth === 0) markWordChar();
+				pos = afterDollar;
+				continue;
+			}
 			if (!quote && braceDepth === 0 && nextChar === "'") {
 				const end = ansiCQuoteEnd(line, afterDollar + 1);
 				if (end === -1) return undefined;
@@ -1530,7 +1548,16 @@ function scanCondClose(
 					}
 				}
 				const innerHashes = new Set<number>();
-				const end = collectConditionalHashOffsets(line, false, budget, innerHashes, afterDollar + 1, true, cache);
+				const end = collectConditionalHashOffsets(
+					line,
+					false,
+					budget,
+					innerHashes,
+					afterDollar + 1,
+					true,
+					cache,
+					depth + 1,
+				);
 				if (budget.exceeded || end === -1) return undefined;
 				for (const h of innerHashes) hashes.push(h);
 				if (!quote && braceDepth === 0) markWordChar();
@@ -1638,7 +1665,7 @@ function scanCondClose(
 			pos += 1;
 			continue;
 		}
-		if (!inPattern && ch === "|" && line[pos + 1] === "|") {
+		if (!inPattern && !afterRegexOp && ch === "|" && line[pos + 1] === "|") {
 			afterRegexOp = false;
 			termWords = 0;
 			currentWord = "";
@@ -1670,7 +1697,7 @@ function scanCondClose(
 			prevExtglobPrefix = false;
 			continue;
 		}
-		if (parenStack.length === 0 && !inRegexWord && (wordStart || prevCloseParen) && ch === "]") {
+		if (parenStack.length === 0 && !inRegexWord && !afterRegexOp && (wordStart || prevCloseParen) && ch === "]") {
 			const secondClose = skipPosixLineContinuations(line, pos + 1);
 			if (line[secondClose] === "]") {
 				const afterClose = skipPosixLineContinuations(line, secondClose + 1);
@@ -1704,17 +1731,31 @@ function collectConditionalHashOffsets(
 	startIndex = 0,
 	stopAtCmdSubClose = false,
 	sharedCache?: ScanCache,
+	depth = 0,
 ): number {
+	if (depth >= MAX_COND_SCAN_DEPTH) {
+		budget.exceeded = true;
+		return -1;
+	}
 	const cache = sharedCache ?? createScanCache(line);
 	let quote: '"' | "'" | undefined;
-	const quoteStack: ('"' | "'" | undefined)[] = [];
-	const parenStack: ("cmdsub" | "group")[] = [];
+	const frameStack: CondScanFrame[] = [];
 	let braceDepth = 0;
 	let cmdPos = true;
 	let wordStart = true;
 	let prefixMod: "time" | "coproc" | "function" | undefined;
 	const pendingHeredocs: Pick<PendingHeredoc, "delimiter" | "stripTabs" | "quoted">[] = [];
 	let heredocOpeners = 0;
+	const activeCase = (): Extract<CondScanFrame, { kind: "case" }> | undefined => {
+		const top = frameStack.at(-1);
+		return top?.kind === "case" ? top : undefined;
+	};
+	const markCaseStarted = (): void => {
+		const topCase = activeCase();
+		if (topCase && (topCase.phase === "word" || topCase.phase === "pattern")) {
+			topCase.started = true;
+		}
+	};
 	for (let i = startIndex; i < line.length; i += 1) {
 		budget.chars += 1;
 		if (budget.chars > budget.limit) {
@@ -1728,6 +1769,7 @@ function collectConditionalHashOffsets(
 				continue;
 			}
 			if (!quote && braceDepth === 0) {
+				markCaseStarted();
 				cmdPos = false;
 				wordStart = false;
 				prefixMod = undefined;
@@ -1738,9 +1780,20 @@ function collectConditionalHashOffsets(
 		if (quote !== "'" && ch === "$") {
 			const afterDollar = skipPosixLineContinuations(line, i + 1);
 			const next = line[afterDollar];
+			if (next === "$") {
+				if (!quote && braceDepth === 0) {
+					markCaseStarted();
+					cmdPos = false;
+					wordStart = false;
+					prefixMod = undefined;
+				}
+				i = afterDollar;
+				continue;
+			}
 			if (!quote && braceDepth === 0 && next === "'") {
 				const end = ansiCQuoteEnd(line, afterDollar + 1);
 				if (end === -1) break;
+				markCaseStarted();
 				cmdPos = false;
 				wordStart = false;
 				prefixMod = undefined;
@@ -1753,6 +1806,7 @@ function collectConditionalHashOffsets(
 					const arith = arithmeticDoubleParenEnd(line, afterDollar, undefined, undefined, false, cache);
 					if (arith !== undefined) {
 						if (!quote && braceDepth === 0) {
+							markCaseStarted();
 							cmdPos = false;
 							wordStart = false;
 							prefixMod = undefined;
@@ -1761,8 +1815,8 @@ function collectConditionalHashOffsets(
 						continue;
 					}
 				}
-				quoteStack.push(quote);
-				parenStack.push("cmdsub");
+				if (!quote && braceDepth === 0) markCaseStarted();
+				frameStack.push({ kind: "cmdsub", outerQuote: quote });
 				quote = undefined;
 				cmdPos = true;
 				wordStart = true;
@@ -1774,6 +1828,7 @@ function collectConditionalHashOffsets(
 				const end = legacyArithmeticEnd(line, afterDollar, quote === '"', undefined, undefined, false, cache);
 				if (end === -1) break;
 				if (!quote && braceDepth === 0) {
+					markCaseStarted();
 					cmdPos = false;
 					wordStart = false;
 					prefixMod = undefined;
@@ -1782,6 +1837,7 @@ function collectConditionalHashOffsets(
 				continue;
 			}
 			if (!quote && next === "{") {
+				markCaseStarted();
 				braceDepth += 1;
 				cmdPos = false;
 				wordStart = false;
@@ -1794,6 +1850,7 @@ function collectConditionalHashOffsets(
 			const end = backtickEnd(line, i + 1);
 			if (end === -1) break;
 			if (!quote && braceDepth === 0) {
+				markCaseStarted();
 				cmdPos = false;
 				wordStart = false;
 				prefixMod = undefined;
@@ -1817,6 +1874,7 @@ function collectConditionalHashOffsets(
 			continue;
 		}
 		if (ch === "'" || ch === '"') {
+			markCaseStarted();
 			quote = ch;
 			cmdPos = false;
 			wordStart = false;
@@ -1824,6 +1882,7 @@ function collectConditionalHashOffsets(
 			continue;
 		}
 		if (ch === "\r" && line[i + 1] === "\n") continue;
+		const topCase = activeCase();
 		if (ch === "\n") {
 			if (skipHeredocs && pendingHeredocs.length > 0) {
 				const crlfOpener = i > 0 && line[i - 1] === "\r";
@@ -1835,20 +1894,43 @@ function collectConditionalHashOffsets(
 				pendingHeredocs.length = 0;
 				i = bodyPos - 1;
 			}
-			cmdPos = true;
+			if (topCase) {
+				if (topCase.phase === "word" && topCase.started) {
+					topCase.phase = "in";
+					topCase.started = false;
+				}
+				cmdPos = topCase.phase === "body";
+			} else {
+				cmdPos = true;
+			}
 			wordStart = true;
 			prefixMod = undefined;
 			continue;
 		}
 		if (ch === " " || ch === "\t") {
+			if (topCase?.phase === "word" && topCase.started) {
+				topCase.phase = "in";
+				topCase.started = false;
+			}
 			wordStart = true;
 			continue;
 		}
 		if (ch === "(") {
+			if (topCase?.phase === "pattern") {
+				if (!topCase.started) {
+					topCase.started = true;
+					wordStart = true;
+				} else {
+					topCase.extglob += 1;
+					wordStart = false;
+				}
+				continue;
+			}
 			const afterOpen = skipPosixLineContinuations(line, i + 1);
 			if (line[afterOpen] === "(") {
 				const arith = arithmeticDoubleParenEnd(line, i, undefined, undefined, false, cache);
 				if (arith !== undefined) {
+					markCaseStarted();
 					cmdPos = false;
 					wordStart = false;
 					prefixMod = undefined;
@@ -1856,32 +1938,83 @@ function collectConditionalHashOffsets(
 					continue;
 				}
 			}
-			parenStack.push("group");
+			markCaseStarted();
+			frameStack.push(cmdPos && wordStart ? { kind: "group" } : { kind: "wordparen" });
 			cmdPos = true;
 			wordStart = true;
 			prefixMod = undefined;
 			continue;
 		}
 		if (ch === ")") {
-			if (parenStack.length === 0 && stopAtCmdSubClose) {
+			if (topCase?.phase === "pattern") {
+				if (topCase.extglob > 0) {
+					topCase.extglob -= 1;
+					wordStart = false;
+				} else {
+					topCase.phase = "body";
+					cmdPos = true;
+					wordStart = true;
+					prefixMod = undefined;
+				}
+				continue;
+			}
+			if (frameStack.length === 0 && stopAtCmdSubClose) {
 				return i + 1;
 			}
-			const kind = parenStack.pop();
-			if (kind === "cmdsub") {
-				quote = quoteStack.pop();
+			if (topCase) {
+				cmdPos = false;
+				wordStart = false;
+				prefixMod = undefined;
+				continue;
+			}
+			const frame = frameStack.pop();
+			if (frame?.kind === "cmdsub") {
+				quote = frame.outerQuote;
 				if (!quote) {
 					cmdPos = false;
 					wordStart = false;
 					prefixMod = undefined;
 				}
-			} else {
+			} else if (frame?.kind === "group") {
 				cmdPos = true;
 				wordStart = true;
+				prefixMod = undefined;
+			} else {
+				cmdPos = false;
+				wordStart = false;
 				prefixMod = undefined;
 			}
 			continue;
 		}
 		if (ch === ";" || ch === "|" || ch === "&") {
+			if (topCase?.phase === "pattern") {
+				if (ch === "|") topCase.started = true;
+				cmdPos = false;
+				wordStart = true;
+				continue;
+			}
+			if (topCase?.phase === "body" && ch === ";") {
+				if (line[i + 1] === ";") {
+					i += line[i + 2] === "&" ? 2 : 1;
+					topCase.phase = "pattern";
+					topCase.started = false;
+					topCase.extglob = 0;
+					cmdPos = false;
+					wordStart = true;
+					prefixMod = undefined;
+					continue;
+				}
+				if (line[i + 1] === "&") {
+					i += 1;
+					topCase.phase = "pattern";
+					topCase.started = false;
+					topCase.extglob = 0;
+					cmdPos = false;
+					wordStart = true;
+					prefixMod = undefined;
+					continue;
+				}
+			}
 			cmdPos = true;
 			wordStart = true;
 			prefixMod = undefined;
@@ -1917,7 +2050,7 @@ function collectConditionalHashOffsets(
 		if (cmdPos && wordStart && ch === "[") {
 			const second = skipPosixLineContinuations(line, i + 1);
 			if (line[second] === "[") {
-				const closed = scanCondClose(line, second, budget, cache);
+				const closed = scanCondClose(line, second, budget, cache, depth + 1);
 				if (budget.exceeded) return -1;
 				if (closed !== undefined) {
 					for (const hashPos of closed.hashes) hashSet.add(hashPos);
@@ -1934,7 +2067,7 @@ function collectConditionalHashOffsets(
 				continue;
 			}
 		}
-		if (cmdPos && wordStart) {
+		if (wordStart && (cmdPos || topCase !== undefined)) {
 			let end = i;
 			let word = "";
 			while (end < line.length) {
@@ -1950,47 +2083,123 @@ function collectConditionalHashOffsets(
 			if (end > i) {
 				const next = line[end] ?? "";
 				const wordBoundary = end >= line.length || isPosixBlankOrNewline(line, end) || /[);|&<>]/.test(next);
-				if (wordBoundary) {
-					if (COMMAND_POSITION_KEYWORDS.has(word)) {
+				if (topCase?.phase === "word") {
+					topCase.started = true;
+					wordStart = false;
+					i = end - 1;
+					continue;
+				}
+				if (topCase?.phase === "in") {
+					if (word === "in" && wordBoundary) {
+						topCase.phase = "pattern";
+						topCase.started = false;
+						topCase.extglob = 0;
+					}
+					cmdPos = false;
+					wordStart = false;
+					i = end - 1;
+					continue;
+				}
+				if (topCase?.phase === "pattern") {
+					if (!topCase.started && word === "esac" && wordBoundary) {
+						frameStack.pop();
+						cmdPos = false;
 						wordStart = false;
 						prefixMod = undefined;
 						i = end - 1;
 						continue;
 					}
-					if (word === "time") {
-						wordStart = false;
-						prefixMod = "time";
-						i = end - 1;
-						continue;
-					}
-					if (prefixMod === "time" && (word === "-p" || word === "--")) {
-						wordStart = false;
-						i = end - 1;
-						continue;
-					}
-					if (word === "coproc") {
-						wordStart = false;
-						prefixMod = "coproc";
-						i = end - 1;
-						continue;
-					}
-					if (prefixMod === "coproc" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(word)) {
+					topCase.started = true;
+					wordStart = false;
+					i = end - 1;
+					continue;
+				}
+				if (cmdPos) {
+					if (topCase?.phase === "body" && word === "esac" && wordBoundary) {
+						frameStack.pop();
+						cmdPos = false;
 						wordStart = false;
 						prefixMod = undefined;
 						i = end - 1;
 						continue;
 					}
-					if (word === "function") {
-						wordStart = false;
-						prefixMod = "function";
-						i = end - 1;
-						continue;
-					}
-					if (prefixMod === "function" && word !== "") {
+					if (word === "case" && isPosixBlankOrNewline(line, end)) {
+						frameStack.push({ kind: "case", phase: "word", started: false, extglob: 0 });
+						cmdPos = false;
 						wordStart = false;
 						prefixMod = undefined;
 						i = end - 1;
 						continue;
+					}
+					if (wordBoundary) {
+						if (COMMAND_POSITION_KEYWORDS.has(word)) {
+							wordStart = false;
+							prefixMod = undefined;
+							i = end - 1;
+							continue;
+						}
+						if (word === "time") {
+							wordStart = false;
+							prefixMod = "time";
+							i = end - 1;
+							continue;
+						}
+						if (prefixMod === "time" && (word === "-p" || word === "--")) {
+							wordStart = false;
+							i = end - 1;
+							continue;
+						}
+						if (word === "coproc") {
+							wordStart = false;
+							prefixMod = "coproc";
+							i = end - 1;
+							continue;
+						}
+						if (prefixMod === "coproc" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(word)) {
+							wordStart = false;
+							prefixMod = undefined;
+							i = end - 1;
+							continue;
+						}
+						if (word === "function") {
+							wordStart = false;
+							prefixMod = "function";
+							i = end - 1;
+							continue;
+						}
+						if (prefixMod === "function" && word !== "") {
+							let look = end;
+							while (look < line.length && (line[look] === " " || line[look] === "\t")) look += 1;
+							if (line[look] === "(") {
+								let close = look + 1;
+								while (close < line.length && (line[close] === " " || line[close] === "\t")) close += 1;
+								if (line[close] === ")") {
+									wordStart = true;
+									prefixMod = undefined;
+									i = close;
+									continue;
+								}
+							}
+							wordStart = false;
+							prefixMod = undefined;
+							i = end - 1;
+							continue;
+						}
+					}
+					// POSIX function header `f()` / `f ()` keeps the body in command position.
+					if (word !== "") {
+						let look = end;
+						while (look < line.length && (line[look] === " " || line[look] === "\t")) look += 1;
+						if (line[look] === "(") {
+							let close = look + 1;
+							while (close < line.length && (line[close] === " " || line[close] === "\t")) close += 1;
+							if (line[close] === ")") {
+								wordStart = true;
+								prefixMod = undefined;
+								i = close;
+								continue;
+							}
+						}
 					}
 				}
 				cmdPos = false;
@@ -2000,6 +2209,7 @@ function collectConditionalHashOffsets(
 				continue;
 			}
 		}
+		markCaseStarted();
 		cmdPos = false;
 		wordStart = false;
 		prefixMod = undefined;
@@ -2073,6 +2283,7 @@ export function splitCommandSpans(
 	let inComment = false;
 	let wordStart = true;
 	let braceDepth = 0;
+	const parenIsGroupStack: boolean[] = [];
 	let prevUnescapedRedirect = false;
 	let prevUnescapedGt = false;
 	let sawEquals = false;
@@ -2523,7 +2734,14 @@ export function splitCommandSpans(
 			const prevTrimmed = getCurrent(index).trim();
 			const subshellOpen = prevTrimmed === "" || COMMAND_POSITION_KEYWORDS.has(prevTrimmed);
 			push(index);
-			wordStart = character !== "(" || subshellOpen;
+			if (character === "(") {
+				parenIsGroupStack.push(subshellOpen);
+				wordStart = subshellOpen;
+			} else if (character === ")") {
+				wordStart = parenIsGroupStack.pop() !== false;
+			} else {
+				wordStart = true;
+			}
 			prevUnescapedRedirect = false;
 			prevUnescapedGt = false;
 			continue;
@@ -2564,6 +2782,7 @@ export function splitCommandSpans(
 interface SubstitutionFrame {
 	readonly kind: "cmdsub" | "subshell" | "brace" | "case";
 	readonly openIndex?: number;
+	readonly isGroup?: boolean;
 	quote?: '"' | "'";
 	readonly inDoubleQuote?: boolean;
 	cmdPos: boolean;
@@ -2930,6 +3149,7 @@ function commandSubstitutionEnd(
 			frame.prefixMod = undefined;
 			stack.push({
 				kind: "subshell",
+				isGroup: isSubshell,
 				cmdPos: isSubshell,
 				wordStart: isSubshell,
 			});
@@ -2957,7 +3177,9 @@ function commandSubstitutionEnd(
 			}
 			if (!stack.length) return index + 1;
 			const parent = stack.at(-1)!;
-			if (parent.kind !== "brace" && !parent.quote) parent.wordStart = true;
+			if (parent.kind !== "brace" && !parent.quote) {
+				parent.wordStart = popped.kind === "subshell" && popped.isGroup === true;
+			}
 			continue;
 		}
 		if (ch === ";" || ch === "|" || ch === "&") {

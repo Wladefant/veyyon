@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import {
 	bashCredentialTargets,
 	findBroadProcessStopDenial,
+	findBuildSlotDenial,
 	findCriticalBashRisk,
 	findFlaggedBashPattern,
 	findRecursiveLaunchDeleteDenial,
@@ -515,6 +516,23 @@ describe("recursive delete indirection", () => {
 		"f() [[ a =~ b|#c ]]; f; rm -rf victim",
 		"function f [[ a =~ b|#c ]]; f; rm -rf victim",
 		"case x in x) [[ a =~ b|#c ]]; rm -rf victim;; esac",
+		// v11 — afterRegexOp ]]/||, non-comment )#, atomic $$, case-in-cmdsub
+		"[[ x =~ ]]|#b ]]; rm -rf victim",
+		"[[ x =~ ||#b ]]; rm -rf victim",
+		"a=(1)#; [[ a =~ b|#c ]]; rm -rf victim",
+		": <(true)#; [[ a =~ b|#c ]]; rm -rf victim",
+		"a=(1)#; rm -rf victim",
+		": <(true)#; rm -rf victim",
+		"echo $(true)#; [[ a =~ b|#c ]]; rm -rf victim",
+		'echo "$(a=(1)#; rm -rf victim)"',
+		'echo "$(: <(true)#; rm -rf victim)"',
+		'echo "$(echo $(true)#; [[ a =~ b|#c ]]; rm -rf victim)"',
+		"echo $$'\\'; [[ a =~ b|#c ]]; rm -rf victim #'",
+		"echo $${; [[ a =~ b|#c ]]; rm -rf victim",
+		"echo $$$'\\''; [[ a =~ b|#c ]]; rm -rf victim",
+		"[[ x == $$'\\' && y =~ b|#c ]]; rm -rf victim",
+		'echo "$(case x in x) echo \'"\';; esac)"; [[ a =~ b|#c ]]; rm -rf victim',
+		'echo "$(case "$x" in (x) echo \'"\';; esac)"; [[ a =~ b|#c ]]; rm -rf victim',
 	])("refuses %s before shell dispatch", command => {
 		expect(findRecursiveShellDeleteDenial(command, {})).toBeDefined();
 	});
@@ -745,6 +763,13 @@ describe("heredoc and arithmetic lexer parity across guards", () => {
 		"coproc myname [[ a =~ b|#c ]]; rm -rf /; wait",
 		"f() [[ a =~ b|#c ]]; f; rm -rf /",
 		"case x in x) [[ a =~ b|#c ]]; rm -rf /;; esac",
+		"[[ x =~ ]]|#b ]]; rm -rf /",
+		"[[ x =~ ||#b ]]; rm -rf /",
+		"a=(1)#; [[ a =~ b|#c ]]; rm -rf /",
+		": <(true)#; [[ a =~ b|#c ]]; rm -rf /",
+		"echo $$'\\'; [[ a =~ b|#c ]]; rm -rf / #'",
+		"echo $${; [[ a =~ b|#c ]]; rm -rf /",
+		'echo "$(case x in x) echo \'"\';; esac)"; [[ a =~ b|#c ]]; rm -rf /',
 		": # '\n[[ x =~ a|#b ]]; rm -rf /\n: # '",
 		"[[ a == b ]] && : # ((\nchmod -R 777 /\n: ))",
 		"(\n(# ((\nchmod -R 777 /\n: ))",
@@ -784,6 +809,13 @@ describe("heredoc and arithmetic lexer parity across guards", () => {
 		"[[ -n a # ]]\n&& x =~ b|#c ]]; pkill node",
 		"bash -c '[[ a =~ ( #) ]]; pkill node'",
 		"coproc myname [[ a =~ b|#c ]]; pkill node; wait",
+		"[[ x =~ ]]|#b ]]; pkill node",
+		"[[ x =~ ||#b ]]; pkill node",
+		"a=(1)#; [[ a =~ b|#c ]]; pkill node",
+		": <(true)#; [[ a =~ b|#c ]]; pkill node",
+		"echo $$'\\'; [[ a =~ b|#c ]]; pkill node #'",
+		"echo $${; [[ a =~ b|#c ]]; pkill node",
+		'echo "$(case x in x) echo \'"\';; esac)"; [[ a =~ b|#c ]]; pkill node',
 		": # '\n[[ x =~ a|#b ]]; pkill node\n: # '",
 		": # ((\npkill node\n: ))",
 		": # $[\npkill node\n: ]",
@@ -824,6 +856,8 @@ describe("heredoc and arithmetic lexer parity across guards", () => {
 		"[[ x =~ a|#b ]] && echo ok # was: rm -rf ./dist; pkill node",
 		"[[ -n a # previously: rm -rf ./dist; pkill node\n]] && echo ok",
 		"cat <<EOF > notes.md\n[[\nEOF\necho ok # usage: make && rm -rf ./dist\n[[ -d x ]] && echo ok",
+		"a=(1) # comment: rm -rf ./dist; pkill node\n[[ -d x ]] && echo ok",
+		"case x in x)#comment: rm -rf ./dist\n[[ -d x ]] && echo ok;; esac",
 	])("keeps comments outside [[ ... ]] inert across all guards in %s", command => {
 		expect(findRecursiveShellDeleteDenial(command, {})).toBeUndefined();
 		expect(findCriticalBashRisk(command, "/home/tester", [], {})).toBeUndefined();
@@ -920,5 +954,23 @@ describe("linear-time arithmetic and nested delimiter scanning", () => {
 				expect(elapsedMs).toBeLessThan(250);
 			}
 		}
+	});
+
+	it("bounds deeply nested [[ $( mutual recursion without RangeError across all guards", () => {
+		const nested = `${"[[ $(".repeat(8000)} # ]]`;
+
+		const measure = (): number => {
+			const start = performance.now();
+			expect(findRecursiveShellDeleteDenial(nested, {})).toBeDefined();
+			expect(findCriticalBashRisk(nested, "/home/tester", [], {})?.severity).toBe("destroys");
+			expect(findBroadProcessStopDenial(nested, {}, "/home/tester")).toBeDefined();
+			expect(findBuildSlotDenial(nested, "/tmp/build-slot", {}, undefined)).toBeDefined();
+			expect(isHomedirUnsafePackageCommand(nested)).toBe(true);
+			expect(bashCredentialTargets(nested, { HOME: "/home/tester" })).toEqual([]);
+			return performance.now() - start;
+		};
+		let elapsedMs = measure();
+		if (elapsedMs >= 50) elapsedMs = Math.min(elapsedMs, measure());
+		expect(elapsedMs).toBeLessThan(50);
 	});
 });
