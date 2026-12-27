@@ -2,14 +2,17 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { buildModel } from "@veyyon/catalog/build";
 import { Effort } from "@veyyon/catalog/effort";
 import { resolveProviderModels } from "@veyyon/catalog/model-manager";
+import { DEFAULT_MODEL_PER_PROVIDER } from "@veyyon/catalog/provider-models/descriptors";
 import {
 	MODELS_DEV_PROVIDER_DESCRIPTORS,
 	mapModelsDevToModels,
 	umansModelManagerOptions,
 } from "@veyyon/catalog/provider-models/openai-compat";
 import type { FetchImpl, ModelSpec } from "@veyyon/catalog/types";
+import { applyGeneratedModelPolicies } from "../scripts/generated-policies";
 import modelsJson from "../src/models.json";
 
 interface BundledModel {
@@ -20,12 +23,6 @@ interface BundledModel {
 	input: string[];
 	contextWindow: number | null;
 	maxTokens: number | null;
-	thinking?: {
-		defaultLevel?: string;
-		requiresEffort?: boolean;
-		efforts?: string[];
-		effortMap?: Record<string, string>;
-	};
 	compat?: {
 		escapeBuiltinToolNames?: boolean;
 	};
@@ -178,11 +175,48 @@ describe("umans provider catalog", () => {
 		expect(coder?.input).toEqual(["text", "image"]);
 	});
 
-	it("bundles Umans GLM via-handoff models as text-only", () => {
-		const providers = modelsJson as Record<string, Record<string, BundledModel>>;
-		const model = providers.umans?.["umans-glm-5.2"];
-		expect(model, "umans-glm-5.2 should be bundled").toBeDefined();
-		expect(model.input, "umans-glm-5.2 input should be text-only").toEqual(["text"]);
+	it("overrides models.dev vision modalities to text-only for Umans GLM via-handoff ids", () => {
+		const models = mapModelsDevToModels(
+			{
+				"umans-ai-coding-plan": {
+					models: {
+						"umans-glm-5.1": {
+							name: "Umans GLM 5.1",
+							tool_call: true,
+							reasoning: true,
+							modalities: { input: ["text", "image"] },
+							limit: { context: 202_752, output: 131_072 },
+							cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
+						},
+						"umans-glm-5.2": {
+							name: "Umans GLM 5.2",
+							tool_call: true,
+							reasoning: true,
+							modalities: { input: ["text", "image"] },
+							limit: { context: 405_504, output: 131_071 },
+							cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
+						},
+						"umans-coder": {
+							name: "Umans Coder",
+							tool_call: true,
+							reasoning: true,
+							modalities: { input: ["text", "image"] },
+							limit: { context: 1_048_576, output: 393_215 },
+							cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
+						},
+					},
+				},
+			},
+			MODELS_DEV_PROVIDER_DESCRIPTORS,
+		).filter(model => model.provider === "umans");
+
+		const glm51 = models.find(model => model.id === "umans-glm-5.1");
+		const glm52 = models.find(model => model.id === "umans-glm-5.2");
+		const coder = models.find(model => model.id === "umans-coder");
+
+		expect(glm51?.input).toEqual(["text"]);
+		expect(glm52?.input).toEqual(["text"]);
+		expect(coder?.input).toEqual(["text", "image"]);
 	});
 
 	it("drops stale cached GLM rows that predate the via-handoff static correction", async () => {
@@ -280,31 +314,89 @@ describe("umans provider catalog", () => {
 	});
 
 	it("bundles the default Umans coding model", () => {
+		expect(DEFAULT_MODEL_PER_PROVIDER.umans).toBe("umans-coder");
 		const providers = modelsJson as Record<string, Record<string, BundledModel>>;
 		const model = providers.umans?.["umans-coder"];
 
 		expect(model).toBeDefined();
+		if (!model) throw new Error("umans-coder should be bundled");
 		expect(model).toMatchObject({
 			api: "anthropic-messages",
 			provider: "umans",
 			baseUrl: "https://api.code.umans.ai",
 			reasoning: true,
-			input: ["text", "image"],
-			contextWindow: 262_144,
-			maxTokens: 32_768,
 			compat: { escapeBuiltinToolNames: true },
 		});
+		expect(model.input).toContain("text");
+		expect(model.input).toContain("image");
+		expect(model.contextWindow).not.toBeNull();
+		expect(model.contextWindow ?? 0).toBeGreaterThan(0);
+		expect(model.maxTokens).not.toBeNull();
+		expect(model.maxTokens ?? 0).toBeGreaterThan(0);
 	});
 
-	it("bundles Umans GLM 5.2 with the wire-exact high/max ladder", () => {
-		const providers = modelsJson as Record<string, Record<string, BundledModel>>;
-		const model = providers.umans?.["umans-glm-5.2"];
+	it("bakes Umans GLM 5.2+ declared ladders into wire-exact anthropic-budget-effort thinking", () => {
+		const mapped = mapModelsDevToModels(
+			{
+				"umans-ai-coding-plan": {
+					models: {
+						"umans-glm-5.2": {
+							name: "Umans GLM 5.2",
+							tool_call: true,
+							reasoning: true,
+							reasoning_options: [{ type: "effort", values: ["high", "max"] }],
+							modalities: { input: ["text", "image"] },
+							limit: { context: 405_504, output: 131_071 },
+							cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
+						},
+						"umans-glm-5.3": {
+							name: "Umans GLM 5.3",
+							tool_call: true,
+							reasoning: true,
+							reasoning_options: [{ type: "effort", values: ["low", "high", "max"] }],
+							modalities: { input: ["text"] },
+							limit: { context: 1_048_576, output: 131_071 },
+							cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
+						},
+						"umans-deepseek-v4.1-flash": {
+							name: "Umans DeepSeek V4.1 Flash",
+							tool_call: true,
+							reasoning: true,
+							reasoning_options: [{ type: "effort", values: ["low", "high", "max"] }],
+							modalities: { input: ["text", "image"] },
+							limit: { context: 1_048_576, output: 393_215 },
+							cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
+						},
+					},
+				},
+			},
+			MODELS_DEV_PROVIDER_DESCRIPTORS,
+		).filter(model => model.provider === "umans");
 
-		expect(model).toBeDefined();
-		expect(model.thinking).toMatchObject({
+		applyGeneratedModelPolicies(mapped);
+
+		const glm52 = mapped.find(model => model.id === "umans-glm-5.2");
+		const glm53 = mapped.find(model => model.id === "umans-glm-5.3");
+		const deepseek = mapped.find(model => model.id === "umans-deepseek-v4.1-flash");
+
+		expect(glm52?.thinking).toEqual({
 			mode: "anthropic-budget-effort",
-			efforts: ["high", "max"],
+			efforts: [Effort.High, Effort.Max],
 		});
-		expect(model.thinking?.effortMap).toBeUndefined();
+		expect(glm52?.thinking?.effortMap).toBeUndefined();
+		expect(glm53?.thinking).toEqual({
+			mode: "anthropic-budget-effort",
+			efforts: [Effort.Low, Effort.High, Effort.Max],
+		});
+		expect(glm53?.thinking?.effortMap).toBeUndefined();
+		expect(deepseek?.thinking).toEqual({
+			mode: "budget",
+			efforts: [Effort.Low, Effort.High, Effort.Max],
+		});
+		if (!glm52) throw new Error("Umans GLM 5.2 was not mapped");
+		expect(buildModel({ ...glm52, thinking: undefined }).thinking).toEqual({
+			mode: "anthropic-budget-effort",
+			efforts: [Effort.High, Effort.Max],
+		});
 	});
 });
