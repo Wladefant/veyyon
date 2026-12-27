@@ -31,7 +31,6 @@ import {
 import { mcpOAuthCredentialId } from "../../../mcp/oauth-flow";
 import type { MCPHttpServerConfig, MCPServerConfig, MCPServerConnection, MCPSseServerConfig } from "../../../mcp/types";
 import { MCP_REMOVE_USAGE, parseMcpAddCommand, parseMcpRemoveArgs } from "../../../slash-commands/helpers/mcp-args";
-import { withIcon } from "../../../theme/icon-label";
 import { theme } from "../../../theme/theme-binding";
 import { shortenPath } from "../../../tools/core/render-utils";
 import { MCPAddWizard } from "../components/dialogs/mcp-add-wizard";
@@ -42,16 +41,26 @@ import {
 	addedServerMessage,
 	addFailureTip,
 	alreadySetMessage,
+	clearedAuthMessage,
 	connectionErrorsMessage,
+	disabledServerMessage,
+	discoveredServerNotFoundError,
 	enabledMessage,
 	McpConnectingBlock,
 	type McpConnectionState,
 	mcpHelpText,
 	reauthorizedMessage,
+	reconnectedServerMessage,
+	reloadCompleteMessage,
+	removedServerMessage,
+	runtimeServerAddRefusal,
+	runtimeServerModifyRefusal,
+	runtimeServerRemoveRefusal,
 	testedServerMessage,
 	testFailureTip,
 } from "./mcp-command-output";
 import {
+	loginForQuickAdd,
 	loginWithMcpOAuth,
 	MCPOAuthCancelledError,
 	oauthEndpointsForAuthFailure,
@@ -59,6 +68,7 @@ import {
 	persistOAuthResult,
 	reauthClient,
 	stdioOAuthRefusal,
+	stripOAuthAuth,
 } from "./mcp-oauth-login";
 import { notificationsReport, promptsReport, resourcesReport, serverListReport } from "./mcp-server-reports";
 import { McpSmitheryCommands } from "./mcp-smithery-commands";
@@ -165,9 +175,7 @@ export class MCPCommandController {
 		}
 		const { quickConfig, initialName } = parsed;
 		if (initialName && this.#isRuntimeServer(initialName)) {
-			this.ctx.showError(
-				`MCP server "${initialName}" is provided by --mcp-config for this run and cannot be added to profile mcp.json. Choose a different server name.`,
-			);
+			this.ctx.showError(runtimeServerAddRefusal(initialName));
 			return;
 		}
 		if (!quickConfig || !initialName) {
@@ -221,43 +229,12 @@ export class MCPCommandController {
 			return undefined;
 		}
 		try {
-			return await this.#loginForQuickAdd(config, oauth);
+			return await loginForQuickAdd(this.ctx, config, oauth);
 		} catch (error) {
 			if (error instanceof MCPOAuthCancelledError) this.ctx.showStatus(`Add cancelled for "${name}"`);
 			else this.ctx.showError(`OAuth flow failed for "${name}": ${errorMessage(error)}`);
 			return undefined;
 		}
-	}
-
-	/** Log in to the server a quick add names and fold the credential into its config. */
-	async #loginForQuickAdd(
-		config: MCPHttpServerConfig | MCPSseServerConfig,
-		oauth: OAuthEndpoints,
-	): Promise<MCPServerConfig> {
-		const resource = oauth.resource ?? config.url;
-		const resourceIsFallback = !oauth.resource;
-		const result = await loginWithMcpOAuth(
-			this.ctx,
-			oauth.authorizationUrl,
-			oauth.tokenUrl,
-			oauth.clientId ?? config.oauth?.clientId ?? "",
-			config.oauth?.clientSecret ?? "",
-			oauth.scopes ?? "",
-			{
-				...oauthRedirectOptions(config.oauth),
-				registrationUrl: oauth.registrationUrl,
-				serverUrl: config.url,
-				resource,
-				stripSameOriginResource: resourceIsFallback,
-			},
-		);
-		return persistOAuthResult(config, result, {
-			tokenUrl: oauth.tokenUrl,
-			resource,
-			stripSameOriginResource: resourceIsFallback,
-			clientId: oauth.clientId,
-			userClientSecret: config.oauth?.clientSecret,
-		});
 	}
 
 	/** Open the `/mcp add` wizard card, prefilled with `initialName`. */
@@ -447,9 +424,7 @@ export class MCPCommandController {
 
 	async #handleWizardComplete(name: string, config: MCPServerConfig): Promise<void> {
 		if (this.#isRuntimeServer(name)) {
-			this.ctx.showError(
-				`MCP server "${name}" is provided by --mcp-config for this run and cannot be added to profile mcp.json. Choose a different server name.`,
-			);
+			this.ctx.showError(runtimeServerAddRefusal(name));
 			return;
 		}
 		try {
@@ -539,9 +514,7 @@ export class MCPCommandController {
 			const config = await readMCPConfigFile(filePath);
 			if (!config.mcpServers?.[name]) {
 				if (this.#isRuntimeServer(name)) {
-					this.ctx.showError(
-						`MCP server "${name}" is provided by --mcp-config for this run and is not stored in ${shortenPath(filePath)}.`,
-					);
+					this.ctx.showError(runtimeServerRemoveRefusal(name, filePath));
 					return;
 				}
 				this.ctx.showError(`Server "${name}" not found in ${shortenPath(filePath)}.`);
@@ -559,9 +532,7 @@ export class MCPCommandController {
 			// Reload MCP manager
 			await this.#reloadMCP();
 
-			this.#showMessage(
-				["", theme.fg("success", `- Removed server "${name}" from ${shortenPath(filePath)}`), ""].join("\n"),
-			);
+			this.#showMessage(removedServerMessage(name, filePath));
 		} catch (error) {
 			this.ctx.showError(`Failed to remove server: ${errorMessage(error)}`);
 		}
@@ -662,12 +633,7 @@ export class MCPCommandController {
 			// is usually looking at a `mcp.json` in the repository they are
 			// standing in, and nothing reads that. Silently reporting "not
 			// found" left them re-editing a file no session ever loads.
-			this.ctx.showError(
-				`MCP server "${name}" is not configured, so there is nothing to ${enabled ? "enable" : "disable"}. ` +
-					`Veyyon reads MCP servers from ${shortenPath(userConfigPath)} and from the editor configs ` +
-					`${theme.fg("accent", "/mcp list")} names; a repository's own mcp.json, .mcp.json or .veyyon/mcp.json is never loaded. ` +
-					`Fix: run ${theme.fg("accent", `/mcp add ${name} run <command...>`)} to configure it for this profile.`,
-			);
+			this.ctx.showError(discoveredServerNotFoundError(name, enabled, userConfigPath));
 			return;
 		}
 		if (isCurrentlyDisabled === !enabled) {
@@ -683,7 +649,7 @@ export class MCPCommandController {
 		if (!enabled) {
 			await this.ctx.mcpManager?.disconnectServer(name);
 			await this.ctx.session.refreshMCPTools(this.ctx.mcpManager?.getTools() ?? []);
-			this.#showMessage(["", theme.fg("muted", `${theme.status.disabled} Disabled ${label}`), ""].join("\n"));
+			this.#showMessage(disabledServerMessage(label));
 			return;
 		}
 		await this.#connectEnabledMCPServer(name);
@@ -704,9 +670,7 @@ export class MCPCommandController {
 				return;
 			}
 			if (found.runtime) {
-				this.ctx.showError(
-					`MCP server "${name}" is provided by --mcp-config for this run and cannot be modified in profile mcp.json. Update the --mcp-config file instead.`,
-				);
+				this.ctx.showError(runtimeServerModifyRefusal(name));
 				return;
 			}
 
@@ -718,9 +682,7 @@ export class MCPCommandController {
 				return;
 			}
 			await this.#reloadMCP();
-			this.#showMessage(
-				["", theme.fg("success", `- Cleared auth for "${name}" (${found.scope} config)`), ""].join("\n"),
-			);
+			this.#showMessage(clearedAuthMessage(name, found.scope));
 		} catch (error) {
 			this.ctx.showError(`Failed to clear auth: ${errorMessage(error)}`);
 		}
@@ -754,9 +716,7 @@ export class MCPCommandController {
 				return;
 			}
 			if (found.runtime) {
-				this.ctx.showError(
-					`MCP server "${name}" is provided by --mcp-config for this run and cannot be modified in profile mcp.json. Update the --mcp-config file instead.`,
-				);
+				this.ctx.showError(runtimeServerModifyRefusal(name));
 				return;
 			}
 			if (found.config.enabled === false) {
@@ -856,14 +816,7 @@ export class MCPCommandController {
 			this.#showMessage(["", theme.fg("muted", "Reloading MCP servers and runtime tools..."), ""].join("\n"));
 			await this.#reloadMCP();
 			const connectedCount = this.ctx.mcpManager?.getConnectedServers().length ?? 0;
-			this.#showMessage(
-				[
-					"",
-					theme.fg("success", withIcon(theme.icon.loop, "MCP reload complete")),
-					`  Connected servers: ${connectedCount}`,
-					"",
-				].join("\n"),
-			);
+			this.#showMessage(reloadCompleteMessage(connectedCount));
 		} catch (error) {
 			this.ctx.showError(`Failed to reload MCP: ${errorMessage(error)}`);
 		}
@@ -892,14 +845,7 @@ export class MCPCommandController {
 				// that would broaden the selection to all server tools.
 				await this.ctx.session.refreshMCPTools(this.ctx.mcpManager.getTools());
 				const serverTools = this.ctx.mcpManager.getTools().filter(t => t.mcpServerName === name);
-				this.#showMessage(
-					[
-						"\n",
-						theme.fg("success", `${theme.status.enabled} Reconnected to "${name}"`),
-						`  Tools: ${serverTools.length}`,
-						"\n",
-					].join("\n"),
-				);
+				this.#showMessage(reconnectedServerMessage(name, serverTools.length));
 			} else {
 				this.ctx.showError(`Failed to reconnect to "${name}". Check server status and logs.`);
 			}
@@ -1003,10 +949,4 @@ async function findConfiguredServer(name: string): Promise<ConfiguredServer | nu
 	const config = userConfig.mcpServers?.[name];
 	if (!config) return null;
 	return { filePath: userPath, scope: "user", config };
-}
-
-function stripOAuthAuth(config: MCPServerConfig): MCPServerConfig {
-	const next = { ...config };
-	delete next.auth;
-	return next;
 }

@@ -13,6 +13,9 @@
  *  - nothing moves while a response streams.
  *
  * Gap: what `moveToCwd` relocates (session file, artifacts) and re-scopes is owned by the session suites.
+ *
+ * Subject: `modes/terminal/controllers/session-move-controller.ts`, driven through
+ * `CommandController.handleMoveCommand`.
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";

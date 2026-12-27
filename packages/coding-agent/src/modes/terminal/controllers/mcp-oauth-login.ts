@@ -16,7 +16,12 @@ import {
 	resolveOAuthScopes,
 } from "../../../mcp";
 import { MCPOAuthFlow, type MCPStoredOAuthCredential, mcpOAuthCredentialId } from "../../../mcp/oauth-flow";
-import type { MCPServerConfig, MCPStdioServerConfig } from "../../../mcp/types";
+import type {
+	MCPHttpServerConfig,
+	MCPServerConfig,
+	MCPSseServerConfig,
+	MCPStdioServerConfig,
+} from "../../../mcp/types";
 import { theme } from "../../../theme/theme-binding";
 import { copyToClipboard } from "../../../utils/clipboard";
 import { openPath } from "../../../utils/open";
@@ -517,4 +522,43 @@ export function stdioOAuthRefusal(config: MCPStdioServerConfig): Error {
 			? `this server proxies OAuth through mcp-remote, which caches tokens machine-wide in ~/.mcp-auth (shared across every Veyyon profile). Clear ~/.mcp-auth to force a fresh login, or replace the proxy with ${httpHint} so Veyyon manages OAuth per profile.`
 			: `stdio servers manage their own credentials, so Veyyon has no OAuth to reauthorize. If the service supports OAuth over HTTP, configure it as ${httpHint} instead.`,
 	);
+}
+
+/** Log in to the server a quick add names and fold the credential into its config. */
+export async function loginForQuickAdd(
+	ctx: McpOAuthLoginContext,
+	config: MCPHttpServerConfig | MCPSseServerConfig,
+	oauth: OAuthEndpoints,
+): Promise<MCPServerConfig> {
+	const resource = oauth.resource ?? config.url;
+	const resourceIsFallback = !oauth.resource;
+	const result = await loginWithMcpOAuth(
+		ctx,
+		oauth.authorizationUrl,
+		oauth.tokenUrl,
+		oauth.clientId ?? config.oauth?.clientId ?? "",
+		config.oauth?.clientSecret ?? "",
+		oauth.scopes ?? "",
+		{
+			...oauthRedirectOptions(config.oauth),
+			registrationUrl: oauth.registrationUrl,
+			serverUrl: config.url,
+			resource,
+			stripSameOriginResource: resourceIsFallback,
+		},
+	);
+	return persistOAuthResult(config, result, {
+		tokenUrl: oauth.tokenUrl,
+		resource,
+		stripSameOriginResource: resourceIsFallback,
+		clientId: oauth.clientId,
+		userClientSecret: config.oauth?.clientSecret,
+	});
+}
+
+/** Shallow copy of `config` with its `auth` block removed so a probe or reauth starts unauthenticated. */
+export function stripOAuthAuth(config: MCPServerConfig): MCPServerConfig {
+	const next = { ...config };
+	delete next.auth;
+	return next;
 }
