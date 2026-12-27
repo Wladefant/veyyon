@@ -1030,10 +1030,10 @@ export function recordExternalWriteOutcome(
 export function assertCallerExecutionAllowed(
 	session: ToolSession,
 	signal: AbortSignal | undefined,
-	options: { isExternalWrite: boolean },
+	options: { isExternalWrite: boolean; abortMessage?: string },
 ): void {
 	if (signal?.aborted) {
-		throw new ToolAbortError();
+		throw new ToolAbortError(options.abortMessage);
 	}
 	const owner = session.getOwningAgentSession?.();
 	if (owner?.isTurnsFencedForCancellation) {
