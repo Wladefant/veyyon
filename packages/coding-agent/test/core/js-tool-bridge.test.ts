@@ -224,24 +224,49 @@ describe("callSessionTool", () => {
 
 	it("redacts status previews before truncating without changing the explicit result", async () => {
 		const token = "credential-sentinel-123456789";
-		const text = `${"x".repeat(460)} Authorization: Bearer ${token}`;
-		for (const name of ["read", "bash"]) {
-			const tool = createTool(name, async () => ({
-				content: [{ type: "text", text }],
-				details: { isError: true },
-			}));
-			const events: unknown[] = [];
-			const result = await callSessionTool(
-				name,
-				{},
-				{
-					session: createSession([tool]),
-					emitStatus: event => events.push(event),
-				},
-			);
-			expect(JSON.stringify(events)).not.toContain("credential-sentinel");
-			expect(JSON.stringify(events)).toContain("<redacted");
-			expect(result).toMatchObject({ text });
+		const cases = [
+			{
+				text: `${"x".repeat(460)} Authorization: Bearer ${token}`,
+				expectedSummary: `${"x".repeat(460)} Authorization: [REDACTED]`,
+				forbiddenFragment: "credential-sentinel",
+			},
+			{
+				// Only 4 chars of the bare Bearer token precede the 500-char cap, so
+				// truncating before redaction would miss the 8-char Bearer minimum and leak "cred".
+				text: `${"x".repeat(488)} Bearer ${token}`,
+				expectedSummary: `${"x".repeat(488)} Bearer <red`,
+				forbiddenFragment: token.slice(0, 4),
+			},
+		] as const;
+		for (const { text, expectedSummary, forbiddenFragment } of cases) {
+			for (const name of ["read", "bash"] as const) {
+				const tool = createTool(name, async () => ({
+					content: [{ type: "text", text }],
+					details: { isError: true },
+				}));
+				const events: Array<Record<string, unknown>> = [];
+				const result = await callSessionTool(
+					name,
+					{},
+					{
+						session: createSession([tool]),
+						emitStatus: event => events.push(event),
+					},
+				);
+				const serialized = JSON.stringify(events);
+				expect(serialized).not.toContain(token);
+				expect(serialized).not.toContain(forbiddenFragment);
+				const summaryField = name === "read" ? "preview" : "output";
+				expect(events).toEqual([
+					expect.objectContaining({
+						op: name === "read" ? "read" : "run",
+						[summaryField]: expectedSummary,
+						hasError: true,
+						error: expectedSummary,
+					}),
+				]);
+				expect(result).toMatchObject({ text });
+			}
 		}
 	});
 
