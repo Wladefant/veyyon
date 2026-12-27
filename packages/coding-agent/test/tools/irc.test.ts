@@ -944,6 +944,9 @@ describe("IRC", () => {
 				ts: Date.now(),
 			});
 			expect(outcome).toBe("woken");
+			// Idle wakes run detached via #wakeForIrc and await pre-prompt recovery
+			// (such as fallback-primary restoration) before invoking agent.prompt.
+			await session.waitForIdle();
 			expect(promptSpy).toHaveBeenCalledTimes(1);
 			// The idle wake (IrcDelivery's wake turn) batches records into one prompt —
 			// even a lone incoming message is delivered as a one-element array.
@@ -970,6 +973,7 @@ describe("IRC", () => {
 				body: "child report",
 				ts: Date.now(),
 			});
+			await session.waitForIdle();
 
 			const prompted = (promptSpy.mock.calls[0]![0] as unknown as CustomMessage[])[0]!;
 			expect(prompted.content).toContain("Relationship to recipient: child.");
@@ -999,6 +1003,7 @@ describe("IRC", () => {
 				body: "unverified sender",
 				ts: Date.now(),
 			});
+			await session.waitForIdle();
 
 			const prompted = promptSpy.mock.calls.map(call => (call[0] as unknown as CustomMessage[])[0]!);
 			expect(prompted[0]?.content).toContain("Sender lineage: parent unverified;");
@@ -1019,6 +1024,7 @@ describe("IRC", () => {
 				body: "unverified recipient",
 				ts: Date.now(),
 			});
+			await session.waitForIdle();
 
 			const prompted = (promptSpy.mock.calls[0]![0] as unknown as CustomMessage[])[0]!;
 			expect(prompted.content).toContain("Recipient direct parent: unverified.");
@@ -1050,6 +1056,7 @@ describe("IRC", () => {
 				body: "dangling lineage",
 				ts: Date.now(),
 			});
+			await session.waitForIdle();
 
 			const prompted = (promptSpy.mock.calls[0]![0] as unknown as CustomMessage[])[0]!;
 			expect(prompted.content).toContain("Recipient direct parent: unverified.");
