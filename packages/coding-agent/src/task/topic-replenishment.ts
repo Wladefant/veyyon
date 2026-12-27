@@ -974,6 +974,10 @@ export async function recordNativeDispatch(
 	if (!result.recorded || result.run_id !== runId || result.task_handle !== taskHandle) {
 		throw new Error("Native dispatch reply did not confirm the requested run and handle");
 	}
+	const workerId = workerIdFromTaskHandle(taskHandle);
+	if (workerId) {
+		bindReservationWorker(ledgerPath, ticketId, runId, workerId);
+	}
 }
 
 /**
@@ -1064,16 +1068,48 @@ interface ActiveLeaseFrame {
 	readonly postLeaseCallbacks: Map<string, Array<() => void>>;
 }
 
+interface ReplenishmentReservation {
+	readonly runId: string;
+	workerId?: string;
+}
+
 const replenishmentTails = new Map<string, Promise<void>>();
-const replenishmentReservations = new Map<string, Map<string, string>>();
+const replenishmentReservations = new Map<string, Map<string, ReplenishmentReservation>>();
 const activeReplenishmentLeases = new AsyncLocalStorage<ActiveLeaseFrame>();
+
+function normalizeLedgerKey(ledgerPath: string): string {
+	const resolved = path.resolve(ledgerPath);
+	return process.platform === "win32" ? resolved.replace(/^[a-z]:/, match => match.toUpperCase()) : resolved;
+}
+
+function workerIdFromTaskHandle(taskHandle: string): string | undefined {
+	const trimmed = taskHandle.trim();
+	if (!trimmed) return undefined;
+	if (trimmed.startsWith("agent://")) {
+		const id = trimmed.slice("agent://".length).trim();
+		return id || undefined;
+	}
+	return trimmed;
+}
+
+function bindReservationWorker(
+	ledgerPath: string,
+	ticketId: string,
+	runId: string | undefined,
+	workerId: string,
+): void {
+	const trimmedWorker = workerId.trim();
+	if (!ticketId || !trimmedWorker) return;
+	const reservations = replenishmentReservations.get(normalizeLedgerKey(ledgerPath));
+	const entry = reservations?.get(ticketId);
+	if (!entry) return;
+	if (runId !== undefined && entry.runId !== runId) return;
+	entry.workerId = trimmedWorker;
+}
 
 async function withReplenishmentLease<T>(key: string, run: () => Promise<T>): Promise<T> {
 	const previous = replenishmentTails.get(key) ?? Promise.resolve();
-	let release!: () => void;
-	const reservation = new Promise<void>(resolve => {
-		release = resolve;
-	});
+	const { promise: reservation, resolve: release } = Promise.withResolvers<void>();
 	const tail = previous.then(() => reservation);
 	replenishmentTails.set(key, tail);
 	await previous;
@@ -1101,6 +1137,7 @@ async function withReplenishmentLease<T>(key: string, run: () => Promise<T>): Pr
 
 export class TopicReplenishmentEngine {
 	readonly ledgerPath: string;
+	readonly #ledgerKey: string;
 	executor?: (ticket: ClaimedTicket) => Promise<unknown>;
 	readonly minFloor: number;
 	readonly targetCount: number;
@@ -1122,6 +1159,7 @@ export class TopicReplenishmentEngine {
 
 	constructor(options?: TopicReplenishmentEngineOptions) {
 		this.ledgerPath = options?.ledgerPath ?? getDefaultLedgerPath();
+		this.#ledgerKey = normalizeLedgerKey(this.ledgerPath);
 		this.executor = options?.executor;
 		this.minFloor = options?.minFloor ?? DEFAULT_MIN_FLOOR;
 		this.targetCount = options?.targetCount ?? DEFAULT_TARGET_COUNT;
@@ -1132,6 +1170,9 @@ export class TopicReplenishmentEngine {
 	}
 
 	onWorkerStart(event: VerificationWorkerStart): void {
+		if (event.ticketId && event.agentId) {
+			bindReservationWorker(this.ledgerPath, event.ticketId, event.runId, event.agentId);
+		}
 		if (!VERIFICATION_AGENT_NAMES.has(event.agentName)) return;
 		this.#removeVerificationWorker(event);
 		const key = event.runId
@@ -1144,7 +1185,7 @@ export class TopicReplenishmentEngine {
 
 	async onWorkerStartFailed(event: VerificationWorkerStart): Promise<{ rolledBack: boolean }> {
 		this.#removeVerificationWorker(event);
-		this.#releaseReservation(event.ticketId, event.runId);
+		this.#releaseReservation(event.ticketId, event.runId, event.agentId);
 		if (!event.ticketId || !event.runId || !fs.existsSync(this.ledgerPath)) {
 			return { rolledBack: false };
 		}
@@ -1168,17 +1209,106 @@ export class TopicReplenishmentEngine {
 		return { rolledBack: rollback.rolled_back };
 	}
 
-	#releaseReservation(ticketId?: string, runId?: string): void {
-		if (!ticketId) return;
-		const reservations = replenishmentReservations.get(this.ledgerPath);
+	#releaseReservation(ticketId?: string, runId?: string, workerId?: string): void {
+		const reservations = replenishmentReservations.get(this.#ledgerKey);
 		if (!reservations) return;
-		if (runId !== undefined) {
-			if (reservations.get(ticketId) === runId) {
-				reservations.delete(ticketId);
+		if (ticketId) {
+			const existing = reservations.get(ticketId);
+			if (!existing) return;
+			if (runId !== undefined && existing.runId !== runId) return;
+			reservations.delete(ticketId);
+		} else if (workerId) {
+			for (const [id, entry] of reservations) {
+				if (entry.workerId === workerId && (runId === undefined || entry.runId === runId)) {
+					reservations.delete(id);
+				}
 			}
-			return;
 		}
-		reservations.delete(ticketId);
+		if (reservations.size === 0) {
+			replenishmentReservations.delete(this.#ledgerKey);
+		}
+	}
+
+	#countPendingReservations(
+		reservations: Map<string, ReplenishmentReservation> | undefined,
+		currentRoster: readonly (NativeActorSnapshot | Record<string, unknown>)[],
+		reconciliation: TopicReconciliationResult,
+	): number {
+		if (!reservations || reservations.size === 0) return 0;
+		if (reconciliation.activeWorkers.length === 0) return reservations.size;
+
+		const unmatchedActiveIds = new Set(reconciliation.activeWorkers.map(worker => worker.id));
+		const activeRunIds = new Map<string, string>();
+		const activeTicketWorkers = new Map<string, { workerId: string; runId?: string }>();
+		for (const raw of currentRoster) {
+			if (!isRecord(raw) || typeof raw.id !== "string" || !unmatchedActiveIds.has(raw.id)) continue;
+			const meta = isRecord(raw.metadata) ? raw.metadata : undefined;
+			const rawRunId =
+				typeof raw.runId === "string" ? raw.runId : typeof meta?.runId === "string" ? meta.runId : undefined;
+			const rawTicketId =
+				typeof raw.ticketId === "string"
+					? raw.ticketId
+					: typeof meta?.ticketId === "string"
+						? meta.ticketId
+						: undefined;
+			if (rawRunId) activeRunIds.set(rawRunId, raw.id);
+			if (rawTicketId) activeTicketWorkers.set(rawTicketId, { workerId: raw.id, runId: rawRunId });
+		}
+
+		let ledgerRequests: Record<string, LedgerRequestItem> | null | undefined;
+		const readLedgerRequests = (): Record<string, LedgerRequestItem> | null => {
+			if (ledgerRequests !== undefined) return ledgerRequests;
+			try {
+				if (!fs.existsSync(this.ledgerPath)) {
+					ledgerRequests = null;
+					return null;
+				}
+				const parsed = JSON.parse(fs.readFileSync(this.ledgerPath, "utf8")) as Partial<LedgerFileShape>;
+				ledgerRequests = isRecord(parsed.requests) ? (parsed.requests as Record<string, LedgerRequestItem>) : null;
+			} catch {
+				ledgerRequests = null;
+			}
+			return ledgerRequests;
+		};
+
+		let pending = 0;
+		for (const [ticketId, reservation] of reservations) {
+			let matchedWorkerId: string | undefined;
+			if (reservation.workerId && unmatchedActiveIds.has(reservation.workerId)) {
+				matchedWorkerId = reservation.workerId;
+			} else {
+				const byRun = activeRunIds.get(reservation.runId);
+				if (byRun && unmatchedActiveIds.has(byRun)) {
+					matchedWorkerId = byRun;
+				} else {
+					const byTicket = activeTicketWorkers.get(ticketId);
+					if (
+						byTicket &&
+						unmatchedActiveIds.has(byTicket.workerId) &&
+						(byTicket.runId === undefined || byTicket.runId === reservation.runId)
+					) {
+						matchedWorkerId = byTicket.workerId;
+					} else if (!reservation.workerId) {
+						const claim = readLedgerRequests()?.[ticketId]?.native_claim;
+						if (
+							claim?.state === "active" &&
+							claim.run_id === reservation.runId &&
+							typeof claim.worker_id === "string" &&
+							unmatchedActiveIds.has(claim.worker_id)
+						) {
+							reservation.workerId = claim.worker_id;
+							matchedWorkerId = claim.worker_id;
+						}
+					}
+				}
+			}
+			if (matchedWorkerId) {
+				unmatchedActiveIds.delete(matchedWorkerId);
+			} else {
+				pending++;
+			}
+		}
+		return pending;
 	}
 
 	#deferredReplenishOutcome(
@@ -1208,7 +1338,7 @@ export class TopicReplenishmentEngine {
 		this.#pendingPostLease = { roster, options };
 		if (this.#postLeaseScheduled) return;
 		this.#postLeaseScheduled = true;
-		const callbacks = frame.postLeaseCallbacks.get(this.ledgerPath);
+		const callbacks = frame.postLeaseCallbacks.get(this.#ledgerKey);
 		const runFollowUp = () => {
 			this.#postLeaseScheduled = false;
 			const pending = this.#pendingPostLease;
@@ -1343,7 +1473,7 @@ export class TopicReplenishmentEngine {
 	): Promise<ReplenishmentOutcome> {
 		if (options !== undefined) this.#cycleOptions = options;
 		const activeOptions = options ?? this.#cycleOptions;
-		return await withReplenishmentLease(this.ledgerPath, () => this.#replenishOnce(currentRoster, activeOptions));
+		return await withReplenishmentLease(this.#ledgerKey, () => this.#replenishOnce(currentRoster, activeOptions));
 	}
 
 	async #replenishOnce(
@@ -1385,9 +1515,9 @@ export class TopicReplenishmentEngine {
 			return this.#verificationBlockedOutcome(reconciliation, memoryAdmission);
 		}
 
-		const reservations = replenishmentReservations.get(this.ledgerPath) ?? new Map<string, string>();
-		replenishmentReservations.set(this.ledgerPath, reservations);
-		const effectiveActiveCount = reconciliation.activeUsefulCount + reservations.size;
+		const existingReservations = replenishmentReservations.get(this.#ledgerKey);
+		const pendingReservations = this.#countPendingReservations(existingReservations, currentRoster, reconciliation);
+		const effectiveActiveCount = reconciliation.activeUsefulCount + pendingReservations;
 		if (effectiveActiveCount >= this.targetCount || effectiveActiveCount >= this.maxCeiling) {
 			return {
 				reconciliation,
@@ -1396,7 +1526,7 @@ export class TopicReplenishmentEngine {
 				dispatchedCount: 0,
 				blockedTopics: [],
 				status: "floor_satisfied",
-				reason: `Worker target (${this.targetCount}) already satisfied with ${reconciliation.activeUsefulCount} running and ${reservations.size} reserved workers.`,
+				reason: `Worker target (${this.targetCount}) already satisfied with ${reconciliation.activeUsefulCount} running and ${pendingReservations} reserved workers.`,
 			};
 		}
 
@@ -1483,16 +1613,19 @@ export class TopicReplenishmentEngine {
 			dispatchedTickets.push(ticket);
 			covered.add(ticket.topic);
 			currentRunning++;
-			reservations.set(ticket.id, ticket.runId);
+			let activeReservations = replenishmentReservations.get(this.#ledgerKey);
+			if (!activeReservations) {
+				activeReservations = new Map<string, ReplenishmentReservation>();
+				replenishmentReservations.set(this.#ledgerKey, activeReservations);
+			}
+			activeReservations.set(ticket.id, { runId: ticket.runId });
 			this.#claimedPreviousStates.set(claimKey, ticket.previousState);
 			this.#rolledBackRuns.delete(claimKey);
 
 			try {
 				await activeExecutor(ticket);
 			} catch (err) {
-				if (reservations.get(ticket.id) === ticket.runId) {
-					reservations.delete(ticket.id);
-				}
+				this.#releaseReservation(ticket.id, ticket.runId);
 				this.#claimedPreviousStates.delete(claimKey);
 				const alreadyRolledBack = this.#rolledBackRuns.delete(claimKey);
 				const rollback = alreadyRolledBack
@@ -1535,7 +1668,7 @@ export class TopicReplenishmentEngine {
 		currentRoster: readonly (NativeActorSnapshot | Record<string, unknown>)[],
 		options?: WorkerCompleteOptions,
 	): Promise<ReplenishmentOutcome> {
-		this.#releaseReservation(event.ticketId, event.runId);
+		this.#releaseReservation(event.ticketId, event.runId, event.agentId);
 		if (event.ticketId && event.runId) {
 			this.#claimedPreviousStates.delete(`${event.ticketId}\0${event.runId}`);
 		}
@@ -1579,7 +1712,7 @@ export class TopicReplenishmentEngine {
 			);
 		}
 		const activeFrame = activeReplenishmentLeases.getStore();
-		if (activeFrame?.keys.has(this.ledgerPath)) {
+		if (activeFrame?.keys.has(this.#ledgerKey)) {
 			this.#schedulePostLeaseReplenish(activeFrame, updatedRoster, cycleOptions);
 			return this.#deferredReplenishOutcome(
 				updatedRoster,
@@ -1608,7 +1741,17 @@ export class TopicReplenishmentEngine {
 				? [worker.id]
 				: [],
 		);
-		await recoverOrphanedClaims(this.ledgerPath, runningWorkerIds);
+		const reservedBeforeRecovery = new Map<string, string>();
+		for (const [ticketId, entry] of replenishmentReservations.get(this.#ledgerKey) ?? []) {
+			reservedBeforeRecovery.set(ticketId, entry.runId);
+		}
+		const recovery = await recoverOrphanedClaims(this.ledgerPath, runningWorkerIds);
+		for (const ticketId of recovery?.recovered ?? []) {
+			const priorRunId = reservedBeforeRecovery.get(ticketId);
+			if (priorRunId !== undefined) {
+				this.#releaseReservation(ticketId, priorRunId);
+			}
+		}
 		return this.replenish(currentRoster, options ?? this.#cycleOptions);
 	}
 }
