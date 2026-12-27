@@ -97,27 +97,29 @@ function listBlobShas(repoRoot: string, commit: string, paths?: readonly string[
 /**
  * Lists blob OIDs required for `commit` (scoped to `paths` when provided) that are absent from the
  * local object store, without triggering any promisor remote fetch.
+ *
+ * Walks the local commit object (`--no-walk`) instead of passing raw blob OIDs on stdin, because
+ * Git < 2.44 rejects missing tip objects in `rev-list --missing=print` with `fatal: bad object`.
  */
 export function listMissingBaselineBlobs(
 	repoRoot: string,
 	commit: string,
 	paths: readonly string[] | undefined = BASELINE_BLOB_PATHS[commit],
 ): string[] {
-	const blobShas = listBlobShas(repoRoot, commit, paths);
-	if (blobShas.length === 0) return [];
-	const output = execFileSync("git", ["rev-list", "--no-walk", "--objects", "--missing=print", "--stdin"], {
+	const wanted = new Set(listBlobShas(repoRoot, commit, paths));
+	if (wanted.size === 0) return [];
+	const output = execFileSync("git", ["rev-list", "--no-walk", "--objects", "--missing=print", commit], {
 		cwd: repoRoot,
-		input: `${blobShas.join("\n")}\n`,
 		encoding: "utf-8",
 		maxBuffer: 64 * 1024 * 1024,
-		stdio: ["pipe", "pipe", "pipe"],
+		stdio: ["ignore", "pipe", "pipe"],
 	});
 	const missing = new Set<string>();
 	for (const line of output.split("\n")) {
 		const trimmed = line.trim();
 		if (!trimmed.startsWith("?")) continue;
 		const oid = trimmed.slice(1).split(/\s+/)[0] ?? "";
-		if (/^[0-9a-f]{40}$/.test(oid)) {
+		if (wanted.has(oid)) {
 			missing.add(oid);
 		}
 	}
