@@ -383,15 +383,24 @@ describe("RetryRuntime Antigravity sibling failover with real AuthStorage", () =
 
 		const sessionId = "antigravity-family-scoped-failover";
 		expect(authStorage.pinSessionCredential(PROVIDER, sessionId, accountA.id)).toBe(true);
+		let selectedCredentialId: string | undefined;
 		const initialKey = parseAntigravityKey(
-			await authStorage.getApiKey(PROVIDER, sessionId, { modelId: GEMINI_MODEL_ID }),
+			await authStorage.getApiKey(PROVIDER, sessionId, {
+				modelId: GEMINI_MODEL_ID,
+				onCredentialSelected: id => {
+					selectedCredentialId = id;
+				},
+			}),
 		);
 		expect(initialKey.accountId).toBe(accountA.accountId);
+		expect(selectedCredentialId).toBe(String(accountA.id));
 
 		const { runtime, retryStarts, retryEnds } = createHarness(sessionId);
 		try {
-			// Omit credentialId so AuthStorage attributes the 429 through session routing.
-			const handled = await runtime.recoverFailedTurn(createQuotaMessage(model, HOUR_MS));
+			// Attribute the 429 to the credential selected by getApiKey, matching streamSimple / agentLoop.
+			const handled = await runtime.recoverFailedTurn(
+				createQuotaMessage(model, HOUR_MS, Number(selectedCredentialId)),
+			);
 			expect(handled).toBe(true);
 			expect(store.getCredentialBlock(accountA.id, PROVIDER_KEY, GEMINI_SCOPE)).toBeGreaterThan(nowMs);
 			expect(store.getCredentialBlock(accountA.id, PROVIDER_KEY, CLAUDE_SCOPE)).toBeUndefined();

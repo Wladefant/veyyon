@@ -16,6 +16,19 @@ import type { RetryFallback, RetryFallbackSession } from "./retry-fallback";
 export const PRIMARY_OUTAGE_WINDOW_MS = 60_000;
 export const GENERIC_ABORT_MAX_RETRIES = 2;
 
+const POSITIVE_INTEGER_ID = /^[1-9]\d*$/;
+
+/**
+ * Parse a failed request's durable credential id, or return `NaN` so `AuthStorage` treats
+ * absent or invalid identities as an explicit nonmatching target instead of falling back to
+ * current sticky session routing.
+ */
+function parseFailedRequestCredentialId(raw: string | undefined): number {
+	if (raw === undefined || !POSITIVE_INTEGER_ID.test(raw)) return Number.NaN;
+	const parsed = Number(raw);
+	return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : Number.NaN;
+}
+
 /** How a failed turn entered retry handling: which switches the recovery may make. */
 export interface RetryEntryOptions {
 	allowModelFallback?: boolean;
@@ -93,7 +106,6 @@ export class RetryRouting {
 	 */
 	async parkUsageLimit(attempt: RetryAttempt, model: Model): Promise<void> {
 		if (this.#session.modelRegistry.authStorage.hasRunOAuthPin(model.provider)) return;
-		const failedCredentialId = Number(attempt.message.usage?.credentialId);
 		const park = await parkUsageLimitedCredential(
 			this.#session.modelRegistry.authStorage,
 			model,
@@ -102,9 +114,9 @@ export class RetryRouting {
 				errorMessage: attempt.errorMessage,
 				retryAfterMs: attempt.parsedRetryAfterMs,
 				modelNotInPlan: attempt.modelNotInPlan,
-				...(Number.isSafeInteger(failedCredentialId) && failedCredentialId > 0
-					? { credentialId: failedCredentialId }
-					: {}),
+				// The resolver may have moved sticky routing after this request failed.
+				// Keep an explicit nonmatching target when identity is absent or invalid.
+				credentialId: parseFailedRequestCredentialId(attempt.message.usage?.credentialId),
 			},
 		);
 		attempt.quotaMessage = park.quotaMessage;
