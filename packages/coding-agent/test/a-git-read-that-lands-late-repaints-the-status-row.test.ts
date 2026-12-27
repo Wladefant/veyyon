@@ -24,6 +24,10 @@
  * the `git.*` objects are instrumented.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fsp from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { recordLaunchFacts, resetLaunchFactsForTest } from "@veyyon/coding-agent/config/launch-facts";
 import { resetSettingsForTest, Settings } from "@veyyon/coding-agent/config/settings";
 import type { StatusLineSettings } from "@veyyon/coding-agent/modes/terminal/components/status-line";
@@ -31,9 +35,10 @@ import { StatusLineComponent } from "@veyyon/coding-agent/modes/terminal/compone
 import { StatusPresentationProducer } from "@veyyon/coding-agent/presentation/status-producer";
 import type { AgentSession } from "@veyyon/coding-agent/session/agent-session";
 import { initTheme } from "@veyyon/coding-agent/theme/theme";
-import type { GitRefHead, GitStatusSummary } from "@veyyon/coding-agent/utils/git";
+import type { GitStatusSummary } from "@veyyon/coding-agent/utils/git";
 import * as git from "@veyyon/coding-agent/utils/git";
 import { getProjectDir, setProjectDir } from "@veyyon/utils";
+import { stripAnsi } from "@veyyon/utils/strip-ansi";
 import { enterIsolatedConfigRoot, type IsolatedConfigRoot } from "../../utils/test/helpers/isolated-config-root";
 import { statusLineSessionParts } from "./helpers/status-line-session";
 
@@ -45,7 +50,34 @@ const originalProjectDir = getProjectDir();
  * Without this the seed below reads the developer's own `launch-facts.json`, and every case that
  * asserts what the FIRST frame says would pass or fail on whether their tree happened to be dirty.
  */
-let isolated: IsolatedConfigRoot;
+let isolated: IsolatedConfigRoot | undefined;
+let repoDir: string;
+const tempRepos: string[] = [];
+const mountedComponents: StatusLineComponent[] = [];
+const pendingHolders: Array<() => void> = [];
+
+/**
+ * Create a file-backed git directory on branch `feature` so `StatusLineComponent.#getCurrentBranch`
+ * reads `.git/HEAD` directly (without running git) and reaches the pull-request lookup instead of
+ * short-circuiting on the `"main"` default-branch seed.
+ */
+async function createFeatureRepo(prefix: string): Promise<string> {
+	const dir = await fsp.mkdtemp(path.join(os.tmpdir(), prefix));
+	tempRepos.push(dir);
+	const gitDir = path.join(dir, ".git");
+	await fsp.mkdir(path.join(gitDir, "refs", "heads"), { recursive: true });
+	await fsp.writeFile(path.join(gitDir, "HEAD"), "ref: refs/heads/feature\n");
+	await fsp.writeFile(path.join(gitDir, "refs", "heads", "feature"), "0123456789abcdef0123456789abcdef01234567\n");
+	return dir;
+}
+
+/**
+ * Yield one macrotask turn so lazy `import("../../../../utils/git")` hops, awaited continuations,
+ * `finally` blocks, and any repaint callback they ask for have all settled.
+ */
+async function settleLookups(): Promise<void> {
+	await delay(0);
+}
 
 beforeAll(async () => {
 	resetSettingsForTest();
@@ -58,34 +90,30 @@ afterAll(() => {
 	setProjectDir(originalProjectDir);
 });
 
-beforeEach(() => {
+beforeEach(async () => {
 	isolated = enterIsolatedConfigRoot("late-git-read", { defaultProfile: true });
+	repoDir = await createFeatureRepo("late-git-read-repo-");
+	setProjectDir(repoDir);
 	resetLaunchFactsForTest();
-	vi.spyOn(git.head, "resolveSync").mockReturnValue(featureHead);
 });
 
-afterEach(() => {
+afterEach(async () => {
+	for (const component of mountedComponents.splice(0)) {
+		component.dispose();
+	}
+	for (const release of pendingHolders.splice(0)) {
+		release();
+	}
+	await settleLookups();
 	vi.restoreAllMocks();
+	setProjectDir(originalProjectDir);
 	resetLaunchFactsForTest();
-	isolated.restore();
+	isolated?.restore();
+	isolated = undefined;
+	for (const dir of tempRepos.splice(0)) {
+		await fsp.rm(dir, { recursive: true, force: true });
+	}
 });
-
-/**
- * HEAD on a branch that is not the default one, so the pull-request lookup
- * runs instead of short-circuiting.
- */
-const featureHead: GitRefHead = {
-	kind: "ref",
-	branchName: "feature",
-	ref: "refs/heads/feature",
-	commit: null,
-	commonDir: "/repo/.git",
-	gitDir: "/repo/.git",
-	gitEntryPath: "/repo/.git",
-	headPath: "/repo/.git/HEAD",
-	repoRoot: "/repo",
-	headContent: "ref: refs/heads/feature\n",
-};
 
 const CLEAN: GitStatusSummary = { staged: 0, unstaged: 0, untracked: 0, truncated: false };
 const DIRTY: GitStatusSummary = { staged: 1, unstaged: 0, untracked: 0, truncated: false };
@@ -106,9 +134,9 @@ const gitRow: StatusLineSettings = {
  * No model, because the three git lookups are what it watches and its preset renders git, pr and
  * the session name.
  */
-function makeSession(cwd?: string): StatusPresentationProducer {
+function makeSession(cwd: string): StatusPresentationProducer {
 	const parts = {
-		...statusLineSessionParts({ sessionName: "late git read", messages: [], ...(cwd ? { cwd: () => cwd } : {}) }),
+		...statusLineSessionParts({ sessionName: "late git read", messages: [], cwd: () => cwd }),
 		state: { messages: [], model: undefined },
 		model: undefined,
 		getAsyncJobSnapshot: () => ({ running: [] }),
@@ -116,20 +144,27 @@ function makeSession(cwd?: string): StatusPresentationProducer {
 	return new StatusPresentationProducer(parts as unknown as AgentSession);
 }
 
-type Landing<T> = { land: (value: T) => Promise<void> };
+type Landing<T> = {
+	resolve: (value: T) => void;
+	land: (value: T) => Promise<void>;
+};
 
 /** A lookup held open until the test decides it has answered. */
 function deferred<T>(): Landing<T> & { promise: Promise<T> } {
 	const { promise, resolve } = Promise.withResolvers<T>();
+	let settled = false;
+	const resolveOnce = (value: T) => {
+		if (settled) return;
+		settled = true;
+		resolve(value);
+	};
+	pendingHolders.push(() => resolveOnce(null as unknown as T));
 	return {
 		promise,
+		resolve: resolveOnce,
 		land: async (value: T) => {
-			resolve(value);
-			// Three turns: the awaiting continuation, the `finally` block that
-			// follows it, and the repaint the block asks for.
-			await Promise.resolve();
-			await Promise.resolve();
-			await Promise.resolve();
+			resolveOnce(value);
+			await settleLookups();
 		},
 	};
 }
@@ -141,8 +176,12 @@ function deferred<T>(): Landing<T> & { promise: Promise<T> } {
  * repaints on any answer including that, so a test watching a single landing
  * has to hold the other two open rather than leave them unstubbed.
  */
-function neverAnswers(): () => Promise<never> {
-	return () => Promise.withResolvers<never>().promise;
+function neverAnswers(): () => Promise<unknown> {
+	return () => {
+		const { promise, resolve } = Promise.withResolvers<unknown>();
+		pendingHolders.push(() => resolve(null));
+		return promise;
+	};
 }
 
 /**
@@ -178,15 +217,19 @@ function instrumentAsyncGitReads(reached: Set<string>, answers: Map<string, () =
  * repaints happened and what the user would have seen on each one. A bare call count cannot say
  * whether the row that was repainted carried the change that caused it.
  */
-function renderOnce(answers: Map<string, () => Promise<unknown>>, cwd?: string) {
+async function renderOnce(answers: Map<string, () => Promise<unknown>>, cwd = repoDir) {
 	const reached = new Set<string>();
 	instrumentAsyncGitReads(reached, answers);
 	// `renderQuietLine` answers null for a row with nothing to say, and that is a repaint too.
 	const rows: (string | null)[] = [];
 	const component = new StatusLineComponent(makeSession(cwd));
+	mountedComponents.push(component);
 	component.updateSettings(gitRow);
 	component.watchGitState(() => rows.push(component.renderQuietLine(120)));
 	const first = component.renderQuietLine(120);
+	// Cross the lazy `import("../../../../utils/git")` boundary so every lookup launched by the
+	// first frame reaches its instrumented entry point before the test proceeds.
+	await settleLookups();
 	return { component, repaints: () => rows, reached, first };
 }
 
@@ -200,8 +243,8 @@ function heldOpen(status: () => Promise<unknown>): Map<string, () => Promise<unk
 }
 
 describe("a git read that lands after the frame that asked for it", () => {
-	it("reaches exactly the three subprocess lookups a painted row is made of", () => {
-		const { component, reached } = renderOnce(new Map());
+	it("reaches exactly the three subprocess lookups a painted row is made of", async () => {
+		const { component, reached } = await renderOnce(new Map());
 		component.dispose();
 
 		// Red when a fourth async git read joins the render: decide whether it
@@ -213,7 +256,7 @@ describe("a git read that lands after the frame that asked for it", () => {
 		const defaultBranch = deferred<string | null>();
 		const prView = deferred<{ exitCode: number; stdout: string; stderr: string }>();
 		const status = deferred<GitStatusSummary | null>();
-		const { component, repaints } = renderOnce(
+		const { component, repaints } = await renderOnce(
 			new Map<string, () => Promise<unknown>>([
 				["branch.default", () => defaultBranch.promise],
 				["github.run", () => prView.promise],
@@ -228,16 +271,18 @@ describe("a git read that lands after the frame that asked for it", () => {
 
 		await status.land(DIRTY);
 		expect(repaints()).toHaveLength(2);
+		expect(stripAnsi(repaints()[1] ?? "")).toContain("*");
 
 		await prView.land({ exitCode: 0, stdout: JSON.stringify({ number: 7, url: "https://forge/pr/7" }), stderr: "" });
 		expect(repaints()).toHaveLength(3);
+		expect(stripAnsi(repaints()[2] ?? "")).toContain("#7");
 
 		component.dispose();
 	});
 
 	it("puts the dirty marker on the row the landing repainted, not the one before it", async () => {
 		const status = deferred<GitStatusSummary | null>();
-		const { component, repaints } = renderOnce(
+		const { component, repaints } = await renderOnce(
 			new Map<string, () => Promise<unknown>>([
 				["branch.default", neverAnswers()],
 				["github.run", neverAnswers()],
@@ -246,6 +291,7 @@ describe("a git read that lands after the frame that asked for it", () => {
 		);
 
 		const beforeTheAnswer = component.renderQuietLine(120);
+		expect(stripAnsi(beforeTheAnswer ?? "")).toContain("feature");
 		expect(beforeTheAnswer).not.toContain("*");
 
 		await status.land(DIRTY);
@@ -258,7 +304,7 @@ describe("a git read that lands after the frame that asked for it", () => {
 
 	it("does not repaint for a `git status` that leaves the row saying the same thing", async () => {
 		const status = deferred<GitStatusSummary | null>();
-		const { component, repaints } = renderOnce(
+		const { component, repaints } = await renderOnce(
 			new Map<string, () => Promise<unknown>>([
 				["branch.default", neverAnswers()],
 				["github.run", neverAnswers()],
@@ -279,13 +325,14 @@ describe("a git read that lands after the frame that asked for it", () => {
 		const defaultBranch = deferred<string | null>();
 		const prView = deferred<{ exitCode: number; stdout: string; stderr: string }>();
 		const status = deferred<GitStatusSummary | null>();
-		const { component, repaints } = renderOnce(
+		const { component, repaints, reached } = await renderOnce(
 			new Map<string, () => Promise<unknown>>([
 				["branch.default", () => defaultBranch.promise],
 				["github.run", () => prView.promise],
 				["status.summary", () => status.promise],
 			]),
 		);
+		expect([...reached].sort()).toEqual(["branch.default", "github.run", "status.summary"]);
 
 		component.dispose();
 
@@ -300,19 +347,24 @@ describe("a git read that lands after the frame that asked for it", () => {
 		// The same guard, reached down the other path: the awaited promises are
 		// settled before `dispose()`, so what has to be suppressed is a queued
 		// microtask rather than a pending subprocess.
-		const { component, repaints } = renderOnce(
+		const defaultBranch = deferred<string | null>();
+		const prView = deferred<{ exitCode: number; stdout: string; stderr: string }>();
+		const status = deferred<GitStatusSummary | null>();
+		const { component, repaints, reached } = await renderOnce(
 			new Map<string, () => Promise<unknown>>([
-				["branch.default", async () => "main"],
-				["github.run", async () => ({ exitCode: 1, stdout: "", stderr: "no pr" })],
-				["status.summary", async () => DIRTY],
+				["branch.default", () => defaultBranch.promise],
+				["github.run", () => prView.promise],
+				["status.summary", () => status.promise],
 			]),
 		);
+		expect([...reached].sort()).toEqual(["branch.default", "github.run", "status.summary"]);
 
+		defaultBranch.resolve("main");
+		status.resolve(DIRTY);
+		prView.resolve({ exitCode: 1, stdout: "", stderr: "no pr" });
 		component.dispose();
 
-		await Promise.resolve();
-		await Promise.resolve();
-		await Promise.resolve();
+		await settleLookups();
 
 		expect(repaints()).toEqual([]);
 	});
@@ -347,12 +399,13 @@ describe("the marker the card painted survives the mount", () => {
 		resetLaunchFactsForTest();
 		const status = deferred<GitStatusSummary | null>();
 
-		const { component, repaints, first } = renderOnce(
+		const { component, repaints, first } = await renderOnce(
 			heldOpen(() => status.promise),
 			getProjectDir(),
 		);
 
 		// The frame the mount opens with, before any subprocess has answered.
+		expect(stripAnsi(first ?? "")).toContain("feature");
 		expect(first).toContain("*");
 
 		await status.land(DIRTY);
@@ -369,10 +422,11 @@ describe("the marker the card painted survives the mount", () => {
 		resetLaunchFactsForTest();
 		const status = deferred<GitStatusSummary | null>();
 
-		const { component, repaints, first } = renderOnce(
+		const { component, repaints, first } = await renderOnce(
 			heldOpen(() => status.promise),
 			getProjectDir(),
 		);
+		expect(stripAnsi(first ?? "")).toContain("feature");
 		expect(first).toContain("*");
 
 		await status.land(CLEAN);
@@ -388,8 +442,9 @@ describe("the marker the card painted survives the mount", () => {
 		await recordLaunchFacts({ gitStatus: CLEAN });
 		resetLaunchFactsForTest();
 
-		const { component, first } = renderOnce(heldOpen(neverAnswers()), getProjectDir());
+		const { component, first } = await renderOnce(heldOpen(neverAnswers()), getProjectDir());
 
+		expect(stripAnsi(first ?? "")).toContain("feature");
 		expect(first).not.toContain("*");
 
 		component.dispose();
@@ -398,11 +453,13 @@ describe("the marker the card painted survives the mount", () => {
 	it("never seeds a repository the facts do not describe", async () => {
 		await recordLaunchFacts({ gitStatus: DIRTY });
 		resetLaunchFactsForTest();
+		const otherRepoDir = await createFeatureRepo("late-git-read-other-");
 
 		// The row follows the active repo, which a worktree hop or an agent's cwd moves off the
 		// project the recorder keyed on. A marker from there would be a claim about this one.
-		const { component, first } = renderOnce(heldOpen(neverAnswers()), "/repo");
+		const { component, first } = await renderOnce(heldOpen(neverAnswers()), otherRepoDir);
 
+		expect(stripAnsi(first ?? "")).toContain("feature");
 		expect(first).not.toContain("*");
 
 		component.dispose();
