@@ -13,6 +13,10 @@
 - Run the official Antigravity CLI with a pinned native profile. Veyyon checks for a fresh account receipt and confirms the model before sending a prompt ([Refs #1421](https://github.com/Wladefant/veyyon/issues/1421)).
 - Opt in to Antigravity task roles that pin one native profile and model and return a background job result ([Refs #1421](https://github.com/Wladefant/veyyon/issues/1421)).
 
+### Changed
+
+- Select browser `:has-text()` innermost matches in reverse tree order with ancestor marking and cached `<head>` membership instead of pairwise containment scans ([Refs #1441](https://github.com/Wladefant/veyyon/issues/1441)).
+
 ### Fixed
 
 - Drain pending `message_end` session persistence writes before `agent_end` settles and before `dispose()` closes the exit record and session file, and persist finished messages even when `message_end` event delivery rejects ([Refs #1187](https://github.com/Wladefant/veyyon/issues/1187)).
