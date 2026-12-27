@@ -15,8 +15,9 @@
  * Two things are pinned here. First, every rejected spec is named with the id it claimed and the exact field
  * that disqualified it, because "the picker is empty" and "this provider renamed a cost field" are the same
  * symptom otherwise. Second, a wholly rejected payload is reported as a `payload` failure and treated as "no
- * models from this source" rather than as an empty success, so the cache stays non-authoritative and the
- * merge falls back to the static catalog.
+ * models from this source" rather than as an empty success, so no empty cache row is persisted when nothing
+ * exists to preserve (letting the next run retry immediately), and any fallback merge against static or
+ * prior cached models stays non-authoritative.
  *
  * The partial case matters just as much in the other direction: one bad spec among good ones must NOT
  * discard the good ones. A fix that failed closed on any rejection would break every provider that ships one
@@ -69,12 +70,15 @@ interface RefreshOutcome {
  * Each call gets its own cache database, because the manager skips the network entirely when a fresh
  * authoritative cache exists and a shared database would let a later case pass without a fetch.
  */
-async function refresh(specs: readonly ModelSpec<"openai-completions">[]): Promise<RefreshOutcome> {
+async function refresh(
+	specs: readonly ModelSpec<"openai-completions">[],
+	staticModels: readonly ModelSpec<"openai-completions">[] = [],
+): Promise<RefreshOutcome> {
 	const failures: DiscoveryFailure[] = [];
 	const dbPath = path.join(mkdtempSync(path.join(tmpdir(), "veyyon-catalog-rejected-")), "models.db");
 	const manager = createModelManager<Api>({
 		providerId: "openai",
-		staticModels: [],
+		staticModels,
 		cacheDbPath: dbPath,
 		modelsDev: { fetch: async () => null, map: () => [] },
 		fetchDynamicModels: async () => specs as unknown as readonly ModelSpec<Api>[],
@@ -125,13 +129,30 @@ describe("a payload whose specs are all rejected", () => {
 	/**
 	 * The consequence that made this worse than a missing log line: an empty result used to be a SUCCESS, so
 	 * the manager wrote an authoritative cache row from it and the next run trusted the empty catalog instead
-	 * of retrying. The row must stay non-authoritative.
+	 * of retrying. With no prior cache or static fallback to preserve, a wholly rejected payload must leave
+	 * no cache row at all so the next run retries immediately.
 	 */
 	it("does not leave an authoritative cache row", async () => {
 		const outcome = await refresh([specWithout("gpt-x", spec => delete spec.reasoning)]);
 
-		expect(outcome.cache?.authoritative).toBe(false);
+		expect(outcome.cache).toBeNull();
 		expect(outcome.stale).toBe(true);
+	});
+
+	/**
+	 * When a static catalog exists to fall back to, a wholly rejected payload keeps the static models and
+	 * writes a non-authoritative cache row so discovery retries after the short backoff.
+	 */
+	it("falls back to static models with a non-authoritative cache row", async () => {
+		const outcome = await refresh(
+			[specWithout("gpt-x", spec => delete spec.reasoning)],
+			[goodSpec("static-fallback")],
+		);
+
+		expect(outcome.modelIds).toEqual(["static-fallback"]);
+		expect(outcome.cache).toEqual({ models: 1, authoritative: false });
+		expect(outcome.stale).toBe(true);
+		expect(payloadFailure(outcome.failures).detail).toContain("gpt-x (reasoning)");
 	});
 
 	/** A spec so broken it has no usable id is still reported, rather than counted and forgotten. */
@@ -212,12 +233,16 @@ describe("the paths that must stay silent", () => {
 	/**
 	 * An endpoint that honestly lists NO models is not a rejection: zero specs in means zero out, and the
 	 * "all rejected" rule must not fire on it, or every provider with an empty catalog is reported broken.
+	 * Unlike a wholly rejected payload with no prior catalog (which persists no cache row), a successful empty
+	 * list writes a non-authoritative empty cache row so discovery retries after the short backoff rather than
+	 * locking in an empty catalog for the full cache TTL.
 	 */
 	it("reports nothing for an empty but successful list", async () => {
 		const outcome = await refresh([]);
 
 		expect(outcome.failures).toEqual([]);
 		expect(outcome.modelIds).toEqual([]);
-		expect(outcome.cache?.authoritative).toBe(true);
+		expect(outcome.cache).toEqual({ models: 0, authoritative: false });
+		expect(outcome.stale).toBe(true);
 	});
 });
