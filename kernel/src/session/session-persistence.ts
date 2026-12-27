@@ -279,9 +279,13 @@ function stripReplayedReasoningSignatures(entry: FileEntry): FileEntry {
 }
 
 /**
- * Capture accessors before codecs, block detection or JSON.stringify can read
- * them independently. A shared object has one snapshot per entry. Mark back
- * edges here so a getter returning its owner cannot reintroduce the accessor.
+ * Capture remaining accessors before block detection or JSON.stringify can read
+ * them independently. `prepareEntryForPersistence` slims live entries first so
+ * codec-managed lazy getters (such as `rowsDisplay`) stay unmaterialized, and
+ * falls back to calling `snapshotGetters` before retrying slimming only when a
+ * throwing getter aborts slimming. A shared object has one snapshot per entry;
+ * back edges are marked here so a getter returning its owner cannot reintroduce
+ * the accessor.
  */
 function snapshotGetters(value: unknown, seen: WeakMap<object, unknown>): unknown {
 	if (typeof value !== "object" || value === null) return value;
@@ -297,10 +301,20 @@ function snapshotGetters(value: unknown, seen: WeakMap<object, unknown>): unknow
  * `resolveBlobRefsInEntries` on load, except a replayed reasoning signature, which replay never reads.
  */
 export function prepareEntryForPersistence(entry: FileEntry, blobStore: BlobStore): FileEntry {
-	const snapshot = snapshotGetters(entry, new WeakMap()) as FileEntry;
-	return truncateForPersistence(
-		stripReplayedReasoningSignatures(slimToolResultEntry(snapshot)),
-		blobStore,
-		[],
-	) as FileEntry;
+	// Slim before snapshotting accessors so codecs see their live objects (such as
+	// read's lazy `rows` display) without materializing deferred card text or
+	// missing identity-keyed cleanup. Fall back if a throwing getter aborts slimming.
+	let slimmed: FileEntry;
+	try {
+		slimmed = slimToolResultEntry(entry);
+	} catch {
+		const snapshot = snapshotGetters(entry, new WeakMap()) as FileEntry;
+		return truncateForPersistence(
+			stripReplayedReasoningSignatures(slimToolResultEntry(snapshot)),
+			blobStore,
+			[],
+		) as FileEntry;
+	}
+	const snapshot = snapshotGetters(slimmed, new WeakMap()) as FileEntry;
+	return truncateForPersistence(stripReplayedReasoningSignatures(snapshot), blobStore, []) as FileEntry;
 }
