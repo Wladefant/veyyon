@@ -8,6 +8,10 @@
 
 - Add `writePluginRuntimeConfig` to write plugin runtime lockfiles atomically to a fresh owner-only (`0600`) inode via sibling rename ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 
+### Changed
+
+- Match stray artifact-sequence staging files through `isAtomicWriteTempName` from `@veyyon/utils/atomic-write` instead of duplicating temp-filename regexes ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+
 ### Fixed
 
 - Terminal ownership failure diagnostics omit the obsolete shell ACL command deadline when verification runs natively ([Refs #932](https://github.com/Wladefant/veyyon/issues/932)).

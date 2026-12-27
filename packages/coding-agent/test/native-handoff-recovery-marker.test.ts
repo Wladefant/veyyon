@@ -1,5 +1,6 @@
-import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import * as fsp from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { serializeTitleSlot } from "@veyyon/kernel/session/session-title-slot";
@@ -42,6 +43,9 @@ test("native handoff identity fails closed without matching recovery marker and 
 	expect(consumed?.marker.resumeToken).toBe("a-resume-capability-long-enough");
 	expect(consumed?.marker.epoch).toBe(8);
 	expect(JSON.parse(await readFile(markerPath, "utf8"))).not.toHaveProperty("claimToken");
+	if (process.platform !== "win32") {
+		expect((await stat(markerPath)).mode & 0o777).toBe(0o600);
+	}
 	expect((await readdir(sessions)).filter(name => name.endsWith(".tmp"))).toEqual([]);
 
 	await rm(markerPath);
@@ -56,11 +60,83 @@ test("a failed resume-marker rename removes the temporary capability", async () 
 	const root = await mkdtemp(join(tmpdir(), "session-ownership-refused-rename-"));
 	roots.push(root);
 	const target = join(root, "checkpoint-ownership.json");
-	await mkdir(target);
-	await expect(persistSessionResumeCapability(target, marker, "a-resume-capability-long-enough", 8)).rejects.toThrow(
-		/Could not persist the rotated session resume capability/,
-	);
+	const original = JSON.stringify(marker);
+	await writeFile(target, original, { mode: 0o600 });
+
+	const realRename = fsp.rename.bind(fsp);
+	let observedTempPath: string | undefined;
+	let observedTempContent: string | undefined;
+	const renameSpy = spyOn(fsp, "rename").mockImplementation(async (oldPath, newPath) => {
+		if (String(newPath) === target && String(oldPath).endsWith(".tmp")) {
+			observedTempPath = String(oldPath);
+			observedTempContent = await readFile(observedTempPath, "utf8");
+			throw Object.assign(new Error("EIO: simulated rename failure"), { code: "EIO" });
+		}
+		return realRename(oldPath, newPath);
+	});
+
+	try {
+		await expect(
+			persistSessionResumeCapability(target, marker, "a-resume-capability-long-enough", 8),
+		).rejects.toThrow(/Could not persist the rotated session resume capability/);
+	} finally {
+		renameSpy.mockRestore();
+	}
+
+	expect(observedTempPath).toBeDefined();
+	expect(JSON.parse(observedTempContent ?? "{}")).toMatchObject({
+		resumeToken: "a-resume-capability-long-enough",
+		epoch: 8,
+	});
 	expect(await readdir(root)).toEqual(["checkpoint-ownership.json"]);
+	expect(await readFile(target, "utf8")).toBe(original);
+});
+
+test("persistSessionResumeCapability refuses a symlinked ownership marker without modifying its target", async () => {
+	const root = await mkdtemp(join(tmpdir(), "session-ownership-symlink-"));
+	roots.push(root);
+	const outside = join(root, "outside.json");
+	await writeFile(outside, "ORIGINAL_OUTSIDE_CONTENT");
+	const markerPath = join(root, "checkpoint-ownership.json");
+	await symlink(outside, markerPath, "file");
+	await expect(
+		persistSessionResumeCapability(markerPath, marker, "a-resume-capability-long-enough", 8),
+	).rejects.toThrow(/Could not persist the rotated session resume capability/);
+	expect(await readFile(outside, "utf8")).toBe("ORIGINAL_OUTSIDE_CONTENT");
+	expect((await readdir(root)).filter(name => name.endsWith(".tmp"))).toEqual([]);
+});
+
+test("persistSessionResumeCapability refuses a symlink swapped in mid-write without modifying its target", async () => {
+	const root = await mkdtemp(join(tmpdir(), "session-ownership-raced-symlink-"));
+	roots.push(root);
+	const outside = join(root, "outside.json");
+	await writeFile(outside, "ORIGINAL_OUTSIDE_CONTENT");
+	const markerPath = join(root, "checkpoint-ownership.json");
+	await writeFile(markerPath, JSON.stringify(marker), { mode: 0o600 });
+
+	const realOpen = fsp.open.bind(fsp);
+	let swapped = false;
+	const openSpy = spyOn(fsp, "open").mockImplementation((async (file, flags, mode) => {
+		const handle = await realOpen(file, flags, mode);
+		if (!swapped && flags === "wx" && String(file).endsWith(".tmp")) {
+			swapped = true;
+			await rm(markerPath);
+			await symlink(outside, markerPath, "file");
+		}
+		return handle;
+	}) as typeof fsp.open);
+
+	try {
+		await expect(
+			persistSessionResumeCapability(markerPath, marker, "a-resume-capability-long-enough", 8),
+		).rejects.toThrow(/Could not persist the rotated session resume capability/);
+	} finally {
+		openSpy.mockRestore();
+	}
+
+	expect(swapped).toBe(true);
+	expect(await readFile(outside, "utf8")).toBe("ORIGINAL_OUTSIDE_CONTENT");
+	expect((await readdir(root)).filter(name => name.endsWith(".tmp"))).toEqual([]);
 });
 
 test("ownership sidecars reject overlong capabilities and 64 KiB overflow before admission", async () => {

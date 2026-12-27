@@ -1,10 +1,12 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import * as fsp from "node:fs/promises";
 import {
 	appendFile,
 	lstat,
 	mkdir,
 	mkdtemp,
 	open,
+	readdir,
 	readFile,
 	rename,
 	rm,
@@ -722,6 +724,10 @@ describe("native recovery", () => {
 		await writeFile(file, original);
 		const identity = { version: 1 as const, targetNode: "laptop-b", transferId: "transfer-1", transferEpoch: 9 };
 		await persistNativeHandoffIdentity(file, identity);
+		if (process.platform !== "win32") {
+			expect((await stat(file)).mode & 0o777).toBe(0o600);
+		}
+		expect((await readdir(root)).filter(name => name.endsWith(".tmp"))).toEqual([]);
 		const source = await readFile(file, "utf8");
 		const sourceHeader = JSON.parse(source.split("\n")[0]!) as Record<string, unknown>;
 		expect(sourceHeader.checkpointHandoff).toEqual(identity);
@@ -756,5 +762,103 @@ describe("native recovery", () => {
 		expect(forkHeader.id).toBe(fork.sessionId);
 		expect(forkHeader).not.toHaveProperty("checkpointHandoff");
 		expect(await readFile(file, "utf8")).toBe(source);
+	});
+
+	test("persistNativeHandoffIdentity refuses a symlinked session journal without modifying its target", async () => {
+		const root = await scratch();
+		const outside = join(root, "outside.jsonl");
+		const originalOutside = `${JSON.stringify({ type: "session", id: "outside-session", cwd: root })}\n`;
+		await writeFile(outside, originalOutside);
+		const link = join(root, "session.jsonl");
+		await symlink(outside, link, "file");
+		const identity = { version: 1 as const, targetNode: "laptop-b", transferId: "transfer-sym", transferEpoch: 9 };
+
+		await expect(persistNativeHandoffIdentity(link, identity)).rejects.toThrow(/Symbolic links are not allowed/);
+		expect(await readFile(outside, "utf8")).toBe(originalOutside);
+		expect((await lstat(link)).isSymbolicLink()).toBe(true);
+		expect((await readdir(root)).filter(name => name.endsWith(".tmp"))).toEqual([]);
+	});
+
+	test("persistNativeHandoffIdentity refuses a journal swapped to a symlink after readStable without modifying the symlink target", async () => {
+		const root = await scratch();
+		const outside = join(root, "outside.jsonl");
+		await writeFile(outside, "ORIGINAL_OUTSIDE_JOURNAL\n");
+		const file = join(root, "session.jsonl");
+		const original = `${JSON.stringify({ type: "session", id: "native-toctou", cwd: root })}\n`;
+		await writeFile(file, original);
+		const identity = { version: 1 as const, targetNode: "laptop-b", transferId: "transfer-race", transferEpoch: 9 };
+
+		const realOpen = fsp.open.bind(fsp);
+		let journalReads = 0;
+		let swapped = false;
+		const openSpy = spyOn(fsp, "open").mockImplementation((async (targetPath, flags, mode) => {
+			const handle = await realOpen(targetPath, flags, mode);
+			if (String(targetPath) === file) {
+				journalReads++;
+				if (journalReads === 2) {
+					const origClose = handle.close.bind(handle);
+					handle.close = async () => {
+						await origClose();
+						if (!swapped) {
+							swapped = true;
+							await rm(file);
+							await symlink(outside, file, "file");
+						}
+					};
+				}
+			}
+			return handle;
+		}) as typeof fsp.open);
+
+		try {
+			await expect(persistNativeHandoffIdentity(file, identity)).rejects.toThrow(
+				/Could not persist the native session handoff identity/,
+			);
+		} finally {
+			openSpy.mockRestore();
+		}
+
+		expect(swapped).toBe(true);
+		expect(await readFile(outside, "utf8")).toBe("ORIGINAL_OUTSIDE_JOURNAL\n");
+		expect((await lstat(file)).isSymbolicLink()).toBe(true);
+		expect((await readdir(root)).filter(name => name.endsWith(".tmp"))).toEqual([]);
+	});
+
+	test("persistNativeHandoffIdentity fails immediately on a Windows rename denial without retrying after its staleness check", async () => {
+		const root = await scratch();
+		const file = join(root, "session.jsonl");
+		const original = `${JSON.stringify({ type: "session", id: "native-no-retry", cwd: root })}\n`;
+		await writeFile(file, original);
+		const identity = {
+			version: 1 as const,
+			targetNode: "laptop-b",
+			transferId: "transfer-noretry",
+			transferEpoch: 9,
+		};
+
+		const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
+		const realRename = fsp.rename.bind(fsp);
+		let renameAttempts = 0;
+		const renameSpy = spyOn(fsp, "rename").mockImplementation(async (oldPath, newPath) => {
+			if (String(newPath) === file && String(oldPath).endsWith(".tmp")) {
+				renameAttempts++;
+				Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+				throw Object.assign(new Error("EPERM: simulated Windows rename denial"), { code: "EPERM" });
+			}
+			return realRename(oldPath, newPath);
+		});
+
+		try {
+			await expect(persistNativeHandoffIdentity(file, identity)).rejects.toThrow(
+				/Could not persist the native session handoff identity/,
+			);
+		} finally {
+			if (platformDescriptor) Object.defineProperty(process, "platform", platformDescriptor);
+			renameSpy.mockRestore();
+		}
+
+		expect(renameAttempts).toBe(1);
+		expect(await readFile(file, "utf8")).toBe(original);
+		expect((await readdir(root)).filter(name => name.endsWith(".tmp"))).toEqual([]);
 	});
 });

@@ -8,7 +8,13 @@
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { atomicWriteFileSync, atomicWriteFileWith, fsyncDirEntry, fsyncDirEntrySync } from "@veyyon/utils/atomic-write";
+import {
+	atomicWriteFileSync,
+	atomicWriteFileWith,
+	fsyncDirEntry,
+	fsyncDirEntrySync,
+	isAtomicWriteTempName,
+} from "@veyyon/utils/atomic-write";
 import { withFileLockSync } from "@veyyon/utils/file-lock";
 import { hasFsCode, isEnoent } from "@veyyon/utils/fs-error";
 import { tryParseJson } from "@veyyon/utils/json";
@@ -22,8 +28,6 @@ const SEQUENCE_UPGRADE_DIR = ".artifact-sequence.upgrade";
 const ARTIFACT_STORE_VERSION = 2;
 const MAX_SEQUENCE_RECORD_BYTES = 4_096;
 const MAX_LEGACY_SEQUENCE_BYTES = 64;
-const RECORD_TEMP_PATTERN = /^\.record\.json\.\d+\.\d+\.tmp$/;
-const LEGACY_SEQUENCE_TEMP_PATTERN = /^\.\.artifact-sequence\.\d+\.\d+\.tmp$/;
 const WINDOWS_RENAME_RETRY_BUDGET_MS = 2_000;
 const WINDOWS_RENAME_RETRY_INITIAL_MS = 5;
 const WINDOWS_RENAME_RETRY_MAX_MS = 100;
@@ -289,7 +293,7 @@ function writeLegacySequenceSync(sequencePath: string, nextId: number): void {
 function cleanInstalledGateStrayTempsSync(gateDir: string): void {
 	let cleaned = false;
 	for (const entry of fsSync.readdirSync(gateDir)) {
-		if (!RECORD_TEMP_PATTERN.test(entry)) continue;
+		if (!isAtomicWriteTempName(entry, SEQUENCE_RECORD_FILE)) continue;
 		const tempPath = path.join(gateDir, entry);
 		const tempStat = fsSync.lstatSync(tempPath);
 		if (!tempStat.isFile() || tempStat.isSymbolicLink() || tempStat.nlink !== 1) {
@@ -351,7 +355,7 @@ function inspectUpgradeStageSync(upgradeDir: string): UpgradeStageState {
 			hasRecord = true;
 			continue;
 		}
-		if (RECORD_TEMP_PATTERN.test(entry)) {
+		if (isAtomicWriteTempName(entry, SEQUENCE_RECORD_FILE)) {
 			const tempStat = fsSync.lstatSync(path.join(upgradeDir, entry));
 			if (!tempStat.isFile() || tempStat.isSymbolicLink() || tempStat.nlink !== 1) {
 				throw new ArtifactStoreCompatibilityError(
@@ -487,7 +491,7 @@ export function mergeArtifactStoreMetadata(sourceDir: string, targetDir: string)
 		const targetEntries = fsSync.readdirSync(targetDir);
 		const sourceHasSequence = sourceSequence.kind !== "absent" || Boolean(sourceStage?.exists);
 		const targetHasSequence = targetSequence.kind !== "absent" || Boolean(targetStage?.exists);
-		const sourceHasStrayLegacyTemps = sourceEntries.some(entry => LEGACY_SEQUENCE_TEMP_PATTERN.test(entry));
+		const sourceHasStrayLegacyTemps = sourceEntries.some(entry => isAtomicWriteTempName(entry, SEQUENCE_FILE));
 		const sourceHadMetadata = sourceHasSequence || sourceHasStrayLegacyTemps;
 
 		if (!sourceHasSequence && !targetHasSequence) {
@@ -541,7 +545,7 @@ function removeVerifiedGateDirSync(gateDir: string, label: string, restoreNextId
 	let hasRecord = false;
 	const strayTemps: string[] = [];
 	for (const entry of entries) {
-		if (entry !== SEQUENCE_RECORD_FILE && !RECORD_TEMP_PATTERN.test(entry)) {
+		if (entry !== SEQUENCE_RECORD_FILE && !isAtomicWriteTempName(entry, SEQUENCE_RECORD_FILE)) {
 			throw new ArtifactStoreCompatibilityError(`Unexpected entry ${entry} inside ${label}`);
 		}
 		const entryPath = path.join(gateDir, entry);
@@ -617,7 +621,7 @@ export function removeArtifactStoreSequenceMetadata(dir: string): RemovedArtifac
 		}
 
 		for (const entry of fsSync.readdirSync(dir)) {
-			if (!LEGACY_SEQUENCE_TEMP_PATTERN.test(entry)) continue;
+			if (!isAtomicWriteTempName(entry, SEQUENCE_FILE)) continue;
 			const tempPath = path.join(dir, entry);
 			const tempStat = fsSync.lstatSync(tempPath);
 			if (!tempStat.isFile() || tempStat.isSymbolicLink() || tempStat.nlink !== 1) {
