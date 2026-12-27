@@ -28,6 +28,7 @@
  * broke and a name tells you what to do.
  */
 import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { agentCorePrompts } from "@veyyon/agent-core/prompts/registry";
 import { aiPrompts } from "@veyyon/ai/prompts/registry";
@@ -139,6 +140,8 @@ const REGISTRY_MODULES = new Set<string>([
 	// to do, and this one owns the suite's own text, the difficulty templates and the Argot
 	// arms. Two registries, two directories, neither reaching into the other's.
 	"tests/evals/suites/typescript-edit/prompts/registry.ts",
+	// The evals engine's skill-tuning lifecycle prompt registry (feedback-only revision prompt).
+	"tests/evals/engine/skills/prompts/registry.ts",
 	"packages/coding-agent/src/discovery/builtin-rules/index.ts",
 	// The system prompt's STATEMENT registry, which registers the fragments one prompt is
 	// assembled from rather than whole prompts. Same contract, so the same exemption: the import
@@ -199,12 +202,20 @@ async function readWorkspaceSources(): Promise<ReadonlyArray<{ file: string; tex
 			files.push(file);
 		}
 	}
-	return await Promise.all(
-		files.map(async file => ({
-			file,
-			text: await Bun.file(path.join(REPO_ROOT, file)).text(),
-		})),
-	);
+	// Bound concurrent opens so reading ~10k workspace files never exhausts file descriptors (EMFILE)
+	// on Windows or constrained runner environments.
+	const READ_BATCH_SIZE = 64;
+	const sources: Array<{ file: string; text: string }> = [];
+	for (let index = 0; index < files.length; index += READ_BATCH_SIZE) {
+		const batch = await Promise.all(
+			files.slice(index, index + READ_BATCH_SIZE).map(async file => ({
+				file,
+				text: await fs.readFile(path.join(REPO_ROOT, file), "utf8"),
+			})),
+		);
+		sources.push(...batch);
+	}
+	return sources;
 }
 
 /**
@@ -603,8 +614,9 @@ describe("each prompt directory owns its rows and registry.ts aggregates every o
 		// half, which fails if a row module ever stops contributing its ids.
 		// 175 since `tools/isolation-*` and `side-channel/composer-prediction` were added;
 		// 177 with `agent/stall-recovery` (already on `main`) and `session/lane-continuity-state` (`#1095`);
-		// 178 with `tools/irc-list` (moved out of inline `irc.ts`, Refs #883).
-		expect(PROMPT_IDS.length).toBe(178);
+		// 178 with `tools/irc-list` (moved out of inline `irc.ts`, Refs #883);
+		// 179 with `memories/basic-memory-instructions` (moved out of `memory/basic-memory.ts`, Refs #1244).
+		expect(PROMPT_IDS.length).toBe(179);
 		expect(PROMPT_IDS).toContain("tools/read");
 		expect(new Set(PROMPT_IDS).size).toBe(PROMPT_IDS.length);
 	});
