@@ -4,7 +4,7 @@ use std::{
 	env,
 	net::{TcpStream, ToSocketAddrs},
 	path::Path,
-	time::Duration,
+	time::{Duration, Instant},
 };
 
 use thiserror::Error;
@@ -15,7 +15,7 @@ use super::{
 	resolve_tcp_auth_token, spawn::spawn_child_host_with_options,
 };
 use crate::transport::{
-	TCP_PROBE_TIMEOUT, TransportTarget, probe_tcp_auth_blocking, tcp_connect_target,
+	TCP_PROBE_TIMEOUT, TcpAuthToken, TransportTarget, probe_tcp_auth_blocking, tcp_connect_target,
 };
 
 /// Environment variable naming the `veyyon` binary to spawn as the host, for
@@ -64,10 +64,15 @@ pub fn accepts_published_endpoint(published: &PublishedEndpoint) -> bool {
 			else {
 				return false;
 			};
+			let deadline = Instant::now() + TCP_PROBE_TIMEOUT;
 			let Ok(mut stream) = TcpStream::connect_timeout(&addr, TCP_PROBE_TIMEOUT) else {
 				return false;
 			};
-			probe_tcp_auth_blocking(&mut stream, token, TCP_PROBE_TIMEOUT)
+			let remaining = deadline.saturating_duration_since(Instant::now());
+			if remaining.is_zero() {
+				return false;
+			}
+			probe_tcp_auth_blocking(&mut stream, token, remaining)
 		},
 	}
 }
@@ -113,9 +118,9 @@ pub fn connect_or_spawn_published_with_wait(
 	{
 		return Ok(Attachment {
 			endpoint: Some(published.endpoint.clone()),
-			target:   TransportTarget::Fixed {
-				endpoint:   published.endpoint.clone(),
-				auth_token: published.auth_token.clone(),
+			target:   TransportTarget::PublishedFile {
+				agent_dir: agent_dir.to_path_buf(),
+				stale:     None,
 			},
 			spawned:  Ok(None),
 		});
@@ -125,18 +130,14 @@ pub fn connect_or_spawn_published_with_wait(
 	match spawn_child_host_with_options(cwd, Some(agent_dir), wait, stale.as_ref()) {
 		Ok(child) => Ok(Attachment {
 			endpoint: Some(child.endpoint.clone()),
-			target:   TransportTarget::Fixed {
-				endpoint:   child.endpoint.clone(),
-				auth_token: child.auth_token.clone(),
-			},
+			target:   TransportTarget::PublishedFile { agent_dir: agent_dir.to_path_buf(), stale },
 			spawned:  Ok(Some(child)),
 		}),
 		Err(HostSpawnError::NotListening { endpoint, waited_ms }) => {
-			let auth_token = resolve_tcp_auth_token(&endpoint, Some(agent_dir));
-			let target = if matches!(endpoint, Endpoint::Tcp { .. }) && auth_token.is_none() {
+			let target = if matches!(endpoint, Endpoint::Tcp { .. }) {
 				TransportTarget::PublishedFile { agent_dir: agent_dir.to_path_buf(), stale }
 			} else {
-				TransportTarget::Fixed { endpoint: endpoint.clone(), auth_token }
+				TransportTarget::Fixed { endpoint: endpoint.clone(), auth_token: None }
 			};
 			Ok(Attachment {
 				endpoint: Some(endpoint.clone()),
@@ -153,10 +154,10 @@ pub fn connect_or_spawn_published_with_wait(
 				&& accepts_published_endpoint(&fresh)
 			{
 				return Ok(Attachment {
-					endpoint: Some(fresh.endpoint.clone()),
-					target:   TransportTarget::Fixed {
-						endpoint:   fresh.endpoint,
-						auth_token: fresh.auth_token,
+					endpoint: Some(fresh.endpoint),
+					target:   TransportTarget::PublishedFile {
+						agent_dir: agent_dir.to_path_buf(),
+						stale,
 					},
 					spawned:  Ok(None),
 				});
@@ -185,12 +186,17 @@ pub fn connect_or_spawn(explicit: Option<&str>, cwd: &Path) -> Result<Attachment
 	if explicit_given {
 		let endpoint =
 			Endpoint::resolve(explicit, agent_dir.as_deref().unwrap_or_else(|| Path::new(".")))?;
-		let auth_token = resolve_tcp_auth_token(&endpoint, agent_dir.as_deref());
-		return Ok(Attachment {
-			endpoint: Some(endpoint.clone()),
-			target:   TransportTarget::Fixed { endpoint, auth_token },
-			spawned:  Ok(None),
-		});
+		let target = if let (Endpoint::Tcp { .. }, Some(dir)) = (&endpoint, agent_dir) {
+			TransportTarget::ExplicitPublishedToken {
+				endpoint:   endpoint.clone(),
+				auth_token: TcpAuthToken::from_env(),
+				agent_dir:  dir,
+			}
+		} else {
+			let auth_token = resolve_tcp_auth_token(&endpoint, None);
+			TransportTarget::Fixed { endpoint: endpoint.clone(), auth_token }
+		};
+		return Ok(Attachment { endpoint: Some(endpoint), target, spawned: Ok(None) });
 	}
 
 	let agent_dir = agent_dir.ok_or(AttachError::NoAgentDir)?;
@@ -209,11 +215,8 @@ pub fn connect_or_spawn(explicit: Option<&str>, cwd: &Path) -> Result<Attachment
 			&& accepts_published_endpoint(&published)
 		{
 			return Ok(Attachment {
-				endpoint: Some(published.endpoint.clone()),
-				target:   TransportTarget::Fixed {
-					endpoint:   published.endpoint,
-					auth_token: published.auth_token,
-				},
+				endpoint: Some(published.endpoint),
+				target:   TransportTarget::PublishedFile { agent_dir, stale: None },
 				spawned:  Ok(None),
 			});
 		}
@@ -223,18 +226,37 @@ pub fn connect_or_spawn(explicit: Option<&str>, cwd: &Path) -> Result<Attachment
 			Duration::from_millis(SPAWN_WAIT_MS),
 			None,
 		);
-		let (endpoint, auth_token) = match &spawned {
-			Ok(child) => (child.endpoint.clone(), child.auth_token.clone()),
-			Err(HostSpawnError::NotListening { endpoint, .. }) => {
-				(endpoint.clone(), resolve_tcp_auth_token(endpoint, Some(&agent_dir)))
+		let (endpoint, target) = match &spawned {
+			Ok(child) if matches!(child.endpoint, Endpoint::Tcp { .. }) => {
+				(child.endpoint.clone(), TransportTarget::PublishedFile {
+					agent_dir: agent_dir.clone(),
+					stale:     None,
+				})
 			},
-			Err(_) => (default_endpoint, None),
+			Ok(child) => (child.endpoint.clone(), TransportTarget::Fixed {
+				endpoint:   child.endpoint.clone(),
+				auth_token: child.auth_token.clone(),
+			}),
+			Err(HostSpawnError::NotListening { endpoint, .. })
+				if matches!(endpoint, Endpoint::Tcp { .. }) =>
+			{
+				(endpoint.clone(), TransportTarget::PublishedFile {
+					agent_dir: agent_dir.clone(),
+					stale:     None,
+				})
+			},
+			Err(HostSpawnError::NotListening { endpoint, .. }) => {
+				(endpoint.clone(), TransportTarget::Fixed {
+					endpoint:   endpoint.clone(),
+					auth_token: None,
+				})
+			},
+			Err(_) => (default_endpoint.clone(), TransportTarget::Fixed {
+				endpoint:   default_endpoint,
+				auth_token: None,
+			}),
 		};
-		Ok(Attachment {
-			endpoint: Some(endpoint.clone()),
-			target:   TransportTarget::Fixed { endpoint, auth_token },
-			spawned:  spawned.map(Some),
-		})
+		Ok(Attachment { endpoint: Some(endpoint), target, spawned: spawned.map(Some) })
 	}
 
 	#[cfg(not(unix))]

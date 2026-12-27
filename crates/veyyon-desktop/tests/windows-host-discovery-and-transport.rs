@@ -24,15 +24,16 @@ use std::{
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use veyyon_desktop::{
-	Endpoint, TCP_AUTH_PROTOCOL_VERSION, TcpAuthToken, VEYYON_GUI_ENDPOINT_ENV, VEYYON_PROFILE_ENV,
-	compute_server_proof, connect_or_spawn, gui_host_endpoint_path, spawn_transport,
-	verify_client_proof,
+	Endpoint, TCP_AUTH_PROTOCOL_VERSION, TcpAuthToken, TransportTarget, VEYYON_GUI_ENDPOINT_ENV,
+	VEYYON_PROFILE_ENV, compute_server_proof, connect_or_spawn, gui_host_endpoint_path,
+	spawn_transport, verify_client_proof,
 };
 use veyyon_desktop_model::{ConnectionState, HostEvent, PROTOCOL_VERSION};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 const VALID_TOKEN_HEX: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SERVER_NONCE_HEX: &str = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
 
 fn token(hex: &str) -> TcpAuthToken {
 	TcpAuthToken::parse(hex).expect("valid 64-hex token")
@@ -87,7 +88,12 @@ async fn accept_authenticated_tcp(
 	listener: &tokio::net::TcpListener,
 	expected_token: &TcpAuthToken,
 ) -> Option<tokio::net::TcpStream> {
-	let (stream, _) = listener.accept().await.expect("accept client");
+	let (mut stream, _) = listener.accept().await.expect("accept client");
+	let challenge = format!(
+		"{{\"type\":\"tcp_auth_challenge\",\"version\":{TCP_AUTH_PROTOCOL_VERSION},\"nonce\":\"\
+		 {SERVER_NONCE_HEX}\"}}\n"
+	);
+	stream.write_all(challenge.as_bytes()).await.ok()?;
 	let mut reader = tokio::io::BufReader::new(stream);
 	let mut line = String::new();
 	if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
@@ -100,13 +106,13 @@ async fn accept_authenticated_tcp(
 	let proof = auth["proof"].as_str()?;
 	if auth["type"] != "tcp_auth"
 		|| auth["version"] != TCP_AUTH_PROTOCOL_VERSION
-		|| !verify_client_proof(expected_token, nonce, proof)
+		|| !verify_client_proof(expected_token, SERVER_NONCE_HEX, nonce, proof)
 	{
 		return None;
 	}
 	let ack = format!(
 		"{{\"type\":\"tcp_auth_ok\",\"version\":{TCP_AUTH_PROTOCOL_VERSION},\"proof\":\"{}\"}}\n",
-		compute_server_proof(expected_token, nonce)
+		compute_server_proof(expected_token, SERVER_NONCE_HEX, nonce)
 	);
 	let mut stream = reader.into_inner();
 	stream.write_all(ack.as_bytes()).await.ok()?;
@@ -124,6 +130,13 @@ fn spawn_blocking_auth_probe_server(
 			return;
 		};
 		let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+		let challenge = format!(
+			"{{\"type\":\"tcp_auth_challenge\",\"version\":{TCP_AUTH_PROTOCOL_VERSION},\"nonce\":\"\
+			 {SERVER_NONCE_HEX}\"}}\n"
+		);
+		if stream.write_all(challenge.as_bytes()).is_err() {
+			return;
+		}
 		let mut line = String::new();
 		if BufReader::new(&stream).read_line(&mut line).unwrap_or(0) == 0 {
 			return;
@@ -134,11 +147,11 @@ fn spawn_blocking_auth_probe_server(
 		let (Some(nonce), Some(proof)) = (auth["nonce"].as_str(), auth["proof"].as_str()) else {
 			return;
 		};
-		if verify_client_proof(&expected_token, nonce, proof) {
+		if verify_client_proof(&expected_token, SERVER_NONCE_HEX, nonce, proof) {
 			let ack = format!(
 				"{{\"type\":\"tcp_auth_ok\",\"version\":{TCP_AUTH_PROTOCOL_VERSION},\"proof\":\"{}\"\
 				 }}\n",
-				compute_server_proof(&expected_token, nonce)
+				compute_server_proof(&expected_token, SERVER_NONCE_HEX, nonce)
 			);
 			let _ = stream.write_all(ack.as_bytes());
 		}
@@ -174,6 +187,7 @@ fn connect_or_spawn_attaches_to_live_authenticated_published_tcp_endpoint_withou
 	let attachment = connect_or_spawn(None, Path::new(".")).expect("attach to published endpoint");
 	assert_eq!(attachment.endpoint, Some(expected));
 	assert_eq!(attachment.spawned, Ok(None), "live published host must not spawn a child");
+	assert_eq!(attachment.target, TransportTarget::PublishedFile { agent_dir, stale: None });
 	let _ = server_thread.join();
 }
 

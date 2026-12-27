@@ -3,7 +3,7 @@ mod auth_token;
 mod connect;
 mod handshake;
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 pub use auth::{
 	MAX_TCP_AUTH_FRAME_BYTES, TCP_AUTH_PROTOCOL_VERSION, TCP_AUTH_TIMEOUT, TCP_PROBE_TIMEOUT,
@@ -11,8 +11,9 @@ pub use auth::{
 };
 pub use auth_token::{
 	TcpAuthToken, VEYYON_GUI_AUTH_TOKEN_ENV, compute_client_proof, compute_server_proof,
-	verify_client_proof, verify_server_proof,
+	is_valid_challenge_nonce, verify_client_proof, verify_server_proof,
 };
+use connect::{ResolvedTarget, published_record_rotated, resolve_target};
 pub use connect::{TransportTarget, connect_endpoint, tcp_connect_target};
 pub use handshake::{HandshakeDriver, TransportError, apply_event_to_store, initial_sync_actions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -20,38 +21,10 @@ use veyyon_desktop_model::{ConnectionState, HostEvent};
 
 use crate::{
 	bridge::{EgressBridge, create_egress_channel, create_ingress_channel},
-	endpoint::{Endpoint, read_published_endpoint_record},
+	endpoint::Endpoint,
 	framing::{FrameDecoder, encode_request},
 	reconnect::{FATAL_MESSAGE, ReconnectPolicy},
 };
-
-enum ResolvedTarget {
-	Ready { endpoint: Endpoint, auth_token: Option<TcpAuthToken> },
-	Waiting(String),
-	Fatal(String),
-}
-
-fn resolve_target(target: &TransportTarget) -> ResolvedTarget {
-	match target {
-		TransportTarget::Fixed { endpoint, auth_token } => {
-			if matches!(endpoint, Endpoint::Tcp { .. }) && auth_token.is_none() {
-				return ResolvedTarget::Fatal(
-					"TCP GUI host endpoint requires an authentication token".to_string(),
-				);
-			}
-			ResolvedTarget::Ready { endpoint: endpoint.clone(), auth_token: auth_token.clone() }
-		},
-		TransportTarget::PublishedFile { agent_dir, stale } => {
-			match read_published_endpoint_record(agent_dir) {
-				Some(published) if stale.as_ref() != Some(&published) => ResolvedTarget::Ready {
-					endpoint:   published.endpoint,
-					auth_token: published.auth_token,
-				},
-				_ => ResolvedTarget::Waiting("Waiting for GUI host to publish endpoint".to_string()),
-			}
-		},
-	}
-}
 
 async fn wait_for_reconnect(
 	reconnect_policy: &mut ReconnectPolicy,
@@ -158,6 +131,17 @@ pub fn spawn_transport(
 pub fn spawn_transport_target(
 	target: TransportTarget,
 ) -> (EgressBridge, tokio::sync::mpsc::Receiver<HostEvent>, tokio::task::JoinHandle<()>) {
+	spawn_transport_target_with_auth_timeout(target, TCP_AUTH_TIMEOUT)
+}
+
+/// Spawns the background transport supervisor with an explicit TCP mutual-auth
+/// timeout (used by [`spawn_transport_target`] with [`TCP_AUTH_TIMEOUT`] and by
+/// retry tests).
+#[must_use]
+pub fn spawn_transport_target_with_auth_timeout(
+	mut target: TransportTarget,
+	auth_timeout: Duration,
+) -> (EgressBridge, tokio::sync::mpsc::Receiver<HostEvent>, tokio::task::JoinHandle<()>) {
 	let (ingress_tx, ingress_rx) = create_ingress_channel();
 	let (egress_tx, mut egress_rx) = create_egress_channel();
 	let egress_bridge = EgressBridge::new(egress_tx);
@@ -219,23 +203,42 @@ pub fn spawn_transport_target(
 						.await;
 					break;
 				};
-				match authenticate_tcp_client(&mut stream, token, TCP_AUTH_TIMEOUT).await {
-					Ok(leftover) => initial_bytes = leftover,
+				match authenticate_tcp_client(&mut stream, token, auth_timeout).await {
+					Ok(leftover) => {
+						if let TransportTarget::PublishedFile { stale, .. } = &mut target {
+							*stale = None;
+						}
+						initial_bytes = leftover;
+					},
 					Err(TcpAuthFailure::Rejected(message)) => {
+						if published_record_rotated(&target, &endpoint, auth_token.as_ref()) {
+							if !wait_for_reconnect(
+								&mut reconnect_policy,
+								&ingress_tx,
+								"Published GUI host endpoint updated; reconnecting".to_string(),
+							)
+							.await
+							{
+								break;
+							}
+							continue;
+						}
 						let _ = ingress_tx
 							.send(HostEvent::ConnectionChanged(ConnectionState::Fatal { message }))
 							.await;
 						break;
 					},
 					Err(TcpAuthFailure::Timeout) => {
-						let _ = ingress_tx
-							.send(HostEvent::ConnectionChanged(ConnectionState::Fatal {
-								message: "TCP host authentication timed out: peer did not prove host \
-								          identity"
-									.to_string(),
-							}))
-							.await;
-						break;
+						if !wait_for_reconnect(
+							&mut reconnect_policy,
+							&ingress_tx,
+							"TCP host authentication timed out".to_string(),
+						)
+						.await
+						{
+							break;
+						}
+						continue;
 					},
 					Err(TcpAuthFailure::PeerClosed) => {
 						if !wait_for_reconnect(

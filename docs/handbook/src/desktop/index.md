@@ -61,11 +61,12 @@ from `USERPROFILE` on Windows), where `VEYYON_PROFILE` selects the profile and
 `default` is used otherwise. Without an explicit endpoint, the desktop attaches
 on Unix to the default socket first (then a live published endpoint), and on
 Windows to a live mutually authenticated endpoint in
-`<agent-dir>/gui-host.endpoint`. If nothing answers, the desktop starts
-`veyyon gui` in the current working directory and waits up to five seconds for
-its listening banner (continuing to re-read `<agent-dir>/gui-host.endpoint` on
-retries if a live Windows host starts slowly). An explicit endpoint disables
-automatic host startup.
+`<agent-dir>/gui-host.endpoint` (re-reading the published file on reconnects so
+host restarts with a new port and token recover automatically). If nothing
+answers, the desktop starts `veyyon gui` in the current working directory and
+waits up to five seconds for its listening banner (continuing to re-read
+`<agent-dir>/gui-host.endpoint` on retries if a live Windows host starts
+slowly). An explicit endpoint disables automatic host startup.
 
 Unix socket paths are limited by `sockaddr_un.sun_path`: 107 bytes on Linux, 103
 bytes on macOS. When `<agent-dir>/gui-host.sock` exceeds this limit, both the

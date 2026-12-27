@@ -26,7 +26,10 @@
 //! transport's own events rather than the banner drawn from them, which
 //! `one-connection-failure-is-stated-once-with-one-way-out.rs` owns.
 
-use std::time::{Duration, Instant};
+use std::{
+	sync::atomic::{AtomicU64, Ordering},
+	time::{Duration, Instant},
+};
 
 use tokio::{
 	io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -56,11 +59,30 @@ const RECOVERY_SLACK_MS: u64 = 400;
 const TEST_TCP_AUTH_TOKEN: &str =
 	"1111111111111111111111111111111111111111111111111111111111111111";
 
+static SERVER_NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_server_nonce() -> String {
+	let seq = SERVER_NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
+	format!("{seq:064x}")
+}
+
 fn test_token() -> TcpAuthToken {
 	TcpAuthToken::parse(TEST_TCP_AUTH_TOKEN).expect("valid test token")
 }
 
 async fn complete_server_tcp_auth(reader: &mut BufReader<TcpStream>, token: &TcpAuthToken) {
+	let server_nonce = next_server_nonce();
+	let challenge = serde_json::json!({
+		"type": "tcp_auth_challenge",
+		"version": TCP_AUTH_PROTOCOL_VERSION,
+		"nonce": server_nonce,
+	});
+	reader
+		.get_mut()
+		.write_all(format!("{challenge}\n").as_bytes())
+		.await
+		.expect("write tcp_auth_challenge");
+
 	let mut auth_line = String::new();
 	reader
 		.read_line(&mut auth_line)
@@ -71,12 +93,15 @@ async fn complete_server_tcp_auth(reader: &mut BufReader<TcpStream>, token: &Tcp
 	assert_eq!(auth["version"], TCP_AUTH_PROTOCOL_VERSION);
 	let nonce = auth["nonce"].as_str().expect("auth nonce");
 	let proof = auth["proof"].as_str().expect("auth proof");
-	assert!(verify_client_proof(token, nonce, proof), "client proof must match token");
+	assert!(
+		verify_client_proof(token, &server_nonce, nonce, proof),
+		"client proof must match token and challenge"
+	);
 
 	let ack = serde_json::json!({
 		"type": "tcp_auth_ok",
 		"version": TCP_AUTH_PROTOCOL_VERSION,
-		"proof": compute_server_proof(token, nonce),
+		"proof": compute_server_proof(token, &server_nonce, nonce),
 	});
 	let mut frame = ack.to_string();
 	frame.push('\n');

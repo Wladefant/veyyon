@@ -14,6 +14,7 @@ import { currentImageDisplayProbe, setImageDisplayProbe } from "../session/image
 import { allActionHandlers } from "./actions";
 import { activeCwd, refuseTerminalOwnedSession, writeSessionList } from "./actions/active-session";
 import type { ActionContext, ReplyHelper } from "./actions/types";
+import { parseTcpAuthority } from "./endpoint-file";
 import { FrameDecoder, MAX_FRAME_BYTES, writeFrame } from "./frames";
 import { PresentationLedger } from "./presentation";
 import { buildCapabilitiesSnapshot, mapActionToErrorScope } from "./session-bridge";
@@ -103,35 +104,12 @@ export function parseEndpoint(
 	}
 
 	if (written.startsWith("tcp:")) {
-		const authority = written.slice(4);
-		let rawHost: string;
-		let portStr: string;
-		if (authority.startsWith("[")) {
-			const closingBracket = authority.indexOf("]");
-			if (closingBracket === -1 || authority[closingBracket + 1] !== ":") {
-				throw new Error(`TCP endpoint must specify a port (e.g. tcp:127.0.0.1:7654): '${written}'`);
-			}
-			rawHost = authority.slice(1, closingBracket);
-			portStr = authority.slice(closingBracket + 2);
-		} else {
-			const colonIndex = authority.lastIndexOf(":");
-			if (colonIndex === -1) {
-				throw new Error(`TCP endpoint must specify a port (e.g. tcp:127.0.0.1:7654): '${written}'`);
-			}
-			rawHost = authority.slice(0, colonIndex);
-			portStr = authority.slice(colonIndex + 1);
-		}
-		const host = rawHost || "127.0.0.1";
-		const port = Number.parseInt(portStr, 10);
-		if (Number.isNaN(port) || port < 0 || port > 65535) {
-			throw new Error(`Invalid TCP port number: '${portStr}'`);
-		}
-		const formattedHost = host.includes(":") ? `[${host}]` : host;
+		const { host, port, formatted } = parseTcpAuthority(written, { allowZeroPort: true });
 		return {
 			type: "tcp",
 			host,
 			port,
-			formatted: `tcp:${formattedHost}:${port}`,
+			formatted,
 		};
 	}
 
@@ -315,25 +293,30 @@ export class GuiHostServer {
 
 		if (this.#authToken !== null) {
 			let authenticated = false;
-			const cancelAuth = authenticateIncomingTcpSocket(
+			let cancelAuth: (() => void) | null = null;
+			const onPreAuthClose = (): void => {
+				if (authenticated) return;
+				cancelAuth?.();
+				this.#clients.delete(socket);
+			};
+			socket.once("close", onPreAuthClose);
+			socket.once("error", onPreAuthClose);
+			cancelAuth = authenticateIncomingTcpSocket(
 				socket,
 				this.#authToken,
 				this.#tcpAuthTimeoutMs,
 				leftover => {
 					authenticated = true;
+					socket.off("close", onPreAuthClose);
+					socket.off("error", onPreAuthClose);
 					this.#initializeAuthenticatedClient(socket, leftover);
 				},
 				() => {
+					socket.off("close", onPreAuthClose);
+					socket.off("error", onPreAuthClose);
 					this.#clients.delete(socket);
 				},
 			);
-			const onPreAuthClose = (): void => {
-				if (authenticated) return;
-				cancelAuth();
-				this.#clients.delete(socket);
-			};
-			socket.once("close", onPreAuthClose);
-			socket.once("error", onPreAuthClose);
 			return;
 		}
 

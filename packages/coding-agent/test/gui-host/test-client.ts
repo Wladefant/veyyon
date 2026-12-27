@@ -1,5 +1,12 @@
 import * as net from "node:net";
-import { createTcpAuthFrame, TCP_AUTH_PROTOCOL_VERSION, verifyTcpServerProof } from "../../src/gui-host/tcp-auth";
+import { parseTcpAuthority } from "../../src/gui-host/endpoint-file";
+import {
+	createTcpAuthFrame,
+	isValidTcpAuthChallengeNonce,
+	MAX_TCP_AUTH_FRAME_BYTES,
+	TCP_AUTH_PROTOCOL_VERSION,
+	verifyTcpServerProof,
+} from "../../src/gui-host/tcp-auth";
 
 export interface RequestFrame {
 	RequestSucceeded?: { request: number };
@@ -10,22 +17,8 @@ export interface RequestFrame {
 }
 
 function parseTcpConnectAuthority(endpoint: string): { host: string; port: number } {
-	const authority = endpoint.slice(4);
-	if (authority.startsWith("[")) {
-		const closing = authority.indexOf("]");
-		if (closing === -1 || authority[closing + 1] !== ":") {
-			throw new Error(`Invalid IPv6 TCP endpoint: ${endpoint}`);
-		}
-		return {
-			host: authority.slice(1, closing),
-			port: Number.parseInt(authority.slice(closing + 2), 10),
-		};
-	}
-	const colonIndex = authority.lastIndexOf(":");
-	return {
-		host: authority.slice(0, colonIndex) || "127.0.0.1",
-		port: Number.parseInt(authority.slice(colonIndex + 1), 10),
-	};
+	const { host, port } = parseTcpAuthority(endpoint, { allowZeroPort: false });
+	return { host, port };
 }
 
 export class TestSocketClient {
@@ -100,15 +93,25 @@ export class TestSocketClient {
 		const client = await promise;
 
 		if (endpoint.startsWith("tcp:") && authToken !== undefined) {
-			const { nonce, frame } = createTcpAuthFrame(authToken);
-			client.send(frame);
 			try {
+				const challenge = (await client.nextFrame()) as Record<string, unknown>;
+				if (
+					challenge?.type !== "tcp_auth_challenge" ||
+					challenge.version !== TCP_AUTH_PROTOCOL_VERSION ||
+					typeof challenge.nonce !== "string" ||
+					!isValidTcpAuthChallengeNonce(challenge.nonce) ||
+					client.largestFrameBytes() > MAX_TCP_AUTH_FRAME_BYTES + 1
+				) {
+					throw new Error("TCP host sent invalid authentication challenge");
+				}
+				const { nonce, frame } = createTcpAuthFrame(authToken, challenge.nonce);
+				client.send(frame);
 				const ack = (await client.nextFrame()) as Record<string, unknown>;
 				if (
 					ack?.type !== "tcp_auth_ok" ||
 					ack.version !== TCP_AUTH_PROTOCOL_VERSION ||
 					typeof ack.proof !== "string" ||
-					!verifyTcpServerProof(authToken, nonce, ack.proof)
+					!verifyTcpServerProof(authToken, challenge.nonce, nonce, ack.proof)
 				) {
 					throw new Error("TCP host failed mutual authentication handshake");
 				}

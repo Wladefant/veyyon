@@ -9,8 +9,8 @@ use sha2::{Digest, Sha256};
 /// secrets on the process command line.
 pub const VEYYON_GUI_AUTH_TOKEN_ENV: &str = "VEYYON_GUI_AUTH_TOKEN";
 
-const CLIENT_PROOF_DOMAIN: &[u8] = b"veyyon-gui-tcp-auth-v1:client:";
-const SERVER_PROOF_DOMAIN: &[u8] = b"veyyon-gui-tcp-auth-v1:server:";
+const CLIENT_PROOF_DOMAIN: &[u8] = b"veyyon-gui-host-tcp-auth-v1:client:";
+const SERVER_PROOF_DOMAIN: &[u8] = b"veyyon-gui-host-tcp-auth-v1:server:";
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 /// Validated 256-bit (64 lowercase hex character) TCP authentication token.
@@ -118,6 +118,13 @@ fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
 	Some(out)
 }
 
+/// Validates a 256-bit (64 lowercase hexadecimal character) server challenge
+/// nonce.
+#[must_use]
+pub fn is_valid_challenge_nonce(nonce: &str) -> bool {
+	decode_hex_32(nonce).is_some()
+}
+
 fn is_valid_nonce(nonce: &str) -> bool {
 	!nonce.is_empty()
 		&& nonce.len() <= 128
@@ -126,48 +133,75 @@ fn is_valid_nonce(nonce: &str) -> bool {
 			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-fn proof_bytes(token: &TcpAuthToken, domain: &[u8], nonce: &str) -> [u8; 32] {
-	let mut msg = Vec::with_capacity(domain.len() + nonce.len());
+fn proof_bytes(
+	token: &TcpAuthToken,
+	domain: &[u8],
+	server_nonce: &str,
+	client_nonce: &str,
+) -> [u8; 32] {
+	let mut msg = Vec::with_capacity(domain.len() + server_nonce.len() + 1 + client_nonce.len());
 	msg.extend_from_slice(domain);
-	msg.extend_from_slice(nonce.as_bytes());
+	msg.extend_from_slice(server_nonce.as_bytes());
+	msg.push(b':');
+	msg.extend_from_slice(client_nonce.as_bytes());
 	hmac_sha256(token.as_bytes(), &msg)
 }
 
-/// Computes the client proof hex for `(token, nonce)`.
+/// Computes the client proof hex for `(token, server_nonce, client_nonce)`.
 #[must_use]
-pub fn compute_client_proof(token: &TcpAuthToken, nonce: &str) -> String {
-	encode_hex(&proof_bytes(token, CLIENT_PROOF_DOMAIN, nonce))
+pub fn compute_client_proof(
+	token: &TcpAuthToken,
+	server_nonce: &str,
+	client_nonce: &str,
+) -> String {
+	encode_hex(&proof_bytes(token, CLIENT_PROOF_DOMAIN, server_nonce, client_nonce))
 }
 
-/// Computes the server proof hex for `(token, nonce)`.
+/// Computes the server proof hex for `(token, server_nonce, client_nonce)`.
 #[must_use]
-pub fn compute_server_proof(token: &TcpAuthToken, nonce: &str) -> String {
-	encode_hex(&proof_bytes(token, SERVER_PROOF_DOMAIN, nonce))
+pub fn compute_server_proof(
+	token: &TcpAuthToken,
+	server_nonce: &str,
+	client_nonce: &str,
+) -> String {
+	encode_hex(&proof_bytes(token, SERVER_PROOF_DOMAIN, server_nonce, client_nonce))
 }
 
-/// Constant-time verification of a client proof hex.
+/// Constant-time verification of a client proof hex against the connection's
+/// server challenge nonce.
 #[must_use]
-pub fn verify_client_proof(token: &TcpAuthToken, nonce: &str, proof_hex: &str) -> bool {
-	if !is_valid_nonce(nonce) {
+pub fn verify_client_proof(
+	token: &TcpAuthToken,
+	server_nonce: &str,
+	client_nonce: &str,
+	proof_hex: &str,
+) -> bool {
+	if !is_valid_nonce(server_nonce) || !is_valid_nonce(client_nonce) {
 		return false;
 	}
 	let Some(actual) = decode_hex_32(proof_hex) else {
 		return false;
 	};
-	let expected = proof_bytes(token, CLIENT_PROOF_DOMAIN, nonce);
+	let expected = proof_bytes(token, CLIENT_PROOF_DOMAIN, server_nonce, client_nonce);
 	constant_time_eq(&actual, &expected)
 }
 
-/// Constant-time verification of a server proof hex.
+/// Constant-time verification of a server proof hex against the connection's
+/// server challenge nonce and client nonce.
 #[must_use]
-pub fn verify_server_proof(token: &TcpAuthToken, nonce: &str, proof_hex: &str) -> bool {
-	if !is_valid_nonce(nonce) {
+pub fn verify_server_proof(
+	token: &TcpAuthToken,
+	server_nonce: &str,
+	client_nonce: &str,
+	proof_hex: &str,
+) -> bool {
+	if !is_valid_nonce(server_nonce) || !is_valid_nonce(client_nonce) {
 		return false;
 	}
 	let Some(actual) = decode_hex_32(proof_hex) else {
 		return false;
 	};
-	let expected = proof_bytes(token, SERVER_PROOF_DOMAIN, nonce);
+	let expected = proof_bytes(token, SERVER_PROOF_DOMAIN, server_nonce, client_nonce);
 	constant_time_eq(&actual, &expected)
 }
 
@@ -197,6 +231,9 @@ mod tests {
 		assert!(TcpAuthToken::parse("short").is_none());
 		assert!(TcpAuthToken::parse(&raw.to_uppercase()).is_none());
 		assert!(TcpAuthToken::parse(&format!("{}g", &raw[..63])).is_none());
+		assert!(is_valid_challenge_nonce(raw));
+		assert!(!is_valid_challenge_nonce("short"));
+		assert!(!is_valid_challenge_nonce(&raw.to_uppercase()));
 	}
 
 	#[test]
@@ -204,16 +241,19 @@ mod tests {
 		let token =
 			TcpAuthToken::parse("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
 				.expect("valid token");
-		let client = compute_client_proof(&token, "test-nonce-1");
-		let server = compute_server_proof(&token, "test-nonce-1");
+		let server_nonce = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+		let other_server_nonce = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+		let client = compute_client_proof(&token, server_nonce, "test-nonce-1");
+		let server = compute_server_proof(&token, server_nonce, "test-nonce-1");
 		// Pinned cross-language HMAC-SHA256 vectors matching TypeScript
 		// `packages/coding-agent/src/gui-host/tcp-auth.ts`.
-		assert_eq!(client, "580b9433d0bde3cbd07801ee7803a3c7053d173378e804f82df49a7904e88fbc");
-		assert_eq!(server, "3b08ebf1a694b2dddf3a892b460d13e063c35738a246f730b9429e129a05a12b");
+		assert_eq!(client, "faa5a137952e0f4bb6eacbaa70b90b9a6f3e80679c7f21e410b768084c66fe4c");
+		assert_eq!(server, "e6001df8dcf49e16f908609eeb3ec0e31d52d130046b3501a68143386413f259");
 		assert_ne!(client, server, "client and server proofs must be domain-separated");
-		assert!(verify_client_proof(&token, "test-nonce-1", &client));
-		assert!(verify_server_proof(&token, "test-nonce-1", &server));
-		assert!(!verify_server_proof(&token, "test-nonce-1", &client));
-		assert!(!verify_client_proof(&token, "test-nonce-2", &client));
+		assert!(verify_client_proof(&token, server_nonce, "test-nonce-1", &client));
+		assert!(verify_server_proof(&token, server_nonce, "test-nonce-1", &server));
+		assert!(!verify_server_proof(&token, server_nonce, "test-nonce-1", &client));
+		assert!(!verify_client_proof(&token, other_server_nonce, "test-nonce-1", &client));
+		assert!(!verify_client_proof(&token, server_nonce, "test-nonce-2", &client));
 	}
 }

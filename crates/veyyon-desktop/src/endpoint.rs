@@ -45,6 +45,8 @@ pub enum EndpointError {
 	MissingTcpPort(String),
 	#[error("Invalid TCP port number: '{0}'")]
 	InvalidTcpPort(String),
+	#[error("Invalid TCP host in endpoint: '{0}'")]
+	InvalidTcpHost(String),
 	#[error(
 		"Unix endpoint path is {bytes} bytes, over this platform's {limit}-byte limit, and a client \
 		 cannot connect to it: {path}"
@@ -65,14 +67,33 @@ pub enum Endpoint {
 	Tcp { host: String, port: u16 },
 }
 
-fn split_tcp_authority(authority: &str) -> Option<(&str, &str)> {
+fn split_tcp_authority<'a>(
+	written: &str,
+	authority: &'a str,
+) -> Result<(&'a str, &'a str), EndpointError> {
 	if authority.starts_with('[') {
-		let closing = authority.find(']')?;
-		let rest = authority.get(closing + 1..)?;
-		let port_str = rest.strip_prefix(':')?;
-		return Some((&authority[..=closing], port_str));
+		let Some(closing) = authority.rfind(']') else {
+			return Err(EndpointError::MissingTcpPort(written.to_string()));
+		};
+		let Some(port_str) = authority
+			.get(closing + 1..)
+			.and_then(|rest| rest.strip_prefix(':'))
+		else {
+			return Err(EndpointError::MissingTcpPort(written.to_string()));
+		};
+		let inner = &authority[1..closing];
+		if inner.trim().is_empty() || inner.contains('[') || inner.contains(']') {
+			return Err(EndpointError::InvalidTcpHost(written.to_string()));
+		}
+		return Ok((&authority[..=closing], port_str));
 	}
-	authority.rsplit_once(':')
+	let Some((host_part, port_str)) = authority.rsplit_once(':') else {
+		return Err(EndpointError::MissingTcpPort(written.to_string()));
+	};
+	if host_part.contains('[') || host_part.contains(']') {
+		return Err(EndpointError::InvalidTcpHost(written.to_string()));
+	}
+	Ok((host_part, port_str))
 }
 
 impl Endpoint {
@@ -99,9 +120,7 @@ impl Endpoint {
 		}
 
 		if let Some(authority) = written.strip_prefix("tcp:") {
-			let Some((host_part, port_str)) = split_tcp_authority(authority) else {
-				return Err(EndpointError::MissingTcpPort(written.to_string()));
-			};
+			let (host_part, port_str) = split_tcp_authority(written, authority)?;
 
 			let host = if host_part.is_empty() {
 				"127.0.0.1".to_string()

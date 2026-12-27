@@ -95,6 +95,14 @@ fn tcp_endpoint_invalid_ports_are_rejected_as_named_error() {
 }
 
 #[test]
+fn tcp_endpoint_empty_or_malformed_bracket_host_is_rejected() {
+	for bad in ["tcp:[]:5", "tcp:[   ]:5", "tcp:[[::1]]:5"] {
+		let err = Endpoint::parse(bad, None).unwrap_err();
+		assert_eq!(err, EndpointError::InvalidTcpHost(bad.to_string()));
+	}
+}
+
+#[test]
 fn bare_string_defaults_to_unix_socket_in_agent_dir() {
 	let agent_dir = platform_abs_dir("agent-test-dir");
 	let endpoint =
@@ -185,6 +193,7 @@ fn published_endpoint_ignores_missing_empty_unauthenticated_tcp_and_malformed_fi
 		"tcp:127.0.0.1:43210\n",
 		"tcp:127.0.0.1:43210\ntoken=too-short\n",
 		"tcp:127.0.0.1:43210\nnot-a-token-line\n",
+		&format!("tcp:[]:5\ntoken={SAMPLE_TOKEN}\n"),
 		"unix:\n",
 	] {
 		std::fs::write(&file, bad).expect("write malformed endpoint file");

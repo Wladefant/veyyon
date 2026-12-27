@@ -52,6 +52,7 @@ pub use reconnect::{
 pub use transport::{
 	HandshakeDriver, TCP_AUTH_PROTOCOL_VERSION, TcpAuthToken, TransportError, TransportTarget,
 	VEYYON_GUI_AUTH_TOKEN_ENV, apply_event_to_store, compute_client_proof, compute_server_proof,
-	initial_sync_actions, spawn_transport, spawn_transport_target, tcp_connect_target,
-	verify_client_proof, verify_server_proof,
+	initial_sync_actions, is_valid_challenge_nonce, spawn_transport, spawn_transport_target,
+	spawn_transport_target_with_auth_timeout, tcp_connect_target, verify_client_proof,
+	verify_server_proof,
 };

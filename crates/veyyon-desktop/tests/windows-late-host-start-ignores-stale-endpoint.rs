@@ -216,7 +216,22 @@ fn late_tcp_host_fixture() {
 			},
 			Err(err) => panic!("accept: {err}"),
 		};
+		stream
+			.set_nonblocking(false)
+			.expect("blocking accepted stream");
 		let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+		let server_nonce = "7777777777777777777777777777777777777777777777777777777777777777";
+		let challenge = format!(
+			"{}\n",
+			serde_json::json!({
+				"type": "tcp_auth_challenge",
+				"version": TCP_AUTH_PROTOCOL_VERSION,
+				"nonce": server_nonce,
+			})
+		);
+		if stream.write_all(challenge.as_bytes()).is_err() {
+			continue;
+		}
 		let mut line = String::new();
 		if BufReader::new(&stream).read_line(&mut line).unwrap_or(0) == 0 {
 			continue;
@@ -227,10 +242,10 @@ fn late_tcp_host_fixture() {
 		let (Some(nonce), Some(proof)) = (auth["nonce"].as_str(), auth["proof"].as_str()) else {
 			continue;
 		};
-		if !verify_client_proof(&token, nonce, proof) {
+		if !verify_client_proof(&token, server_nonce, nonce, proof) {
 			continue;
 		}
-		let server_proof = compute_server_proof(&token, nonce);
+		let server_proof = compute_server_proof(&token, server_nonce, nonce);
 		let ack = format!(
 			"{}\n{}\n{}\n",
 			serde_json::json!({

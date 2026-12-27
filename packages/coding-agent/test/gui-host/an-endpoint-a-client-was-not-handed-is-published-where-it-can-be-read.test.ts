@@ -18,10 +18,15 @@ import { verifyOwnerOnlyWindowsAclSync } from "@veyyon/utils";
 import {
 	computeTcpClientProof,
 	computeTcpServerProof,
+	createTcpAuthFrame,
 	type GuiHostServer,
+	isValidTcpAuthChallengeNonce,
 	isValidTcpAuthToken,
 	parseEndpoint,
 	startGuiHostServer,
+	TCP_AUTH_PROTOCOL_VERSION,
+	verifyTcpClientProof,
+	verifyTcpServerProof,
 } from "../../src/gui-host";
 import {
 	ENDPOINT_FILENAME,
@@ -36,6 +41,8 @@ import { TestSocketClient } from "./test-client";
 
 const SAMPLE_TOKEN = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 const WRONG_TOKEN = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+const SAMPLE_SERVER_NONCE = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const OTHER_SERVER_NONCE = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
 describe("an endpoint a client was not handed is published where it can be read", () => {
 	let server: GuiHostServer | null = null;
@@ -122,55 +129,63 @@ describe("an endpoint a client was not handed is published where it can be read"
 		expect((await fs.readFile(written, "utf8")).trim()).toBe("unix:/tmp/veyyon-gui.sock");
 
 		await expect(publishGuiHostEndpoint("tcp:127.0.0.1:7654", nested)).rejects.toThrow("auth token");
+		await expect(publishGuiHostEndpoint("tcp:[]:5", nested, SAMPLE_TOKEN)).rejects.toThrow("Invalid TCP host");
 		expect(parsePublishedGuiHostEndpoint("tcp:127.0.0.1:7654\n")).toBeNull();
 		expect(parsePublishedGuiHostEndpoint("tcp:127.0.0.1:7654\ntoken=not-hex\n")).toBeNull();
+		expect(parsePublishedGuiHostEndpoint(`tcp:[]:5\ntoken=${SAMPLE_TOKEN}\n`)).toBeNull();
+		expect(parsePublishedGuiHostEndpoint(`tcp:127.0.0.1:0\ntoken=${SAMPLE_TOKEN}\n`)).toBeNull();
 	});
 
 	test("parseEndpoint defaults to tcp:127.0.0.1:0 on win32, unix socket on linux, and supports bracketed IPv6", async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "gui-host-endpoint-"));
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gui-host-endpoint-"));
+		tempDir = dir;
 
-		expect(parseEndpoint("", tempDir, "win32")).toEqual({
+		expect(parseEndpoint("", dir, "win32")).toEqual({
 			type: "tcp",
 			host: "127.0.0.1",
 			port: 0,
 			formatted: "tcp:127.0.0.1:0",
 		});
-		expect(parseEndpoint("   ", tempDir, "win32")).toEqual({
+		expect(parseEndpoint("   ", dir, "win32")).toEqual({
 			type: "tcp",
 			host: "127.0.0.1",
 			port: 0,
 			formatted: "tcp:127.0.0.1:0",
 		});
-		expect(parseEndpoint("tcp:127.0.0.1:7654", tempDir, "win32")).toEqual({
+		expect(parseEndpoint("tcp:127.0.0.1:7654", dir, "win32")).toEqual({
 			type: "tcp",
 			host: "127.0.0.1",
 			port: 7654,
 			formatted: "tcp:127.0.0.1:7654",
 		});
-		expect(parseEndpoint("tcp:[::1]:7654", tempDir, "win32")).toEqual({
+		expect(parseEndpoint("tcp:[::1]:7654", dir, "win32")).toEqual({
 			type: "tcp",
 			host: "::1",
 			port: 7654,
 			formatted: "tcp:[::1]:7654",
 		});
-		expect(parseEndpoint("", tempDir, "linux")).toEqual({
+		expect(() => parseEndpoint("tcp:[]:5", dir, "win32")).toThrow("Invalid TCP host");
+		expect(() => parseEndpoint("tcp:[   ]:5", dir, "win32")).toThrow("Invalid TCP host");
+		expect(parseEndpoint("", dir, "linux")).toEqual({
 			type: "unix",
-			path: path.join(tempDir, "gui-host.sock"),
-			formatted: `unix:${path.join(tempDir, "gui-host.sock")}`,
+			path: path.join(dir, "gui-host.sock"),
+			formatted: `unix:${path.join(dir, "gui-host.sock")}`,
 		});
 	});
 
 	test("TCP HMAC-SHA256 client and server proofs match the Rust desktop known-answer vectors", () => {
-		// Pinned identically in `crates/veyyon-desktop/src/transport/auth.rs`.
-		expect(computeTcpClientProof(SAMPLE_TOKEN, "test-nonce-1")).toBe(
-			"580b9433d0bde3cbd07801ee7803a3c7053d173378e804f82df49a7904e88fbc",
-		);
-		expect(computeTcpServerProof(SAMPLE_TOKEN, "test-nonce-1")).toBe(
-			"3b08ebf1a694b2dddf3a892b460d13e063c35738a246f730b9429e129a05a12b",
-		);
+		// Pinned identically in `crates/veyyon-desktop/src/transport/auth_token.rs`.
+		const client = computeTcpClientProof(SAMPLE_TOKEN, SAMPLE_SERVER_NONCE, "test-nonce-1");
+		const serverProof = computeTcpServerProof(SAMPLE_TOKEN, SAMPLE_SERVER_NONCE, "test-nonce-1");
+		expect(client).toBe("faa5a137952e0f4bb6eacbaa70b90b9a6f3e80679c7f21e410b768084c66fe4c");
+		expect(serverProof).toBe("e6001df8dcf49e16f908609eeb3ec0e31d52d130046b3501a68143386413f259");
+		expect(verifyTcpClientProof(SAMPLE_TOKEN, SAMPLE_SERVER_NONCE, "test-nonce-1", client)).toBe(true);
+		expect(verifyTcpServerProof(SAMPLE_TOKEN, SAMPLE_SERVER_NONCE, "test-nonce-1", serverProof)).toBe(true);
+		expect(verifyTcpClientProof(SAMPLE_TOKEN, OTHER_SERVER_NONCE, "test-nonce-1", client)).toBe(false);
+		expect(verifyTcpServerProof(SAMPLE_TOKEN, SAMPLE_SERVER_NONCE, "test-nonce-1", client)).toBe(false);
 	});
 
-	test("TCP server rejects unauthenticated, wrong-token, and idle clients immediately while matching-token connects", async () => {
+	test("TCP server enforces challenge-response mutual auth and rejects unauthenticated, wrong-token, idle, and replayed clients", async () => {
 		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "gui-host-tcp-auth-"));
 		server = await startGuiHostServer({
 			endpoint: "tcp:127.0.0.1:0",
@@ -180,10 +195,17 @@ describe("an endpoint a client was not handed is published where it can be read"
 			tcpAuthTimeoutMs: 250,
 		});
 
-		// 1. Unauthenticated client sending a HostAction directly is dropped immediately
-		//    without receiving ConnectionChanged or executing any action.
+		// 1. Unauthenticated client receives a fresh server challenge on accept,
+		//    and sending a HostAction directly drops the socket immediately without
+		//    ConnectionChanged or executing any action.
 		const unauth = await TestSocketClient.connect(server.endpoint);
 		try {
+			const challenge = (await unauth.nextFrame()) as Record<string, unknown>;
+			expect(challenge.type).toBe("tcp_auth_challenge");
+			expect(challenge.version).toBe(TCP_AUTH_PROTOCOL_VERSION);
+			expect(typeof challenge.nonce).toBe("string");
+			expect(isValidTcpAuthChallengeNonce(challenge.nonce as string)).toBe(true);
+
 			unauth.send({ id: 1, action: "ListSessions" });
 			await unauth.waitForClose();
 			await expect(unauth.nextFrame()).rejects.toThrow();
@@ -197,12 +219,46 @@ describe("an endpoint a client was not handed is published where it can be read"
 		// 3. Idle unauthenticated client is dropped once tcpAuthTimeoutMs elapses.
 		const idle = await TestSocketClient.connect(server.endpoint);
 		try {
+			const challenge = (await idle.nextFrame()) as Record<string, unknown>;
+			expect(challenge.type).toBe("tcp_auth_challenge");
 			await idle.waitForClose();
 		} finally {
 			idle.destroy();
 		}
 
-		// 4. Matching-token client completes mutual auth and executes actions cleanly.
+		// 4. Replaying a captured valid `tcp_auth` frame from connection 1 onto
+		//    connection 2 fails because connection 2 mints a distinct single-use
+		//    server challenge nonce.
+		const first = await TestSocketClient.connect(server.endpoint);
+		let capturedAuthFrame: unknown;
+		let firstServerNonce = "";
+		try {
+			const challenge1 = (await first.nextFrame()) as { type: string; nonce: string };
+			expect(challenge1.type).toBe("tcp_auth_challenge");
+			firstServerNonce = challenge1.nonce;
+			const built = createTcpAuthFrame(server.authToken!, firstServerNonce);
+			capturedAuthFrame = built.frame;
+			first.send(built.frame);
+			const ack1 = (await first.nextFrame()) as { type: string; proof: string };
+			expect(ack1.type).toBe("tcp_auth_ok");
+			expect(verifyTcpServerProof(server.authToken!, firstServerNonce, built.nonce, ack1.proof)).toBe(true);
+		} finally {
+			first.destroy();
+		}
+
+		const replay = await TestSocketClient.connect(server.endpoint);
+		try {
+			const challenge2 = (await replay.nextFrame()) as { type: string; nonce: string };
+			expect(challenge2.type).toBe("tcp_auth_challenge");
+			expect(challenge2.nonce).not.toBe(firstServerNonce);
+			replay.send(capturedAuthFrame);
+			await replay.waitForClose();
+			await expect(replay.nextFrame()).rejects.toThrow();
+		} finally {
+			replay.destroy();
+		}
+
+		// 5. Matching-token client completes mutual auth and executes actions cleanly.
 		const authed = await TestSocketClient.connect(server.endpoint, server.authToken);
 		try {
 			const greeting = (await authed.nextFrame()) as { ConnectionChanged?: { Connected?: { endpoint: string } } };
