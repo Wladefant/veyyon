@@ -38,8 +38,8 @@
  * (`discoverAuthStorage` resolves to the local sqlite store when no broker is configured, which is
  * the shape every local install has).
  */
-import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
-import type { AuthStorage } from "@veyyon/ai/auth-storage";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test, vi } from "bun:test";
+import type { AuthStorage, UsageLimitMarkResult } from "@veyyon/ai/auth-storage";
 import * as oauthUtils from "@veyyon/ai/registry/oauth";
 import { resetSettingsForTest, Settings } from "@veyyon/coding-agent/config/settings";
 import { settingsOrThrow } from "@veyyon/coding-agent/config/settings-instance";
@@ -50,6 +50,8 @@ import { useIsolatedConfigRoot } from "../helpers/isolated-agent-dir";
 const PROVIDER = "unit-operator-gate";
 const SESSION_ID = "session-under-quota";
 const HOUR_MS = 60 * 60_000;
+const NOW_MS = 1_760_000_000_000;
+const RETRY_AFTER_MS = 30_000;
 
 // The store this suite opens is the machine-wide shared credential store, resolved from the config
 // root. Isolating the root is what keeps it off the operator's real `~/.veyyon`.
@@ -59,6 +61,7 @@ describe("the load balancing gate reads the operator's setting", () => {
 	let storage: AuthStorage | null = null;
 
 	beforeEach(async () => {
+		setSystemTime(new Date(NOW_MS));
 		resetSettingsForTest();
 		await Settings.init({ inMemory: true });
 		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async (provider, credentials) => {
@@ -69,14 +72,18 @@ describe("the load balancing gate reads the operator's setting", () => {
 	});
 
 	afterEach(async () => {
-		vi.restoreAllMocks();
-		if (storage) {
-			await storage.remove(PROVIDER);
-			storage.close();
-			storage = null;
+		try {
+			vi.restoreAllMocks();
+			if (storage) {
+				await storage.remove(PROVIDER);
+				storage.close();
+				storage = null;
+			}
+			resetSettingsForTest();
+			await Settings.init({ inMemory: true });
+		} finally {
+			setSystemTime();
 		}
-		resetSettingsForTest();
-		await Settings.init({ inMemory: true });
 	});
 
 	/** Two accounts of one provider, which is the only situation in which the gate means anything. */
@@ -107,11 +114,11 @@ describe("the load balancing gate reads the operator's setting", () => {
 		return { targetId: rows[0]!.id, siblingId: rows[1]!.id };
 	}
 
-	function exhaust(target: number): Promise<{ switched: boolean; retryAtMs?: number }> {
+	function exhaust(target: number): Promise<UsageLimitMarkResult> {
 		if (!storage) throw new Error("test setup failed");
 		return storage.markUsageLimitReached(PROVIDER, SESSION_ID, {
 			credentialId: target,
-			retryAfterMs: 30_000,
+			retryAfterMs: RETRY_AFTER_MS,
 		});
 	}
 
@@ -135,7 +142,10 @@ describe("the load balancing gate reads the operator's setting", () => {
 
 		const result = await exhaust(targetId);
 
-		expect(result).toEqual({ switched: true });
+		expect(result).toEqual({
+			switched: true,
+			quotaMessage: `Quota reached on ${PROVIDER} account target@example.com; resets ${new Date(NOW_MS + RETRY_AFTER_MS).toISOString()}. 1 other account available; balancer will try it next.`,
+		});
 	});
 
 	/**
