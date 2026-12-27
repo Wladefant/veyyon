@@ -22,6 +22,7 @@
 
 ### Fixed
 
+- Resolve multi-segment Basic Memory `memory://` identifiers without dropping path segments, reject empty or traversal identifiers before spawning the MCP subprocess, fall back to note titles when `search_notes` returns an empty `external_id`, and omit boilerplate labels from Basic Memory `reflect` lexical queries ([Refs #976](https://github.com/Wladefant/veyyon/issues/976)).
 - Arm the terminal steering stall timer only while accepted steering is pending, and disarm it once pending steering drains ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Verify Windows NTFS stream-shaped file and directory paths with a read-only open across literal-existence, delimited-path, read-stat, search-scope, and file-search probes so missing colon suffixes and semicolon range lists do not masquerade as literal entries ([Refs #753](https://github.com/Wladefant/veyyon/issues/753)).
 - Default `GuiHostServer` and `parseEndpoint` to `tcp:127.0.0.1:0` on Windows (`win32`) when no endpoint scheme is provided, with per-start challenge-response 256-bit HMAC-SHA256 mutual TCP authentication and owner-only `gui-host.endpoint` publication ([Refs #1724](https://github.com/Wladefant/veyyon/issues/1724)).

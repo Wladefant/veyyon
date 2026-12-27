@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Settings } from "@veyyon/coding-agent/config/settings";
 import { InternalUrlRouter } from "@veyyon/coding-agent/internal-urls";
 import {
 	loadMnemopi,
@@ -419,6 +420,113 @@ describe("MemoryProtocolHandler — mnemopi bridge (issue #4443)", () => {
 			await expect(router.resolve("memory://root")).rejects.toThrow(
 				"Memory artifacts are not available for this project yet. Run a session with memories enabled first.",
 			);
+		});
+	});
+});
+
+const BASIC_MEMORY_MCP_FIXTURE = path.join(import.meta.dirname, "..", "fixtures", "basic-memory-mcp.ts");
+
+describe("MemoryProtocolHandler — basic-memory bridge (Refs #976)", () => {
+	beforeEach(() => {
+		AgentRegistry.resetGlobalForTests();
+		InternalUrlRouter.resetForTests();
+	});
+
+	afterEach(() => {
+		AgentRegistry.resetGlobalForTests();
+		InternalUrlRouter.resetForTests();
+	});
+
+	async function withBasicMemoryFixture(
+		fn: (ctx: { cwd: string; settings: Settings }) => Promise<void>,
+	): Promise<void> {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "memory-protocol-basic-memory-"));
+		try {
+			await fs.writeFile(path.join(cwd, "mcp"), await fs.readFile(BASIC_MEMORY_MCP_FIXTURE, "utf8"), "utf8");
+			const settings = Settings.isolated({
+				"memory.backend": "basic-memory",
+				"memory.basicMemory.command": process.execPath,
+				"memory.basicMemory.project": "main",
+				"memory.basicMemory.configDir": cwd,
+				"memory.basicMemory.timeoutMs": 60_000,
+			});
+			await fn({ cwd, settings });
+		} finally {
+			await removeWithRetries(cwd);
+		}
+	}
+
+	it("resolves multi-segment and percent-encoded Basic Memory URLs without dropping path segments", async () => {
+		await withBasicMemoryFixture(async ({ cwd, settings }) => {
+			const router = InternalUrlRouter.instance();
+			const multiSegment = await router.resolve("memory://notes/orchid", { cwd, settings });
+			expect(multiSegment.content).toBe("The account stores orchid seeds in the north shed.");
+			expect(multiSegment.contentType).toBe("text/markdown");
+
+			const spaced = await router.resolve("memory://notes/my%20orchid%20note", { cwd, settings });
+			expect(spaced.content).toBe("Spaced orchid note content.");
+		});
+	}, 15_000);
+
+	it("resolves single-segment Basic Memory URLs with or without a trailing slash", async () => {
+		await withBasicMemoryFixture(async ({ cwd, settings }) => {
+			const router = InternalUrlRouter.instance();
+			const plain = await router.resolve("memory://fallback-title-note", { cwd, settings });
+			expect(plain.content).toBe("Fallback title note content.");
+
+			const trailingSlash = await router.resolve("memory://fallback-title-note/", { cwd, settings });
+			expect(trailingSlash.content).toBe("Fallback title note content.");
+		});
+	}, 15_000);
+
+	it("rejects Basic Memory URL reads without a calling session cwd", async () => {
+		const settings = Settings.isolated({
+			"memory.backend": "basic-memory",
+			"memory.basicMemory.command": "must-not-run",
+		});
+		const router = InternalUrlRouter.instance();
+		await expect(router.resolve("memory://notes/orchid", { settings })).rejects.toThrow(
+			"Basic Memory URL reads require the calling session cwd.",
+		);
+	});
+
+	it("rejects path traversal and malformed URL encoding before spawning Basic Memory", async () => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "memory-protocol-bm-invalid-"));
+		try {
+			const settings = Settings.isolated({
+				"memory.backend": "basic-memory",
+				"memory.basicMemory.command": path.join(cwd, "must-not-run.exe"),
+				"memory.basicMemory.project": "main",
+				"memory.basicMemory.configDir": cwd,
+				"memory.basicMemory.timeoutMs": 60_000,
+			});
+			const router = InternalUrlRouter.instance();
+			await expect(router.resolve("memory://notes/../secret", { cwd, settings })).rejects.toThrow(
+				"Path traversal (..) is not allowed in memory:// URLs",
+			);
+			await expect(router.resolve("memory://notes/%2E%2E/secret", { cwd, settings })).rejects.toThrow(
+				"Path traversal (..) is not allowed in memory:// URLs",
+			);
+			await expect(router.resolve("memory://..", { cwd, settings })).rejects.toThrow(
+				"Path traversal (..) is not allowed in memory:// URLs",
+			);
+			await expect(router.resolve("memory://notes/%ZZ", { cwd, settings })).rejects.toThrow(
+				/Invalid URL encoding in memory:\/\/ path/,
+			);
+		} finally {
+			await removeWithRetries(cwd);
+		}
+	});
+
+	it("keeps memory://root routed to the file-backed summary when basic-memory is active", async () => {
+		await withMemoryFixture(async ({ cwd, memoryRoot }) => {
+			await fs.writeFile(path.join(memoryRoot, "memory_summary.md"), "file-backed summary", "utf8");
+			const settings = Settings.isolated({
+				"memory.backend": "basic-memory",
+				"memory.basicMemory.command": path.join(cwd, "must-not-run.exe"),
+			});
+			const resource = await InternalUrlRouter.instance().resolve("memory://root", { cwd, settings });
+			expect(resource.content).toBe("file-backed summary");
 		});
 	});
 });

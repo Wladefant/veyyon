@@ -1,12 +1,15 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { removeWithRetries } from "@veyyon/utils";
 import { Settings } from "../src/config/settings";
-import { readBasicMemory, retainBasicMemory, searchBasicMemory } from "../src/memory/basic-memory";
+import { InternalUrlRouter } from "../src/internal-urls";
+import { basicMemoryBackend, readBasicMemory, retainBasicMemory, searchBasicMemory } from "../src/memory/basic-memory";
 import { resolveMemoryBackend } from "../src/memory/resolve";
 import { createMemoryRuntimeContext } from "../src/memory/runtime";
 import { MemoryRecallTool } from "../src/tools/agent/memory-recall";
+import { MemoryReflectTool } from "../src/tools/agent/memory-reflect";
 import { MemoryRetainTool } from "../src/tools/agent/memory-retain";
 
 const MCP_FIXTURE = join(import.meta.dirname, "fixtures", "basic-memory-mcp.ts");
@@ -53,7 +56,7 @@ function settingsFor(directory: string, overrides: Record<string, unknown> = {})
 }
 
 afterEach(async () => {
-	await Promise.all(directories.splice(0).map(directory => rm(directory, { recursive: true, force: true })));
+	await Promise.all(directories.splice(0).map(directory => removeWithRetries(directory)));
 });
 
 describe("Basic Memory backend integration", () => {
@@ -135,12 +138,124 @@ describe("Basic Memory stdio MCP query propagation", () => {
 
 		const found = await tool!.execute("call-basic-memory-query", { query: "specific orchid lookup" });
 		const foundText = found.content[0];
-		expect(foundText && "text" in foundText ? foundText.text : "").toContain(
-			"The account stores orchid seeds in the north shed.",
-		);
+		const text = foundText && "text" in foundText ? foundText.text : "";
+		expect(text).toContain("memory://notes/orchid");
+		expect(text).toContain("The account stores orchid seeds in the north shed.");
 
 		const missing = await tool!.execute("call-basic-memory-no-match", { query: "no matching note" });
 		expect(missing.content[0]).toEqual({ type: "text", text: "No relevant memories found." });
+	}, 15_000);
+
+	it("falls back to hit title when search_notes returns an empty external_id", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "veyyon-basic-memory-fallback-"));
+		directories.push(directory);
+		await writeFile(join(directory, "mcp"), await readFile(MCP_FIXTURE, "utf8"), "utf8");
+		const settings = settingsFor(directory, { "memory.basicMemory.command": process.execPath });
+
+		const result = await searchBasicMemory(settings, directory, "empty external id fallback");
+		expect(result.count).toBe(1);
+		expect(result.items[0]).toMatchObject({
+			id: "fallback-title-note",
+			content: "Fallback title note content.",
+		});
+	}, 15_000);
+
+	it("roundtrips retain, recall, reflect, runtime context, and memory:// reads over stdio MCP", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "veyyon-basic-memory-roundtrip-"));
+		directories.push(directory);
+		await writeFile(join(directory, "mcp"), await readFile(MCP_FIXTURE, "utf8"), "utf8");
+		const settings = settingsFor(directory, {
+			"memory.basicMemory.command": process.execPath,
+			"memory.basicMemory.project": "pilot-vault",
+		});
+		const session = { settings, cwd: directory } as never;
+
+		const retain = MemoryRetainTool.createIf(session);
+		const recall = MemoryRecallTool.createIf(session);
+		const reflect = MemoryReflectTool.createIf(session);
+		expect(retain).not.toBeNull();
+		expect(recall).not.toBeNull();
+		expect(reflect).not.toBeNull();
+
+		const content = "Keep original cedar phrasing.\n日本語と café — \u{1F30D}";
+		const context = "Context line one.\nContext line two.";
+		const retained = await retain!.execute("call-retain-roundtrip", {
+			items: [{ content, context }],
+		});
+		expect(retained.content[0]).toEqual({ type: "text", text: "1 memory stored." });
+		const details = retained.details as { count: number; ids: string[] };
+		expect(details.count).toBe(1);
+		expect(details.ids).toHaveLength(1);
+
+		const savedNotePath = join(directory, "fixture-vault", "hindsight-memory", `${details.ids[0]}.md`);
+		const rawNote = await readFile(savedNotePath, "utf8");
+		const encoded = rawNote.match(/hindsight_source_base64:([A-Za-z0-9+/=]+)/)?.[1];
+		expect(encoded).toBeDefined();
+		expect(JSON.parse(Buffer.from(encoded!, "base64").toString("utf8"))).toMatchObject({
+			bank_id: "pilot-vault",
+			text: content,
+			context,
+			source: "veyyon-retain",
+		});
+
+		const recalled = await recall!.execute("call-recall-roundtrip", { query: "cedar 日本語" });
+		const recalledText = recalled.content[0] && "text" in recalled.content[0] ? recalled.content[0].text : "";
+		expect(recalledText).toContain(`memory://hindsight-memory/${details.ids[0]}`);
+		expect(recalledText).toContain(`${content}\n\nContext: ${context}`);
+
+		const reflected = await reflect!.execute("call-reflect-roundtrip", {
+			query: "cedar",
+			context: "café",
+		});
+		const reflectedText = reflected.content[0] && "text" in reflected.content[0] ? reflected.content[0].text : "";
+		expect(reflectedText).toContain("Basic Memory does not generate an answer");
+		expect(reflectedText).toContain(`${content}\n\nContext: ${context}`);
+
+		const reflectedEmpty = await reflect!.execute("call-reflect-empty", { query: "absent xenolith" });
+		const reflectedEmptyText =
+			reflectedEmpty.content[0] && "text" in reflectedEmpty.content[0] ? reflectedEmpty.content[0].text : "";
+		expect(reflectedEmptyText).toContain("No relevant source notes found.");
+
+		const resource = await InternalUrlRouter.instance().resolve(`memory://hindsight-memory/${details.ids[0]}`, {
+			cwd: directory,
+			settings,
+		});
+		expect(resource.content).toBe(`${content}\n\nContext: ${context}`);
+
+		const runtime = createMemoryRuntimeContext({ agentDir: directory, cwd: directory, session });
+		await expect(runtime.status()).resolves.toMatchObject({
+			backend: "basic-memory",
+			active: true,
+			writable: true,
+			searchable: true,
+			scope: "pilot-vault",
+		});
+		await expect(basicMemoryBackend.buildDeveloperInstructions(directory, settings)).resolves.toContain(
+			"source notes for you to synthesize",
+		);
+		await expect(basicMemoryBackend.clear(directory, directory)).rejects.toThrow(/not deleted by \/memory clear/i);
+		await expect(basicMemoryBackend.enqueue(directory, directory)).rejects.toThrow(/no automatic session retention/i);
+	}, 20_000);
+
+	it("reports stored note IDs and recovery advice when retain fails partway through a batch", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "veyyon-basic-memory-partial-"));
+		directories.push(directory);
+		await writeFile(join(directory, "mcp"), await readFile(MCP_FIXTURE, "utf8"), "utf8");
+		const settings = settingsFor(directory, { "memory.basicMemory.command": process.execPath });
+
+		let error: Error | undefined;
+		try {
+			await retainBasicMemory(settings, directory, [
+				{ content: "First note succeeds cleanly." },
+				{ content: "Second note triggers __FAIL_WRITE_NOTE__." },
+			]);
+		} catch (caught) {
+			error = caught as Error;
+		}
+		expect(error).toBeInstanceOf(Error);
+		expect(error!.message).toContain("after 1 of 2 memories");
+		expect(error!.message).toMatch(/Stored: hindsight-[0-9a-f-]+\./);
+		expect(error!.message).toContain("do not resend completed notes");
 	}, 15_000);
 });
 
@@ -158,6 +273,14 @@ describe("Basic Memory backend validation", () => {
 				/command and project|timeoutMs/i,
 			);
 		}
+	});
+
+	it("rejects empty note identifiers and empty retain content before connecting", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "veyyon-basic-memory-empty-"));
+		directories.push(directory);
+		const settings = settingsFor(directory, { "memory.basicMemory.command": join(directory, "must-not-run.exe") });
+		await expect(readBasicMemory(settings, directory, "   ")).rejects.toThrow(/non-empty note identifier/i);
+		await expect(retainBasicMemory(settings, directory, [{ content: "   " }])).rejects.toThrow(/empty content/i);
 	});
 
 	it("rejects a missing configured executable", async () => {
