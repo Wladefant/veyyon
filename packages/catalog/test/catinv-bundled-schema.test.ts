@@ -24,16 +24,35 @@ import { describe, expect, it } from "bun:test";
 import { buildModel } from "../src/build";
 import { isEffort } from "../src/effort";
 import MODELS from "../src/models.json" with { type: "json" };
-import { type Api, KNOWN_APIS, type ModelSpec } from "../src/types";
+import {
+	type Api,
+	KNOWN_APIS,
+	MODEL_KINDS,
+	type ModelSpec,
+	modelKind,
+	RUNNER_APIS,
+	type WebSearchGrounding,
+} from "../src/types";
 
 /**
- * The ModelSpec vocabulary (`types.ts`, the `Model` interface minus the
- * builder-emitted `compat`/`compatConfig`). The generator may only write
- * these keys: `buildModel` spreads the raw spec, so an unknown key would
- * silently become a runtime model field nothing reads.
+ * Runtime-only ModelSpec keys that the bundled catalog must never carry
+ * (`accountAccess` is per-signed-in-account discovery data, stripped before
+ * bundling in `generate-models.ts`).
  */
-const SPEC_KEYS: Record<string, true> = {
+type RuntimeOnlySpecKey = "accountAccess";
+
+/**
+ * The bundled ModelSpec vocabulary (`types.ts`, the `ModelSpec` interface minus
+ * runtime-only keys). Exhaustively typed against `ModelSpec` so adding a field
+ * to `Model` / `ModelSpec` fails type-checking here until it is either admitted
+ * or explicitly classified as runtime-only. The generator may only write these
+ * keys: `buildModel` spreads the raw spec, so an unknown key would silently
+ * become a runtime model field nothing reads.
+ */
+const SPEC_KEYS: Record<Exclude<keyof ModelSpec, RuntimeOnlySpecKey>, true> = {
 	id: true,
+	kind: true,
+	webSearch: true,
 	requestModelId: true,
 	reasoningMode: true,
 	name: true,
@@ -51,7 +70,6 @@ const SPEC_KEYS: Record<string, true> = {
 	longContextCost: true,
 	premiumMultiplier: true,
 	contextWindow: true,
-	kind: true,
 	maxContextWindow: true,
 	serviceTierCost: true,
 	maxTokens: true,
@@ -69,6 +87,21 @@ const SPEC_KEYS: Record<string, true> = {
 	applyPatchToolType: true,
 	isOAuth: true,
 };
+const SPEC_KEY_SET: ReadonlySet<string> = new Set(Object.keys(SPEC_KEYS));
+
+const KNOWN_API_SET: ReadonlySet<string> = new Set(KNOWN_APIS);
+const RUNNER_API_SET: ReadonlySet<string> = new Set(RUNNER_APIS);
+const MODEL_KIND_SET: ReadonlySet<string> = new Set(MODEL_KINDS);
+
+/** Exhaustive over `WebSearchGrounding` so adding a grounding transport updates validation. */
+const WEB_SEARCH_GROUNDINGS: Record<WebSearchGrounding, true> = {
+	gemini: true,
+	anthropic: true,
+	codex: true,
+	xai: true,
+	openrouter: true,
+};
+const WEB_SEARCH_GROUNDING_SET: ReadonlySet<string> = new Set(Object.keys(WEB_SEARCH_GROUNDINGS));
 
 const COST_BUCKETS = ["cacheRead", "cacheWrite", "input", "output"];
 
@@ -92,6 +125,40 @@ function allRows(): Row[] {
 
 const label = (r: Row) => `${r.provider}/${r.key}`;
 
+function unknownSpecKeys(rowLabel: string, row: Record<string, unknown>): string[] {
+	return Object.keys(row)
+		.filter(key => !SPEC_KEY_SET.has(key))
+		.map(key => `${rowLabel}: unknown key "${key}"`);
+}
+
+function enumAndScalarProblems(rowLabel: string, row: Record<string, unknown>): string[] {
+	const problems: string[] = [];
+	if (row.kind !== undefined && (typeof row.kind !== "string" || !MODEL_KIND_SET.has(row.kind))) {
+		problems.push(`${rowLabel}: kind=${String(row.kind)}`);
+	}
+	const isNonChatRunner = typeof row.kind === "string" && MODEL_KIND_SET.has(row.kind) && row.kind !== "chat";
+	if (typeof row.api !== "string") {
+		problems.push(`${rowLabel}: api=${String(row.api)}`);
+	} else if (!KNOWN_API_SET.has(row.api)) {
+		if (RUNNER_API_SET.has(row.api)) {
+			if (!isNonChatRunner) {
+				problems.push(`${rowLabel}: runner api=${row.api} requires a non-chat kind`);
+			}
+		} else {
+			problems.push(`${rowLabel}: api=${row.api}`);
+		}
+	}
+	if (
+		row.webSearch !== undefined &&
+		(typeof row.webSearch !== "string" || !WEB_SEARCH_GROUNDING_SET.has(row.webSearch))
+	) {
+		problems.push(`${rowLabel}: webSearch=${String(row.webSearch)}`);
+	}
+	if (typeof row.reasoning !== "boolean") problems.push(`${rowLabel}: reasoning=${String(row.reasoning)}`);
+	if (typeof row.name !== "string" || row.name.length === 0) problems.push(`${rowLabel}: bad name`);
+	return problems;
+}
+
 describe("every bundled row is filed under its own identity", () => {
 	it("row.id matches the object key and row.provider matches the section key", () => {
 		const offenders = allRows().flatMap(r => {
@@ -106,26 +173,14 @@ describe("every bundled row is filed under its own identity", () => {
 
 describe("every bundled row uses only the ModelSpec vocabulary", () => {
 	it("carries no key the Model interface does not declare", () => {
-		const offenders = allRows().flatMap(r =>
-			Object.keys(r.row)
-				.filter(key => SPEC_KEYS[key] !== true)
-				.map(key => `${label(r)}: unknown key "${key}"`),
-		);
+		const offenders = allRows().flatMap(r => unknownSpecKeys(label(r), r.row));
 		expect(offenders).toEqual([]);
 	});
 });
 
 describe("every bundled row carries valid enum and scalar fields", () => {
-	it("api is a KnownApi, reasoning is boolean, name is non-empty", () => {
-		const offenders = allRows().flatMap(r => {
-			const problems: string[] = [];
-			if (typeof r.row.api !== "string" || !(KNOWN_APIS as readonly string[]).includes(r.row.api)) {
-				problems.push(`${label(r)}: api=${String(r.row.api)}`);
-			}
-			if (typeof r.row.reasoning !== "boolean") problems.push(`${label(r)}: reasoning=${String(r.row.reasoning)}`);
-			if (typeof r.row.name !== "string" || r.row.name.length === 0) problems.push(`${label(r)}: bad name`);
-			return problems;
-		});
+	it("api is a KnownApi or non-chat RunnerApi, kind and webSearch are valid, reasoning is boolean, name is non-empty", () => {
+		const offenders = allRows().flatMap(r => enumAndScalarProblems(label(r), r.row));
 		expect(offenders).toEqual([]);
 	});
 
@@ -233,11 +288,73 @@ describe("every bundled row round-trips the one Model constructor", () => {
 				if (built.contextWindow !== r.row.contextWindow || built.maxTokens !== r.row.maxTokens) {
 					problems.push(`${label(r)}: builder rewrote declared limits`);
 				}
+				if (modelKind(built) !== modelKind(r.row as Pick<ModelSpec, "kind">)) {
+					problems.push(`${label(r)}: builder drifted kind`);
+				}
+				if (r.row.webSearch !== undefined && built.webSearch !== r.row.webSearch) {
+					problems.push(`${label(r)}: builder drifted webSearch`);
+				}
 				return problems;
 			} catch (error) {
 				return [`${label(r)}: buildModel threw: ${(error as Error).message}`];
 			}
 		});
 		expect(offenders).toEqual([]);
+	});
+});
+
+describe("schema predicates reject unknown keys, invalid grounding, and misclassified runner apis", () => {
+	it("rejects unknown and runtime-only keys while accepting declared ModelSpec keys including webSearch", () => {
+		expect(unknownSpecKeys("openrouter/probe", { id: "probe", webSearch: "openrouter" })).toEqual([]);
+		expect(
+			unknownSpecKeys("openai-codex/probe", {
+				id: "probe",
+				accountAccess: { acct: { listed: true } },
+				unexpectedKey: true,
+			}),
+		).toEqual(['openai-codex/probe: unknown key "accountAccess"', 'openai-codex/probe: unknown key "unexpectedKey"']);
+	});
+
+	it("rejects unknown apis, runner apis on chat rows, and invalid kind or webSearch values", () => {
+		expect(
+			enumAndScalarProblems("local/kokoro", {
+				api: "local-inference",
+				kind: "tts",
+				reasoning: false,
+				name: "Kokoro",
+			}),
+		).toEqual([]);
+		expect(
+			enumAndScalarProblems("openrouter/probe", {
+				api: "openrouter",
+				webSearch: "openrouter",
+				reasoning: true,
+				name: "Probe",
+			}),
+		).toEqual([]);
+		expect(
+			enumAndScalarProblems("local/chat-leak", {
+				api: "local-inference",
+				reasoning: false,
+				name: "Leak",
+			}),
+		).toEqual(["local/chat-leak: runner api=local-inference requires a non-chat kind"]);
+		expect(
+			enumAndScalarProblems("web/chat-leak", {
+				api: "web-search",
+				kind: "chat",
+				reasoning: false,
+				name: "Leak",
+			}),
+		).toEqual(["web/chat-leak: runner api=web-search requires a non-chat kind"]);
+		expect(
+			enumAndScalarProblems("acme/typo", {
+				api: "openai-completins",
+				kind: "bogus",
+				webSearch: "bing",
+				reasoning: false,
+				name: "Typo",
+			}),
+		).toEqual(["acme/typo: kind=bogus", "acme/typo: api=openai-completins", "acme/typo: webSearch=bing"]);
 	});
 });
