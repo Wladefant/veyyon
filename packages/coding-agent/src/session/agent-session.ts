@@ -5212,8 +5212,14 @@ export class AgentSession {
 	 * @param customInstructions Optional instructions for the compaction summary
 	 * @param options Optional callbacks for completion/error handling
 	 */
-	compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
-		return this.#compaction.compact(customInstructions, options);
+	async compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
+		try {
+			return await this.#compaction.compact(customInstructions, options);
+		} finally {
+			// A continuation scheduled during compaction skips its turn. Retry only
+			// after the manual pass has reattached the agent's persistence listener.
+			if (!this.isCompacting && !this.#abortInProgress) this.#queue.scheduleDrain();
+		}
 	}
 
 	/**
@@ -5229,8 +5235,13 @@ export class AgentSession {
 		if (this.isStreaming || this.isCompacting) return;
 		// A port replaces the expanded span with a summary, which is the reduction
 		// the idle pass exists for; compacting again on top of it would pay twice.
-		if (await this.#compaction.portUnreadableRemoteCompaction()) return;
-		await this.#compaction.runAutoCompaction("idle", false);
+		let continuationScheduled = false;
+		try {
+			if (await this.#compaction.portUnreadableRemoteCompaction()) return;
+			({ continuationScheduled } = await this.#compaction.runAutoCompaction("idle", false));
+		} finally {
+			if (!continuationScheduled && !this.isCompacting && !this.#abortInProgress) this.#queue.scheduleDrain();
+		}
 	}
 
 	/**

@@ -91,7 +91,8 @@ export const __journalLockInternalsForTesting = {
 	queueSize: (): number => inProcessJournalQueues.size,
 };
 
-export async function withJournalLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
+export async function withJournalLock<T>(filePath: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+	signal?.throwIfAborted();
 	const canonical = path.resolve(filePath);
 	const held = journalLockStorage.getStore();
 	if (held?.has(canonical)) {
@@ -107,7 +108,7 @@ export async function withJournalLock<T>(filePath: string, fn: () => Promise<T>)
 	let acquired = false;
 	try {
 		const budget = DEFAULT_FILE_LOCK_QUEUE_WAIT_MS;
-		acquired = await (!priorQueue || waitForFileLockQueueTurn(queue, priorQueue, budget));
+		acquired = await (!priorQueue || waitForFileLockQueueTurn(queue, priorQueue, budget, signal));
 		if (!acquired) {
 			throw new FileLockQueueTimeoutError(
 				`Failed to acquire lock for ${escapeTerminalText(canonical)}: in-process journal queue made no progress for ${budget}ms`,
@@ -117,9 +118,14 @@ export async function withJournalLock<T>(filePath: string, fn: () => Promise<T>)
 		nextHeld.add(canonical);
 		appendBatch?.end();
 		await fsp.mkdir(path.dirname(canonical), { recursive: true });
-		return await withFileLock(canonical, async () => {
-			return await journalLockStorage.run(nextHeld, fn);
-		});
+		return await withFileLock(
+			canonical,
+			async () => {
+				signal?.throwIfAborted();
+				return await journalLockStorage.run(nextHeld, fn);
+			},
+			{ signal },
+		);
 	} finally {
 		releaseQueue();
 		if (!acquired) {
@@ -287,6 +293,8 @@ export class SessionWriteConflictError extends Error {
  * MUST NOT yield between checking the guards and publishing the write.
  */
 export interface WriteTextAtomicOptions {
+	/** Cancel file staging up to the first successful rename. Never abandon publication in progress. */
+	stagingSignal?: AbortSignal;
 	/** The EPERM move-aside path, when a backend has renamed the original there. */
 	commitGuard?: (sourcePath?: string) => boolean;
 	/** Replay growth beyond this snapshot. `null` means the refresh saw no journal. */
@@ -363,10 +371,11 @@ function writeChunksSync(fpath: string, body: SessionFileBody): void {
  * one 253MiB body used to stall the loop for 554ms in a single stretch. The
  * file is flushed before it closes, see {@link flushStaged}.
  */
-async function writeChunks(fpath: string, body: SessionFileBody): Promise<void> {
+async function writeChunks(fpath: string, body: SessionFileBody, signal?: AbortSignal): Promise<void> {
 	const handle = await fs.promises.open(fpath, "w");
 	try {
 		for (const chunk of sessionBodyChunks(body)) {
+			signal?.throwIfAborted();
 			if (chunk.length === 0) continue;
 			// Stage all UTF-8 bytes: a fulfilled write can still be short.
 			const bytes = Buffer.from(chunk, "utf8");
@@ -379,6 +388,7 @@ async function writeChunks(fpath: string, body: SessionFileBody): Promise<void> 
 				offset += bytesWritten;
 			}
 		}
+		signal?.throwIfAborted();
 		await flushStaged(handle);
 	} finally {
 		await handle.close();
@@ -428,6 +438,7 @@ async function copyRange(
 	to: number,
 	at: number,
 	expectedDiskSize?: number | null,
+	signal?: AbortSignal,
 ): Promise<void> {
 	let input: fs.promises.FileHandle;
 	try {
@@ -448,6 +459,7 @@ async function copyRange(
 		}
 		const buffer = Buffer.allocUnsafe(Math.min(COPY_CHUNK_BYTES, to - from));
 		for (let position = from; position < to; ) {
+			signal?.throwIfAborted();
 			const { bytesRead } = await input.read(buffer, 0, Math.min(buffer.length, to - position), position);
 			if (bytesRead === 0) {
 				if (expectedDiskSize !== undefined) {
@@ -570,7 +582,7 @@ export interface SessionStorage {
 	/** Remove a session transcript and its sibling artifact directory. */
 	deleteSessionWithArtifacts(path: string): Promise<void>;
 	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter;
-	withJournalLock?<T>(filePath: string, fn: () => Promise<T>): Promise<T>;
+	withJournalLock?<T>(filePath: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T>;
 	withJournalLockSync?<T>(filePath: string, fn: () => T): T;
 	/**
 	 * Wait for every backing write scheduled by this storage to become durably
@@ -1300,25 +1312,30 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	async writeTextAtomic(fpath: string, body: SessionFileBody, options?: WriteTextAtomicOptions): Promise<void> {
-		await withJournalLock(fpath, async () => {
-			const dir = path.resolve(fpath, "..");
-			const tempPath = stagingPath(fpath);
-			await fs.promises.mkdir(dir, { recursive: true });
-			let publishScope: StagedPublishScope | undefined;
-			try {
-				publishScope = this.#captureStagedPublishScope(
-					fpath,
-					tempPath,
-					options?.sourceSnapshot,
-					options?.expectedDiskSize,
-				);
-				await writeChunks(tempPath, body);
-			} catch (err) {
-				discardTemp(tempPath, fpath);
-				throw toError(err);
-			}
-			await this.#publishStaged(tempPath, fpath, options, publishScope);
-		});
+		await withJournalLock(
+			fpath,
+			async () => {
+				const dir = path.resolve(fpath, "..");
+				const tempPath = stagingPath(fpath);
+				await fs.promises.mkdir(dir, { recursive: true });
+				let publishScope: StagedPublishScope | undefined;
+				try {
+					publishScope = this.#captureStagedPublishScope(
+						fpath,
+						tempPath,
+						options?.sourceSnapshot,
+						options?.expectedDiskSize,
+					);
+					await writeChunks(tempPath, body, options?.stagingSignal);
+				} catch (err) {
+					discardTemp(tempPath, fpath);
+					if (options?.stagingSignal?.aborted && Object.is(err, options.stagingSignal.reason)) throw err;
+					throw toError(err);
+				}
+				await this.#publishStaged(tempPath, fpath, options, publishScope);
+			},
+			options?.stagingSignal,
+		);
 	}
 	/**
 	 * A head as long as the bytes it replaces is written over a copy of the file, which is a reflink
@@ -1334,68 +1351,101 @@ export class FileSessionStorage implements SessionStorage {
 		tail: SessionFileBody,
 		options?: WriteTextAtomicOptions,
 	): Promise<void> {
-		await withJournalLock(fpath, async () => {
-			if (headBytes > keepBytes) {
-				throw new Error(`A tail rewrite cannot replace ${headBytes} head bytes when it keeps only ${keepBytes}`);
-			}
-			const tempPath = stagingPath(fpath);
-			const headLength = Buffer.byteLength(head, "utf-8");
-			let publishScope: StagedPublishScope | undefined;
-			try {
-				publishScope = this.#captureStagedPublishScope(
-					fpath,
-					tempPath,
-					options?.sourceSnapshot,
-					options?.expectedDiskSize,
-				);
-				const strictExpectedDiskSize =
-					options?.expectedDiskSize !== undefined &&
-					(options.sourceSnapshot === undefined || publishScope === undefined)
-						? options.expectedDiskSize
-						: undefined;
-				if (strictExpectedDiskSize !== undefined && (!options?.commitGuard || options.commitGuard())) {
-					this.#assertExpectedDiskSize(fpath, strictExpectedDiskSize);
+		await withJournalLock(
+			fpath,
+			async () => {
+				if (headBytes > keepBytes) {
+					throw new Error(`A tail rewrite cannot replace ${headBytes} head bytes when it keeps only ${keepBytes}`);
 				}
-				const inPlace = headLength === headBytes;
-				if (inPlace) {
-					try {
-						await fs.promises.copyFile(fpath, tempPath, fs.constants.COPYFILE_FICLONE);
-					} catch (error) {
-						if (options?.expectedDiskSize !== undefined && isEnoent(error)) {
-							throw new SessionWriteConflictError(fpath, options.expectedDiskSize, null);
-						}
-						throw error;
-					}
-				}
-				const handle = await fs.promises.open(tempPath, inPlace ? "r+" : "w");
+				const tempPath = stagingPath(fpath);
+				const headLength = Buffer.byteLength(head, "utf-8");
+				let publishScope: StagedPublishScope | undefined;
 				try {
+					publishScope = this.#captureStagedPublishScope(
+						fpath,
+						tempPath,
+						options?.sourceSnapshot,
+						options?.expectedDiskSize,
+					);
+					const strictExpectedDiskSize =
+						options?.expectedDiskSize !== undefined &&
+						(options.sourceSnapshot === undefined || publishScope === undefined)
+							? options.expectedDiskSize
+							: undefined;
+					if (strictExpectedDiskSize !== undefined && (!options?.commitGuard || options.commitGuard())) {
+						this.#assertExpectedDiskSize(fpath, strictExpectedDiskSize);
+					}
+					const signal = options?.stagingSignal;
+					signal?.throwIfAborted();
+					// On Windows a full copyFile cannot observe cancellation. Keep
+					// the reflink fast path elsewhere and copy cancellable ranges here.
+					let inPlace = headLength === headBytes && !(signal && process.platform === "win32");
 					if (inPlace) {
-						const { size } = await handle.stat();
-						if (size < keepBytes) {
-							if (options?.expectedDiskSize !== undefined) {
-								throw new SessionWriteConflictError(fpath, options.expectedDiskSize, size);
+						try {
+							await fs.promises.copyFile(
+								fpath,
+								tempPath,
+								signal ? fs.constants.COPYFILE_FICLONE_FORCE : fs.constants.COPYFILE_FICLONE,
+							);
+						} catch (error) {
+							if (options?.expectedDiskSize !== undefined && isEnoent(error)) {
+								throw new SessionWriteConflictError(fpath, options.expectedDiskSize, null);
 							}
-							throw keptBytesMissing(size, keepBytes);
+							// A best-effort clone can silently copy the entire journal.
+							// Use a bounded copy if this volume cannot clone it.
+							if (
+								!signal ||
+								!["ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EINVAL", "EXDEV", "ENOTTY"].some(code =>
+									hasFsCode(error, code),
+								)
+							)
+								throw error;
+							inPlace = false;
 						}
-						await handle.truncate(keepBytes);
-					} else {
-						await copyRange(fpath, handle, headBytes, keepBytes, headLength, options?.expectedDiskSize);
 					}
-					await writeTextAt(handle, tempPath, head, 0);
-					let position = keepBytes - headBytes + headLength;
-					for (const chunk of sessionBodyChunks(tail)) {
-						position += await writeTextAt(handle, tempPath, chunk, position);
+					const handle = await fs.promises.open(tempPath, inPlace ? "r+" : "w");
+					try {
+						if (inPlace) {
+							const { size } = await handle.stat();
+							if (size < keepBytes) {
+								if (options?.expectedDiskSize !== undefined) {
+									throw new SessionWriteConflictError(fpath, options.expectedDiskSize, size);
+								}
+								throw keptBytesMissing(size, keepBytes);
+							}
+							await handle.truncate(keepBytes);
+						} else {
+							await copyRange(
+								fpath,
+								handle,
+								headBytes,
+								keepBytes,
+								headLength,
+								options?.expectedDiskSize,
+								signal,
+							);
+						}
+						signal?.throwIfAborted();
+						await writeTextAt(handle, tempPath, head, 0);
+						let position = keepBytes - headBytes + headLength;
+						for (const chunk of sessionBodyChunks(tail)) {
+							signal?.throwIfAborted();
+							position += await writeTextAt(handle, tempPath, chunk, position);
+						}
+						signal?.throwIfAborted();
+						await flushStaged(handle);
+					} finally {
+						await handle.close();
 					}
-					await flushStaged(handle);
-				} finally {
-					await handle.close();
+				} catch (err) {
+					discardTemp(tempPath, fpath);
+					if (options?.stagingSignal?.aborted && Object.is(err, options.stagingSignal.reason)) throw err;
+					throw toError(err);
 				}
-			} catch (err) {
-				discardTemp(tempPath, fpath);
-				throw toError(err);
-			}
-			await this.#publishStaged(tempPath, fpath, options, publishScope);
-		});
+				await this.#publishStaged(tempPath, fpath, options, publishScope);
+			},
+			options?.stagingSignal,
+		);
 	}
 
 	snapshotJournal(file: string): JournalSnapshot | null {
@@ -1450,6 +1500,7 @@ export class FileSessionStorage implements SessionStorage {
 		try {
 			try {
 				published = await retryWindowsRename(() => {
+					options?.stagingSignal?.throwIfAborted();
 					// Never yield between checking the guard and renaming.
 					if (guard && !guard()) return false;
 					if (strictExpectedDiskSize !== undefined) {
@@ -1457,9 +1508,11 @@ export class FileSessionStorage implements SessionStorage {
 					}
 					this.#withStagedPublishScope(publishScope, () => this.renameSync(tempPath, fpath));
 					return true;
-				});
+				}, options?.stagingSignal);
 			} catch (error) {
+				if (options?.stagingSignal?.aborted && Object.is(error, options.stagingSignal.reason)) throw error;
 				if (!hasFsCode(error, "EPERM")) throw toError(error);
+				options?.stagingSignal?.throwIfAborted();
 				published =
 					(!guard || guard()) &&
 					this.#withStagedPublishScope(publishScope, () =>
@@ -1597,8 +1650,8 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
-	async withJournalLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
-		return withJournalLock(filePath, fn);
+	async withJournalLock<T>(filePath: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+		return withJournalLock(filePath, fn, signal);
 	}
 
 	withJournalLockSync<T>(filePath: string, fn: () => T): T {

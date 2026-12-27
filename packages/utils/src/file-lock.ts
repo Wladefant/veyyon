@@ -15,6 +15,8 @@ import { escapeTerminalText } from "./terminal-safe";
 import { isRecord } from "./type-guards";
 
 export interface FileLockOptions {
+	/** Cancel asynchronous acquisition without interrupting release. */
+	signal?: AbortSignal;
 	staleMs?: number;
 	retries?: number;
 	retryDelayMs?: number;
@@ -1685,16 +1687,22 @@ export async function waitForFileLockQueueTurn(
 	queue: Pick<TurnQueue, "progress">,
 	previous: Promise<void>,
 	budgetMs: number,
+	signal?: AbortSignal,
 ): Promise<boolean> {
 	const ready = previous.then(() => "ready" as const);
 	for (;;) {
 		const { promise: expired, resolve: expire } = Promise.withResolvers<"expired">();
+		signal?.throwIfAborted();
+		const abort = () => expire("expired");
+		signal?.addEventListener("abort", abort, { once: true });
 		const timer = setTimeout(() => expire("expired"), budgetMs);
 		try {
 			const outcome = await Promise.race([ready, queue.progress.promise.then(() => "progress" as const), expired]);
+			signal?.throwIfAborted();
 			if (outcome === "ready") return true;
 			if (outcome === "expired") return false;
 		} finally {
+			signal?.removeEventListener("abort", abort);
 			clearTimeout(timer);
 		}
 	}
@@ -1727,7 +1735,7 @@ async function acquireLock(filePath: string, options: FileLockOptions = {}): Pro
 	});
 	try {
 		const budgetMs = options.queueWaitMs ?? queueWaitBudget(opts);
-		if (!(await waitForFileLockQueueTurn(turnQueue, previous, budgetMs))) {
+		if (!(await waitForFileLockQueueTurn(turnQueue, previous, budgetMs, options.signal))) {
 			throw stalledQueueError(filePath, turnQueue.active, budgetMs);
 		}
 		const turn: ActiveTurn = {
@@ -1741,6 +1749,7 @@ async function acquireLock(filePath: string, options: FileLockOptions = {}): Pro
 		const timeoutMs = options.contentionTimeoutMs;
 		const deadline = timeoutMs === undefined ? undefined : performance.now() + timeoutMs;
 		for (let attempt = 0; ; attempt++) {
+			options.signal?.throwIfAborted();
 			if (attempt > 0 && deadline !== undefined && performance.now() >= deadline) break;
 			await settleTransition(lockPath, opts.staleMs);
 			const lease =
@@ -1757,13 +1766,13 @@ async function acquireLock(filePath: string, options: FileLockOptions = {}): Pro
 			}
 			if (deadline === undefined) {
 				if (attempt + 1 >= opts.retries) break;
-				await Bun.sleep(opts.retryDelayMs);
+				await delay(opts.retryDelayMs, undefined, { signal: options.signal });
 			} else {
 				const remaining = deadline - performance.now();
 				if (remaining <= 0) break;
 				// Other processes poll the same pathname. Give them different wake times.
 				const interval = Math.max(1, opts.retryDelayMs);
-				await delay(Math.min(remaining, interval * (1 + Math.random())));
+				await delay(Math.min(remaining, interval * (1 + Math.random())), undefined, { signal: options.signal });
 			}
 		}
 		if (timeoutMs !== undefined) {
@@ -1774,6 +1783,7 @@ async function acquireLock(filePath: string, options: FileLockOptions = {}): Pro
 		throw new Error(`Failed to acquire lock for ${escapeTerminalText(filePath)} after ${opts.retries} attempts`);
 	} catch (error) {
 		complete();
+		if (error instanceof Error && error.name === "AbortError") options.signal?.throwIfAborted();
 		throw error;
 	}
 }

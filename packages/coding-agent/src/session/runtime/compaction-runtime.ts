@@ -308,7 +308,14 @@ export class CompactionRuntime {
 				throw new CompactionCancelledError();
 			}
 
-			await this.#applyCompaction(prepared, compactionResult, hookCompaction !== undefined, codexCompaction);
+			await this.#applyCompaction(
+				prepared,
+				compactionResult,
+				hookCompaction !== undefined,
+				codexCompaction,
+				compactionAbortController,
+				deadline,
+			);
 			options?.onComplete?.(compactionResult);
 			return compactionResult;
 		} catch (error) {
@@ -500,16 +507,20 @@ export class CompactionRuntime {
 	 * the pre-elision bulk — is what a resume rebuilds. If saving the recovery
 	 * copy fails, compaction must abort before it records a successful boundary.
 	 */
-	async #persistCompactionTailElisions(preparation: CompactionPreparation): Promise<void> {
+	async #persistCompactionTailElisions(
+		preparation: CompactionPreparation,
+		controller: AbortController,
+		deadline: number,
+	): Promise<void> {
 		const elisions = preparation.tailElisions ?? [];
 		if (elisions.length === 0) return;
 		let artifactId: string | undefined;
 		try {
-			artifactId = await this.#session.sessionManager.saveArtifact(
-				renderTailElisionArtifact(elisions),
-				"compaction-tail",
+			artifactId = await this.#awaitPreparation(controller, deadline, "tail archive", () =>
+				this.#session.sessionManager.saveArtifact(renderTailElisionArtifact(elisions), "compaction-tail"),
 			);
 		} catch (error) {
+			controller.signal.throwIfAborted();
 			logger.warn("Failed to persist compaction tail elision artifact", {
 				error: errorMessage(error),
 				elisionCount: elisions.length,
@@ -542,7 +553,21 @@ export class CompactionRuntime {
 			entry.message = pointed;
 			elision.message = pointed;
 		}
-		await this.#session.sessionManager.rewriteEntries(updated);
+		// A timeout may stop staging, but racing the writer would let rollback
+		// and the next turn run while it still owns the journal lock.
+		const expire = () =>
+			controller.abort(new DOMException("Compaction timed out during journal rewrite", "TimeoutError"));
+		const remaining = deadline - performance.now();
+		if (remaining <= 0) expire();
+		controller.signal.throwIfAborted();
+		const timer = setTimeout(expire, remaining);
+		try {
+			await this.#session.sessionManager.rewriteEntries(updated, controller.signal, () =>
+				this.#rollbackCompactionTailElisions(preparation),
+			);
+		} finally {
+			clearTimeout(timer);
+		}
 	}
 
 	/**
@@ -717,11 +742,17 @@ export class CompactionRuntime {
 				result,
 				hookCompaction !== undefined,
 				codexCompaction,
+				autoCompactionAbortController,
+				deadline,
 			);
 			// Evaluated BEFORE emitting auto_compaction_end so the TUI rebuild
 			// triggered by that event already reflects any rescue rewrite (elide /
 			// image-drop) and the dead-end warning stamped on the compaction entry.
-			const progress = await this.#recovery.autoCompactionProgress(reason, willRetry, autoCompactionSignal);
+			// Publication won the race. A late stop suppresses retries without
+			// turning an interrupted rescue into a permanent dead-end warning.
+			const progress = autoCompactionSignal.aborted
+				? { retryFits: false, hasHeadroom: false, deadEnd: false }
+				: await this.#recovery.autoCompactionProgress(reason, willRetry, autoCompactionSignal);
 			const deadEndWarning = progress.deadEnd ? compactionDeadEndWarning() : undefined;
 			if (deadEndWarning && savedCompactionEntry) {
 				// Stamp the divider: the compaction bar badges the dead-end and
@@ -857,12 +888,14 @@ export class CompactionRuntime {
 		result: CompactionResult,
 		fromExtension: boolean,
 		codexCompaction: CodexCompactionContext | undefined,
+		controller: AbortController,
+		deadline: number,
 	): Promise<CompactionEntry | undefined> {
 		assertValidCompactionResult(preparation, result);
 		// Archive-before-boundary: a missing tail artifact must not leave a newly
 		// committed compaction entry in session history. The caller can restore
 		// the original tail and report an unsuccessful compaction instead.
-		await this.#persistCompactionTailElisions(preparation);
+		await this.#persistCompactionTailElisions(preparation, controller, deadline);
 		const entryId = this.#session.sessionManager.appendCompaction(
 			result.summary,
 			result.shortSummary,

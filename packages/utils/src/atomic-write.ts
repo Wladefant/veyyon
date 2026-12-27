@@ -356,7 +356,7 @@ const RENAME_RETRY_MAX_MS = 100;
  * Retry a transient Windows rename denial without displacing the destination.
  * A guarded publisher must recheck its guard inside each attempt.
  */
-export async function retryWindowsRename<T>(attempt: () => T | Promise<T>): Promise<T> {
+export async function retryWindowsRename<T>(attempt: () => T | Promise<T>, signal?: AbortSignal): Promise<T> {
 	const deadline = Date.now() + RENAME_RETRY_BUDGET_MS;
 	for (let failures = 0; ; failures++) {
 		try {
@@ -365,7 +365,14 @@ export async function retryWindowsRename<T>(attempt: () => T | Promise<T>): Prom
 			if (!isRetryableWindowsRenameError(error)) throw error;
 			const remaining = deadline - Date.now();
 			if (remaining <= 0) throw error;
-			await delay(Math.min(remaining, RENAME_RETRY_MAX_MS, RENAME_RETRY_INITIAL_MS * 2 ** failures));
+			try {
+				await delay(Math.min(remaining, RENAME_RETRY_MAX_MS, RENAME_RETRY_INITIAL_MS * 2 ** failures), undefined, {
+					signal,
+				});
+			} catch (waitError) {
+				signal?.throwIfAborted();
+				throw waitError;
+			}
 		}
 	}
 }

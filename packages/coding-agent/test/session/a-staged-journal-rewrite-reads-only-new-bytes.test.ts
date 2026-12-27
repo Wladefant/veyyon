@@ -168,6 +168,212 @@ class LateAppendOnWriteTextAtomicStorage extends FileSessionStorage {
 }
 
 describe("staged journal rewrite reads only new bytes", () => {
+	it("cancels a queued stage without waiting for the lock holder", async () => {
+		const journal = path.join(temp("queued-stage-"), "session.jsonl");
+		const storage = new FileSessionStorage();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const holder = storage.withJournalLock(journal, async () => {
+			entered.resolve();
+			await release.promise;
+		});
+		await entered.promise;
+		try {
+			const controller = new AbortController();
+			const pending = storage.writeTextAtomic(journal, "discard", { stagingSignal: controller.signal });
+			controller.abort("queued cancellation");
+			await expect(pending).rejects.toBe("queued cancellation");
+			expect(fs.existsSync(journal)).toBe(false);
+		} finally {
+			release.resolve();
+			await holder;
+		}
+	});
+
+	for (const phase of ["lock acquisition", "staging"]) {
+		it.each(["flush", "sync"] as const)(`drains ${phase} receipts before %s`, async method => {
+			const dir = temp("fenced-cancel-");
+			const storage = new FileSessionStorage();
+			const manager = SessionManager.create(dir, dir, storage);
+			manager.appendCustomEntry("prefix", {});
+			const id = manager.appendCustomEntry("tail", {});
+			await manager.ensureOnDisk();
+			const journal = manager.getSessionFile()!;
+			const before = fs.readFileSync(journal);
+			const controller = new AbortController();
+			const entered = Promise.withResolvers<void>();
+			const resume = Promise.withResolvers<void>();
+			const rewrite = storage.rewriteTailAtomic.bind(storage);
+			const tails = spyOn(storage, "rewriteTailAtomic").mockImplementationOnce(async (...args) => {
+				entered.resolve();
+				await resume.promise;
+				await rewrite(...args);
+			});
+			const whole = spyOn(storage, "writeTextAtomic");
+			const entry = manager.getEntry(id)!;
+			if (phase === "lock acquisition") {
+				const lock = storage.withJournalLock.bind(storage);
+				spyOn(storage, "withJournalLock").mockImplementationOnce((file, run, signal) => {
+					manager.appendCustomEntry("receipt-under-lock", {});
+					return lock(file, run, signal);
+				});
+			}
+			const pending = manager.rewriteEntries([entry], controller.signal);
+			await Promise.race([entered.promise, pending]);
+			if (phase === "staging") manager.appendCustomEntry("receipt-under-lock", {});
+			const acknowledged = manager[method]().then(() => fs.readFileSync(journal));
+			controller.abort("cancelled");
+			resume.resolve();
+			await expect(pending).rejects.toBe("cancelled");
+			const bytes = await acknowledged;
+			expect(bytes.subarray(0, before.length).equals(before)).toBe(true);
+			expect(
+				bytes
+					.subarray(before.length)
+					.toString()
+					.match(/receipt-under-lock/g),
+			).toHaveLength(1);
+			const late = new AbortController();
+			const rename = storage.renameSync.bind(storage);
+			spyOn(storage, "renameSync").mockImplementationOnce((from, to) => {
+				rename(from, to);
+				late.abort();
+			});
+			await manager.rewriteEntries([entry], late.signal);
+			expect(late.signal.aborted).toBe(true);
+			expect(tails.mock.calls).toHaveLength(2);
+			expect(whole.mock.calls).toHaveLength(0);
+			await manager.close();
+		});
+	}
+
+	it("restores fenced dirty state and drains receipts after a pre-publish abort", async () => {
+		const dir = temp("fenced-prepublish-abort-");
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(dir, dir, storage);
+		try {
+			manager.appendCustomEntry("prefix", {});
+			const id = manager.appendCustomEntry("tail", {});
+			await manager.ensureOnDisk();
+			const journal = manager.getSessionFile()!;
+			const before = fs.readFileSync(journal);
+			const controller = new AbortController();
+			const whole = spyOn(storage, "writeTextAtomic");
+			const lock = storage.withJournalLock.bind(storage);
+			spyOn(storage, "withJournalLock").mockImplementationOnce((file, run, signal) => {
+				manager.appendCustomEntry("receipt-before-refresh", {});
+				return lock(file, run, signal);
+			});
+			let flushed: Promise<Buffer> | undefined;
+			spyOn(storage, "snapshotJournal").mockImplementationOnce(() => {
+				flushed = manager.flush().then(() => fs.readFileSync(journal));
+				controller.abort("cancelled before publish");
+				throw controller.signal.reason;
+			});
+			const entry = manager.getEntry(id)!;
+			await expect(manager.rewriteEntries([entry], controller.signal)).rejects.toBe("cancelled before publish");
+			const bytes = await flushed!;
+			expect(bytes.subarray(0, before.length).equals(before)).toBe(true);
+			expect(
+				bytes
+					.subarray(before.length)
+					.toString()
+					.match(/receipt-before-refresh/g),
+			).toHaveLength(1);
+			expect(whole.mock.calls).toHaveLength(0);
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it.each(["succeeds", "fails"] as const)(
+		"keeps rollback and resolution aligned when a superseding synchronous rewrite %s",
+		async outcome => {
+			const dir = temp(`fenced-superseding-sync-${outcome}-`);
+			const storage = new FileSessionStorage();
+			const manager = SessionManager.create(dir, dir, storage);
+			try {
+				manager.appendCustomEntry("prefix", {});
+				const id = manager.appendCustomEntry("tail", { state: "original" });
+				await manager.ensureOnDisk();
+				const journal = manager.getSessionFile()!;
+				const entry = manager.getEntry(id)!;
+				if (entry.type !== "custom") throw new Error("expected custom entry");
+				entry.data = { state: "edited" };
+				let rolledBack = 0;
+				const rollback = () => {
+					rolledBack += 1;
+					entry.data = { state: "original" };
+				};
+				const controller = new AbortController();
+				const waiting = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				spyOn(storage, "withJournalLock").mockImplementationOnce(async (_file, run, signal) => {
+					waiting.resolve();
+					await release.promise;
+					signal?.throwIfAborted();
+					return run();
+				});
+				if (outcome === "fails") {
+					spyOn(storage, "writeTextSync").mockImplementationOnce(() => {
+						throw new Error("injected sync write failure");
+					});
+				}
+				const pending = manager.rewriteEntries([entry], controller.signal, rollback);
+				await waiting.promise;
+				manager.appendCustomEntry("after-edit", {});
+				if (outcome === "succeeds") {
+					manager.flushSync();
+				} else {
+					expect(() => manager.flushSync()).toThrow("injected sync write failure");
+				}
+				controller.abort("cancelled after sync rewrite");
+				release.resolve();
+				if (outcome === "succeeds") {
+					await pending;
+					expect(rolledBack).toBe(0);
+					expect(entry.data).toEqual({ state: "edited" });
+					const saved = await fsp.readFile(journal, "utf8");
+					expect(saved).toContain('"state":"edited"');
+					expect(saved).toContain('"after-edit"');
+				} else {
+					await expect(pending).rejects.toBe("cancelled after sync rewrite");
+					expect(rolledBack).toBe(1);
+					expect(entry.data).toEqual({ state: "original" });
+					const saved = await fsp.readFile(journal, "utf8");
+					expect(saved).toContain('"state":"original"');
+					expect(saved).not.toContain('"state":"edited"');
+					expect(saved).toContain('"after-edit"');
+				}
+			} finally {
+				await manager.close();
+			}
+		},
+	);
+
+	it.each(["whole", "tail"])("discards a cancelled %s stage and releases its lock", async kind => {
+		const dir = temp("staged-cancel-");
+		const journal = path.join(dir, "session.jsonl");
+		const storage = new FileSessionStorage();
+		const original = '{"type":"session","id":"original"}\n';
+		await fsp.writeFile(journal, original);
+		const controller = new AbortController();
+		const options = { stagingSignal: controller.signal };
+		function* body() {
+			yield '{"type":"custom","id":"staged"}\n';
+			expect(fs.existsSync(`${journal}.lock`)).toBe(true);
+			controller.abort(kind === "tail" ? "discard stage" : undefined);
+		}
+		const write =
+			kind === "whole"
+				? storage.writeTextAtomic(journal, body, options)
+				: storage.rewriteTailAtomic(journal, 0, original.length, "", body, options);
+		if (kind === "tail") await expect(write).rejects.toBe("discard stage");
+		else await expect(write).rejects.toMatchObject({ name: "AbortError" });
+		expect(await fsp.readFile(journal, "utf8")).toBe(original);
+		expect(await fsp.readdir(dir)).toEqual(["session.jsonl"]);
+	});
+
 	it("writeTextAtomic on an unchanged .jsonl journal publishes without reading the journal or staged temp file", async () => {
 		const dir = temp("staged-write-clean-");
 		const journal = path.join(dir, "session.jsonl");

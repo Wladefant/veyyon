@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Honour cancellation while staging a session rewrite and keep the original journal available for subsequent appends ([Refs #1225](https://github.com/Wladefant/veyyon/issues/1225)).
 - Git plugin URLs preserve fragment refs on custom hosts, accept trailing slashes on GitLab, and reject empty project names ending in `.git` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Draft cleanup preserves unreadable or malformed session journals and journals containing non-draft entries ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Custom sessions and nested artifacts move across filesystems without leaving partial copies after a copy failure ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
