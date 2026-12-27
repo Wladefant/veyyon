@@ -175,4 +175,38 @@ describe("newest tool-failure index directory loading", () => {
 		}
 	});
 
+	test("throws without falling back to an older day when the newest day is missing digest.json or tool-errors.jsonl", async () => {
+		for (const missingFile of ["digest.json", "tool-errors.jsonl"] as const) {
+			const root = await tempRoot();
+			const older = path.join(root, "2026-10-25");
+			const newest = path.join(root, "2026-10-27");
+			await fs.mkdir(older, { recursive: true });
+			await fs.mkdir(newest, { recursive: true });
+
+			await fs.writeFile(path.join(older, "tool-errors.jsonl"), jsonl(validRow({ session_id: "older-session" })));
+			await fs.writeFile(
+				path.join(older, "digest.json"),
+				JSON.stringify({ schema_version: 1, tool_case_count: 1, coverage_complete: true }),
+			);
+
+			if (missingFile !== "tool-errors.jsonl") {
+				await fs.writeFile(path.join(newest, "tool-errors.jsonl"), jsonl(validRow({ session_id: "newest-session" })));
+			}
+			if (missingFile !== "digest.json") {
+				await fs.writeFile(
+					path.join(newest, "digest.json"),
+					JSON.stringify({ schema_version: 1, tool_case_count: 1, coverage_complete: true }),
+				);
+			}
+
+			await expect(loadNewestToolFailureIndex(root)).rejects.toThrow(/ENOENT|no such file/i);
+		}
+	});
+
+	test("throws when no valid YYYY-MM-DD directory exists", async () => {
+		const root = await tempRoot();
+		await fs.mkdir(path.join(root, "not-a-date"));
+		await fs.mkdir(path.join(root, "2026-02-30"));
+		await expect(loadNewestToolFailureIndex(root)).rejects.toThrow("no YYYY-MM-DD directory");
+	});
 });
