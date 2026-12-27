@@ -37,6 +37,7 @@ import toolsImageGen from "./image-gen.md" with { type: "text" };
 import toolsInspectImage from "./inspect-image.md" with { type: "text" };
 import toolsInspectImageSystem from "./inspect-image-system.md" with { type: "text" };
 import toolsIrc from "./irc.md" with { type: "text" };
+import toolsIrcList from "./irc-list.md" with { type: "text" };
 import toolsIsolationError from "./isolation-error.md" with { type: "text" };
 import toolsIsolationRecoveryHint from "./isolation-recovery-hint.md" with { type: "text" };
 import toolsIsolationSummary from "./isolation-summary.md" with { type: "text" };
@@ -115,6 +116,10 @@ export const toolsPrompts = definePromptRows({
 		purpose: "summary appended to an isolated task run describing changes or failures",
 	},
 	"tools/irc": { text: toolsIrc, purpose: "the irc tool description" },
+	"tools/irc-list": {
+		text: toolsIrcList,
+		purpose: "renders the irc list roster and peer-coordination guidance",
+	},
 	"tools/job": { text: toolsJob, purpose: "the job tool description" },
 	"tools/launch": { text: toolsLaunch, purpose: "the launch tool description" },
 	"tools/learn": { text: toolsLearn, purpose: "the learn tool description" },

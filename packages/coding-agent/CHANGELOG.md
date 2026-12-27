@@ -15,6 +15,7 @@
 
 ### Changed
 
+- Render `irc list` roster output and peer-coordination guidance from the registered `tools/irc-list` Markdown template instead of inline TypeScript strings ([Refs #883](https://github.com/Wladefant/veyyon/issues/883)).
 - Route native checkpoint handoff identity updates, session ownership resume-capability rotations, and history directory index cache writes through `atomicWriteFile` from `@veyyon/utils/atomic-write` ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Clarify secret-intake JSDoc comments in `intake-broker` and `intake-host` to describe allowlisted operations and commands without person-attribution phrasing; no runtime behavior change ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Load deferred process Git helpers in the terminal status row via top-level type imports and bundled `require` with no user-facing behavior change ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).

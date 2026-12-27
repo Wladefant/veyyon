@@ -68,6 +68,8 @@ const RECORDED_TOKENS: Record<string, number> = {
 	"tools/inspect-image-system": 192,
 	// 736 -> 807: parent cancellation of queued child IRC messages (#1407).
 	"tools/irc": 807,
+	// Moved existing inline `irc list` roster and peer-coordination guidance out of `src/tools/agent/irc.ts` (Refs #883).
+	"tools/irc-list": 372,
 	"tools/isolation-error": 293,
 	"tools/isolation-recovery-hint": 83,
 	"tools/isolation-summary": 589,
@@ -106,7 +108,7 @@ const RECORDED_TOKENS: Record<string, number> = {
 };
 
 /** The sum the recorded table claims, so the total is in the diff of any trim. */
-const RECORDED_TOTAL = 22669;
+const RECORDED_TOTAL = 23041;
 
 const measured = new Map<string, number>([
 	...Object.entries(toolsPrompts).map(([id, entry]) => [id, estimateTokensFromText(entry.text)] as const),
