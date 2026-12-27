@@ -5,7 +5,12 @@ import { pathToFileURL } from "node:url";
 import { parse } from "@babel/parser";
 import * as searchCardLimits from "@veyyon/coding-agent/tools/search/search-card-limits";
 import type { Component } from "@veyyon/tui";
-import { BASELINE_COMMITS, readGitFileBuffer, readGitTree } from "../../../../scripts/git-baseline";
+import {
+	BASELINE_BLOB_PATHS,
+	BASELINE_COMMITS,
+	readGitFileBuffer,
+	readGitTree,
+} from "../../../../scripts/git-baseline";
 
 /**
  * Tool modules whose card limits moved to `tools/search/search-card-limits`. A pinned oracle that
@@ -51,6 +56,17 @@ export const ORACLE_CACHE_DIRECTORY = path.join(
 export const ADAPTER_FILENAME = "historical-render-utils-adapter.ts";
 export const ADAPTER_SPECIFIER = "historical-render-utils-adapter";
 const PINNED_RENDER_UTILS_SOURCE_PATH = "packages/coding-agent/src/tools/core/render-utils.ts";
+const PINNED_OUTPUT_META_SOURCE_PATH = "packages/coding-agent/src/tools/core/output-meta.ts";
+const PINNED_DIAGNOSTICS_SOURCE_PATH = "packages/coding-agent/src/tools/core/diagnostics.ts";
+const PINNED_WRITE_SOURCE_PATH = "packages/coding-agent/src/tools/fs/write.ts";
+const PINNED_READ_SOURCE_PATH = "packages/coding-agent/src/tools/fs/read.ts";
+export const ORACLE_HELPER_SOURCE_PATHS = [
+	PINNED_RENDER_UTILS_SOURCE_PATH,
+	PINNED_OUTPUT_META_SOURCE_PATH,
+	PINNED_DIAGNOSTICS_SOURCE_PATH,
+	PINNED_WRITE_SOURCE_PATH,
+	PINNED_READ_SOURCE_PATH,
+] as const;
 export const ORACLE_EXPORTS: Readonly<Record<string, readonly string[]>> = {
 	"ask-main-renderer": ["askMainRenderer"],
 	"ast-edit-main-renderer": ["astEditToolRenderer"],
@@ -105,6 +121,16 @@ function blobHash(content: Buffer): string {
 let cachedAdapterBuffer: Buffer | null = null;
 
 function getPinnedExportSources(sourcePath: string, names: readonly string[]): string {
+	const hydratedPaths = BASELINE_BLOB_PATHS[ORACLE_SNAPSHOT_COMMIT] ?? [];
+	const isHydratedPath = hydratedPaths.some(
+		configured => sourcePath === configured || sourcePath.startsWith(`${configured}/`),
+	);
+	if (!isHydratedPath) {
+		throw new Error(
+			`Pinned helper source ${sourcePath} is absent from BASELINE_BLOB_PATHS for ${ORACLE_SNAPSHOT_COMMIT}; ` +
+				"add it to BASELINE_BLOB_PATHS in scripts/git-baseline.ts so partial checkouts hydrate it before offline tests.",
+		);
+	}
 	const entry = snapshotTree.get(sourcePath);
 	if (entry?.type !== "blob") {
 		throw new Error(`Pinned helper source is absent from the approved snapshot: ${sourcePath}`);
@@ -164,21 +190,21 @@ function getHistoricalRenderUtilsAdapterBuffer(): Buffer {
 		"cachedRenderedString",
 		"appendParseErrorsBulletList",
 	]);
-	const outputMetaSources = getPinnedExportSources("packages/coding-agent/src/tools/core/output-meta.ts", [
+	const outputMetaSources = getPinnedExportSources(PINNED_OUTPUT_META_SOURCE_PATH, [
 		"formatStyledArtifactReference",
 		"formatStyledTruncationWarning",
 	]);
-	const diagnosticSources = getPinnedExportSources("packages/coding-agent/src/tools/core/diagnostics.ts", [
+	const diagnosticSources = getPinnedExportSources(PINNED_DIAGNOSTICS_SOURCE_PATH, [
 		"sanitizeDiagnosticDisplayText",
 		"getSeverityRank",
 		"parseDiagnosticMessage",
 		"groupByFile",
 	]);
-	const writeDisplaySource = getPinnedExportSources("packages/coding-agent/src/tools/fs/write.ts", [
+	const writeDisplaySource = getPinnedExportSources(PINNED_WRITE_SOURCE_PATH, [
 		"normalizeDisplayText",
 		"WRITE_STREAMING_PREVIEW_LINES",
 	]);
-	const readDisplaySource = getPinnedExportSources("packages/coding-agent/src/tools/fs/read.ts", ["readSourceFsPath"]);
+	const readDisplaySource = getPinnedExportSources(PINNED_READ_SOURCE_PATH, ["readSourceFsPath"]);
 	const adapterSource = `import type { Theme } from "@veyyon/coding-agent/theme/theme";
 import type { ParsedDiagnostic } from "@veyyon/coding-agent/tools/core/diagnostics";
 import { replaceTabs } from "@veyyon/utils/tab-width";

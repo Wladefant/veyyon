@@ -3,8 +3,9 @@
  *
  * A suite reads an approved snapshot straight from the Git object database instead of committing
  * a copy of it as a fixture. Every reader rejects a commit missing from `BASELINE_COMMITS`, and
- * checks that the commit is reachable before reading it. CI checks out one commit deep and runs
- * `bun scripts/git-baseline.ts --fetch`, which fetches each listed commit without its history.
+ * checks that the commit is reachable before reading it. CI checks out shallow or partial
+ * (`filter: blob:none`) clones and runs `bun scripts/git-baseline.ts --fetch`, which fetches each
+ * listed commit without its history and hydrates the blobs required for offline sandboxed suites.
  */
 
 import { execFileSync } from "node:child_process";
@@ -18,7 +19,23 @@ export const BASELINE_COMMITS = {
 	oracleSnapshot: "81eee11283051f29967dbfc506b297d45fd375b1",
 } as const;
 
+/**
+ * Paths within each baseline commit whose blobs must exist locally before offline sandboxed
+ * suites run (for example, inside `bwrap` or `--network none` on a `filter: blob:none` checkout).
+ */
+export const BASELINE_BLOB_PATHS: Readonly<Record<string, readonly string[]>> = {
+	[BASELINE_COMMITS.oracleSnapshot]: [
+		"packages/coding-agent/test/oracles",
+		"packages/coding-agent/src/tools/core/render-utils.ts",
+		"packages/coding-agent/src/tools/core/output-meta.ts",
+		"packages/coding-agent/src/tools/core/diagnostics.ts",
+		"packages/coding-agent/src/tools/fs/write.ts",
+		"packages/coding-agent/src/tools/fs/read.ts",
+	],
+};
+
 const LISTED_COMMITS: ReadonlySet<string> = new Set(Object.values(BASELINE_COMMITS));
+const BLOB_FETCH_BATCH_SIZE = 500;
 
 function hasCommit(repoRoot: string, commit: string): boolean {
 	try {
@@ -48,28 +65,150 @@ export function ensureBaselineAvailable(repoRoot: string, commit: string): void 
 	}
 }
 
+function listBlobShas(repoRoot: string, commit: string, paths?: readonly string[]): string[] {
+	const args = ["ls-tree", "-r", "-z", commit];
+	if (paths && paths.length > 0) {
+		args.push("--", ...paths);
+	}
+	const output = execFileSync("git", args, {
+		cwd: repoRoot,
+		maxBuffer: 64 * 1024 * 1024,
+	});
+	const shas = new Set<string>();
+	let offset = 0;
+	while (offset < output.length) {
+		const nulIdx = output.indexOf(0, offset);
+		if (nulIdx === -1) {
+			throw new Error(`Malformed git ls-tree -r -z output: incomplete entry at offset ${offset}`);
+		}
+		const entry = output.subarray(offset, nulIdx).toString("utf-8");
+		offset = nulIdx + 1;
+		const tabIdx = entry.indexOf("\t");
+		if (tabIdx === -1) continue;
+		const parts = entry.slice(0, tabIdx).split(" ");
+		const sha = parts[2] ?? "";
+		if (parts.length === 3 && parts[1] === "blob" && /^[0-9a-f]{40}$/.test(sha)) {
+			shas.add(sha);
+		}
+	}
+	return [...shas];
+}
+
 /**
- * Fetches each of `commits` that is missing from the object store and returns the fetched ones. A
- * shallow repository fetches each commit one deep, so the history behind it stays out of the clone.
+ * Lists blob OIDs required for `commit` (scoped to `paths` when provided) that are absent from the
+ * local object store, without triggering any promisor remote fetch.
+ *
+ * Walks the local commit object (`--no-walk`) instead of passing raw blob OIDs on stdin, because
+ * Git < 2.44 rejects missing tip objects in `rev-list --missing=print` with `fatal: bad object`.
+ */
+export function listMissingBaselineBlobs(
+	repoRoot: string,
+	commit: string,
+	paths: readonly string[] | undefined = BASELINE_BLOB_PATHS[commit],
+): string[] {
+	const wanted = new Set(listBlobShas(repoRoot, commit, paths));
+	if (wanted.size === 0) return [];
+	const output = execFileSync("git", ["rev-list", "--no-walk", "--objects", "--missing=print", commit], {
+		cwd: repoRoot,
+		encoding: "utf-8",
+		maxBuffer: 64 * 1024 * 1024,
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	const missing = new Set<string>();
+	for (const line of output.split("\n")) {
+		const trimmed = line.trim();
+		if (!trimmed.startsWith("?")) continue;
+		const oid = trimmed.slice(1).split(/\s+/)[0] ?? "";
+		if (wanted.has(oid)) {
+			missing.add(oid);
+		}
+	}
+	return [...missing];
+}
+
+/**
+ * Fetches each of `commits` that is missing from the object store and hydrates any required blobs
+ * absent from a partial (`filter: blob:none`) checkout. Returns the commits that were fetched or
+ * hydrated. A shallow repository fetches each missing commit one deep, so the history behind it
+ * stays out of the clone.
  */
 export function fetchBaselineCommits(
 	repoRoot: string = REPO_ROOT,
 	commits: readonly string[] = [...LISTED_COMMITS],
 ): string[] {
-	const missing = commits.filter(commit => !hasCommit(repoRoot, commit));
-	if (missing.length === 0) return missing;
-	const shallow =
-		execFileSync("git", ["rev-parse", "--is-shallow-repository"], { cwd: repoRoot, encoding: "utf-8" }).trim() ===
-		"true";
-	execFileSync("git", ["fetch", "--no-tags", ...(shallow ? ["--depth=1"] : []), "origin", ...missing], {
-		cwd: repoRoot,
-		stdio: ["ignore", "inherit", "inherit"],
-	});
-	const unfetched = missing.filter(commit => !hasCommit(repoRoot, commit));
-	if (unfetched.length > 0) {
-		throw new Error(`git fetch from origin returned without the commits ${unfetched.join(", ")}.`);
+	const missingCommits = commits.filter(commit => !hasCommit(repoRoot, commit));
+	if (missingCommits.length > 0) {
+		const shallow =
+			execFileSync("git", ["rev-parse", "--is-shallow-repository"], { cwd: repoRoot, encoding: "utf-8" }).trim() ===
+			"true";
+		execFileSync(
+			"git",
+			[
+				"-c",
+				"protocol.version=2",
+				"fetch",
+				"--no-tags",
+				...(shallow ? ["--depth=1"] : []),
+				"origin",
+				...missingCommits,
+			],
+			{
+				cwd: repoRoot,
+				stdio: ["ignore", "inherit", "inherit"],
+			},
+		);
+		const unfetched = missingCommits.filter(commit => !hasCommit(repoRoot, commit));
+		if (unfetched.length > 0) {
+			throw new Error(`git fetch from origin returned without the commits ${unfetched.join(", ")}.`);
+		}
 	}
-	return missing;
+
+	const hydratedCommits: string[] = [];
+	const missingBlobOids = new Set<string>();
+	for (const commit of commits) {
+		const missingForCommit = listMissingBaselineBlobs(repoRoot, commit);
+		if (missingForCommit.length === 0) continue;
+		hydratedCommits.push(commit);
+		for (const oid of missingForCommit) {
+			missingBlobOids.add(oid);
+		}
+	}
+
+	if (missingBlobOids.size > 0) {
+		const oids = [...missingBlobOids];
+		for (let i = 0; i < oids.length; i += BLOB_FETCH_BATCH_SIZE) {
+			const batch = oids.slice(i, i + BLOB_FETCH_BATCH_SIZE);
+			execFileSync(
+				"git",
+				[
+					"-c",
+					"protocol.version=2",
+					"fetch",
+					"--no-tags",
+					"--no-write-fetch-head",
+					"--no-auto-gc",
+					"origin",
+					...batch,
+				],
+				{
+					cwd: repoRoot,
+					stdio: ["ignore", "inherit", "inherit"],
+				},
+			);
+		}
+		const stillMissing: string[] = [];
+		for (const commit of hydratedCommits) {
+			const remaining = listMissingBaselineBlobs(repoRoot, commit);
+			if (remaining.length > 0) {
+				stillMissing.push(`${commit} (${remaining.length} blob(s))`);
+			}
+		}
+		if (stillMissing.length > 0) {
+			throw new Error(`git fetch from origin left baseline blobs missing for ${stillMissing.join(", ")}.`);
+		}
+	}
+
+	return [...new Set([...missingCommits, ...hydratedCommits])];
 }
 
 export interface GitTreeEntry {
@@ -164,6 +303,14 @@ export function readGitFileBuffer(relativePath: string, commit: string, repoRoot
 			stderr.includes("path not found");
 		if (isMissing) {
 			return null;
+		}
+		const isPromisorFailure = stderr.includes("promisor remote") || stderr.includes("could not fetch");
+		if (isPromisorFailure) {
+			throw new Error(
+				`The git object ${commit}:${relativePath} is missing from this partial checkout (promisor fetch failed).\n` +
+					"Corrective action: run 'bun scripts/git-baseline.ts --fetch' to hydrate every baseline commit and its blobs.\n" +
+					`Git error: ${stderr.trim()}`,
+			);
 		}
 		throw new Error(
 			`Failed to read git object ${commit}:${relativePath}: ${stderr || execError.message || String(err)}`,

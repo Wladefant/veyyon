@@ -8,11 +8,12 @@ import { afterAll, describe, expect, it } from "bun:test";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { REPO_ROOT, readGitTree } from "../../../scripts/git-baseline";
+import { BASELINE_BLOB_PATHS, listMissingBaselineBlobs, REPO_ROOT, readGitTree } from "../../../scripts/git-baseline";
 import {
 	ADAPTER_FILENAME,
 	loadHistoricalOracle,
 	ORACLE_EXPORTS,
+	ORACLE_HELPER_SOURCE_PATHS,
 	ORACLE_SNAPSHOT_COMMIT,
 	ORACLE_SOURCE_DIRECTORY,
 } from "./oracles/historical-loader";
@@ -37,6 +38,15 @@ describe("historical oracle reconstruction", () => {
 			.sort();
 		expect(names).toEqual(historical);
 		expect(wrappers).toEqual(historical);
+	});
+
+	it("lists the oracle directory and every pinned helper in BASELINE_BLOB_PATHS with zero missing blobs", () => {
+		const configured = BASELINE_BLOB_PATHS[ORACLE_SNAPSHOT_COMMIT] ?? [];
+		expect(configured).toContain(ORACLE_SOURCE_DIRECTORY);
+		for (const helperPath of ORACLE_HELPER_SOURCE_PATHS) {
+			expect(configured).toContain(helperPath);
+		}
+		expect(listMissingBaselineBlobs(REPO_ROOT, ORACLE_SNAPSHOT_COMMIT)).toEqual([]);
 	});
 
 	for (const name of names) {
