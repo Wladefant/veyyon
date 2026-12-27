@@ -20,6 +20,7 @@
 ### Fixed
 
 - Default `GuiHostServer` and `parseEndpoint` to `tcp:127.0.0.1:0` on Windows (`win32`) when no endpoint scheme is provided, with per-start challenge-response 256-bit HMAC-SHA256 mutual TCP authentication and owner-only `gui-host.endpoint` publication ([Refs #1724](https://github.com/Wladefant/veyyon/issues/1724)).
+- Guard standalone binary builds against unsupported Bun runtimes before codegen, pin child Bun commands to the active executable, reset generated build artifacts on codegen failure, and isolate the legacy-Pi export prepass in a short-lived subprocess ([Refs #1014](https://github.com/Wladefant/veyyon/issues/1014)).
 - Exclude `.artifact-sequence` and `.artifact-sequence.*` metadata directories from `history://` transcript scans ([Refs #1384](https://github.com/Wladefant/veyyon/issues/1384)).
 - Preserve the `Command aborted` message when `BashTool` rejects an already-aborted signal during pre-execution caller validation ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Import release-source constants, Telegram delivery tracing, and Windows DACL-preserving atomic writes from their dedicated `@veyyon/utils/*` subpaths instead of the `@veyyon/utils` root barrel ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).

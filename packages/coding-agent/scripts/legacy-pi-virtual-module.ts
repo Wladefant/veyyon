@@ -1,7 +1,9 @@
+import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { isEnoent } from "@veyyon/utils/fs-error";
-import { isRecord } from "@veyyon/utils/type-guards";
+import { errorMessage, isRecord } from "@veyyon/utils/type-guards";
 import { typeScriptMembersOf } from "../../../scripts/workspace-layout";
 
 /** Build-time specifier resolved to the bundled legacy Pi module table. */
@@ -349,13 +351,189 @@ export function renderBundledPiModules(modules: readonly BundledPiModule[]): str
 	return [...imports, "", "export const BUNDLED_PI_MODULES = {", ...loaders, "};", ""].join("\n");
 }
 
+/** Options controlling how {@link resolveBundledPiExportsInSubprocess} invokes the prepass worker. */
+export interface BundledPiExportSubprocessOptions {
+	readonly execPath?: string;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly tempRoot?: string;
+}
+
+/** Options for {@link createLegacyPiVirtualModulePlugin}. */
+export interface LegacyPiPluginOptions {
+	/**
+	 * Run the export-discovery `Bun.build` prepass in a short-lived child process
+	 * so the OS reclaims its bundler arenas and metafile memory before the main
+	 * binary compile begins. Defaults to `true`.
+	 */
+	readonly isolate?: boolean;
+	readonly execPath?: string;
+	readonly tempRoot?: string;
+}
+
+/** Process exit metadata collected from the legacy-Pi export prepass subprocess. */
+export interface ExportPrepassSubprocessExit {
+	readonly code: number | null;
+	readonly signal: NodeJS.Signals | null;
+	readonly stderr: string;
+}
+
+const RESOLVE_EXPORTS_FLAG = "--resolve-exports";
+
+interface ExportPrepassRequest {
+	readonly entries: readonly BundledPiEntry[];
+	readonly external: readonly string[];
+}
+
+type ExportPrepassResponse =
+	| { readonly ok: true; readonly modules: readonly BundledPiModule[] }
+	| { readonly ok: false; readonly message: string };
+
+function isStringArray(value: unknown): value is string[] {
+	return Array.isArray(value) && value.every(item => typeof item === "string");
+}
+
+function isBundledPiEntry(value: unknown): value is BundledPiEntry {
+	return isRecord(value) && typeof value.key === "string" && typeof value.importSpecifier === "string";
+}
+
+function isBundledPiModule(value: unknown): value is BundledPiModule {
+	return (
+		isRecord(value) &&
+		typeof value.key === "string" &&
+		typeof value.importSpecifier === "string" &&
+		(value.exports === null || isStringArray(value.exports))
+	);
+}
+
+function parsePrepassRequest(raw: string): ExportPrepassRequest {
+	const parsed: unknown = JSON.parse(raw);
+	if (
+		!isRecord(parsed) ||
+		!Array.isArray(parsed.entries) ||
+		!parsed.entries.every(isBundledPiEntry) ||
+		!isStringArray(parsed.external)
+	) {
+		throw new Error("Invalid legacy Pi export prepass request payload");
+	}
+	return { entries: parsed.entries, external: parsed.external };
+}
+
+function parsePrepassResponse(raw: string): ExportPrepassResponse {
+	const parsed: unknown = JSON.parse(raw);
+	if (!isRecord(parsed) || typeof parsed.ok !== "boolean") {
+		throw new Error("Invalid legacy Pi export prepass response payload");
+	}
+	if (parsed.ok) {
+		if (!Array.isArray(parsed.modules) || !parsed.modules.every(isBundledPiModule)) {
+			throw new Error("Invalid legacy Pi export prepass modules payload");
+		}
+		return { ok: true, modules: parsed.modules };
+	}
+	if (typeof parsed.message !== "string") {
+		throw new Error("Invalid legacy Pi export prepass error payload");
+	}
+	return { ok: false, message: parsed.message };
+}
+
+/**
+ * Interpret the raw `output.json` payload and process exit metadata returned by
+ * the isolated export prepass subprocess.
+ */
+export function interpretPrepassSubprocessResult(
+	responseRaw: string | null,
+	exit: ExportPrepassSubprocessExit,
+): BundledPiModule[] {
+	const stderr = exit.stderr.trim();
+	const detail = stderr.length > 0 ? `\n${stderr}` : "";
+	const cleanExit = exit.code === 0 && exit.signal === null;
+	if (responseRaw !== null) {
+		let response: ExportPrepassResponse | null = null;
+		try {
+			response = parsePrepassResponse(responseRaw);
+		} catch (error) {
+			// A child killed mid-write (OOM, signal, crash) can leave truncated JSON in
+			// output.json; fall through to report the exit code, signal, and stderr
+			// instead of masking the failure with a raw SyntaxError.
+			if (cleanExit) throw error;
+		}
+		if (response !== null) {
+			if (response.ok && cleanExit) return [...response.modules];
+			if (!response.ok) throw new Error(`${response.message}${detail}`);
+		}
+	}
+	const reason = exit.signal ? `signal ${exit.signal}` : `exit code ${exit.code ?? "unknown"}`;
+	throw new Error(`Bundled Pi export prepass subprocess failed (${reason})${detail}`);
+}
+
+/**
+ * Run {@link resolveBundledPiExports} in a dedicated short-lived Bun subprocess
+ * so all bundler arenas, in-memory output chunks, and metafile structures from
+ * the 1,200+ entrypoint prepass are reclaimed by the OS before the caller's
+ * standalone binary compile starts.
+ */
+export async function resolveBundledPiExportsInSubprocess(
+	entries: readonly BundledPiEntry[],
+	external: readonly string[],
+	options: BundledPiExportSubprocessOptions = {},
+): Promise<BundledPiModule[]> {
+	const tempRoot = options.tempRoot ?? os.tmpdir();
+	const tempDir = await fs.mkdtemp(path.join(tempRoot, "veyyon-legacy-pi-exports-"));
+	const inputPath = path.join(tempDir, "input.json");
+	const outputPath = path.join(tempDir, "output.json");
+	try {
+		await fs.writeFile(inputPath, JSON.stringify({ entries, external } satisfies ExportPrepassRequest), "utf8");
+		const execPath = options.execPath ?? process.execPath;
+		const { promise, resolve, reject } = Promise.withResolvers<ExportPrepassSubprocessExit>();
+		const child = spawn(execPath, [import.meta.filename, RESOLVE_EXPORTS_FLAG, inputPath, outputPath], {
+			cwd: repoRoot,
+			env: options.env ?? process.env,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		const stderrChunks: Buffer[] = [];
+		child.stderr?.on("data", (chunk: Buffer) => {
+			stderrChunks.push(chunk);
+		});
+		// Drain stdout so a noisy import never blocks the child on a full pipe buffer.
+		child.stdout?.resume();
+		child.once("error", reject);
+		child.once("close", (code, signal) => {
+			resolve({
+				code,
+				signal,
+				stderr: Buffer.concat(stderrChunks).toString("utf8").trim(),
+			});
+		});
+		const exit = await promise;
+		let responseRaw: string | null = null;
+		try {
+			responseRaw = await fs.readFile(outputPath, "utf8");
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
+		return interpretPrepassSubprocessResult(responseRaw, exit);
+	} finally {
+		await fs.rm(tempDir, { recursive: true, force: true });
+	}
+}
+
 /**
  * Build plugin that materializes the legacy Pi module table entirely in memory. Bun still needs
  * static import edges at compile time, but no generated source or key-list file is written to the
  * repository. `external` is the binary build's own external list.
  */
-export async function createLegacyPiVirtualModulePlugin(external: readonly string[]): Promise<Bun.BunPlugin> {
-	const source = renderBundledPiModules(await resolveBundledPiExports(await collectBundledPiEntries(), external));
+export async function createLegacyPiVirtualModulePlugin(
+	external: readonly string[],
+	options: LegacyPiPluginOptions = {},
+): Promise<Bun.BunPlugin> {
+	const entries = await collectBundledPiEntries();
+	const modules =
+		options.isolate === false
+			? await resolveBundledPiExports(entries, external)
+			: await resolveBundledPiExportsInSubprocess(entries, external, {
+					execPath: options.execPath,
+					tempRoot: options.tempRoot,
+				});
+	const source = renderBundledPiModules(modules);
 	return {
 		name: "veyyon:legacy-pi-modules",
 		setup(build) {
@@ -366,4 +544,29 @@ export async function createLegacyPiVirtualModulePlugin(external: readonly strin
 			build.onLoad({ filter: /.*/, namespace: VIRTUAL_NAMESPACE }, () => ({ contents: source, loader: "ts" }));
 		},
 	};
+}
+
+async function runExportSubprocessCli(argv: readonly string[]): Promise<void> {
+	if (argv[2] !== RESOLVE_EXPORTS_FLAG) return;
+	const inputPath = argv[3];
+	const outputPath = argv[4];
+	if (!inputPath || !outputPath) {
+		throw new Error(`Usage: legacy-pi-virtual-module.ts ${RESOLVE_EXPORTS_FLAG} <input.json> <output.json>`);
+	}
+	try {
+		const request = parsePrepassRequest(await fs.readFile(inputPath, "utf8"));
+		const modules = await resolveBundledPiExports(request.entries, request.external);
+		await fs.writeFile(outputPath, JSON.stringify({ ok: true, modules } satisfies ExportPrepassResponse), "utf8");
+	} catch (error) {
+		await fs.writeFile(
+			outputPath,
+			JSON.stringify({ ok: false, message: errorMessage(error) } satisfies ExportPrepassResponse),
+			"utf8",
+		);
+		process.exitCode = 1;
+	}
+}
+
+if (import.meta.main) {
+	await runExportSubprocessCli(process.argv);
 }

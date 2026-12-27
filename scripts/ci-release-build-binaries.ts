@@ -4,7 +4,12 @@ import * as fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import { type BinaryTarget, RELEASE_TARGETS as targets } from "../packages/coding-agent/scripts/binary-targets";
-import { COMPILED_EXTERNAL_DEPENDENCIES, compileCodingAgent } from "../packages/coding-agent/scripts/compile-binary";
+import {
+	assertSupportedBunVersion,
+	COMPILED_EXTERNAL_DEPENDENCIES,
+	compileCodingAgent,
+	runBunSubprocess,
+} from "../packages/coding-agent/scripts/compile-binary";
 
 const repoRoot = path.join(import.meta.dir, "..");
 const binariesDir = path.join(repoRoot, "packages", "coding-agent", "binaries");
@@ -51,17 +56,8 @@ function shouldAdhocSignDarwinBinary(target: BinaryTarget): boolean {
 	return target.platform === "darwin" && process.platform === "darwin";
 }
 
-async function runCommand(command: string[], cwd: string, env: NodeJS.ProcessEnv = Bun.env): Promise<void> {
-	const proc = Bun.spawn(command, {
-		cwd,
-		env,
-		stdout: "inherit",
-		stderr: "inherit",
-	});
-	const exitCode = await proc.exited;
-	if (exitCode !== 0) {
-		throw new Error(`Command failed with exit code ${exitCode}: ${command.join(" ")}`);
-	}
+async function runCommand(command: string[], cwd: string, env: NodeJS.ProcessEnv = process.env): Promise<void> {
+	await runBunSubprocess(command, { cwd, env });
 }
 
 async function embedNative(target: BinaryTarget): Promise<void> {
@@ -153,6 +149,7 @@ async function main(): Promise<void> {
 		throw new Error("No release targets selected.");
 	}
 
+	assertSupportedBunVersion();
 	await fs.mkdir(binariesDir, { recursive: true });
 	// Generate inside the try so resetArtifacts() always restores the empty
 	// checked-in placeholders, even if a generate or build step throws.
