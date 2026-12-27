@@ -8,9 +8,10 @@
  *  1. WRITE to a path under the developer's real home or real config root,
  *  2. spawn the INSTALLED `veyyon` binary (`~/.local/bin/veyyon`, or `veyyon`
  *     resolved from `PATH`), including through a variable holding its name,
- *  3. spawn a command it cannot even READ: a target that is a bare variable,
- *     parameter or property with no literal anywhere in it, so nothing in the
- *     source says what runs. That fails closed, because the answer "we could not
+ *  3. spawn a command it cannot even READ: a target expression whose command
+ *     branches cannot all be statically resolved to concrete literals, path joins
+ *     with literal basenames, or the test runner executable, so nothing in the
+ *     source proves what runs. That fails closed, because the answer "we could not
  *     tell" is not the answer "it is safe",
  *  4. claim isolation it does not have, by assigning `process.env.HOME` with no
  *     `os.homedir` spy and no config-root redirect in the same file,
@@ -90,6 +91,7 @@ import { describe, expect, it } from "bun:test";
 import { type Dirent, readdirSync, readFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { ts } from "ts-morph";
 import { TEMP_HOME } from "../packages/utils/test/helpers/sandbox-home";
 import { typeScriptMembers, typeScriptMemberTopLevels } from "./workspace-layout";
 
@@ -248,6 +250,18 @@ export const ALLOWLIST: ReadonlyArray<AllowlistEntry> = [
 		reason:
 			"`wrapper.command` is `script`, the util-linux and BSD pty wrapper `ptyWrapper` in `scripts/bench-startup.ts` returns on every platform, and its arguments `exec` `process.execPath` on the repository's `cli.ts`. The suite needs a real terminal because the defect is the launch card's stderr routing, which only engages on a tty. The child runs with `HOME`, `VEYYON_CONFIG_DIR` and every XDG root under a `mkdtemp` directory inside `.captures/`, provider access denied by `denyHostProviderAccess`, and the directory removed in a `finally`; the installed binary is never named.",
 	},
+	{
+		file: "packages/coding-agent/test/interactive-initialization-defers-model-refresh-until-mount.test.ts",
+		rule: "unresolved-spawn-target",
+		reason:
+			'`wrapper.command` is `script`, the util-linux and BSD pty wrapper `ptyWrapper` in `scripts/bench-startup.ts` returns on every platform, and its arguments `exec` `process.execPath` on the repository\'s `cli.ts`. The inline `|| "pty"` fallback previously masked `wrapper.command` under the loose quote check. The child runs with `HOME`, `VEYYON_CONFIG_DIR` and every XDG root under a `mkdtemp` directory inside `.captures/refresh-contract-tests`, provider access denied by `denyHostProviderAccess`, and the directory removed in `finally`; the installed binary is never named.',
+	},
+	{
+		file: "tests/evals/test/backends/local-cli/a-local-trial-cannot-signal-or-reach-an-abstract-socket-outside-it.test.ts",
+		rule: "unresolved-spawn-target",
+		reason:
+			'`sandbox.python` is the `python3` interpreter that `$which("python3")` resolved inside `landlockSandbox()`, guarded by `it.skipIf(!(sandbox.usable && sandbox.abi >= 6))`. The inline `?? "python3"` fallback previously masked `sandbox.python` under the loose quote check. The spawned listener runs `-c LISTEN` to bind an ephemeral abstract Unix socket for the Landlock ABI 6 test, touches no config root, and is killed in `finally`.',
+	},
 	// The four below are all `bare-config-dir-name`, and they have one shape between them:
 	// the config-dir NAME is the SUBJECT, not the isolation. Each one assigns a name, asks a
 	// resolver or a helper what it does with it, and asserts on the STRING that comes back.
@@ -364,6 +378,17 @@ const DECLARATION_KEYWORD = /\bfunction\s+$/;
 const TYPED_PARAMETER = /^[A-Za-z_$][\w$]*\s*\??\s*:/;
 const CHILD_PROCESS_NAMESPACE =
 	/import\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s+["'`](?:node:)?child_process["'`]|(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\(\s*["'`](?:node:)?child_process["'`]\s*\)/g;
+const PATH_NAMESPACE =
+	/import\s+(?:\*\s+as\s+)?([A-Za-z_$][\w$]*)\s+from\s+["'`](?:node:)?path(?:\/(?:posix|win32))?["'`]|(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\(\s*["'`](?:node:)?path(?:\/(?:posix|win32))?["'`]\s*\)/g;
+const LOCAL_SPAWN_DECLARATION = new RegExp(String.raw`\bfunction\s+(${SPAWN_HEADS})\s*\(`, "g");
+/**
+ * Any reference to a real process-spawning module or runtime (`child_process`, `"bun"`, or
+ * reading/destructuring `Bun`) disables the local-helper exemption for the whole file, so a
+ * nested `function spawn`/`exec` cannot mask a real spawner obtained through dynamic
+ * `import("node:child_process")`, mixed `import cp, { spawn }`, `import { spawn } from "bun"`,
+ * or `const { spawn } = Bun`.
+ */
+const SPOILS_LOCAL_SPAWN_EXEMPTION = /\bchild_process\b|["'`]bun["'`]|=\s*\(?\s*(?:globalThis\.)?Bun\b/;
 
 function spawnCallRegex(source: string): RegExp {
 	const objects = ["Bun"];
@@ -373,6 +398,34 @@ function spawnCallRegex(source: string): RegExp {
 		if (name) objects.push(name);
 	}
 	return new RegExp(String.raw`(?:(?<=\b(?:${objects.join("|")})\.)|(?<![.\w$]))(?:${SPAWN_HEADS})\s*\(`, "g");
+}
+
+function pathNamespaces(source: string): ReadonlySet<string> {
+	const namespaces = new Set<string>(["path", "nodePath"]);
+	PATH_NAMESPACE.lastIndex = 0;
+	for (let match = PATH_NAMESPACE.exec(source); match; match = PATH_NAMESPACE.exec(source)) {
+		const name = match[1] ?? match[2];
+		if (name) namespaces.add(name);
+	}
+	return namespaces;
+}
+
+/**
+ * Spawn-head names declared locally as `function <name>(` in a file with no `child_process`,
+ * `"bun"`, or `Bun` binding references. Bare `<name>(...)` calls in such a file are only exempt
+ * from `unresolved-spawn-target` AFTER installed-binary checks have already run; qualified calls
+ * (`Bun.spawn`, `cp.spawn`) remain in scope unconditionally.
+ */
+function localSpawnDeclarations(source: string, quoted: Uint8Array): ReadonlySet<string> {
+	if (SPOILS_LOCAL_SPAWN_EXEMPTION.test(source)) return new Set();
+	const declared = new Set<string>();
+	LOCAL_SPAWN_DECLARATION.lastIndex = 0;
+	for (let match = LOCAL_SPAWN_DECLARATION.exec(source); match; match = LOCAL_SPAWN_DECLARATION.exec(source)) {
+		if (quoted[match.index]) continue;
+		const name = match[1];
+		if (name) declared.add(name);
+	}
+	return declared;
 }
 
 /**
@@ -484,12 +537,6 @@ function stringMask(source: string): Uint8Array {
 }
 
 /**
- * The runner's own executable. `process.execPath` is Bun, which is what a test spawns to
- * run this repository's CLI entry from source, and it can never be the installed binary.
- */
-const RUNNER_EXECUTABLE = /^process\.(?:execPath|argv\[\s*0\s*\])$/;
-
-/**
  * An argument that names the real home.
  *
  * `homedir()` counts only in a file with no isolation (see `isolates`), because in an
@@ -524,6 +571,345 @@ const INSTALLED_BINARY_PATH =
 	/["'`](?:~|\$HOME|\/home\/[^"'`/]+|\/Users\/[^"'`/]+)?\/?(?:\.local\/bin\/|\.bun\/bin\/|usr\/local\/bin\/)veyyon["'`]/;
 const VEYYON_IN_COMMAND_POSITION = /^\(\s*(?:\{\s*cmd\s*:\s*)?\[?\s*["'`]veyyon(?:["'`]|\s)/;
 const WHICH_VEYYON = /(?:Bun\.which|which)\s*\(\s*["'`]veyyon["'`]\s*\)/;
+const INSTALLED_BINARY_PATH_VALUE =
+	/^(?:~|\$HOME|\/home\/[^/\s]+|\/Users\/[^/\s]+|[A-Za-z]:\/Users\/[^/\s]+)?\/?(?:\.local\/bin\/|\.bun\/bin\/|usr\/local\/bin\/)veyyon(?:\.exe)?(?=$|\s)/;
+const BARE_VEYYON_COMMAND_VALUE = /^\s*veyyon(?:\.exe)?(?=$|\s)/;
+
+type ResolvedTarget =
+	| { readonly kind: "command"; readonly value: string }
+	| { readonly kind: "joined-path"; readonly suffix: string }
+	| { readonly kind: "runner" };
+
+interface ResolvedSpawnTarget {
+	readonly targets: readonly ResolvedTarget[];
+	readonly hasUnresolved: boolean;
+}
+
+const UNRESOLVED_TARGET: ResolvedSpawnTarget = { targets: [], hasUnresolved: true };
+const MAX_TARGET_COMBINATIONS = 32;
+
+function isInstalledBinaryPathValue(value: string): boolean {
+	return INSTALLED_BINARY_PATH_VALUE.test(value.trimStart().replaceAll("\\", "/"));
+}
+
+function isInstalledBinaryCommandValue(value: string): boolean {
+	return isInstalledBinaryPathValue(value) || BARE_VEYYON_COMMAND_VALUE.test(value);
+}
+
+function hasConcreteBasename(segment: string): boolean {
+	const normalized = segment.replaceAll("\\", "/");
+	if (normalized === "" || normalized.endsWith("/")) return false;
+	const base = path.posix.basename(normalized);
+	return base !== "" && base !== "." && base !== "..";
+}
+
+function hasSyntaxError(node: ts.Node): boolean {
+	if ((node.flags & ts.NodeFlags.ThisNodeHasError) !== 0) return true;
+	let found = false;
+	ts.forEachChild(node, child => {
+		if (!found && hasSyntaxError(child)) found = true;
+	});
+	return found;
+}
+
+function parseSpawnTargetExpression(target: string): ts.Expression | null {
+	const sourceFile = ts.createSourceFile(
+		"spawn-target.ts",
+		`(${target});`,
+		ts.ScriptTarget.Latest,
+		false,
+		ts.ScriptKind.TS,
+	);
+	if (sourceFile.statements.length !== 1 || hasSyntaxError(sourceFile)) return null;
+	const statement = sourceFile.statements[0];
+	if (!statement || !ts.isExpressionStatement(statement)) return null;
+	if (!ts.isParenthesizedExpression(statement.expression)) return null;
+	return statement.expression.expression;
+}
+
+/**
+ * The runner's own executable. `process.execPath` is Bun, which is what a test spawns to
+ * run this repository's CLI entry from source, and it can never be the installed binary.
+ */
+function isRunnerExecutableNode(expr: ts.Expression): boolean {
+	if (ts.isPropertyAccessExpression(expr)) {
+		return ts.isIdentifier(expr.expression) && expr.expression.text === "process" && expr.name.text === "execPath";
+	}
+	if (ts.isElementAccessExpression(expr)) {
+		return (
+			ts.isPropertyAccessExpression(expr.expression) &&
+			ts.isIdentifier(expr.expression.expression) &&
+			expr.expression.expression.text === "process" &&
+			expr.expression.name.text === "argv" &&
+			ts.isNumericLiteral(expr.argumentExpression) &&
+			expr.argumentExpression.text === "0"
+		);
+	}
+	return false;
+}
+
+function isWhichCall(callee: ts.Expression): boolean {
+	if (ts.isIdentifier(callee)) return callee.text === "$which" || callee.text === "which";
+	if (ts.isPropertyAccessExpression(callee)) {
+		return ts.isIdentifier(callee.expression) && callee.expression.text === "Bun" && callee.name.text === "which";
+	}
+	return false;
+}
+
+function isPathJoinCall(callee: ts.Expression, pathNs: ReadonlySet<string>): boolean {
+	if (ts.isIdentifier(callee)) return callee.text === "join" || callee.text === "resolve";
+	if (!ts.isPropertyAccessExpression(callee)) return false;
+	if (callee.name.text !== "join" && callee.name.text !== "resolve") return false;
+	const receiver = callee.expression;
+	if (ts.isIdentifier(receiver)) return pathNs.has(receiver.text);
+	if (ts.isPropertyAccessExpression(receiver)) {
+		return (
+			(receiver.name.text === "posix" || receiver.name.text === "win32") &&
+			ts.isIdentifier(receiver.expression) &&
+			pathNs.has(receiver.expression.text)
+		);
+	}
+	return false;
+}
+
+function resolvePathJoinCall(
+	args: ts.NodeArray<ts.Expression>,
+	bindings: ReadonlyMap<string, CommandBinding>,
+	pathNs: ReadonlySet<string>,
+): ResolvedSpawnTarget {
+	if (args.length === 0 || args.some(arg => ts.isSpreadElement(arg))) return UNRESOLVED_TARGET;
+	const lastArg = args[args.length - 1];
+	if (!lastArg) return UNRESOLVED_TARGET;
+	const lastResolved = resolveTargetNode(lastArg, bindings, pathNs);
+	if (args.length === 1) return lastResolved;
+	if (lastResolved.hasUnresolved || lastResolved.targets.length === 0) {
+		const pathTargets: ResolvedTarget[] = lastResolved.targets.flatMap(item =>
+			item.kind === "command"
+				? [{ kind: "joined-path" as const, suffix: item.value.replaceAll("\\", "/") }]
+				: item.kind === "joined-path"
+					? [item]
+					: [],
+		);
+		return { targets: pathTargets, hasUnresolved: true };
+	}
+
+	const lastItems: Array<{ readonly value: string; readonly dynamic: boolean }> = [];
+	for (const item of lastResolved.targets) {
+		if (item.kind === "runner") return UNRESOLVED_TARGET;
+		const segment = item.kind === "command" ? item.value : item.suffix;
+		if (!hasConcreteBasename(segment)) return UNRESOLVED_TARGET;
+		lastItems.push({ value: segment.replaceAll("\\", "/"), dynamic: item.kind === "joined-path" });
+	}
+
+	interface JoinState {
+		readonly parts: readonly string[];
+		readonly hadDynamicPrefix: boolean;
+	}
+
+	let states: JoinState[] = [{ parts: [], hadDynamicPrefix: false }];
+	let overflowed = false;
+	for (let i = 0; i < args.length - 1; i++) {
+		const arg = args[i];
+		if (!arg) continue;
+		const resolved = resolveTargetNode(arg, bindings, pathNs);
+		const options: Array<string | null> = [];
+		for (const item of resolved.targets) {
+			if (item.kind === "command") options.push(item.value.replaceAll("\\", "/"));
+			else if (item.kind === "joined-path") options.push(item.suffix.replaceAll("\\", "/"));
+		}
+		if (resolved.hasUnresolved || options.length === 0) options.push(null);
+		const next: JoinState[] = [];
+		const seen = new Set<string>();
+		let capped = false;
+		for (const state of states) {
+			for (const option of options) {
+				const candidate: JoinState =
+					option === null
+						? { parts: [], hadDynamicPrefix: true }
+						: { parts: [...state.parts, option], hadDynamicPrefix: state.hadDynamicPrefix };
+				const key = `${candidate.hadDynamicPrefix ? "D:" : "S:"}${candidate.parts.join("\0")}`;
+				if (seen.has(key)) continue;
+				if (next.length >= MAX_TARGET_COMBINATIONS) {
+					capped = true;
+					overflowed = true;
+					break;
+				}
+				seen.add(key);
+				next.push(candidate);
+			}
+			if (capped) break;
+		}
+		states = next;
+	}
+
+	const targets: ResolvedTarget[] = [];
+	let targetsCapped = false;
+	for (const state of states) {
+		for (const tail of lastItems) {
+			if (targets.length >= MAX_TARGET_COMBINATIONS) {
+				targetsCapped = true;
+				overflowed = true;
+				break;
+			}
+			if (tail.dynamic) {
+				targets.push({ kind: "joined-path", suffix: path.posix.join(tail.value) });
+				continue;
+			}
+			const joined = path.posix.join(...state.parts, tail.value);
+			if (state.hadDynamicPrefix) {
+				targets.push({ kind: "joined-path", suffix: joined });
+			} else {
+				targets.push({ kind: "command", value: joined });
+			}
+		}
+		if (targetsCapped) break;
+	}
+	return { targets, hasUnresolved: overflowed };
+}
+
+/**
+ * Resolve a spawn command target expression via the TypeScript AST.
+ *
+ * Every branch that can supply the spawned executable must resolve to a concrete literal,
+ * a path join with a literal basename, a known command binding, or the test runner executable.
+ * Quotes in a ternary condition (such as `process.platform === "win32"`) are ignored, so they
+ * can never mask unresolved variables in either branch, and every resolved branch is checked
+ * against the installed-binary rules.
+ */
+function resolveTargetNode(
+	expr: ts.Expression,
+	bindings: ReadonlyMap<string, CommandBinding>,
+	pathNs: ReadonlySet<string>,
+): ResolvedSpawnTarget {
+	if (
+		ts.isParenthesizedExpression(expr) ||
+		ts.isAsExpression(expr) ||
+		ts.isTypeAssertionExpression(expr) ||
+		ts.isSatisfiesExpression(expr) ||
+		ts.isNonNullExpression(expr)
+	) {
+		return resolveTargetNode(expr.expression, bindings, pathNs);
+	}
+	if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) {
+		return { targets: [{ kind: "command", value: expr.text }], hasUnresolved: false };
+	}
+	if (ts.isTemplateExpression(expr)) {
+		const headTarget: ResolvedTarget[] = isInstalledBinaryCommandValue(expr.head.text)
+			? [{ kind: "command", value: expr.head.text }]
+			: [];
+		let combined: string[] = [expr.head.text];
+		for (const span of expr.templateSpans) {
+			const part = resolveTargetNode(span.expression, bindings, pathNs);
+			if (part.hasUnresolved || part.targets.length === 0) {
+				return { targets: headTarget, hasUnresolved: true };
+			}
+			const values: string[] = [];
+			for (const item of part.targets) {
+				if (item.kind !== "command") return { targets: headTarget, hasUnresolved: true };
+				values.push(item.value);
+			}
+			const next: string[] = [];
+			for (const prefix of combined) {
+				for (const value of values) {
+					next.push(`${prefix}${value}${span.literal.text}`);
+					if (next.length > MAX_TARGET_COMBINATIONS) return { targets: headTarget, hasUnresolved: true };
+				}
+			}
+			combined = next;
+		}
+		return {
+			targets: combined.map(value => ({ kind: "command" as const, value })),
+			hasUnresolved: false,
+		};
+	}
+	if (ts.isConditionalExpression(expr)) {
+		const whenTrue = resolveTargetNode(expr.whenTrue, bindings, pathNs);
+		const whenFalse = resolveTargetNode(expr.whenFalse, bindings, pathNs);
+		return {
+			targets: [...whenTrue.targets, ...whenFalse.targets],
+			hasUnresolved: whenTrue.hasUnresolved || whenFalse.hasUnresolved,
+		};
+	}
+	if (ts.isBinaryExpression(expr)) {
+		const op = expr.operatorToken.kind;
+		if (op === ts.SyntaxKind.QuestionQuestionToken || op === ts.SyntaxKind.BarBarToken) {
+			const left = resolveTargetNode(expr.left, bindings, pathNs);
+			const right = resolveTargetNode(expr.right, bindings, pathNs);
+			return {
+				targets: [...left.targets, ...right.targets],
+				hasUnresolved: left.hasUnresolved || right.hasUnresolved,
+			};
+		}
+		if (op === ts.SyntaxKind.PlusToken) {
+			const left = resolveTargetNode(expr.left, bindings, pathNs);
+			const right = resolveTargetNode(expr.right, bindings, pathNs);
+			if (left.hasUnresolved || right.hasUnresolved || left.targets.length === 0 || right.targets.length === 0) {
+				const leaked = left.targets.filter(
+					target => target.kind === "command" && isInstalledBinaryCommandValue(target.value),
+				);
+				return { targets: leaked, hasUnresolved: true };
+			}
+			const combined: ResolvedTarget[] = [];
+			for (const lhs of left.targets) {
+				if (lhs.kind !== "command") return UNRESOLVED_TARGET;
+				for (const rhs of right.targets) {
+					if (rhs.kind !== "command") return UNRESOLVED_TARGET;
+					combined.push({ kind: "command", value: `${lhs.value}${rhs.value}` });
+					if (combined.length > MAX_TARGET_COMBINATIONS) return UNRESOLVED_TARGET;
+				}
+			}
+			return { targets: combined, hasUnresolved: false };
+		}
+		if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.CommaToken) {
+			const right = resolveTargetNode(expr.right, bindings, pathNs);
+			return { targets: right.targets, hasUnresolved: true };
+		}
+		return UNRESOLVED_TARGET;
+	}
+	if (isRunnerExecutableNode(expr)) {
+		return { targets: [{ kind: "runner" }], hasUnresolved: false };
+	}
+	if (ts.isIdentifier(expr)) {
+		const resolved = bindings.get(expr.text);
+		if (Array.isArray(resolved) && resolved.length > 0) {
+			return {
+				targets: resolved.map(value => ({ kind: "command" as const, value })),
+				hasUnresolved: false,
+			};
+		}
+		return UNRESOLVED_TARGET;
+	}
+	if (ts.isCallExpression(expr)) {
+		if (isWhichCall(expr.expression) && expr.arguments.length === 1) {
+			const arg = expr.arguments[0];
+			if (!arg || ts.isSpreadElement(arg)) return UNRESOLVED_TARGET;
+			return resolveTargetNode(arg, bindings, pathNs);
+		}
+		if (isPathJoinCall(expr.expression, pathNs)) {
+			return resolvePathJoinCall(expr.arguments, bindings, pathNs);
+		}
+		return UNRESOLVED_TARGET;
+	}
+	return UNRESOLVED_TARGET;
+}
+
+function resolveSpawnTarget(
+	target: string,
+	bindings: ReadonlyMap<string, CommandBinding>,
+	pathNs: ReadonlySet<string>,
+): ResolvedSpawnTarget {
+	const expr = parseSpawnTargetExpression(target);
+	if (!expr) return UNRESOLVED_TARGET;
+	return resolveTargetNode(expr, bindings, pathNs);
+}
+
+function findInstalledBinaryTarget(targets: readonly ResolvedTarget[]): string | undefined {
+	for (const item of targets) {
+		if (item.kind === "command" && isInstalledBinaryCommandValue(item.value)) return item.value;
+		if (item.kind === "joined-path" && isInstalledBinaryPathValue(item.suffix)) return item.suffix;
+	}
+	return undefined;
+}
 
 /**
  * `Bun.$` and the bare `$` tag run a command without going through any of the call heads
@@ -828,9 +1214,13 @@ function spawnViolations(file: string, source: string): Violation[] {
 
 	const bindings = stringBindings(source);
 	const quoted = stringMask(source);
+	const pathNs = pathNamespaces(source);
+	const localDecls = localSpawnDeclarations(source, quoted);
 	const spawnCall = spawnCallRegex(source);
 	for (let match = spawnCall.exec(source); match; match = spawnCall.exec(source)) {
 		if (quoted[match.index]) continue;
+		const head = match[0].replace(/\s*\($/, "");
+		const isLocalBareCall = source[match.index - 1] !== "." && localDecls.has(head);
 		const open = source.indexOf("(", match.index);
 		if (open < 0) continue;
 		const text = callText(source, open);
@@ -838,49 +1228,31 @@ function spawnViolations(file: string, source: string): Violation[] {
 		// tree really does define, and a typed parameter list is the one thing an argument list
 		// never looks like, so the two together separate the definition from every invocation.
 		if (DECLARATION_KEYWORD.test(source.slice(Math.max(0, match.index - 24), match.index))) continue;
-		if (TYPED_PARAMETER.test(commandTargetOf(text))) continue;
+		const target = commandTargetOf(text);
+		if (TYPED_PARAMETER.test(target)) continue;
 		const line = lineAt(source, match.index);
 		if (INSTALLED_BINARY_PATH.test(text) || VEYYON_IN_COMMAND_POSITION.test(text)) {
 			found.push({ file, line, rule: "installed-binary-spawn", evidence: evidenceOf(text) });
 			continue;
 		}
-		const target = commandTargetOf(text);
-		// A quoted command that got past the two checks above is a literal naming something
-		// other than veyyon, and the runner's own executable is Bun rather than the install.
-		if (/^["'`]/.test(target) || RUNNER_EXECUTABLE.test(target)) continue;
-		const bindingName = /^([A-Za-z_$][\w$]*)!?$/.exec(target)?.[1];
-		const resolved = bindingName ? bindings.get(bindingName) : undefined;
-		if (Array.isArray(resolved)) {
-			// Re-ask the same two questions of every value the name can hold, so
-			// `$which("git") ?? $which("veyyon")` cannot hide its unsafe fallback.
-			const installed = resolved.find(value => {
-				const asWritten = `("${value}",`;
-				return INSTALLED_BINARY_PATH.test(asWritten) || VEYYON_IN_COMMAND_POSITION.test(asWritten);
+		const resolved = resolveSpawnTarget(target, bindings, pathNs);
+		const installed = findInstalledBinaryTarget(resolved.targets);
+		if (installed !== undefined) {
+			found.push({
+				file,
+				line,
+				rule: "installed-binary-spawn",
+				evidence: `${evidenceOf(text)}  <- ${evidenceOf(target).slice(0, 60)} can resolve to "${installed}"`,
 			});
-			if (installed) {
-				found.push({
-					file,
-					line,
-					rule: "installed-binary-spawn",
-					evidence: `${evidenceOf(text)}  <- ${target} can resolve to "${installed}"`,
-				});
-			}
 			continue;
 		}
-		// An expression carrying at least one readable string literal, such as
-		// `path.join(distDir, "veyyon")`, has already been judged by the two checks above:
-		// they saw the same literal a reviewer would. What is left here is a target with no
-		// readable part at all, and a spawn nobody can read is not a spawn anybody checked.
-		// It fails closed and needs a reviewed allowlist entry. Note the residue this does
-		// NOT prove: an install path assembled entirely out of non-literal parts still reads
-		// as unresolvable rather than as dangerous, which is why the excuse is per file and
-		// has to say what the target actually is.
-		if (/["'`]/.test(target)) continue;
+		if (!resolved.hasUnresolved && resolved.targets.length > 0) continue;
+		if (isLocalBareCall) continue;
 		found.push({
 			file,
 			line,
 			rule: "unresolved-spawn-target",
-			evidence: `${evidenceOf(text)}  <- command argument \`${target.slice(0, 40)}\` cannot be read`,
+			evidence: `${evidenceOf(text)}  <- command argument \`${evidenceOf(target).slice(0, 40)}\` cannot be read`,
 		});
 	}
 	return found;
@@ -1386,6 +1758,75 @@ describe("the detectors", () => {
 		expect(rulesFor(`Bun.spawn([path.join(distDir, "veyyon"), "--version"]);`)).toEqual([]);
 	});
 
+	it("accepts a conditional spawn target only when every branch resolves to a concrete allowed command", () => {
+		expect(rulesFor(`spawnSync(process.platform === "win32" ? "python" : "python3", ["--version"]);`)).toEqual([]);
+		expect(
+			rulesFor(
+				`spawn(process.platform === "win32" ? path.win32.join(path.win32.dirname(shellConfig.shell), "bash.exe") : "/bin/bash", []);`,
+			),
+		).toEqual([]);
+		expect(rulesFor("spawnSync(`python3`, ['--version']);")).toEqual([]);
+	});
+
+	it("refuses a conditional spawn target whose branches are unresolved even when the condition has quotes", () => {
+		expect(rulesFor(`spawnSync(process.platform === "win32" ? unknownVarA : unknownVarB, ["--version"]);`)).toEqual([
+			"unresolved-spawn-target",
+		]);
+		expect(rulesFor(`spawnSync(process.platform === "win32" ? "python" : unknownVarB, ["--version"]);`)).toEqual([
+			"unresolved-spawn-target",
+		]);
+		expect(rulesFor(`spawnSync(process.platform === "win32" ? unknownVarA : "python3", ["--version"]);`)).toEqual([
+			"unresolved-spawn-target",
+		]);
+		expect(rulesFor(`spawnSync("win32" === process.platform ? unknownVarA : unknownVarB, ["--version"]);`)).toEqual([
+			"unresolved-spawn-target",
+		]);
+	});
+
+	it("checks every branch of a conditional spawn target against the installed-binary rules", () => {
+		expect(rulesFor(`spawnSync(process.platform === "win32" ? "veyyon" : "python3", ["--version"]);`)).toEqual([
+			"installed-binary-spawn",
+		]);
+		expect(rulesFor(`spawnSync(process.platform === "win32" ? "python" : "veyyon", ["--version"]);`)).toEqual([
+			"installed-binary-spawn",
+		]);
+		expect(rulesFor(`spawnSync(process.platform === "win32" ? "veyyon" : unknownVarB, ["--version"]);`)).toEqual([
+			"installed-binary-spawn",
+		]);
+		const bound = [`const bin = "veyyon";`, `spawnSync(process.platform === "win32" ? bin : "python3", []);`].join(
+			"\n",
+		);
+		expect(rulesFor(bound)).toEqual(["installed-binary-spawn"]);
+	});
+
+	it("refuses unresolved fallbacks, template interpolations, and dynamic path-join basenames", () => {
+		expect(rulesFor(`spawn(unknownVar ?? "python3", ["-c", "pass"]);`)).toEqual(["unresolved-spawn-target"]);
+		expect(rulesFor(`spawn(unknownVar || "pty", []);`)).toEqual(["unresolved-spawn-target"]);
+		expect(rulesFor(`spawn(unknownVar ?? "veyyon", []);`)).toEqual(["installed-binary-spawn"]);
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: quoted source text under test, not a missed template
+		expect(rulesFor("spawnSync(`${unknownVar}`, ['--version']);")).toEqual(["unresolved-spawn-target"]);
+		expect(rulesFor(`spawnSync(path.join(distDir, unknownBin), ["--version"]);`)).toEqual([
+			"unresolved-spawn-target",
+		]);
+		expect(rulesFor(`spawnSync(path.join(distDir, "."), ["--version"]);`)).toEqual(["unresolved-spawn-target"]);
+		expect(rulesFor(`spawnSync(parts.join(" "), ["--version"]);`)).toEqual(["unresolved-spawn-target"]);
+		expect(rulesFor(`spawnSync(path.join(home, ".local", "bin", "veyyon"), ["--version"]);`)).toEqual([
+			"installed-binary-spawn",
+		]);
+		expect(rulesFor(`spawnSync(path.join("/usr/local/bin", "veyyon"), ["--version"]);`)).toEqual([
+			"installed-binary-spawn",
+		]);
+		const wideTernary = `${Array.from({ length: 40 }, (_, i) => `k === ${i} ? "d${i}" : `).join("")}"d40"`;
+		expect(rulesFor(`spawnSync(path.join(${wideTernary}, "tool"), ["--version"]);`)).toEqual([
+			"unresolved-spawn-target",
+		]);
+		expect(
+			rulesFor(
+				`spawnSync(path.join(c1 ? "a" : "b", c2 ? "a" : "b", c3 ? "a" : "b", c4 ? "a" : "b", c5 ? "a" : "b", c6 ? "tool1" : "tool2"), []);`,
+			),
+		).toEqual(["unresolved-spawn-target"]);
+	});
+
 	/**
 	 * The hole this rule was added for. The gate reported a clean tree on a file doing
 	 * exactly this, because the analyzer only ever read the text INSIDE the offending call.
@@ -1484,8 +1925,62 @@ describe("the detectors", () => {
 			`async function spawn(args: { autoloadSkills: string[]; cwd?: string }) {`,
 			`	return args;`,
 			`}`,
+			`await spawn({ autoloadSkills: ["beta-skill"] });`,
 		].join("\n");
 		expect(rulesFor(source)).toEqual([]);
+	});
+
+	it("still checks Bun.spawn in a file that declares a local helper named spawn", () => {
+		const source = [
+			`async function spawn(args: { autoloadSkills: string[] }) { return args; }`,
+			`await spawn({ autoloadSkills: ["beta-skill"] });`,
+			`Bun.spawn([unknownBin, "--version"]);`,
+		].join("\n");
+		expect(rulesFor(source)).toEqual(["unresolved-spawn-target"]);
+	});
+
+	it("still catches installed-binary spawns and real spawner imports alongside a local helper declaration", () => {
+		// Local wrapper passing an installed binary directly or via a conditional is caught before any local-helper exemption.
+		const localWrapper = [`function exec(c: string) { return cp.execSync(c); }`, `exec("veyyon --version");`].join(
+			"\n",
+		);
+		expect(rulesFor(localWrapper)).toEqual(["installed-binary-spawn"]);
+		const localConditionalWrapper = [
+			`function exec(c: string) { return cp.execSync(c); }`,
+			`exec(process.platform === "win32" ? "veyyon" : "python3");`,
+		].join("\n");
+		expect(rulesFor(localConditionalWrapper)).toEqual(["installed-binary-spawn"]);
+
+		// Dynamic import of node:child_process disables the local-helper exemption.
+		const dynamicImport = [
+			`const { spawn } = await import("node:child_process");`,
+			`function helper() { function spawn() {} return spawn; }`,
+			`spawn(unknownBin, ["--version"]);`,
+		].join("\n");
+		expect(rulesFor(dynamicImport)).toEqual(["unresolved-spawn-target"]);
+
+		// Mixed default + named import from node:child_process disables the local-helper exemption.
+		const mixedImport = [
+			`import cp, { spawn } from "node:child_process";`,
+			`function helper() { function spawn() {} return spawn; }`,
+			`spawn(unknownBin, ["--version"]);`,
+		].join("\n");
+		expect(rulesFor(mixedImport)).toEqual(["unresolved-spawn-target"]);
+
+		// Importing spawn from "bun" or destructuring Bun disables the local-helper exemption.
+		const bunModuleImport = [
+			`import { spawn } from "bun";`,
+			`function helper() { function spawn() {} return spawn; }`,
+			`spawn([unknownBin, "--version"]);`,
+		].join("\n");
+		expect(rulesFor(bunModuleImport)).toEqual(["unresolved-spawn-target"]);
+
+		const bunDestructure = [
+			`const { spawn } = Bun;`,
+			`function helper() { function spawn() {} return spawn; }`,
+			`spawn([unknownBin, "--version"]);`,
+		].join("\n");
+		expect(rulesFor(bunDestructure)).toEqual(["unresolved-spawn-target"]);
 	});
 
 	it("does NOT read a typed method parameter list as a spawn argument", () => {
