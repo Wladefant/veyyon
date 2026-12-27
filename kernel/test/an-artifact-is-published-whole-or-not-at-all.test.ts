@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs/promises";
 import * as nodeFs from "node:fs";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { removeWithRetries } from "@veyyon/utils";
@@ -46,10 +46,29 @@ describe("artifact publication is whole-or-nothing", () => {
 
 	/** Model a short write faithfully: partial bytes land, and the count reports short. */
 	function shortWrite(keep: number): void {
-		const realWrite = Bun.write.bind(Bun);
-		vi.spyOn(Bun, "write").mockImplementation(async (target, content) => {
-			await realWrite(target as string, String(content).slice(0, keep));
-			return keep;
+		const realOpen = fs.open.bind(fs);
+		vi.spyOn(fs, "open").mockImplementation(async (file, flags, mode) => {
+			const handle = await realOpen(file, flags, mode);
+			if (flags === "w") {
+				const realWrite = handle.write.bind(handle);
+				let truncated = false;
+				Object.defineProperty(handle, "write", {
+					configurable: true,
+					value: async (
+						buffer: Uint8Array,
+						offset?: number | null,
+						length?: number | null,
+						position?: number | null,
+					) => {
+						if (truncated) return { bytesWritten: 0, buffer };
+						truncated = true;
+						const start = offset ?? 0;
+						const available = length ?? buffer.byteLength - start;
+						return realWrite(buffer, start, Math.min(available, keep), position ?? null);
+					},
+				});
+			}
+			return handle;
 		});
 	}
 
@@ -255,10 +274,12 @@ describe("artifact publication is whole-or-nothing", () => {
 			// Clearing the synthetic fault leaves first use retryable with exact bytes.
 			const id = manager.saveSync("SYNTHETIC RETRY ARTIFACT", "task");
 			expect(id).toBe("0");
-			expect(await fs.readFile(path.join(artifactsDir, "0.task.log"), "utf8")).toBe(
-				"SYNTHETIC RETRY ARTIFACT",
-			);
-			expect((await fs.readdir(artifactsDir)).sort()).toEqual([".artifact-id-0", ".artifact-sequence", "0.task.log"]);
+			expect(await fs.readFile(path.join(artifactsDir, "0.task.log"), "utf8")).toBe("SYNTHETIC RETRY ARTIFACT");
+			expect((await fs.readdir(artifactsDir)).sort()).toEqual([
+				".artifact-id-0",
+				".artifact-sequence",
+				"0.task.log",
+			]);
 		},
 	);
 });
