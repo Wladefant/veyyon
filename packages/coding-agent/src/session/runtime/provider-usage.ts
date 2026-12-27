@@ -61,6 +61,19 @@ export interface UsageLimitPark {
 	readonly quotaMessage?: string;
 }
 
+const POSITIVE_INTEGER_ID = /^[1-9]\d*$/;
+
+/**
+ * Parse a failed request's durable credential id, or return `NaN` so `AuthStorage` treats
+ * absent or invalid identities as an explicit nonmatching target instead of falling back to
+ * current sticky session routing.
+ */
+export function parseFailedRequestCredentialId(raw: string | undefined): number {
+	if (raw === undefined || !POSITIVE_INTEGER_ID.test(raw)) return Number.NaN;
+	const parsed = Number(raw);
+	return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : Number.NaN;
+}
+
 /**
  * Park the credential a usage-limit failure on `model` spent, and state how long the model stays
  * unservable: no wait when a sibling credential took over, else the sooner of the provider's
@@ -72,7 +85,7 @@ export async function parkUsageLimitedCredential(
 	authStorage: Pick<AuthStorage, "markUsageLimitReached">,
 	model: Model,
 	sessionId: string,
-	failure: { errorMessage: string; retryAfterMs: number | undefined; modelNotInPlan: boolean; credentialId?: number },
+	failure: { errorMessage: string; retryAfterMs: number | undefined; modelNotInPlan: boolean; credentialId: number },
 ): Promise<UsageLimitPark> {
 	const retryAfterMs =
 		failure.retryAfterMs ??

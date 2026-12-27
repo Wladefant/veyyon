@@ -78,6 +78,7 @@ import type { AdvisorStats, ProjectAdvisorScope, SecretRuntimeLease } from "../a
 import type { CustomMessage } from "../messages";
 import { formatSessionDumpText } from "../session-dump-format";
 import { formatSessionHistoryMarkdown } from "../session-history-format";
+import { parseFailedRequestCredentialId } from "./provider-usage";
 
 /**
  * One live advisor instance: its own agent, runtime, tools and recorder plus a per-advisor
@@ -870,7 +871,7 @@ export class AdvisorRoster {
 				return host.providerRedactor();
 			},
 			beginAdvisorUpdate: () => advisorRef.emissionGuard.beginUpdate(),
-			onTurnError: async error => {
+			onTurnError: async (error, failedMessage) => {
 				// Mirror the auth-gateway's usage-limit remedy: the in-stream a/b/c
 				// auth retry rotates through siblings within one request but never
 				// blocks the LAST failing credential, so without this the advisor
@@ -887,6 +888,9 @@ export class AdvisorRoster {
 						baseUrl: advisorModel.baseUrl,
 						modelId: advisorModel.id,
 						modelNotInPlan: AIError.isModelNotInPlan(error),
+						// Keep an explicit nonmatching target when identity is absent or invalid so
+						// `AuthStorage` never falls back to current sticky session routing.
+						credentialId: parseFailedRequestCredentialId(failedMessage?.usage?.credentialId),
 					},
 				);
 			},

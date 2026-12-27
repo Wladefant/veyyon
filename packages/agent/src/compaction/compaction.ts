@@ -24,7 +24,7 @@ import type {
 	ToolResultMessage,
 	Usage,
 } from "@veyyon/ai";
-import { withAuth } from "@veyyon/ai/auth-retry";
+import { attachFailedRequestCredentialId, withAuth } from "@veyyon/ai/auth-retry";
 import { ProviderHttpError } from "@veyyon/ai/error/classes";
 import { Flag, is as hasFlag } from "@veyyon/ai/error/flag";
 import { classify as classifyError } from "@veyyon/ai/error/flags";
@@ -1143,7 +1143,7 @@ async function sendSummaryRequest(
 ): Promise<AssistantMessage> {
 	return withAuth(
 		apiKey,
-		async key => {
+		async (key, selectedCredentialId) => {
 			// Build a fresh context inside the auth-attempt closure. A runtime
 			// changed while credentials refreshed therefore governs this send.
 			const attemptResponse = await instrumentedCompleteSimple(
@@ -1168,7 +1168,9 @@ async function sendSummaryRequest(
 			);
 			throwIfCompactionCancelled(attemptResponse);
 			if (attemptResponse.stopReason === "error") {
-				throw createSummarizationError(`${request.what} failed`, attemptResponse, options);
+				const error = createSummarizationError(`${request.what} failed`, attemptResponse, options);
+				attachFailedRequestCredentialId(error, attemptResponse.usage?.credentialId ?? selectedCredentialId);
+				throw error;
 			}
 			return attemptResponse;
 		},

@@ -9,25 +9,12 @@ import type { AssistantMessage, Model } from "@veyyon/ai";
 import * as AIError from "@veyyon/ai/error";
 import { parseRateLimitReason } from "@veyyon/ai/error/rate-limit";
 import { formatRetryFallbackSelector } from "../agent-session-retry-fallback";
-import { parkUsageLimitedCredential } from "./provider-usage";
+import { parkUsageLimitedCredential, parseFailedRequestCredentialId } from "./provider-usage";
 import { WEBSOCKET_CLOSE } from "./retry-classification";
 import type { RetryFallback, RetryFallbackSession } from "./retry-fallback";
 
 export const PRIMARY_OUTAGE_WINDOW_MS = 60_000;
 export const GENERIC_ABORT_MAX_RETRIES = 2;
-
-const POSITIVE_INTEGER_ID = /^[1-9]\d*$/;
-
-/**
- * Parse a failed request's durable credential id, or return `NaN` so `AuthStorage` treats
- * absent or invalid identities as an explicit nonmatching target instead of falling back to
- * current sticky session routing.
- */
-function parseFailedRequestCredentialId(raw: string | undefined): number {
-	if (raw === undefined || !POSITIVE_INTEGER_ID.test(raw)) return Number.NaN;
-	const parsed = Number(raw);
-	return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : Number.NaN;
-}
 
 /** How a failed turn entered retry handling: which switches the recovery may make. */
 export interface RetryEntryOptions {
