@@ -19,6 +19,7 @@ import { setImmediate as nextMacrotask } from "node:timers/promises";
 import { acquireBrokerLease, type BrokerLease, releaseBrokerLease } from "@veyyon/coding-agent/launch/broker-lease";
 import { daemonBrokerLeasePath } from "@veyyon/coding-agent/launch/paths";
 import { TempDir } from "@veyyon/utils";
+import { getProcessStartIdentity } from "@veyyon/utils/process-liveness";
 
 let runtime: TempDir;
 
@@ -57,6 +58,20 @@ async function leaseClaim(): Promise<unknown> {
 	return JSON.parse(await fs.readFile(daemonBrokerLeasePath(runtime.path()), "utf8"));
 }
 
+interface ExpectedBrokerLeaseClaim {
+	pid: number;
+	processIdentity: string | null;
+	instanceId: string | undefined;
+}
+
+function expectedLeaseClaim(instanceId: string | undefined): ExpectedBrokerLeaseClaim {
+	return {
+		pid: process.pid,
+		processIdentity: getProcessStartIdentity(process.pid),
+		instanceId,
+	};
+}
+
 /** The pid of a process that has exited and been reaped. */
 function deadPid(): number {
 	const pid = spawnSync("true").pid;
@@ -70,7 +85,7 @@ describe("the broker lease", () => {
 		const winners = outcomes.filter((lease): lease is BrokerLease => lease !== null);
 
 		expect(winners.length).toBe(1);
-		expect(await leaseClaim()).toEqual({ pid: process.pid, instanceId: winners[0]!.instanceId });
+		expect(await leaseClaim()).toEqual(expectedLeaseClaim(winners[0]!.instanceId));
 		expect(await fs.readdir(runtime.path())).toEqual(["broker.pid"]);
 	});
 
@@ -80,14 +95,14 @@ describe("the broker lease", () => {
 		const winners = outcomes.filter((lease): lease is BrokerLease => lease !== null);
 
 		expect(winners.length).toBe(1);
-		expect(await leaseClaim()).toEqual({ pid: process.pid, instanceId: winners[0]!.instanceId });
+		expect(await leaseClaim()).toEqual(expectedLeaseClaim(winners[0]!.instanceId));
 	});
 
 	it("is refused while a running process holds it, and left as it was", async () => {
 		const held = await acquireBrokerLease(runtime.path());
 
 		expect(await acquireBrokerLease(runtime.path())).toBeNull();
-		expect(await leaseClaim()).toEqual({ pid: process.pid, instanceId: held?.instanceId });
+		expect(await leaseClaim()).toEqual(expectedLeaseClaim(held?.instanceId));
 	});
 
 	it("is taken from a dead owner and from a file that holds no claim", async () => {
@@ -103,7 +118,7 @@ describe("the broker lease", () => {
 			const lease = await acquireBrokerLease(runtime.path());
 			taken[name] =
 				lease !== null &&
-				JSON.stringify(await leaseClaim()) === JSON.stringify({ pid: process.pid, instanceId: lease.instanceId });
+				JSON.stringify(await leaseClaim()) === JSON.stringify(expectedLeaseClaim(lease.instanceId));
 			if (lease) await releaseBrokerLease(lease);
 		}
 
