@@ -1,5 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import {
+	findBroadProcessStopDenial,
+	findCriticalBashRisk,
 	findRecursiveLaunchDeleteDenial,
 	findRecursiveShellDeleteDenial,
 	isShellLaunch,
@@ -278,6 +280,21 @@ describe("recursive delete indirection", () => {
 		"CMD='rm -rf'; eval \"${CMD} ./tree\"",
 		"CMD='rm -rf'; bash -c \"$CMD ./tree\"",
 		'eval "$UNKNOWN ./tree"',
+		"echo $$'\\'; rm -rf / #'",
+		"echo $$'\\'; rm -rf ~ #'",
+		"echo $$'\\'; rm -rf /etc #'",
+		"ls $$'\\' || rm -rf ./tree #'",
+		"echo $$$'\\''; rm -rf ./tree; echo $'\\''",
+		"echo $(echo $$'\\'); rm -rf ./tree #')",
+		"cat <<$$'\\' ; rm -rf ./tree #'\nhello\n$$\\",
+		"hash -p /bin/bash cat; cat <<'EOF'\nrm -rf ./tree\nEOF",
+		"enable -f /tmp/evil.so cat; cat <<'EOF'\nrm -rf ./tree\nEOF",
+		"sort -S 1b --compress-program=bash <<'EOF'\nrm -rf ./tree\nEOF",
+		"gh alias set r '!bash'; gh r <<'EOF'\nrm -rf ./tree\nEOF",
+		"rg --pre bash . /dev/stdin <<'EOF'\nrm -rf ./tree\nEOF",
+		"./cat <<'EOF'\nrm -rf ./tree\nEOF",
+		"/tmp/cat <<'EOF'\nrm -rf ./tree\nEOF",
+		"echo $$'\\'; hash -p /bin/bash cat; cat <<'EOF'\nrm -rf ./tree\nEOF\n#'",
 	])("refuses %s before shell dispatch", command => {
 		expect(findRecursiveShellDeleteDenial(command, {})).toBeDefined();
 	});
@@ -320,6 +337,9 @@ describe("recursive delete indirection", () => {
 		"cat <<-'EOF'\n\t`rm -rf ./tree`\n\t$VAR\n\tEOF",
 		"git commit -m \"$(cat <<'EOF'\nfix: don't crash\nEOF\n)\"",
 		"gh pr create --body \"$(cat <<'EOF'\nIt's done.\nEOF\n)\"",
+		"gh pr create --body-file - <<'EOF'\nrm -rf ./tree\nEOF",
+		"gh issue create --body-file - <<'EOF'\nrm -rf ./tree\nEOF",
+		"rm -f /tmp/lock.$$ /tmp/pid.$$",
 		'git commit -m "$(cat <<\'EOF\'\nSay "hello\nEOF\n)"',
 		"git commit -m \"$(cat <<'EOF'\nOpen (\nEOF\n)\"",
 		"git commit -m \"$(cat <<'EOF'\nFix ` token\nEOF\n)\"",
@@ -383,4 +403,26 @@ describe("recursive delete indirection", () => {
 	])("permits %s", command => {
 		expect(findRecursiveShellDeleteDenial(command)).toBeUndefined();
 	});
+});
+
+describe("double-dollar parameter parity across guards", () => {
+	it.each(["echo $$'\\'; rm -rf / #'", "echo $$'\\'; rm -rf ~ #'", "echo $$'\\'; rm -rf /etc #'"])(
+		"flags critical risk after $$ single-quoted backslash in %s",
+		command => {
+			const risk = findCriticalBashRisk(command, "/home/tester", [], {});
+			expect(risk).toBeDefined();
+			expect(risk?.severity).toBe("destroys");
+		},
+	);
+
+	it("blocks broad process stop after $$ single-quoted backslash", () => {
+		expect(findBroadProcessStopDenial("echo $$'\\'; pkill node #'", {}, "/home/tester")).toBeDefined();
+	});
+
+	it.each(["ls $$'\\' || rm -rf ./tree #'", "echo $$$'\\''; rm -rf ./tree; echo $'\\''"])(
+		"blocks recursive delete after even and odd dollar runs in %s",
+		command => {
+			expect(findRecursiveShellDeleteDenial(command, {})).toBeDefined();
+		},
+	);
 });

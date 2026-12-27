@@ -522,7 +522,6 @@ const HEREDOC_DATA_SINKS = new Set([
 	"base64",
 	"sha256sum",
 	"md5sum",
-	"sort",
 	"uniq",
 	"cut",
 	"tr",
@@ -531,10 +530,10 @@ const HEREDOC_DATA_SINKS = new Set([
 	"diff",
 	"cmp",
 	"grep",
-	"rg",
 	"jq",
-	"gh",
 ]);
+
+const GH_HEREDOC_SUBCOMMANDS = new Set(["pr", "issue", "release", "gist", "repo"]);
 
 const HEREDOC_UNSAFE_COMPOUND_KEYWORDS = new Set([
 	"if",
@@ -559,6 +558,8 @@ const HEREDOC_UNSAFE_COMPOUND_KEYWORDS = new Set([
 	"alias",
 	"shopt",
 	"trap",
+	"hash",
+	"enable",
 ]);
 
 const POSIX_REDIRECT_WORD = /^(?:\d+|\{[A-Za-z_][A-Za-z0-9_]*\})?(?:<<<|<<-|<<|>>|<>|<&|>&|>\||&>>|&>|<|>)(.*)$/;
@@ -717,6 +718,13 @@ function parseHeredocOpener(
 			pos += 1;
 			continue;
 		}
+		if (ch === "$" && line[pos + 1] === "$") {
+			hasToken = true;
+			sawUnquoted = true;
+			delimiter += "$$";
+			pos += 2;
+			continue;
+		}
 		if (ch === "$" && line[pos + 1] === "'") {
 			const decoded = decodeAnsiCQuote(line, pos + 2);
 			if (!decoded) return undefined;
@@ -815,8 +823,24 @@ function isPureHeredocDataSink(spanText: string): boolean {
 	}
 	const commandWord = words[index];
 	if (!commandWord || commandWord.unquotedExpansion) return false;
-	if (/[$`~=]/.test(commandWord.text)) return false;
-	return HEREDOC_DATA_SINKS.has(basename(commandWord.text));
+	if (/[/\\$`~=]/.test(commandWord.text)) return false;
+	if (HEREDOC_DATA_SINKS.has(commandWord.text)) return true;
+	if (commandWord.text !== "gh") return false;
+	let subIndex = index + 1;
+	while (subIndex < words.length) {
+		const word = words[subIndex]!;
+		if (!word.quotedStart) {
+			const redirect = POSIX_REDIRECT_WORD.exec(word.text);
+			if (redirect) {
+				subIndex += redirect[1] ? 1 : 2;
+				continue;
+			}
+		}
+		break;
+	}
+	const subcommand = words[subIndex];
+	if (!subcommand || subcommand.unquotedExpansion) return false;
+	return GH_HEREDOC_SUBCOMMANDS.has(subcommand.text);
 }
 
 function extractUnquotedHeredocSubstitutions(body: string, substitutions?: string[], state?: CommandSpanState): void {
@@ -828,6 +852,10 @@ function extractUnquotedHeredocSubstitutions(body: string, substitutions?: strin
 				i += 1;
 				continue;
 			}
+		}
+		if (ch === "$" && body[i + 1] === "$") {
+			i += 1;
+			continue;
 		}
 		if (ch === "$" && body[i + 1] === "(") {
 			const found = commandSubstitutionEnd(body, i + 1, "posix");
@@ -853,12 +881,20 @@ function commandHasUnsafeHeredocContext(line: string, ignoreComments: boolean): 
 	let wordStart = true;
 	let cmdPos = true;
 	let expectRedirectTarget = false;
+	let readingRedirectTarget = false;
 	let prevUnescapedGt = false;
 	const pendingHeredocs: Pick<PendingHeredoc, "delimiter" | "stripTabs">[] = [];
+	const markToken = (): void => {
+		wordStart = false;
+		if (expectRedirectTarget) readingRedirectTarget = true;
+		else cmdPos = false;
+		prevUnescapedGt = false;
+	};
 	const consumeNewline = (newlineIndex: number): number | undefined => {
 		wordStart = true;
 		cmdPos = true;
 		expectRedirectTarget = false;
+		readingRedirectTarget = false;
 		prevUnescapedGt = false;
 		if (pendingHeredocs.length === 0) return newlineIndex;
 		const consumed = consumeHeredocsStrict(line, newlineIndex + 1, pendingHeredocs);
@@ -873,46 +909,45 @@ function commandHasUnsafeHeredocContext(line: string, ignoreComments: boolean): 
 				index += 1;
 				continue;
 			}
-			wordStart = false;
-			if (!quote) {
-				if (expectRedirectTarget) expectRedirectTarget = false;
-				else cmdPos = false;
+			if (!quote) markToken();
+			else {
+				wordStart = false;
+				prevUnescapedGt = false;
 			}
-			prevUnescapedGt = false;
+			index += 1;
+			continue;
+		}
+		if (!quote && ch === "$" && line[index + 1] === "$") {
+			markToken();
 			index += 1;
 			continue;
 		}
 		if (!quote && ch === "$" && line[index + 1] === "'") {
 			const found = ansiCQuoteEnd(line, index + 2);
 			if (found === -1) return true;
-			wordStart = false;
-			if (expectRedirectTarget) expectRedirectTarget = false;
-			else cmdPos = false;
-			prevUnescapedGt = false;
+			markToken();
 			index = found - 1;
 			continue;
 		}
 		if (quote !== "'" && ch === "$" && line[index + 1] === "(") {
 			const found = commandSubstitutionEnd(line, index + 1, "posix");
 			if (found === -1) return true;
-			wordStart = false;
-			if (!quote) {
-				if (expectRedirectTarget) expectRedirectTarget = false;
-				else cmdPos = false;
+			if (!quote) markToken();
+			else {
+				wordStart = false;
+				prevUnescapedGt = false;
 			}
-			prevUnescapedGt = false;
 			index = found - 1;
 			continue;
 		}
 		if (quote !== "'" && ch === "`") {
 			const end = backtickEnd(line, index + 1);
 			if (end === -1) return true;
-			wordStart = false;
-			if (!quote) {
-				if (expectRedirectTarget) expectRedirectTarget = false;
-				else cmdPos = false;
+			if (!quote) markToken();
+			else {
+				wordStart = false;
+				prevUnescapedGt = false;
 			}
-			prevUnescapedGt = false;
 			index = end;
 			continue;
 		}
@@ -923,26 +958,18 @@ function commandHasUnsafeHeredocContext(line: string, ignoreComments: boolean): 
 		}
 		if (ch === "$" && line[index + 1] === "{") {
 			braceDepth += 1;
-			wordStart = false;
-			if (expectRedirectTarget) expectRedirectTarget = false;
-			else cmdPos = false;
-			prevUnescapedGt = false;
+			markToken();
 			index += 1;
 			continue;
 		}
 		if (braceDepth > 0 && ch === "}") {
 			braceDepth -= 1;
-			wordStart = false;
-			cmdPos = false;
-			prevUnescapedGt = false;
+			markToken();
 			continue;
 		}
 		if (ch === '"' || ch === "'") {
 			quote = ch;
-			wordStart = false;
-			if (expectRedirectTarget) expectRedirectTarget = false;
-			else cmdPos = false;
-			prevUnescapedGt = false;
+			markToken();
 			continue;
 		}
 		if (braceDepth === 0 && (ch === "{" || ch === "}" || ch === "(" || ch === ")")) {
@@ -974,6 +1001,7 @@ function commandHasUnsafeHeredocContext(line: string, ignoreComments: boolean): 
 				pendingHeredocs.push({ delimiter: opener.delimiter, stripTabs: opener.stripTabs });
 				wordStart = false;
 				expectRedirectTarget = false;
+				readingRedirectTarget = false;
 				prevUnescapedGt = false;
 				index = opener.end - 1;
 				continue;
@@ -983,6 +1011,7 @@ function commandHasUnsafeHeredocContext(line: string, ignoreComments: boolean): 
 			prevUnescapedGt = false;
 			wordStart = false;
 			expectRedirectTarget = true;
+			readingRedirectTarget = false;
 			continue;
 		}
 		if (braceDepth === 0 && ch === "|") {
@@ -991,6 +1020,7 @@ function commandHasUnsafeHeredocContext(line: string, ignoreComments: boolean): 
 				wordStart = true;
 				cmdPos = true;
 				expectRedirectTarget = false;
+				readingRedirectTarget = false;
 				prevUnescapedGt = false;
 				continue;
 			}
@@ -1001,23 +1031,30 @@ function commandHasUnsafeHeredocContext(line: string, ignoreComments: boolean): 
 				prevUnescapedGt = false;
 				wordStart = false;
 				expectRedirectTarget = true;
+				readingRedirectTarget = false;
 				continue;
 			}
 			if (ch === "&" && line[index + 1] === "&") index += 1;
 			wordStart = true;
 			cmdPos = true;
 			expectRedirectTarget = false;
+			readingRedirectTarget = false;
 			prevUnescapedGt = false;
 			continue;
 		}
 		if (ch === " " || ch === "\t" || ch === "\r") {
 			wordStart = true;
+			if (readingRedirectTarget) {
+				expectRedirectTarget = false;
+				readingRedirectTarget = false;
+			}
 			prevUnescapedGt = false;
 			continue;
 		}
 		if (braceDepth === 0 && (ch === "<" || ch === ">")) {
 			wordStart = false;
 			expectRedirectTarget = true;
+			readingRedirectTarget = false;
 			prevUnescapedGt = ch === ">";
 			continue;
 		}
@@ -1035,7 +1072,7 @@ function commandHasUnsafeHeredocContext(line: string, ignoreComments: boolean): 
 				}
 				const atBoundary = next === "" || /[\s;|&(){}<>]/.test(next);
 				if (expectRedirectTarget) {
-					expectRedirectTarget = false;
+					readingRedirectTarget = true;
 					wordStart = false;
 					prevUnescapedGt = false;
 					index = end - 1;
@@ -1063,10 +1100,7 @@ function commandHasUnsafeHeredocContext(line: string, ignoreComments: boolean): 
 				continue;
 			}
 		}
-		wordStart = false;
-		if (expectRedirectTarget) expectRedirectTarget = false;
-		else cmdPos = false;
-		prevUnescapedGt = false;
+		markToken();
 	}
 	return quote !== undefined || braceDepth > 0 || pendingHeredocs.length > 0;
 }
@@ -1145,6 +1179,14 @@ export function splitCommandSpans(
 			prevUnescapedRedirect = false;
 			prevUnescapedGt = false;
 			current += character + line[index + 1]!;
+			index += 1;
+			continue;
+		}
+		if (syntax === "posix" && !quote && character === "$" && line[index + 1] === "$") {
+			wordStart = false;
+			prevUnescapedRedirect = false;
+			prevUnescapedGt = false;
+			current += "$$";
 			index += 1;
 			continue;
 		}
@@ -1369,6 +1411,22 @@ function commandSubstitutionEnd(line: string, open: number, syntax: ShellSyntax)
 					index++;
 					continue;
 				}
+				markCaseToken(frame);
+				frame.wordStart = false;
+				frame.cmdPos = false;
+				frame.prefixMod = undefined;
+			}
+			index++;
+			continue;
+		}
+		if (
+			syntax === "posix" &&
+			!frame.quote &&
+			(frame.kind !== "brace" || !frame.inDoubleQuote) &&
+			ch === "$" &&
+			line[index + 1] === "$"
+		) {
+			if (frame.kind !== "brace") {
 				markCaseToken(frame);
 				frame.wordStart = false;
 				frame.cmdPos = false;
@@ -1836,6 +1894,14 @@ function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): Pars
 			started = true;
 			continue;
 		}
+		if (syntax === "posix" && character === "$" && segment[index + 1] === "$") {
+			current += "$$";
+			literal = false;
+			hasLiveExpansion = true;
+			started = true;
+			index += 1;
+			continue;
+		}
 		if (syntax === "posix" && character === "$" && segment[index + 1] === "'") {
 			const decoded = decodeAnsiCQuote(segment, index + 2);
 			if (decoded) {
@@ -1846,6 +1912,12 @@ function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): Pars
 				index = decoded.end - 1;
 				continue;
 			}
+		}
+		if (syntax === "posix" && character === "$" && segment[index + 1] === '"') {
+			quote = '"';
+			started = true;
+			index += 1;
+			continue;
 		}
 		// A command substitution is one word even when it contains spaces, so
 		// `$(cat a b)` does not arrive as two targets, neither of which looks
