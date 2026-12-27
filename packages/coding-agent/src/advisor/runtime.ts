@@ -61,7 +61,7 @@ export interface AdvisorRuntimeHost {
 	 * same usage-limited account on every retry. Errors thrown here are logged
 	 * and swallowed.
 	 */
-	onTurnError?(error: unknown): Promise<void> | void;
+	onTurnError?(error: unknown, failedMessage?: AssistantMessage): Promise<void> | void;
 	/** Surface a non-recovering advisor failure to the host UI without adding model-visible context. */
 	notifyFailure?(error: unknown): void;
 }
@@ -663,10 +663,13 @@ export class AdvisorRuntime {
 					// reset()/dispose() aborts the in-flight prompt; treat it as a
 					// reset, not a transient failure — drop the stale batch.
 					if (this.#epoch !== epoch) continue;
+					const failedMessage = findFailedAdvisorAssistantMessage(
+						this.agent.state.messages.slice(messageSnapshot),
+					);
 					this.#rollbackFailedTurn(messageSnapshot);
 					logger.debug("advisor turn failed", { err: String(err) });
 					try {
-						await this.host.onTurnError?.(err);
+						await this.host.onTurnError?.(err, failedMessage);
 					} catch (hookErr) {
 						logger.debug("advisor onTurnError hook failed", { err: String(hookErr) });
 					}
@@ -727,6 +730,17 @@ function getAdvisorTurnError(messages: readonly AgentMessage[]): Error | undefin
 	if (messages.length === 0) return undefined;
 	if (messages.some(message => message.role === "assistant")) return undefined;
 	return new Error("Advisor turn ended without an assistant response");
+}
+
+/** Last assistant error message produced by this advisor turn, if any. */
+function findFailedAdvisorAssistantMessage(messages: readonly AgentMessage[]): AssistantMessage | undefined {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const message = messages[i];
+		if (message.role === "assistant" && message.stopReason === "error") {
+			return message;
+		}
+	}
+	return undefined;
 }
 
 type TextualContent = string | readonly (TextContent | ImageContent)[];

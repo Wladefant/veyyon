@@ -1,12 +1,15 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
 import {
+	attachFailedRequestCredentialId,
 	createAuthRetryKeyState,
+	getFailedRequestCredentialId,
 	registerCustomApi,
 	resolveApiKeyOnce,
 	resolveNextAuthRetryKey,
 	seedApiKeyResolver,
 	unregisterCustomApis,
+	withAuth,
 } from "@veyyon/ai";
 import { AuthStorage } from "@veyyon/ai/auth-storage";
 import { SqliteAuthCredentialStore } from "@veyyon/ai/auth-storage-sqlite";
@@ -221,5 +224,160 @@ describe("usage serving identity", () => {
 		} finally {
 			unregisterCustomApis(SOURCE_ID);
 		}
+	});
+
+	it("records the selected credential identity on errors thrown through withAuth", async () => {
+		const seenIds: Array<string | undefined> = [];
+		const thrown = new Error("500 internal error");
+		let caught: unknown;
+		try {
+			await withAuth(
+				ctx => {
+					ctx.onCredentialSelected?.("42");
+					return "stored-key-42";
+				},
+				async (_key, credentialId) => {
+					seenIds.push(credentialId);
+					throw thrown;
+				},
+			);
+		} catch (error) {
+			caught = error;
+		}
+		expect(caught).toBe(thrown);
+		expect(seenIds).toEqual(["42"]);
+		expect(getFailedRequestCredentialId(caught)).toBe("42");
+	});
+
+	it("records the final attempt's credential identity after withAuth rotates to a failing sibling", async () => {
+		const seenIds: Array<string | undefined> = [];
+		let resolveCount = 0;
+		let caught: unknown;
+		try {
+			await withAuth(
+				ctx => {
+					resolveCount += 1;
+					if (resolveCount === 1) {
+						ctx.onCredentialSelected?.("11");
+						return "key-11";
+					}
+					if (resolveCount === 2) {
+						ctx.onCredentialSelected?.("22");
+						return "key-22";
+					}
+					return undefined;
+				},
+				async (key, credentialId) => {
+					seenIds.push(credentialId);
+					throw new Error(`429 QUOTA_EXHAUSTED (${key})`);
+				},
+			);
+		} catch (error) {
+			caught = error;
+		}
+		expect(seenIds).toEqual(["11", "22"]);
+		expect(getFailedRequestCredentialId(caught)).toBe("22");
+	});
+
+	it("keeps the failing attempt's credential identity when a subsequent retry resolve rejects a duplicate key", async () => {
+		let resolveCount = 0;
+		let caught: unknown;
+		try {
+			await withAuth(
+				ctx => {
+					resolveCount += 1;
+					if (resolveCount === 1) {
+						ctx.onCredentialSelected?.("11");
+						return "key-11";
+					}
+					// Simulate a resolver touching another id while returning an already-attempted key.
+					ctx.onCredentialSelected?.("99");
+					return "key-11";
+				},
+				async () => {
+					throw new Error("429 QUOTA_EXHAUSTED");
+				},
+			);
+		} catch (error) {
+			caught = error;
+		}
+		expect(getFailedRequestCredentialId(caught)).toBe("11");
+	});
+
+	it("does not overwrite a credential identity already attached inside a withAuth attempt", async () => {
+		for (const explicitIdentity of ["gateway-account", ""]) {
+			let caught: unknown;
+			try {
+				await withAuth(
+					ctx => {
+						ctx.onCredentialSelected?.("42");
+						return "key-42";
+					},
+					async () => {
+						const error = new Error("500 gateway error");
+						attachFailedRequestCredentialId(error, explicitIdentity);
+						throw error;
+					},
+				);
+			} catch (error) {
+				caught = error;
+			}
+			expect(getFailedRequestCredentialId(caught)).toBe(explicitIdentity);
+		}
+	});
+
+	it("leaves failed request credential identity undefined for static keys and unattributed resolvers", async () => {
+		let staticCaught: unknown;
+		try {
+			await withAuth("static-key", async (_key, credentialId) => {
+				expect(credentialId).toBeUndefined();
+				throw new Error("429 QUOTA_EXHAUSTED");
+			});
+		} catch (error) {
+			staticCaught = error;
+		}
+		expect(getFailedRequestCredentialId(staticCaught)).toBeUndefined();
+
+		let resolverCaught: unknown;
+		try {
+			await withAuth(
+				ctx => (ctx.error === undefined ? "env-key" : undefined),
+				async (_key, credentialId) => {
+					expect(credentialId).toBeUndefined();
+					throw new Error("429 QUOTA_EXHAUSTED");
+				},
+			);
+		} catch (error) {
+			resolverCaught = error;
+		}
+		expect(getFailedRequestCredentialId(resolverCaught)).toBeUndefined();
+	});
+
+	it("keeps failed request credential identities isolated across concurrent withAuth calls", async () => {
+		const gate = Promise.withResolvers<void>();
+		const run = async (id: string): Promise<unknown> => {
+			try {
+				await withAuth(
+					ctx => {
+						if (ctx.error !== undefined) return undefined;
+						ctx.onCredentialSelected?.(id);
+						return `key-${id}`;
+					},
+					async () => {
+						await gate.promise;
+						throw new Error(`429 QUOTA_EXHAUSTED (${id})`);
+					},
+				);
+			} catch (error) {
+				return error;
+			}
+			return undefined;
+		};
+		const first = run("101");
+		const second = run("202");
+		gate.resolve();
+		const [firstError, secondError] = await Promise.all([first, second]);
+		expect(getFailedRequestCredentialId(firstError)).toBe("101");
+		expect(getFailedRequestCredentialId(secondError)).toBe("202");
 	});
 });

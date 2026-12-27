@@ -2322,6 +2322,144 @@ describe("advisor", () => {
 			expect(runtime.backlog).toBe(0);
 		});
 
+		it("passes the failed turn's assistant error message to onTurnError even after rollback", async () => {
+			const failedMessages: Array<AssistantMessage | undefined> = [];
+			const messageCountsInHook: number[] = [];
+			const priorTurn: AssistantMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "prior ok" }],
+				api: "google-gemini-cli",
+				provider: "google-antigravity",
+				model: "gemini-3.8-flash",
+				stopReason: "stop",
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					credentialId: "11",
+				},
+				timestamp: 1,
+			};
+			const failedAssistant: AssistantMessage = {
+				...priorTurn,
+				content: [],
+				stopReason: "error",
+				errorMessage: "429 QUOTA_EXHAUSTED",
+				usage: { ...priorTurn.usage, credentialId: "42" },
+				timestamp: 2,
+			};
+			const state: { messages: AgentMessage[]; error?: string } = { messages: [priorTurn] };
+			let promptCalls = 0;
+			const agent: AdvisorAgent = {
+				prompt: async input => {
+					promptCalls++;
+					state.messages.push({ role: "user", content: input, timestamp: promptCalls });
+					if (promptCalls === 1) {
+						state.messages.push(failedAssistant);
+						state.error = failedAssistant.errorMessage;
+						return;
+					}
+					state.messages.push({ ...priorTurn, timestamp: 3 });
+					state.error = undefined;
+				},
+				abort: () => {},
+				reset: () => {
+					state.error = undefined;
+				},
+				rollbackTo: count => {
+					state.messages.length = count;
+					state.error = undefined;
+				},
+				state,
+			};
+			const messages: AgentMessage[] = [{ role: "user", content: "aaa", timestamp: 1 } as AgentMessage];
+			const host: AdvisorRuntimeHost = {
+				snapshotMessages: () => messages,
+				enqueueAdvice: () => {},
+				onTurnError: (_error, failedMessage) => {
+					messageCountsInHook.push(state.messages.length);
+					failedMessages.push(failedMessage);
+				},
+			};
+			const runtime = new AdvisorRuntime(agent, host, 1);
+
+			runtime.onTurnEnd(messages);
+			await runtime.waitForCatchup(1000, 1);
+
+			expect(promptCalls).toBe(2);
+			expect(messageCountsInHook).toEqual([1]);
+			expect(failedMessages).toEqual([failedAssistant]);
+			expect(failedMessages[0]?.usage.credentialId).toBe("42");
+		});
+
+		it("passes undefined failedMessage to onTurnError when the failed turn produced no assistant error message", async () => {
+			const failedMessages: Array<AssistantMessage | undefined> = [];
+			const priorTurn: AssistantMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "prior ok" }],
+				api: "google-gemini-cli",
+				provider: "google-antigravity",
+				model: "gemini-3.8-flash",
+				stopReason: "stop",
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					credentialId: "11",
+				},
+				timestamp: 1,
+			};
+			const state: { messages: AgentMessage[]; error?: string } = { messages: [priorTurn] };
+			let promptCalls = 0;
+			const agent: AdvisorAgent = {
+				prompt: async input => {
+					promptCalls++;
+					state.messages.push({ role: "user", content: input, timestamp: promptCalls });
+					if (promptCalls === 1) {
+						// Append a non-error assistant message from an intermediate step, then reject before an error turn.
+						state.messages.push({
+							...priorTurn,
+							stopReason: "toolUse",
+							usage: { ...priorTurn.usage, credentialId: "22" },
+						});
+						throw new Error("429 QUOTA_EXHAUSTED");
+					}
+					state.messages.push({ ...priorTurn, timestamp: 3 });
+					state.error = undefined;
+				},
+				abort: () => {},
+				reset: () => {
+					state.error = undefined;
+				},
+				rollbackTo: count => {
+					state.messages.length = count;
+					state.error = undefined;
+				},
+				state,
+			};
+			const messages: AgentMessage[] = [{ role: "user", content: "aaa", timestamp: 1 } as AgentMessage];
+			const host: AdvisorRuntimeHost = {
+				snapshotMessages: () => messages,
+				enqueueAdvice: () => {},
+				onTurnError: (_error, failedMessage) => {
+					failedMessages.push(failedMessage);
+				},
+			};
+			const runtime = new AdvisorRuntime(agent, host, 1);
+
+			runtime.onTurnEnd(messages);
+			await runtime.waitForCatchup(1000, 1);
+
+			expect(promptCalls).toBe(2);
+			expect(failedMessages).toEqual([undefined]);
+		});
+
 		it("backs off exponentially with downward jitter across consecutive failed turns", async () => {
 			const recordedDelays: number[] = [];
 			const state: { messages: AgentMessage[]; error?: string } = { messages: [] };

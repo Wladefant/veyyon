@@ -236,6 +236,25 @@ function oauthCredentialIdentity(access: OAuthAccess): string {
 	return access.credentialId !== undefined ? `credential:${access.credentialId}` : `bearer:${access.accessToken}`;
 }
 
+const failedRequestCredentialIds = new WeakMap<object, string>();
+
+/**
+ * Record the credential identity that produced `error` without overwriting an identity already
+ * attached by an inner response or transport.
+ */
+export function attachFailedRequestCredentialId(error: unknown, credentialId: string | undefined): void {
+	if (credentialId === undefined || typeof error !== "object" || error === null) return;
+	if (!failedRequestCredentialIds.has(error)) {
+		failedRequestCredentialIds.set(error, credentialId);
+	}
+}
+
+/** Read the credential identity recorded for a failed request error, if any. */
+export function getFailedRequestCredentialId(error: unknown): string | undefined {
+	if (typeof error !== "object" || error === null) return undefined;
+	return failedRequestCredentialIds.get(error);
+}
+
 /**
  * Runs an auth-protected operation through the central a/b/c retry policy.
  *
@@ -253,7 +272,7 @@ function oauthCredentialIdentity(access: OAuthAccess): string {
  */
 export async function withAuth<T>(
 	key: ApiKey | undefined,
-	attempt: (key: string) => Promise<T>,
+	attempt: (key: string, credentialId?: string) => Promise<T>,
 	opts?: { isAuthError?: (error: unknown) => boolean; signal?: AbortSignal; missingKeyMessage?: string },
 ): Promise<T> {
 	const isAuthError = opts?.isAuthError ?? isAuthRetryableError;
@@ -263,12 +282,22 @@ export async function withAuth<T>(
 
 	if (!isApiKeyResolver(key)) {
 		if (key === undefined) throw missingKey();
-		return attempt(key);
+		return attempt(key, undefined);
 	}
 
 	const resolver = key;
+	let selectedCredentialId: string | undefined;
+	const onCredentialSelected = (id: string): void => {
+		selectedCredentialId = id;
+	};
 	const initialKey =
-		(await resolver({ lastChance: false, error: undefined, signal, previousKey: undefined })) || undefined;
+		(await resolver({
+			lastChance: false,
+			error: undefined,
+			signal,
+			previousKey: undefined,
+			onCredentialSelected,
+		})) || undefined;
 	throwIfAuthRetryAborted(signal);
 	if (initialKey === undefined) throw missingKey();
 
@@ -277,15 +306,18 @@ export async function withAuth<T>(
 	let nextKey: string | undefined = initialKey;
 	let lastError: unknown;
 	while (nextKey !== undefined) {
+		const attemptCredentialId = selectedCredentialId;
 		try {
-			return await attempt(nextKey);
+			return await attempt(nextKey, attemptCredentialId);
 		} catch (error) {
+			attachFailedRequestCredentialId(error, attemptCredentialId);
 			if (!isAuthError(error)) throw error;
 			lastError = error;
 		}
 		state ??= createAuthRetryKeyState(initialKey);
 		// An aborted signal makes `resolveNextAuthRetryKey` return `undefined` without resolving.
-		nextKey = await resolveNextAuthRetryKey(state, resolver, lastError, signal);
+		selectedCredentialId = undefined;
+		nextKey = await resolveNextAuthRetryKey(state, resolver, lastError, signal, onCredentialSelected);
 		throwIfAuthRetryAborted(signal);
 	}
 	throw lastError;

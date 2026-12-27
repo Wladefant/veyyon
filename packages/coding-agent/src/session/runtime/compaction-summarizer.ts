@@ -24,6 +24,7 @@ import {
 } from "@veyyon/agent-core/compaction";
 import { modelServesPrefixCacheHits } from "@veyyon/agent-core/compaction/cache-aligned-context";
 import type { CodexCompactionContext, Message, Model, ProviderSessionState, ServiceTier } from "@veyyon/ai";
+import { getFailedRequestCredentialId } from "@veyyon/ai/auth-retry";
 import * as AIError from "@veyyon/ai/error";
 import { calculateRetryBackoffDelayMs, resolveRetryPolicy } from "@veyyon/kernel/session/retry-policy";
 import { readColdMessage } from "@veyyon/kernel/session/session-cold-payloads";
@@ -34,7 +35,7 @@ import { formatModelString } from "../../config/model-resolver";
 import type { Settings } from "../../config/settings";
 import type { ExtensionRunner } from "../../extensibility/extensions";
 import { compactionModelCandidates, configuredCompactionEfforts } from "../agent-session-model-targets";
-import { parkUsageLimitedCredential } from "./provider-usage";
+import { parkUsageLimitedCredential, parseFailedRequestCredentialId } from "./provider-usage";
 import type { SessionSecrets } from "./session-secrets";
 
 /** What {@link CompactionSummarizer} reads from the session's public surface. */
@@ -841,7 +842,14 @@ export class CompactionSummarizer {
 							this.#session.modelRegistry.authStorage,
 							candidate,
 							this.#session.sessionId,
-							{ errorMessage: message, retryAfterMs, modelNotInPlan },
+							{
+								errorMessage: message,
+								retryAfterMs,
+								modelNotInPlan,
+								// Keep an explicit nonmatching target when identity is absent or invalid so
+								// `AuthStorage` never falls back to current sticky session routing.
+								credentialId: parseFailedRequestCredentialId(getFailedRequestCredentialId(error)),
+							},
 						)
 					: undefined;
 				// No account serves the model on its plan, and no wait changes that.
