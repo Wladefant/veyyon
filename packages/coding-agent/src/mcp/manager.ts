@@ -6,6 +6,7 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import * as url from "node:url";
 import type { TSchema } from "@veyyon/ai";
 import { type AuthStorage, REMOTE_REFRESH_SENTINEL } from "@veyyon/ai/auth-storage";
@@ -286,6 +287,12 @@ export interface MCPDiscoverOptions {
 	onStatus?: (event: McpConnectionStatusEvent) => void;
 }
 
+/** Startup readiness snapshot for one server tracked by {@link MCPManager}. */
+export type MCPServerStartupReadiness =
+	| { status: "ready" }
+	| { status: "pending" }
+	| { status: "failed"; error: string };
+
 /**
  * MCP Server Manager.
  *
@@ -508,8 +515,12 @@ export class MCPManager {
 	#tools: CustomTool<TSchema, MCPToolDetails>[] = [];
 	#pendingConnections = new Map<string, Promise<MCPServerConnection>>();
 	#pendingToolLoads = new Map<string, Promise<ToolLoadResult>>();
+	/** Abort controllers for in-flight initial connects, tool loads, and reconnect attempts. */
+	#pendingConnectControllers = new Map<string, AbortController>();
 	/** An initial tools/list superseded by a newer notification must never publish or enter the startup snapshot. */
 	#supersededInitialToolLoads = new WeakSet<Promise<ToolLoadResult>>();
+	/** Connections whose initial or recovered tool list completed and published to `#tools`. */
+	#readyConnections = new WeakSet<MCPServerConnection>();
 	#sources = new Map<string, SourceMeta>();
 	// Last connection failure per server, retained so `/mcp list` can show *why*
 	// a server is not connected instead of a bare "not connected". Cleared when
@@ -519,6 +530,8 @@ export class MCPManager {
 	#eventSubscriptionFailures = new Map<string, string>();
 
 	#authStorage: AuthStorage | null = null;
+	/** Run-only `--mcp-config` servers retained across in-session reloads without persisting to profile config. */
+	#runtimeConfig: RuntimeMCPConfig | undefined;
 	#onNotification?: (serverName: string, method: string, params: unknown) => void;
 	#onToolsChanged?: (tools: CustomTool<TSchema, MCPToolDetails>[]) => void;
 	#onResourcesChanged?: (serverName: string, uri: string) => void;
@@ -1543,11 +1556,39 @@ export class MCPManager {
 		this.#authStorage = authStorage;
 	}
 
+	/** True when `name` is owned by the run-only `--mcp-config` file for this manager. */
+	isRuntimeServer(name: string): boolean {
+		return (
+			(this.#runtimeConfig !== undefined && Object.hasOwn(this.#runtimeConfig.configs, name)) ||
+			this.getSource(name)?.provider === "runtime"
+		);
+	}
+
+	/** Return the retained run-only server entry for `name`, if configured via `--mcp-config`. */
+	getRuntimeServer(name: string): { config: MCPServerConfig; source: SourceMeta } | undefined {
+		if (!this.#runtimeConfig || !Object.hasOwn(this.#runtimeConfig.configs, name)) return undefined;
+		return {
+			config: this.#runtimeConfig.configs[name],
+			source: {
+				provider: "runtime",
+				providerName: "Run-only MCP configuration",
+				path: this.#runtimeConfig.path,
+				level: "user",
+			},
+		};
+	}
+
 	/**
-	 * Discover and connect to every MCP server the capability system reports.
-	 * Returns tools and any connection errors.
+	 * Load and merge profile + run-only MCP configs without connecting or mutating live servers.
+	 * Shared by `discoverAndConnect` and `validateDiscovery` so reload validates before teardown.
 	 */
-	async discoverAndConnect(options?: MCPDiscoverOptions): Promise<MCPLoadResult> {
+	async #resolveDiscoveryConfigs(options?: MCPDiscoverOptions): Promise<{
+		configs: Record<string, MCPServerConfig>;
+		sources: Record<string, SourceMeta>;
+		exaApiKeys: string[];
+		warnings: string[];
+	}> {
+		const hasExplicitRuntime = options !== undefined && "runtimeConfig" in options;
 		let loadedConfigs: LoadMCPConfigsResult;
 		try {
 			loadedConfigs = await loadAllMCPConfigs(this.cwd, {
@@ -1560,12 +1601,45 @@ export class MCPManager {
 			options?.onStatus?.({ type: "failed", serverName: MCP_CONFIG_STATUS_LABEL, error: message });
 			throw error;
 		}
-		const { exaApiKeys, warnings } = loadedConfigs;
-		const { configs, sources } = mergeRuntimeMCPConfig(
-			loadedConfigs.configs,
-			loadedConfigs.sources,
-			options?.runtimeConfig,
-		);
+		const effectiveRuntime = hasExplicitRuntime ? options.runtimeConfig : this.#runtimeConfig;
+		// On reload (reusing the retained run-only config without an explicit startup override),
+		// respect `disabledServers` so `/mcp disable <name>` survives `/mcp reload`.
+		const disabledServers = loadedConfigs.disabledServers;
+		const runtimeForMerge =
+			effectiveRuntime && !hasExplicitRuntime && disabledServers && disabledServers.size > 0
+				? {
+						path: effectiveRuntime.path,
+						configs: Object.fromEntries(
+							Object.entries(effectiveRuntime.configs).filter(([name]) => !disabledServers.has(name)),
+						),
+					}
+				: effectiveRuntime;
+		const { configs, sources } = mergeRuntimeMCPConfig(loadedConfigs.configs, loadedConfigs.sources, runtimeForMerge);
+		return {
+			configs,
+			sources,
+			exaApiKeys: loadedConfigs.exaApiKeys,
+			warnings: loadedConfigs.warnings,
+		};
+	}
+
+	/**
+	 * Validate MCP discovery and run-only name collisions before a destructive reload disconnects
+	 * currently healthy servers.
+	 */
+	async validateDiscovery(options?: MCPDiscoverOptions): Promise<void> {
+		await this.#resolveDiscoveryConfigs(options);
+	}
+
+	/**
+	 * Discover and connect to every MCP server the capability system reports.
+	 * Returns tools and any connection errors.
+	 */
+	async discoverAndConnect(options?: MCPDiscoverOptions): Promise<MCPLoadResult> {
+		const { configs, sources, exaApiKeys, warnings } = await this.#resolveDiscoveryConfigs(options);
+		if (options && "runtimeConfig" in options) {
+			this.#runtimeConfig = options.runtimeConfig;
+		}
 		const result = await this.connectServers(configs, sources, options?.onStatus);
 		result.exaApiKeys = exaApiKeys;
 		// AFTER `connectServers`, not before: its `connecting` event resets the
@@ -1672,9 +1746,11 @@ export class MCPManager {
 			// Bulk disconnect invalidates every pending initial handshake, even
 			// while another connected server's close is still being awaited.
 			const initialConnectionEpoch = this.#epoch;
+			const connectAbort = new AbortController();
+			this.#pendingConnectControllers.set(name, connectAbort);
 
 			// Resolve auth config before connecting, but do so per-server in parallel.
-			const connectionPromise = this.#openConnection(name, config).then(
+			const connectionPromise = this.#openConnection(name, config, connectAbort.signal).then(
 				connection => {
 					// Initial handshake completion is NOT permission to re-enroll
 					// after an explicit disconnect revoked this exact pending
@@ -1715,7 +1791,7 @@ export class MCPManager {
 			this.#pendingConnections.set(name, connectionPromise);
 
 			const toolsPromise = connectionPromise.then(async connection => {
-				const serverTools = await listTools(connection);
+				const serverTools = await listTools(connection, { signal: connectAbort.signal });
 				return { connection, serverTools };
 			});
 			this.#pendingToolLoads.set(name, toolsPromise);
@@ -1725,6 +1801,9 @@ export class MCPManager {
 
 			void toolsPromise
 				.then(async ({ connection, serverTools }) => {
+					if (this.#pendingConnectControllers.get(name) === connectAbort) {
+						this.#pendingConnectControllers.delete(name);
+					}
 					if (this.#pendingToolLoads.get(name) !== toolsPromise) return;
 					this.#pendingToolLoads.delete(name);
 					// A newer refresh owns the tool catalog, but the original
@@ -1737,13 +1816,22 @@ export class MCPManager {
 						void this.toolCache?.set(name, config, serverTools);
 					}
 
+					this.#readyConnections.add(connection);
 					this.#lastErrors.delete(name);
 					onStatus?.({ type: "connected", serverName: name });
 					await this.#loadServerResourcesAndPrompts(name, connection);
 				})
 				.catch(error => {
+					if (this.#pendingConnectControllers.get(name) === connectAbort) {
+						this.#pendingConnectControllers.delete(name);
+					}
 					if (this.#pendingToolLoads.get(name) !== toolsPromise) return;
 					this.#pendingToolLoads.delete(name);
+					if (this.#pendingReconnections.has(name)) {
+						// Transport closed mid-tools/list and automatic reconnect is already in flight;
+						// `#doReconnect` emits the final connected/failed status once recovery settles.
+						return;
+					}
 					if (this.#supersededInitialToolLoads.has(toolsPromise)) {
 						// The newer refresh owns the final tool list. If the initial
 						// request fails, keep its live handshake status pending until
@@ -1759,6 +1847,7 @@ export class MCPManager {
 										return;
 									}
 									if (connection.tools !== undefined) {
+										this.#readyConnections.add(connection);
 										this.#lastErrors.delete(name);
 										onStatus?.({ type: "connected", serverName: name });
 										await this.#loadServerResourcesAndPrompts(name, connection);
@@ -1866,14 +1955,28 @@ export class MCPManager {
 						this.#retiredToolConnections.has(connection)
 					)
 						continue;
+					this.#readyConnections.add(connection);
 					connectedServers.add(name);
 					const reconnect = () => this.reconnectServer(name);
 					const mcpTools = MCPTool.fromTools(connection, connection.tools ?? serverTools, reconnect);
 					for (let ti = 0; ti < mcpTools.length; ti++) allTools.push(mcpTools[ti]!);
 				} else if (task.tracked.status === "rejected") {
-					const message = errorMessage(task.tracked.reason);
-					errors.set(name, message);
-					reportedErrors.add(name);
+					const live = this.#connections.get(name);
+					if (
+						live &&
+						!this.#activeDisconnects.has(name) &&
+						!this.#retiredToolConnections.has(live) &&
+						this.#readyConnections.has(live)
+					) {
+						connectedServers.add(name);
+						for (const tool of this.#tools) {
+							if (tool.mcpServerName === name) allTools.push(tool);
+						}
+					} else if (!this.#pendingReconnections.has(name)) {
+						const message = errorMessage(task.tracked.reason);
+						errors.set(name, message);
+						reportedErrors.add(name);
+					}
 				} else {
 					const cached = cachedTools.get(name);
 					// A revoked pending load must not be resurrected from cache.
@@ -2053,6 +2156,28 @@ export class MCPManager {
 	}
 
 	/**
+	 * Startup readiness for `name`: distinguishes a transport that only answered `initialize`
+	 * from one whose initial or reconnected tool load has finished publishing to `#tools`.
+	 */
+	getStartupReadiness(name: string): MCPServerStartupReadiness {
+		const connection = this.#connections.get(name);
+		if (!this.#activeDisconnects.has(name) && connection && this.#readyConnections.has(connection)) {
+			return { status: "ready" };
+		}
+		if (
+			this.#pendingConnections.has(name) ||
+			this.#pendingToolLoads.has(name) ||
+			this.#pendingReconnections.has(name)
+		) {
+			return { status: "pending" };
+		}
+		return {
+			status: "failed",
+			error: this.#lastErrors.get(name) ?? `MCP server "${name}" disconnected before startup completed`,
+		};
+	}
+
+	/**
 	 * The last connection failure for a server, if it failed and has not since
 	 * reconnected. Lets `/mcp list` explain a "not connected" server instead of
 	 * leaving the operator to guess — the detail the compact startup banner omits.
@@ -2222,6 +2347,11 @@ export class MCPManager {
 		if (connection) this.#retiredToolConnections.add(connection);
 		this.#pendingConnections.delete(name);
 		this.#pendingToolLoads.delete(name);
+		const pendingController = this.#pendingConnectControllers.get(name);
+		if (pendingController) {
+			this.#pendingConnectControllers.delete(name);
+			pendingController.abort();
+		}
 		await this.#stopServerEvents(name);
 		this.#pendingReconnections.delete(name);
 		this.#sources.delete(name);
@@ -2282,6 +2412,13 @@ export class MCPManager {
 			// The epoch invalidates in-flight work that began before shutdown.
 			// The bulk admission gate stays set until all per-name cleanup finishes.
 			this.#epoch++;
+			this.#pendingConnections.clear();
+			this.#pendingToolLoads.clear();
+			const pendingControllers = Array.from(this.#pendingConnectControllers.values());
+			this.#pendingConnectControllers.clear();
+			for (const controller of pendingControllers) {
+				controller.abort();
+			}
 			await this.stopEvents();
 			// Detach callbacks before shutdown to avoid transport-close reconnects.
 			for (const conn of this.#connections.values()) {
@@ -2511,71 +2648,91 @@ export class MCPManager {
 		}
 		this.#pendingConnections.delete(name);
 		this.#pendingToolLoads.delete(name);
+		const reconnectAbort = new AbortController();
+		this.#pendingConnectControllers.set(name, reconnectAbort);
 
 		// Retry with backoff — the server may still be starting up.
 		const delays = [500, 1000, 2000, 4000];
-		for (let attempt = 0; attempt <= delays.length; attempt++) {
-			if (this.#epoch !== reconnectEpoch) {
-				logger.debug("MCP reconnect aborted before attempt after configuration changed", {
-					path: `mcp:${name}`,
-					storedEpoch: reconnectEpoch,
-					currentEpoch: this.#epoch,
-				});
-				return null;
-			}
-			try {
-				const connection = await this.#connectAndWireServer(name, config, source, reconnectEpoch);
-				logger.debug("MCP reconnected", { path: `mcp:${name}`, tools: connection.tools?.length ?? 0 });
-				this.#emitConnectionStatus({ type: "connected", serverName: name });
-				return connection;
-			} catch (error) {
-				if (this.#epoch !== reconnectEpoch) {
-					logger.debug("MCP reconnect aborted after configuration changed", {
+		try {
+			for (let attempt = 0; attempt <= delays.length; attempt++) {
+				if (this.#epoch !== reconnectEpoch || reconnectAbort.signal.aborted) {
+					logger.debug("MCP reconnect aborted before attempt after configuration changed", {
 						path: `mcp:${name}`,
 						storedEpoch: reconnectEpoch,
 						currentEpoch: this.#epoch,
 					});
 					return null;
 				}
+				try {
+					const connection = await this.#connectAndWireServer(
+						name,
+						config,
+						source,
+						reconnectEpoch,
+						reconnectAbort.signal,
+					);
+					this.#readyConnections.add(connection);
+					logger.debug("MCP reconnected", { path: `mcp:${name}`, tools: connection.tools?.length ?? 0 });
+					this.#emitConnectionStatus({ type: "connected", serverName: name });
+					return connection;
+				} catch (error) {
+					if (this.#epoch !== reconnectEpoch || reconnectAbort.signal.aborted) {
+						logger.debug("MCP reconnect aborted after configuration changed", {
+							path: `mcp:${name}`,
+							storedEpoch: reconnectEpoch,
+							currentEpoch: this.#epoch,
+						});
+						return null;
+					}
 
-				const msg = errorMessage(error);
-				if (attempt < delays.length) {
-					logger.debug("MCP reconnect attempt failed, retrying", {
-						path: `mcp:${name}`,
-						attempt: attempt + 1,
-						error: msg,
-					});
-					await Bun.sleep(delays[attempt]);
-				} else {
-					logger.error("MCP reconnect failed after retries", { path: `mcp:${name}`, error: msg });
-					this.#lastErrors.set(name, msg);
-					this.#emitConnectionStatus({
-						type: "failed",
-						serverName: name,
-						error: msg,
-						foreign: this.#isForeignServer(name),
-					});
-					// Don't remove stale tools — keep them in the registry so they
-					// remain selected. Calls will fail with MCP errors, which
-					// triggers the tool-level reconnect, or the user can run
-					// /mcp reconnect <name> manually.
-					reportFault({
-						source: "mcp",
-						text:
-							`MCP server "${name}" closed its connection and could not be reconnected after ${delays.length + 1} attempts: ` +
-							`${msg} Its tools stay listed and fail until it is back. Fix: run /mcp reconnect ${name} once the server starts again.`,
-						context: { server: name, attempts: delays.length + 1, error: msg },
-					});
+					const msg = errorMessage(error);
+					if (attempt < delays.length) {
+						logger.debug("MCP reconnect attempt failed, retrying", {
+							path: `mcp:${name}`,
+							attempt: attempt + 1,
+							error: msg,
+						});
+						try {
+							await delay(delays[attempt], undefined, { signal: reconnectAbort.signal });
+						} catch {
+							return null;
+						}
+					} else {
+						logger.error("MCP reconnect failed after retries", { path: `mcp:${name}`, error: msg });
+						this.#lastErrors.set(name, msg);
+						this.#emitConnectionStatus({
+							type: "failed",
+							serverName: name,
+							error: msg,
+							foreign: this.#isForeignServer(name),
+						});
+						// Don't remove stale tools — keep them in the registry so they
+						// remain selected. Calls will fail with MCP errors, which
+						// triggers the tool-level reconnect, or the user can run
+						// /mcp reconnect <name> manually.
+						reportFault({
+							source: "mcp",
+							text:
+								`MCP server "${name}" closed its connection and could not be reconnected after ${delays.length + 1} attempts: ` +
+								`${msg} Its tools stay listed and fail until it is back. Fix: run /mcp reconnect ${name} once the server starts again.`,
+							context: { server: name, attempts: delays.length + 1, error: msg },
+						});
+					}
 				}
 			}
+			return null;
+		} finally {
+			if (this.#pendingConnectControllers.get(name) === reconnectAbort) {
+				this.#pendingConnectControllers.delete(name);
+			}
 		}
-		return null;
 	}
 
 	/** Resolve a server's credentials and open its connection, routing its notifications and requests here. */
-	async #openConnection(name: string, config: MCPServerConfig): Promise<MCPServerConnection> {
+	async #openConnection(name: string, config: MCPServerConfig, signal?: AbortSignal): Promise<MCPServerConnection> {
 		const resolvedConfig = await this.#resolveAuthConfig(config);
 		return connectToServer(name, resolvedConfig, {
+			signal,
 			onNotification: (method, params) => {
 				this.#handleServerNotification(name, method, params);
 			},
@@ -2620,8 +2777,9 @@ export class MCPManager {
 		config: MCPServerConfig,
 		source: SourceMeta | undefined,
 		reconnectEpoch: number,
+		signal?: AbortSignal,
 	): Promise<MCPServerConnection> {
-		const connection = await this.#openConnection(name, config);
+		const connection = await this.#openConnection(name, config, signal);
 
 		connection.config = config;
 		if (source) connection._source = source;
@@ -2639,7 +2797,7 @@ export class MCPManager {
 
 		this.#wireTransport(name, config, connection);
 		try {
-			const serverTools = await listTools(connection);
+			const serverTools = await listTools(connection, { signal });
 			const reconnect = () => this.reconnectServer(name);
 			const customTools = MCPTool.fromTools(connection, serverTools, reconnect);
 			void this.toolCache?.set(name, config, serverTools);

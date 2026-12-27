@@ -544,6 +544,8 @@ export class AcpAgent implements Agent {
 	#sessions = new Map<string, ManagedSessionRecord>();
 	/** Sessions this connection moved to the background, by ACP session id, until reclaimed or ended. */
 	#backgrounded = new Map<string, BackgroundRecord>();
+	/** Serializes per-session MCP tool refresh and commit transitions across concurrent load/resume calls. */
+	#mcpCommitTail = new WeakMap<ManagedSessionRecord, Promise<void>>();
 	#disposePromise: Promise<void> | undefined;
 	#cleanupRegistered = false;
 	#clientCapabilities: ClientCapabilities | undefined;
@@ -1195,6 +1197,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async #forkManagedSession(params: ForkSessionRequest): Promise<ManagedSessionRecord> {
+		this.#throwIfConnectionAborted();
 		const mcpServers = params.mcpServers ?? [];
 		this.#resolveMcpServerConfigs(mcpServers);
 		const sourcePath = await this.#resolveForkSourceSessionPath(params.sessionId);
@@ -1233,7 +1236,7 @@ export class AcpAgent implements Agent {
 			await disposeStandaloneSession(session);
 			throw error;
 		}
-		return await this.#registerPreparedSession(session, mcpServers);
+		return await this.#registerPreparedSession(session, mcpServers, { dropSessionFileOnFailure: forkedPath });
 	}
 
 	#throwIfConnectionAborted(): void {
@@ -1270,12 +1273,13 @@ export class AcpAgent implements Agent {
 	async #registerPreparedSession(
 		session: AgentSession,
 		mcpServers: McpServer[],
-		options?: { ensureOnDisk?: boolean },
+		options?: { ensureOnDisk?: boolean; dropSessionFileOnFailure?: string },
 	): Promise<ManagedSessionRecord> {
 		const record = createManagedSessionRecord(session);
 		session.setClientBridge(createAcpClientBridge(this.#connection, session.sessionId, this.#clientCapabilities));
 		// `record.lifetimeUnsubscribe` is installed in `#scheduleBootstrapUpdates`
 		// so it shares the bootstrap race guard — see that comment for why.
+		let createdSessionFile = options?.dropSessionFileOnFailure;
 		try {
 			this.#throwIfConnectionAborted();
 			// Validate, connect, and activate MCP servers before materializing a new
@@ -1286,6 +1290,7 @@ export class AcpAgent implements Agent {
 			this.#throwIfConnectionAborted();
 			if (options?.ensureOnDisk) {
 				await session.sessionManager.ensureOnDisk();
+				createdSessionFile = session.sessionManager.getSessionFile();
 				this.#throwIfConnectionAborted();
 			}
 			await this.#configureExtensions(record);
@@ -1293,6 +1298,14 @@ export class AcpAgent implements Agent {
 			this.#sessions.set(session.sessionId, record);
 			return record;
 		} catch (error) {
+			if (createdSessionFile) {
+				await session.sessionManager.dropSession(createdSessionFile).catch(dropError => {
+					logger.warn("Failed to remove unacknowledged ACP session file", {
+						sessionFile: createdSessionFile,
+						error: dropError,
+					});
+				});
+			}
 			await disposeSessionRecord(record);
 			throw error;
 		}
@@ -2278,17 +2291,25 @@ export class AcpAgent implements Agent {
 		name: string,
 		config: MCPServerConfig,
 		statusPromise: Promise<McpConnectionStatusEvent>,
+		cancelSignal: AbortSignal,
 	): Promise<McpConnectionStatusEvent> {
-		const signal = this.#connection.signal;
-		if (signal.aborted) {
+		const connectionSignal = this.#connection.signal;
+		if (connectionSignal.aborted) {
 			throw new Error(`ACP connection closed while connecting MCP server "${name}"`);
+		}
+		if (cancelSignal.aborted) {
+			throw new Error(`MCP server "${name}" startup aborted`);
 		}
 		const timeoutMs = resolveMCPTimeoutMs(config.timeout);
 		const gate = Promise.withResolvers<McpConnectionStatusEvent>();
-		const onAbort = (): void => {
+		const onConnectionAbort = (): void => {
 			gate.reject(new Error(`ACP connection closed while connecting MCP server "${name}"`));
 		};
-		signal.addEventListener("abort", onAbort, { once: true });
+		const onCancel = (): void => {
+			gate.reject(new Error(`MCP server "${name}" startup aborted`));
+		};
+		connectionSignal.addEventListener("abort", onConnectionAbort, { once: true });
+		cancelSignal.addEventListener("abort", onCancel, { once: true });
 		let timer: NodeJS.Timeout | undefined;
 		if (isMCPTimeoutEnabled(timeoutMs)) {
 			timer = setTimeout(() => {
@@ -2299,7 +2320,8 @@ export class AcpAgent implements Agent {
 			return await Promise.race([statusPromise, gate.promise]);
 		} finally {
 			if (timer !== undefined) clearTimeout(timer);
-			signal.removeEventListener("abort", onAbort);
+			connectionSignal.removeEventListener("abort", onConnectionAbort);
+			cancelSignal.removeEventListener("abort", onCancel);
 		}
 	}
 
@@ -2328,6 +2350,22 @@ export class AcpAgent implements Agent {
 		}
 	}
 
+	async #withMcpCommitLock<T>(record: ManagedSessionRecord, run: () => Promise<T>): Promise<T> {
+		const previous = this.#mcpCommitTail.get(record) ?? Promise.resolve();
+		const gate = Promise.withResolvers<void>();
+		const tail = previous.then(() => gate.promise);
+		this.#mcpCommitTail.set(record, tail);
+		await previous;
+		try {
+			return await run();
+		} finally {
+			gate.resolve();
+			if (this.#mcpCommitTail.get(record) === tail) {
+				this.#mcpCommitTail.delete(record);
+			}
+		}
+	}
+
 	async #configureMcpServers(
 		record: ManagedSessionRecord,
 		servers: McpServer[],
@@ -2335,18 +2373,34 @@ export class AcpAgent implements Agent {
 	): Promise<boolean> {
 		const merged = this.#resolveMcpServerConfigs(servers);
 		if (Object.keys(merged.configs).length === 0) {
-			if (commitHooks && !commitHooks.canCommit()) {
+			const outcome = await this.#withMcpCommitLock(record, async () => {
+				if (commitHooks && !commitHooks.canCommit()) {
+					return { committed: false as const, previousManager: undefined };
+				}
+				const previousManager = record.mcpManager;
+				await record.session.refreshMCPTools([], { activateAll: true });
+				if (commitHooks && !commitHooks.onCommit()) {
+					if (previousManager && !record.session.isDisposed) {
+						await record.session
+							.refreshMCPTools(previousManager.getTools(), { activateAll: true })
+							.catch(restoreError => {
+								logger.warn("Failed to restore ACP MCP tools after aborted commit", {
+									sessionId: record.session.sessionId,
+									error: restoreError,
+								});
+							});
+					}
+					return { committed: false as const, previousManager: undefined };
+				}
+				record.mcpManager = undefined;
+				return { committed: true as const, previousManager };
+			});
+			if (!outcome.committed) {
 				return false;
 			}
-			const previousManager = record.mcpManager;
-			await record.session.refreshMCPTools([], { activateAll: true });
-			if (commitHooks && !commitHooks.onCommit()) {
-				return false;
-			}
-			record.mcpManager = undefined;
-			if (previousManager) {
+			if (outcome.previousManager) {
 				try {
-					await previousManager.disconnectAll();
+					await outcome.previousManager.disconnectAll();
 				} catch (error) {
 					logger.warn("Failed to disconnect replaced ACP MCP servers", { error });
 				}
@@ -2359,15 +2413,22 @@ export class AcpAgent implements Agent {
 			manager.setAuthStorage(authStorage);
 		}
 		let adopted = false;
-		try {
-			const startupStatuses = new Map<
-				string,
-				{ promise: Promise<McpConnectionStatusEvent>; resolve: (event: McpConnectionStatusEvent) => void }
-			>();
-			for (const name of Object.keys(merged.configs)) {
-				const status = Promise.withResolvers<McpConnectionStatusEvent>();
-				startupStatuses.set(name, { promise: status.promise, resolve: status.resolve });
+		const startupStatuses = new Map<
+			string,
+			{ promise: Promise<McpConnectionStatusEvent>; resolve: (event: McpConnectionStatusEvent) => void }
+		>();
+		for (const name of Object.keys(merged.configs)) {
+			const status = Promise.withResolvers<McpConnectionStatusEvent>();
+			startupStatuses.set(name, { promise: status.promise, resolve: status.resolve });
+		}
+		const resolveStatusEvent = (event: McpConnectionStatusEvent): void => {
+			if (event.type === "connected" || event.type === "failed") {
+				startupStatuses.get(event.serverName)?.resolve(event);
 			}
+		};
+		const unsubscribeStatus = manager.addConnectionStatusListener(resolveStatusEvent);
+		const startupAbort = new AbortController();
+		try {
 			const startupTimeoutMs = resolveMcpStartupWaitMs(
 				merged.configs,
 				record.session.settings.get("mcp.startupTimeoutMs"),
@@ -2376,11 +2437,7 @@ export class AcpAgent implements Agent {
 				manager,
 				merged.configs,
 				merged.sources,
-				event => {
-					if (event.type === "connected" || event.type === "failed") {
-						startupStatuses.get(event.serverName)?.resolve(event);
-					}
-				},
+				resolveStatusEvent,
 				startupTimeoutMs,
 			);
 			if (result.errors.size > 0) {
@@ -2391,41 +2448,72 @@ export class AcpAgent implements Agent {
 				);
 			}
 			const connectedServers = new Set(result.connectedServers);
+			const pendingServers = Array.from(startupStatuses.entries()).filter(([name]) => !connectedServers.has(name));
+			for (const [name, status] of pendingServers) {
+				const readiness = manager.getStartupReadiness(name);
+				if (readiness.status === "ready") {
+					status.resolve({ type: "connected", serverName: name });
+				} else if (readiness.status === "failed") {
+					status.resolve({ type: "failed", serverName: name, error: readiness.error });
+				}
+			}
 			await Promise.all(
-				Array.from(startupStatuses.entries())
-					.filter(([name]) => !connectedServers.has(name))
-					.map(async ([name, status]) => {
-						const event = await this.#awaitMcpStartupStatus(name, merged.configs[name], status.promise);
-						if (event.type === "failed") {
-							throw new Error(`${name}: ${event.error}`);
-						}
-					}),
+				pendingServers.map(async ([name, status]) => {
+					const event = await this.#awaitMcpStartupStatus(
+						name,
+						merged.configs[name],
+						status.promise,
+						startupAbort.signal,
+					);
+					if (event.type === "failed") {
+						throw new Error(`${name}: ${event.error}`);
+					}
+				}),
 			);
-			if (commitHooks && !commitHooks.canCommit()) {
+			const outcome = await this.#withMcpCommitLock(record, async () => {
+				if (commitHooks && !commitHooks.canCommit()) {
+					return { committed: false as const, previousManager: undefined };
+				}
+				const previousManager = record.mcpManager;
+				await record.session.refreshMCPTools(manager.getTools(), { activateAll: true });
+				if (commitHooks && !commitHooks.onCommit()) {
+					if (!record.session.isDisposed) {
+						await record.session
+							.refreshMCPTools(previousManager ? previousManager.getTools() : [], { activateAll: true })
+							.catch(restoreError => {
+								logger.warn("Failed to restore ACP MCP tools after aborted commit", {
+									sessionId: record.session.sessionId,
+									error: restoreError,
+								});
+							});
+					}
+					return { committed: false as const, previousManager: undefined };
+				}
+				record.mcpManager = manager;
+				adopted = true;
+				return { committed: true as const, previousManager };
+			});
+			if (!outcome.committed) {
 				await manager.disconnectAll();
 				return false;
 			}
-			const previousManager = record.mcpManager;
-			await record.session.refreshMCPTools(manager.getTools(), { activateAll: true });
-			if (commitHooks && !commitHooks.onCommit()) {
-				await manager.disconnectAll();
-				return false;
-			}
-			record.mcpManager = manager;
-			adopted = true;
-			if (previousManager) {
+			if (outcome.previousManager) {
 				try {
-					await previousManager.disconnectAll();
+					await outcome.previousManager.disconnectAll();
 				} catch (error) {
 					logger.warn("Failed to disconnect replaced ACP MCP servers", { error });
 				}
 			}
 			return true;
 		} catch (error) {
+			startupAbort.abort();
 			if (!adopted) {
 				await manager.disconnectAll();
 			}
 			throw error;
+		} finally {
+			startupAbort.abort();
+			unsubscribeStatus();
 		}
 	}
 
