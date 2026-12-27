@@ -18,6 +18,7 @@
 ### Changed
 
 - Extract session directory relocation (`/move` and persistent-cd cwd adoption) out of `command-controller.ts` into `session-move-controller.ts`, and move MCP quick-add OAuth login and subcommand message helpers out of `mcp-command-controller.ts` into `mcp-oauth-login.ts` and `mcp-command-output.ts` so both controllers stay under the 1,000-line ceiling; no user-visible change ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- Extract session startup topic replenishment wiring and subagent lifecycle hooks from `src/sdk.ts` into `src/session/startup-replenishment.ts` with no public export or runtime behavior change ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Defer `cli/profile-alias` loading in `src/cli.ts` until `--alias` is passed, and import `DEFAULT_RELAY_URL`/`DEFAULT_SHARE_URL` from `@veyyon/wire/collab-link` and `UNICODE_SYMBOLS` from `@veyyon/view/symbols` so the CLI boot and launch-card paths stay within their module-reach ceilings ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Register Basic Memory developer instructions as `memories/basic-memory-instructions` in the coding-agent prompt registry and regenerate `src/prompts/ids.generated.ts` ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Render `irc list` roster output and peer-coordination guidance from the registered `tools/irc-list` Markdown template instead of inline TypeScript strings ([Refs #883](https://github.com/Wladefant/veyyon/issues/883)).
