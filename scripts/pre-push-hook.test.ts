@@ -80,6 +80,23 @@ interface HookRun {
 	pkgIndexContent: string | null;
 	/** Contents of external worktree sentinel file right after the hook exits, or null if unused/absent. */
 	externalSentinelContent: string | null;
+	/** Where `node_modules/argot` resolved during the check, when `unscopedWorkspaceMode` is set. */
+	unscopedLinkTarget: string;
+	/** Contents of `node_modules/argot/index.ts` read during the check, when `unscopedWorkspaceMode` is set. */
+	unscopedContent: string;
+	/** Whether `node_modules/unscoped-wip` existed inside the throwaway checkout. */
+	unscopedWipExists: boolean;
+	/** Where `node_modules/chalk` resolved during the check, when `withBunIsolatedStoreDep` is set. */
+	isolatedStoreDepTarget: string;
+	/** Where `node_modules/@acme/extpkg` resolved during the check, when `withCustomScopedWorkspace` is set. */
+	customScopedLinkTarget: string;
+	/** Where `node_modules/@acme/thirdparty` resolved during the check, when `withCustomScopedWorkspace` is set. */
+	customScopedThirdPartyTarget: string;
+	/** Raw target of main checkout `node_modules/argot` before and after running the hook. */
+	mainUnscopedLinkBefore: string;
+	mainUnscopedLinkAfter: string;
+	/** Contents of external unscoped worktree sentinel file after the hook exits, or null if unused/absent. */
+	externalUnscopedSentinelContent: string | null;
 }
 
 /**
@@ -136,6 +153,19 @@ async function runHook(options: {
 	withSharedBin?: boolean;
 	/** Add an uncommitted `packages/wip` directory and `@veyyon/wip` link absent from HEAD. */
 	withUncommittedWipPackage?: boolean;
+	/** How an unscoped declared workspace package (`plugins/argot`, name `"argot"`) is linked in `node_modules/argot`. */
+	unscopedWorkspaceMode?:
+		| "relative"
+		| "external-absolute"
+		| "external-relative"
+		| "plain-dir"
+		| "committed-escaping-symlink";
+	/** Add an uncommitted unscoped workspace package (`plugins/unscoped-wip`) absent from HEAD. */
+	withUncommittedUnscopedWip?: boolean;
+	/** Add a Bun isolated-store third-party link `node_modules/chalk -> .bun/chalk@5/node_modules/chalk`. */
+	withBunIsolatedStoreDep?: boolean;
+	/** Add a declared non-@veyyon scoped workspace (`scopes/extpkg`, name `"@acme/extpkg"`) beside a third-party `@acme/thirdparty`. */
+	withCustomScopedWorkspace?: boolean;
 }): Promise<HookRun> {
 	using dir = TempDir.createSync("veyyon-hooktest-");
 	using externalDir = TempDir.createSync("veyyon-hooktest-ext-");
@@ -201,10 +231,16 @@ async function runHook(options: {
 	const depContentMarker = path.join(tempBase, "dep-content");
 	const doubleDotLinkMarker = path.join(tempBase, "double-dot-link");
 	const wipLinkMarker = path.join(tempBase, "wip-link-exists");
+	const unscopedLinkMarker = path.join(tempBase, "unscoped-link");
+	const unscopedContentMarker = path.join(tempBase, "unscoped-content");
+	const unscopedWipMarker = path.join(tempBase, "unscoped-wip-exists");
+	const isolatedStoreDepMarker = path.join(tempBase, "isolated-store-dep-link");
+	const customScopedLinkMarker = path.join(tempBase, "custom-scoped-link");
+	const customScopedThirdPartyMarker = path.join(tempBase, "custom-scoped-thirdparty-link");
 	if (options.withBun !== false) {
 		await fs.writeFile(
 			path.join(binDir, "bun"),
-			`#!/usr/bin/env bash\nif [ "$1" = "run" ] && [ "$2" = "check:ts" ]; then\n  pwd > ${JSON.stringify(marker)}\n  readlink -f node_modules/@veyyon/pkg > ${JSON.stringify(linkMarker)} 2>/dev/null || true\n  readlink -f node_modules/.bin > ${JSON.stringify(binLinkMarker)} 2>/dev/null || true\n  readlink -f node_modules/dep > ${JSON.stringify(depLinkMarker)} 2>/dev/null || true\n  cat node_modules/dep/index.ts > ${JSON.stringify(depContentMarker)} 2>/dev/null || true\n  readlink -f node_modules/..double-dot > ${JSON.stringify(doubleDotLinkMarker)} 2>/dev/null || true\n  if [ -L node_modules/@veyyon/wip ] || [ -e node_modules/@veyyon/wip ]; then\n    printf 'yes\\n' > ${JSON.stringify(wipLinkMarker)}\n  fi\nfi\nexit ${options.bunExit ?? 0}\n`,
+			`#!/usr/bin/env bash\nif [ "$1" = "run" ] && [ "$2" = "check:ts" ]; then\n  pwd > ${JSON.stringify(marker)}\n  readlink -f node_modules/@veyyon/pkg > ${JSON.stringify(linkMarker)} 2>/dev/null || true\n  readlink -f node_modules/.bin > ${JSON.stringify(binLinkMarker)} 2>/dev/null || true\n  readlink -f node_modules/dep > ${JSON.stringify(depLinkMarker)} 2>/dev/null || true\n  cat node_modules/dep/index.ts > ${JSON.stringify(depContentMarker)} 2>/dev/null || true\n  readlink -f node_modules/..double-dot > ${JSON.stringify(doubleDotLinkMarker)} 2>/dev/null || true\n  readlink -f node_modules/argot > ${JSON.stringify(unscopedLinkMarker)} 2>/dev/null || true\n  cat node_modules/argot/index.ts > ${JSON.stringify(unscopedContentMarker)} 2>/dev/null || true\n  readlink -f node_modules/chalk > ${JSON.stringify(isolatedStoreDepMarker)} 2>/dev/null || true\n  readlink -f node_modules/@acme/extpkg > ${JSON.stringify(customScopedLinkMarker)} 2>/dev/null || true\n  readlink -f node_modules/@acme/thirdparty > ${JSON.stringify(customScopedThirdPartyMarker)} 2>/dev/null || true\n  if [ -L node_modules/@veyyon/wip ] || [ -e node_modules/@veyyon/wip ]; then\n    printf 'yes\\n' > ${JSON.stringify(wipLinkMarker)}\n  fi\n  if [ -L node_modules/unscoped-wip ] || [ -e node_modules/unscoped-wip ]; then\n    printf 'yes\\n' > ${JSON.stringify(unscopedWipMarker)}\n  fi\nfi\nexit ${options.bunExit ?? 0}\n`,
 		);
 		await fs.chmod(path.join(binDir, "bun"), 0o755);
 	}
@@ -309,10 +345,74 @@ async function runHook(options: {
 		await fs.mkdir(path.join(root, "node_modules", "..double-dot"), { recursive: true });
 		await fs.writeFile(doubleDotSentinelPath, "double-dot-intact\n");
 	}
+	const unscopedLinkPath = path.join(root, "node_modules", "argot");
+	const externalArgotDir = path.join(externalRoot, "plugins", "argot");
+	const externalArgotSentinelPath = path.join(externalArgotDir, "index.ts");
+	const gitAddPaths: string[] = [];
+	if (options.unscopedWorkspaceMode || options.withCustomScopedWorkspace) {
+		const workspacePatterns = ["packages/*"];
+		if (options.unscopedWorkspaceMode) workspacePatterns.push("plugins/*");
+		if (options.withCustomScopedWorkspace) workspacePatterns.push("scopes/*");
+		await fs.writeFile(
+			path.join(root, "package.json"),
+			`${JSON.stringify({ name: "root", workspaces: { packages: workspacePatterns } }, null, 2)}\n`,
+		);
+		gitAddPaths.push("package.json");
+	}
+	if (options.unscopedWorkspaceMode) {
+		const mode = options.unscopedWorkspaceMode;
+		if (mode === "committed-escaping-symlink") {
+			await fs.mkdir(externalArgotDir, { recursive: true });
+			await fs.writeFile(path.join(externalArgotDir, "package.json"), '{\n  "name": "argot"\n}\n');
+			await fs.writeFile(externalArgotSentinelPath, "export const externalArgot = 2;\n");
+			await fs.mkdir(path.join(root, "plugins"), { recursive: true });
+			await fs.symlink(externalArgotDir, path.join(root, "plugins", "argot"));
+			await fs.symlink("../plugins/argot", unscopedLinkPath);
+			gitAddPaths.push("plugins/argot");
+		} else {
+			await fs.mkdir(path.join(root, "plugins", "argot"), { recursive: true });
+			await fs.writeFile(path.join(root, "plugins", "argot", "package.json"), '{\n  "name": "argot"\n}\n');
+			await fs.writeFile(path.join(root, "plugins", "argot", "index.ts"), "export const argotCommitted = 1;\n");
+			gitAddPaths.push("plugins/argot/package.json", "plugins/argot/index.ts");
+			if (mode === "relative") {
+				await fs.symlink("../plugins/argot", unscopedLinkPath);
+			} else if (mode === "external-absolute") {
+				await fs.mkdir(externalArgotDir, { recursive: true });
+				await fs.writeFile(externalArgotSentinelPath, "export const externalArgot = 2;\n");
+				await fs.symlink(externalArgotDir, unscopedLinkPath);
+			} else if (mode === "external-relative") {
+				await fs.mkdir(externalArgotDir, { recursive: true });
+				await fs.writeFile(externalArgotSentinelPath, "export const externalArgot = 2;\n");
+				const relEscape = path.relative(path.join(root, "node_modules"), externalArgotDir);
+				await fs.symlink(relEscape, unscopedLinkPath);
+			} else {
+				await fs.mkdir(unscopedLinkPath, { recursive: true });
+				await fs.writeFile(path.join(unscopedLinkPath, "index.ts"), "export const deepCopiedArgot = 3;\n");
+			}
+		}
+	}
+	if (options.withBunIsolatedStoreDep) {
+		const storePkgDir = path.join(root, "node_modules", ".bun", "chalk@5", "node_modules", "chalk");
+		await fs.mkdir(storePkgDir, { recursive: true });
+		await fs.writeFile(path.join(storePkgDir, "index.js"), "export const chalk = true;\n");
+		await fs.symlink(".bun/chalk@5/node_modules/chalk", path.join(root, "node_modules", "chalk"));
+	}
+	if (options.withCustomScopedWorkspace) {
+		await fs.mkdir(path.join(root, "scopes", "extpkg"), { recursive: true });
+		await fs.writeFile(path.join(root, "scopes", "extpkg", "package.json"), '{\n  "name": "@acme/extpkg"\n}\n');
+		await fs.writeFile(path.join(root, "scopes", "extpkg", "index.ts"), "export const extpkg = 1;\n");
+		await fs.mkdir(path.join(root, "node_modules", "@acme", "thirdparty"), { recursive: true });
+		await fs.writeFile(
+			path.join(root, "node_modules", "@acme", "thirdparty", "index.js"),
+			"export const thirdparty = 1;\n",
+		);
+		await fs.symlink("../../scopes/extpkg", path.join(root, "node_modules", "@acme", "extpkg"));
+		gitAddPaths.push("scopes/extpkg/package.json", "scopes/extpkg/index.ts");
+	}
 	if (linkMode === "committed-escaping-symlink") {
-		await execFileAsync("git", ["-C", root, "add", "packages/pkg"]);
+		await execFileAsync("git", ["-C", root, "add", "packages/pkg", ...gitAddPaths]);
 	} else {
-		await execFileAsync("git", ["-C", root, "add", "packages/pkg/index.ts"]);
+		await execFileAsync("git", ["-C", root, "add", "packages/pkg/index.ts", ...gitAddPaths]);
 	}
 	await execFileAsync("git", ["-C", root, "commit", "-qm", "workspace"]);
 	if (options.withUncommittedWipPackage) {
@@ -320,7 +420,17 @@ async function runHook(options: {
 		await fs.writeFile(path.join(root, "packages", "wip", "index.ts"), "export const uncommitted = 4;\n");
 		await fs.symlink("../../packages/wip", path.join(root, "node_modules", "@veyyon", "wip"));
 	}
+	if (options.withUncommittedUnscopedWip) {
+		await fs.mkdir(path.join(root, "plugins", "unscoped-wip"), { recursive: true });
+		await fs.writeFile(
+			path.join(root, "plugins", "unscoped-wip", "package.json"),
+			'{\n  "name": "unscoped-wip"\n}\n',
+		);
+		await fs.writeFile(path.join(root, "plugins", "unscoped-wip", "index.ts"), "export const wip = 5;\n");
+		await fs.symlink("../plugins/unscoped-wip", path.join(root, "node_modules", "unscoped-wip"));
+	}
 	const mainWorkspaceLinkBefore = await fs.readlink(workspaceLinkPath).catch(() => "");
+	const mainUnscopedLinkBefore = await fs.readlink(unscopedLinkPath).catch(() => "");
 	if (options.handbook === "tracked-book") {
 		const book = path.join(root, "docs", "handbook", "book");
 		await Bun.write(path.join(book, "index.html"), "<html><body>generated book</body></html>\n");
@@ -347,8 +457,11 @@ async function runHook(options: {
 	}
 	const head = (await Bun.$`git -C ${root} rev-parse HEAD`.text()).trim();
 	if (options.dirty) {
-		await Bun.write(path.join(root, "seed.txt"), "locally edited, never committed\n");
-		await Bun.write(path.join(root, "untracked.ts"), "export const brokenWorkInProgress = 1;\n");
+		await fs.writeFile(path.join(root, "seed.txt"), "locally edited, never committed\n");
+		await fs.writeFile(path.join(root, "untracked.ts"), "export const brokenWorkInProgress = 1;\n");
+		if (options.unscopedWorkspaceMode === "relative") {
+			await fs.writeFile(path.join(root, "plugins", "argot", "index.ts"), "export const argotDirty = 999;\n");
+		}
 	}
 
 	const proc = Bun.spawn(["/usr/bin/bash", HOOK], {
@@ -378,6 +491,12 @@ async function runHook(options: {
 	const depContent = await readOptionalTrimmed(depContentMarker);
 	const doubleDotLinkTarget = await readOptionalTrimmed(doubleDotLinkMarker);
 	const wipLinkExists = await pathExistsOrThrow(wipLinkMarker);
+	const unscopedLinkTarget = await readOptionalTrimmed(unscopedLinkMarker);
+	const unscopedContent = await readOptionalTrimmed(unscopedContentMarker);
+	const unscopedWipExists = await pathExistsOrThrow(unscopedWipMarker);
+	const isolatedStoreDepTarget = await readOptionalTrimmed(isolatedStoreDepMarker);
+	const customScopedLinkTarget = await readOptionalTrimmed(customScopedLinkMarker);
+	const customScopedThirdPartyTarget = await readOptionalTrimmed(customScopedThirdPartyMarker);
 	const lnMsysLog = path.join(binDir, "ln-msys.log");
 	const lnMsysEnv = (await Bun.file(lnMsysLog).exists()) ? (await Bun.file(lnMsysLog).text()).trim() : "";
 	const removeLog = path.join(binDir, "git-worktree-remove.log");
@@ -389,6 +508,7 @@ async function runHook(options: {
 	const pwnedExists =
 		(await pathExistsOrThrow(path.join(root, "PWNED"))) || (await pathExistsOrThrow(path.join(tempBase, "PWNED")));
 	const mainWorkspaceLinkAfter = await fs.readlink(workspaceLinkPath).catch(() => "");
+	const mainUnscopedLinkAfter = await fs.readlink(unscopedLinkPath).catch(() => "");
 	const worktrees = (await Bun.$`git -C ${root} worktree list`.text())
 		.split("\n")
 		.filter(Boolean)
@@ -397,6 +517,7 @@ async function runHook(options: {
 	// Read before `using dir` disposes `root` on return.
 	const pkgIndexContent = await fs.readFile(path.join(root, "packages", "pkg", "index.ts"), "utf8").catch(() => null);
 	const externalSentinelContent = await fs.readFile(externalSentinelPath, "utf8").catch(() => null);
+	const externalUnscopedSentinelContent = await fs.readFile(externalArgotSentinelPath, "utf8").catch(() => null);
 	const doubleDotSentinelContent = await fs.readFile(doubleDotSentinelPath, "utf8").catch(() => null);
 	// Remove any throwaway worktree left behind by a fail-closed refusal test so `/tmp` stays clean.
 	for (const wt of worktrees) {
@@ -428,6 +549,15 @@ async function runHook(options: {
 		wipLinkExists,
 		pkgIndexContent,
 		externalSentinelContent,
+		unscopedLinkTarget,
+		unscopedContent,
+		unscopedWipExists,
+		isolatedStoreDepTarget,
+		customScopedLinkTarget,
+		customScopedThirdPartyTarget,
+		mainUnscopedLinkBefore,
+		mainUnscopedLinkAfter,
+		externalUnscopedSentinelContent,
 	};
 }
 
@@ -1189,6 +1319,193 @@ describe("pre-push hook", () => {
 		expect(run.ranCheck).toBe(true);
 		expect(run.doubleDotLinkTarget).toBe(path.join(run.repoRoot, "node_modules", "..double-dot"));
 		expect(run.doubleDotSentinelContent).toBe("double-dot-intact\n");
+		expect(run.leftoverWorktrees).toEqual([]);
+	});
+
+	/**
+	 * Unscoped workspace members (such as `plugins/argot`, package name `"argot"`,
+	 * and `clients/python/veybot/web`, package name `"veybot-web"`) live directly
+	 * under `node_modules/<name>` rather than `node_modules/@veyyon/*`. The hook
+	 * must rewrite them inside the throwaway checkout so dirty working-tree edits
+	 * never leak, while keeping `.bin` and Bun `.bun/*` isolated-store links shared
+	 * and skipping uncommitted unscoped workspace packages absent from HEAD.
+	 */
+	it("isolates unscoped workspace packages inside the checkout while keeping shared .bin and .bun store links", async () => {
+		const run = await runHook({
+			stdin: `refs/heads/main ${SHA} refs/heads/main ${SHA}\n`,
+			bunExit: 0,
+			dirty: true,
+			withSharedBin: true,
+			withBunIsolatedStoreDep: true,
+			unscopedWorkspaceMode: "relative",
+			withUncommittedUnscopedWip: true,
+		});
+		expect(run.exitCode).toBe(0);
+		expect(run.ranCheck).toBe(true);
+		expect(run.unscopedLinkTarget).toContain("veyyon-prepush-");
+		expect(run.unscopedLinkTarget).toEndWith("/plugins/argot");
+		expect(run.unscopedLinkTarget).not.toBe(path.join(run.repoRoot, "plugins", "argot"));
+		expect(run.unscopedContent).toBe("export const argotCommitted = 1;");
+		expect(run.binLinkTarget).toBe(path.join(run.repoRoot, "node_modules", ".bin"));
+		expect(run.isolatedStoreDepTarget).toBe(
+			path.join(run.repoRoot, "node_modules", ".bun", "chalk@5", "node_modules", "chalk"),
+		);
+		expect(run.unscopedWipExists).toBe(false);
+		expect(run.stderr).toContain("skipping unscoped-wip -> plugins/unscoped-wip");
+		expect(run.mainUnscopedLinkAfter).toBe(run.mainUnscopedLinkBefore);
+		expect(run.leftoverWorktrees).toEqual([]);
+	});
+
+	/**
+	 * On Windows/MSYS, NTFS junctions for both unscoped workspace packages and
+	 * third-party `.bun` store entries return absolute paths from `readlink`. The
+	 * hook must isolate unscoped workspace links inside the throwaway checkout
+	 * while keeping `node_modules/.bun/*` links pointing at the shared store.
+	 */
+	it("isolates Windows/MSYS absolute unscoped workspace links while keeping .bun store junctions shared", async () => {
+		const cygpathStub = [
+			"#!/usr/bin/env bash",
+			'mode="$1"',
+			'val="$2"',
+			String.raw`val=$(printf '%s' "$val" | tr '\\' '/')`,
+			'case "$mode" in',
+			"  -m)",
+			'    case "$val" in',
+			`      /c/*) printf 'C:/%s\\n' "\${val#/c/}" ;;`,
+			`      [A-Za-z]:/*) printf '%s\\n' "$val" ;;`,
+			`      /*) printf 'C:%s\\n' "$val" ;;`,
+			`      *) printf '%s\\n' "$val" ;;`,
+			"    esac",
+			"    ;;",
+			"  -u)",
+			'    case "$val" in',
+			"      [A-Za-z]:/*)",
+			`        drive=$(printf '%s' "\${val%%:*}" | tr '[:upper:]' '[:lower:]')`,
+			`        printf '/%s/%s\\n' "$drive" "\${val#?:/}"`,
+			"        ;;",
+			`      *) printf '%s\\n' "$val" ;;`,
+			"    esac",
+			"    ;;",
+			"  *) exit 1 ;;",
+			"esac",
+			"",
+		].join("\n");
+		const readlinkStub = [
+			"#!/usr/bin/env bash",
+			`if [ "\${1:-}" = "-f" ]; then`,
+			'  PATH=/usr/bin:/bin exec readlink "$@"',
+			"fi",
+			"upper=$(pwd | tr '[:lower:]' '[:upper:]')",
+			`case "\${1:-}" in`,
+			`  */node_modules/argot) printf '/c%s/plugins/argot\\n' "$upper" ;;`,
+			`  */node_modules/chalk) printf '/c%s/node_modules/.bun/chalk@5/node_modules/chalk\\n' "$upper" ;;`,
+			`  */node_modules/@veyyon/pkg) printf '/c%s/packages/pkg\\n' "$upper" ;;`,
+			'  *) PATH=/usr/bin:/bin exec readlink "$@" ;;',
+			"esac",
+			"",
+		].join("\n");
+		const run = await runHook({
+			stdin: `refs/heads/main ${SHA} refs/heads/main ${SHA}\n`,
+			bunExit: 0,
+			unscopedWorkspaceMode: "relative",
+			withBunIsolatedStoreDep: true,
+			env: { MSYSTEM: "MINGW64", OS: "Windows_NT" },
+			extraBins: {
+				cygpath: cygpathStub,
+				readlink: readlinkStub,
+			},
+		});
+		expect(run.exitCode).toBe(0);
+		expect(run.unscopedLinkTarget).toContain("veyyon-prepush-");
+		expect(run.unscopedLinkTarget).toEndWith("/plugins/argot");
+		expect(run.unscopedLinkTarget).not.toBe(path.join(run.repoRoot, "plugins", "argot"));
+		expect(run.workspaceLinkTarget).toContain("veyyon-prepush-");
+		expect(run.workspaceLinkTarget).toEndWith("/packages/pkg");
+		expect(run.isolatedStoreDepTarget).toBe(
+			path.join(run.repoRoot, "node_modules", ".bun", "chalk@5", "node_modules", "chalk"),
+		);
+		expect(run.leftoverWorktrees).toEqual([]);
+	});
+
+	/**
+	 * Cross-worktree leakage (Refs #1118) for unscoped workspace packages: an
+	 * external absolute link, relative traversal escape, or plain non-link directory
+	 * at `node_modules/argot` must fail closed without running `check:ts` or
+	 * mutating either the external sentinel or the main checkout link.
+	 */
+	it("refuses poisoned external absolute, relative traversal, and plain-dir unscoped workspace links", async () => {
+		const extAbs = await runHook({
+			stdin: `refs/heads/main ${SHA} refs/heads/main ${SHA}\n`,
+			bunExit: 0,
+			unscopedWorkspaceMode: "external-absolute",
+		});
+		expect(extAbs.exitCode).not.toBe(0);
+		expect(extAbs.ranCheck).toBe(false);
+		expect(extAbs.stderr).toContain("REFUSED");
+		expect(extAbs.stderr).toContain("resolves outside");
+		expect(extAbs.externalUnscopedSentinelContent).toBe("export const externalArgot = 2;\n");
+		expect(extAbs.mainUnscopedLinkAfter).toBe(extAbs.mainUnscopedLinkBefore);
+		expect(extAbs.leftoverWorktrees).toEqual([]);
+
+		const extRel = await runHook({
+			stdin: `refs/heads/main ${SHA} refs/heads/main ${SHA}\n`,
+			bunExit: 0,
+			unscopedWorkspaceMode: "external-relative",
+		});
+		expect(extRel.exitCode).not.toBe(0);
+		expect(extRel.ranCheck).toBe(false);
+		expect(extRel.stderr).toContain("REFUSED");
+		expect(extRel.stderr).toContain("resolves outside");
+		expect(extRel.externalUnscopedSentinelContent).toBe("export const externalArgot = 2;\n");
+		expect(extRel.leftoverWorktrees).toEqual([]);
+
+		const plainDir = await runHook({
+			stdin: `refs/heads/main ${SHA} refs/heads/main ${SHA}\n`,
+			bunExit: 0,
+			unscopedWorkspaceMode: "plain-dir",
+		});
+		expect(plainDir.exitCode).not.toBe(0);
+		expect(plainDir.ranCheck).toBe(false);
+		expect(plainDir.stderr).toContain("REFUSED");
+		expect(plainDir.stderr).toContain("not a link");
+		expect(plainDir.leftoverWorktrees).toEqual([]);
+	});
+
+	/**
+	 * Post-link containment verification must also refuse when an unscoped
+	 * workspace member is itself a committed symlink escaping the throwaway worktree.
+	 */
+	it("refuses via post-link verification when a committed unscoped workspace package escapes the worktree", async () => {
+		const run = await runHook({
+			stdin: `refs/heads/main ${SHA} refs/heads/main ${SHA}\n`,
+			bunExit: 0,
+			unscopedWorkspaceMode: "committed-escaping-symlink",
+		});
+		expect(run.exitCode).not.toBe(0);
+		expect(run.ranCheck).toBe(false);
+		expect(run.stderr).toContain("REFUSED");
+		expect(run.stderr).toContain("Worktree workspace link");
+		expect(run.stderr).toContain("resolves outside");
+		expect(run.externalUnscopedSentinelContent).toBe("export const externalArgot = 2;\n");
+		expect(run.leftoverWorktrees).toEqual([]);
+	});
+
+	/**
+	 * A declared workspace package under a non-@veyyon scope (`@acme/extpkg`)
+	 * must isolate into the throwaway worktree while keeping third-party siblings
+	 * under `@acme` shared and tearing down the created scope directory cleanly.
+	 */
+	it("isolates declared non-@veyyon scoped workspace packages alongside third-party siblings", async () => {
+		const run = await runHook({
+			stdin: `refs/heads/main ${SHA} refs/heads/main ${SHA}\n`,
+			bunExit: 0,
+			withCustomScopedWorkspace: true,
+		});
+		expect(run.exitCode).toBe(0);
+		expect(run.ranCheck).toBe(true);
+		expect(run.customScopedLinkTarget).toContain("veyyon-prepush-");
+		expect(run.customScopedLinkTarget).toEndWith("/scopes/extpkg");
+		expect(run.customScopedThirdPartyTarget).toBe(path.join(run.repoRoot, "node_modules", "@acme", "thirdparty"));
 		expect(run.leftoverWorktrees).toEqual([]);
 	});
 });
