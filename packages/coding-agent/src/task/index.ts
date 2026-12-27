@@ -396,7 +396,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	// (`isolated`, `grants`, `ownershipLease`) enforced.
 	readonly approval = (args: unknown): ToolTier => {
 		if (this.session.getPlanModeState?.()?.enabled === true && !requestsMutatingSpawn(args)) {
-			return "read";
+			return "read"; // not-a-tool-name: approval tier
 		}
 		return "exec";
 	};
