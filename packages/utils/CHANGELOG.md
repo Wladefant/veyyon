@@ -10,7 +10,7 @@
 
 ### Added
 
-- Export `isAtomicWriteTempName` from `@veyyon/utils/atomic-write` so callers inspecting stray atomic-write staging siblings share the owner's temp-name contract ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+- Export `isAtomicWriteTempName` from `@veyyon/utils/atomic-write` so callers inspecting stray atomic-write staging siblings share the owner's temp-name contract, and add `followSymlinks?: boolean` to `AtomicWriteOptions` so security-sensitive callers can refuse static and raced destination symlinks instead of following them ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Support `exitOnly`, `deadlineMs`, and `waitMessage` registration options on `postmortem.register()` so long-running exit-only teardown can hold signal shutdown open past the default 10-second cleanup deadline ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Add host-boundary OpenTelemetry tracing (`traceHttpRequest`, `traceHostAction`, `traceAsyncOperation`), W3C `traceparent`/`tracestate` propagation, and single-shot sanitized `request.complete` wide events in `@veyyon/utils/request-telemetry` ([Refs #979](https://github.com/Wladefant/veyyon/issues/979)).
 

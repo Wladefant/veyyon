@@ -1,10 +1,9 @@
-import { type FileHandle, lstat, open } from "node:fs/promises";
+import { type FileHandle, open } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { SESSION_TITLE_SLOT_BYTES } from "@veyyon/kernel/session/session-entries";
 import { parseTitleSlotLine } from "@veyyon/kernel/session/session-title-slot";
 import { isCheckpointNodeLabel, type SessionHandoffIdentity } from "@veyyon/session/checkpoint-ownership";
 import { atomicWriteFile } from "@veyyon/utils/atomic-write";
-import { isEnoent } from "@veyyon/utils/fs-error";
 
 export interface SessionOwnershipMarker extends SessionHandoffIdentity {
 	sessionId: string;
@@ -226,19 +225,13 @@ export async function persistSessionResumeCapability(
 	const consumed: SessionOwnershipMarker = { ...marker, resumeToken, epoch };
 	delete consumed.claimToken;
 	try {
-		const existing = await lstat(path).catch(error => {
-			if (isEnoent(error)) return null;
-			throw error;
-		});
-		if (existing?.isSymbolicLink()) {
-			throw new Error(`Symbolic links are not allowed for ownership markers: ${path}`);
-		}
 		// The one-time authority claim must not be finalized before its rotated
 		// recovery capability and directory entry have been flushed to disk.
 		await atomicWriteFile(path, JSON.stringify(consumed), {
 			mode: 0o600,
 			requireAtomicReplace: true,
 			retryRename: true,
+			followSymlinks: false,
 		});
 	} catch (error) {
 		throw new Error("Could not persist the rotated session resume capability", { cause: error });

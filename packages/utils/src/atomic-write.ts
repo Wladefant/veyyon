@@ -65,6 +65,19 @@ export interface AtomicWriteOptions {
 	 * `retryRename: true` retries before the existing displacing fallback.
 	 */
 	retryRename?: boolean;
+	/**
+	 * Follow symbolic links at the destination path and write to the resolved
+	 * target file (preserving the symlink, e.g. for dotfile managers). Defaults
+	 * to `true`.
+	 *
+	 * Set to `false` when a symlink at the destination — whether present before
+	 * the write or raced in concurrently — must never be followed to overwrite
+	 * an unrelated file. When `false`, `resolveWriteTarget` is skipped, an
+	 * existing or raced symlink is refused with `ELOOP`, the staging temp is
+	 * created beside the un-followed path, and `rename` targets the un-followed
+	 * path directly.
+	 */
+	followSymlinks?: boolean;
 }
 
 export type AtomicWriteSyncOptions = Omit<AtomicWriteOptions, "retryRename">;
@@ -251,10 +264,12 @@ function recordSymlinkHop(seen: Set<string>, target: string, filePath: string): 
  */
 function assertRegularFileTarget(stats: fs.Stats, target: string): void {
 	if (stats.isFile()) return;
-	throw new Error(
+	const error = new Error(
 		`Refusing to write ${target}: it is ${nonRegularKind(stats)}, and an atomic write would replace it with a regular file. ` +
 			`Point the write at a regular file path instead.`,
-	);
+	) as NodeJS.ErrnoException;
+	if (stats.isSymbolicLink()) error.code = "ELOOP";
+	throw error;
 }
 
 /** Blocking twin of {@link resolveWriteTarget}; see that function for the reasoning. */
@@ -399,8 +414,16 @@ async function renameTempOverTarget(
 	retryRename = false,
 ): Promise<void> {
 	try {
-		if (retryRename) await retryWindowsRename(() => fsp.rename(tmpPath, target));
-		else await fsp.rename(tmpPath, target);
+		if (retryRename) {
+			let firstAttempt = true;
+			await retryWindowsRename(async () => {
+				if (!firstAttempt) await assertReplaceableTarget(target);
+				firstAttempt = false;
+				await fsp.rename(tmpPath, target);
+			});
+		} else {
+			await fsp.rename(tmpPath, target);
+		}
 		return;
 	} catch (error) {
 		if (!isRenameClobberError(error) || requireAtomicReplace) throw error;
@@ -479,8 +502,14 @@ export async function atomicWriteFile(
 	data: string | NodeJS.ArrayBufferView,
 	options: AtomicWriteOptions = {},
 ): Promise<void> {
-	const { mode = 0o600, fsync = true, requireAtomicReplace = false, retryRename = false } = options;
-	await atomicWriteBytes(filePath, data, mode, fsync, false, requireAtomicReplace, retryRename);
+	const {
+		mode = 0o600,
+		fsync = true,
+		requireAtomicReplace = false,
+		retryRename = false,
+		followSymlinks = true,
+	} = options;
+	await atomicWriteBytes(filePath, data, mode, fsync, false, requireAtomicReplace, retryRename, followSymlinks);
 }
 
 async function atomicWriteBytes(
@@ -491,6 +520,7 @@ async function atomicWriteBytes(
 	preserveModeExactly: boolean,
 	requireAtomicReplace = false,
 	retryRename = false,
+	followSymlinks = true,
 ): Promise<void> {
 	await atomicWriteFileWithImpl(
 		filePath,
@@ -502,7 +532,7 @@ async function atomicWriteBytes(
 				if (fsync) await handle.sync();
 			},
 		},
-		{ fsync, mode, requireAtomicReplace, retryRename },
+		{ fsync, mode, requireAtomicReplace, retryRename, followSymlinks },
 	);
 }
 
@@ -609,8 +639,17 @@ async function atomicWriteFileWithImpl(
 		mode = 0o600,
 		requireAtomicReplace = false,
 		retryRename = false,
+		followSymlinks = true,
 	} = options;
-	const { target, viaSymlink } = await resolveWriteTarget(filePath);
+	let target: string;
+	let viaSymlink: boolean;
+	if (followSymlinks) {
+		({ target, viaSymlink } = await resolveWriteTarget(filePath));
+	} else {
+		await assertReplaceableTarget(filePath);
+		target = filePath;
+		viaSymlink = false;
+	}
 	const dir = path.dirname(target);
 	if (!viaSymlink) await fsp.mkdir(dir, { recursive: true });
 
@@ -675,8 +714,16 @@ export function atomicWriteFileSync(
 	data: string | NodeJS.ArrayBufferView,
 	options: AtomicWriteSyncOptions = {},
 ): void {
-	const { mode = 0o600, fsync = true, requireAtomicReplace = false } = options;
-	const { target, viaSymlink } = resolveWriteTargetSync(filePath);
+	const { mode = 0o600, fsync = true, requireAtomicReplace = false, followSymlinks = true } = options;
+	let target: string;
+	let viaSymlink: boolean;
+	if (followSymlinks) {
+		({ target, viaSymlink } = resolveWriteTargetSync(filePath));
+	} else {
+		assertReplaceableTargetSync(filePath);
+		target = filePath;
+		viaSymlink = false;
+	}
 	const dir = path.dirname(target);
 	if (!viaSymlink) fs.mkdirSync(dir, { recursive: true });
 

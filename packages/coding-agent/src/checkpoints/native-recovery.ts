@@ -322,7 +322,7 @@ export async function persistNativeHandoffIdentity(
 		await atomicWriteFile(journalPath, next, {
 			mode: 0o600,
 			requireAtomicReplace: true,
-			retryRename: true,
+			followSymlinks: false,
 		});
 	} catch (error) {
 		throw new Error("Could not persist the native session handoff identity", { cause: error });
