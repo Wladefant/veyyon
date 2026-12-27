@@ -6,7 +6,7 @@
 
 ### Added
 
-- Agents can recall shared project episodes and cited architectural facts, track replacements and retractions, and exchange versioned JSONL snapshots. ([Refs #1853](https://github.com/Wladefant/veyyon/issues/1853))
+- `Mnemopi.shared` lets library callers recall project episodes and cited architectural facts, track replacements and retractions, and exchange versioned JSONL snapshots. ([Refs #1853](https://github.com/Wladefant/veyyon/issues/1853))
 
 ### Fixed
 

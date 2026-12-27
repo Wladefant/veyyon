@@ -5,18 +5,27 @@
  */
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Mnemopi } from "@veyyon/mnemopi";
 import { SharedMemoryStore } from "@veyyon/mnemopi/core/shared-memory";
+import { removeWithRetries } from "@veyyon/utils/temp";
 import { episode, FIRST, LAST, NEXT, replacement, truth } from "./helpers/shared-memory";
 
+// Finish the callback before cleanup so SQLite can release its file handles on Windows.
+async function withBankFile(check: (dbPath: string) => void): Promise<void> {
+	const dir = mkdtempSync(join(tmpdir(), "shared-bank-"));
+	try {
+		check(join(dir, "memory.db"));
+	} finally {
+		await removeWithRetries(dir);
+	}
+}
+
 describe("shared memory in a Mnemopi bank", () => {
-	it("retains cross-agent evidence across reopen and leaves text memories separate", () => {
-		const dir = mkdtempSync(join(tmpdir(), "shared-bank-"));
-		const dbPath = join(dir, "memory.db");
-		try {
+	it("retains cross-agent evidence across reopen and leaves text memories separate", async () => {
+		await withBankFile(dbPath => {
 			const writer = new Mnemopi({ dbPath, noEmbeddings: true, sessionId: "session-a" });
 			let id: string;
 			try {
@@ -36,9 +45,7 @@ describe("shared memory in a Mnemopi bank", () => {
 			} finally {
 				reader.close();
 			}
-		} finally {
-			rmSync(dir, { recursive: true, force: true });
-		}
+		});
 	});
 
 	it("shares the caller's connection and leaves ownership with the caller", () => {
@@ -114,6 +121,9 @@ describe("shared memory in a Mnemopi bank", () => {
 		])
 			expect(() => store.recordEpisode(invalid)).toThrow();
 		expect(store.recallEpisodes({ includeHistory: true })).toEqual([newer, episode()]);
+		const edited = { ...newer, summary: "Review complete" };
+		store.recordEpisode(edited);
+		expect(store.recallEpisodes({ includeHistory: true })).toEqual([edited, episode()]);
 	});
 
 	it("matches exact graph scope and provenance, and ranks by update time", () => {
@@ -191,6 +201,7 @@ describe("shared memory in a Mnemopi bank", () => {
 			old,
 		]);
 		expect(() => store.recordTruth(newer)).toThrow();
+		expect(() => store.recordTruth(newer, { supersedesId: "t1" })).toThrow(/"t2"/);
 		expect(() => store.retractTruth("unknown", LAST)).toThrow();
 	});
 
@@ -209,10 +220,8 @@ describe("shared memory in a Mnemopi bank", () => {
 		expect(store.recallEpisodes()).toEqual([episode()]);
 	});
 
-	it("keeps a reader's snapshot consistent across another connection's replacement", () => {
-		const dir = mkdtempSync(join(tmpdir(), "shared-reader-"));
-		try {
-			const path = join(dir, "memory.db");
+	it("keeps a reader's snapshot consistent across another connection's replacement", async () => {
+		await withBankFile(path => {
 			using first = new Database(path, { create: true });
 			first.exec("PRAGMA journal_mode=WAL");
 			const writer = new SharedMemoryStore(first);
@@ -227,9 +236,7 @@ describe("shared memory in a Mnemopi bank", () => {
 			})();
 			expect(reader.queryTruths()).toEqual([replacement()]);
 			expect(reader.exportJsonl()).toBe(writer.exportJsonl());
-		} finally {
-			rmSync(dir, { recursive: true, force: true });
-		}
+		});
 	});
 
 	it("rejects unsafe query bounds instead of widening the results", () => {

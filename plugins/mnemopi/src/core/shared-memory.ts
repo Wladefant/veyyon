@@ -6,6 +6,7 @@ import {
 	parseEpisode,
 	parseSnapshot,
 	parseTruth,
+	recordConflict,
 	sameClaim,
 	text,
 	timestamp,
@@ -139,14 +140,15 @@ export class SharedMemoryStore {
 				current.supersedesId !== episode.supersedesId ||
 				this.#db.query("SELECT 1 FROM shared_episodes WHERE supersedes_id = ?").get(episode.id)
 			) {
-				throw new Error("Conflicting episode ID or historical revision");
+				throw recordConflict(episode.id, "Conflicting episode ID or historical revision");
 			}
 		}
-		this.#db
-			.query(
-				"INSERT INTO shared_episodes (payload) VALUES (?) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
-			)
+		const result = this.#db
+			.query(`INSERT INTO shared_episodes (payload) VALUES (?)
+			ON CONFLICT(id) DO UPDATE SET payload = excluded.payload
+			ON CONFLICT(supersedes_id) DO NOTHING`)
 			.run(payload);
+		if (!result.changes) throw recordConflict(episode.id, "Conflicting episode successor");
 	}
 
 	recallEpisodes(query: EpisodeQuery = {}): EpisodicMemoryRecord[] {
@@ -161,11 +163,11 @@ export class SharedMemoryStore {
 				if (options.supersedesId !== undefined) {
 					const old = this.#truth(text(options.supersedesId));
 					if (!old || !sameClaim(old, truth) || old.id === truth.id)
-						throw new Error("Unrelated truth predecessor");
+						throw recordConflict(truth.id, "Unrelated truth predecessor");
 					// A repeated replacement already has this link. Never retarget it.
 					if (old.supersededById !== truth.id) {
 						if (old.status !== "active" || old.updatedAt >= truth.createdAt || this.#truth(truth.id)) {
-							throw new Error("A replacement requires a new ID and a newer fact");
+							throw recordConflict(truth.id, "A replacement requires a new ID and a newer fact");
 						}
 						this.#saveTruth({
 							...old,
@@ -184,10 +186,10 @@ export class SharedMemoryStore {
 		this.#db
 			.transaction(() => {
 				const truth = this.#truth(text(id));
-				if (!truth) throw new Error("Unknown truth ID");
+				if (!truth) throw recordConflict(id, "Unknown truth ID");
 				if (truth.status === "retracted" && truth.updatedAt === updatedAt) return;
 				if (truth.status !== "active" || timestamp(updatedAt) <= truth.updatedAt)
-					throw new Error("Invalid truth retraction");
+					throw recordConflict(id, "Invalid truth retraction");
 				this.#saveTruth({ ...truth, status: "retracted", updatedAt });
 			})
 			.immediate();
@@ -201,13 +203,20 @@ export class SharedMemoryStore {
 	#putTruth(truth: ArchitecturalTruthTriple, importing: boolean): void {
 		const current = this.#truth(truth.id);
 		if (current) {
-			if (JSON.stringify(current) === JSON.stringify(truth)) return;
+			// Independent withdrawals can differ only in time. Compare the entire
+			// canonical record so divergent evidence still aborts the transaction.
+			const bothRetracted = importing && current.status === "retracted" && truth.status === "retracted";
+			const comparable = bothRetracted ? { ...current, updatedAt: truth.updatedAt } : current;
+			if (JSON.stringify(comparable) === JSON.stringify(truth)) {
+				if (bothRetracted && truth.updatedAt > current.updatedAt) this.#saveTruth(truth);
+				return;
+			}
 			if (!sameClaim(current, truth) || current.object !== truth.object || current.createdAt !== truth.createdAt) {
-				throw new Error("Conflicting truth ID");
+				throw recordConflict(truth.id, "Conflicting truth ID");
 			}
 			if (importing && truth.status === "active" && truth.updatedAt < current.updatedAt) return;
 			if (current.status !== "active" || truth.updatedAt <= current.updatedAt) {
-				throw new Error("Conflicting or stale truth revision");
+				throw recordConflict(truth.id, "Conflicting or stale truth revision");
 			}
 		}
 		this.#saveTruth(truth);
@@ -216,10 +225,14 @@ export class SharedMemoryStore {
 	#saveTruth(truth: ArchitecturalTruthTriple): void {
 		const result = this.#db
 			.query(`INSERT INTO architectural_truths (payload) VALUES (?)
+			ON CONFLICT(successor_id) DO NOTHING
 			ON CONFLICT(id) DO UPDATE SET payload = excluded.payload
 			ON CONFLICT(project, subject, predicate) WHERE status = 'active' DO NOTHING`)
 			.run(JSON.stringify(parseTruth(truth)));
-		if (!result.changes) throw new Error("Conflicting active truth. Specify supersedesId to replace it.");
+		if (!result.changes) {
+			if (truth.supersededById !== undefined) throw recordConflict(truth.id, "Conflicting truth predecessor");
+			throw recordConflict(truth.id, "Conflicting active truth. Specify supersedesId to replace it.");
+		}
 	}
 
 	queryTruths(query: TruthQuery = {}): ArchitecturalTruthTriple[] {

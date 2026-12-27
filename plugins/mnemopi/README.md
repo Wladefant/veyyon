@@ -31,7 +31,7 @@ memory.close();
 
 ## Shared episodes and architectural truths
 
-Use `memory.shared` on a `Mnemopi` instance to share structured records between agents in the same bank. It uses the bank's SQLite connection and needs no embedding service. Ordinary `remember` and text `recall` keep their existing behavior.
+`memory.shared` is a library API on `Mnemopi`. Applications can share structured records through a bank's SQLite connection without an embedding service. The coding agent and MCP tools do not call this API. Ordinary `remember` and text `recall` keep their existing behavior.
 
 ```ts
 import { Mnemopi } from "@veyyon/mnemopi";
@@ -56,14 +56,18 @@ memory.close();
 ```
 
 - Supply stable IDs per record kind, UTC timestamps in `Date.toISOString()` format and confidence from 0 to 1. Each provenance item has a `kind` of `file`, `symbol`, `issue`, `pr` or `agent` and a nonblank `ref`. Omit a truth's project for a bank-wide fact. Use a project filter for project-only recall.
-- Retry identical writes by ID. You can edit a current local episode under the same ID while keeping its agent, session, project, creation time and predecessor. To revise an episode that another bank already holds, record a new ID with `supersedesId` pointing to the current episode in that project. For a truth, one object is active per project, subject and predicate. Update its evidence or confidence under the same ID with a later `updatedAt`. Replace a conflicting fact with `recordTruth(newFact, { supersedesId: oldId })`, or withdraw it with `retractTruth(id, updatedAt)`. Each transition must be newer than its predecessor.
+- You can edit a current local episode under the same ID while keeping its agent, session, project, creation time and predecessor. Once shared, revise it under a new ID with `supersedesId` pointing to the current episode in that project. An in-place edit conflicts with any peer that holds a different copy of that ID.
+- At most one truth can be active per project, subject and predicate. Update its evidence or confidence under the same ID with a later `updatedAt`. Replace a conflicting fact with `recordTruth(newFact, { supersedesId: oldId })`, or withdraw it with `retractTruth(id, updatedAt)`. Each transition must be newer than its predecessor.
+- Retrying a write is safe while its result still matches the stored record. A retraction retry must use the same timestamp. Retrying a replacement after its successor has itself been revised or retired can fail.
 - Both queries accept `project`, `tag`, `issueRef`, inclusive `since` and `minConfidence`, and `limit`. Matches are exact. Results rank by descending confidence, newest timestamp (episode creation or truth update), then ascending ID. Set `includeHistory: true` to see earlier revisions and withdrawals.
 
 ### Snapshot format
 
 Pass the string from `exportJsonl()` to another bank's `shared.importJsonl(snapshot)`. The first line is `{"format":"veyyon.shared-memory","version":1,"episodes":1,"truths":1}` with the actual record counts. Each following line contains `{"kind":"episode","record":...}` or `{"kind":"truth","record":...}`. Export includes all history, sorted by kind then ID, with LF line endings. Share only banks whose contents the recipient may read.
 
-Imports accept either record order. Every link must have its target in the snapshot. Malformed input, conflicting identities and forks reject the entire batch. Importing the same snapshot again leaves the bank unchanged. Older versions of a truth cannot bring a retired fact back into recall.
+Imports accept either record order. Every link must have its target in the snapshot. Replaying the same snapshot makes no additional writes. For an active truth, a newer evidence update wins. Different updates at the same time conflict. Older active versions cannot revive a retired truth. If two banks independently retract the same truth and only the retraction times differ, both keep the later timestamp on import.
+
+Malformed input, conflicting identities and forks reject the entire batch, including unrelated records. For example, two different successors, two retractions with different evidence, or an evidence update at or after a peer's retraction all conflict. The error identifies the conflicting record. The library has no API to merge divergent histories or edit a retired truth. Retrying the same snapshot will keep failing until the banks agree on that history.
 
 ## Configuration
 

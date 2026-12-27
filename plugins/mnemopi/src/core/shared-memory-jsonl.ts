@@ -102,9 +102,13 @@ export function parseTruth(value: unknown): ArchitecturalTruthTriple {
 	});
 }
 
+export function recordConflict(id: string, reason: string): Error {
+	return new Error(`${reason} (record ID ${JSON.stringify(id)})`);
+}
+
 export function checkEpisodeLink(episode: EpisodicMemoryRecord, previous: EpisodicMemoryRecord | undefined): void {
 	if (!previous || previous.project !== episode.project || previous.createdAt >= episode.createdAt) {
-		throw new Error("An episode must supersede an earlier episode in the same project");
+		throw recordConflict(episode.id, "An episode must supersede an earlier episode in the same project");
 	}
 }
 
@@ -124,7 +128,7 @@ interface Snapshot {
 }
 
 function add<T extends { id: string }>(records: Map<string, T>, record: T): void {
-	if (records.has(record.id)) throw new Error("Duplicate ID");
+	if (records.has(record.id)) throw recordConflict(record.id, "Duplicate ID");
 	records.set(record.id, record);
 }
 
@@ -137,8 +141,14 @@ function readLine<T>(line: string, number: number, decode: (row: Record<string, 
 			if (value !== null && typeof value === "object" && !Array.isArray(value)) fields += Object.keys(value).length;
 			return value;
 		});
-		for (const match of line.matchAll(/"(?:\\.|[^"\\])*"|:/g)) {
-			if (match[0] === ":") fields--;
+		// Scan once, even for large fields. JSON.parse has already validated the
+		// escapes, so skipping the next code unit handles both \" and \\.
+		let inString = false;
+		for (let i = 0; i < line.length; i++) {
+			const char = line[i];
+			if (inString && char === "\\") i++;
+			else if (char === '"') inString = !inString;
+			else if (!inString && char === ":") fields--;
 		}
 		if (fields !== 0) throw new TypeError("Duplicate object key");
 		return decode(object(parsed));
@@ -179,13 +189,13 @@ export function parseSnapshot(source: string): Snapshot {
 		// A stale local replay must not mask conflicting active rows in the input.
 		if (truth.status === "active") {
 			const key = JSON.stringify([truth.project, truth.subject, truth.predicate]);
-			if (active.has(key)) throw new Error("Contradictory active truths");
+			if (active.has(key)) throw recordConflict(truth.id, "Contradictory active truths");
 			active.add(key);
 		}
 		if (truth.supersededById === undefined) continue;
 		const next = truths.get(truth.supersededById);
 		if (!next || !sameClaim(truth, next) || truth.updatedAt !== next.createdAt) {
-			throw new Error("Invalid truth successor");
+			throw recordConflict(truth.id, "Invalid truth successor");
 		}
 	}
 	return { episodes, truths };

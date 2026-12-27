@@ -1,7 +1,7 @@
 /**
  * Snapshot exchange must preserve every citation and revision between independent
- * databases. A malformed tail or a conflict after earlier writes must leave the
- * destination unchanged. This covers the wire format, not a transport protocol.
+ * databases. Large strings must survive export, and independent withdrawals must
+ * converge. A genuine fork must roll back earlier writes. Transport is out of scope.
  */
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
@@ -64,6 +64,33 @@ describe("versioned shared memory JSONL", () => {
 		expect(b.exportJsonl()).toBe(bytes);
 	});
 
+	it("round trips the reported 1,867,776-character summary through two banks", () => {
+		using source = new Database(":memory:");
+		using target = new Database(":memory:");
+		const a = new SharedMemoryStore(source);
+		const b = new SharedMemoryStore(target);
+		const note = episode({ summary: "a".repeat(1_867_776) });
+		a.recordEpisode(note);
+		const bytes = a.exportJsonl();
+		b.importJsonl(bytes);
+		expect(b.recallEpisodes()).toEqual([note]);
+		expect(b.exportJsonl()).toBe(bytes);
+	});
+
+	it("detects a nested duplicate key after a long string containing escaped quotes, colons and backslashes", () => {
+		const ref = `path\\": {"ref": "quoted"}:${"x".repeat(2_000_000)}\\\\`;
+		const fact = truth({
+			provenance: [
+				{ kind: "file", ref },
+				{ kind: "symbol", ref: "Cache.open" },
+			],
+		});
+		const valid = snapshot([], [fact]);
+		const duplicate = valid.replace('"ref":"Cache.open"', '"ref":"other","\\u0072ef":"Cache.open"');
+		expect(() => parseSnapshot(duplicate)).toThrow(/line 2: Duplicate object key/);
+		expect(parseSnapshot(valid).truths.get(fact.id)).toEqual(fact);
+	});
+
 	it("advances known facts and keeps unrelated rows and newer local history on stale replay", () => {
 		using source = new Database(":memory:");
 		using target = new Database(":memory:");
@@ -85,6 +112,69 @@ describe("versioned shared memory JSONL", () => {
 		expect(b.exportJsonl()).toBe(latest);
 		expect(() => b.importJsonl(snapshot([], [truth(), replacement()]))).toThrow();
 		expect(b.exportJsonl()).toBe(latest);
+	});
+
+	it("converges on the later independent retraction in both directions and exchanges unrelated facts", () => {
+		using left = new Database(":memory:");
+		using right = new Database(":memory:");
+		const a = new SharedMemoryStore(left);
+		const b = new SharedMemoryStore(right);
+		a.recordTruth(truth());
+		b.importJsonl(a.exportJsonl());
+		a.retractTruth("t1", NEXT);
+		b.retractTruth("t1", LAST);
+		const local = truth({ id: "a", subject: "queue" });
+		const remote = truth({ id: "b", subject: "storage" });
+		a.recordTruth(local);
+		b.recordTruth(remote);
+		const february = a.exportJsonl();
+		const march = b.exportJsonl();
+
+		a.importJsonl(march);
+		b.importJsonl(february);
+		const merged = a.exportJsonl();
+		expect(b.exportJsonl()).toBe(merged);
+		for (const [db, store] of [
+			[left, a],
+			[right, b],
+		] as const) {
+			expect(store.queryTruths()).toEqual([local, remote]);
+			expect(store.queryTruths({ subject: "cache", includeHistory: true })).toEqual([
+				truth({ status: "retracted", updatedAt: LAST }),
+			]);
+			const before = db.query("SELECT total_changes() AS n").get();
+			store.importJsonl(february);
+			store.importJsonl(march);
+			store.importJsonl(merged);
+			store.retractTruth("t1", LAST);
+			expect(() => store.retractTruth("t1", NEXT)).toThrow(/"t1"/);
+			expect(db.query("SELECT total_changes() AS n").get()).toEqual(before);
+			expect(store.exportJsonl()).toBe(merged);
+		}
+	});
+
+	it("rolls back a compatible retraction and an episode when a different truth forks", () => {
+		using db = new Database(":memory:");
+		const store = new SharedMemoryStore(db);
+		const unrelated = truth({ id: "other", subject: "queue", status: "retracted", updatedAt: NEXT });
+		const withdrawn = truth({ status: "retracted", updatedAt: NEXT });
+		store.importJsonl(snapshot([], [unrelated, withdrawn]));
+		const before = store.exportJsonl();
+		const later = { ...withdrawn, updatedAt: LAST };
+		for (const fork of [
+			[{ ...later, object: "different" }],
+			[{ ...later, provenance: [{ kind: "issue", ref: "editor#99" }] }],
+			[{ ...later, confidence: 0.1 }],
+			[{ ...later, tags: [] }],
+			[{ ...withdrawn, confidence: 0.1 }],
+			[{ ...withdrawn, confidence: 0.1, updatedAt: "2026-01-15T00:00:00.000Z" }],
+			[truth({ updatedAt: LAST, confidence: 0.2 })],
+			[truth({ status: "superseded", updatedAt: NEXT, supersededById: "t2" }), replacement()],
+		]) {
+			const batch = snapshot([episode()], [{ ...unrelated, updatedAt: LAST }, ...fork]);
+			expect(() => store.importJsonl(batch)).toThrow(/"t1"/);
+			expect(store.exportJsonl()).toBe(before);
+		}
 	});
 
 	it("rejects malformed, ambiguous or stale envelopes with a line number", () => {
@@ -203,19 +293,37 @@ describe("versioned shared memory JSONL", () => {
 		}
 	});
 
+	it("identifies the incoming record when two revisions claim the same link", () => {
+		using db = new Database(":memory:");
+		const store = new SharedMemoryStore(db);
+		store.recordEpisode(episode());
+		store.recordEpisode(episode({ id: "local", supersedesId: "e1", createdAt: NEXT }));
+		store.recordTruth(truth());
+		store.recordTruth(replacement(), { supersedesId: "t1" });
+		const before = store.exportJsonl();
+		const branch = episode({ id: "peer", supersedesId: "e1", createdAt: LAST });
+		const predecessor = truth({ id: "other", status: "superseded", supersededById: "t2", updatedAt: NEXT });
+		const alternate = { ...replacement(), id: "t3" };
+		const divergent = { ...predecessor, id: "t1", supersededById: alternate.id };
+		expect(() => store.importJsonl(snapshot([episode(), branch], []))).toThrow(/"peer"/);
+		expect(() => store.importJsonl(snapshot([], [predecessor, replacement()]))).toThrow(/"other"/);
+		expect(() => store.importJsonl(snapshot([], [divergent, alternate]))).toThrow(/"t1"/);
+		expect(store.exportJsonl()).toBe(before);
+	});
+
 	it("rolls back earlier writes when a later row conflicts with a local ID or active truth", () => {
 		using db = new Database(":memory:");
 		const store = new SharedMemoryStore(db);
 		store.recordTruth(truth());
 		store.recordEpisode(episode({ id: "local" }));
 		const before = store.exportJsonl();
-		for (const text of [
-			snapshot([episode(), episode({ id: "local", summary: "other" })], []),
-			snapshot([episode()], [truth({ object: "different", updatedAt: NEXT })]),
-			snapshot([episode()], [truth({ confidence: 0.5 })]),
-			snapshot([episode()], [replacement()]),
-		]) {
-			expect(() => store.importJsonl(text)).toThrow();
+		for (const [id, text] of [
+			["local", snapshot([episode(), episode({ id: "local", summary: "other" })], [])],
+			["t1", snapshot([episode()], [truth({ object: "different", updatedAt: NEXT })])],
+			["t1", snapshot([episode()], [truth({ confidence: 0.5 })])],
+			["t2", snapshot([episode()], [replacement()])],
+		] as const) {
+			expect(() => store.importJsonl(text)).toThrow(JSON.stringify(id));
 			expect(store.exportJsonl()).toBe(before);
 		}
 	});
