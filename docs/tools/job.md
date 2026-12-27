@@ -8,7 +8,7 @@
 - Key collaborators:
   - `packages/coding-agent/src/async/job-manager.ts`: job registry, cancellation, delivery suppression.
   - `packages/coding-agent/src/tools/shell/bash.ts`: explicit async bash and auto-backgrounded bash jobs.
-  - `packages/coding-agent/src/task/index.ts`: async task-job scheduling.
+  - `packages/coding-agent/src/task/spawn-scheduler.ts` (dispatched from `packages/coding-agent/src/task/index.ts`): async task-job scheduling.
   - `packages/coding-agent/src/sdk.ts`: automatic follow-up delivery for unsuppressed completions.
   - `packages/coding-agent/src/config/settings-schema.ts`: `async.pollWaitDuration` options.
 
@@ -82,8 +82,8 @@ Spawn paths that produce jobs:
 - `packages/coding-agent/src/tools/shell/bash.ts`
   - `async: true` always registers a `type: "bash"` job with `AsyncJobManager.register(...)` and returns a start message.
   - auto-background mode (`bash.autoBackground.enabled`) starts the same managed job path for non-PTY commands, waits up to `min(bash.autoBackground.thresholdMs, timeoutMs - 1000)`, and if the command is still running returns a background-job start result instead of inline command output.
-- `packages/coding-agent/src/task/index.ts`
-  - every `task` call registers one `type: "task"` job, unless the session has no job manager or the agent definition declares `blocking: true` (sync fallback).
+- `packages/coding-agent/src/task/spawn-scheduler.ts` (dispatched from `packages/coding-agent/src/task/index.ts`)
+  - with `async.enabled=true` and an `AsyncJobManager`, registers one `type: "task"` job per non-blocking spawn; items whose agent definition declares `blocking: true` (or all items when `async.enabled=false`) run inline instead, while `async.enabled=true` without an `AsyncJobManager` refuses the entire call (including any `blocking: true` items in the same call) whenever any item is non-blocking.
 
 Lifecycle and exact state names:
 - Conceptual scheduling path: `pending` (only task-progress bookkeeping before work starts) → `running` → `completed` / `failed`; cancellation changes a running async job to `cancelled`.
