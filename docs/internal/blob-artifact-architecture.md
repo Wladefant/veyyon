@@ -73,19 +73,27 @@ No session-local counter is used.
 
 ### Artifact IDs: session-local monotonic integer
 
-`ArtifactManager` scans published numeric logs and legacy reservation directories on first allocation. It starts above both and any next ID recorded in `.artifact-sequence`. A missing, invalid, or older sequence does not lower this starting point.
+`ArtifactManager` scans published numeric logs and any remaining legacy reservation directories on first allocation. It starts above both and any next ID recorded in `.artifact-sequence`. A missing, invalid, or older legacy sequence does not lower this starting point.
 
 Allocation behavior:
 
 - file format: `{id}.{toolType}.log`
 - IDs are sequential strings (`"0"`, `"1"`, ...)
 - a supported directory flush must succeed before the allocator returns an ID
-- a missing payload does not release its ID
+- a missing or failed payload write does not release its ID
 - the directory is created lazily on first save/allocation
 
-New writers still reserve each ID with `mkdir(".artifact-id-<id>")` before replacing `.artifact-sequence`. The marker prevents a legacy writer that ignores the sequence from claiming the same ID. A new writer skips a number if a legacy writer has already reserved it.
+Upgrading a store to the v2 markerless write gate is an **explicit per-store step** via `upgradeArtifactStore(dir)` or `retireLegacyArtifactMarkers(dir, { dryRun: false, upgradeIfNeeded: true })`.
 
-Do not prune these markers while a legacy writer can open the store. A live legacy cursor can lag the highest published log. Direct legacy allocation can also start at zero. [The cutover issue](https://github.com/Wladefant/veyyon/issues/1384) tracks the write gate and marker retirement.
+- On an **ungated** store (no `.artifact-sequence/record.json` v2 gate directory yet, and no interrupted `.artifact-sequence.upgrade` stage), ordinary `ArtifactManager` allocation preserves the Release 1 protocol: it reserves each ID with a `.artifact-id-<id>` directory and updates the plain-text `.artifact-sequence` file under `.artifact-sequence.lock`. Pre-Release-1 (`<= v1.12.5`) writers that only call `mkdir(".artifact-id-<id>")` therefore cannot allocate a colliding ID or overwrite Release 2 artifacts on an ungated store.
+- Once a store is **explicitly upgraded**, `.artifact-sequence/` becomes a directory write gate holding one durable reservation record (`.artifact-sequence/record.json`, `{ "version": 2, "nextId": <n> }`). Under the shared `.artifact-sequence.lock`:
+  - Release 1 (`v1.12.6`–`v1.12.8`) writers — both live processes started before upgrade and rolled-back binaries — open `.artifact-sequence` as a regular file and fail immediately with `EISDIR` before creating any `.artifact-id-<id>` directory or mutating any artifact.
+  - Release 2 writers validate `.artifact-sequence/record.json` strictly and fail closed (`ArtifactStoreCompatibilityError`) on unknown store versions, missing or malformed records, symlinks, or hard-linked records, and clean up stray `.record.json.*.tmp` files left by crashed writes.
+  - New reservations on an upgraded store atomically advance `.artifact-sequence/record.json` (with bounded synchronous Windows `EPERM`/`EBUSY`/`EACCES` rename retries) without creating per-ID `.artifact-id-<id>` directories, including when a subsequent payload write fails or no payload is written.
+  - Upgrading from a legacy store stages `.artifact-sequence.upgrade/record.json` and flushes it before removing a legacy `.artifact-sequence` file and renaming the gate directory into place, so a crash mid-upgrade completes safely on restart and preserves the highest reserved ID.
+- When relocating/merging occupied artifact directories (`FileSessionStorage.moveSessionWithArtifacts`), sequence metadata is merged under `.artifact-sequence.lock` rather than overwritten or dropped: an active v2 gate on either side is preserved, and `nextId` is raised to `max(sourceNextId, destNextId, maxFileId + 1, maxMarkerId + 1)`. During `/fork` (`AgentSession.fork` -> `SessionManager.fork`), the source artifact tree (including any active `.artifact-sequence/` v2 gate) is copied into a fresh, empty destination directory before publication so the fork inherits the gate and sequence floor without overwriting an existing store.
+
+Ordinary allocation never deletes pre-existing historical `.artifact-id-<id>` markers. Explicit retirement runs through `retireLegacyArtifactMarkers(dir, options)`, which defaults to `dryRun: true` (read-only inspection under `.artifact-sequence.lock`). Live retirement (`dryRun: false`) requires an active v2 write gate (unless `upgradeIfNeeded: true`), durably persists `record.json` above all published logs and markers under lock before removing the first marker, never performs unlocked reads of `record.json` during marker removal (re-verifying the gate under lock only at bounded batch checkpoints so concurrent `allocateId()` calls never race), deletes only empty plain directories via non-recursive `rmdir`, skips symlinks and non-empty directories, and is restart-safe across interruptions. Do not upgrade an existing store to markerless writes or remove historical markers from any operator store while pre-Release-1 (`<= v1.12.5`) processes or rollback binaries can still open it, and never retire historical markers from an operator store without explicit approval for that store ([cutover issue #1384](https://github.com/Wladefant/veyyon/issues/1384)).
 
 Non-persistent sessions without an adopted manager can store `saveArtifact(...)` content in memory under numeric IDs, but `artifact://` resolution is file-backed through registered artifact directories.
 

@@ -10,10 +10,15 @@ const MAX_CACHE_BYTES = 8 * 1024 * 1024;
 const MAX_CACHE_ENTRIES = 100_000;
 const ARTIFACT_RESERVATION_DIR_PATTERN = /^\.artifact-id-\d+$/;
 const ARTIFACT_ID_DATABASE_PATTERN = /^\.artifact-ids\.sqlite.*$/;
+const ARTIFACT_SEQUENCE_PATTERN = /^\.artifact-sequence(?:\..+)?$/;
 
-/** Allocation reservations contain no transcripts and must not consume the index budget. */
+/** Allocation reservations and sequence metadata contain no transcripts and must not consume the index budget. */
 export function isHistoryTraversalEntry(name: string): boolean {
-	return !ARTIFACT_RESERVATION_DIR_PATTERN.test(name) && !ARTIFACT_ID_DATABASE_PATTERN.test(name);
+	return (
+		!ARTIFACT_RESERVATION_DIR_PATTERN.test(name) &&
+		!ARTIFACT_ID_DATABASE_PATTERN.test(name) &&
+		!ARTIFACT_SEQUENCE_PATTERN.test(name)
+	);
 }
 
 /** Cache directory names, never transcript contents or authority to read another root. */
