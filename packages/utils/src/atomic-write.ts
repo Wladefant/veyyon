@@ -27,6 +27,7 @@
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
+import type * as Backoff from "./backoff";
 import { isEnoent, isFsError, nonRegularKind } from "./fs-error";
 
 export interface AtomicWriteOptions {
@@ -381,6 +382,21 @@ const RENAME_RETRY_BUDGET_MS = 2_000;
 const RENAME_RETRY_INITIAL_MS = 5;
 const RENAME_RETRY_MAX_MS = 100;
 
+let backoffModule: typeof Backoff | undefined;
+
+/**
+ * Load `./backoff` on the first transient Windows rename denial rather than at
+ * module scope. `atomic-write.ts` sits on the CLI boot, first-frame, and launch-card
+ * static graphs (`log-file.ts`, `first-frame-recorder.ts`, `launch-facts.ts`,
+ * `keybindings.ts`), while rename backoff runs only after a Windows sharing error;
+ * bare `require("./backoff")` keeps the leaf off those static graphs and is rewritten
+ * by Bun's bundler into an in-bundle lazy init.
+ */
+function loadBackoff(): typeof Backoff {
+	backoffModule ??= require("./backoff") as typeof Backoff;
+	return backoffModule;
+}
+
 /**
  * Wait `ms` milliseconds using global `setTimeout` instead of `node:timers/promises`.
  *
@@ -431,7 +447,17 @@ export async function retryWindowsRename<T>(attempt: () => T | Promise<T>, signa
 			if (!isRetryableWindowsRenameError(error)) throw error;
 			const remaining = deadline - Date.now();
 			if (remaining <= 0) throw error;
-			await delayRetry(Math.min(remaining, RENAME_RETRY_MAX_MS, RENAME_RETRY_INITIAL_MS * 2 ** failures), signal);
+			await delayRetry(
+				Math.min(
+					remaining,
+					loadBackoff().exponentialBackoffDelay(failures, {
+						baseMs: RENAME_RETRY_INITIAL_MS,
+						maxMs: RENAME_RETRY_MAX_MS,
+						jitter: 0,
+					}),
+				),
+				signal,
+			);
 		}
 	}
 }
