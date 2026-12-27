@@ -382,7 +382,7 @@ describe("parent IRC delivery to an active child", () => {
 		}
 	});
 
-	it("delivers two distinct parent steers in order across successive requests in default one-at-a-time mode", async () => {
+	it("coalesces two distinct parent steers in order into the next request in default one-at-a-time mode", async () => {
 		AgentRegistry.resetGlobalForTests();
 		IrcBus.resetGlobalForTests();
 		const blocker = createBlockingTool();
@@ -394,11 +394,11 @@ describe("parent IRC delivery to an active child", () => {
 					content: [{ type: "toolCall", id: "block-seq-1", name: blocker.tool.name, arguments: {} }],
 					stopReason: "toolUse",
 				},
-				{ content: ["after first steer"], stopReason: "stop" },
-				{ content: ["after second steer"], stopReason: "stop" },
+				{ content: ["after coalesced steers"], stopReason: "stop" },
 			],
 			[blocker.tool],
 		);
+		expect(child.session.agent.getSteeringMode()).toBe("one-at-a-time");
 		const registry = AgentRegistry.global();
 		registry.register({ id: "parent", displayName: "Parent", kind: "main", scope: "test", session: parent.session });
 		registry.register({
@@ -421,13 +421,13 @@ describe("parent IRC delivery to an active child", () => {
 			blocker.release();
 			await child.session.waitForIdle();
 			await turn;
-			expect(child.mock.calls).toHaveLength(3);
+			expect(child.mock.calls).toHaveLength(2);
 			const secondReqTexts = child.mock.calls[1]!.context.messages.map(messageText);
-			const thirdReqTexts = child.mock.calls[2]!.context.messages.map(messageText);
-			expect(secondReqTexts.filter(text => text.includes(firstBody))).toHaveLength(1);
-			expect(secondReqTexts.filter(text => text.includes(secondBody))).toHaveLength(0);
-			expect(thirdReqTexts.filter(text => text.includes(firstBody))).toHaveLength(1);
-			expect(thirdReqTexts.filter(text => text.includes(secondBody))).toHaveLength(1);
+			const firstIndices = secondReqTexts.flatMap((text, index) => (text.includes(firstBody) ? [index] : []));
+			const secondIndices = secondReqTexts.flatMap((text, index) => (text.includes(secondBody) ? [index] : []));
+			expect(firstIndices).toHaveLength(1);
+			expect(secondIndices).toHaveLength(1);
+			expect(firstIndices[0]!).toBeLessThan(secondIndices[0]!);
 			expect(durableIncomingBodies(child.sessionManager)).toEqual([firstBody, secondBody]);
 		} finally {
 			blocker.release();

@@ -955,6 +955,7 @@ describe("staged journal rewrite reads only new bytes", () => {
 				reopened = await SessionManager.open(journal, dir, storage);
 				storage.publishes.length = 0;
 				const movedCwd = path.resolve(path.join(dir, "moved"));
+				await fsp.mkdir(movedCwd);
 				for (const publish of ["tail", "full"] as const) {
 					const write =
 						publish === "tail" ? reopened.setCwd(movedCwd, { validate: false }) : reopened.rewriteEntries();

@@ -216,7 +216,9 @@ describe("the eval session id of an agent session", () => {
 		expect(defaultEvalSessionId({ cwd: "/tmp/second", getSessionFile: () => "" })).toBe("cwd:/tmp/second");
 
 		const shared = `session:${sessionFile}`;
-		expect(agentEvalSessionKey(shared)).toBe(agentEvalSessionKey(shared, undefined));
+		const other = "session:/tmp/sessions/other.jsonl";
+		expect(agentEvalSessionKey(shared)).not.toBe(agentEvalSessionKey(other));
+		expect(agentEvalSessionKey(shared, "child-a")).not.toBe(agentEvalSessionKey(other, "child-a"));
 		expect(agentEvalSessionKey(shared, "child-a")).not.toBe(agentEvalSessionKey(shared, "child-b"));
 		expect(agentEvalSessionKey(shared, "null")).not.toBe(agentEvalSessionKey(shared));
 	});
