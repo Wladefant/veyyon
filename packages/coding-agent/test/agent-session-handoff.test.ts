@@ -74,6 +74,24 @@ describe("AgentSession handoff", () => {
 		await session.waitForIdle();
 	}
 
+	function seedInitialMessages(manager: SessionManager): void {
+		manager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "seed" }],
+			timestamp: Date.now() - 2,
+		});
+		manager.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "seed response" }],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			stopReason: "stop",
+			usage: { ...emptyUsage(), input: 16, output: 8, totalTokens: 24 },
+			timestamp: Date.now() - 1,
+		});
+	}
+
 	async function createContinuingChild(options: {
 		id: string;
 		provider?: string;
@@ -85,6 +103,8 @@ describe("AgentSession handoff", () => {
 		contextWindow?: number;
 	}) {
 		await session.dispose();
+		sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
+		seedInitialMessages(sessionManager);
 		const mock = createMockModel({
 			id: options.modelId ?? "claude-sonnet-4-5",
 			provider: options.provider ?? "anthropic",
@@ -209,21 +229,7 @@ describe("AgentSession handoff", () => {
 			events.push(event);
 		});
 
-		sessionManager.appendMessage({
-			role: "user",
-			content: [{ type: "text", text: "seed" }],
-			timestamp: Date.now() - 2,
-		});
-		sessionManager.appendMessage({
-			role: "assistant",
-			content: [{ type: "text", text: "seed response" }],
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
-			stopReason: "stop",
-			usage: { ...emptyUsage(), input: 16, output: 8, totalTokens: 24 },
-			timestamp: Date.now() - 1,
-		});
+		seedInitialMessages(sessionManager);
 	});
 
 	afterEach(async () => {
@@ -419,6 +425,9 @@ describe("AgentSession handoff", () => {
 	});
 
 	it("emits handoff lifecycle hooks on the outgoing and replacement sessions", async () => {
+		await session.dispose();
+		sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
+		seedInitialMessages(sessionManager);
 		const extensionsResult = await loadExtensions([], tempDir.path());
 		const extensionRunner = new ExtensionRunner(
 			extensionsResult.extensions,
@@ -453,7 +462,6 @@ describe("AgentSession handoff", () => {
 			return emit(event);
 		});
 
-		await session.dispose();
 		session = new AgentSession({
 			agent: new Agent({
 				initialState: {
@@ -526,6 +534,8 @@ describe("AgentSession handoff", () => {
 			return stream;
 		};
 		await session.dispose();
+		sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
+		seedInitialMessages(sessionManager);
 		session = new AgentSession({
 			agent: new Agent({
 				initialState: {
@@ -1768,6 +1778,8 @@ describe("AgentSession handoff", () => {
 	});
 	it("preserves the persisted child contract in the fresh successor transcript", async () => {
 		await session.dispose();
+		sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
+		seedInitialMessages(sessionManager);
 		sessionManager.appendSessionInit({
 			systemPrompt: "Child system prompt",
 			task: "Investigate the assigned issue",
