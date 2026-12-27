@@ -273,6 +273,7 @@ jobs:
            shell: bash
            run: |
               desktop_source_hash=$(find crates Cargo.toml Cargo.lock rust-toolchain.toml \
+                      packages/coding-agent/test/gui-host/fixtures/noise-48x48.png \
                       -type f -print0 \
                     | sort -z \
                     | xargs -0 sha256sum \
@@ -282,6 +283,8 @@ jobs:
               echo "Desktop source hash: $desktop_source_hash"
          - name: Find prior main build with matching desktop test receipt
            id: find_desktop
+           if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+           continue-on-error: true
            env:
               GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
            shell: bash
