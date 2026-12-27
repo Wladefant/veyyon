@@ -277,9 +277,11 @@ Hosts can import `ModelRelayBrain` from `@veyyon/coding-agent/session/model-rela
 Give each session an ordered policy of distinct provider and model pairs and a nondecreasing
 `nowMs` clock in epoch milliseconds. Lane order expresses preference, cheapest first.
 `selectSessionRelayModel(session, brain, request)` from `@veyyon/coding-agent/session/model-relay-selection`
-limits selection to the session's available models and respects registry suppression. It returns
-the live model alongside the decision. An exhausted decision has no target. The host still owns
-credential rotation, replay safety, run pins and the choice to apply a temporary model switch.
+intersects the session's available models with the task's optional `request.availableModels` list
+and respects registry suppression. The host supplies the permitted set for each task phase.
+An empty list permits no fallback. The adapter returns the live model alongside the decision.
+An exhausted decision has no target. The host still owns credential rotation, replay safety,
+run pins and the choice to apply a temporary model switch.
 
 Record one settled outcome per attempt with `recordOutcome`. Verification and provider errors
 share a failure streak. Stalls and rate limits have separate thresholds. Exhausted quota, a positive

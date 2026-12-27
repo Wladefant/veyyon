@@ -56,6 +56,25 @@ it("checks session availability on every call, including review and an empty cat
 	expect(selectSessionRelayModel(session, brain)).toMatchObject({ model: null, decision: { status: "exhausted" } });
 });
 
+it("never widens a task's permitted set to escape quota or a missing provider", () => {
+	const brain = new ModelRelayBrain(policy, () => 0);
+	const primary = { ...createMockModel(), ...fast };
+	const alternate = { ...createMockModel(), ...deep };
+	const session = {
+		getAvailableModels: () => [primary, alternate],
+		modelRegistry: { isSelectorSuppressed: () => false },
+	};
+	expect(selectSessionRelayModel(session, brain, { availableModels: [fast] }).model).toBe(primary);
+	brain.recordOutcome({ lane: "fast", kind: "quota_exhausted" });
+	for (const allowed of [[], [fast], [balanced]]) {
+		expect(selectSessionRelayModel(session, brain, { availableModels: allowed })).toMatchObject({
+			model: null,
+			decision: { status: "exhausted" },
+		});
+	}
+	expect(selectSessionRelayModel(session, brain, { availableModels: [deep] }).model).toBe(alternate);
+});
+
 it("keeps the policy and its session adapter off both startup graphs", () => {
 	const modules = ["session/model-relay.ts", "session/model-relay-selection.ts"];
 	for (const entry of ["cli.ts", "main.ts"]) {

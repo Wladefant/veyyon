@@ -89,6 +89,14 @@ describe("relay handoff", () => {
 		}
 	});
 
+	it("rejects an older observation even when both snapshots have the same timestamp", () => {
+		const { brain } = startRelay();
+		const before = brain.exportRelayState();
+		brain.recordOutcome({ lane: "fast", kind: "quota_exhausted" });
+		expect(() => brain.importRelayState(before)).toThrow();
+		expect(brain.selectLane().model).toEqual(balanced);
+	});
+
 	it("does not roll back live observations or accept a deadline outside exact JSON integers", () => {
 		const { brain, clock } = startRelay();
 		const old = brain.exportRelayState();

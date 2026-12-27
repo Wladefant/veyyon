@@ -176,6 +176,20 @@ describe("opposing-family relay", () => {
 		expect(brain.selectLane().toLane).toBe("deep");
 	});
 
+	it("prefers an opposing higher rung for stuck work even when a cheaper opponent recovers", () => {
+		const alternate = { provider: "google", id: "gemini-2.5-pro" };
+		const brain = new ModelRelayBrain(
+			{
+				...policy,
+				lanes: [{ ...policy.lanes[0], model: alternate }, ...policy.lanes.slice(1)],
+			},
+			() => 0,
+		);
+		expect(brain.selectLane({ availableModels: [balanced] }).toLane).toBe("balanced");
+		expect(brain.selectLane({ purpose: "stuck", source: balanced }).model).toEqual(deep);
+		expect(brain.selectLane({ purpose: "review", source: balanced }).model).toEqual(alternate);
+	});
+
 	it("never sends work back to the same family when the only opponent is parked or absent", () => {
 		const { brain } = startRelay();
 		brain.recordOutcome({ lane: "deep", kind: "stalled" });
