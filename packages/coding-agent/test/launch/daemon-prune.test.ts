@@ -227,8 +227,8 @@ interface LiveClientRegistrationProcess {
 	pid: number;
 	register: () => void;
 	waitForAttempting: () => Promise<void>;
-	waitForCandidateAck: () => Promise<void>;
-	resumeCandidate: () => void;
+	waitForLockContentionAck: () => Promise<void>;
+	resumeLockContention: () => void;
 	waitForRegistered: () => Promise<void>;
 	queryStatus: () => Promise<"waiting" | "registered">;
 	close: () => Promise<void>;
@@ -237,30 +237,33 @@ interface LiveClientRegistrationProcess {
 async function spawnClientRegistrationProcess(
 	projectDir: string,
 	runtimeDir: string,
-	options: { gateCandidate?: boolean } = {},
+	options: { gateLockContention?: boolean } = {},
 ): Promise<LiveClientRegistrationProcess> {
 	const { env, cleanup } = hermeticSpawnEnv();
+	const expectedLockPath = path.resolve(`${daemonBrokerLeasePath(runtimeDir)}.lock`);
 	const childScript = `
 const fsPromises = require("node:fs/promises");
-const origMkdir = fsPromises.mkdir;
-let ackCandidate = false;
+const nodePath = require("node:path");
+const origLstat = fsPromises.lstat;
+let ackLockContention = false;
 let resumeResolve = null;
-const gateCandidate = ${options.gateCandidate ? "true" : "false"};
+const gateLockContention = ${options.gateLockContention ? "true" : "false"};
+const expectedLockPath = ${JSON.stringify(expectedLockPath)};
 
-fsPromises.mkdir = async function(...args) {
+fsPromises.lstat = async function(...args) {
 	const p = String(args[0]);
-	const res = await origMkdir.apply(this, args);
-	if (gateCandidate && p.includes(".candidate-") && !ackCandidate) {
-		ackCandidate = true;
-		process.stdout.write("candidate_ack\\n");
+	const res = await origLstat.apply(this, args);
+	if (gateLockContention && !ackLockContention && nodePath.resolve(p) === expectedLockPath) {
+		ackLockContention = true;
 		const { promise, resolve } = Promise.withResolvers();
 		resumeResolve = resolve;
+		process.stdout.write("lock_contention_ack\\n");
 		await promise;
 	}
 	return res;
 };
 
-// Exception: ts-no-dynamic-import: child process must hook require("node:fs/promises").mkdir before module resolution
+// Exception: ts-no-dynamic-import: child process must hook require("node:fs/promises").lstat before module resolution
 const { registerDaemonProjectPresence } = await import("./packages/coding-agent/src/launch/presence");
 const { daemonBrokerLeasePath } = await import("./packages/coding-agent/src/launch/paths");
 const { tryWithFileLock } = await import("@veyyon/utils/file-lock");
@@ -344,11 +347,33 @@ process.stdout.write("ready\\n");
 		await readUntil("attempting\n");
 	};
 
-	const waitForCandidateAck = async (): Promise<void> => {
-		await readUntil("candidate_ack\n");
+	const waitForLockContentionAck = async (): Promise<void> => {
+		while (
+			!streamBuf.includes("lock_contention_ack\n") &&
+			!streamBuf.includes("registered\n") &&
+			!streamBuf.includes("contention_violation:") &&
+			!streamBuf.includes("error:")
+		) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			streamBuf += new TextDecoder().decode(value);
+		}
+		if (streamBuf.includes("error:")) {
+			throw new Error(`Child process failed before lock contention gate: ${streamBuf}`);
+		}
+		if (streamBuf.includes("contention_violation:")) {
+			throw new Error(
+				"Client registration did not participate in broker transition lock (completed while lock held)",
+			);
+		}
+		if (!streamBuf.includes("lock_contention_ack\n")) {
+			throw new Error(`Child process did not hit contended lock gate: ${streamBuf}`);
+		}
+		const idx = streamBuf.indexOf("lock_contention_ack\n");
+		streamBuf = streamBuf.slice(idx + "lock_contention_ack\n".length);
 	};
 
-	const resumeCandidate = (): void => {
+	const resumeLockContention = (): void => {
 		child.stdin.write("resume\n");
 		child.stdin.flush();
 	};
@@ -417,8 +442,8 @@ process.stdout.write("ready\\n");
 		pid: child.pid,
 		register,
 		waitForAttempting,
-		waitForCandidateAck,
-		resumeCandidate,
+		waitForLockContentionAck,
+		resumeLockContention,
 		waitForRegistered,
 		queryStatus,
 		close,
@@ -947,7 +972,7 @@ describe("pruneDeadDaemonRuntimeDirs", () => {
 
 		// Gate prune while holding transition lock via endpoint listener
 		const child = await spawnChildEndpointListener(targetScope, { gatePing: true });
-		const clientProc = await spawnClientRegistrationProcess(projectDir, targetScope, { gateCandidate: true });
+		const clientProc = await spawnClientRegistrationProcess(projectDir, targetScope, { gateLockContention: true });
 
 		try {
 			await fs.utimes(targetScope, STALE, STALE);
@@ -960,8 +985,9 @@ describe("pruneDeadDaemonRuntimeDirs", () => {
 			// 2. Start client registration in real child
 			clientProc.register();
 
-			// 3. Wait for child to execute initial runtime mkdir, then pause in candidate lock preparation
-			await clientProc.waitForCandidateAck();
+			// 3. Wait for child to execute initial runtime mkdir/stat and pause on the contended broker.pid.lock probe
+			await clientProc.waitForLockContentionAck();
+			expect(await clientProc.queryStatus()).toBe("waiting");
 
 			// 4. Close endpoint listener so prune witness settles as inconclusive for dead PID,
 			// retiring and detaching the scope (rename to tombstone and delete)
@@ -972,7 +998,7 @@ describe("pruneDeadDaemonRuntimeDirs", () => {
 			expect(await fs.stat(targetScope).catch(() => null)).toBeNull();
 
 			// 5. Resume child registration: child must retry, recreate scope and client dirs, and succeed
-			clientProc.resumeCandidate();
+			clientProc.resumeLockContention();
 			await clientProc.waitForRegistered();
 
 			// 6. Verify registration recreated scope, exactly one client entry exists, and presence is live
