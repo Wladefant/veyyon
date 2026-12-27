@@ -24,7 +24,26 @@ runs:
              exit 1
            fi
            pin="bun-v${version}"
-           echo "BUN_INSTALL_CACHE_DIR=${HOME}/.bun/install/cache" >> "$GITHUB_ENV"
+           # Isolate the Bun package store under the workspace parent (`../.bun/install/cache`)
+           # so co-located runners sharing one HOME (e.g. veyyon-ci-de1 and veyyon-ci-de1-2)
+           # do not race on concurrent actions/cache extraction and bun install.
+           # Scoping HOME/USERPROFILE on the actions/cache step to cache_home lets
+           # actions/cache keep the constant literal path `~/.bun/install/cache` (one shared
+           # cache version hash across every runner) while extracting `../.bun/install/cache`
+           # into each runner's own workspace parent.
+           workspace_dir="${GITHUB_WORKSPACE:-$PWD}"
+           if [ "${RUNNER_OS:-}" = "Windows" ]; then
+             workspace_dir="$(cygpath -u "${workspace_dir}")"
+           fi
+           cache_home="$(cd "${workspace_dir}/.." && pwd -P)"
+           cache_dir="${cache_home%/}/.bun/install/cache"
+           if [ "${RUNNER_OS:-}" = "Windows" ]; then
+             cache_home="$(cygpath -w "${cache_home}")"
+             cache_dir="$(cygpath -w "${cache_dir}")"
+           fi
+           echo "cache_home=${cache_home}" >> "$GITHUB_OUTPUT"
+           echo "cache_dir=${cache_dir}" >> "$GITHUB_OUTPUT"
+           echo "BUN_INSTALL_CACHE_DIR=${cache_dir}" >> "$GITHUB_ENV"
            installed=""
            if command -v bun >/dev/null 2>&1; then
              installed="$(bun --version)"
@@ -78,6 +97,9 @@ runs:
       - name: Cache bun store
         id: cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        env:
+           HOME: ${{ steps.env.outputs.cache_home }}
+           USERPROFILE: ${{ steps.env.outputs.cache_home }}
         with:
            path: ~/.bun/install/cache
            # The workspace lockfile, by exact path. A `**/bun.lock` glob also walks
@@ -85,14 +107,17 @@ runs:
            # repository carries its own lockfile that appears and disappears while a
            # job runs; the save phase of a native build then fails the whole job with
            # "hashFiles('**/bun.lock') failed. Fail to hash files under directory".
-           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+           # Prefix `bun-ws-` versions the workspace-parent archive layout
+           # (`../.bun/install/cache`) so stale home-level caches are never restored.
+           key: bun-ws-${{ runner.os }}-${{ hashFiles('bun.lock') }}
            restore-keys: |
-             bun-${{ runner.os }}-
+             bun-ws-${{ runner.os }}-
 
       - name: Bun cache diagnostic
         shell: ${{ inputs.shell }}
         env:
            CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+           EXPECTED_CACHE: ${{ steps.env.outputs.cache_dir }}
            RUNNER_NAME: ${{ runner.name }}
         run: |
            # 1. Effective cache and environment inspection
@@ -103,10 +128,15 @@ runs:
            echo "HOME=${HOME:-<unset>}"
            echo "RUNNER_NAME=${RUNNER_NAME:-<unset>}"
            echo "cache-hit: ${CACHE_HIT:-false}"
-           expected_cache="${HOME}/.bun/install/cache"
-           echo "expected cached path: ${expected_cache} (~/.bun/install/cache)"
+           expected_cache="${EXPECTED_CACHE:-${HOME}/.bun/install/cache}"
+           cache_populated=false
+           if [ -d "${expected_cache}" ] && [ -n "$(ls -A "${expected_cache}" 2>/dev/null || true)" ]; then
+             cache_populated=true
+           fi
+           echo "expected cached path: ${expected_cache}"
+           echo "cache-populated: ${cache_populated}"
 
-           echo "::notice title=Bun cache diagnostic::effective_cache=${effective_cache:-unknown}, expected_cache=~/.bun/install/cache, cache_hit=${CACHE_HIT:-false}, runner=${RUNNER_NAME:-unknown}, BUN_INSTALL=${BUN_INSTALL:-unset}"
+           echo "::notice title=Bun cache diagnostic::effective_cache=${effective_cache:-unknown}, expected_cache=${expected_cache}, cache_hit=${CACHE_HIT:-false}, cache_populated=${cache_populated}, runner=${RUNNER_NAME:-unknown}, BUN_INSTALL=${BUN_INSTALL:-unset}"
 
            # 2. Read only the allowed [install.cache] scalar settings.
            for cfg in "bunfig.toml" "${HOME}/.bunfig.toml"; do
@@ -162,10 +192,18 @@ runs:
         run: |
            start_date="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date 2>/dev/null || true)"
            install_completed=false
+           retried=false
+           retry_cache=""
+           cleanup_retry_cache() {
+             if [ -n "$retry_cache" ] && [ -d "$retry_cache" ]; then
+               rm -rf -- "$retry_cache" 2>/dev/null || true
+             fi
+           }
            on_signal() {
              status=$1
              elapsed=$SECONDS
-             echo "::notice title=Bun install timing::status=timeout/terminated (${status}) elapsed=${elapsed}s (start=${start_date})"
+             cleanup_retry_cache
+             echo "::notice title=Bun install timing::status=timeout/terminated (${status}) elapsed=${elapsed}s retried=${retried} (start=${start_date})"
              trap - HUP INT TERM EXIT
              exit "$status"
            }
@@ -176,37 +214,46 @@ runs:
              status=$?
              elapsed=$SECONDS
              trap - HUP INT TERM EXIT
+             cleanup_retry_cache
              if [ "$install_completed" != "true" ] && [ "$status" -eq 0 ]; then
                status=143
              fi
-             if [ "$status" -eq 124 ] || [ "$status" -eq 129 ] || [ "$status" -eq 130 ] || [ "$status" -eq 143 ]; then
-               echo "::notice title=Bun install timing::status=timeout/terminated (${status}) elapsed=${elapsed}s (start=${start_date})"
+             if [ "$status" -eq 124 ] || [ "$status" -eq 129 ] || [ "$status" -eq 130 ] || [ "$status" -eq 137 ] || [ "$status" -eq 143 ]; then
+               echo "::notice title=Bun install timing::status=timeout/terminated (${status}) elapsed=${elapsed}s retried=${retried} (start=${start_date})"
              else
-               echo "::notice title=Bun install timing::status=${status} elapsed=${elapsed}s (start=${start_date})"
+               echo "::notice title=Bun install timing::status=${status} elapsed=${elapsed}s retried=${retried} (start=${start_date})"
              fi
              exit "$status"
            }
            trap on_exit EXIT
            SECONDS=0
 
-           # The shared bun store (actions/cache) can hand a job a corrupt or
-           # partially written tarball when parallel jobs touch the same cache
-           # entry, so `bun install` aborts with `Fail extracting tarball for
-           # "<pkg>"`. That blob is content-hash-named, not derivable from the
-           # package name, so we can't evict just the bad entry — instead retry
-           # the install against a fresh job-local cache dir, forcing a clean
-           # re-download without mutating the shared store other concurrent jobs
-           # rely on. The warm shared cache stays the fast path; the cold retry
-           # only runs on the rare corruption (also covers a transient network
-           # blip on attempt 1).
+           # A restored bun store can still hand a job a corrupt or partially
+           # written tarball, so `bun install` aborts with `Fail extracting
+           # tarball for "<pkg>"`. That blob is content-hash-named, not
+           # derivable from the package name, so we can't evict just the bad
+           # entry — instead retry once against a fresh job-local cache dir,
+           # forcing a clean re-download without mutating the persistent runner
+           # store. Skip the retry when attempt 1 was timed out or terminated
+           # so a stalled install cannot burn the prepare budget twice.
+           attempt1_status=0
            if bun install --frozen-lockfile; then
              install_completed=true
              exit 0
+           else
+             attempt1_status=$?
            fi
-           echo "::warning title=bun install retry::shared bun store install failed; retrying with a clean job-local cache"
+           if [ "$attempt1_status" -eq 124 ] || [ "$attempt1_status" -eq 129 ] || [ "$attempt1_status" -eq 130 ] || [ "$attempt1_status" -eq 137 ] || [ "$attempt1_status" -eq 143 ]; then
+             install_completed=true
+             exit "$attempt1_status"
+           fi
+           retried=true
+           echo "::warning title=bun install retry::bun store install failed (exit ${attempt1_status}); retrying with a clean job-local cache"
            retry_cache="$(mktemp -d "${RUNNER_TEMP:-/tmp}/bun-cache-retry.XXXXXX")"
-           bun install --frozen-lockfile --cache-dir="$retry_cache"
+           attempt2_status=0
+           bun install --frozen-lockfile --cache-dir="$retry_cache" || attempt2_status=$?
            install_completed=true
+           exit "$attempt2_status"
 
       - name: Generate source codegen
         shell: ${{ inputs.shell }}
