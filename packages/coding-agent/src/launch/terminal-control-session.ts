@@ -156,10 +156,20 @@ function createSteeringInbox(mode: InteractiveMode) {
 	let verified = false;
 	const replayed = new Set<string>();
 	let alertedId: string | undefined;
+	let stallTimer: NodeJS.Timeout | undefined;
+	let stopped = false;
+
+	const disarmStallTimer = () => {
+		if (stallTimer === undefined) return;
+		clearInterval(stallTimer);
+		stallTimer = undefined;
+	};
+
 	const refresh = () => {
 		try {
 			({ pending, withdrawn } = readPendingSteering(journal));
 			verified = true;
+			if (!pending.size) disarmStallTimer();
 		} catch {
 			verified = false;
 			logger.warn("Cannot read terminal steering custody; leaving input in the journal", {
@@ -168,9 +178,44 @@ function createSteeringInbox(mode: InteractiveMode) {
 		}
 		return verified;
 	};
+
+	const checkStall = () => {
+		if (stopped || !pending.size) {
+			disarmStallTimer();
+			return;
+		}
+		// Keep the timer armed while another session is displayed so returning resumes alerting.
+		if (mode.sessionManager !== journal) return;
+		if (!refresh() || !pending.size) return;
+		const oldest = pending.values().next().value;
+		if (!oldest || oldest.messageId === alertedId || Date.now() - oldest.acceptedAt < STEERING_ALERT_MS) return;
+		alertedId = oldest.messageId;
+		const waitReason = mode.session.isRetrying
+			? "provider retry"
+			: mode.session.hasPostPromptWork
+				? "post-turn work"
+				: mode.session.heartbeatPhase || "idle without queue consumption";
+		logger.warn("Accepted steering has not reached a turn", {
+			sessionId: oldest.sessionId,
+			messageId: oldest.messageId,
+			ageMs: Date.now() - oldest.acceptedAt,
+			waitReason,
+		});
+		mode.session.emitNotice("warning", `Steering ${oldest.messageId} has not reached a turn: ${waitReason}.`);
+	};
+
+	// Keep no timer armed while no accepted steering is pending: a resting session wakes for no one.
+	const armStallTimer = () => {
+		if (stopped || stallTimer !== undefined || !pending.size) return;
+		stallTimer = setInterval(checkStall, STEERING_ALERT_MS);
+		stallTimer.unref();
+	};
+
 	return {
 		async recover() {
 			if (!refresh() || !pending.size) return;
+			// Arm before replay verification so a stale journal or failed re-read still monitors pending input.
+			armStallTimer();
 			try {
 				await journal.assertReplayJournalCurrent();
 			} catch {
@@ -179,7 +224,8 @@ function createSteeringInbox(mode: InteractiveMode) {
 				return;
 			}
 			const owner = journal;
-			if (!refresh()) return;
+			if (!refresh() || !pending.size) return;
+			armStallTimer();
 			for (const record of pending.values()) {
 				if (mode.sessionManager !== owner || mode.isShuttingDown) return;
 				const options: TerminalDeliveryOptions = {
@@ -219,10 +265,15 @@ function createSteeringInbox(mode: InteractiveMode) {
 			const owner = mode.sessionManager;
 			if (owner !== journal) {
 				journal = owner;
+				pending = new Map();
+				withdrawn = new Set();
 				replayed.clear();
+				alertedId = undefined;
 				verified = false;
+				disarmStallTimer();
 			}
 			if (!verified && !refresh()) throw new TerminalNotReadyError("Cannot verify terminal steering custody");
+			armStallTimer();
 			if (replayed.has(messageId) || withdrawn.has(messageId)) return "duplicate";
 			const previous = pending.get(messageId);
 			if (previous && (previous.text !== text || previous.mode !== behavior)) {
@@ -240,6 +291,7 @@ function createSteeringInbox(mode: InteractiveMode) {
 				};
 				owner.appendCustomEntry(PENDING_TERMINAL_STEERING, record);
 				pending.set(messageId, record);
+				armStallTimer();
 			}
 			try {
 				await owner.ensureOnDisk();
@@ -249,23 +301,9 @@ function createSteeringInbox(mode: InteractiveMode) {
 			}
 			return "recorded";
 		},
-		checkStall() {
-			if (mode.sessionManager !== journal || !pending.size || !refresh()) return;
-			const oldest = pending.values().next().value;
-			if (!oldest || oldest.messageId === alertedId || Date.now() - oldest.acceptedAt < STEERING_ALERT_MS) return;
-			alertedId = oldest.messageId;
-			const waitReason = mode.session.isRetrying
-				? "provider retry"
-				: mode.session.hasPostPromptWork
-					? "post-turn work"
-					: mode.session.heartbeatPhase || "idle without queue consumption";
-			logger.warn("Accepted steering has not reached a turn", {
-				sessionId: oldest.sessionId,
-				messageId: oldest.messageId,
-				ageMs: Date.now() - oldest.acceptedAt,
-				waitReason,
-			});
-			mode.session.emitNotice("warning", `Steering ${oldest.messageId} has not reached a turn: ${waitReason}.`);
+		stop() {
+			stopped = true;
+			disarmStallTimer();
 		},
 	};
 }
@@ -519,11 +557,13 @@ export async function startTerminalControl(mode: InteractiveMode): Promise<Termi
 				stopSecretEvents();
 			};
 		},
+	}).catch(error => {
+		steering.stop();
+		throw error;
 	});
-	const timer = setInterval(steering.checkStall, STEERING_ALERT_MS).unref();
 	return Object.assign(
 		() => {
-			clearInterval(timer);
+			steering.stop();
 			control();
 		},
 		{ refreshIdentity: control.refreshIdentity },
