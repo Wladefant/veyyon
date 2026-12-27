@@ -1,7 +1,7 @@
 // WHY: Telegram messages reached a large busy session minutes late and the daemon reported them as
 // failed (Wladefant/veyyon#505). The terminal must acknowledge a delivery at once, before the work
 // that can block, and must never convert the whole journal again for a new leaf.
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, spyOn, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as net from "node:net";
 import * as os from "node:os";
@@ -861,4 +861,326 @@ test("the ack is written before a delivery that blocks the event loop starts", a
 	expect(client.frames.findIndex(frame => frame.id === "a")).toBeLessThan(
 		client.frames.findIndex(frame => frame.event?.kind === "delivery"),
 	);
+});
+
+test("arms the steering stall timer only while accepted steering is pending", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "terminal-steer-timer-"));
+	cleanup.push(() => fs.rm(root, { recursive: true, force: true }));
+	const configDirSpy = spyOn(utils, "getConfigRootDir").mockReturnValue(root);
+	vi.useFakeTimers({ now: new Date("2026-07-22T10:00:00Z") });
+	let manager = SessionManager.create(root, root);
+	let closeFirst: (() => void) | undefined;
+	let closeReopened: (() => void) | undefined;
+	const notices: Array<{ level: string; message: string }> = [];
+	const mode = {
+		get sessionManager() {
+			return manager;
+		},
+		session: {
+			isStreaming: true,
+			isCompacting: false,
+			isRetrying: false,
+			hasPostPromptWork: false,
+			heartbeatPhase: "waiting",
+			steer: async () => {},
+			followUp: async () => {},
+			emitNotice: (level: string, message: string) => {
+				notices.push({ level, message });
+			},
+		},
+		isShuttingDown: false,
+		isInitialized: true,
+	};
+	try {
+		closeFirst = await startTerminalControl(mode as never);
+		expect(vi.getTimerCount()).toBe(0);
+
+		const owner = await readOwner(root);
+		const firstId = `telegram-${"1".repeat(64)}`;
+		const firstText = `first steer\n[telegram-delivery id=${firstId}]`;
+		const firstReply = (await rpc(owner, "deliver", { messageId: firstId, text: firstText, mode: "steer" })).response;
+		expect(firstReply).toMatchObject({ ok: true, result: "steered" });
+
+		vi.advanceTimersByTime(60_000);
+		expect(notices).toEqual([{ level: "warning", message: `Steering ${firstId} has not reached a turn: waiting.` }]);
+
+		manager.appendMessage({ role: "user", content: firstText, timestamp: Date.now() });
+		vi.advanceTimersByTime(60_000);
+		for (let pumps = 0; vi.getTimerCount() > 0 && pumps < 200; pumps++) {
+			await fs.stat(root);
+		}
+		expect(vi.getTimerCount()).toBe(0);
+
+		const secondId = `telegram-${"2".repeat(64)}`;
+		const secondText = `second steer\n[telegram-delivery id=${secondId}]`;
+		const secondReply = (await rpc(owner, "deliver", { messageId: secondId, text: secondText, mode: "steer" }))
+			.response;
+		expect(secondReply).toMatchObject({ ok: true, result: "steered" });
+		await manager.ensureOnDisk();
+		const file = manager.getSessionFile()!;
+		closeFirst();
+		closeFirst = undefined;
+		await manager.close();
+
+		notices.length = 0;
+		manager = await SessionManager.open(file, undefined, undefined, { suppressBreadcrumb: true });
+		closeReopened = await startTerminalControl(mode as never);
+		expect(vi.getTimerCount()).toBe(1);
+
+		vi.advanceTimersByTime(60_000);
+		expect(notices).toEqual([{ level: "warning", message: `Steering ${secondId} has not reached a turn: waiting.` }]);
+
+		manager.appendMessage({ role: "user", content: secondText, timestamp: Date.now() });
+		vi.advanceTimersByTime(60_000);
+		expect(vi.getTimerCount()).toBe(0);
+	} finally {
+		closeReopened?.();
+		closeFirst?.();
+		vi.useRealTimers();
+		configDirSpy.mockRestore();
+		await manager.close();
+	}
+});
+
+test("keeps the steering stall timer armed when recovery fails or steering persistence throws", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "terminal-steer-recover-fail-"));
+	cleanup.push(() => fs.rm(root, { recursive: true, force: true }));
+	const configDirSpy = spyOn(utils, "getConfigRootDir").mockReturnValue(root);
+	vi.useFakeTimers({ now: new Date("2026-07-22T10:00:00Z") });
+	const openedManagers: SessionManager[] = [];
+	const closeHandles: Array<() => void> = [];
+	let manager!: SessionManager;
+	const notices: Array<{ level: string; message: string }> = [];
+	const steered: string[] = [];
+	const mode = {
+		get sessionManager() {
+			return manager;
+		},
+		session: {
+			isStreaming: true,
+			isCompacting: false,
+			isRetrying: false,
+			hasPostPromptWork: false,
+			heartbeatPhase: "waiting",
+			steer: async (text: string) => {
+				steered.push(text);
+			},
+			followUp: async () => {},
+			emitNotice: (level: string, message: string) => {
+				notices.push({ level, message });
+			},
+		},
+		isShuttingDown: false,
+		isInitialized: true,
+	};
+	const createPersistedPendingFile = async (messageId: string, text: string) => {
+		await fs.rm(path.join(root, "run", "terminals"), { recursive: true, force: true });
+		const seed = SessionManager.create(root, root);
+		openedManagers.push(seed);
+		manager = seed;
+		const closeSeed = await startTerminalControl(mode as never);
+		closeHandles.push(closeSeed);
+		const owner = await readOwner(root);
+		const reply = (await rpc(owner, "deliver", { messageId, text, mode: "steer" })).response;
+		expect(reply).toMatchObject({ ok: true, result: "steered" });
+		await seed.ensureOnDisk();
+		const file = seed.getSessionFile()!;
+		closeSeed();
+		closeHandles.pop();
+		await seed.close();
+		await fs.rm(path.join(root, "run", "terminals"), { recursive: true, force: true });
+		for (let pumps = 0; vi.getTimerCount() > 0 && pumps < 200; pumps++) {
+			await fs.stat(root);
+		}
+		steered.length = 0;
+		notices.length = 0;
+		return file;
+	};
+	try {
+		// 1. Stale journal during recover(): assertReplayJournalCurrent rejects, timer stays armed and alerts.
+		const staleId = `telegram-${"a".repeat(64)}`;
+		const staleText = `stale recover\n[telegram-delivery id=${staleId}]`;
+		const staleFile = await createPersistedPendingFile(staleId, staleText);
+		manager = await SessionManager.open(staleFile, undefined, undefined, { suppressBreadcrumb: true });
+		openedManagers.push(manager);
+		await fs.appendFile(
+			staleFile,
+			`${JSON.stringify({
+				type: "custom",
+				id: "foreign-stale",
+				parentId: null,
+				timestamp: new Date().toISOString(),
+				customType: "foreign:marker",
+				data: {},
+			})}\n`,
+		);
+		const closeStale = await startTerminalControl(mode as never);
+		closeHandles.push(closeStale);
+		expect(steered).toEqual([]);
+		expect(vi.getTimerCount()).toBe(1);
+		vi.advanceTimersByTime(60_000);
+		expect(notices).toEqual([{ level: "warning", message: `Steering ${staleId} has not reached a turn: waiting.` }]);
+		closeStale();
+		closeHandles.pop();
+		expect(vi.getTimerCount()).toBe(0);
+
+		// 2. Failing second refresh() during recover(): timer stays armed and alerts once reads recover.
+		const rereadId = `telegram-${"b".repeat(64)}`;
+		const rereadText = `reread fail\n[telegram-delivery id=${rereadId}]`;
+		const rereadFile = await createPersistedPendingFile(rereadId, rereadText);
+		manager = await SessionManager.open(rereadFile, undefined, undefined, { suppressBreadcrumb: true });
+		openedManagers.push(manager);
+		let assertCalls = 0;
+		let failNextRead = false;
+		const realAssert = manager.assertReplayJournalCurrent.bind(manager);
+		const realGetEntries = manager.getEntries.bind(manager);
+		spyOn(manager, "assertReplayJournalCurrent").mockImplementation(async () => {
+			await realAssert();
+			assertCalls++;
+			// Call 1 belongs to OperatorAnswerInbox.recover(); call 2 belongs to steering.recover().
+			if (assertCalls === 2) failNextRead = true;
+		});
+		spyOn(manager, "getEntries").mockImplementation(() => {
+			if (failNextRead) {
+				failNextRead = false;
+				throw new Error("transient journal read failure");
+			}
+			return realGetEntries();
+		});
+		const closeReread = await startTerminalControl(mode as never);
+		closeHandles.push(closeReread);
+		expect(steered).toEqual([]);
+		expect(vi.getTimerCount()).toBe(1);
+		vi.advanceTimersByTime(60_000);
+		expect(notices).toEqual([{ level: "warning", message: `Steering ${rereadId} has not reached a turn: waiting.` }]);
+		closeReread();
+		closeHandles.pop();
+		expect(vi.getTimerCount()).toBe(0);
+
+		// 3. Draining during recover()'s journal verification disarms immediately without waiting 60s.
+		const drainedId = `telegram-${"c".repeat(64)}`;
+		const drainedText = `drained during recover\n[telegram-delivery id=${drainedId}]`;
+		const drainedFile = await createPersistedPendingFile(drainedId, drainedText);
+		manager = await SessionManager.open(drainedFile, undefined, undefined, { suppressBreadcrumb: true });
+		openedManagers.push(manager);
+		let drainAssertCalls = 0;
+		const drainRealAssert = manager.assertReplayJournalCurrent.bind(manager);
+		spyOn(manager, "assertReplayJournalCurrent").mockImplementation(async () => {
+			await drainRealAssert();
+			drainAssertCalls++;
+			if (drainAssertCalls === 2) {
+				manager.appendMessage({ role: "user", content: drainedText, timestamp: Date.now() });
+			}
+		});
+		const closeDrained = await startTerminalControl(mode as never);
+		closeHandles.push(closeDrained);
+		expect(steered).toEqual([]);
+		expect(vi.getTimerCount()).toBe(0);
+		closeDrained();
+		closeHandles.pop();
+		await fs.rm(path.join(root, "run", "terminals"), { recursive: true, force: true });
+
+		// 4. Failed persist in record(): timer is armed before ensureOnDisk/sync and alerts on stall.
+		notices.length = 0;
+		manager = SessionManager.create(root, root);
+		openedManagers.push(manager);
+		const closePersist = await startTerminalControl(mode as never);
+		closeHandles.push(closePersist);
+		expect(vi.getTimerCount()).toBe(0);
+		spyOn(manager, "sync").mockRejectedValueOnce(new Error("disk full"));
+		const persistOwner = await readOwner(root);
+		const persistFailId = `telegram-${"d".repeat(64)}`;
+		const persistFailText = `persist fail\n[telegram-delivery id=${persistFailId}]`;
+		const persistReply = (
+			await rpc(persistOwner, "deliver", { messageId: persistFailId, text: persistFailText, mode: "steer" })
+		).response;
+		expect(persistReply).toMatchObject({ ok: false, error: "Error: Terminal could not persist steering" });
+		for (let pumps = 0; vi.getTimerCount() > 1 && pumps < 200; pumps++) {
+			await fs.stat(root);
+		}
+		expect(vi.getTimerCount()).toBe(1);
+		vi.advanceTimersByTime(60_000);
+		expect(notices).toEqual([
+			{ level: "warning", message: `Steering ${persistFailId} has not reached a turn: waiting.` },
+		]);
+		manager.appendMessage({ role: "user", content: persistFailText, timestamp: Date.now() });
+		vi.advanceTimersByTime(60_000);
+		expect(vi.getTimerCount()).toBe(0);
+		closePersist();
+		closeHandles.pop();
+	} finally {
+		for (const close of closeHandles.splice(0).reverse()) close();
+		vi.useRealTimers();
+		configDirSpy.mockRestore();
+		for (const opened of openedManagers) await opened.close();
+	}
+});
+
+test("keeps the steering stall timer armed across an A -> B -> A session switch and alerts once A returns", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "terminal-steer-switch-"));
+	cleanup.push(() => fs.rm(root, { recursive: true, force: true }));
+	const configDirSpy = spyOn(utils, "getConfigRootDir").mockReturnValue(root);
+	vi.useFakeTimers({ now: new Date("2026-07-22T10:00:00Z") });
+	const managerA = SessionManager.create(root, root);
+	const managerB = SessionManager.create(root, root);
+	let activeManager = managerA;
+	let closeControl: (() => void) | undefined;
+	const notices: Array<{ level: string; message: string }> = [];
+	const mode = {
+		get sessionManager() {
+			return activeManager;
+		},
+		session: {
+			isStreaming: true,
+			isCompacting: false,
+			isRetrying: false,
+			hasPostPromptWork: false,
+			heartbeatPhase: "waiting",
+			steer: async () => {},
+			followUp: async () => {},
+			emitNotice: (level: string, message: string) => {
+				notices.push({ level, message });
+			},
+		},
+		isShuttingDown: false,
+		isInitialized: true,
+	};
+	try {
+		closeControl = await startTerminalControl(mode as never);
+		expect(vi.getTimerCount()).toBe(0);
+
+		const owner = await readOwner(root);
+		const idA = `telegram-${"e".repeat(64)}`;
+		const textA = `session A steer\n[telegram-delivery id=${idA}]`;
+		const reply = (await rpc(owner, "deliver", { messageId: idA, text: textA, mode: "steer" })).response;
+		expect(reply).toMatchObject({ ok: true, result: "steered" });
+		for (let pumps = 0; vi.getTimerCount() > 1 && pumps < 200; pumps++) {
+			await fs.stat(root);
+		}
+		expect(vi.getTimerCount()).toBe(1);
+
+		// Switch away to session B: ticks must neither alert on B nor disarm A's stall timer.
+		activeManager = managerB;
+		vi.advanceTimersByTime(60_000);
+		expect(notices).toEqual([]);
+		expect(vi.getTimerCount()).toBe(1);
+		vi.advanceTimersByTime(60_000);
+		expect(notices).toEqual([]);
+		expect(vi.getTimerCount()).toBe(1);
+
+		// Return to session A: the still-armed timer raises A's stall alert on the next tick.
+		activeManager = managerA;
+		vi.advanceTimersByTime(60_000);
+		expect(notices).toEqual([{ level: "warning", message: `Steering ${idA} has not reached a turn: waiting.` }]);
+
+		managerA.appendMessage({ role: "user", content: textA, timestamp: Date.now() });
+		vi.advanceTimersByTime(60_000);
+		expect(vi.getTimerCount()).toBe(0);
+	} finally {
+		closeControl?.();
+		vi.useRealTimers();
+		configDirSpy.mockRestore();
+		await managerB.close();
+		await managerA.close();
+	}
 });
