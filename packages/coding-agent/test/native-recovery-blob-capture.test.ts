@@ -5,6 +5,7 @@ import {
 	mkdir,
 	mkdtemp,
 	open,
+	readdir,
 	readFile,
 	rename,
 	rm,
@@ -722,6 +723,10 @@ describe("native recovery", () => {
 		await writeFile(file, original);
 		const identity = { version: 1 as const, targetNode: "laptop-b", transferId: "transfer-1", transferEpoch: 9 };
 		await persistNativeHandoffIdentity(file, identity);
+		if (process.platform !== "win32") {
+			expect((await stat(file)).mode & 0o777).toBe(0o600);
+		}
+		expect((await readdir(root)).filter(name => name.endsWith(".tmp"))).toEqual([]);
 		const source = await readFile(file, "utf8");
 		const sourceHeader = JSON.parse(source.split("\n")[0]!) as Record<string, unknown>;
 		expect(sourceHeader.checkpointHandoff).toEqual(identity);

@@ -74,9 +74,27 @@ export type AtomicWriteSyncOptions = Omit<AtomicWriteOptions, "retryRename">;
 // process cannot make a later writer truncate a file it does not own.
 let tempCounter = 0;
 
+const TEMP_SUFFIX = ".tmp";
+
 function nextTempPath(dir: string, targetBasename: string): string {
 	tempCounter = (tempCounter + 1) >>> 0;
-	return path.join(dir, `.${targetBasename}.${process.pid}.${tempCounter}.tmp`);
+	return path.join(dir, `.${targetBasename}.${process.pid}.${tempCounter}${TEMP_SUFFIX}`);
+}
+
+/**
+ * Whether `entryName` is a staging temp sibling created by this module for
+ * `targetBasename` (`.<targetBasename>.<pid>.<counter>.tmp`).
+ *
+ * Callers that inspect or sweep stray temps left after a hard kill (`SIGKILL`
+ * or power loss) ask the owner instead of duplicating the temp-name format.
+ */
+export function isAtomicWriteTempName(entryName: string, targetBasename: string): boolean {
+	if (!targetBasename || targetBasename.includes("/") || targetBasename.includes("\\")) return false;
+	const prefix = `.${targetBasename}.`;
+	if (entryName.length <= prefix.length + TEMP_SUFFIX.length) return false;
+	if (!entryName.startsWith(prefix) || !entryName.endsWith(TEMP_SUFFIX)) return false;
+	const middle = entryName.slice(prefix.length, -TEMP_SUFFIX.length);
+	return /^\d+\.\d+$/.test(middle);
 }
 
 function removeTempSync(tmpPath: string): void {

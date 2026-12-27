@@ -765,6 +765,7 @@ describe("history read bounded regressions", () => {
 			const origOpen = nodeFs.promises.open;
 			const openSpy = spyOn(nodeFs.promises, "open").mockImplementation(async (...args) => {
 				const handle = await origOpen(...args);
+				if (String(args[0]) !== sessionFilePath) return handle;
 				handleObserved = handle;
 				const origClose = handle.close.bind(handle);
 				handle.close = async () => {

@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { serializeTitleSlot } from "@veyyon/kernel/session/session-title-slot";
@@ -42,6 +42,9 @@ test("native handoff identity fails closed without matching recovery marker and 
 	expect(consumed?.marker.resumeToken).toBe("a-resume-capability-long-enough");
 	expect(consumed?.marker.epoch).toBe(8);
 	expect(JSON.parse(await readFile(markerPath, "utf8"))).not.toHaveProperty("claimToken");
+	if (process.platform !== "win32") {
+		expect((await stat(markerPath)).mode & 0o777).toBe(0o600);
+	}
 	expect((await readdir(sessions)).filter(name => name.endsWith(".tmp"))).toEqual([]);
 
 	await rm(markerPath);
@@ -61,6 +64,20 @@ test("a failed resume-marker rename removes the temporary capability", async () 
 		/Could not persist the rotated session resume capability/,
 	);
 	expect(await readdir(root)).toEqual(["checkpoint-ownership.json"]);
+});
+
+test("persistSessionResumeCapability refuses a symlinked ownership marker without modifying its target", async () => {
+	const root = await mkdtemp(join(tmpdir(), "session-ownership-symlink-"));
+	roots.push(root);
+	const outside = join(root, "outside.json");
+	await writeFile(outside, "ORIGINAL_OUTSIDE_CONTENT");
+	const markerPath = join(root, "checkpoint-ownership.json");
+	await symlink(outside, markerPath, "file");
+	await expect(
+		persistSessionResumeCapability(markerPath, marker, "a-resume-capability-long-enough", 8),
+	).rejects.toThrow(/Could not persist the rotated session resume capability/);
+	expect(await readFile(outside, "utf8")).toBe("ORIGINAL_OUTSIDE_CONTENT");
+	expect((await readdir(root)).filter(name => name.endsWith(".tmp"))).toEqual([]);
 });
 
 test("ownership sidecars reject overlong capabilities and 64 KiB overflow before admission", async () => {

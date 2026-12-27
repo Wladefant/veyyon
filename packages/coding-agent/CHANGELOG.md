@@ -15,6 +15,7 @@
 
 ### Changed
 
+- Route native checkpoint handoff identity updates, session ownership resume-capability rotations, and history directory index cache writes through `atomicWriteFile` from `@veyyon/utils/atomic-write` ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Select browser `:has-text()` innermost matches in reverse tree order with ancestor marking and cached `<head>` membership instead of pairwise containment scans ([Refs #1441](https://github.com/Wladefant/veyyon/issues/1441)).
 
 ### Fixed
