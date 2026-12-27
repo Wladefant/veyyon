@@ -8,12 +8,16 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { loadNewestToolFailureIndex, parseToolFailureIndex, type ToolFailureIndexRow } from "./tool-failure-index";
+import {
+	loadNewestToolFailureIndex,
+	parseToolFailureIndex,
+	type ToolFailureIndexRow,
+} from "../../engine/corpus/tool-failure-index";
 
 const tempRoots: string[] = [];
 
 afterEach(async () => {
-	await Promise.all(tempRoots.splice(0).map((root) => fs.rm(root, { recursive: true, force: true })));
+	await Promise.all(tempRoots.splice(0).map(root => fs.rm(root, { recursive: true, force: true })));
 });
 
 async function tempRoot(): Promise<string> {
@@ -50,7 +54,7 @@ function validRow(overrides: Partial<ToolFailureIndexRow> = {}): ToolFailureInde
 }
 
 function jsonl(...rows: unknown[]): string {
-	return rows.map((value) => JSON.stringify(value)).join("\n");
+	return rows.map(value => JSON.stringify(value)).join("\n");
 }
 
 describe("tool-failure index row parsing", () => {
@@ -131,10 +135,18 @@ describe("newest tool-failure index directory loading", () => {
 		for (const day of ["2026-10-25", "2026-10-27"]) {
 			const directory = path.join(root, day);
 			await fs.mkdir(directory, { recursive: true });
-			await fs.writeFile(path.join(directory, "tool-errors.jsonl"), jsonl(validRow({ session_id: `private-${day}` })));
+			await fs.writeFile(
+				path.join(directory, "tool-errors.jsonl"),
+				jsonl(validRow({ session_id: `private-${day}` })),
+			);
 			await fs.writeFile(
 				path.join(directory, "digest.json"),
-				JSON.stringify({ schema_version: 1, tool_case_count: 1, coverage_complete: day === "2026-10-27", producer_note: "ignored" }),
+				JSON.stringify({
+					schema_version: 1,
+					tool_case_count: 1,
+					coverage_complete: day === "2026-10-27",
+					producer_note: "ignored",
+				}),
 			);
 		}
 
@@ -190,7 +202,10 @@ describe("newest tool-failure index directory loading", () => {
 			);
 
 			if (missingFile !== "tool-errors.jsonl") {
-				await fs.writeFile(path.join(newest, "tool-errors.jsonl"), jsonl(validRow({ session_id: "newest-session" })));
+				await fs.writeFile(
+					path.join(newest, "tool-errors.jsonl"),
+					jsonl(validRow({ session_id: "newest-session" })),
+				);
 			}
 			if (missingFile !== "digest.json") {
 				await fs.writeFile(

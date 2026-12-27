@@ -58,7 +58,7 @@ async function moduleFiles(): Promise<string[]> {
 	for (const dir of PROBED_DIRS) {
 		for await (const rel of glob.scan({ cwd: path.join(packageRoot, dir) })) {
 			if (rel.endsWith(".d.ts")) continue;
-			files.push(path.join(dir, rel));
+			files.push(path.posix.join(dir, rel.replaceAll("\\", "/")));
 		}
 	}
 	return files.sort();
