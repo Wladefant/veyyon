@@ -2,8 +2,8 @@ import type { AgentTool, AgentToolResult } from "@veyyon/agent-core";
 import { type } from "@veyyon/ai/utils/schema/arktype";
 import { toolSchema } from "@veyyon/ai/utils/schema/tool-schema";
 import { logger, toError, untilAborted } from "@veyyon/utils";
-import { ensureBankExists } from "../../memory/hindsight/bank";
 import { searchBasicMemory } from "../../memory/basic-memory";
+import { ensureBankExists } from "../../memory/hindsight/bank";
 import { toolsPrompts } from "../../prompts/tools/rows";
 import type { ToolSession } from "..";
 import { requireHindsightSessionState, requireMnemopiSessionState, servesMemoryTools } from "./memory-session";
@@ -44,9 +44,7 @@ export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema.v
 		return untilAborted(signal, async () => {
 			const backend = this.session.settings.get("memory.backend");
 			if (backend === "basic-memory") {
-				const query = params.context?.trim()
-					? `${params.query.trim()}\n\nAdditional context:\n${params.context.trim()}`
-					: params.query;
+				const query = params.context?.trim() ? `${params.query.trim()} ${params.context.trim()}` : params.query;
 				const result = await searchBasicMemory(this.session.settings, this.session.cwd, query, {
 					signal,
 				});

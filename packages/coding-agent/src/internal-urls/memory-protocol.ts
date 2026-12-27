@@ -6,6 +6,8 @@ import * as path from "node:path";
 import { getAgentDir } from "@veyyon/utils/dirs";
 import { isEnoent } from "@veyyon/utils/fs-error";
 import { errorMessage } from "@veyyon/utils/type-guards";
+import type { Settings } from "../config/settings";
+import { readBasicMemory } from "../memory/basic-memory";
 import { getMnemopiSessionState, type MnemopiScopedMemoryHit, type MnemopiSessionState } from "../memory/mnemopi/state";
 // The path layout, not the memory subsystem: `../memory/local` reaches 558 modules because it asks a model
 // to summarise a session, and `getMemoryRoot` is a path join. `../memory/paths` is 76.
@@ -13,8 +15,6 @@ import { getMemoryRoot } from "../memory/paths";
 import { AgentRegistry } from "../registry/agent-registry";
 import { buildDirectoryResource, realPathWithinRoot } from "./filesystem-resource";
 import { validateRelativePath } from "./relative-path";
-import { readBasicMemory } from "../memory/basic-memory";
-import type { Settings } from "../config/settings";
 import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext, UrlCompletion } from "./types";
 
 const DEFAULT_MEMORY_FILE = "memory_summary.md";
@@ -204,6 +204,38 @@ function renderMnemopiMemory(url: InternalUrl, hit: MnemopiScopedMemoryHit): Int
 }
 
 /**
+ * Reconstruct a Basic Memory note identifier from `memory://<id>` or `memory://<dir>/<note>`.
+ *
+ * `parseInternalUrl` splits on the first `/` into `rawHost` and `rawPathname`, so reading only
+ * `rawHost` drops every path segment of a multi-segment Basic Memory permalink or external ID
+ * (for example `memory://notes/orchid`).
+ */
+function resolveBasicMemoryIdentifier(url: InternalUrl, namespace: string): string {
+	const rawPathname = url.rawPathname ?? url.pathname;
+	const hasPath = Boolean(rawPathname && rawPathname !== "/");
+	let decodedPathname = "";
+	if (hasPath) {
+		try {
+			decodedPathname = decodeURIComponent(rawPathname);
+		} catch {
+			throw new Error(`Invalid URL encoding in memory:// path: ${url.href}`);
+		}
+		decodedPathname = decodedPathname.replace(/\/+$/, "");
+	}
+	const identifier = `${namespace}${decodedPathname}`.trim();
+	if (!identifier) {
+		throw new Error("memory:// URL requires a non-empty Basic Memory identifier.");
+	}
+	if (identifier.includes("\0")) {
+		throw new Error(`Invalid null byte in memory:// URL: ${url.href}`);
+	}
+	if (identifier.split(/[\\/]/).includes("..")) {
+		throw new Error("Path traversal (..) is not allowed in memory:// URLs");
+	}
+	return identifier;
+}
+
+/**
  * Protocol handler for memory:// URLs.
  * Resolves file-backed roots against the calling session cwd when provided.
  * Contextless callers fall back to the live-session registry for legacy
@@ -224,7 +256,8 @@ export class MemoryProtocolHandler implements ProtocolHandler {
 			const settings = context?.settings as Settings | undefined;
 			if (settings?.get("memory.backend") === "basic-memory") {
 				if (!context?.cwd) throw new Error("Basic Memory URL reads require the calling session cwd.");
-				const content = await readBasicMemory(settings, context.cwd, namespace, context.signal);
+				const identifier = resolveBasicMemoryIdentifier(url, namespace);
+				const content = await readBasicMemory(settings, context.cwd, identifier, context.signal);
 				return {
 					url: url.href,
 					content,

@@ -4,6 +4,7 @@ import { callTool, connectToServer, disconnectServer, listTools } from "../mcp/c
 import type { MCPServerConnection } from "../mcp/types";
 import { abortedPartway } from "../tools/core/aborted-partway";
 import { throwIfAborted } from "../tools/core/tool-errors";
+import instructions from "./basic-memory-instructions.md" with { type: "text" };
 import type {
 	MemoryBackend,
 	MemoryBackendSaveInput,
@@ -12,7 +13,6 @@ import type {
 	MemoryBackendSearchOptions,
 	MemoryBackendSearchResult,
 } from "./types";
-import instructions from "./basic-memory-instructions.md" with { type: "text" };
 
 const SOURCE_PREFIX = "hindsight_source_base64:";
 const REQUIRED_TOOLS = ["search_notes", "read_note", "write_note"];
@@ -90,13 +90,19 @@ async function callJson(
 	signal: AbortSignal,
 ): Promise<Record<string, unknown>> {
 	const result = await callTool(connection, name, { ...args, output_format: "json" }, { signal });
-	if (result.isError) throw new Error(`Basic Memory ${name} failed. Check the configured project and local MCP runtime.`);
-	const text = result.content.filter(part => part.type === "text").map(part => part.text).join("\n");
+	if (result.isError)
+		throw new Error(`Basic Memory ${name} failed. Check the configured project and local MCP runtime.`);
+	const text = result.content
+		.filter(part => part.type === "text")
+		.map(part => part.text)
+		.join("\n");
 	let payload: unknown;
 	try {
 		payload = JSON.parse(text);
 	} catch (cause) {
-		throw new Error(`Basic Memory ${name} did not return JSON. Check the project and supported version (0.23.2).`, { cause });
+		throw new Error(`Basic Memory ${name} did not return JSON. Check the project and supported version (0.23.2).`, {
+			cause,
+		});
 	}
 	if (!record(payload) || payload.error) throw new Error(`Basic Memory ${name} returned an invalid response.`);
 	return payload;
@@ -113,23 +119,40 @@ function noteContent(markdown: string): string {
 		throw new Error("Basic Memory note contains invalid source metadata.", { cause });
 	}
 	if (!record(row)) throw new Error("Basic Memory note contains invalid source metadata.");
-	const content = typeof row.text === "string" ? row.text
-		: typeof row.content === "string" ? row.content
-		: record(row.content) && typeof row.content.previous_content === "string" ? row.content.previous_content
-		: undefined;
+	const content =
+		typeof row.text === "string"
+			? row.text
+			: typeof row.content === "string"
+				? row.content
+				: record(row.content) && typeof row.content.previous_content === "string"
+					? row.content.previous_content
+					: undefined;
 	if (content === undefined) throw new Error("Basic Memory source metadata has no readable content.");
 	return typeof row.context === "string" && row.context ? `${content}\n\nContext: ${row.context}` : content;
 }
 
-async function readNote(connection: MCPServerConnection, project: string, identifier: string, signal: AbortSignal): Promise<string> {
+async function readNote(
+	connection: MCPServerConnection,
+	project: string,
+	identifier: string,
+	signal: AbortSignal,
+): Promise<string> {
 	const note = await callJson(connection, "read_note", { identifier, project, include_frontmatter: false }, signal);
 	if (typeof note.content !== "string") throw new Error("Basic Memory read_note returned no note content.");
 	return noteContent(note.content);
 }
 
-export async function readBasicMemory(settings: Settings, cwd: string, identifier: string, signal?: AbortSignal): Promise<string> {
+export async function readBasicMemory(
+	settings: Settings,
+	cwd: string,
+	identifier: string,
+	signal?: AbortSignal,
+): Promise<string> {
+	const normalized = identifier.trim();
+	if (!normalized) throw new Error("Basic Memory read requires a non-empty note identifier.");
 	return withBasicMemory(settings, cwd, signal, (connection, project, operationSignal) =>
-		readNote(connection, project, identifier, operationSignal));
+		readNote(connection, project, normalized, operationSignal),
+	);
 }
 
 export async function searchBasicMemory(
@@ -142,15 +165,28 @@ export async function searchBasicMemory(
 	if (!Number.isFinite(requested)) throw new Error("Basic Memory search limit must be finite.");
 	const limit = Math.max(1, Math.min(50, Math.floor(requested)));
 	return withBasicMemory(settings, cwd, options?.signal, async (connection, project, signal) => {
-		const response = await callJson(connection, "search_notes", {
-			query, project, search_type: "text", entity_types: ["entity"], page: 1, page_size: limit,
-		}, signal);
+		const response = await callJson(
+			connection,
+			"search_notes",
+			{
+				query,
+				project,
+				search_type: "text",
+				entity_types: ["entity"],
+				page: 1,
+				page_size: limit,
+			},
+			signal,
+		);
 		if (!Array.isArray(response.results)) throw new Error("Basic Memory search_notes returned no result list.");
 		const items: MemoryBackendSearchItem[] = [];
 		for (const hit of response.results.slice(0, limit)) {
-			if (!record(hit) || typeof hit.title !== "string") throw new Error("Basic Memory returned an invalid search hit.");
+			if (!record(hit) || typeof hit.title !== "string")
+				throw new Error("Basic Memory returned an invalid search hit.");
 			// A title survives the imported Hindsight mapping and is also a usable memory:// identifier.
-			const id = typeof hit.external_id === "string" ? hit.external_id : hit.title;
+			const externalId = typeof hit.external_id === "string" ? hit.external_id.trim() : "";
+			const id = externalId || hit.title.trim();
+			if (!id) throw new Error("Basic Memory returned a search hit with no identifier.");
 			items.push({
 				id,
 				content: await readNote(connection, project, id, signal),
@@ -176,28 +212,53 @@ export async function retainBasicMemory(
 			const id = randomUUID();
 			const title = `hindsight-${id}`;
 			const row = {
-				bank_id: project, context: item.context ?? null, created_at: new Date().toISOString(),
-				id, source: item.source ?? "veyyon-retain", text: item.content,
+				bank_id: project,
+				context: item.context ?? null,
+				created_at: new Date().toISOString(),
+				id,
+				source: item.source ?? "veyyon-retain",
+				text: item.content,
 			};
 			const encoded = Buffer.from(JSON.stringify(row), "utf8").toString("base64");
 			const content = `## Observations\n\n- ${item.content.replace(/\n/g, "\n  ")}\n- ${SOURCE_PREFIX}${encoded}\n`;
 			try {
 				throwIfAborted(operationSignal);
-				const response = await callJson(connection, "write_note", {
-					title, content, directory: "hindsight-memory", project, note_type: "hindsight-memory", overwrite: false,
-				}, operationSignal);
-				if (typeof response.permalink !== "string") throw new Error("Basic Memory write_note did not confirm a saved note.");
+				const response = await callJson(
+					connection,
+					"write_note",
+					{
+						title,
+						content,
+						directory: "hindsight-memory",
+						project,
+						note_type: "hindsight-memory",
+						overwrite: false,
+					},
+					operationSignal,
+				);
+				if (typeof response.permalink !== "string")
+					throw new Error("Basic Memory write_note did not confirm a saved note.");
 				ids.push(title);
 			} catch (cause) {
 				const advice = `Current note ${title} may have been written. Read it before retrying; do not resend completed notes.`;
 				if (signal?.aborted) {
-					throw abortedPartway({
-						operation: "Retain", unit: { one: "memory", many: "memories" }, done: ids,
-						pending: items.slice(index).map((_, offset) => `item ${index + offset + 1}`),
-						doneLabel: "already stored", pendingLabel: "NOT confirmed", advice,
-					}, cause);
+					throw abortedPartway(
+						{
+							operation: "Retain",
+							unit: { one: "memory", many: "memories" },
+							done: ids,
+							pending: items.slice(index).map((_, offset) => `item ${index + offset + 1}`),
+							doneLabel: "already stored",
+							pendingLabel: "NOT confirmed",
+							advice,
+						},
+						cause,
+					);
 				}
-				throw new Error(`Basic Memory retain failed after ${ids.length} of ${items.length} memories. Stored: ${ids.join(", ") || "none"}. ${advice}`, { cause });
+				throw new Error(
+					`Basic Memory retain failed after ${ids.length} of ${items.length} memories. Stored: ${ids.join(", ") || "none"}. ${advice}`,
+					{ cause },
+				);
 			}
 		}
 		return { backend: "basic-memory", stored: ids.length, ids };
@@ -211,14 +272,24 @@ export const basicMemoryBackend: MemoryBackend = {
 		return instructions;
 	},
 	async clear() {
-		throw new Error("Basic Memory notes are not deleted by /memory clear. Manage the vault explicitly with Basic Memory.");
+		throw new Error(
+			"Basic Memory notes are not deleted by /memory clear. Manage the vault explicitly with Basic Memory.",
+		);
 	},
 	async enqueue() {
-		throw new Error("Basic Memory has no automatic session retention. Use retain or /memory save for explicit facts.");
+		throw new Error(
+			"Basic Memory has no automatic session retention. Use retain or /memory save for explicit facts.",
+		);
 	},
 	async status({ session }) {
-		return { backend: "basic-memory", active: true, writable: true, searchable: true,
-			scope: session?.settings.get("memory.basicMemory.project"), message: "Explicit local MCP operations; availability is checked when used." };
+		return {
+			backend: "basic-memory",
+			active: true,
+			writable: true,
+			searchable: true,
+			scope: session?.settings.get("memory.basicMemory.project"),
+			message: "Explicit local MCP operations; availability is checked when used.",
+		};
 	},
 	async search({ session, cwd }, query, options) {
 		if (!session) throw new Error("Basic Memory search requires an active session.");
