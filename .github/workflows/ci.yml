@@ -162,6 +162,8 @@ jobs:
          source-hash: ${{ steps.compute.outputs.source-hash }}
          linux-x64-run-id: ${{ steps.find.outputs.linux-x64-run-id }}
          cross-platform-run-id: ${{ steps.find.outputs.cross-platform-run-id }}
+         desktop-source-hash: ${{ steps.compute_desktop.outputs.desktop-source-hash }}
+         desktop-tests-run-id: ${{ steps.find_desktop.outputs.desktop-tests-run-id }}
       steps:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - name: Compute native source hash
@@ -262,6 +264,51 @@ jobs:
                 echo "linux-x64-run-id=$linux_x64_run_id"
                 echo "cross-platform-run-id=$cross_platform_run_id"
               } >> "$GITHUB_OUTPUT"
+         # Keep `crates/` out of `source-hash` above so desktop-only changes
+         # do not invalidate the six cross-platform native addon builds. A
+         # separate desktop hash lets CI skip `desktop_rust_tests` only when a
+         # prior main push recorded a passing test receipt for this exact tree.
+         - name: Compute desktop source hash
+           id: compute_desktop
+           shell: bash
+           run: |
+              desktop_source_hash=$(find crates Cargo.toml Cargo.lock rust-toolchain.toml \
+                      packages/coding-agent/test/gui-host/fixtures/noise-48x48.png \
+                      -type f -print0 \
+                    | sort -z \
+                    | xargs -0 sha256sum \
+                    | sha256sum \
+                    | cut -c1-16)
+              echo "desktop-source-hash=$desktop_source_hash" >> "$GITHUB_OUTPUT"
+              echo "Desktop source hash: $desktop_source_hash"
+         - name: Find prior main build with matching desktop test receipt
+           id: find_desktop
+           if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+           continue-on-error: true
+           env:
+              GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+           shell: bash
+           run: |
+              hash="${{ steps.compute_desktop.outputs.desktop-source-hash }}"
+              required="veyyon-desktop-tests-h${hash}"
+              desktop_tests_run_id=""
+              for candidate in $(gh run list \
+                  --repo "${{ github.repository }}" \
+                  --workflow=ci.yml --branch=main --event=push \
+                  --limit=20 --json databaseId --jq='.[].databaseId'); do
+                names=$(gh api "/repos/${{ github.repository }}/actions/runs/$candidate/artifacts?per_page=100" \
+                    --jq '.artifacts[] | select(.expired == false) | .name')
+                if echo "$names" | grep -qFx "$required"; then
+                  desktop_tests_run_id="$candidate"
+                  break
+                fi
+              done
+              if [ -n "$desktop_tests_run_id" ]; then
+                echo "Reusing desktop Rust test receipt from run $desktop_tests_run_id"
+              else
+                echo "No cached desktop Rust test receipt for hash $hash; desktop_rust_tests will run if native_linux_x64 is skipped."
+              fi
+              echo "desktop-tests-run-id=$desktop_tests_run_id" >> "$GITHUB_OUTPUT"
 
    # Type check and the browser bundle build (no Rust, no native build needed).
    # Lint, formatting and import order are checks.yml's `lint-and-typecheck`, which
@@ -309,6 +356,81 @@ jobs:
               variant: ${{ matrix.variant }}
               glibc: ${{ env.GLIBC_FLOOR }}
               save_cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+         - name: Record desktop test receipt
+           if: matrix.variant == 'modern' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+           shell: bash
+           run: |
+              printf 'sha=%s\ndesktop-source-hash=%s\njob=native_linux_x64\nvariant=%s\n' \
+                "${{ github.sha }}" \
+                "${{ needs.native_artifact_lookup.outputs.desktop-source-hash }}" \
+                "${{ matrix.variant }}" \
+                > "${{ runner.temp }}/desktop-tests-receipt.txt"
+         - name: Upload desktop test receipt
+           if: matrix.variant == 'modern' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+           uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           with:
+              name: veyyon-desktop-tests-h${{ needs.native_artifact_lookup.outputs.desktop-source-hash }}
+              path: ${{ runner.temp }}/desktop-tests-receipt.txt
+              if-no-files-found: error
+              retention-days: 90
+
+   # Runs the desktop/GPUI Rust test suite when `native_linux_x64` is skipped on
+   # a native addon cache hit and no prior main push recorded a passing receipt
+   # for the current `crates/` source hash. Release runs and native cache misses
+   # already execute `bun run test:rs` (whole workspace) in `native_linux_x64`.
+   desktop_rust_tests:
+      name: Test desktop/GPUI crates (Rust)
+      needs: [release_metadata, native_artifact_lookup]
+      if: ${{ needs.release_metadata.outputs.is-release != 'true' && needs.native_artifact_lookup.outputs.linux-x64-run-id != '' && needs.native_artifact_lookup.outputs.desktop-tests-run-id == '' }}
+      runs-on: ubuntu-22.04
+      timeout-minutes: 45
+      steps:
+         - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+         - uses: ./.github/actions/ensure-rust-toolchain
+           with:
+              toolchain: nightly-2026-04-29
+         - name: Setup Rust cache
+           uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2.9.1
+           with:
+              shared-key: desktop-rust-tests
+              cache-on-failure: true
+              save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+              cache-workspace-crates: true
+         - name: Install cargo-nextest
+           uses: taiki-e/install-action@7572810d7dd469b651bb7793945692cf78da5dd7 # v2.85.0
+           with:
+              tool: nextest
+         - uses: ./.github/actions/setup-system-deps
+         - name: Test desktop and GPUI crates
+           shell: bash
+           run: |
+              cargo nextest run \
+                -p veyyon-desktop \
+                -p veyyon-desktop-kit \
+                -p veyyon-desktop-model \
+                -p veyyon-desktop-motion \
+                -p veyyon-desktop-scene \
+                -p veyyon-desktop-surface \
+                -p veyyon-desktop-tokens \
+                -p veyyon-gpui \
+                --status-level=fail \
+                --final-status-level=fail
+         - name: Record desktop test receipt
+           if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+           shell: bash
+           run: |
+              printf 'sha=%s\ndesktop-source-hash=%s\njob=desktop_rust_tests\n' \
+                "${{ github.sha }}" \
+                "${{ needs.native_artifact_lookup.outputs.desktop-source-hash }}" \
+                > "${{ runner.temp }}/desktop-tests-receipt.txt"
+         - name: Upload desktop test receipt
+           if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+           uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           with:
+              name: veyyon-desktop-tests-h${{ needs.native_artifact_lookup.outputs.desktop-source-hash }}
+              path: ${{ runner.temp }}/desktop-tests-receipt.txt
+              if-no-files-found: error
+              retention-days: 90
 
    # Pre-warm the cross-platform native build cache on `main`, in addition to
    # building the artifacts that ship in releases. Skipped on main when
