@@ -51,6 +51,8 @@ export interface PrewarmedSessionSchemaReport {
 	createdNodes: number;
 	/** The kind and expression of each node creating the session registered then. */
 	builtAtCreate: string[];
+	/** Every tool name the session's registry holds, active or not. */
+	sessionTools: string[];
 	/** Built-in and hidden factories that returned no tool with every tool-enabling setting on. */
 	unbuiltFactories: string[];
 }
@@ -114,10 +116,15 @@ try {
 	const agentDir = path.resolve(scratch, "agent");
 	fs.mkdirSync(cwd, { recursive: true });
 	fs.mkdirSync(agentDir, { recursive: true });
-	// `ssh` registers only with a host in the profile's `ssh.json`, `debug` only with an adapter in
-	// the working directory's `dap.json`, `secret_request` only with a profile `secret-intake.json`
-	// (and an installed intake factory on the standalone `ToolSession`), and `github` only when `gh`
-	// resolves on the process `PATH` (provided by the test harness via a scratch stub).
+	// Tool preconditions:
+	// - `ssh` needs a host in the profile's `ssh.json` (read by both `createAgentSession()` and
+	//   `constructEveryTool()`).
+	// - `debug` needs an adapter in the working directory's `dap.json` (both paths).
+	// - `secret_request` needs a profile `secret-intake.json` matching `cwd` for `createAgentSession()`
+	//   to register it; `constructEveryTool()` uses the standalone `toolSession` below and needs only
+	//   the intake factory installed directly on that `ToolSession`.
+	// - `github` needs `gh` on the child process's initial `PATH` (provided by the test harness via a
+	//   scratch stub; read by both paths).
 	fs.writeFileSync(path.join(agentDir, "ssh.json"), JSON.stringify({ hosts: { probe: { host: "127.0.0.1" } } }));
 	fs.writeFileSync(
 		path.join(cwd, "dap.json"),
@@ -180,10 +187,13 @@ try {
 		for (const [, tool] of constructed.tools) void tool.parameters;
 		const beforeCreate = registeredIds();
 		session = await createSession();
+		const createdNodes = registeredNodes() - beforeCreate.size;
+		const builtAtCreate = registeredSince(beforeCreate);
 		report = {
 			mode,
-			createdNodes: registeredNodes() - beforeCreate.size,
-			builtAtCreate: registeredSince(beforeCreate),
+			createdNodes,
+			builtAtCreate,
+			sessionTools: session.getAllToolNames().sort(),
 			unbuiltFactories: constructed.unbuilt,
 		};
 	} else {
