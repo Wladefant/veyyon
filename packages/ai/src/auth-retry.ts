@@ -67,6 +67,32 @@ function warnAuthRetry(message: string, fields: Record<string, unknown>): void {
 	}
 }
 
+interface CredentialSelectionCapture {
+	callback: ((credentialId: string) => void) | undefined;
+	commit: () => void;
+}
+
+/**
+ * Buffer `onCredentialSelected` for a single resolution step so an aborted, thrown, empty, or
+ * rejected step cannot leak its credential identity to the caller or to a later fallback step.
+ */
+function captureCredentialSelection(
+	onCredentialSelected: ((credentialId: string) => void) | undefined,
+): CredentialSelectionCapture {
+	if (!onCredentialSelected) {
+		return { callback: undefined, commit: () => {} };
+	}
+	let captured: string | undefined;
+	return {
+		callback: id => {
+			captured = id;
+		},
+		commit: () => {
+			if (captured !== undefined) onCredentialSelected(captured);
+		},
+	};
+}
+
 /**
  * Performs the initial resolve of an {@link ApiKey} (`error: undefined`,
  * `lastChance: false`). Static keys pass through unchanged.
@@ -86,8 +112,14 @@ export async function resolveApiKeyOnce(
 	onCredentialSelected?: (credentialId: string) => void,
 ): Promise<string | undefined> {
 	if (key === undefined) return undefined;
-	if (isApiKeyResolver(key))
-		return (await key({ lastChance: false, error: undefined, signal, onCredentialSelected })) || undefined;
+	if (isApiKeyResolver(key)) {
+		const selection = captureCredentialSelection(onCredentialSelected);
+		const resolved =
+			(await key({ lastChance: false, error: undefined, signal, onCredentialSelected: selection.callback })) ||
+			undefined;
+		if (resolved !== undefined && !signal?.aborted) selection.commit();
+		return resolved;
+	}
 	return key;
 }
 
@@ -101,7 +133,7 @@ export function seedApiKeyResolver(
 	resolver: ApiKeyResolver,
 	credentialId?: string,
 ): ApiKeyResolver {
-	let seedPending = seed !== undefined;
+	let seedPending = seed !== undefined && seed.length > 0;
 	return ctx => {
 		if (seedPending && ctx.error === undefined) {
 			seedPending = false;
@@ -139,11 +171,19 @@ export async function resolveRetryKey(
 	onCredentialSelected?: (credentialId: string) => void,
 ): Promise<string | undefined> {
 	if (signal?.aborted) return undefined;
+	const selection = captureCredentialSelection(onCredentialSelected);
 	try {
 		const rotateSibling = lastChance || isDirectCredentialRotationError(error);
 		const resolved =
-			(await resolver({ lastChance: rotateSibling, error, signal, previousKey, onCredentialSelected })) || undefined;
-		if (signal?.aborted) return undefined;
+			(await resolver({
+				lastChance: rotateSibling,
+				error,
+				signal,
+				previousKey,
+				onCredentialSelected: selection.callback,
+			})) || undefined;
+		if (signal?.aborted || resolved === undefined) return undefined;
+		selection.commit();
 		return resolved;
 	} catch (resolveError) {
 		if (signal?.aborted) return undefined;
@@ -208,10 +248,13 @@ export async function resolveNextAuthRetryKey(
 	}
 
 	// `resolveRetryKey` returns `undefined` once the caller aborts, which ends both steps here.
-	const rotated = await resolveRetryKey(resolver, true, error, signal, state.lastKey, onCredentialSelected);
+	const selection = captureCredentialSelection(onCredentialSelected);
+	const rotated = await resolveRetryKey(resolver, true, error, signal, state.lastKey, selection.callback);
 	if (rotated === undefined) return undefined;
 	const accepted = acceptRetryKey(state, rotated, !directRotation);
-	if (accepted !== undefined && !directRotation) state.legacyAuthSwitchUsed = true;
+	if (accepted === undefined) return undefined;
+	if (!directRotation) state.legacyAuthSwitchUsed = true;
+	selection.commit();
 	return accepted;
 }
 
@@ -227,16 +270,32 @@ async function refreshCurrentRetryKey(
 	onCredentialSelected?: (credentialId: string) => void,
 ): Promise<string | undefined> {
 	if (state.refreshedCurrent) return undefined;
-	const refreshed = await resolveRetryKey(resolver, false, error, signal, state.lastKey, onCredentialSelected);
+	const selection = captureCredentialSelection(onCredentialSelected);
+	const refreshed = await resolveRetryKey(resolver, false, error, signal, state.lastKey, selection.callback);
 	if (refreshed === undefined) return undefined;
-	return acceptRetryKey(state, refreshed, true);
+	const accepted = acceptRetryKey(state, refreshed, true);
+	if (accepted === undefined) return undefined;
+	selection.commit();
+	return accepted;
 }
 
 function oauthCredentialIdentity(access: OAuthAccess): string {
 	return access.credentialId !== undefined ? `credential:${access.credentialId}` : `bearer:${access.accessToken}`;
 }
 
+function oauthAccessCredentialId(access: OAuthAccess): string | undefined {
+	return access.credentialId !== undefined ? String(access.credentialId) : undefined;
+}
+
 const failedRequestCredentialIds = new WeakMap<object, string>();
+const attemptCredentialIds = new WeakMap<object, string>();
+
+// A transport can reuse an error across attempts. Replace only the wrapper's fallback identity.
+function recordAttemptCredentialId(error: unknown, credentialId: string | undefined): void {
+	if (typeof error !== "object" || error === null) return;
+	if (credentialId === undefined) attemptCredentialIds.delete(error);
+	else attemptCredentialIds.set(error, credentialId);
+}
 
 /**
  * Record the credential identity that produced `error` without overwriting an identity already
@@ -252,7 +311,7 @@ export function attachFailedRequestCredentialId(error: unknown, credentialId: st
 /** Read the credential identity recorded for a failed request error, if any. */
 export function getFailedRequestCredentialId(error: unknown): string | undefined {
 	if (typeof error !== "object" || error === null) return undefined;
-	return failedRequestCredentialIds.get(error);
+	return failedRequestCredentialIds.get(error) ?? attemptCredentialIds.get(error);
 }
 
 /**
@@ -286,17 +345,16 @@ export async function withAuth<T>(
 	}
 
 	const resolver = key;
-	let selectedCredentialId: string | undefined;
-	const onCredentialSelected = (id: string): void => {
-		selectedCredentialId = id;
-	};
+	let initialCredentialId: string | undefined;
 	const initialKey =
 		(await resolver({
 			lastChance: false,
 			error: undefined,
 			signal,
 			previousKey: undefined,
-			onCredentialSelected,
+			onCredentialSelected: id => {
+				initialCredentialId = id;
+			},
 		})) || undefined;
 	throwIfAuthRetryAborted(signal);
 	if (initialKey === undefined) throw missingKey();
@@ -304,21 +362,28 @@ export async function withAuth<T>(
 	// The retry state is built on the first auth failure, so a first attempt that succeeds allocates none.
 	let state: AuthRetryKeyState | undefined;
 	let nextKey: string | undefined = initialKey;
+	let attemptCredentialId: string | undefined = initialCredentialId;
 	let lastError: unknown;
 	while (nextKey !== undefined) {
-		const attemptCredentialId = selectedCredentialId;
+		const currentCredentialId = attemptCredentialId;
 		try {
-			return await attempt(nextKey, attemptCredentialId);
+			return await attempt(nextKey, currentCredentialId);
 		} catch (error) {
-			attachFailedRequestCredentialId(error, attemptCredentialId);
+			recordAttemptCredentialId(error, currentCredentialId);
 			if (!isAuthError(error)) throw error;
 			lastError = error;
 		}
 		state ??= createAuthRetryKeyState(initialKey);
+		// Clear attempt identity before resolving the retry key so a failed, rejected, or
+		// unattributed retry step can never inherit the previous attempt's credentialId.
+		attemptCredentialId = undefined;
 		// An aborted signal makes `resolveNextAuthRetryKey` return `undefined` without resolving.
-		selectedCredentialId = undefined;
-		nextKey = await resolveNextAuthRetryKey(state, resolver, lastError, signal, onCredentialSelected);
+		let nextCredentialId: string | undefined;
+		nextKey = await resolveNextAuthRetryKey(state, resolver, lastError, signal, id => {
+			nextCredentialId = id;
+		});
 		throwIfAuthRetryAborted(signal);
+		attemptCredentialId = nextKey === undefined ? undefined : nextCredentialId;
 	}
 	throw lastError;
 }
@@ -395,6 +460,7 @@ class OAuthAccessRetry<T> {
 			try {
 				return await attempt(access);
 			} catch (error) {
+				recordAttemptCredentialId(error, oauthAccessCredentialId(access));
 				if (!isAuthError(error)) throw error;
 				throwIfAuthRetryAborted(signal);
 				this.#lastError = error;
@@ -530,6 +596,7 @@ export async function withOAuthAccess<T>(
 	try {
 		return await attempt(first);
 	} catch (error) {
+		recordAttemptCredentialId(error, oauthAccessCredentialId(first));
 		if (!isAuthError(error)) throw error;
 		throwIfAuthRetryAborted(signal);
 		const input = { storage, provider, attempt, isAuthError, sessionId, signal };
