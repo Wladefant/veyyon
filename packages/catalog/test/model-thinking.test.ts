@@ -7,6 +7,7 @@ import {
 	mapEffortToAnthropicAdaptiveEffort,
 	mapEffortToGoogleThinkingLevel,
 	minimumSupportedEffort,
+	normalizeOllamaWireEfforts,
 	requireSupportedEffort,
 	resolveReasoningSelection,
 } from "@veyyon/catalog/model-thinking";
@@ -1434,14 +1435,30 @@ describe("models.dev declarations on ollama rows respect the host wire vocabular
 	});
 
 	it("replaces a declared ladder naming off-vocabulary levels with the host vocabulary", () => {
-		const model = buildModel(
+		const localMinimal = buildModel(
 			ollamaSpec({ id: "qwen3.6-27b", provider: "ollama", efforts: [Effort.Minimal, Effort.High] }),
 		);
-		expect(getSupportedEfforts(model)).toEqual([Effort.Low, Effort.Medium, Effort.High, Effort.Max]);
+		expect(getSupportedEfforts(localMinimal)).toEqual([Effort.Low, Effort.Medium, Effort.High, Effort.Max]);
+
+		const cloudXHigh = buildModel(
+			ollamaSpec({
+				id: "minimax-m3.1-flash",
+				provider: "ollama-cloud",
+				efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
+			}),
+		);
+		expect(getSupportedEfforts(cloudXHigh)).toEqual([Effort.Low, Effort.Medium, Effort.High, Effort.Max]);
 	});
 
 	it("keeps a declared ladder that already fits the wire vocabulary", () => {
 		const model = buildModel(ollamaSpec({ id: "glm-4.6", provider: "ollama", efforts: [Effort.Low, Effort.High] }));
 		expect(getSupportedEfforts(model)).toEqual([Effort.Low, Effort.High]);
+	});
+
+	it("leaves non-ollama providers unchanged", () => {
+		const ladder = [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max];
+		expect(normalizeOllamaWireEfforts({ provider: "openrouter", id: "minimax/minimax-m3.1-flash" }, ladder)).toEqual(
+			ladder,
+		);
 	});
 });

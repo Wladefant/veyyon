@@ -95,8 +95,13 @@ export const OLLAMA_WIRE_EFFORTS: readonly Effort[] = [Effort.Low, Effort.Medium
 
 const OLLAMA_CLOUD_GLM_52_WIRE_EFFORTS: readonly Effort[] = [Effort.High, Effort.Max];
 
-function normalizeOllamaWireEfforts<TApi extends Api>(
-	spec: ModelSpec<TApi>,
+/**
+ * Normalize an effort ladder to the endpoint-verified Ollama / Ollama Cloud wire
+ * vocabulary (`low|medium|high|max`, and `high|max` for Ollama Cloud GLM-5.2).
+ * Non-Ollama specs return their efforts unchanged.
+ */
+export function normalizeOllamaWireEfforts(
+	spec: Pick<ApiModel, "provider" | "id">,
 	efforts: readonly Effort[],
 ): readonly Effort[] {
 	if (spec.provider !== "ollama" && spec.provider !== "ollama-cloud") return efforts;

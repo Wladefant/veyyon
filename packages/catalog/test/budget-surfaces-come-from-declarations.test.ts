@@ -33,11 +33,13 @@
  *  2. No computed budget ladder carries a dead top tier (`xhigh` and `max`
  *     together), which is what "just add max as well" would produce.
  *  3. Every bundled row whose reasoningOptions declare efforts bakes exactly
- *     that declaration (canonicalized) — the declaration and the baked row
- *     cannot drift apart.
+ *     that declaration (canonicalized, and normalized to the endpoint-verified
+ *     host wire vocabulary on Ollama / Ollama Cloud) — the declaration and the
+ *     baked row cannot drift apart.
  */
 import { describe, expect, it } from "bun:test";
 import { Effort } from "@veyyon/catalog/effort";
+import { normalizeOllamaWireEfforts } from "@veyyon/catalog/model-thinking";
 import { getBundledModel, getBundledModels, getBundledProviders } from "@veyyon/catalog/models";
 import {
 	ANTIGRAVITY_VARIANT_COLLAPSE_TABLE,
@@ -124,9 +126,16 @@ describe("a budget transport's effort surface", () => {
 		for (const { provider, model } of allBundledRows()) {
 			const declared = model.reasoningOptions?.efforts;
 			if (declared === undefined || model.thinking?.effortRouting !== undefined) continue;
+			// Endpoint-verified host wire vocabulary beats raw models.dev declarations
+			// on Ollama / Ollama Cloud (`normalizeOllamaWireEfforts`): Ollama accepts
+			// low|medium|high|max only and Ollama Cloud GLM-5.2 accepts high|max only.
+			// Every other provider must bake its declared ladder verbatim.
+			const expected = normalizeOllamaWireEfforts(model, declared);
 			const baked = model.thinking?.efforts ?? [];
-			if (baked.length !== declared.length || baked.some((effort, i) => effort !== declared[i])) {
-				drifted.push(`${provider}/${model.id} declared [${declared.join(",")}] baked [${baked.join(",")}]`);
+			if (baked.length !== expected.length || baked.some((effort, i) => effort !== expected[i])) {
+				drifted.push(
+					`${provider}/${model.id} declared [${declared.join(",")}] expected [${expected.join(",")}] baked [${baked.join(",")}]`,
+				);
 			}
 		}
 		expect(drifted, "baked ladders must equal the declaration that produced them").toEqual([]);
@@ -141,6 +150,22 @@ describe("a budget transport's effort surface", () => {
 			expect(model?.reasoningOptions, id).toBeUndefined();
 			expect(model?.thinking?.mode, id).toBe("budget");
 			expect(model?.thinking?.efforts, id).toEqual(BUDGET_LADDER);
+		}
+	});
+
+	it("pins ollama-cloud rows whose upstream declaration includes xhigh to the Ollama wire ladder", () => {
+		// Ollama's `/api/chat` wire protocol accepts only low|medium|high|max
+		// (`xhigh` collapses to `high` in packages/ai/src/providers/ollama.ts).
+		// Upstream models.dev publishes beam and minimax-m3.1-flash with xhigh,
+		// so the raw declaration keeps xhigh while the baked ladder carries only
+		// the four wire tiers Ollama can distinguish.
+		const expectedWireLadder = [Effort.Low, Effort.Medium, Effort.High, Effort.Max];
+		for (const id of ["beam", "minimax-m3.1-flash"]) {
+			const model = getBundledModel("ollama-cloud", id);
+			expect(model, id).toBeDefined();
+			expect(model?.reasoningOptions?.efforts, id).toContain(Effort.XHigh);
+			expect(model?.thinking?.mode, id).toBe("effort");
+			expect(model?.thinking?.efforts, id).toEqual(expectedWireLadder);
 		}
 	});
 });
