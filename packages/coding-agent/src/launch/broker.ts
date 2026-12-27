@@ -676,6 +676,7 @@ export class DaemonBroker {
 	readonly #projectDir: string;
 	readonly #runtimeDir: string;
 	readonly #endpoint: string;
+	readonly #unixEndpoint: boolean;
 	readonly #token: string;
 	readonly #idleGraceMs: number;
 	readonly #cleanupWaitMs: number;
@@ -711,6 +712,7 @@ export class DaemonBroker {
 		this.#projectDir = projectDir;
 		this.#runtimeDir = runtimeDir;
 		this.#endpoint = daemonBrokerEndpoint(runtimeDir);
+		this.#unixEndpoint = process.platform !== "win32";
 		this.#token = token;
 		this.#idleGraceMs = Number.isFinite(idleGraceMs) && idleGraceMs >= 0 ? idleGraceMs : DEFAULT_IDLE_GRACE_MS;
 		this.#cleanupWaitMs =
@@ -743,7 +745,7 @@ export class DaemonBroker {
 
 	async run(): Promise<void> {
 		await this.#recoverRecords();
-		if (process.platform !== "win32") await fs.rm(this.#endpoint, { force: true });
+		if (this.#unixEndpoint) await fs.rm(this.#endpoint, { force: true });
 		const server = net.createServer(socket => this.#accept(socket));
 		this.#server = server;
 		const { promise: listening, resolve, reject } = Promise.withResolvers<void>();
@@ -751,7 +753,7 @@ export class DaemonBroker {
 		server.once("error", reject);
 		server.listen(this.#endpoint);
 		await listening;
-		if (process.platform !== "win32") await fs.chmod(this.#endpoint, 0o600);
+		if (this.#unixEndpoint) await fs.chmod(this.#endpoint, 0o600);
 		this.#scheduleIdleShutdown();
 		await this.#finished.promise;
 	}
@@ -764,11 +766,21 @@ export class DaemonBroker {
 		},
 	): Promise<void> {
 		if (this.#shuttingDown) return this.#finished.promise;
+		try {
+			await this.#drainForShutdown(termination);
+		} finally {
+			await this.#finishShutdown();
+		}
+	}
+
+	async #drainForShutdown(termination: DaemonTerminationSource, requesterSocket?: net.Socket): Promise<void> {
 		this.#shuttingDown = true;
 		// Stop admission first, then finish accepted controls and their replies before allowing replay.
 		await Promise.all(this.#controls);
 		const notice = daemonBrokerRetiringNotice(process.pid);
-		for (const socket of this.#sockets) socket.write(notice);
+		for (const socket of this.#sockets) {
+			if (socket !== requesterSocket) this.#writeSocket(socket, notice);
+		}
 		clearTimeout(this.#idleTimer);
 		this.#idleTimer = undefined;
 		for (const timer of this.#cleanupTimers.values()) clearTimeout(timer);
@@ -787,6 +799,7 @@ export class DaemonBroker {
 			clearTimeout(record.holdTimer);
 			this.#stopSampler(record);
 			this.#stopHealthMonitor(record);
+			await record.settling?.promise;
 			await record.log?.close();
 			await record.persistQueue;
 		}
@@ -795,21 +808,74 @@ export class DaemonBroker {
 		// Settles queue completion records asynchronously; the store write must
 		// land before the socket closes or a shutdown loses the deaths it caused.
 		await this.#completionsQueue;
+	}
+
+	async #finishShutdown(): Promise<void> {
 		for (const socket of this.#sockets) socket.destroy();
 		this.#sockets.clear();
 		this.#clients.clear();
 		if (this.#server) {
+			const server = this.#server;
+			this.#server = undefined;
 			const { promise, resolve } = Promise.withResolvers<void>();
-			this.#server.close(() => resolve());
+			server.close(() => resolve());
 			await promise;
 		}
-		if (process.platform !== "win32") await fs.rm(this.#endpoint, { force: true });
+		if (this.#unixEndpoint) await fs.rm(this.#endpoint, { force: true });
 		this.#finished.resolve();
+	}
+
+	#writeSocket(socket: net.Socket, payload: string): void {
+		if (socket.destroyed || !socket.writable) return;
+		socket.write(payload);
+	}
+
+	async #flushShutdownReply(socket: net.Socket, payload: string): Promise<void> {
+		if (socket.destroyed || !socket.writable) return;
+		const { promise, resolve } = Promise.withResolvers<void>();
+		let settled = false;
+		const done = (): void => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			socket.off("close", done);
+			socket.off("error", done);
+			resolve();
+		};
+		// Wait for the client to read the reply and close its end before teardown destroys
+		// the socket, bounded so a peer that keeps a half-open connection cannot stall shutdown.
+		const timer = setTimeout(done, 250);
+		timer.unref();
+		socket.once("close", done);
+		socket.once("error", done);
+		socket.end(payload);
+		await promise;
+	}
+
+	async #handleShutdownRequest(socket: net.Socket, id: string): Promise<void> {
+		const termination: DaemonTerminationSource = {
+			owner: "broker-shutdown",
+			reason: "a veyyon client requested broker shutdown",
+			at: Date.now(),
+		};
+		this.#inFlight++;
+		try {
+			await this.#drainForShutdown(termination, socket);
+			const result: DaemonRpcResult = { op: "shutdown" };
+			const reply = `${JSON.stringify({ id, ok: true, result })}\n${daemonBrokerRetiringNotice(process.pid)}`;
+			await this.#flushShutdownReply(socket, reply);
+		} catch (error) {
+			const message = errorMessage(error);
+			await this.#flushShutdownReply(socket, `${JSON.stringify({ id, ok: false, error: message })}\n`);
+		} finally {
+			this.#inFlight--;
+			await this.#finishShutdown();
+		}
 	}
 
 	#accept(socket: net.Socket): void {
 		this.#sockets.add(socket);
-		if (this.#shuttingDown) socket.write(daemonBrokerRetiringNotice(process.pid));
+		if (this.#shuttingDown) this.#writeSocket(socket, daemonBrokerRetiringNotice(process.pid));
 		let authenticated = false;
 		let buffer = "";
 		socket.setEncoding("utf8");
@@ -858,11 +924,15 @@ export class DaemonBroker {
 			const request = parseDaemonWireRequest(decoded);
 			if (request.token !== this.#token) throw new Error("Daemon broker authentication failed");
 			if (this.#shuttingDown) throw new Error(DAEMON_BROKER_RETIRING_ERROR);
+			onAuthenticated();
+			if (request.operation.op === "shutdown") {
+				await this.#handleShutdownRequest(socket, id);
+				return;
+			}
 			if (["start", "send", "stop", "restart"].includes(request.operation.op)) {
 				control = Promise.withResolvers<void>();
 				this.#controls.add(control.promise);
 			}
-			onAuthenticated();
 			this.#inFlight++;
 			let result: DaemonRpcResult;
 			try {
@@ -871,21 +941,10 @@ export class DaemonBroker {
 				this.#inFlight--;
 				this.#scheduleIdleShutdown();
 			}
-			socket.write(`${JSON.stringify({ id, ok: true, result })}\n`);
-			if (request.operation.op === "shutdown") {
-				setTimeout(
-					() =>
-						void this.shutdown({
-							owner: "broker-shutdown",
-							reason: "a veyyon client requested broker shutdown",
-							at: Date.now(),
-						}),
-					10,
-				);
-			}
+			this.#writeSocket(socket, `${JSON.stringify({ id, ok: true, result })}\n`);
 		} catch (error) {
 			const message = errorMessage(error);
-			socket.write(`${JSON.stringify({ id, ok: false, error: message })}\n`);
+			this.#writeSocket(socket, `${JSON.stringify({ id, ok: false, error: message })}\n`);
 		} finally {
 			if (control) {
 				this.#controls.delete(control.promise);
@@ -908,7 +967,7 @@ export class DaemonBroker {
 		return current;
 	}
 
-	async #dispatch(operation: DaemonOperation): Promise<DaemonRpcResult> {
+	async #dispatch(operation: Exclude<DaemonOperation, { op: "shutdown" }>): Promise<DaemonRpcResult> {
 		switch (operation.op) {
 			case "ping":
 				return { op: "ping", projectDir: this.#projectDir, pid: process.pid };
@@ -948,8 +1007,6 @@ export class DaemonBroker {
 				await this.#refreshDetached(found);
 				return { op: "describe", daemon: found.snapshot, spec: found.spec };
 			}
-			case "shutdown":
-				return { op: "shutdown" };
 		}
 	}
 
