@@ -20,6 +20,7 @@ import { postmortem } from "@veyyon/utils";
 import { type SettingPath, Settings } from "../../src/config/settings";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import { createAgentSession } from "../../src/sdk";
+import { installSessionSecretIntakeFactory } from "../../src/secrets/intake-session";
 import type { AgentSession } from "../../src/session/agent-session";
 import { BUILTIN_TOOLS, HIDDEN_TOOLS, type Tool, type ToolSession } from "../../src/tools";
 import { baselineIds, registeredIds, registeredNodes, registeredSince } from "./arktype-registry-baseline";
@@ -102,22 +103,40 @@ async function constructEveryTool(toolSession: ToolSession): Promise<Constructed
 	return constructed;
 }
 
+let uninstallSecretIntake: (() => void) | undefined;
 try {
 	const builtAtImport = registeredSince(baselineIds);
 	const [scratch, mode] = process.argv.slice(2);
 	if (!scratch || (mode !== "cold" && mode !== "prewarmed")) {
 		throw new Error("usage: session-schema-registry.ts <scratch-dir> cold|prewarmed");
 	}
-	const cwd = path.join(scratch, "project");
-	const agentDir = path.join(scratch, "agent");
+	const cwd = path.resolve(scratch, "project");
+	const agentDir = path.resolve(scratch, "agent");
 	fs.mkdirSync(cwd, { recursive: true });
 	fs.mkdirSync(agentDir, { recursive: true });
 	// `ssh` registers only with a host in the profile's `ssh.json`, `debug` only with an adapter in
-	// the working directory's `dap.json`.
+	// the working directory's `dap.json`, `secret_request` only with a profile `secret-intake.json`
+	// (and an installed intake factory on the standalone `ToolSession`), and `github` only when `gh`
+	// resolves on the process `PATH` (provided by the test harness via a scratch stub).
 	fs.writeFileSync(path.join(agentDir, "ssh.json"), JSON.stringify({ hosts: { probe: { host: "127.0.0.1" } } }));
 	fs.writeFileSync(
 		path.join(cwd, "dap.json"),
 		JSON.stringify({ adapters: { probe: { command: process.execPath, languages: ["javascript"] } } }),
+	);
+	fs.writeFileSync(
+		path.join(agentDir, "secret-intake.json"),
+		JSON.stringify({
+			version: 1,
+			projects: [
+				{
+					projectRoot: cwd,
+					organizationId: "probe-organization",
+					collectionId: "probe-collection-id",
+					vaultCollection: "probe-collection",
+					operations: [{ tool: "bash", purpose: "probe-check", command: "true", envKey: "PROBE_SECRET" }],
+				},
+			],
+		}),
 	);
 	const settings = await Settings.loadIsolated({ cwd, agentDir, inMemory: true, overrides: EVERY_TOOL_ENABLED });
 	const toolSession: ToolSession = {
@@ -133,6 +152,9 @@ try {
 		agentRegistry: new AgentRegistry(),
 		getAgentId: () => "Main",
 	};
+	uninstallSecretIntake = installSessionSecretIntakeFactory(toolSession, "schema-probe", async () => {
+		throw new Error("schema probe must not open a secret intake broker");
+	});
 	const createSession = async (): Promise<AgentSession> =>
 		(
 			await createAgentSession({
@@ -202,5 +224,6 @@ try {
 	process.stdout.write(`${JSON.stringify(report)}\n`);
 	await session.dispose();
 } finally {
+	uninstallSecretIntake?.();
 	await postmortem.cleanup();
 }

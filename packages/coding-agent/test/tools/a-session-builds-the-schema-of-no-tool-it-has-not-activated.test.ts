@@ -25,6 +25,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { execFile } from "node:child_process";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import { TempDir } from "@veyyon/utils";
@@ -38,9 +39,33 @@ import { hermeticSpawnEnv } from "../helpers/hermetic-spawn-env";
 const run = promisify(execFile);
 const FIXTURE = path.join(import.meta.dirname, "..", "fixtures", "session-schema-registry.ts");
 
+/**
+ * `GithubTool.createIf` checks `$which("gh")`, which reads the child process's initial `PATH`
+ * rather than later in-process `process.env.PATH` assignments under Bun. Putting a non-executing
+ * stub in a scratch bin directory lets `github` construct on sandboxes without `gh` installed while
+ * keeping any host `gh` binary shadowed.
+ */
+function writeGhProbeStub(scratch: TempDir): string {
+	const binDir = path.join(scratch.path(), "bin");
+	fs.mkdirSync(binDir, { recursive: true });
+	const stub = path.join(binDir, process.platform === "win32" ? "gh.cmd" : "gh");
+	fs.writeFileSync(stub, process.platform === "win32" ? "@exit /b 1\r\n" : "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+	if (process.platform !== "win32") fs.chmodSync(stub, 0o755);
+	return binDir;
+}
+
+function prependPath(env: Record<string, string | undefined>, dir: string): void {
+	const pathKeys = Object.keys(env).filter(key => key.toUpperCase() === "PATH");
+	const current = pathKeys.map(key => env[key]).find(Boolean);
+	for (const key of pathKeys) delete env[key];
+	env.PATH = current ? `${dir}${path.delimiter}${current}` : dir;
+}
+
 async function report(scratch: TempDir, mode: SessionSchemaReport["mode"]): Promise<SessionSchemaReport> {
+	const binDir = writeGhProbeStub(scratch);
 	const { env, cleanup } = hermeticSpawnEnv();
 	try {
+		prependPath(env, binDir);
 		const { stdout, stderr } = await run(process.execPath, [FIXTURE, scratch.path(), mode], {
 			env,
 			timeout: 60_000,
