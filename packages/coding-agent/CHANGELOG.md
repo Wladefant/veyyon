@@ -15,6 +15,7 @@
 
 ### Changed
 
+- Defer `cli/profile-alias` loading in `src/cli.ts` until `--alias` is passed, and import `DEFAULT_RELAY_URL`/`DEFAULT_SHARE_URL` from `@veyyon/wire/collab-link` and `UNICODE_SYMBOLS` from `@veyyon/view/symbols` so the CLI boot and launch-card paths stay within their module-reach ceilings ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Render `irc list` roster output and peer-coordination guidance from the registered `tools/irc-list` Markdown template instead of inline TypeScript strings ([Refs #883](https://github.com/Wladefant/veyyon/issues/883)).
 - Route native checkpoint handoff identity updates, session ownership resume-capability rotations, and history directory index cache writes through `atomicWriteFile` from `@veyyon/utils/atomic-write` ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Clarify secret-intake JSDoc comments in `intake-broker` and `intake-host` to describe allowlisted operations and commands without person-attribution phrasing; no runtime behavior change ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).

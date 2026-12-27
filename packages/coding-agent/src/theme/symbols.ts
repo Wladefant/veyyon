@@ -1,5 +1,5 @@
 import { SUB_CELL_BAR_RAMP, type SubCellBarRamp } from "@veyyon/utils/bar";
-import { type SymbolKey, UNICODE_SYMBOLS } from "@veyyon/view";
+import { type SymbolKey, UNICODE_SYMBOLS } from "@veyyon/view/symbols";
 import type { SpinnerType, SymbolPreset } from "@veyyon/wire/presentation/theme";
 
 export type { SpinnerType, SymbolKey, SymbolPreset };
