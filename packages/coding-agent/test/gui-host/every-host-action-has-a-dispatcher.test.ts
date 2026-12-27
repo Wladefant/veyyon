@@ -46,7 +46,7 @@ describe("every host action has a dispatcher", () => {
 			endpoint: "tcp:127.0.0.1:0",
 			cwd: tempDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		// Frame 1: Greeting
 		const greeting = (await client.nextFrame()) as Record<string, unknown>;
@@ -87,7 +87,7 @@ describe("every host action has a dispatcher", () => {
 			endpoint: "tcp:127.0.0.1:0",
 			cwd: tempDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		// Drain initial greeting and capabilities
 		await client.nextFrame();

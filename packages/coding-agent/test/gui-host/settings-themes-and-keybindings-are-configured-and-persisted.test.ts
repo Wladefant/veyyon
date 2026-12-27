@@ -84,7 +84,7 @@ describe("settings, themes, and keybindings action group behaviour", () => {
 			cwd: tempDir,
 			agentDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		const res = await client.request(1, "LoadSettings");
 		expect(res.outcome).toEqual({ RequestSucceeded: { request: 1 } });
@@ -116,7 +116,7 @@ describe("settings, themes, and keybindings action group behaviour", () => {
 			cwd: tempDir,
 			agentDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		const res = await client.request(1, "LoadSettings");
 		expect(res.outcome).toEqual({ RequestSucceeded: { request: 1 } });
@@ -148,7 +148,7 @@ describe("settings, themes, and keybindings action group behaviour", () => {
 			cwd: tempDir,
 			agentDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		const res = await client.request(1, "LoadSettings");
 		const settingsFrame: SettingsSnapshotFrame | undefined = res.frames.find(
@@ -167,7 +167,7 @@ describe("settings, themes, and keybindings action group behaviour", () => {
 			cwd: tempDir,
 			agentDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		const res = await client.request(2, {
 			SetSetting: {
@@ -190,7 +190,7 @@ describe("settings, themes, and keybindings action group behaviour", () => {
 			cwd: tempDir,
 			agentDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		const res = await client.request(3, {
 			SetSetting: {
@@ -213,7 +213,7 @@ describe("settings, themes, and keybindings action group behaviour", () => {
 			cwd: tempDir,
 			agentDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		const res = await client.request(4, {
 			SetSetting: {
@@ -252,7 +252,7 @@ describe("settings, themes, and keybindings action group behaviour", () => {
 			cwd: tempDir,
 			agentDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		// 1. Set a non-default value
 		await client.request(5, {
@@ -287,7 +287,7 @@ describe("settings, themes, and keybindings action group behaviour", () => {
 			cwd: tempDir,
 			agentDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		const res = await client.request(7, "LoadThemes");
 		expect(res.outcome).toEqual({ RequestSucceeded: { request: 7 } });
@@ -314,7 +314,7 @@ describe("settings, themes, and keybindings action group behaviour", () => {
 			cwd: tempDir,
 			agentDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		// 1. LoadKeybindings
 		const loadRes = await client.request(8, "LoadKeybindings");

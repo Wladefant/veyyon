@@ -106,7 +106,7 @@ describe("a branch forks at the entry the desktop named", () => {
 		await sm.flush();
 		source = sm.getSessionId();
 		server = await startGuiHostServer({ endpoint: "tcp:127.0.0.1:0", cwd: tempDir, agentDir: tempDir });
-		client = await TestSocketClient.connect(server.endpoint);
+		client = await TestSocketClient.connect(server.endpoint, server.authToken);
 		// Greeting and capabilities.
 		await client.nextFrame();
 		await client.nextFrame();

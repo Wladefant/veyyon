@@ -33,7 +33,10 @@ use tokio::{
 	net::{TcpListener, TcpStream},
 	sync::mpsc::Receiver,
 };
-use veyyon_desktop::{Endpoint, max_jitter_delay_ms, spawn_transport};
+use veyyon_desktop::{
+	Endpoint, TCP_AUTH_PROTOCOL_VERSION, TcpAuthToken, compute_server_proof, max_jitter_delay_ms,
+	spawn_transport, verify_client_proof,
+};
 use veyyon_desktop_model::{
 	ConnectionState, HostEvent, HostRequest, PROTOCOL_VERSION, SnapshotSection,
 };
@@ -50,14 +53,49 @@ const WAIT: Duration = Duration::from_secs(10);
 /// the reading rather than by the tolerance.
 const RECOVERY_SLACK_MS: u64 = 400;
 
-/// Serves one handshake the way the host does: the connected state, the
-/// capability snapshot the client syncs against, and a settlement for every
-/// request the client sends back.
+const TEST_TCP_AUTH_TOKEN: &str =
+	"1111111111111111111111111111111111111111111111111111111111111111";
+
+fn test_token() -> TcpAuthToken {
+	TcpAuthToken::parse(TEST_TCP_AUTH_TOKEN).expect("valid test token")
+}
+
+async fn complete_server_tcp_auth(reader: &mut BufReader<TcpStream>, token: &TcpAuthToken) {
+	let mut auth_line = String::new();
+	reader
+		.read_line(&mut auth_line)
+		.await
+		.expect("the client sent its TCP auth frame");
+	let auth: serde_json::Value = serde_json::from_str(auth_line.trim()).expect("valid auth JSON");
+	assert_eq!(auth["type"], "tcp_auth");
+	assert_eq!(auth["version"], TCP_AUTH_PROTOCOL_VERSION);
+	let nonce = auth["nonce"].as_str().expect("auth nonce");
+	let proof = auth["proof"].as_str().expect("auth proof");
+	assert!(verify_client_proof(token, nonce, proof), "client proof must match token");
+
+	let ack = serde_json::json!({
+		"type": "tcp_auth_ok",
+		"version": TCP_AUTH_PROTOCOL_VERSION,
+		"proof": compute_server_proof(token, nonce),
+	});
+	let mut frame = ack.to_string();
+	frame.push('\n');
+	reader
+		.get_mut()
+		.write_all(frame.as_bytes())
+		.await
+		.expect("write tcp_auth_ok");
+}
+
+/// Serves one handshake the way the host does: mutual TCP auth, the connected
+/// state, the capability snapshot the client syncs against, and a settlement
+/// for every request the client sends back.
 ///
 /// Returns the accepted stream, whose drop is what disconnects the client.
 async fn serve_handshake(listener: &TcpListener, endpoint: &str) -> TcpStream {
 	let (stream, _) = listener.accept().await.expect("the client connected");
 	let mut reader = BufReader::new(stream);
+	complete_server_tcp_auth(&mut reader, &test_token()).await;
 
 	send(
 		&mut reader,
@@ -136,7 +174,7 @@ async fn a_recovered_connection_restarts_the_retry_count() {
 		.expect("a local listener");
 	let address = listener.local_addr().expect("a bound address");
 	let endpoint = Endpoint::parse(&format!("tcp:{address}"), None).expect("a tcp endpoint");
-	let (_egress, mut events, task) = spawn_transport(endpoint);
+	let (_egress, mut events, task) = spawn_transport(endpoint, Some(test_token()));
 
 	let mut attempts = Vec::new();
 	for _ in 0..3 {
@@ -161,7 +199,7 @@ async fn a_recovery_after_a_recovery_waits_no_longer_than_the_first_one() {
 		.expect("a local listener");
 	let address = listener.local_addr().expect("a bound address");
 	let endpoint = Endpoint::parse(&format!("tcp:{address}"), None).expect("a tcp endpoint");
-	let (_egress, mut events, task) = spawn_transport(endpoint);
+	let (_egress, mut events, task) = spawn_transport(endpoint, Some(test_token()));
 
 	let ceiling = max_jitter_delay_ms(1) + RECOVERY_SLACK_MS;
 	let mut waits = Vec::new();
@@ -197,7 +235,7 @@ async fn a_socket_that_never_completes_a_handshake_keeps_spending_the_ceiling() 
 		.expect("a local listener");
 	let address = listener.local_addr().expect("a bound address");
 	let endpoint = Endpoint::parse(&format!("tcp:{address}"), None).expect("a tcp endpoint");
-	let (_egress, mut events, task) = spawn_transport(endpoint);
+	let (_egress, mut events, task) = spawn_transport(endpoint, Some(test_token()));
 
 	// A host in a crash loop: the port is bound, every connection is accepted
 	// and dropped, and no handshake ever completes. The ceiling has to keep
@@ -225,7 +263,7 @@ async fn a_handshake_that_got_halfway_keeps_spending_the_ceiling() {
 		.expect("a local listener");
 	let address = listener.local_addr().expect("a bound address");
 	let endpoint = Endpoint::parse(&format!("tcp:{address}"), None).expect("a tcp endpoint");
-	let (_egress, mut events, task) = spawn_transport(endpoint);
+	let (_egress, mut events, task) = spawn_transport(endpoint, Some(test_token()));
 
 	// The same crash loop, further in: the host answers, the client sends its
 	// initial sync, and the host dies before settling any of it. Events crossed
@@ -235,6 +273,7 @@ async fn a_handshake_that_got_halfway_keeps_spending_the_ceiling() {
 	for _ in 0..3 {
 		let (stream, _) = listener.accept().await.expect("the client connected");
 		let mut reader = BufReader::new(stream);
+		complete_server_tcp_auth(&mut reader, &test_token()).await;
 		send(
 			&mut reader,
 			&HostEvent::ConnectionChanged(ConnectionState::Connected {

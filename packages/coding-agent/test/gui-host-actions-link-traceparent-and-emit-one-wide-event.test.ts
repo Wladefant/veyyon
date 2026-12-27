@@ -15,6 +15,7 @@ import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-ho
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
 import { FrameDecoder, writeFrame } from "@veyyon/coding-agent/gui-host/frames";
 import { startGuiHostServer } from "@veyyon/coding-agent/gui-host/server";
+import { createTcpAuthFrame } from "@veyyon/coding-agent/gui-host/tcp-auth";
 import { startMCPWebhookHost } from "@veyyon/coding-agent/mcp/events-webhook-host";
 import type { WideRequestCompleteEvent } from "@veyyon/utils/request-telemetry";
 
@@ -69,6 +70,8 @@ describe("coding-agent host boundaries trace requests and emit wide events", () 
 		socket.once("connect", () => connected.resolve());
 		try {
 			await connected.promise;
+			const { frame: authFrame } = createTcpAuthFrame(server.authToken!);
+			writeFrame(socket, authFrame);
 			const traceId = "77889900112233445566778899001122";
 			const parentSpanId = "9988776655443322";
 			writeFrame(socket, {

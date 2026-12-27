@@ -62,7 +62,7 @@ describe("a terminal's output reaches the client as it is produced", () => {
 			endpoint: "tcp:127.0.0.1:0",
 			cwd: tempDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		// Read greeting and capabilities
 		await client.nextFrame();
@@ -180,7 +180,7 @@ describe("a terminal's output reaches the client as it is produced", () => {
 			endpoint: "tcp:127.0.0.1:0",
 			cwd: tempDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		await client.nextFrame();
 		await client.nextFrame();
@@ -228,7 +228,7 @@ describe("a terminal's output reaches the client as it is produced", () => {
 			endpoint: "tcp:127.0.0.1:0",
 			cwd: tempDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		await client.nextFrame();
 		await client.nextFrame();
@@ -340,7 +340,7 @@ describe("a terminal's output reaches the client as it is produced", () => {
 			endpoint: "tcp:127.0.0.1:0",
 			cwd: tempDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		await client.nextFrame();
 		await client.nextFrame();
@@ -376,7 +376,7 @@ describe("a terminal's output reaches the client as it is produced", () => {
 			endpoint: "tcp:127.0.0.1:0",
 			cwd: tempDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		await client.nextFrame();
 		await client.nextFrame();

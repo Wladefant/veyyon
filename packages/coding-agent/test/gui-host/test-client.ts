@@ -1,4 +1,5 @@
 import * as net from "node:net";
+import { createTcpAuthFrame, TCP_AUTH_PROTOCOL_VERSION, verifyTcpServerProof } from "../../src/gui-host/tcp-auth";
 
 export interface RequestFrame {
 	RequestSucceeded?: { request: number };
@@ -6,6 +7,25 @@ export interface RequestFrame {
 	Snapshot?: Record<string, unknown>;
 	TranscriptAppended?: { revision: number; entries: unknown[] };
 	[key: string]: unknown;
+}
+
+function parseTcpConnectAuthority(endpoint: string): { host: string; port: number } {
+	const authority = endpoint.slice(4);
+	if (authority.startsWith("[")) {
+		const closing = authority.indexOf("]");
+		if (closing === -1 || authority[closing + 1] !== ":") {
+			throw new Error(`Invalid IPv6 TCP endpoint: ${endpoint}`);
+		}
+		return {
+			host: authority.slice(1, closing),
+			port: Number.parseInt(authority.slice(closing + 2), 10),
+		};
+	}
+	const colonIndex = authority.lastIndexOf(":");
+	return {
+		host: authority.slice(0, colonIndex) || "127.0.0.1",
+		port: Number.parseInt(authority.slice(colonIndex + 1), 10),
+	};
 }
 
 export class TestSocketClient {
@@ -63,16 +83,13 @@ export class TestSocketClient {
 		});
 	}
 
-	static async connect(endpoint: string): Promise<TestSocketClient> {
+	static async connect(endpoint: string, authToken?: string): Promise<TestSocketClient> {
 		const { promise, resolve, reject } = Promise.withResolvers<TestSocketClient>();
 		let socket: net.Socket;
 		if (endpoint.startsWith("unix:")) {
 			socket = net.createConnection(endpoint.slice(5));
 		} else if (endpoint.startsWith("tcp:")) {
-			const authority = endpoint.slice(4);
-			const colonIndex = authority.lastIndexOf(":");
-			const host = authority.slice(0, colonIndex) || "127.0.0.1";
-			const port = Number.parseInt(authority.slice(colonIndex + 1), 10);
+			const { host, port } = parseTcpConnectAuthority(endpoint);
 			socket = net.createConnection({ host, port });
 		} else {
 			throw new Error(`Unsupported endpoint format: ${endpoint}`);
@@ -80,7 +97,28 @@ export class TestSocketClient {
 
 		socket.on("connect", () => resolve(new TestSocketClient(socket)));
 		socket.on("error", err => reject(err));
-		return await promise;
+		const client = await promise;
+
+		if (endpoint.startsWith("tcp:") && authToken !== undefined) {
+			const { nonce, frame } = createTcpAuthFrame(authToken);
+			client.send(frame);
+			try {
+				const ack = (await client.nextFrame()) as Record<string, unknown>;
+				if (
+					ack?.type !== "tcp_auth_ok" ||
+					ack.version !== TCP_AUTH_PROTOCOL_VERSION ||
+					typeof ack.proof !== "string" ||
+					!verifyTcpServerProof(authToken, nonce, ack.proof)
+				) {
+					throw new Error("TCP host failed mutual authentication handshake");
+				}
+			} catch (error) {
+				client.destroy();
+				throw error;
+			}
+		}
+
+		return client;
 	}
 
 	async nextFrame(): Promise<unknown> {

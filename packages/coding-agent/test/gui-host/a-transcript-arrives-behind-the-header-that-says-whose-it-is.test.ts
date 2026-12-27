@@ -112,7 +112,7 @@ describe("a transcript arrives behind the header that says whose it is", () => {
 		alpha = await seed("alpha only");
 		beta = await seed("beta only");
 		server = await startGuiHostServer({ endpoint: "tcp:127.0.0.1:0", cwd: tempDir, agentDir: tempDir });
-		client = await TestSocketClient.connect(server.endpoint);
+		client = await TestSocketClient.connect(server.endpoint, server.authToken);
 		// Greeting and capabilities.
 		await client.nextFrame();
 		await client.nextFrame();

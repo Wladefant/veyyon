@@ -251,7 +251,7 @@ describe("a decision a turn is blocked on does not outlive the stop", () => {
 	/** A client of its own, so one action's leftover frames cannot be read as the next one's. */
 	async function connect(): Promise<TestSocketClient> {
 		if (!server) throw new Error("the host is not running");
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 		await client.nextFrame();
 		await client.nextFrame();
 		return client;

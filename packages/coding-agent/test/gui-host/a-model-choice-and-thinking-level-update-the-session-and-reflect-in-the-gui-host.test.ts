@@ -58,7 +58,7 @@ describe("model selection and thinking level gui-host behaviour", () => {
 	test("RefreshModels lists catalog models with exact context window and reflects default/session model", async () => {
 		await authStorage.set("anthropic", { type: "api_key", key: "sk-ant-test-key-for-refresh" });
 		server = await startGuiHostServer({ endpoint: "tcp:127.0.0.1:0", cwd: tempDir, agentDir: tempDir, authStorage });
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		const { frames, outcome } = await client.request(1, "RefreshModels");
 		expect(outcome).toEqual({ RequestSucceeded: { request: 1 } });
@@ -104,7 +104,7 @@ describe("model selection and thinking level gui-host behaviour", () => {
 				agentDir: tempDir,
 				authStorage,
 			});
-			const client = await TestSocketClient.connect(server.endpoint);
+			const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 			try {
 				const { frames, outcome } = await client.request(1, "RefreshModels");
 				expect(outcome).toEqual({ RequestSucceeded: { request: 1 } });
@@ -136,7 +136,7 @@ describe("model selection and thinking level gui-host behaviour", () => {
 		await authStorage.set("anthropic", { type: "api_key", key: "sk-ant-test-key-for-select" });
 
 		server = await startGuiHostServer({ endpoint: "tcp:127.0.0.1:0", cwd: tempDir, agentDir: tempDir, authStorage });
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		// Select a real model from the catalog
 		const { frames, outcome } = await client.request(2, {
@@ -162,7 +162,7 @@ describe("model selection and thinking level gui-host behaviour", () => {
 
 	test("SelectModel with unknown model fails with MODEL_NOT_FOUND in scope Provider", async () => {
 		server = await startGuiHostServer({ endpoint: "tcp:127.0.0.1:0", cwd: tempDir, agentDir: tempDir, authStorage });
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		const { outcome } = await client.request(3, {
 			SelectModel: {
@@ -181,7 +181,7 @@ describe("model selection and thinking level gui-host behaviour", () => {
 
 	test("SelectModel without required parameters fails with INVALID_ARGUMENTS", async () => {
 		server = await startGuiHostServer({ endpoint: "tcp:127.0.0.1:0", cwd: tempDir, agentDir: tempDir, authStorage });
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		const { outcome } = await client.request(4, {
 			SelectModel: {},
@@ -197,7 +197,7 @@ describe("model selection and thinking level gui-host behaviour", () => {
 
 	test("SetThinkingLevel rejects invalid level naming valid levels and accepts valid level", async () => {
 		server = await startGuiHostServer({ endpoint: "tcp:127.0.0.1:0", cwd: tempDir, agentDir: tempDir, authStorage });
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		// 1. Invalid thinking level: "turbo"
 		const invalidResult = await client.request(5, {

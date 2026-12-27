@@ -15,7 +15,7 @@
 
 ### Fixed
 
-- Default `GuiHostServer` and `parseEndpoint` to `tcp:127.0.0.1:0` on Windows (`win32`) when no endpoint scheme is provided ([Refs #1724](https://github.com/Wladefant/veyyon/issues/1724)).
+- Default `GuiHostServer` and `parseEndpoint` to `tcp:127.0.0.1:0` on Windows (`win32`) when no endpoint scheme is provided, with per-start 256-bit HMAC-SHA256 mutual TCP authentication and owner-only `gui-host.endpoint` publication ([Refs #1724](https://github.com/Wladefant/veyyon/issues/1724)).
 - Exclude `.artifact-sequence` and `.artifact-sequence.*` metadata directories from `history://` transcript scans ([Refs #1384](https://github.com/Wladefant/veyyon/issues/1384)).
 - Drain pending `message_end` session persistence writes before `agent_end` settles and before `dispose()` closes the exit record and session file, and persist finished messages even when `message_end` event delivery rejects ([Refs #1187](https://github.com/Wladefant/veyyon/issues/1187)).
 - `veyyon stats --summary` now uses the bounded 24-hour summary sync path without counting all historical messages or scanning older rows for catalog cost repair ([Refs #1338](https://github.com/Wladefant/veyyon/issues/1338)).

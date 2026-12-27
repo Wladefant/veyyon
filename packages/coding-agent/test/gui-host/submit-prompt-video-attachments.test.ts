@@ -70,7 +70,7 @@ describe("GUI host video attachment validation and model input support", () => {
 			agentDir: tempDir,
 			authStorage,
 		});
-		client = await TestSocketClient.connect(server.endpoint);
+		client = await TestSocketClient.connect(server.endpoint, server.authToken);
 		// Drain initial connection frames
 		await client.nextFrame();
 		await client.nextFrame();

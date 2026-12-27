@@ -140,7 +140,7 @@ describe("no view the host builds outgrows the frame it crosses in", () => {
 		);
 
 		server = await startGuiHostServer({ endpoint: "tcp:127.0.0.1:0", cwd: tempDir, agentDir: tempDir });
-		client = await TestSocketClient.connect(server.endpoint);
+		client = await TestSocketClient.connect(server.endpoint, server.authToken);
 		// Greeting and capabilities.
 		await client.nextFrame();
 		await client.nextFrame();

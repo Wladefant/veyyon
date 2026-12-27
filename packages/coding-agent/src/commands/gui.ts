@@ -23,7 +23,7 @@ export default class Gui extends Command {
 	};
 
 	static examples = [
-		"# Start GUI host with default unix socket in profile directory\n  veyyon gui",
+		"# Start GUI host with default endpoint (unix socket on Unix, authenticated loopback TCP on Windows)\n  veyyon gui",
 		"# Start on a custom unix socket path\n  veyyon gui unix:/tmp/veyyon-gui.sock",
 		"# Start on a TCP host:port\n  veyyon gui tcp:127.0.0.1:7654",
 	];
@@ -37,16 +37,17 @@ export default class Gui extends Command {
 			cwd: process.cwd(),
 		});
 
-		// A client that was not handed the endpoint reads it from here; see
-		// gui-host/endpoint-file.ts for why stdout alone was not enough.
-		const published = publishGuiHostEndpoint(server.endpoint);
+		// A client that was not handed the endpoint reads it (and any TCP auth
+		// token) from here; see gui-host/endpoint-file.ts for why stdout alone
+		// was not enough.
+		const published = await publishGuiHostEndpoint(server.endpoint, undefined, server.authToken);
 
 		process.stdout.write(`GUI engine host listening at ${server.endpoint}\n`);
 		process.stdout.write(`Endpoint published at ${published}\n`);
 		process.stdout.write(`export VEYYON_GUI_ENDPOINT="${server.endpoint}"\n`);
 
 		const shutdown = (): void => {
-			withdrawGuiHostEndpoint(server.endpoint);
+			withdrawGuiHostEndpoint(server.endpoint, undefined, server.authToken);
 			void server.close().then(() => {
 				process.exit(0);
 			});

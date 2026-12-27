@@ -116,7 +116,7 @@ describe("a session a live terminal owns is never written by the desktop", () =>
 		const authStorage = await isolatedAuthStorage(tempDir);
 		authStorage.upsertCredential("openai", { type: "api_key", key: "test-key" });
 		server = await startGuiHostServer({ endpoint: "tcp:127.0.0.1:0", cwd: tempDir, agentDir: tempDir, authStorage });
-		client = await TestSocketClient.connect(server.endpoint);
+		client = await TestSocketClient.connect(server.endpoint, server.authToken);
 		await client.nextFrame();
 		await client.nextFrame();
 

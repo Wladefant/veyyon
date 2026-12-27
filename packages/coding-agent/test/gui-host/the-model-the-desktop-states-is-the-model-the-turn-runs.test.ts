@@ -131,7 +131,7 @@ describe("the model the desktop states", () => {
 	async function start(config?: string): Promise<TestSocketClient> {
 		if (config !== undefined) await fs.writeFile(path.join(tempDir, "config.yml"), config, "utf8");
 		server = await startGuiHostServer({ endpoint: "tcp:127.0.0.1:0", cwd: tempDir, agentDir: tempDir, authStorage });
-		client = await TestSocketClient.connect(server.endpoint);
+		client = await TestSocketClient.connect(server.endpoint, server.authToken);
 		return client;
 	}
 

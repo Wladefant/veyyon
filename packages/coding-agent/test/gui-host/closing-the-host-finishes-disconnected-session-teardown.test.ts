@@ -174,7 +174,7 @@ export default function(api) {
 			);
 			clearFsCache();
 			server = await startGuiHostServer({ endpoint: "tcp:127.0.0.1:0", cwd: workspace, agentDir: profile });
-			client = await TestSocketClient.connect(server.endpoint);
+			client = await TestSocketClient.connect(server.endpoint, server.authToken);
 			await client.nextFrame();
 			await client.nextFrame();
 			const entered = Promise.withResolvers<void>();

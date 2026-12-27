@@ -205,7 +205,7 @@ describe("an image attached to a prompt reaches the turn and the transcript", ()
 			agentDir: tempDir,
 			authStorage,
 		});
-		client = await TestSocketClient.connect(server.endpoint);
+		client = await TestSocketClient.connect(server.endpoint, server.authToken);
 		await client.nextFrame();
 		await client.nextFrame();
 		contexts = [];
@@ -317,7 +317,7 @@ describe("an image attached to a prompt reaches the turn and the transcript", ()
 		// The desktop reloads a transcript on a connection of its own, and a
 		// reload that drops the image, or hands back the reference it read,
 		// draws a prompt whose picture is gone.
-		const reader = await TestSocketClient.connect(server!.endpoint);
+		const reader = await TestSocketClient.connect(server!.endpoint, server!.authToken);
 		try {
 			await reader.nextFrame();
 			await reader.nextFrame();

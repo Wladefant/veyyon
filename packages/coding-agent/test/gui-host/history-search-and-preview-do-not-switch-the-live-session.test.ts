@@ -55,7 +55,7 @@ beforeEach(async () => {
 	const authStorage = await isolatedAuthStorage(root);
 	authStorage.upsertCredential("openai", { type: "api_key", key: "test-key" });
 	server = await startGuiHostServer({ endpoint: "tcp:127.0.0.1:0", cwd: alpha.getCwd(), agentDir: root, authStorage });
-	client = await TestSocketClient.connect(server.endpoint);
+	client = await TestSocketClient.connect(server.endpoint, server.authToken);
 	await client.nextFrame();
 	await client.nextFrame();
 	await client.request(1, { OpenSession: { session: alpha.getSessionId() } });

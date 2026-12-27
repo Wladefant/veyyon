@@ -87,7 +87,7 @@ describe("GUI Host ToolPresentation and Disclosure", () => {
 			cwd: tempDir,
 			agentDir: path.join(tempDir, "agent"),
 		});
-		client = await TestSocketClient.connect(server.endpoint);
+		client = await TestSocketClient.connect(server.endpoint, server.authToken);
 		await client.nextFrame(); // ConnectionChanged
 		await client.nextFrame(); // Snapshot.Capabilities
 	});

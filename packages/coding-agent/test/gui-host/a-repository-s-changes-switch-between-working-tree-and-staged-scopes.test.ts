@@ -104,7 +104,7 @@ describe("a repository's changes switch between working tree and staged scopes",
 			endpoint: "tcp:127.0.0.1:0",
 			cwd: tempDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		await client.nextFrame();
 		await client.nextFrame();
@@ -206,7 +206,7 @@ describe("a repository's changes switch between working tree and staged scopes",
 			endpoint: "tcp:127.0.0.1:0",
 			cwd: nonGitDir,
 		});
-		const client = await TestSocketClient.connect(nonGitServer.endpoint);
+		const client = await TestSocketClient.connect(nonGitServer.endpoint, nonGitServer.authToken);
 
 		await client.nextFrame();
 		await client.nextFrame();

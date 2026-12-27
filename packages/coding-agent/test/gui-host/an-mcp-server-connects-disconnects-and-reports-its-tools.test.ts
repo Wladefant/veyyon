@@ -106,7 +106,7 @@ describe("an mcp server connects, disconnects and reports its tools", () => {
 			"utf8",
 		);
 		server = await startGuiHostServer({ endpoint: "tcp:127.0.0.1:0", cwd: tempDir, agentDir: tempDir });
-		client = await TestSocketClient.connect(server.endpoint);
+		client = await TestSocketClient.connect(server.endpoint, server.authToken);
 	});
 
 	afterEach(async () => {

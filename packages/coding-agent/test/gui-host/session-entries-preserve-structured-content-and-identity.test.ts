@@ -186,7 +186,7 @@ describe("LoadTranscript socket integration", () => {
 		tempDir = TempDir.createSync("gui-host-transcript-test-");
 		const testPath = tempDir.path();
 		server = await startGuiHostServer({ endpoint: "tcp:127.0.0.1:0", cwd: testPath, agentDir: testPath });
-		client = await TestSocketClient.connect(server.endpoint);
+		client = await TestSocketClient.connect(server.endpoint, server.authToken);
 		// Consume greeting and capabilities snapshots
 		await client.nextFrame();
 		await client.nextFrame();

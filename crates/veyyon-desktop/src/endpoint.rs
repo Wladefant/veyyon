@@ -6,17 +6,23 @@ use std::{
 use thiserror::Error;
 
 mod discovery;
+mod published;
 mod socket_path;
+mod spawn;
 
 pub use discovery::{
-	AttachError, Attachment, ChildHostHandle, HostSpawnError, SPAWN_WAIT_MS, VEYYON_BIN_ENV,
-	VEYYON_PROFILE_ENV, accepts_connection, connect_or_spawn, default_agent_dir,
-	gui_host_endpoint_path, read_published_endpoint, spawn_child_host,
+	AttachError, Attachment, VEYYON_BIN_ENV, VEYYON_PROFILE_ENV, accepts_connection,
+	accepts_published_endpoint, connect_or_spawn, connect_or_spawn_published_with_wait,
+};
+pub use published::{
+	PublishedEndpoint, default_agent_dir, gui_host_endpoint_path, parse_published_endpoint_content,
+	read_published_endpoint, read_published_endpoint_record, resolve_tcp_auth_token,
 };
 pub use socket_path::{
 	check_unix_path, gui_host_socket_path, runtime_directory, runtime_socket_path, unix_path_fits,
 	unix_path_limit,
 };
+pub use spawn::{ChildHostHandle, HostSpawnError, SPAWN_WAIT_MS, spawn_child_host};
 
 /// Environment variable used to discover the GUI host endpoint when not passed
 /// explicitly.
@@ -59,6 +65,16 @@ pub enum Endpoint {
 	Tcp { host: String, port: u16 },
 }
 
+fn split_tcp_authority(authority: &str) -> Option<(&str, &str)> {
+	if authority.starts_with('[') {
+		let closing = authority.find(']')?;
+		let rest = authority.get(closing + 1..)?;
+		let port_str = rest.strip_prefix(':')?;
+		return Some((&authority[..=closing], port_str));
+	}
+	authority.rsplit_once(':')
+}
+
 impl Endpoint {
 	/// Constructs the default unix endpoint for a given agent directory.
 	pub fn default_unix(agent_dir: &Path) -> Result<Self, EndpointError> {
@@ -69,8 +85,8 @@ impl Endpoint {
 	///
 	/// Recognizes:
 	/// - `unix:<path>`: Unix domain socket at `<path>`
-	/// - `tcp:<host>:<port>`: TCP socket at `<host>:<port>`, defaulting host to
-	///   `127.0.0.1` if empty
+	/// - `tcp:<host>:<port>` (including bracketed IPv6 `tcp:[::1]:<port>`): TCP
+	///   socket at `<host>:<port>`, defaulting host to `127.0.0.1` if empty
 	/// - bare string: defaults to the unix socket inside `default_agent_dir`
 	pub fn parse(written: &str, default_agent_dir: Option<&Path>) -> Result<Self, EndpointError> {
 		if let Some(socket_path) = written.strip_prefix("unix:") {
@@ -83,7 +99,7 @@ impl Endpoint {
 		}
 
 		if let Some(authority) = written.strip_prefix("tcp:") {
-			let Some((host_part, port_str)) = authority.rsplit_once(':') else {
+			let Some((host_part, port_str)) = split_tcp_authority(authority) else {
 				return Err(EndpointError::MissingTcpPort(written.to_string()));
 			};
 
@@ -114,9 +130,21 @@ impl Endpoint {
 	/// Resolves the endpoint following §8.12's priority:
 	/// 1. Explicit endpoint string (CLI argument or option).
 	/// 2. `VEYYON_GUI_ENDPOINT` environment variable.
-	/// 3. Published `<agent-dir>/gui-host.endpoint` file, if present and valid.
-	/// 4. Default unix domain socket at `<agent-dir>/gui-host.sock`.
+	/// 3. On Unix: `<agent-dir>/gui-host.sock` (when present) before falling
+	///    back to `<agent-dir>/gui-host.endpoint`, then the default Unix socket
+	///    path. On Windows: `<agent-dir>/gui-host.endpoint` (when present and
+	///    valid), then the default fallback.
 	pub fn resolve(explicit: Option<&str>, agent_dir: &Path) -> Result<Self, EndpointError> {
+		Self::resolve_for_platform(explicit, agent_dir, cfg!(unix))
+	}
+
+	/// Platform-parameterized endpoint resolution used by [`Self::resolve`] and
+	/// cross-platform precedence tests.
+	pub fn resolve_for_platform(
+		explicit: Option<&str>,
+		agent_dir: &Path,
+		prefer_unix_socket: bool,
+	) -> Result<Self, EndpointError> {
 		if let Some(raw) = explicit {
 			let trimmed = raw.trim();
 			if !trimmed.is_empty() {
@@ -129,6 +157,18 @@ impl Endpoint {
 			if !trimmed.is_empty() {
 				return Self::parse(trimmed, Some(agent_dir));
 			}
+		}
+
+		if prefer_unix_socket {
+			if let Ok(Self::Unix { path }) = Self::default_unix(agent_dir)
+				&& path.exists()
+			{
+				return Ok(Self::Unix { path });
+			}
+			if let Some(published) = read_published_endpoint(agent_dir) {
+				return Ok(published);
+			}
+			return Self::default_unix(agent_dir);
 		}
 
 		if let Some(published) = read_published_endpoint(agent_dir) {
@@ -144,7 +184,13 @@ impl Endpoint {
 	pub fn formatted(&self) -> String {
 		match self {
 			Self::Unix { path } => format!("unix:{}", path.display()),
-			Self::Tcp { host, port } => format!("tcp:{host}:{port}"),
+			Self::Tcp { host, port } => {
+				if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+					format!("tcp:[{host}]:{port}")
+				} else {
+					format!("tcp:{host}:{port}")
+				}
+			},
 		}
 	}
 }
@@ -159,7 +205,7 @@ impl fmt::Display for Endpoint {
 mod tests {
 	use std::ffi::OsStr;
 
-	use super::discovery::{find_host_binary, resolve_home_dir};
+	use super::published::{find_host_binary, resolve_home_dir};
 
 	#[test]
 	fn resolve_home_dir_prefers_userprofile_on_windows_and_home_on_unix() {

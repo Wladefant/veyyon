@@ -144,10 +144,12 @@ static DEVICE: std::sync::LazyLock<Result<gpui_wgpu::WgpuContext, NoOffscreenRen
 		})
 	});
 
-/// The process-wide Vulkan device.
+/// The process-wide offscreen wgpu device (Vulkan on Linux; DirectX 12 or
+/// Vulkan on Windows).
 ///
-/// A failure is held too: a host with no Vulkan ICD does not acquire one by
-/// being asked a second time, and the first error is the one that explains it.
+/// A failure is held too: a host with no usable DX12 or Vulkan adapter does not
+/// acquire one by being asked a second time, and the first error is the one
+/// that explains it.
 #[cfg(not(target_os = "macos"))]
 fn device() -> Result<&'static gpui_wgpu::WgpuContext, NoOffscreenRenderer> {
 	DEVICE.as_ref().map_err(Clone::clone)
@@ -171,8 +173,8 @@ pub fn adapter_is_software() -> bool {
 	false
 }
 
-/// A wgpu renderer over the process-wide Vulkan device, drawing to an
-/// offscreen target.
+/// A wgpu renderer over the process-wide offscreen device (Vulkan on Linux;
+/// DirectX 12 or Vulkan on Windows), drawing to an offscreen target.
 #[cfg(not(target_os = "macos"))]
 struct VulkanRenderer {
 	renderer: gpui_wgpu::WgpuRenderer,

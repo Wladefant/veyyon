@@ -50,7 +50,7 @@ describe("a terminal outlives the session opened beside it", () => {
 	});
 
 	test("creating and switching sessions leaves the terminal running; leaving ends it", async () => {
-		const client = await TestSocketClient.connect(server!.endpoint);
+		const client = await TestSocketClient.connect(server!.endpoint, server!.authToken);
 		await client.nextFrame();
 		await client.nextFrame();
 
@@ -84,13 +84,13 @@ describe("a terminal outlives the session opened beside it", () => {
 	});
 
 	test("a second client never sees the first client's terminal", async () => {
-		const first = await TestSocketClient.connect(server!.endpoint);
+		const first = await TestSocketClient.connect(server!.endpoint, server!.authToken);
 		await first.nextFrame();
 		await first.nextFrame();
 		const created = await first.request(1, { CreateTerminal: { cwd: tempDir, shell: "/bin/sh" } });
 		const terminalId = createdTerminalId(created.frames);
 
-		const second = await TestSocketClient.connect(server!.endpoint);
+		const second = await TestSocketClient.connect(server!.endpoint, server!.authToken);
 		await second.nextFrame();
 		await second.nextFrame();
 		const attached = await second.request(1, { AttachTerminal: { terminal_id: terminalId } });
