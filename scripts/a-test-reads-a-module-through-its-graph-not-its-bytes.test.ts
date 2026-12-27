@@ -37,7 +37,7 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Node, Project, type SourceFile, SyntaxKind } from "ts-morph";
+import { ts } from "ts-morph";
 import { typeScriptMemberTopLevels } from "./workspace-layout";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
@@ -63,8 +63,20 @@ const TEXT_MATCHERS = new Set([
  */
 const ALLOWED: readonly string[] = [];
 
+interface CandidateTestFile {
+	readonly file: string;
+	readonly text: string;
+}
+
+/** Whether `child` is `parent` or a descendant of `parent`. */
+function isInside(parent: string, child: string): boolean {
+	const rel = path.relative(parent, child);
+	return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
 /**
- * Every test file under `root` that could hold one of these assertions.
+ * Every test file under `root` that could hold one of these assertions, along with its source text
+ * so callers do not read the same file twice.
  *
  * Parsing all 1,400 test files costs more than the whole scripts bucket, so a file reaches the parser
  * only when its text holds a read and the word `src`. A matcher is not part of the filter: the
@@ -72,22 +84,40 @@ const ALLOWED: readonly string[] = [];
  * all, and dropping those files is how a filter turns a gate into a decoration.
  *
  * A file git ignores is not part of the repository and is never read: a scratch checkout or a cache
- * of cloned projects under a member is another tree's suites.
+ * of cloned projects under a member is another tree's suites. Prune `node_modules` and ignored
+ * directories before descending so large untracked trees never enter the walk.
  */
+function candidateTestFiles(
+	root: string,
+	ignored: (relative: string) => boolean,
+	relPrefix: string,
+): CandidateTestFile[] {
+	const found: CandidateTestFile[] = [];
+	const walk = (dir: string, relDir: string): void => {
+		for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+			const rel = relDir === "" ? entry.name : `${relDir}/${entry.name}`;
+			const checkRel = relPrefix === "" ? rel : `${relPrefix}/${rel}`;
+			if (entry.isDirectory()) {
+				if (entry.name === "node_modules" || ignored(`${checkRel}/`)) continue;
+				walk(path.join(dir, entry.name), rel);
+				continue;
+			}
+			if (!entry.isFile()) continue;
+			if (!entry.name.endsWith(".test.ts") && !entry.name.endsWith(".test.tsx")) continue;
+			if (ignored(checkRel)) continue;
+			const file = path.join(dir, entry.name);
+			const text = fs.readFileSync(file, "utf-8");
+			if (!/readFileSync|readFile\(|Bun\.file\(/.test(text)) continue;
+			if (!text.includes("src")) continue;
+			found.push({ file, text });
+		}
+	};
+	walk(root, "");
+	return found.sort((a, b) => a.file.localeCompare(b.file));
+}
+
 function testFiles(root: string): string[] {
-	const ignored = gitIgnoredUnder(root);
-	const found: string[] = [];
-	for (const entry of fs.readdirSync(root, { recursive: true, encoding: "utf-8" })) {
-		if (!entry.endsWith(".test.ts") && !entry.endsWith(".test.tsx")) continue;
-		if (entry.includes(`node_modules${path.sep}`) || entry.includes("node_modules/")) continue;
-		if (ignored(entry)) continue;
-		const file = path.join(root, entry);
-		const text = fs.readFileSync(file, "utf-8");
-		if (!/readFileSync|readFile\(|Bun\.file\(/.test(text)) continue;
-		if (!text.includes("src")) continue;
-		found.push(file);
-	}
-	return found.sort();
+	return candidateTestFiles(root, gitIgnoredUnder(root), "").map(entry => entry.file);
 }
 
 /**
@@ -114,86 +144,94 @@ function gitIgnoredUnder(root: string): (relative: string) => boolean {
 	const files = new Set(entries.filter(entry => !entry.endsWith("/")));
 	return relative => {
 		const posix = relative.split(path.sep).join("/");
-		return files.has(posix) || directories.some(directory => posix.startsWith(directory));
+		if (files.has(posix)) return true;
+		const withSlash = posix.endsWith("/") ? posix : `${posix}/`;
+		return directories.some(directory => withSlash.startsWith(directory));
 	};
 }
 
-/** The string fragments a path expression is built from, following consts declared in the same file. */
-function pathFragments(node: Node, seen: Set<string>): string[] {
-	if (Node.isStringLiteral(node) || Node.isNoSubstitutionTemplateLiteral(node)) return [node.getLiteralText()];
-	if (Node.isIdentifier(node)) {
-		const name = node.getText();
+/** The string fragments a path expression is built from, following top-level consts in the same file. */
+function pathFragments(
+	node: ts.Node,
+	seen: Set<string>,
+	source: ts.SourceFile,
+	topLevelVars: ReadonlyMap<string, ts.VariableDeclaration>,
+): string[] {
+	if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return [node.text];
+	if (ts.isIdentifier(node)) {
+		const name = node.text;
 		if (seen.has(name)) return [];
 		seen.add(name);
-		const declaration = node
-			.getSourceFile()
-			.getVariableDeclarations()
-			.find(candidate => candidate.getName() === name);
-		const initializer = declaration?.getInitializer();
-		return initializer ? pathFragments(initializer, seen) : [];
+		const initializer = topLevelVars.get(name)?.initializer;
+		return initializer ? pathFragments(initializer, seen, source, topLevelVars) : [];
 	}
 	const fragments: string[] = [];
-	for (const child of node.getChildren()) fragments.push(...pathFragments(child, seen));
+	ts.forEachChild(node, child => {
+		fragments.push(...pathFragments(child, seen, source, topLevelVars));
+	});
 	return fragments;
 }
 
 /** Whether `call` reads a `.ts`/`.tsx` module out of a package's `src`, or opens a `Bun.file` handle on one. */
-function readsAModule(call: Node): boolean {
-	if (!Node.isCallExpression(call)) return false;
-	const callee = call.getExpression().getText();
+function readsAModule(
+	call: ts.Node,
+	source: ts.SourceFile,
+	topLevelVars: ReadonlyMap<string, ts.VariableDeclaration>,
+): boolean {
+	if (!ts.isCallExpression(call)) return false;
+	const callee = call.expression.getText(source);
 	if (!/(^|\.)readFileSync$|(^|\.)readFile$|^Bun\.file$/.test(callee)) return false;
-	const target = call.getArguments()[0];
+	const target = call.arguments[0];
 	if (target === undefined) return false;
-	const fragments = pathFragments(target, new Set());
+	const fragments = pathFragments(target, new Set(), source, topLevelVars);
 	const joined = fragments.join("/");
 	return /\.tsx?($|["'])/.test(joined) && /(^|\/|\.\.)src(\/|$)/.test(joined);
 }
 
 /** Whether the expression handed to `expect` is module source rather than an answer about it. */
-function isModuleSource(node: Node, locals: Map<string, boolean>): boolean {
-	if (Node.isCallExpression(node)) {
-		const name = node.getExpression().getText().split(".").at(-1) ?? "";
-		if (readsAModule(node)) return true;
+function isModuleSource(
+	node: ts.Node,
+	locals: ReadonlyMap<string, boolean>,
+	source: ts.SourceFile,
+	topLevelVars: ReadonlyMap<string, ts.VariableDeclaration>,
+): boolean {
+	if (ts.isCallExpression(node)) {
+		const name = node.expression.getText(source).split(".").at(-1) ?? "";
+		if (readsAModule(node, source, topLevelVars)) return true;
 		// A helper in the same file that reads for its caller: `read("env.ts")`.
 		if (locals.get(name) === true) return true;
 		// `read(...).toLowerCase()`, `source.split("\n")`: the receiver decides.
-		const receiver = Node.isPropertyAccessExpression(node.getExpression())
-			? node.getExpression().asKindOrThrow(SyntaxKind.PropertyAccessExpression).getExpression()
-			: undefined;
-		return receiver === undefined ? false : isModuleSource(receiver, locals);
+		const receiver = ts.isPropertyAccessExpression(node.expression) ? node.expression.expression : undefined;
+		return receiver === undefined ? false : isModuleSource(receiver, locals, source, topLevelVars);
 	}
-	if (Node.isPropertyAccessExpression(node)) return isModuleSource(node.getExpression(), locals);
-	if (Node.isIdentifier(node)) return locals.get(node.getText()) === true;
-	if (Node.isParenthesizedExpression(node)) return isModuleSource(node.getExpression(), locals);
+	if (ts.isPropertyAccessExpression(node)) return isModuleSource(node.expression, locals, source, topLevelVars);
+	if (ts.isIdentifier(node)) return locals.get(node.text) === true;
+	if (ts.isParenthesizedExpression(node)) return isModuleSource(node.expression, locals, source, topLevelVars);
 	// `await fs.readFile(...)`, `await Bun.file(...).text()`: the awaited value is the source.
-	if (Node.isAwaitExpression(node)) return isModuleSource(node.getExpression(), locals);
+	if (ts.isAwaitExpression(node)) return isModuleSource(node.expression, locals, source, topLevelVars);
 	return false;
 }
 
-/**
- * Every name in `file` bound to module source, directly or through another such name, at any depth:
- * a read stored inside a test body is the common shape. Names are not scoped, so a name bound to
- * source in one test and to something else in another counts as source in both.
- */
-function moduleSourceLocals(file: SourceFile): Map<string, boolean> {
-	const locals = new Map<string, boolean>();
-	// Two passes: a variable may be declared after the helper that reads for it.
-	for (let round = 0; round < 2; round += 1) {
-		for (const declaration of file.getDescendantsOfKind(SyntaxKind.VariableDeclaration)) {
-			const initializer = declaration.getInitializer();
-			if (initializer && isModuleSource(initializer, locals)) locals.set(declaration.getName(), true);
+/** Whether any `return` inside `fn` hands back module source. */
+function functionReturnsModuleSource(
+	fn: ts.FunctionDeclaration,
+	locals: ReadonlyMap<string, boolean>,
+	source: ts.SourceFile,
+	topLevelVars: ReadonlyMap<string, ts.VariableDeclaration>,
+): boolean {
+	let reads = false;
+	const scan = (node: ts.Node): void => {
+		if (reads) return;
+		if (ts.isReturnStatement(node) && node.expression !== undefined) {
+			if (isModuleSource(node.expression, locals, source, topLevelVars)) {
+				reads = true;
+				return;
+			}
 		}
-		for (const fn of file.getDescendantsOfKind(SyntaxKind.FunctionDeclaration)) {
-			const returns = fn.getDescendantsOfKind(SyntaxKind.ReturnStatement);
-			const reads = returns.some(statement => {
-				const value = statement.getExpression();
-				return value !== undefined && isModuleSource(value, locals);
-			});
-			const name = fn.getName();
-			if (reads && name) locals.set(name, true);
-		}
-	}
-	return locals;
+		ts.forEachChild(node, scan);
+	};
+	scan(fn);
+	return reads;
 }
 
 /**
@@ -205,40 +243,90 @@ function moduleSourceLocals(file: SourceFile): Map<string, boolean> {
 const STRING_SCANS = new Set(["includes", "match", "matchAll", "search", "indexOf", "startsWith", "endsWith"]);
 
 /** Whether `node` is `<something>.includes(...)`-shaped, one of the scans that reads text. */
-function isStringScan(node: Node): boolean {
-	if (!Node.isCallExpression(node)) return false;
-	const callee = node.getExpression();
-	return Node.isPropertyAccessExpression(callee) && STRING_SCANS.has(callee.getName());
+function isStringScan(node: ts.Node): boolean {
+	if (!ts.isCallExpression(node)) return false;
+	const callee = node.expression;
+	return ts.isPropertyAccessExpression(callee) && STRING_SCANS.has(callee.name.text);
 }
 
 /** The lines of `source` where a matcher decides a module's bytes. */
-function byteMatchLines(source: SourceFile): number[] {
-	const locals = moduleSourceLocals(source);
+function byteMatchLines(source: ts.SourceFile): number[] {
+	const topLevelVars = new Map<string, ts.VariableDeclaration>();
+	for (const statement of source.statements) {
+		if (!ts.isVariableStatement(statement)) continue;
+		for (const declaration of statement.declarationList.declarations) {
+			const name = declaration.name.getText(source);
+			if (!topLevelVars.has(name)) topLevelVars.set(name, declaration);
+		}
+	}
+
+	const declarations: ts.VariableDeclaration[] = [];
+	const functions: ts.FunctionDeclaration[] = [];
+	const expectCalls: Array<{ readonly call: ts.CallExpression; readonly hasTextMatcher: boolean }> = [];
+	const ancestors: ts.Node[] = [];
+
+	const collect = (node: ts.Node): void => {
+		if (ts.isVariableDeclaration(node)) {
+			declarations.push(node);
+		} else if (ts.isFunctionDeclaration(node)) {
+			functions.push(node);
+		} else if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "expect") {
+			let hasTextMatcher = false;
+			for (let index = ancestors.length - 1; index >= 0; index -= 1) {
+				const ancestor = ancestors[index];
+				if (ts.isPropertyAccessExpression(ancestor) && TEXT_MATCHERS.has(ancestor.name.text)) {
+					hasTextMatcher = true;
+					break;
+				}
+			}
+			expectCalls.push({ call: node, hasTextMatcher });
+		}
+		ancestors.push(node);
+		ts.forEachChild(node, collect);
+		ancestors.pop();
+	};
+	collect(source);
+
+	// Every name in `source` bound to module source, directly or through another such name, at any depth:
+	// two passes so a variable may be declared after the helper that reads for it.
+	const locals = new Map<string, boolean>();
+	for (let round = 0; round < 2; round += 1) {
+		for (const declaration of declarations) {
+			const initializer = declaration.initializer;
+			if (initializer && isModuleSource(initializer, locals, source, topLevelVars)) {
+				locals.set(declaration.name.getText(source), true);
+			}
+		}
+		for (const fn of functions) {
+			const name = fn.name?.text;
+			if (name && functionReturnsModuleSource(fn, locals, source, topLevelVars)) {
+				locals.set(name, true);
+			}
+		}
+	}
+
 	const lines: number[] = [];
-	for (const call of source.getDescendantsOfKind(SyntaxKind.CallExpression)) {
-		if (call.getExpression().getText() !== "expect") continue;
-		const subject = call.getArguments()[0];
-		if (subject === undefined || !isModuleSource(subject, locals)) continue;
-		const matcher = call
-			.getAncestors()
-			.filter(Node.isPropertyAccessExpression)
-			.map(access => access.getName())
-			.find(name => TEXT_MATCHERS.has(name));
+	for (const { call, hasTextMatcher } of expectCalls) {
+		const subject = call.arguments[0];
+		if (subject === undefined || !isModuleSource(subject, locals, source, topLevelVars)) continue;
 		// Either the matcher reads the text, or the subject already scanned it and any matcher will do.
-		if (matcher !== undefined || isStringScan(subject)) lines.push(call.getStartLineNumber());
+		if (hasTextMatcher || isStringScan(subject)) {
+			lines.push(source.getLineAndCharacterOfPosition(call.getStart(source)).line + 1);
+		}
 	}
 	return lines;
 }
 
 /** Every `expect(<module source>).toContain(...)`-shaped site under `roots`, relative to `base`. */
 function byteMatchSites(roots: readonly string[], base: string): string[] {
-	const project = new Project({ skipAddingFilesFromTsConfig: true, skipFileDependencyResolution: true });
+	const sharedIgnored = roots.every(root => isInside(base, root)) ? gitIgnoredUnder(base) : undefined;
 	const sites: string[] = [];
 	for (const root of roots) {
-		for (const file of testFiles(root)) {
-			const source = project.addSourceFileAtPath(file);
+		const ignored = sharedIgnored ?? gitIgnoredUnder(root);
+		const relPrefix = sharedIgnored ? path.relative(base, root).split(path.sep).join("/") : "";
+		for (const { file, text } of candidateTestFiles(root, ignored, relPrefix)) {
+			const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false);
 			for (const line of byteMatchLines(source)) sites.push(`${path.relative(base, file)}:${line}`);
-			project.removeSourceFile(source);
 		}
 	}
 	return [...new Set(sites)].sort();
@@ -263,8 +351,7 @@ const PRELUDE = [
 
 /** Whether the detector calls `lines` a byte match, decided the same way the sweep decides a file. */
 function flagsAByteMatch(lines: readonly string[]): boolean {
-	const project = new Project({ useInMemoryFileSystem: true });
-	const file = project.createSourceFile("probe.test.ts", [...PRELUDE, ...lines].join("\n"));
+	const file = ts.createSourceFile("probe.test.ts", [...PRELUDE, ...lines].join("\n"), ts.ScriptTarget.Latest, false);
 	return byteMatchLines(file).length > 0;
 }
 
