@@ -335,6 +335,168 @@ describe("telegram delivery tracing end-to-end", () => {
 		60_000,
 	);
 
+	it("drains Telegram steering and releases .jsonl.lock when a large-journal compaction hits its deadline", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "steer-compact-deadline-"));
+		cleanup.push(() => fs.rm(root, { recursive: true, force: true }));
+		spyOn(utils, "getConfigRootDir").mockReturnValue(root);
+		const stageLogs: Array<{ message: string; context: Record<string, unknown> }> = [];
+		spyOn(utils.logger, "info").mockImplementation((msg, ctx) => {
+			if (msg === "Compaction stage started" || msg === "Compaction stage finished") {
+				stageLogs.push({ message: msg, context: ctx ? { ...ctx } : {} });
+			}
+		});
+		const auth = await AuthStorage.create(path.join(root, "auth.db"));
+		cleanup.push(() => auth.close());
+		const provider = createMockModel({ responses: [{ content: ["received after deadline"], stopReason: "stop" }] });
+		auth.setRuntimeApiKey(provider.provider, crypto.randomUUID());
+		const storage = new FileSessionStorage();
+		const store = SessionManager.create(root, root, storage);
+		const padding = "x".repeat(256 * 1024);
+		for (let bytes = 0; bytes < STREAM_LOAD_THRESHOLD_BYTES; bytes += padding.length) {
+			store.appendCustomEntry("padding", { chunk: padding });
+		}
+		store.appendMessage({ role: "user", content: "previous question", timestamp: Date.now() });
+		store.appendMessage(createAssistantMessage("previous answer"));
+		store.appendMessage({ role: "user", content: "read the file", timestamp: Date.now() });
+		store.appendMessage({
+			...createAssistantMessage(""),
+			content: [{ type: "toolCall", id: "read-1", name: "read", arguments: { path: "large.txt" } }],
+			stopReason: "toolUse",
+		});
+		const original = "large output".repeat(4_000);
+		store.appendMessage({
+			role: "toolResult",
+			toolCallId: "read-1",
+			toolName: "read",
+			content: [{ type: "text", text: original }],
+			isError: false,
+			timestamp: Date.now(),
+		});
+		await store.rewriteEntries();
+		const file = store.getSessionFile()!;
+		expect((await fs.stat(file)).size).toBeGreaterThan(STREAM_LOAD_THRESHOLD_BYTES);
+		const agent = new Agent({
+			initialState: {
+				model: provider,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: store.buildSessionContext().messages,
+			},
+			streamFn: provider.stream,
+		});
+		const session = new AgentSession({
+			agent,
+			sessionManager: store,
+			settings: Settings.isolated({
+				"compaction.enabled": false,
+				"compaction.keepRecentTokens": 200,
+				"retry.enabled": false,
+				"todo.enabled": false,
+			}),
+			modelRegistry: new ModelRegistry(auth, path.join(root, "models.yml")),
+		});
+		cleanup.push(() => session.dispose());
+		const mode = { session, sessionManager: store, isInitialized: true } as InteractiveMode;
+		const client = await compactionClient(mode, root);
+
+		let clockOffsetMs = 0;
+		const realNow = performance.now.bind(performance);
+		spyOn(performance, "now").mockImplementation(() => realNow() + clockOffsetMs);
+		const realSaveArtifact = store.saveArtifact.bind(store);
+		spyOn(store, "saveArtifact").mockImplementationOnce(async (content, toolType) => {
+			const artifactId = await realSaveArtifact(content, toolType);
+			// Leave a short real-clock window so the journal rewrite deadline timer fires while locked.
+			clockOffsetMs = 8 * 60_000 - 1_000;
+			return artifactId;
+		});
+
+		const summarizing = Promise.withResolvers<void>();
+		const finishSummary = Promise.withResolvers<void>();
+		const locked = Promise.withResolvers<void>();
+		spyOn(CompactionSummarizer.prototype, "summarizeManual").mockImplementation(async preparation => {
+			summarizing.resolve();
+			await finishSummary.promise;
+			return { summary: "expired summary", firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: 100 };
+		});
+
+		const compacting = session.compact();
+		const outcome = compacting.then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		const never = Promise.withResolvers<never>().promise;
+		const unexpectedEnd = compacting.then(
+			() => {
+				throw new Error("Compaction finished before the rewrite deadline expired");
+			},
+			() => never,
+		);
+		try {
+			await Promise.race([summarizing.promise, unexpectedEnd]);
+			const messageId = `telegram-${"b".repeat(64)}`;
+			const text = `steer after timeout\n[telegram-delivery id=${messageId}]`;
+			const before = await fs.readFile(file);
+			let wholeWrites = 0;
+			const realWriteAtomic = storage.writeTextAtomic.bind(storage);
+			spyOn(storage, "writeTextAtomic").mockImplementation(async (...args) => {
+				wholeWrites += 1;
+				return realWriteAtomic(...args);
+			});
+			const realRewriteTail = storage.rewriteTailAtomic.bind(storage);
+			spyOn(storage, "rewriteTailAtomic").mockImplementationOnce(async (...args) => {
+				locked.resolve();
+				const stagingSignal = args[5]?.stagingSignal;
+				if (stagingSignal && !stagingSignal.aborted) {
+					const expired = Promise.withResolvers<void>();
+					stagingSignal.addEventListener("abort", () => expired.resolve(), { once: true });
+					await expired.promise;
+				}
+				await realRewriteTail(...args);
+			});
+
+			finishSummary.resolve();
+			await Promise.race([locked.promise, unexpectedEnd]);
+			expect((await fs.stat(`${file}.lock`)).isDirectory()).toBe(true);
+
+			const accepted = client.steer(text, messageId, {
+				updateId: 9002,
+				messageId: 43,
+				chatId: "-1001999888",
+				topicId: 10,
+				sourceTimestampMs: 1700000020000,
+			});
+			expect(await outcome).toMatchObject({
+				name: "TimeoutError",
+				message: "Compaction timed out during journal rewrite",
+			});
+			expect(session.isCompacting).toBe(false);
+			await accepted;
+			await session.waitForIdle();
+			await store.sync();
+
+			expect(await fs.stat(`${file}.lock`).catch((error: NodeJS.ErrnoException) => error.code)).toBe("ENOENT");
+			expect((await fs.readFile(file)).subarray(0, before.length).equals(before)).toBe(true);
+			expect(wholeWrites).toBe(0);
+			expect(store.getBranch().some(entry => entry.type === "compaction")).toBe(false);
+			expect(provider.calls).toHaveLength(1);
+			expect(JSON.stringify(provider.calls[0]!.context.messages)).toContain(messageId);
+			expect(session.getQueuedMessages().steering).toEqual([]);
+			const rewriteFinish = stageLogs.find(
+				entry => entry.message === "Compaction stage finished" && entry.context.stage === "journal_rewrite",
+			);
+			expect(rewriteFinish?.context).toMatchObject({
+				sessionId: session.sessionId,
+				mode: "manual",
+				stage: "journal_rewrite",
+				outcome: "timeout",
+			});
+		} finally {
+			session.abortCompaction();
+			finishSummary.resolve();
+			await outcome;
+		}
+	}, 60_000);
+
 	it("traces all 5 delivery stages with fake provider and no prompt text leaked", async () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "trace-test-root-"));
 		cleanup.push(async () => {

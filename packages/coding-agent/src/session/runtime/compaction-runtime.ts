@@ -131,6 +131,20 @@ function compactionRecord(
 }
 
 const COMPACTION_PREPARATION_TIMEOUT_MS = 8 * 60_000;
+/** Short fresh grace budget for persisting a dead-end warning stamp after a timed-out rescue. */
+const DEAD_END_WARNING_REWRITE_TIMEOUT_MS = 10_000;
+
+type CompactionMode = "manual" | "auto" | "remote_port";
+type CompactionStageOutcome = "ok" | "cancelled" | "timeout" | "error" | "skipped";
+export type PortRemoteCompactionOutcome = "ported" | "aborted" | "timeout" | "skipped";
+
+interface CompactionStageMeta<T> {
+	readonly mode: CompactionMode;
+	readonly reason: string;
+	readonly stage: string;
+	readonly signal?: AbortSignal;
+	readonly classifyOutcome?: (value: T) => CompactionStageOutcome;
+}
 
 interface AutoCompactionGuardState {
 	readonly postCompactionSize: number;
@@ -217,8 +231,20 @@ export class CompactionRuntime {
 		// prepareCompaction applies them to the live branch as a side effect.
 		let preparation: CompactionPreparation | undefined;
 
+		const stageBase = { mode: "manual" as const, reason: "user_requested", signal: compactionAbortController.signal };
+
 		try {
-			await this.#session.abort({ goalReason: "internal", preserveCompaction: true });
+			await this.#runStage(
+				{
+					...stageBase,
+					stage: "abort_drain",
+					classifyOutcome: () => (compactionAbortController.signal.aborted ? "cancelled" : "ok"),
+				},
+				() => this.#session.abort({ goalReason: "internal", preserveCompaction: true }),
+			);
+			if (compactionAbortController.signal.aborted) {
+				throw new CompactionCancelledError();
+			}
 			if (!this.#session.model) {
 				throw new Error(
 					"No model selected, so compaction has nothing to summarize with. Fix: in an interactive veyyon session run /model to choose one; from a terminal pass `--model <provider>/<id>`, or set `compaction.model` so compaction uses its own model regardless of the session's.",
@@ -241,11 +267,15 @@ export class CompactionRuntime {
 				availableModels,
 			);
 			const pathEntries = this.#session.sessionManager.getBranch();
-			const prepared = prepareCompaction(pathEntries, toAgentCompactionSettings(effectiveSettings), {
-				excludedCustomMessageTypes: RESTATED_BLOCK_TYPES,
-				nonMessageTokens: this.#host.nonMessageTokens(),
-				contextWindow: declaredContextWindow(this.#session.model),
-			});
+			const prepared = await this.#runStage(
+				{ ...stageBase, stage: "prepare", classifyOutcome: value => (value ? "ok" : "skipped") },
+				() =>
+					prepareCompaction(pathEntries, toAgentCompactionSettings(effectiveSettings), {
+						excludedCustomMessageTypes: RESTATED_BLOCK_TYPES,
+						nonMessageTokens: this.#host.nonMessageTokens(),
+						contextWindow: declaredContextWindow(this.#session.model),
+					}),
+			);
 			preparation = prepared;
 			if (!prepared) {
 				// Check why we can't compact
@@ -261,19 +291,21 @@ export class CompactionRuntime {
 				throw new Error("Nothing to compact (session too small)");
 			}
 
-			const beforeCompact = await this.#awaitPreparation(compactionAbortController, deadline, "before hook", () =>
-				this.#emitBeforeCompact(prepared, pathEntries, customInstructions, compactionAbortController.signal),
+			const beforeCompact = await this.#runStage(
+				{ ...stageBase, stage: "before_hook", classifyOutcome: value => (value?.cancel ? "cancelled" : "ok") },
+				() =>
+					this.#awaitPreparation(compactionAbortController, deadline, "before hook", () =>
+						this.#emitBeforeCompact(prepared, pathEntries, customInstructions, compactionAbortController.signal),
+					),
 			);
 			if (beforeCompact?.cancel) {
 				throw new CompactionCancelledError();
 			}
 			const hookCompaction = beforeCompact?.compaction || undefined;
-			const compactionPrep = await this.#awaitPreparation(
-				compactionAbortController,
-				deadline,
-				"hook preparation",
-				() =>
+			const compactionPrep = await this.#runStage({ ...stageBase, stage: "hook_preparation" }, () =>
+				this.#awaitPreparation(compactionAbortController, deadline, "hook preparation", () =>
 					this.#summarizer.prepareCompactionFromHooks(prepared, hookCompaction, compactionAbortController.signal),
+				),
 			);
 
 			let compactionResult: CompactionResult;
@@ -288,14 +320,16 @@ export class CompactionRuntime {
 					phase: "standalone_turn",
 				});
 				codexCompaction = context;
-				const result = await this.#awaitPreparation(compactionAbortController, deadline, "summary", () =>
-					this.#summarizer.summarizeManual(
-						prepared,
-						options?.internalGuidance ?? customInstructions,
-						compactionPrep,
-						context,
-						compactionCandidates,
-						compactionAbortController.signal,
+				const result = await this.#runStage({ ...stageBase, stage: "summary" }, () =>
+					this.#awaitPreparation(compactionAbortController, deadline, "summary", () =>
+						this.#summarizer.summarizeManual(
+							prepared,
+							options?.internalGuidance ?? customInstructions,
+							compactionPrep,
+							context,
+							compactionCandidates,
+							compactionAbortController.signal,
+						),
 					),
 				);
 				compactionResult = compactionRecord(
@@ -315,6 +349,7 @@ export class CompactionRuntime {
 				codexCompaction,
 				compactionAbortController,
 				deadline,
+				stageBase,
 			);
 			options?.onComplete?.(compactionResult);
 			return compactionResult;
@@ -346,12 +381,12 @@ export class CompactionRuntime {
 	 * with the same keep marker. When that provider is unavailable the fallback
 	 * stands, and the next compaction on the active provider summarizes the span.
 	 */
-	async portUnreadableRemoteCompaction(): Promise<boolean> {
+	async portUnreadableRemoteCompaction(): Promise<PortRemoteCompactionOutcome> {
 		const model = this.#session.model;
-		if (!model || this.isCompacting) return false;
+		if (!model || this.isCompacting) return "skipped";
 		const entry = getLatestCompactionEntry(this.#session.sessionManager.getBranch());
 		const remote = entry ? getRemoteCompactionPreserveData(entry.preserveData) : undefined;
-		if (!entry || !remote || remoteCompactionReplayableBy(entry.preserveData, model.provider)) return false;
+		if (!entry || !remote || remoteCompactionReplayableBy(entry.preserveData, model.provider)) return "skipped";
 		const source = this.#session.modelRegistry.find(remote.provider, remote.model);
 		const apiKey = source ? await this.#session.modelRegistry.getApiKey(source, this.#session.sessionId) : undefined;
 		if (!source || !apiKey) {
@@ -360,50 +395,60 @@ export class CompactionRuntime {
 				mintedBy: `${remote.provider}/${remote.model}`,
 				activeProvider: model.provider,
 			});
-			return false;
+			return "skipped";
 		}
 
 		const compactionSettings = this.#session.settings.getGroup("compaction");
 		const action = resolveCompactionEngineAction(compactionSettings.strategy);
 		const controller = new AbortController();
+		const deadline = performance.now() + COMPACTION_PREPARATION_TIMEOUT_MS;
+		const stageBase = { mode: "remote_port" as const, reason: "provider_switch", signal: controller.signal };
 		this.#autoCompactionAbortController = controller;
 		this.#host.phaseChanged();
 		try {
 			await this.#host.emitSessionEvent({ type: "auto_compaction_start", reason: "provider_switch", action });
-			const summary = await summarizeRemoteCompactionWindow(
-				entry,
-				source,
-				compactionSettings.reserveTokens ?? DEFAULT_RESERVE_TOKENS,
-				apiKey,
-				controller.signal,
-				{
-					sessionSystemPrompt: this.#host.baseSystemPrompt(),
-					metadata: this.#session.agent.metadataForProvider(source.provider),
-					initiatorOverride: "agent",
-					telemetry: resolveTelemetry(this.#session.agent.telemetry, this.#session.sessionId),
-					thinkingLevel: this.#session.thinkingLevel,
-					sessionId: this.#session.sessionId,
-					obfuscateProviderText: text => this.#session.obfuscateProviderText(text),
-					completeImpl: this.#session.sideComplete,
-					serviceTier: this.#host.effectiveServiceTier(source),
-				},
+			const summary = await this.#runStage({ ...stageBase, stage: "remote_port" }, () =>
+				this.#awaitPreparation(controller, deadline, "remote compaction port", () =>
+					summarizeRemoteCompactionWindow(
+						entry,
+						source,
+						compactionSettings.reserveTokens ?? DEFAULT_RESERVE_TOKENS,
+						apiKey,
+						controller.signal,
+						{
+							sessionSystemPrompt: this.#host.baseSystemPrompt(),
+							metadata: this.#session.agent.metadataForProvider(source.provider),
+							initiatorOverride: "agent",
+							telemetry: resolveTelemetry(this.#session.agent.telemetry, this.#session.sessionId),
+							thinkingLevel: this.#session.thinkingLevel,
+							sessionId: this.#session.sessionId,
+							obfuscateProviderText: text => this.#session.obfuscateProviderText(text),
+							completeImpl: this.#session.sideComplete,
+							serviceTier: this.#host.effectiveServiceTier(source),
+						},
+					),
+				),
 			);
 			if (controller.signal.aborted) throw new CompactionCancelledError();
 			const preserveData = stripRemoteCompactionPreserveData(entry.preserveData);
-			this.#session.sessionManager.appendCompaction(
-				summary,
-				undefined,
-				entry.firstKeptEntryId,
-				entry.tokensBefore,
-				entry.details,
-				false,
-				preserveData,
-			);
-			this.#session.sessionManager.coolCompactedHistory();
-			this.#session.agent.replaceMessages(this.#session.buildDisplaySessionContext().messages);
-			await this.#pruneDiscoveredTools(this.#session.agent.state.messages);
-			this.#host.afterHistoryCompacted();
-			this.#host.rebasePendingContextSnapshotAfterHistoryRewrite();
+			await this.#runStage({ ...stageBase, stage: "journal_commit" }, async () => {
+				this.#session.sessionManager.appendCompaction(
+					summary,
+					undefined,
+					entry.firstKeptEntryId,
+					entry.tokensBefore,
+					entry.details,
+					false,
+					preserveData,
+				);
+				this.#session.sessionManager.coolCompactedHistory();
+				this.#session.agent.replaceMessages(this.#session.buildDisplaySessionContext().messages);
+				await this.#awaitPostCommit(controller.signal, deadline, "discovered tool pruning", () =>
+					this.#pruneDiscoveredTools(this.#session.agent.state.messages),
+				);
+				this.#host.afterHistoryCompacted();
+				this.#host.rebasePendingContextSnapshotAfterHistoryRewrite();
+			});
 			await this.#host.emitSessionEvent({
 				type: "auto_compaction_end",
 				action,
@@ -417,14 +462,18 @@ export class CompactionRuntime {
 				aborted: false,
 				willRetry: false,
 			});
-			return true;
+			return "ported";
 		} catch (error) {
-			const aborted = controller.signal.aborted || error instanceof CompactionCancelledError;
+			const timedOut =
+				isTimeoutError(error) || (controller.signal.aborted && isTimeoutError(controller.signal.reason));
+			const aborted = !timedOut && (controller.signal.aborted || error instanceof CompactionCancelledError);
 			logger.warn("Porting a server-side compaction to the active provider failed", {
+				sessionId: this.#session.sessionId,
 				compactionId: entry.id,
 				mintedBy: `${remote.provider}/${remote.model}`,
 				activeProvider: model.provider,
 				aborted,
+				timedOut,
 				error: errorMessage(error),
 			});
 			await this.#host.emitSessionEvent({
@@ -437,7 +486,9 @@ export class CompactionRuntime {
 					? undefined
 					: `Could not summarize the ${remote.provider} compaction for ${model.provider}: ${errorMessage(error)}`,
 			});
-			return false;
+			if (aborted) return "aborted";
+			if (timedOut) return "timeout";
+			return "skipped";
 		} finally {
 			if (this.#autoCompactionAbortController === controller) {
 				this.#autoCompactionAbortController = undefined;
@@ -511,17 +562,21 @@ export class CompactionRuntime {
 		preparation: CompactionPreparation,
 		controller: AbortController,
 		deadline: number,
+		stageBase: { readonly mode: CompactionMode; readonly reason: string; readonly signal: AbortSignal },
 	): Promise<void> {
 		const elisions = preparation.tailElisions ?? [];
 		if (elisions.length === 0) return;
 		let artifactId: string | undefined;
 		try {
-			artifactId = await this.#awaitPreparation(controller, deadline, "tail archive", () =>
-				this.#session.sessionManager.saveArtifact(renderTailElisionArtifact(elisions), "compaction-tail"),
+			artifactId = await this.#runStage({ ...stageBase, stage: "tail_archive" }, () =>
+				this.#awaitPreparation(controller, deadline, "tail archive", () =>
+					this.#session.sessionManager.saveArtifact(renderTailElisionArtifact(elisions), "compaction-tail"),
+				),
 			);
 		} catch (error) {
 			controller.signal.throwIfAborted();
 			logger.warn("Failed to persist compaction tail elision artifact", {
+				sessionId: this.#session.sessionId,
 				error: errorMessage(error),
 				elisionCount: elisions.length,
 			});
@@ -555,19 +610,13 @@ export class CompactionRuntime {
 		}
 		// A timeout may stop staging, but racing the writer would let rollback
 		// and the next turn run while it still owns the journal lock.
-		const expire = () =>
-			controller.abort(new DOMException("Compaction timed out during journal rewrite", "TimeoutError"));
-		const remaining = deadline - performance.now();
-		if (remaining <= 0) expire();
-		controller.signal.throwIfAborted();
-		const timer = setTimeout(expire, remaining);
-		try {
-			await this.#session.sessionManager.rewriteEntries(updated, controller.signal, () =>
-				this.#rollbackCompactionTailElisions(preparation),
-			);
-		} finally {
-			clearTimeout(timer);
-		}
+		await this.#runStage({ ...stageBase, stage: "journal_rewrite" }, () =>
+			this.#withDeadlineAbort(controller, deadline, "journal rewrite", () =>
+				this.#session.sessionManager.rewriteEntries(updated, controller.signal, () =>
+					this.#rollbackCompactionTailElisions(preparation),
+				),
+			),
+		);
 	}
 
 	/**
@@ -652,6 +701,7 @@ export class CompactionRuntime {
 		this.#host.phaseChanged();
 		const autoCompactionSignal = autoCompactionAbortController.signal;
 		const deadline = performance.now() + COMPACTION_PREPARATION_TIMEOUT_MS;
+		const stageBase = { mode: "auto" as const, reason, signal: autoCompactionSignal };
 
 		// Hoisted so failure paths can roll the preparation's tail elisions
 		// back: prepareCompaction applies them to the live branch as a side
@@ -673,22 +723,27 @@ export class CompactionRuntime {
 
 			const pathEntries = this.#session.sessionManager.getBranch();
 
-			const prepared = prepareCompaction(pathEntries, toAgentCompactionSettings(compactionSettings), {
-				excludedCustomMessageTypes: RESTATED_BLOCK_TYPES,
-				nonMessageTokens: this.#host.nonMessageTokens(),
-				contextWindow: declaredContextWindow(this.#session.model),
-			});
+			const prepared = await this.#runStage(
+				{ ...stageBase, stage: "prepare", classifyOutcome: value => (value ? "ok" : "skipped") },
+				() =>
+					prepareCompaction(pathEntries, toAgentCompactionSettings(compactionSettings), {
+						excludedCustomMessageTypes: RESTATED_BLOCK_TYPES,
+						nonMessageTokens: this.#host.nonMessageTokens(),
+						contextWindow: declaredContextWindow(this.#session.model),
+					}),
+			);
 			preparation = prepared;
 			if (!prepared) {
 				await this.#emitEmptyAutoCompactionEnd(action, "skipped");
 				return this.#recovery.afterNothingToSummarize(reason, generation, suppressContinuation);
 			}
 
-			const beforeCompact = await this.#awaitPreparation(
-				autoCompactionAbortController,
-				deadline,
-				"before hook",
-				() => this.#emitBeforeCompact(prepared, pathEntries, undefined, autoCompactionSignal),
+			const beforeCompact = await this.#runStage(
+				{ ...stageBase, stage: "before_hook", classifyOutcome: value => (value?.cancel ? "cancelled" : "ok") },
+				() =>
+					this.#awaitPreparation(autoCompactionAbortController, deadline, "before hook", () =>
+						this.#emitBeforeCompact(prepared, pathEntries, undefined, autoCompactionSignal),
+					),
 			);
 			if (beforeCompact?.cancel) {
 				this.#rollbackCompactionTailElisions(preparation);
@@ -696,11 +751,10 @@ export class CompactionRuntime {
 				return COMPACTION_CHECK_NONE;
 			}
 			const hookCompaction = beforeCompact?.compaction || undefined;
-			const compactionPrep = await this.#awaitPreparation(
-				autoCompactionAbortController,
-				deadline,
-				"hook preparation",
-				() => this.#summarizer.prepareCompactionFromHooks(prepared, hookCompaction, autoCompactionSignal),
+			const compactionPrep = await this.#runStage({ ...stageBase, stage: "hook_preparation" }, () =>
+				this.#awaitPreparation(autoCompactionAbortController, deadline, "hook preparation", () =>
+					this.#summarizer.prepareCompactionFromHooks(prepared, hookCompaction, autoCompactionSignal),
+				),
 			);
 
 			let result: CompactionResult;
@@ -716,13 +770,15 @@ export class CompactionRuntime {
 						(reason === "threshold" ? "pre_turn" : reason === "idle" ? "standalone_turn" : "mid_turn"),
 				});
 				codexCompaction = context;
-				const compacted = await this.#awaitPreparation(autoCompactionAbortController, deadline, "summary", () =>
-					this.#summarizer.summarizeForAutoCompaction(
-						prepared,
-						compactionPrep,
-						context,
-						availableModels,
-						autoCompactionSignal,
+				const compacted = await this.#runStage({ ...stageBase, stage: "summary" }, () =>
+					this.#awaitPreparation(autoCompactionAbortController, deadline, "summary", () =>
+						this.#summarizer.summarizeForAutoCompaction(
+							prepared,
+							compactionPrep,
+							context,
+							availableModels,
+							autoCompactionSignal,
+						),
 					),
 				);
 				result = compactionRecord(
@@ -744,25 +800,85 @@ export class CompactionRuntime {
 				codexCompaction,
 				autoCompactionAbortController,
 				deadline,
+				stageBase,
 			);
 			// Evaluated BEFORE emitting auto_compaction_end so the TUI rebuild
 			// triggered by that event already reflects any rescue rewrite (elide /
 			// image-drop) and the dead-end warning stamped on the compaction entry.
-			// Publication won the race. A late stop suppresses retries without
-			// turning an interrupted rescue into a permanent dead-end warning.
-			const progress = autoCompactionSignal.aborted
-				? { retryFits: false, hasHeadroom: false, deadEnd: false }
-				: await this.#recovery.autoCompactionProgress(reason, willRetry, autoCompactionSignal);
+			// Publication won the race. Only an explicit operator abort suppresses
+			// retries without turning an interrupted rescue into a permanent dead-end
+			// warning; post-commit deadline expiry uses a separate timeout signal so
+			// retries still run when compacted context fits and timed-out rescues
+			// still report the dead end truthfully.
+			let progress = { retryFits: false, hasHeadroom: false, deadEnd: false };
+			if (!autoCompactionSignal.aborted) {
+				const recoveryDeadline = this.#createPostCommitDeadline(
+					autoCompactionSignal,
+					deadline,
+					"post-compaction recovery",
+				);
+				try {
+					progress = await this.#runStage(
+						{
+							...stageBase,
+							stage: "post_recovery",
+							signal: recoveryDeadline.signal,
+							classifyOutcome: value =>
+								autoCompactionSignal.aborted
+									? "cancelled"
+									: value.deadEnd && recoveryDeadline.timedOut()
+										? "timeout"
+										: "ok",
+						},
+						() => this.#recovery.autoCompactionProgress(reason, willRetry, recoveryDeadline.signal),
+					);
+				} finally {
+					recoveryDeadline.disarm();
+				}
+				if (autoCompactionSignal.aborted) {
+					progress = { retryFits: false, hasHeadroom: false, deadEnd: false };
+				}
+			}
 			const deadEndWarning = progress.deadEnd ? compactionDeadEndWarning() : undefined;
 			if (deadEndWarning && savedCompactionEntry) {
 				// Stamp the divider: the compaction bar badges the dead-end and
 				// carries the full warning in its ctrl+o detail, so the pause
 				// stays explained even after the notice row scrolls away.
+				// Use a fresh short grace budget instead of the already-elapsed
+				// compaction deadline so a timed-out dead-end rescue still persists
+				// the warning to disk unless the operator explicitly aborted.
 				savedCompactionEntry.warning = deadEndWarning;
-				await this.#session.sessionManager.rewriteEntries([savedCompactionEntry]);
+				const warningDeadline = this.#createPostCommitDeadline(
+					autoCompactionSignal,
+					performance.now() + DEAD_END_WARNING_REWRITE_TIMEOUT_MS,
+					"dead-end warning rewrite",
+				);
+				try {
+					warningDeadline.signal.throwIfAborted();
+					await this.#session.sessionManager.rewriteEntries([savedCompactionEntry], warningDeadline.signal);
+				} catch (error) {
+					if (warningDeadline.signal.aborted || isTimeoutError(error)) {
+						logger.warn("Skipping dead-end warning rewrite after compaction abort or timeout", {
+							sessionId: this.#session.sessionId,
+							aborted: autoCompactionSignal.aborted,
+							timedOut: warningDeadline.timedOut() || isTimeoutError(error),
+							error: errorMessage(error),
+						});
+					} else {
+						throw error;
+					}
+				} finally {
+					warningDeadline.disarm();
+				}
 			}
 
-			await this.#host.emitSessionEvent({ type: "auto_compaction_end", action, result, aborted: false, willRetry });
+			await this.#host.emitSessionEvent({
+				type: "auto_compaction_end",
+				action,
+				result,
+				aborted: false,
+				willRetry: progress.retryFits,
+			});
 
 			const continuationScheduled = this.#recovery.scheduleAfterCompaction(generation, {
 				retry: progress.retryFits,
@@ -797,7 +913,10 @@ export class CompactionRuntime {
 							? `Incomplete response recovery failed: ${failure}`
 							: `Auto-compaction failed: ${failure}`,
 			});
-			if (autoCompactionSignal.aborted && reason !== "idle") {
+			if (reason === "idle") {
+				return COMPACTION_CHECK_NONE;
+			}
+			if (autoCompactionSignal.aborted) {
 				const deliverQueued = this.#recovery.scheduleAfterCompaction(generation, {
 					retry: false,
 					autoContinue: false,
@@ -805,16 +924,207 @@ export class CompactionRuntime {
 				});
 				return compactionCheckOutcome(deliverQueued, true);
 			}
-			return await this.#recovery.afterFailedCompaction(reason, willRetry, autoCompactionSignal, generation, {
-				suppressContinuation,
-				shouldAutoContinue,
-				payloadGapTokens: this.#summarizer.payloadGapTokens,
-			});
+			const recoveryDeadline = this.#createPostCommitDeadline(
+				autoCompactionSignal,
+				deadline,
+				"failed compaction recovery",
+			);
+			try {
+				if (recoveryDeadline.signal.aborted) {
+					const deliverQueued = this.#recovery.scheduleAfterCompaction(generation, {
+						retry: false,
+						autoContinue: false,
+						deliverQueued: !suppressContinuation,
+					});
+					this.#session.emitNotice("warning", compactionDeadEndWarning(), "compaction");
+					return compactionCheckOutcome(deliverQueued, true);
+				}
+				return await this.#runStage(
+					{
+						...stageBase,
+						stage: "failed_recovery",
+						signal: recoveryDeadline.signal,
+						classifyOutcome: () =>
+							autoCompactionSignal.aborted ? "cancelled" : recoveryDeadline.timedOut() ? "timeout" : "ok",
+					},
+					() =>
+						this.#recovery.afterFailedCompaction(reason, willRetry, recoveryDeadline.signal, generation, {
+							suppressContinuation,
+							shouldAutoContinue,
+							payloadGapTokens: this.#summarizer.payloadGapTokens,
+						}),
+				);
+			} finally {
+				recoveryDeadline.disarm();
+			}
 		} finally {
 			if (this.#autoCompactionAbortController === autoCompactionAbortController) {
 				this.#autoCompactionAbortController = undefined;
 				this.#host.phaseChanged();
 			}
+		}
+	}
+
+	#stageOutcome(error: unknown, signal?: AbortSignal): CompactionStageOutcome {
+		if (isTimeoutError(error) || (signal?.aborted && isTimeoutError(signal.reason))) {
+			return "timeout";
+		}
+		if (error instanceof CompactionCancelledError || isAbortError(error) || signal?.aborted) {
+			return "cancelled";
+		}
+		return "error";
+	}
+
+	async #runStage<T>(meta: CompactionStageMeta<T>, run: () => T | Promise<T>): Promise<T> {
+		const sessionId = this.#session.sessionId;
+		const startedAt = performance.now();
+		logger.info("Compaction stage started", {
+			sessionId,
+			mode: meta.mode,
+			reason: meta.reason,
+			stage: meta.stage,
+		});
+		try {
+			const result = await run();
+			logger.info("Compaction stage finished", {
+				sessionId,
+				mode: meta.mode,
+				reason: meta.reason,
+				stage: meta.stage,
+				outcome: meta.classifyOutcome ? meta.classifyOutcome(result) : "ok",
+				elapsedMs: Math.round(performance.now() - startedAt),
+			});
+			return result;
+		} catch (error) {
+			logger.info("Compaction stage finished", {
+				sessionId,
+				mode: meta.mode,
+				reason: meta.reason,
+				stage: meta.stage,
+				outcome: this.#stageOutcome(error, meta.signal),
+				elapsedMs: Math.round(performance.now() - startedAt),
+				error: errorMessage(error),
+			});
+			throw error;
+		}
+	}
+
+	#armDeadlineTimer(controller: AbortController, deadline: number, stage: string): () => void {
+		const expire = () => controller.abort(new DOMException(`Compaction timed out during ${stage}`, "TimeoutError"));
+		const remaining = deadline - performance.now();
+		if (remaining <= 0) {
+			expire();
+			return () => {};
+		}
+		const timer = setTimeout(expire, remaining);
+		return () => clearTimeout(timer);
+	}
+
+	async #withDeadlineAbort<T>(
+		controller: AbortController,
+		deadline: number,
+		stage: string,
+		run: () => Promise<T>,
+	): Promise<T> {
+		const disarm = this.#armDeadlineTimer(controller, deadline, stage);
+		try {
+			controller.signal.throwIfAborted();
+			return await run();
+		} finally {
+			disarm();
+		}
+	}
+
+	#createPostCommitDeadline(
+		operatorSignal: AbortSignal,
+		deadline: number,
+		stage: string,
+	): { readonly signal: AbortSignal; readonly timedOut: () => boolean; readonly disarm: () => void } {
+		const timeoutController = new AbortController();
+		const disarm = this.#armDeadlineTimer(timeoutController, deadline, stage);
+		const signal = AbortSignal.any([operatorSignal, timeoutController.signal]);
+		return {
+			signal,
+			timedOut: () => !operatorSignal.aborted && timeoutController.signal.aborted,
+			disarm,
+		};
+	}
+
+	/**
+	 * Bound post-commit hooks/cleanup so a stall cannot pin `isCompacting` after publication.
+	 *
+	 * Takes only the operator abort `AbortSignal` so post-commit deadline expiry can never abort
+	 * the compaction controller. When `alwaysDispatch` is set (for `session_compact`), `run` is
+	 * always invoked for every committed compaction, bounding only how long compaction awaits it.
+	 */
+	async #awaitPostCommit(
+		operatorSignal: AbortSignal,
+		deadline: number,
+		stage: string,
+		run: () => Promise<void>,
+		options: { readonly alwaysDispatch?: boolean } = {},
+	): Promise<void> {
+		const alwaysDispatch = options.alwaysDispatch === true;
+		const remaining = deadline - performance.now();
+		if (!alwaysDispatch) {
+			if (operatorSignal.aborted) {
+				logger.warn(`Skipping post-commit compaction ${stage}: compaction was aborted`, {
+					sessionId: this.#session.sessionId,
+				});
+				return;
+			}
+			if (remaining <= 0) {
+				logger.warn(`Skipping post-commit compaction ${stage}: compaction deadline elapsed`, {
+					sessionId: this.#session.sessionId,
+				});
+				return;
+			}
+		}
+
+		let waitEnded = false;
+		let pending: Promise<void>;
+		try {
+			pending = Promise.resolve(run());
+		} catch (error) {
+			pending = Promise.reject(error);
+		}
+		// Always observe late rejections so abandoning the await on abort/timeout never leaks an
+		// UnhandledPromiseRejection if the background hook/cleanup rejects afterwards.
+		void pending.catch(error => {
+			if (!waitEnded) return;
+			logger.warn(`Post-commit compaction ${stage} failed after compaction released wait`, {
+				sessionId: this.#session.sessionId,
+				error: errorMessage(error),
+			});
+		});
+
+		if (operatorSignal.aborted) {
+			waitEnded = true;
+			logger.warn(`Dispatched post-commit compaction ${stage} without waiting: compaction was aborted`, {
+				sessionId: this.#session.sessionId,
+			});
+			return;
+		}
+		if (remaining <= 0) {
+			waitEnded = true;
+			logger.warn(`Dispatched post-commit compaction ${stage} without waiting: compaction deadline elapsed`, {
+				sessionId: this.#session.sessionId,
+			});
+			return;
+		}
+
+		const makeTimeoutError = () => new DOMException(`Compaction timed out during ${stage}`, "TimeoutError");
+		try {
+			await raceWithTimeout(pending, remaining, makeTimeoutError, { signal: operatorSignal });
+		} catch (error) {
+			logger.warn(`Post-commit compaction ${stage} did not finish`, {
+				sessionId: this.#session.sessionId,
+				aborted: operatorSignal.aborted,
+				timedOut: isTimeoutError(error),
+				error: errorMessage(error),
+			});
+		} finally {
+			waitEnded = true;
 		}
 	}
 
@@ -890,43 +1200,56 @@ export class CompactionRuntime {
 		codexCompaction: CodexCompactionContext | undefined,
 		controller: AbortController,
 		deadline: number,
+		stageBase: { readonly mode: CompactionMode; readonly reason: string; readonly signal: AbortSignal },
 	): Promise<CompactionEntry | undefined> {
 		assertValidCompactionResult(preparation, result);
 		// Archive-before-boundary: a missing tail artifact must not leave a newly
 		// committed compaction entry in session history. The caller can restore
 		// the original tail and report an unsuccessful compaction instead.
-		await this.#persistCompactionTailElisions(preparation, controller, deadline);
-		const entryId = this.#session.sessionManager.appendCompaction(
-			result.summary,
-			result.shortSummary,
-			result.firstKeptEntryId,
-			result.tokensBefore,
-			result.details,
-			fromExtension,
-			result.preserveData,
-		);
-		this.#session.agent.compactionExperiment?.noteLegacyCompaction();
-		this.#session.sessionManager.coolCompactedHistory();
-		this.#session.agent.replaceMessages(this.#session.buildDisplaySessionContext().messages);
-		await this.#pruneDiscoveredTools(this.#session.agent.state.messages);
-		this.#host.afterHistoryCompacted();
-		this.#host.rebasePendingContextSnapshotAfterHistoryRewrite();
-		if (codexCompaction) {
-			this.#resetCodexProviderAfterCompaction(codexCompaction);
-		} else {
-			this.#host.closeCodexProviderSessionsForHistoryRewrite();
-		}
-
-		const entry = this.#session.sessionManager.getEntry(entryId);
-		const savedCompactionEntry = entry?.type === "compaction" ? entry : undefined;
-		if (this.#session.extensionRunner && savedCompactionEntry) {
-			await this.#session.extensionRunner.emit({
-				type: "session_compact",
-				compactionEntry: savedCompactionEntry,
+		await this.#persistCompactionTailElisions(preparation, controller, deadline, stageBase);
+		return await this.#runStage({ ...stageBase, stage: "journal_commit" }, async () => {
+			const entryId = this.#session.sessionManager.appendCompaction(
+				result.summary,
+				result.shortSummary,
+				result.firstKeptEntryId,
+				result.tokensBefore,
+				result.details,
 				fromExtension,
-			});
-		}
-		return savedCompactionEntry;
+				result.preserveData,
+			);
+			this.#session.agent.compactionExperiment?.noteLegacyCompaction();
+			this.#session.sessionManager.coolCompactedHistory();
+			this.#session.agent.replaceMessages(this.#session.buildDisplaySessionContext().messages);
+			await this.#awaitPostCommit(controller.signal, deadline, "discovered tool pruning", () =>
+				this.#pruneDiscoveredTools(this.#session.agent.state.messages),
+			);
+			this.#host.afterHistoryCompacted();
+			this.#host.rebasePendingContextSnapshotAfterHistoryRewrite();
+			if (codexCompaction) {
+				this.#resetCodexProviderAfterCompaction(codexCompaction);
+			} else {
+				this.#host.closeCodexProviderSessionsForHistoryRewrite();
+			}
+
+			const entry = this.#session.sessionManager.getEntry(entryId);
+			const savedCompactionEntry = entry?.type === "compaction" ? entry : undefined;
+			if (this.#session.extensionRunner && savedCompactionEntry) {
+				await this.#awaitPostCommit(
+					controller.signal,
+					deadline,
+					"session_compact hook",
+					async () => {
+						await this.#session.extensionRunner?.emit({
+							type: "session_compact",
+							compactionEntry: savedCompactionEntry,
+							fromExtension,
+						});
+					},
+					{ alwaysDispatch: true },
+				);
+			}
+			return savedCompactionEntry;
+		});
 	}
 
 	#resetCodexProviderAfterCompaction(compaction: CodexCompactionContext): void {

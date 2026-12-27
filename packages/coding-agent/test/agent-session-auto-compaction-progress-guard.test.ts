@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as compactionModule from "@veyyon/agent-core/compaction";
 import { resolveThresholdTokens, shouldCompact } from "@veyyon/agent-core/compaction";
 import type { AuthStorage } from "@veyyon/ai/auth-storage";
@@ -7,7 +8,7 @@ import type { ModelRegistry } from "@veyyon/coding-agent/config/model-registry";
 import { ExtensionRunner } from "@veyyon/coding-agent/extensibility/extensions/runner";
 import type { AgentSession } from "@veyyon/coding-agent/session/agent-session";
 import type { CompactionEntry } from "@veyyon/kernel/session/session-entries";
-import type { SessionManager } from "@veyyon/kernel/session/session-manager";
+import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import type { TempDir } from "@veyyon/utils";
 import { createCompactionSession, highUsageAssistant } from "./helpers/compaction-session";
 
@@ -1431,6 +1432,276 @@ describe("AgentSession auto-compaction progress guard", () => {
 			expect(dedupeSpy).toHaveBeenCalledTimes(1);
 			// Overflow recovery resolves regardless of the freed space: compaction ran.
 			expect(startCount()).toBe(1);
+		});
+	});
+
+	describe("post-commit deadline vs operator abort handling", () => {
+		it("schedules the overflow retry and dispatches session_compact when the deadline passes during post-commit pruning", async () => {
+			seedPriorTurns();
+			let continueCalls = 0;
+			let promptCalls = 0;
+			vi.spyOn(session.agent, "continue").mockImplementation(async () => {
+				continueCalls += 1;
+			});
+			vi.spyOn(session.agent, "prompt").mockImplementation(async () => {
+				promptCalls += 1;
+				return undefined as never;
+			});
+			vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 150000, contextWindow: 200000, percent: 75 });
+
+			const emitSpy = vi.spyOn(ExtensionRunner.prototype, "emit");
+
+			let clockOffsetMs = 0;
+			const realNow = performance.now.bind(performance);
+			vi.spyOn(performance, "now").mockImplementation(() => realNow() + clockOffsetMs);
+			vi.spyOn(session, "pruneDiscoveredToolsAfterCompaction").mockImplementation(async () => {
+				// Advance 9 minutes during post-commit pruning, past the 8-minute compaction deadline.
+				clockOffsetMs = 9 * 60_000;
+			});
+
+			const notices = collectNotices();
+			const compactionDone = Promise.withResolvers<{ aborted: boolean; willRetry: boolean }>();
+			session.subscribe(event => {
+				if (event.type === "auto_compaction_end") {
+					compactionDone.resolve({ aborted: event.aborted, willRetry: event.willRetry });
+				}
+			});
+
+			const assistantMsg = overflowAssistant();
+			session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
+			session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
+
+			const endEvent = await compactionDone.promise;
+			await session.waitForIdle();
+
+			const emittedEvents = emitSpy.mock.calls.map(([event]) => (event as { type: string }).type);
+			expect(endEvent).toEqual({ aborted: false, willRetry: true });
+			expect(continueCalls).toBe(1);
+			expect(promptCalls).toBe(0);
+			expect(emittedEvents).toContain("session_before_compact");
+			expect(emittedEvents).toContain("session_compact");
+			const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
+			expect(noProgress.map(n => n.message)).toEqual([]);
+		});
+
+		it("reports the dead end truthfully and blocks runaway continuations when a post-commit dead-end rescue times out", async () => {
+			seedPriorTurns();
+			session.setTodoPhases([{ name: "Work", tasks: [{ content: "Finish task", status: "in_progress" }] }]);
+			const todoReminders: unknown[] = [];
+			session.subscribe(event => {
+				if (event.type === "todo_reminder") todoReminders.push(event);
+			});
+			let continueCalls = 0;
+			let promptCalls = 0;
+			vi.spyOn(session.agent, "continue").mockImplementation(async () => {
+				continueCalls += 1;
+			});
+			vi.spyOn(session.agent, "prompt").mockImplementation(async () => {
+				promptCalls += 1;
+				return undefined as never;
+			});
+			vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 190000, contextWindow: 200000, percent: 95 });
+
+			const shakeEntered = Promise.withResolvers<void>();
+			let shakeAbortName: string | undefined;
+			vi.spyOn(session, "shake").mockImplementation(async (_mode, opts) => {
+				// Flush the newly appended compaction entry to disk before timeout so the disk check
+				// below proves `rewriteEntries` actually persisted the dead-end warning stamp.
+				await sessionManager.flush();
+				shakeEntered.resolve();
+				const signal = opts?.signal;
+				if (signal && !signal.aborted) {
+					const aborted = Promise.withResolvers<void>();
+					signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+					await aborted.promise;
+				}
+				const reason = signal?.reason;
+				shakeAbortName = reason instanceof Error || reason instanceof DOMException ? reason.name : undefined;
+				throw reason ?? new Error("Expected rescue deadline signal to abort");
+			});
+
+			const notices = collectNotices();
+			const compactionDone = Promise.withResolvers<{ aborted: boolean; willRetry: boolean }>();
+			session.subscribe(event => {
+				if (event.type === "auto_compaction_end") {
+					compactionDone.resolve({ aborted: event.aborted, willRetry: event.willRetry });
+				}
+			});
+
+			let clockOffsetMs = 0;
+			const realNow = performance.now.bind(performance);
+			vi.spyOn(performance, "now").mockImplementation(() => realNow() + clockOffsetMs);
+
+			vi.useFakeTimers();
+			let endEvent: { aborted: boolean; willRetry: boolean };
+			try {
+				const assistantMsg = overflowAssistant();
+				session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
+				session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
+
+				await shakeEntered.promise;
+				const preWarningFile = sessionManager.getSessionFile();
+				expect(preWarningFile).toBeTruthy();
+				expect(await fs.readFile(preWarningFile!, "utf8")).not.toContain(NO_PROGRESS_FRAGMENT);
+				// Ensure both performance.now() and timers are past the 8-minute deadline so the test
+				// proves the dead-end warning stamp uses a fresh grace budget rather than the elapsed deadline.
+				clockOffsetMs = 9 * 60_000;
+				vi.advanceTimersByTime(8 * 60_000);
+				endEvent = await compactionDone.promise;
+			} finally {
+				vi.useRealTimers();
+			}
+			await session.waitForIdle();
+
+			expect(shakeAbortName).toBe("TimeoutError");
+			expect(endEvent).toEqual({ aborted: false, willRetry: false });
+			expect(continueCalls).toBe(0);
+			expect(promptCalls).toBe(0);
+			expect(todoReminders).toHaveLength(0);
+			const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
+			expect(noProgress).toHaveLength(1);
+			expect(noProgress[0]?.level).toBe("warning");
+			const latestCompaction = sessionManager
+				.getEntries()
+				.filter((e): e is CompactionEntry => e.type === "compaction")
+				.at(-1);
+			expect(latestCompaction?.warning).toContain(NO_PROGRESS_FRAGMENT);
+
+			const sessionFile = sessionManager.getSessionFile();
+			expect(sessionFile).toBeTruthy();
+			expect(await fs.readFile(sessionFile!, "utf8")).toContain(NO_PROGRESS_FRAGMENT);
+			const reopened = await SessionManager.open(sessionFile!, undefined, undefined, {
+				readOnly: true,
+				suppressBreadcrumb: true,
+			});
+			try {
+				const persistedCompaction = reopened
+					.getEntries()
+					.filter((e): e is CompactionEntry => e.type === "compaction")
+					.at(-1);
+				expect(persistedCompaction?.warning).toContain(NO_PROGRESS_FRAGMENT);
+			} finally {
+				await reopened.close();
+			}
+		});
+
+		it("keeps completed rescue progress when a rescue step frees enough context right as the post-commit deadline fires", async () => {
+			seedPriorTurns();
+			let continueCalls = 0;
+			let promptCalls = 0;
+			vi.spyOn(session.agent, "continue").mockImplementation(async () => {
+				continueCalls += 1;
+			});
+			vi.spyOn(session.agent, "prompt").mockImplementation(async () => {
+				promptCalls += 1;
+				return undefined as never;
+			});
+			let rescued = false;
+			vi.spyOn(session, "getContextUsage").mockImplementation(() =>
+				rescued
+					? { tokens: 120000, contextWindow: 200000, percent: 60 }
+					: { tokens: 190000, contextWindow: 200000, percent: 95 },
+			);
+
+			const shakeEntered = Promise.withResolvers<void>();
+			const finishShake = Promise.withResolvers<void>();
+			let signalAbortedWithTimeout = false;
+			vi.spyOn(session, "shake").mockImplementation(async (_mode, opts) => {
+				shakeEntered.resolve();
+				await finishShake.promise;
+				const reason = opts?.signal?.reason;
+				signalAbortedWithTimeout =
+					opts?.signal?.aborted === true &&
+					(reason instanceof Error || reason instanceof DOMException) &&
+					reason.name === "TimeoutError";
+				rescued = true;
+				return {
+					mode: "elide",
+					toolResultsDropped: 1,
+					blocksDropped: 0,
+					tokensFreed: 70000,
+					artifactId: "artifact-rescue",
+				};
+			});
+
+			const notices = collectNotices();
+			const compactionDone = Promise.withResolvers<{ aborted: boolean; willRetry: boolean }>();
+			session.subscribe(event => {
+				if (event.type === "auto_compaction_end") {
+					compactionDone.resolve({ aborted: event.aborted, willRetry: event.willRetry });
+				}
+			});
+
+			vi.useFakeTimers();
+			let endEvent: { aborted: boolean; willRetry: boolean };
+			try {
+				const assistantMsg = overflowAssistant();
+				session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
+				session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
+
+				await shakeEntered.promise;
+				vi.advanceTimersByTime(8 * 60_000);
+				finishShake.resolve();
+				endEvent = await compactionDone.promise;
+			} finally {
+				finishShake.resolve();
+				vi.useRealTimers();
+			}
+			await session.waitForIdle();
+
+			expect(signalAbortedWithTimeout).toBe(true);
+			expect(endEvent).toEqual({ aborted: false, willRetry: true });
+			expect(continueCalls).toBe(1);
+			expect(promptCalls).toBe(0);
+			const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
+			expect(noProgress.map(n => n.message)).toEqual([]);
+			const recovery = notices.filter(
+				n => n.source === NOTICE_SOURCE && n.message.includes("Compaction dead-end recovery:"),
+			);
+			expect(recovery).toHaveLength(1);
+			const latestCompaction = sessionManager
+				.getEntries()
+				.filter((e): e is CompactionEntry => e.type === "compaction")
+				.at(-1);
+			expect(latestCompaction?.warning).toBeUndefined();
+		});
+
+		it("suppresses the overflow retry without a dead-end warning when the operator aborts after commit", async () => {
+			seedPriorTurns();
+			let continueCalls = 0;
+			let promptCalls = 0;
+			vi.spyOn(session.agent, "continue").mockImplementation(async () => {
+				continueCalls += 1;
+			});
+			vi.spyOn(session.agent, "prompt").mockImplementation(async () => {
+				promptCalls += 1;
+				return undefined as never;
+			});
+			vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 150000, contextWindow: 200000, percent: 75 });
+			vi.spyOn(session, "pruneDiscoveredToolsAfterCompaction").mockImplementation(async () => {
+				session.abortCompaction();
+			});
+
+			const notices = collectNotices();
+			const compactionDone = Promise.withResolvers<{ aborted: boolean; willRetry: boolean }>();
+			session.subscribe(event => {
+				if (event.type === "auto_compaction_end") {
+					compactionDone.resolve({ aborted: event.aborted, willRetry: event.willRetry });
+				}
+			});
+
+			const assistantMsg = overflowAssistant();
+			session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
+			session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
+
+			const endEvent = await compactionDone.promise;
+			await session.waitForIdle();
+
+			expect(endEvent).toEqual({ aborted: false, willRetry: false });
+			expect(continueCalls).toBe(0);
+			expect(promptCalls).toBe(0);
+			const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
+			expect(noProgress.map(n => n.message)).toEqual([]);
 		});
 	});
 });

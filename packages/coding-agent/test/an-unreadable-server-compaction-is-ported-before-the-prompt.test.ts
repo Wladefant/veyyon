@@ -107,7 +107,7 @@ describe("a server-side compaction the active provider cannot read", () => {
 	async function harness(
 		active: { provider: string; id: string },
 		mintingHasCredential: boolean,
-		options: { overThreshold?: boolean } = {},
+		options: { overThreshold?: boolean; sideStreamFn?: StreamFn } = {},
 	): Promise<Harness> {
 		const authStorage = await AuthStorage.create(path.join(tempDir.path(), `auth-${cleanups.length}.db`));
 		authStorage.setRuntimeApiKey(active.provider, "test-key");
@@ -159,8 +159,9 @@ describe("a server-side compaction the active provider cannot read", () => {
 
 		const sideCalls: Harness["sideCalls"] = [];
 		const mainContexts: Context[] = [];
-		const sideStreamFn: StreamFn = (model, context) => {
+		const sideStreamFn: StreamFn = (model, context, streamOptions) => {
 			sideCalls.push({ model, context });
+			if (options.sideStreamFn) return options.sideStreamFn(model, context, streamOptions);
 			return streamReplying(model, PORTED_SUMMARY);
 		};
 		let session: AgentSession | undefined;
@@ -284,4 +285,62 @@ describe("a server-side compaction the active provider cannot read", () => {
 		expect(getLatestCompactionEntry(h.sessionManager.getBranch())?.summary).toBe("");
 		expect(h.events.some(event => event.type === "auto_compaction_start")).toBe(false);
 	});
+
+	it.each(["abort", "timeout"] as const)(
+		"releases a stalled remote compaction port on %s even when the provider ignores AbortSignal",
+		async trigger => {
+			const entered = Promise.withResolvers<void>();
+			const pendingStream = new AssistantMessageEventStream();
+			const h = await harness(FOREIGN, true, {
+				sideStreamFn: () => {
+					entered.resolve();
+					return pendingStream;
+				},
+			});
+			if (trigger === "timeout") vi.useFakeTimers();
+			try {
+				const running = h.session.runIdleCompaction();
+				await entered.promise;
+				expect(h.session.isCompacting).toBe(true);
+				if (trigger === "abort") {
+					h.session.abortCompaction();
+				} else {
+					vi.advanceTimersByTime(8 * 60_000);
+				}
+				await running;
+				expect(h.session.isCompacting).toBe(false);
+				const end = h.events.find(event => event.type === "auto_compaction_end");
+				expect(end?.type).toBe("auto_compaction_end");
+				if (end?.type === "auto_compaction_end") {
+					expect(end.aborted).toBe(trigger === "abort");
+					if (trigger === "timeout") {
+						expect(end.errorMessage).toContain("Compaction timed out during remote compaction port");
+					} else {
+						expect(end.errorMessage).toBeUndefined();
+					}
+				}
+				// Late completion after release must not overwrite or append a ported summary.
+				const minting = bundled(MINTING);
+				const lateMessage = {
+					role: "assistant" as const,
+					content: [{ type: "text" as const, text: "LATE_PORTED_SUMMARY" }],
+					api: minting.api,
+					provider: minting.provider,
+					model: minting.id,
+					usage: usage(),
+					stopReason: "stop" as const,
+					timestamp: Date.now(),
+				};
+				pendingStream.push({ type: "done", reason: "stop", message: lateMessage });
+				const flushed = Promise.withResolvers<void>();
+				queueMicrotask(() => flushed.resolve());
+				await flushed.promise;
+				expect(h.sessionManager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(1);
+				expect(getLatestCompactionEntry(h.sessionManager.getBranch())?.summary).toBe("");
+			} finally {
+				if (trigger === "timeout") vi.useRealTimers();
+			}
+		},
+		15_000,
+	);
 });
