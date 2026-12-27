@@ -114,12 +114,13 @@ const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 const PRIVATE_WINDOWS_USER_PATH =
 	/(?<![A-Za-z0-9])[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s"'`)\]}]+|\\\\wsl(?:\$|\.localhost)\\[^\\/\s]+\\(?:home|root)(?:\\|$)/i;
 const PRIVATE_UNIX_HOME_PATH =
-	/(?:^|[\s"'`(\[{<=:;,&|+*?!]|file:\/\/(?:localhost)?)(?:\/(?:Users|home)\/[^\s"'`)\]}]+|\/root(?:\/[^\s"'`)\]}]*|(?=$|[\s"'`)\]}:;,&|]))|\/(?:mnt\/)?[A-Za-z]\/Users\/[^\s"'`)\]}]+)/i;
-const PRIVATE_VEYYON_STATE_PATH = /(?:^|[\s"'`(\[{<=:;,/\\~])\.veyyon(?:$|[\\/\s"'`)\]}:;,&|])/i;
+	/(?:(?<![A-Za-z0-9._-])|(?<=(?:^|[\s"'`([{])-[A-Za-z])|(?<=file:\/\/localhost))(?:\/(?:Users|home)\/[^\s"'`)\]}]+|\/root(?![A-Za-z0-9._-])|\/(?:(?:mnt|cygdrive)\/)?[A-Za-z]\/Users\/[^\s"'`)\]}]+)/i;
+const PRIVATE_VEYYON_STATE_PATH = /(?<![A-Za-z0-9_-])\.veyyon(?![A-Za-z0-9_])/i;
 const RAW_SECRET_PREFIX =
-	/(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|sk-[A-Za-z0-9_-]{8,}|A(?:KIA|SIA)[A-Z0-9]{12,}|AIza[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9_-]{8,})/;
+	/(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|sk-[A-Za-z0-9_-]{8,}|A(?:KIA|SIA)[A-Z0-9]{12,}|AIza[A-Za-z0-9_-]{8,}|(?:xox[baprs]|xapp)-[A-Za-z0-9_-]{8,})/;
+const RAW_TELEGRAM_BOT_TOKEN = /(?<![A-Za-z0-9-])(?:bot)?\d{8,10}:[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])/;
 const RAW_BEARER_TOKEN = /(?<![A-Za-z0-9])Bearer\s+[A-Za-z0-9._~+/=-]{8,}/i;
-const RAW_EMAIL_ADDRESS = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9-])/;
+const RAW_EMAIL_ADDRESS = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?![A-Za-z0-9-])/;
 const RAW_UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -142,7 +143,7 @@ function findSanitizationViolation(value: string): string | null {
 		return "contains a private home directory path; neutralize to C:/repo/ or /repo/.";
 	}
 	if (PRIVATE_VEYYON_STATE_PATH.test(value)) return "references a private .veyyon state path.";
-	if (RAW_SECRET_PREFIX.test(value) || RAW_BEARER_TOKEN.test(value)) {
+	if (RAW_SECRET_PREFIX.test(value) || RAW_BEARER_TOKEN.test(value) || RAW_TELEGRAM_BOT_TOKEN.test(value)) {
 		return "contains a credential-like token.";
 	}
 	if (RAW_EMAIL_ADDRESS.test(value)) return "contains an email address.";

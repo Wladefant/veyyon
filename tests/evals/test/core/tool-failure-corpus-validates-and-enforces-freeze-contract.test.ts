@@ -302,6 +302,10 @@ describe("tool-failure case and sanitization validation", () => {
 		const slackUser = ["SLACK", ["xoxp", "1234567890", "example"].join("-")].join("_");
 		const slackApp = ["xoxa", "2", "1234567890"].join("-");
 		const slackRefresh = ["xoxr", "1234567890", "example"].join("-");
+		const slackAppLevel = ["xapp", "1", "A0123456789", "example"].join("-");
+		const prefixedSlackAppLevel = ["SLACK", slackAppLevel].join("_");
+		const telegramToken = ["123456789", ["AA", "example", "0123456789abcdef", "0123456789"].join("")].join(":");
+		const telegramApiUrl = `https://api.telegram.org/bot${telegramToken}/getMe`;
 		const bearer = ["Bearer", "exampletoken1234"].join(" ");
 
 		const leaks: readonly (readonly [string, RegExp])[] = [
@@ -314,10 +318,24 @@ describe("tool-failure case and sanitization validation", () => {
 			["[/Users/alice/x]", /private home directory path/],
 			["/c/Users/alice/project/file.ts", /private home directory path/],
 			["/mnt/c/Users/alice/project/file.ts", /private home directory path/],
+			["/cygdrive/c/Users/alice/x", /private home directory path/],
 			["file:///home/alice/x", /private home directory path/],
+			["file://localhost/Users/alice/x", /private home directory path/],
+			["/root/.ssh", /private home directory path/],
+			["echo x >/home/alice/out.log", /private home directory path/],
+			["2>/home/alice/err", /private home directory path/],
+			[">>/Users/alice/n", /private home directory path/],
+			["-I/home/alice/include", /private home directory path/],
+			['gcc "-I/home/alice/include"', /private home directory path/],
+			["@/home/alice/f", /private home directory path/],
+			["//home/alice/x", /private home directory path/],
 			["~/.veyyon/run/perfwatch/sessions/2026-12-20", /private \.veyyon state path/],
 			["cat ~/.veyyon && ls", /private \.veyyon state path/],
 			["DIR=.veyyon/run", /private \.veyyon state path/],
+			["echo >.veyyon/log", /private \.veyyon state path/],
+			["ls|.veyyon/x", /private \.veyyon state path/],
+			["~/.veyyon*", /private \.veyyon state path/],
+			["~/.veyyon.bak", /private \.veyyon state path/],
 			["01a0a6a4-a53f-77ae-b4f7-7fd68868fb45", /raw UUID/],
 			["2026-10-27T10-00-00-000Z_01a0a6a4-a53f-77ae-b4f7-7fd68868fb45.jsonl", /raw UUID/],
 			["session_01a0a6a4-a53f-77ae-b4f7-7fd68868fb45", /raw UUID/],
@@ -330,6 +348,11 @@ describe("tool-failure case and sanitization validation", () => {
 			[slackUser, /credential-like token/],
 			[slackApp, /credential-like token/],
 			[slackRefresh, /credential-like token/],
+			[slackAppLevel, /credential-like token/],
+			[prefixedSlackAppLevel, /credential-like token/],
+			[telegramToken, /credential-like token/],
+			[`BOT_TOKEN=${telegramToken}`, /credential-like token/],
+			[telegramApiUrl, /credential-like token/],
 			[bearer, /credential-like token/],
 		];
 		for (const [leakedValue, pattern] of leaks) {
@@ -339,6 +362,23 @@ describe("tool-failure case and sanitization validation", () => {
 					{ ...base, input: { ...base.input, call: { tool: "read", arguments: { path: leakedValue } } } },
 				]),
 			).toThrow(pattern);
+		}
+
+		const benignValues: readonly string[] = [
+			"src/home/index.ts",
+			"docs/users/guide.md",
+			"packages/app/root/index.ts",
+			"foo.veyyon_bar",
+			"pkg@1.2.3",
+			"a".repeat(50_000),
+		];
+		for (const benignValue of benignValues) {
+			const base = makeTestCase(1);
+			expect(
+				validateToolFailureCases([
+					{ ...base, input: { ...base.input, call: { tool: "read", arguments: { path: benignValue } } } },
+				]).caseCount,
+			).toBe(1);
 		}
 
 		const base = makeTestCase(1);
