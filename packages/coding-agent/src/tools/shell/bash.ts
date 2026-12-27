@@ -1022,10 +1022,12 @@ export class BashTool
 		const pty = input.pty ?? false;
 		assertCallerExecutionAllowed(this.session, signal, {
 			isExternalWrite: isExternalWriteBashCommand(input.command),
+			abortMessage: "Command aborted",
 		});
 		const call = await this.#prepareCall(input, ctx, signal);
 		assertCallerExecutionAllowed(this.session, signal, {
 			isExternalWrite: isExternalWriteBashCommand(call.command),
+			abortMessage: "Command aborted",
 		});
 		if (input.async) return this.#startAsyncCall(call, onUpdate);
 
@@ -1174,7 +1176,7 @@ export class BashTool
 		const deleteDenial = findRecursiveShellDeleteDenial(expanded.command, { ...process.env, ...expanded.env });
 		if (deleteDenial) throw new ToolError(deleteDenial);
 		const isExternalWrite = isExternalWriteBashCommand(expanded.command);
-		assertCallerExecutionAllowed(this.session, signal, { isExternalWrite });
+		assertCallerExecutionAllowed(this.session, signal, { isExternalWrite, abortMessage: "Command aborted" });
 		const readbackDenial = checkExternalWriteBeforeExecution(this.session, expanded.command);
 		if (readbackDenial) throw new ToolError(readbackDenial);
 
