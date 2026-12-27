@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import {
+	type AllowlistValidationResult,
 	isForbiddenDatabaseFile,
 	isForbiddenRuntimeFile,
 	isForbiddenSecretFile,
@@ -103,7 +104,7 @@ describe("validateSecurityAllowlist", () => {
 	});
 
 	it("refuses a file type or location outside the allowlist with the same reason", async () => {
-		const notSyncable = { valid: false, reason: "Path or file type is not syncable" };
+		const notSyncable: AllowlistValidationResult = { valid: false, reason: "Path or file type is not syncable" };
 		expect(await validateSecurityAllowlist("skills/a.json")).toEqual(notSyncable);
 		expect(await validateSecurityAllowlist("random/x.md")).toEqual(notSyncable);
 		expect(await validateSecurityAllowlist("workflows/run.exe")).toEqual(notSyncable);

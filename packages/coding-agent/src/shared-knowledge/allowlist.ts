@@ -63,7 +63,15 @@ const SECRET_CONTENT_PATTERNS = [
 	/\bAKIA[A-Z0-9]{16}\b/,
 ];
 
-export interface ValidationResult {
+/**
+ * Outcome of validating a shared-knowledge path, file, or content item against
+ * the security allowlist.
+ *
+ * Named for what it validates (`{ valid, reason? }`) rather than the retired
+ * generic `ValidationResult` (compare `CommitValidationResult` with `errors[]`
+ * and `PluginSettingValidationResult` with `error?`).
+ */
+export interface AllowlistValidationResult {
 	valid: boolean;
 	reason?: string;
 }
@@ -79,7 +87,7 @@ export function normalizeRelativePath(inputPath: string): string {
  * Validates that a relative path does not attempt path traversal,
  * contains no null bytes, and is not an absolute path or UNC path.
  */
-export function validateRelativePath(relPath: string): ValidationResult {
+export function validateRelativePath(relPath: string): AllowlistValidationResult {
 	if (!relPath || typeof relPath !== "string") {
 		return { valid: false, reason: "Relative path must be a non-empty string" };
 	}
@@ -199,7 +207,7 @@ export function isForbiddenRuntimeFile(relPath: string): boolean {
 /**
  * Scans file content for detected secrets or tokens.
  */
-export function scanContentForSecrets(content: string): ValidationResult {
+export function scanContentForSecrets(content: string): AllowlistValidationResult {
 	for (const pattern of SECRET_CONTENT_PATTERNS) {
 		if (pattern.test(content)) {
 			return {
@@ -214,7 +222,7 @@ export function scanContentForSecrets(content: string): ValidationResult {
 /**
  * Asynchronously verifies that a filesystem path is NOT a symbolic link.
  */
-export async function assertNotSymlink(fullPath: string): Promise<ValidationResult> {
+export async function assertNotSymlink(fullPath: string): Promise<AllowlistValidationResult> {
 	try {
 		const stat = await fs.lstat(fullPath);
 		if (stat.isSymbolicLink()) {
@@ -236,7 +244,7 @@ export async function assertNotSymlink(fullPath: string): Promise<ValidationResu
 export async function validateSecurityAllowlist(
 	relPath: string,
 	options: { fullPath?: string; content?: string } = {},
-): Promise<ValidationResult> {
+): Promise<AllowlistValidationResult> {
 	const pathCheck = validateRelativePath(relPath);
 	if (!pathCheck.valid) {
 		return pathCheck;
