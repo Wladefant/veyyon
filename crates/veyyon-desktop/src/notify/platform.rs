@@ -14,7 +14,9 @@ use std::{
 	thread,
 };
 
-use veyyon_desktop_model::{Notification, NotificationPriority};
+use veyyon_desktop_model::Notification;
+#[cfg(target_os = "linux")]
+use veyyon_desktop_model::NotificationPriority;
 
 use super::NoticeCarrier;
 
@@ -27,6 +29,7 @@ pub const APP_NAME: &str = "veyyon";
 pub struct DesktopCarrier;
 
 /// How urgent the platform's notification service is told this is.
+#[cfg(target_os = "linux")]
 #[must_use]
 const fn urgency(priority: NotificationPriority) -> &'static str {
 	match priority {

@@ -18,7 +18,7 @@ use veyyon_desktop_model::{
 use crate::{
 	bridge::{EgressBridge, EgressError, INGRESS_CAPACITY, current_timestamp_ms},
 	endpoint::Endpoint,
-	transport::spawn_transport,
+	transport::{TransportTarget, spawn_transport_target},
 };
 
 /// The name of the OS thread the transport runtime runs on.
@@ -36,13 +36,20 @@ pub struct HostLink {
 }
 
 impl HostLink {
-	/// Starts the transport against an endpoint.
+	/// Starts the transport against a fixed endpoint without TCP auth (Unix
+	/// sockets).
+	pub fn start(endpoint: Endpoint) -> Result<(Self, Receiver<HostEvent>), io::Error> {
+		Self::start_target(TransportTarget::Fixed { endpoint, auth_token: None })
+	}
+
+	/// Starts the transport against a [`TransportTarget`], including
+	/// authenticated TCP endpoints and dynamic published-endpoint discovery.
 	///
 	/// Returns the link and the receiver every event for the window arrives
 	/// on: what the host sent, and a `RequestFailed` for any request the
 	/// bridge could not carry, so a dropped request is reported where the
 	/// host's own refusals are.
-	pub fn start(endpoint: Endpoint) -> Result<(Self, Receiver<HostEvent>), io::Error> {
+	pub fn start_target(target: TransportTarget) -> Result<(Self, Receiver<HostEvent>), io::Error> {
 		let runtime = Builder::new_multi_thread()
 			.worker_threads(1)
 			.thread_name(TRANSPORT_THREAD_NAME)
@@ -53,7 +60,7 @@ impl HostLink {
 
 		let egress = {
 			let _guard = runtime.enter();
-			let (egress, mut ingress_rx, _supervisor) = spawn_transport(endpoint);
+			let (egress, mut ingress_rx, _supervisor) = spawn_transport_target(target);
 			let forward = events.clone();
 			handle.spawn(async move {
 				while let Some(event) = ingress_rx.recv().await {

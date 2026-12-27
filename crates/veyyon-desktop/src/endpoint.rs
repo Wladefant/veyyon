@@ -1,22 +1,28 @@
 use std::{
-	env, fmt,
-	io::{BufRead, BufReader, Read},
-	net::{TcpStream, ToSocketAddrs},
+	fmt,
 	path::{Path, PathBuf},
-	process::{Command, Stdio},
-	sync::mpsc,
-	thread,
-	time::{Duration, Instant},
 };
 
 use thiserror::Error;
 
+mod discovery;
+mod published;
 mod socket_path;
+mod spawn;
 
+pub use discovery::{
+	AttachError, Attachment, VEYYON_BIN_ENV, VEYYON_PROFILE_ENV, accepts_connection,
+	accepts_published_endpoint, connect_or_spawn, connect_or_spawn_published_with_wait,
+};
+pub use published::{
+	PublishedEndpoint, default_agent_dir, gui_host_endpoint_path, parse_published_endpoint_content,
+	read_published_endpoint, read_published_endpoint_record, resolve_tcp_auth_token,
+};
 pub use socket_path::{
 	check_unix_path, gui_host_socket_path, runtime_directory, runtime_socket_path, unix_path_fits,
 	unix_path_limit,
 };
+pub use spawn::{ChildHostHandle, HostSpawnError, SPAWN_WAIT_MS, spawn_child_host};
 
 /// Environment variable used to discover the GUI host endpoint when not passed
 /// explicitly.
@@ -24,6 +30,11 @@ pub const VEYYON_GUI_ENDPOINT_ENV: &str = "VEYYON_GUI_ENDPOINT";
 
 /// Default socket filename within an agent profile directory.
 pub const DEFAULT_SOCKET_FILENAME: &str = "gui-host.sock";
+
+/// Default published endpoint filename within an agent profile directory.
+/// Mirrors `ENDPOINT_FILENAME` in
+/// `packages/coding-agent/src/gui-host/endpoint-file.ts`.
+pub const DEFAULT_ENDPOINT_FILENAME: &str = "gui-host.endpoint";
 
 /// Errors encountered while parsing or resolving host endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -34,6 +45,8 @@ pub enum EndpointError {
 	MissingTcpPort(String),
 	#[error("Invalid TCP port number: '{0}'")]
 	InvalidTcpPort(String),
+	#[error("Invalid TCP host in endpoint: '{0}'")]
+	InvalidTcpHost(String),
 	#[error(
 		"Unix endpoint path is {bytes} bytes, over this platform's {limit}-byte limit, and a client \
 		 cannot connect to it: {path}"
@@ -47,43 +60,40 @@ pub enum EndpointError {
 	NoSocketPathFits { tried: String, limit: usize },
 }
 
-/// How long a spawned host is given to print its endpoint and accept a
-/// connection (§8.11).
-pub const SPAWN_WAIT_MS: u64 = 5000;
-
-/// Environment variable naming the `veyyon` binary to spawn as the host, for
-/// a checkout or an install that is not on `PATH`.
-pub const VEYYON_BIN_ENV: &str = "VEYYON_BIN";
-
-/// Environment variable naming the profile whose agent directory holds the
-/// default socket.
-pub const VEYYON_PROFILE_ENV: &str = "VEYYON_PROFILE";
-
-/// The line the host prints once it listens, followed by its endpoint.
-const LISTENING_PREFIX: &str = "GUI engine host listening at ";
-
-/// Errors encountered while spawning a child host process.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum HostSpawnError {
-	#[error("no `veyyon` binary on PATH; install veyyon or set {VEYYON_BIN_ENV} to the binary")]
-	NoBinary,
-	#[error("failed to spawn `{0} gui`: {1}")]
-	SpawnFailed(PathBuf, String),
-	#[error("`veyyon gui` exited before it listened: {0}")]
-	ExitedBeforeListening(String),
-	#[error("`veyyon gui` printed no endpoint within {SPAWN_WAIT_MS}ms")]
-	NoEndpointLine,
-	#[error("`veyyon gui` printed an endpoint that does not parse: {0}")]
-	BadEndpoint(#[from] EndpointError),
-	#[error("`veyyon gui` reported {endpoint} but it accepted no connection within {waited_ms}ms")]
-	NotListening { endpoint: Endpoint, waited_ms: u64 },
-}
-
 /// Target socket connection descriptor for the desktop transport.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Endpoint {
 	Unix { path: PathBuf },
 	Tcp { host: String, port: u16 },
+}
+
+fn split_tcp_authority<'a>(
+	written: &str,
+	authority: &'a str,
+) -> Result<(&'a str, &'a str), EndpointError> {
+	if authority.starts_with('[') {
+		let Some(closing) = authority.rfind(']') else {
+			return Err(EndpointError::MissingTcpPort(written.to_string()));
+		};
+		let Some(port_str) = authority
+			.get(closing + 1..)
+			.and_then(|rest| rest.strip_prefix(':'))
+		else {
+			return Err(EndpointError::MissingTcpPort(written.to_string()));
+		};
+		let inner = &authority[1..closing];
+		if inner.trim().is_empty() || inner.contains('[') || inner.contains(']') {
+			return Err(EndpointError::InvalidTcpHost(written.to_string()));
+		}
+		return Ok((&authority[..=closing], port_str));
+	}
+	let Some((host_part, port_str)) = authority.rsplit_once(':') else {
+		return Err(EndpointError::MissingTcpPort(written.to_string()));
+	};
+	if host_part.contains('[') || host_part.contains(']') {
+		return Err(EndpointError::InvalidTcpHost(written.to_string()));
+	}
+	Ok((host_part, port_str))
 }
 
 impl Endpoint {
@@ -96,8 +106,8 @@ impl Endpoint {
 	///
 	/// Recognizes:
 	/// - `unix:<path>`: Unix domain socket at `<path>`
-	/// - `tcp:<host>:<port>`: TCP socket at `<host>:<port>`, defaulting host to
-	///   `127.0.0.1` if empty
+	/// - `tcp:<host>:<port>` (including bracketed IPv6 `tcp:[::1]:<port>`): TCP
+	///   socket at `<host>:<port>`, defaulting host to `127.0.0.1` if empty
 	/// - bare string: defaults to the unix socket inside `default_agent_dir`
 	pub fn parse(written: &str, default_agent_dir: Option<&Path>) -> Result<Self, EndpointError> {
 		if let Some(socket_path) = written.strip_prefix("unix:") {
@@ -110,9 +120,7 @@ impl Endpoint {
 		}
 
 		if let Some(authority) = written.strip_prefix("tcp:") {
-			let Some((host_part, port_str)) = authority.rsplit_once(':') else {
-				return Err(EndpointError::MissingTcpPort(written.to_string()));
-			};
+			let (host_part, port_str) = split_tcp_authority(written, authority)?;
 
 			let host = if host_part.is_empty() {
 				"127.0.0.1".to_string()
@@ -141,8 +149,21 @@ impl Endpoint {
 	/// Resolves the endpoint following §8.12's priority:
 	/// 1. Explicit endpoint string (CLI argument or option).
 	/// 2. `VEYYON_GUI_ENDPOINT` environment variable.
-	/// 3. Default unix domain socket at `<agent-dir>/gui-host.sock`.
+	/// 3. On Unix: `<agent-dir>/gui-host.sock` (when present) before falling
+	///    back to `<agent-dir>/gui-host.endpoint`, then the default Unix socket
+	///    path. On Windows: `<agent-dir>/gui-host.endpoint` (when present and
+	///    valid), then the default fallback.
 	pub fn resolve(explicit: Option<&str>, agent_dir: &Path) -> Result<Self, EndpointError> {
+		Self::resolve_for_platform(explicit, agent_dir, cfg!(unix))
+	}
+
+	/// Platform-parameterized endpoint resolution used by [`Self::resolve`] and
+	/// cross-platform precedence tests.
+	pub fn resolve_for_platform(
+		explicit: Option<&str>,
+		agent_dir: &Path,
+		prefer_unix_socket: bool,
+	) -> Result<Self, EndpointError> {
 		if let Some(raw) = explicit {
 			let trimmed = raw.trim();
 			if !trimmed.is_empty() {
@@ -157,6 +178,22 @@ impl Endpoint {
 			}
 		}
 
+		if prefer_unix_socket {
+			if let Ok(Self::Unix { path }) = Self::default_unix(agent_dir)
+				&& path.exists()
+			{
+				return Ok(Self::Unix { path });
+			}
+			if let Some(published) = read_published_endpoint(agent_dir) {
+				return Ok(published);
+			}
+			return Self::default_unix(agent_dir);
+		}
+
+		if let Some(published) = read_published_endpoint(agent_dir) {
+			return Ok(published);
+		}
+
 		Self::default_unix(agent_dir)
 	}
 
@@ -166,7 +203,13 @@ impl Endpoint {
 	pub fn formatted(&self) -> String {
 		match self {
 			Self::Unix { path } => format!("unix:{}", path.display()),
-			Self::Tcp { host, port } => format!("tcp:{host}:{port}"),
+			Self::Tcp { host, port } => {
+				if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+					format!("tcp:[{host}]:{port}")
+				} else {
+					format!("tcp:{host}:{port}")
+				}
+			},
 		}
 	}
 }
@@ -177,214 +220,59 @@ impl fmt::Display for Endpoint {
 	}
 }
 
-/// A host this window started.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChildHostHandle {
-	/// Where the host listens, as it reported.
-	pub endpoint: Endpoint,
-	/// The host's process id. The host outlives the window that started it,
-	/// so the next window attaches instead of starting another.
-	pub pid:      u32,
-}
+#[cfg(test)]
+mod tests {
+	use std::ffi::OsStr;
 
-/// The active profile's agent directory, where the default socket is.
-///
-/// Mirrors the host's layout: `~/.veyyon/profiles/<profile>/agent`, with the
-/// profile from `VEYYON_PROFILE` or `default`. `None` when there is no home
-/// directory to build it under.
-#[must_use]
-pub fn default_agent_dir() -> Option<PathBuf> {
-	let home = env::var_os("HOME")?;
-	let profile = env::var(VEYYON_PROFILE_ENV)
-		.ok()
-		.filter(|p| !p.trim().is_empty())
-		.unwrap_or_else(|| "default".to_string());
-	Some(
-		PathBuf::from(home)
-			.join(".veyyon")
-			.join("profiles")
-			.join(profile)
-			.join("agent"),
-	)
-}
+	use super::published::{find_host_binary, resolve_home_dir};
 
-/// The `veyyon` binary to spawn: `VEYYON_BIN`, else the first `veyyon` on
-/// `PATH`.
-fn host_binary() -> Option<PathBuf> {
-	if let Some(bin) = env::var_os(VEYYON_BIN_ENV).filter(|b| !b.is_empty()) {
-		return Some(PathBuf::from(bin));
-	}
-	env::split_paths(&env::var_os("PATH")?)
-		.map(|dir| dir.join("veyyon"))
-		.find(|candidate| candidate.is_file())
-}
+	#[test]
+	fn resolve_home_dir_prefers_userprofile_on_windows_and_home_on_unix() {
+		let win = resolve_home_dir(
+			true,
+			Some("C:\\unix-home".into()),
+			Some("C:\\Users\\alice".into()),
+			Some("C:".into()),
+			Some("\\Users\\fallback".into()),
+		);
+		assert_eq!(win, Some(std::path::PathBuf::from("C:\\Users\\alice")));
 
-/// Whether the endpoint accepts a connection right now.
-#[must_use]
-pub fn accepts_connection(endpoint: &Endpoint) -> bool {
-	match endpoint {
-		#[cfg(unix)]
-		Endpoint::Unix { path } => std::os::unix::net::UnixStream::connect(path).is_ok(),
-		#[cfg(not(unix))]
-		Endpoint::Unix { .. } => false,
-		Endpoint::Tcp { host, port } => {
-			let Some(addr) = (host.as_str(), *port)
-				.to_socket_addrs()
-				.ok()
-				.and_then(|mut addrs| addrs.next())
-			else {
-				return false;
-			};
-			TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
-		},
-	}
-}
+		let win_drive_fallback = resolve_home_dir(
+			true,
+			Some(String::new().into()),
+			None,
+			Some("C:".into()),
+			Some("\\Users\\alice".into()),
+		);
+		assert_eq!(win_drive_fallback, Some(std::path::PathBuf::from("C:\\Users\\alice")));
 
-/// Starts `veyyon gui` as a detached child in `cwd` and waits for it to
-/// listen.
-///
-/// The host prints the endpoint it bound; that line, not a path computed
-/// here, is what the window attaches to, so the host's own profile and layout
-/// rules decide where the socket is. The child's output is drained for its
-/// lifetime so a later write never blocks it.
-pub fn spawn_child_host(cwd: &Path) -> Result<ChildHostHandle, HostSpawnError> {
-	let bin = host_binary().ok_or(HostSpawnError::NoBinary)?;
-	let mut command = Command::new(&bin);
-	command
-		.arg("gui")
-		.current_dir(cwd)
-		.stdin(Stdio::null())
-		.stdout(Stdio::piped())
-		.stderr(Stdio::piped());
-	#[cfg(unix)]
-	{
-		use std::os::unix::process::CommandExt as _;
-		// Its own process group, so the window's terminal signals do not
-		// reach a host other windows will attach to.
-		command.process_group(0);
-	}
-	let mut child = command
-		.spawn()
-		.map_err(|err| HostSpawnError::SpawnFailed(bin.clone(), err.to_string()))?;
-	let pid = child.id();
+		let unix = resolve_home_dir(
+			false,
+			Some("/home/alice".into()),
+			Some("C:\\Users\\alice".into()),
+			None,
+			None,
+		);
+		assert_eq!(unix, Some(std::path::PathBuf::from("/home/alice")));
 
-	let Some(stdout) = child.stdout.take() else {
-		return Err(HostSpawnError::SpawnFailed(bin, "stdout was not piped".to_string()));
-	};
-	let Some(stderr) = child.stderr.take() else {
-		return Err(HostSpawnError::SpawnFailed(bin, "stderr was not piped".to_string()));
-	};
-
-	let (lines_tx, lines_rx) = mpsc::channel::<String>();
-	thread::Builder::new()
-		.name("veyyon-gui-stdout".to_string())
-		.spawn(move || {
-			for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-				// The child may become ready after the startup deadline.
-				// Keep its pipe open even after the waiting caller returns.
-				let _ = lines_tx.send(line);
-			}
-		})
-		.map_err(|err| HostSpawnError::SpawnFailed(bin.clone(), err.to_string()))?;
-	let (stderr_tx, stderr_rx) = mpsc::channel::<String>();
-	thread::Builder::new()
-		.name("veyyon-gui-stderr".to_string())
-		.spawn(move || {
-			let mut text = String::new();
-			let _ = BufReader::new(stderr).read_to_string(&mut text);
-			let _ = stderr_tx.send(text);
-		})
-		.map_err(|err| HostSpawnError::SpawnFailed(bin.clone(), err.to_string()))?;
-
-	let started = Instant::now();
-	let deadline = started + Duration::from_millis(SPAWN_WAIT_MS);
-	let endpoint = loop {
-		let remaining = deadline.saturating_duration_since(Instant::now());
-		match lines_rx.recv_timeout(remaining) {
-			Ok(line) => {
-				if let Some(written) = line.strip_prefix(LISTENING_PREFIX) {
-					break Endpoint::parse(written.trim(), None)?;
-				}
-			},
-			Err(mpsc::RecvTimeoutError::Timeout) => return Err(HostSpawnError::NoEndpointLine),
-			Err(mpsc::RecvTimeoutError::Disconnected) => {
-				let status = child
-					.try_wait()
-					.ok()
-					.flatten()
-					.map_or_else(|| "output closed".to_string(), |s| s.to_string());
-				let stderr = stderr_rx
-					.recv_timeout(Duration::from_millis(250))
-					.unwrap_or_default();
-				return Err(HostSpawnError::ExitedBeforeListening(if stderr.trim().is_empty() {
-					status
-				} else {
-					format!("{status}: {}", stderr.trim())
-				}));
-			},
-		}
-	};
-
-	// Keep draining stdout after the endpoint line, for the host's lifetime.
-	thread::Builder::new()
-		.name("veyyon-gui-drain".to_string())
-		.spawn(move || for _ in lines_rx {})
-		.map_err(|err| HostSpawnError::SpawnFailed(bin, err.to_string()))?;
-
-	while !accepts_connection(&endpoint) {
-		if Instant::now() >= deadline {
-			return Err(HostSpawnError::NotListening { endpoint, waited_ms: SPAWN_WAIT_MS });
-		}
-		thread::sleep(Duration::from_millis(50));
+		let unix_fallback = resolve_home_dir(false, None, Some("/users/alice".into()), None, None);
+		assert_eq!(unix_fallback, Some(std::path::PathBuf::from("/users/alice")));
 	}
 
-	Ok(ChildHostHandle { endpoint, pid })
-}
+	#[test]
+	fn find_host_binary_prefers_veyyon_exe_on_windows_and_veyyon_on_unix() {
+		let dir = veyyon_test_scratch::scratch_dir("bin-lookup");
+		let unix_bin = dir.join("veyyon");
+		let win_bin = dir.join("veyyon.exe");
+		std::fs::write(&unix_bin, b"shim").expect("write unix shim");
+		std::fs::write(&win_bin, b"exe").expect("write win exe");
 
-/// Errors from resolving where the window attaches.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum AttachError {
-	#[error(transparent)]
-	Endpoint(#[from] EndpointError),
-	#[error(
-		"no home directory, so no default socket; pass --endpoint or set {VEYYON_GUI_ENDPOINT_ENV}"
-	)]
-	NoAgentDir,
-}
-
-/// The target endpoint and the outcome of starting a host when required.
-/// A startup failure does not prevent transport retries against the target.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Attachment {
-	pub endpoint: Endpoint,
-	pub spawned:  Result<Option<ChildHostHandle>, HostSpawnError>,
-}
-
-/// Resolves the connect-or-spawn topology (§8.11).
-///
-/// An explicit endpoint, from the flag or `VEYYON_GUI_ENDPOINT`, is attached
-/// to as given and never spawns. Otherwise the profile's default socket is
-/// tried, and a host is started in `cwd` when nothing answers there.
-pub fn connect_or_spawn(explicit: Option<&str>, cwd: &Path) -> Result<Attachment, AttachError> {
-	let explicit_given = explicit.is_some_and(|e| !e.trim().is_empty())
-		|| env::var(VEYYON_GUI_ENDPOINT_ENV).is_ok_and(|e| !e.trim().is_empty());
-	let agent_dir = default_agent_dir();
-	if explicit_given {
-		let endpoint =
-			Endpoint::resolve(explicit, agent_dir.as_deref().unwrap_or_else(|| Path::new(".")))?;
-		return Ok(Attachment { endpoint, spawned: Ok(None) });
+		let path_var = std::env::join_paths([dir.path()]).expect("join PATH");
+		assert_eq!(find_host_binary(None, Some(path_var.as_os_str()), true), Some(win_bin));
+		assert_eq!(find_host_binary(None, Some(path_var.as_os_str()), false), Some(unix_bin));
+		assert_eq!(
+			find_host_binary(Some(OsStr::new("custom-veyyon")), Some(path_var.as_os_str()), true),
+			Some(std::path::PathBuf::from("custom-veyyon"))
+		);
 	}
-
-	let agent_dir = agent_dir.ok_or(AttachError::NoAgentDir)?;
-	let endpoint = Endpoint::default_unix(&agent_dir)?;
-	if accepts_connection(&endpoint) {
-		return Ok(Attachment { endpoint, spawned: Ok(None) });
-	}
-	let spawned = spawn_child_host(cwd);
-	let endpoint = match &spawned {
-		Ok(child) => child.endpoint.clone(),
-		Err(HostSpawnError::NotListening { endpoint, .. }) => endpoint.clone(),
-		Err(_) => endpoint,
-	};
-	Ok(Attachment { endpoint, spawned: spawned.map(Some) })
 }

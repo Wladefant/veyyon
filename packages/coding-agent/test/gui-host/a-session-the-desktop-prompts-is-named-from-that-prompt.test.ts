@@ -169,7 +169,7 @@ describe("a session the desktop prompts is named from that prompt", () => {
 			agentDir: tempDir,
 			authStorage,
 		});
-		client = await TestSocketClient.connect(server.endpoint);
+		client = await TestSocketClient.connect(server.endpoint, server.authToken);
 		await client.nextFrame();
 		await client.nextFrame();
 	});

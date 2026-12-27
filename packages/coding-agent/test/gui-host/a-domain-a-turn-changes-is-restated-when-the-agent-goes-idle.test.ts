@@ -234,7 +234,7 @@ describe("a domain a turn changes is re-stated when the agent goes idle", () => 
 		});
 
 		server = await startGuiHostServer({ endpoint: "tcp:127.0.0.1:0", cwd: workDir, agentDir, authStorage });
-		client = await TestSocketClient.connect(server.endpoint);
+		client = await TestSocketClient.connect(server.endpoint, server.authToken);
 		await client.nextFrame();
 		await client.nextFrame();
 	});

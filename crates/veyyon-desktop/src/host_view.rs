@@ -83,7 +83,7 @@ pub fn attach(
 	if window.entity(cx).is_err() {
 		return;
 	}
-	let (link, mut events) = match HostLink::start(attachment.endpoint.clone()) {
+	let (link, mut events) = match HostLink::start_target(attachment.target.clone()) {
 		Ok(started) => started,
 		Err(error) => {
 			let _ = window.update(cx, |view, _window, cx| {
@@ -96,14 +96,16 @@ pub fn attach(
 			return;
 		},
 	};
+	let target_label = attachment
+		.endpoint
+		.as_ref()
+		.map_or_else(|| "published host endpoint".to_string(), ToString::to_string);
 	let _ = window.update(cx, |view, _window, cx| {
 		view.set_notice(
 			Some(match &attachment.spawned {
-				Ok(Some(child)) => {
-					format!("started veyyon gui (pid {}) at {}", child.pid, attachment.endpoint)
-				},
-				Ok(None) => format!("attaching to {}", attachment.endpoint),
-				Err(error) => format!("Host startup: {error}; connecting to {}", attachment.endpoint),
+				Ok(Some(child)) => format!("started veyyon gui (pid {}) at {target_label}", child.pid),
+				Ok(None) => format!("attaching to {target_label}"),
+				Err(error) => format!("Host startup: {error}; connecting to {target_label}"),
 			}),
 			cx,
 		);

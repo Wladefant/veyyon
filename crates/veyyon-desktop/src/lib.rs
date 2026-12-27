@@ -23,9 +23,12 @@ pub use bridge::{
 };
 pub use damage::{Repaint, request_frame};
 pub use endpoint::{
-	AttachError, Attachment, ChildHostHandle, DEFAULT_SOCKET_FILENAME, Endpoint, EndpointError,
-	HostSpawnError, SPAWN_WAIT_MS, VEYYON_BIN_ENV, VEYYON_GUI_ENDPOINT_ENV, VEYYON_PROFILE_ENV,
-	accepts_connection, check_unix_path, connect_or_spawn, default_agent_dir, gui_host_socket_path,
+	AttachError, Attachment, ChildHostHandle, DEFAULT_ENDPOINT_FILENAME, DEFAULT_SOCKET_FILENAME,
+	Endpoint, EndpointError, HostSpawnError, PublishedEndpoint, SPAWN_WAIT_MS, VEYYON_BIN_ENV,
+	VEYYON_GUI_ENDPOINT_ENV, VEYYON_PROFILE_ENV, accepts_connection, accepts_published_endpoint,
+	check_unix_path, connect_or_spawn, connect_or_spawn_published_with_wait, default_agent_dir,
+	gui_host_endpoint_path, gui_host_socket_path, parse_published_endpoint_content,
+	read_published_endpoint, read_published_endpoint_record, resolve_tcp_auth_token,
 	runtime_directory, runtime_socket_path, spawn_child_host, unix_path_fits, unix_path_limit,
 };
 pub use framing::{FrameDecoder, FramingError, MAX_FRAME_BYTES, encode_request};
@@ -47,5 +50,9 @@ pub use reconnect::{
 	ZeroJitter, base_delay_ms, delay_with_jitter_factor, max_jitter_delay_ms, min_jitter_delay_ms,
 };
 pub use transport::{
-	HandshakeDriver, TransportError, apply_event_to_store, initial_sync_actions, spawn_transport,
+	HandshakeDriver, TCP_AUTH_PROTOCOL_VERSION, TcpAuthToken, TransportError, TransportTarget,
+	VEYYON_GUI_AUTH_TOKEN_ENV, apply_event_to_store, compute_client_proof, compute_server_proof,
+	initial_sync_actions, is_valid_challenge_nonce, spawn_transport, spawn_transport_target,
+	spawn_transport_target_with_auth_timeout, tcp_connect_target, verify_client_proof,
+	verify_server_proof,
 };

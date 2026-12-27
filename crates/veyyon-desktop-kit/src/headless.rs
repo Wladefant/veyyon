@@ -6,10 +6,10 @@
 //! process with no display draws no offscreen frame through it: with
 //! `WGPU_BACKEND=gl`, 25 of 25 runs of the `veyyon-gpui` headless surface
 //! suite report no renderer at all, so every offscreen render returns an
-//! empty frame. Vulkan is the only backend that serves one, so the instance
-//! here is built over Vulkan alone, and the GL arm is initialisation for a
-//! backend that cannot draw. macOS draws through Metal and keeps the
-//! platform's renderer.
+//! empty frame. Linux therefore probes Vulkan alone, while Windows allows
+//! DirectX 12 and Vulkan (`DX12 | VULKAN`) so hosts without a Vulkan ICD still
+//! render offscreen. macOS draws through Metal and keeps the platform's
+//! renderer.
 //!
 //! One renderer serves every window a context opens: the device is built once
 //! per context rather than once per window, and the windows share one atlas.
@@ -95,7 +95,24 @@ fn platform_renderer() -> Result<Box<dyn PlatformHeadlessRenderer>, NoOffscreenR
 	VulkanRenderer::new().map(|renderer| Box::new(renderer) as Box<dyn PlatformHeadlessRenderer>)
 }
 
-/// The Vulkan device every offscreen renderer in this process draws with.
+/// The wgpu backends probed when creating the process-wide offscreen device.
+///
+/// Linux probes Vulkan alone because headless EGL/GL cannot draw without a
+/// display. Windows probes DirectX 12 and Vulkan so hosts with DX12 (including
+/// software WARP adapters) work without a Vulkan ICD.
+#[cfg(not(target_os = "macos"))]
+#[must_use]
+const fn offscreen_backends_for(windows: bool) -> gpui_wgpu::wgpu::Backends {
+	use gpui_wgpu::wgpu::Backends;
+	if windows {
+		Backends::DX12.union(Backends::VULKAN)
+	} else {
+		Backends::VULKAN
+	}
+}
+
+/// The offscreen wgpu device every headless renderer in this process draws
+/// with.
 ///
 /// One device serves the whole process, built on first use and kept for the
 /// process's life. A test binary opens a headless context per test, and
@@ -111,20 +128,28 @@ static DEVICE: std::sync::LazyLock<Result<gpui_wgpu::WgpuContext, NoOffscreenRen
 		use gpui_wgpu::wgpu;
 
 		let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-			backends:                 wgpu::Backends::VULKAN,
+			backends:                 offscreen_backends_for(cfg!(target_os = "windows")),
 			flags:                    wgpu::InstanceFlags::default(),
 			backend_options:          wgpu::BackendOptions::default(),
 			memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
 			display:                  None,
 		});
-		gpui_wgpu::WgpuContext::new_surfaceless(instance, None)
-			.map_err(|error| NoOffscreenRenderer { reason: format!("no Vulkan device: {error:#}") })
+		gpui_wgpu::WgpuContext::new_surfaceless(instance, None).map_err(|error| {
+			let reason = if cfg!(target_os = "windows") {
+				format!("no DX12 or Vulkan device: {error:#}")
+			} else {
+				format!("no Vulkan device: {error:#}")
+			};
+			NoOffscreenRenderer { reason }
+		})
 	});
 
-/// The process-wide Vulkan device.
+/// The process-wide offscreen wgpu device (Vulkan on Linux; DirectX 12 or
+/// Vulkan on Windows).
 ///
-/// A failure is held too: a host with no Vulkan ICD does not acquire one by
-/// being asked a second time, and the first error is the one that explains it.
+/// A failure is held too: a host with no usable DX12 or Vulkan adapter does not
+/// acquire one by being asked a second time, and the first error is the one
+/// that explains it.
 #[cfg(not(target_os = "macos"))]
 fn device() -> Result<&'static gpui_wgpu::WgpuContext, NoOffscreenRenderer> {
 	DEVICE.as_ref().map_err(Clone::clone)
@@ -148,8 +173,8 @@ pub fn adapter_is_software() -> bool {
 	false
 }
 
-/// A wgpu renderer over the process-wide Vulkan device, drawing to an
-/// offscreen target.
+/// A wgpu renderer over the process-wide offscreen device (Vulkan on Linux;
+/// DirectX 12 or Vulkan on Windows), drawing to an offscreen target.
 #[cfg(not(target_os = "macos"))]
 struct VulkanRenderer {
 	renderer: gpui_wgpu::WgpuRenderer,
@@ -190,5 +215,19 @@ impl PlatformHeadlessRenderer for VulkanRenderer {
 
 	fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
 		self.renderer.sprite_atlas().clone()
+	}
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod tests {
+	use gpui_wgpu::wgpu::Backends;
+
+	use super::offscreen_backends_for;
+
+	#[test]
+	fn offscreen_backends_allow_dx12_and_vulkan_on_windows_and_vulkan_only_on_linux() {
+		assert_eq!(offscreen_backends_for(true), Backends::DX12 | Backends::VULKAN);
+		assert!(!offscreen_backends_for(true).contains(Backends::GL));
+		assert_eq!(offscreen_backends_for(false), Backends::VULKAN);
 	}
 }

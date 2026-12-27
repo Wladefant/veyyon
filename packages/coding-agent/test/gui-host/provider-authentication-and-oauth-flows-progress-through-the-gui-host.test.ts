@@ -55,7 +55,7 @@ describe("provider authentication and oauth flows gui-host behaviour", () => {
 
 	test("RefreshProviders lists providers and SubmitAuthSecret authenticates provider without leaking secret", async () => {
 		server = await startGuiHostServer({ endpoint: "tcp:127.0.0.1:0", cwd: tempDir, agentDir: tempDir, authStorage });
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		// 1. Initial RefreshProviders -> baseten should not be authenticated
 		const { frames: refreshFrames, outcome: refreshOutcome } = await client.request(1, "RefreshProviders");
@@ -104,7 +104,7 @@ describe("provider authentication and oauth flows gui-host behaviour", () => {
 
 	test("StartProviderAuth for API-key provider enters AwaitingSecret and CancelAuthFlow cancels it", async () => {
 		server = await startGuiHostServer({ endpoint: "tcp:127.0.0.1:0", cwd: tempDir, agentDir: tempDir, authStorage });
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		// 1. StartProviderAuth for azure (API key only)
 		const { frames: startFrames, outcome: startOutcome } = await client.request(3, {
@@ -139,7 +139,7 @@ describe("provider authentication and oauth flows gui-host behaviour", () => {
 
 	test("Missing parameters fail with INVALID_ARGUMENTS in scope Authentication", async () => {
 		server = await startGuiHostServer({ endpoint: "tcp:127.0.0.1:0", cwd: tempDir, agentDir: tempDir, authStorage });
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		const { outcome: fail1 } = await client.request(5, {
 			StartProviderAuth: {},

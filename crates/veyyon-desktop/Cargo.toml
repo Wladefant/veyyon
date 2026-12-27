@@ -22,14 +22,19 @@ strum.workspace = true
 clap.workspace = true
 toml.workspace = true
 veyyon-gpui.workspace = true
-gpui_platform = { workspace = true, features = ["x11"] }
+gpui_platform.workspace = true
 veyyon-desktop-tokens.workspace = true
 flume.workspace = true
 veyyon-desktop-surface.workspace = true
 veyyon-desktop-scene.workspace = true
 sha2.workspace = true
-libc.workspace = true
 veyyon-desktop-kit.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+gpui_platform = { workspace = true, features = ["x11"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 veyyon-test-scratch.workspace = true

@@ -125,7 +125,14 @@ fn connection_probe() {
 	} else {
 		profile_socket
 	};
-	assert_eq!(attachment.endpoint.formatted(), format!("unix:{}", target.display()));
+	assert_eq!(
+		attachment
+			.endpoint
+			.as_ref()
+			.expect("unix target")
+			.formatted(),
+		format!("unix:{}", target.display())
+	);
 	let replacement = if matches!(case.as_str(), "exited" | "malformed" | "missing" | "no-binary") {
 		Some(OwnedChild(
 			Command::new(env::current_exe().expect("executable"))
@@ -140,7 +147,7 @@ fn connection_probe() {
 		None
 	};
 	let (link, mut events) =
-		HostLink::start(attachment.endpoint).expect("transport starts after any spawn outcome");
+		HostLink::start_target(attachment.target).expect("transport starts after any spawn outcome");
 	let runtime = tokio::runtime::Builder::new_current_thread()
 		.enable_all()
 		.build()

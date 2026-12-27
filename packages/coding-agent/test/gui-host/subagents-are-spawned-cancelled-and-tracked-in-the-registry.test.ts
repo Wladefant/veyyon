@@ -52,7 +52,7 @@ describe("subagents and tasks action group behaviour", () => {
 			cwd: tempDir,
 			agentDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		const res = await client.request(1, { SpawnTask: {} });
 		expect(res.outcome.RequestFailed).toBeDefined();
@@ -70,7 +70,7 @@ describe("subagents and tasks action group behaviour", () => {
 			cwd: tempDir,
 			agentDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		const res = await client.request(2, {
 			SpawnTask: {
@@ -98,7 +98,7 @@ describe("subagents and tasks action group behaviour", () => {
 			cwd: tempDir,
 			agentDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		const res = await client.request(8, {
 			SpawnTask: {
@@ -124,7 +124,7 @@ describe("subagents and tasks action group behaviour", () => {
 			cwd: tempDir,
 			agentDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		const res = await client.request(3, { CancelTask: {} });
 		expect(res.outcome.RequestFailed).toBeDefined();
@@ -142,7 +142,7 @@ describe("subagents and tasks action group behaviour", () => {
 			cwd: tempDir,
 			agentDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		const res = await client.request(4, {
 			CancelTask: {
@@ -165,7 +165,7 @@ describe("subagents and tasks action group behaviour", () => {
 			cwd: tempDir,
 			agentDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		const res = await client.request(5, { ReviveAgent: {} });
 		expect(res.outcome.RequestFailed).toBeDefined();
@@ -183,7 +183,7 @@ describe("subagents and tasks action group behaviour", () => {
 			cwd: tempDir,
 			agentDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		const res = await client.request(6, {
 			ReviveAgent: {
@@ -206,7 +206,7 @@ describe("subagents and tasks action group behaviour", () => {
 			cwd: tempDir,
 			agentDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		// Pre-register an agent in the registry
 		const testAgentId = "test-agent-worker-1";

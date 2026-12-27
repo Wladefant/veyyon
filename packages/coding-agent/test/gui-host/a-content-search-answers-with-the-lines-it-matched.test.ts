@@ -71,7 +71,7 @@ describe("a content search answers with the lines it matched", () => {
 
 	test("a match states its file, its line number and the text of the line", async () => {
 		server = await startGuiHostServer({ endpoint: "tcp:127.0.0.1:0", cwd: tempDir });
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 		await client.nextFrame();
 		await client.nextFrame();
 
@@ -101,7 +101,7 @@ describe("a content search answers with the lines it matched", () => {
 
 	test("the query is matched literally, not as a regular expression", async () => {
 		server = await startGuiHostServer({ endpoint: "tcp:127.0.0.1:0", cwd: tempDir });
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 		await client.nextFrame();
 		await client.nextFrame();
 
@@ -118,7 +118,7 @@ describe("a content search answers with the lines it matched", () => {
 
 	test("a query nobody typed is refused rather than searched for", async () => {
 		server = await startGuiHostServer({ endpoint: "tcp:127.0.0.1:0", cwd: tempDir });
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 		await client.nextFrame();
 		await client.nextFrame();
 
@@ -146,7 +146,7 @@ describe("a content search answers with the lines it matched", () => {
 		}
 
 		server = await startGuiHostServer({ endpoint: "tcp:127.0.0.1:0", cwd: tempDir });
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 		await client.nextFrame();
 		await client.nextFrame();
 

@@ -27,6 +27,16 @@ export class FrameDecoder {
 		this.#socket.on("data", this.#handleData);
 	}
 
+	/**
+	 * Feed bytes already read from the socket (for example, frames pipelined in
+	 * the same TCP segment immediately after the initial auth handshake line).
+	 */
+	feed(chunk: Buffer): void {
+		if (chunk.length > 0) {
+			this.#handleData(chunk);
+		}
+	}
+
 	#handleData = (chunk: Buffer): void => {
 		if (this.#destroyed) {
 			return;

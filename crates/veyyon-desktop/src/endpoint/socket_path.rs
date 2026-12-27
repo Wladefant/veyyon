@@ -83,7 +83,7 @@ fn platform_runtime_directory() -> Option<PathBuf> {
 
 /// No platform default outside Linux and macOS: the caller states one.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn platform_runtime_directory() -> Option<PathBuf> {
+const fn platform_runtime_directory() -> Option<PathBuf> {
 	None
 }
 

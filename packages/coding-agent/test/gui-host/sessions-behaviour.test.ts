@@ -95,7 +95,7 @@ describe("sessions action group behaviour", () => {
 	beforeEach(async () => {
 		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "gui-host-sessions-test-"));
 		server = await startGuiHostServer({ endpoint: "tcp:127.0.0.1:0", cwd: tempDir, agentDir: tempDir });
-		client = await TestSocketClient.connect(server.endpoint);
+		client = await TestSocketClient.connect(server.endpoint, server.authToken);
 		// Greeting and capabilities.
 		await client.nextFrame();
 		await client.nextFrame();
@@ -500,7 +500,7 @@ describe("sessions action group behaviour", () => {
 			);
 
 			cancelServer = await startGuiHostServer({ endpoint: "tcp:127.0.0.1:0", cwd: tempDir, agentDir });
-			cancelClient = await TestSocketClient.connect(cancelServer.endpoint);
+			cancelClient = await TestSocketClient.connect(cancelServer.endpoint, cancelServer.authToken);
 			await cancelClient.nextFrame();
 			await cancelClient.nextFrame();
 

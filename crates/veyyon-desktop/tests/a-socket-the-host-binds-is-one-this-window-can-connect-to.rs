@@ -20,6 +20,8 @@
 //! processes is outside a single-process test. The spawn path is covered
 //! instead by the host printing the endpoint it bound.
 
+#![cfg(unix)]
+
 #[path = "support/socket_scratch.rs"]
 mod socket_scratch;
 

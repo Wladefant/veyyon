@@ -15,6 +15,11 @@ import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-ho
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
 import { FrameDecoder, writeFrame } from "@veyyon/coding-agent/gui-host/frames";
 import { startGuiHostServer } from "@veyyon/coding-agent/gui-host/server";
+import {
+	createTcpAuthFrame,
+	TCP_AUTH_PROTOCOL_VERSION,
+	verifyTcpServerProof,
+} from "@veyyon/coding-agent/gui-host/tcp-auth";
 import { startMCPWebhookHost } from "@veyyon/coding-agent/mcp/events-webhook-host";
 import type { WideRequestCompleteEvent } from "@veyyon/utils/request-telemetry";
 
@@ -54,12 +59,25 @@ describe("coding-agent host boundaries trace requests and emit wide events", () 
 
 		const [, host, portStr] = server.endpoint.split(":");
 		const socket = net.createConnection({ host, port: Number.parseInt(portStr, 10) });
+		const challengeReady = Promise.withResolvers<string>();
+		const ackReady = Promise.withResolvers<string>();
 		const replyDone = Promise.withResolvers<unknown>();
 		const decoder = new FrameDecoder(
 			socket,
 			frame => {
-				if (frame && typeof frame === "object" && ("RequestSucceeded" in frame || "RequestFailed" in frame)) {
-					replyDone.resolve(frame);
+				if (frame && typeof frame === "object") {
+					const record = frame as Record<string, unknown>;
+					if (record.type === "tcp_auth_challenge" && typeof record.nonce === "string") {
+						challengeReady.resolve(record.nonce);
+						return;
+					}
+					if (record.type === "tcp_auth_ok" && typeof record.proof === "string") {
+						ackReady.resolve(record.proof);
+						return;
+					}
+					if ("RequestSucceeded" in record || "RequestFailed" in record) {
+						replyDone.resolve(record);
+					}
 				}
 			},
 			() => {},
@@ -69,6 +87,12 @@ describe("coding-agent host boundaries trace requests and emit wide events", () 
 		socket.once("connect", () => connected.resolve());
 		try {
 			await connected.promise;
+			const serverNonce = await challengeReady.promise;
+			const { nonce: clientNonce, frame: authFrame } = createTcpAuthFrame(server.authToken!, serverNonce);
+			writeFrame(socket, authFrame);
+			const serverProof = await ackReady.promise;
+			expect(authFrame.version).toBe(TCP_AUTH_PROTOCOL_VERSION);
+			expect(verifyTcpServerProof(server.authToken!, serverNonce, clientNonce, serverProof)).toBe(true);
 			const traceId = "77889900112233445566778899001122";
 			const parentSpanId = "9988776655443322";
 			writeFrame(socket, {

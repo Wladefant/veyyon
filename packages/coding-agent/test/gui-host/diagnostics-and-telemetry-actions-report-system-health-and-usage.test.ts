@@ -117,7 +117,7 @@ describe("diagnostics and telemetry action group behaviour", () => {
 			cwd: tempDir,
 			agentDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		const res = await client.request(1, "RefreshDiagnostics");
 		expect(res.outcome).toEqual({ RequestSucceeded: { request: 1 } });
@@ -146,7 +146,7 @@ describe("diagnostics and telemetry action group behaviour", () => {
 			cwd: tempDir,
 			agentDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		const res = await client.request(2, { RetryDiagnosticSource: {} });
 		expect(res.outcome.RequestFailed).toBeDefined();
@@ -164,7 +164,7 @@ describe("diagnostics and telemetry action group behaviour", () => {
 			cwd: tempDir,
 			agentDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		const res = await client.request(3, {
 			RetryDiagnosticSource: {
@@ -189,7 +189,7 @@ describe("diagnostics and telemetry action group behaviour", () => {
 			cwd: tempDir,
 			agentDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		const res = await client.request(4, { ClearOutput: {} });
 		expect(res.outcome).toEqual({ RequestSucceeded: { request: 4 } });
@@ -215,7 +215,7 @@ describe("diagnostics and telemetry action group behaviour", () => {
 			cwd: tempDir,
 			agentDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		const res = await client.request(5, { GetUsage: {} });
 		expect(res.outcome).toEqual({ RequestSucceeded: { request: 5 } });
@@ -241,7 +241,7 @@ describe("diagnostics and telemetry action group behaviour", () => {
 			cwd: tempDir,
 			agentDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		const res = await client.request(6, { GetContextBreakdown: {} });
 		expect(res.outcome).toEqual({ RequestSucceeded: { request: 6 } });

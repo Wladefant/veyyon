@@ -34,7 +34,7 @@ describe("a prompt settles when the session accepts it", () => {
 			agentDir: tempDir,
 			authStorage: await isolatedAuthStorage(tempDir),
 		});
-		client = await TestSocketClient.connect(server.endpoint);
+		client = await TestSocketClient.connect(server.endpoint, server.authToken);
 		await client.nextFrame();
 		await client.nextFrame();
 		const created = await client.request(1, { CreateSession: {} });

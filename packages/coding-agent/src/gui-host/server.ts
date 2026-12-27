@@ -14,10 +14,17 @@ import { currentImageDisplayProbe, setImageDisplayProbe } from "../session/image
 import { allActionHandlers } from "./actions";
 import { activeCwd, refuseTerminalOwnedSession, writeSessionList } from "./actions/active-session";
 import type { ActionContext, ReplyHelper } from "./actions/types";
+import { parseTcpAuthority } from "./endpoint-file";
 import { FrameDecoder, MAX_FRAME_BYTES, writeFrame } from "./frames";
 import { PresentationLedger } from "./presentation";
 import { buildCapabilitiesSnapshot, mapActionToErrorScope } from "./session-bridge";
 import { assertUnixPathFits, guiHostSocketPath } from "./socket-path";
+import {
+	authenticateIncomingTcpSocket,
+	DEFAULT_TCP_AUTH_TIMEOUT_MS,
+	generateTcpAuthToken,
+	isValidTcpAuthToken,
+} from "./tcp-auth";
 import { type ClientSessionState, disposeClientState } from "./turns";
 import {
 	type BackendError,
@@ -51,6 +58,15 @@ export interface GuiHostServerOptions {
 	authStorage?: AuthStorage;
 	/** Optional host request tracing and wide-event configuration. */
 	telemetry?: HostTelemetryOptions;
+	/**
+	 * Optional 256-bit lowercase hex token authenticating TCP clients.
+	 *
+	 * Ignored for Unix domain sockets. When omitted for a TCP listener, a fresh
+	 * per-start CSPRNG token is generated automatically.
+	 */
+	authToken?: string;
+	/** Timeout in milliseconds for a TCP client to send its initial auth frame. */
+	tcpAuthTimeoutMs?: number;
 }
 
 interface ParsedEndpoint {
@@ -63,15 +79,23 @@ interface ParsedEndpoint {
 
 /**
  * Parse an endpoint string in `unix:<path>` or `tcp:<host>:<port>` format.
+ *
+ * When no scheme is provided, defaults to `tcp:127.0.0.1:0` on Windows
+ * (`win32`) where libuv AF_UNIX listeners do not accept filesystem socket
+ * paths, and to the profile Unix domain socket on Unix platforms.
  */
-export function parseEndpoint(written: string, defaultAgentDir?: string): ParsedEndpoint {
+export function parseEndpoint(
+	written: string,
+	defaultAgentDir?: string,
+	platform: string = process.platform,
+): ParsedEndpoint {
 	if (written.startsWith("unix:")) {
 		const socketPath = written.slice(5);
 		if (socketPath.trim().length === 0) {
 			throw new Error("Unix endpoint path must not be empty");
 		}
 		const resolved = path.resolve(socketPath);
-		assertUnixPathFits(resolved);
+		assertUnixPathFits(resolved, platform);
 		return {
 			type: "unix",
 			path: resolved,
@@ -80,28 +104,27 @@ export function parseEndpoint(written: string, defaultAgentDir?: string): Parsed
 	}
 
 	if (written.startsWith("tcp:")) {
-		const authority = written.slice(4);
-		const colonIndex = authority.lastIndexOf(":");
-		if (colonIndex === -1) {
-			throw new Error(`TCP endpoint must specify a port (e.g. tcp:127.0.0.1:7654): '${written}'`);
-		}
-		const host = authority.slice(0, colonIndex) || "127.0.0.1";
-		const portStr = authority.slice(colonIndex + 1);
-		const port = Number.parseInt(portStr, 10);
-		if (Number.isNaN(port) || port < 0 || port > 65535) {
-			throw new Error(`Invalid TCP port number: '${portStr}'`);
-		}
+		const { host, port, formatted } = parseTcpAuthority(written, { allowZeroPort: true });
 		return {
 			type: "tcp",
 			host,
 			port,
-			formatted: `tcp:${host}:${port}`,
+			formatted,
+		};
+	}
+
+	if (platform === "win32") {
+		return {
+			type: "tcp",
+			host: "127.0.0.1",
+			port: 0,
+			formatted: "tcp:127.0.0.1:0",
 		};
 	}
 
 	// Default fallback to unix socket if no scheme was provided
 	const resolvedAgentDir = defaultAgentDir ?? getAgentDir();
-	const defaultSocketPath = guiHostSocketPath(resolvedAgentDir);
+	const defaultSocketPath = guiHostSocketPath(resolvedAgentDir, { platform });
 	return {
 		type: "unix",
 		path: defaultSocketPath,
@@ -130,6 +153,8 @@ export class GuiHostServer {
 	#priorImageProbe: (() => boolean) | undefined;
 	#installedImageProbe = false;
 	#telemetry?: HostTelemetryOptions;
+	#authToken: string | null = null;
+	#tcpAuthTimeoutMs: number;
 
 	constructor(options: GuiHostServerOptions = {}) {
 		this.#cwd = options.cwd ?? process.cwd();
@@ -137,6 +162,22 @@ export class GuiHostServer {
 		this.#authStorage = options.authStorage ? Promise.resolve(options.authStorage) : null;
 		this.#parsedEndpoint = parseEndpoint(options.endpoint ?? "", this.#agentDir);
 		this.#telemetry = options.telemetry;
+		this.#tcpAuthTimeoutMs = options.tcpAuthTimeoutMs ?? DEFAULT_TCP_AUTH_TIMEOUT_MS;
+		if (this.#parsedEndpoint.type === "tcp") {
+			if (options.authToken !== undefined) {
+				if (!isValidTcpAuthToken(options.authToken)) {
+					throw new Error("GUI host TCP auth token must be a 64-character lowercase hexadecimal string");
+				}
+				this.#authToken = options.authToken;
+			} else {
+				this.#authToken = generateTcpAuthToken();
+			}
+		}
+	}
+
+	/** Per-start 256-bit hex authentication token for TCP listeners; `undefined` on Unix sockets. */
+	get authToken(): string | undefined {
+		return this.#authToken ?? undefined;
 	}
 
 	/**
@@ -157,7 +198,9 @@ export class GuiHostServer {
 		if (this.#parsedEndpoint.type === "tcp" && this.#server?.listening) {
 			const addr = this.#server.address();
 			if (addr && typeof addr === "object") {
-				return `tcp:${this.#parsedEndpoint.host ?? "127.0.0.1"}:${addr.port}`;
+				const host = this.#parsedEndpoint.host ?? "127.0.0.1";
+				const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+				return `tcp:${formattedHost}:${addr.port}`;
 			}
 		}
 		return this.#parsedEndpoint.formatted;
@@ -247,6 +290,44 @@ export class GuiHostServer {
 
 	#handleConnection(socket: net.Socket): void {
 		this.#clients.add(socket);
+
+		if (this.#authToken !== null) {
+			let authenticated = false;
+			let cancelAuth: (() => void) | null = null;
+			const onPreAuthClose = (): void => {
+				if (authenticated) return;
+				cancelAuth?.();
+				this.#clients.delete(socket);
+			};
+			socket.once("close", onPreAuthClose);
+			socket.once("error", onPreAuthClose);
+			cancelAuth = authenticateIncomingTcpSocket(
+				socket,
+				this.#authToken,
+				this.#tcpAuthTimeoutMs,
+				leftover => {
+					authenticated = true;
+					socket.off("close", onPreAuthClose);
+					socket.off("error", onPreAuthClose);
+					this.#initializeAuthenticatedClient(socket, leftover);
+				},
+				() => {
+					socket.off("close", onPreAuthClose);
+					socket.off("error", onPreAuthClose);
+					this.#clients.delete(socket);
+				},
+			);
+			return;
+		}
+
+		this.#initializeAuthenticatedClient(socket);
+	}
+
+	#initializeAuthenticatedClient(socket: net.Socket, initialData?: Buffer): void {
+		if (socket.destroyed) {
+			this.#clients.delete(socket);
+			return;
+		}
 		const clientState: ClientSessionState = {
 			revision: 0,
 			presentationLedger: new PresentationLedger(),
@@ -301,6 +382,10 @@ export class GuiHostServer {
 			decoder.detach();
 			this.#cleanupClient(socket);
 		});
+
+		if (initialData && initialData.length > 0) {
+			decoder.feed(initialData);
+		}
 	}
 
 	#cleanupClient(socket: net.Socket): void {

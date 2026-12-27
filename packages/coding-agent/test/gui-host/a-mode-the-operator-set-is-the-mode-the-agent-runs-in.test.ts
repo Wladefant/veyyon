@@ -196,7 +196,7 @@ describe("a mode the operator set is the mode the agent runs in", () => {
 			agentDir: tempDir,
 			authStorage,
 		});
-		client = await TestSocketClient.connect(server.endpoint);
+		client = await TestSocketClient.connect(server.endpoint, server.authToken);
 		await client.nextFrame();
 		await client.nextFrame();
 	});
@@ -407,7 +407,7 @@ describe("plan mode disabled in settings cannot be entered from the desktop", ()
 			agentDir: tempDir,
 			authStorage,
 		});
-		client = await TestSocketClient.connect(server.endpoint);
+		client = await TestSocketClient.connect(server.endpoint, server.authToken);
 		await client.nextFrame();
 		await client.nextFrame();
 	});

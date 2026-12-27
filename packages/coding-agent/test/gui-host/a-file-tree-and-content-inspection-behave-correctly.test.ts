@@ -79,7 +79,7 @@ describe("a file tree and content inspection behave correctly", () => {
 			endpoint: "tcp:127.0.0.1:0",
 			cwd: tempDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		// Drain initial connection frames
 		await client.nextFrame();
@@ -161,7 +161,7 @@ describe("a file tree and content inspection behave correctly", () => {
 			endpoint: "tcp:127.0.0.1:0",
 			cwd: tempDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		await client.nextFrame();
 		await client.nextFrame();
@@ -243,7 +243,7 @@ describe("a file tree and content inspection behave correctly", () => {
 			endpoint: "tcp:127.0.0.1:0",
 			cwd: tempDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		await client.nextFrame();
 		await client.nextFrame();

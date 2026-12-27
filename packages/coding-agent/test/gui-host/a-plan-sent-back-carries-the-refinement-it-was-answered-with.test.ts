@@ -167,7 +167,7 @@ describe("a plan sent back carries the refinement it was answered with", () => {
 			agentDir: tempDir,
 			authStorage,
 		});
-		client = await TestSocketClient.connect(server.endpoint);
+		client = await TestSocketClient.connect(server.endpoint, server.authToken);
 		await client.nextFrame();
 		await client.nextFrame();
 	});

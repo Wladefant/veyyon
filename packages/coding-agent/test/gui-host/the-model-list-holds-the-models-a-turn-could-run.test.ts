@@ -85,7 +85,7 @@ describe("the model list the gui host sends", () => {
 
 	async function start(): Promise<TestSocketClient> {
 		server = await startGuiHostServer({ endpoint: "tcp:127.0.0.1:0", cwd: tempDir, agentDir: tempDir, authStorage });
-		return TestSocketClient.connect(server.endpoint);
+		return TestSocketClient.connect(server.endpoint, server.authToken);
 	}
 
 	test("every provider it offers holds a credential or needs none", async () => {

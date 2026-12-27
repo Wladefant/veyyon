@@ -18,7 +18,11 @@
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use veyyon_desktop::{Endpoint, FrameDecoder, HandshakeDriver, encode_request};
+use veyyon_desktop::{
+	Endpoint, FrameDecoder, HandshakeDriver, default_agent_dir, encode_request,
+	resolve_tcp_auth_token,
+	transport::{TCP_AUTH_TIMEOUT, authenticate_tcp_client, tcp_connect_target},
+};
 use veyyon_desktop_model::{HostEvent, SnapshotSection};
 
 #[tokio::test]
@@ -32,14 +36,38 @@ async fn live_host_completes_handshake_and_answers_list_sessions() {
 		panic!("expected TCP endpoint");
 	};
 
-	let mut stream = tokio::net::TcpStream::connect(format!("{host}:{port}"))
+	let mut stream = tokio::net::TcpStream::connect(tcp_connect_target(host, *port))
 		.await
 		.expect("failed to connect to live host on 127.0.0.1:7654");
+
+	let token = resolve_tcp_auth_token(&endpoint, default_agent_dir().as_deref())
+		.expect("TCP auth token from VEYYON_GUI_AUTH_TOKEN or gui-host.endpoint");
+	let initial_bytes = authenticate_tcp_client(&mut stream, &token, TCP_AUTH_TIMEOUT)
+		.await
+		.expect("live host mutual TCP authentication failed");
 
 	let mut decoder = FrameDecoder::new();
 	let mut handshake = HandshakeDriver::new(endpoint.formatted());
 	let mut read_buf = [0u8; 8192];
 	let mut sessions_received = false;
+
+	if !initial_bytes.is_empty() {
+		for event in decoder
+			.decode_chunk(&initial_bytes)
+			.expect("valid initial frame decoding")
+		{
+			if !handshake.is_connected() {
+				let outbound = handshake.handle_event(&event).expect("handshake step");
+				for req in outbound {
+					let encoded = encode_request(&req).expect("encode request");
+					stream.write_all(&encoded).await.expect("write request");
+				}
+			}
+			if matches!(event, HostEvent::Snapshot(SnapshotSection::Sessions(..))) {
+				sessions_received = true;
+			}
+		}
+	}
 
 	let timeout_deadline = tokio::time::sleep(Duration::from_secs(5));
 	tokio::pin!(timeout_deadline);
