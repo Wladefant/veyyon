@@ -1,9 +1,16 @@
 import { createHash, type Hash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { AgentMessage } from "@veyyon/agent-core";
+import type { AgentMessage, SyntheticToolResultDetails } from "@veyyon/agent-core";
 import type { BranchSummaryMessage, CompactionSummaryMessage } from "@veyyon/agent-core/compaction/messages";
-import type { ImageContent, MessageAttribution, ServiceTierByFamily, TextContent, VideoContent } from "@veyyon/ai";
+import type {
+	ImageContent,
+	MessageAttribution,
+	ServiceTierByFamily,
+	TextContent,
+	ToolResultMessage,
+	VideoContent,
+} from "@veyyon/ai";
 import { allowsSessionTelemetry, type InstrumentationLevel } from "@veyyon/ai/instrumentation";
 import {
 	directoryExists,
@@ -138,6 +145,40 @@ import { assertNotTerminalOwned } from "./terminal-ownership";
 import { hasPendingToolResultMigrations, settleToolResultMessage } from "./tool-result-codecs";
 
 const DRAFT_ONLY_SESSION_MARKER = ".draft-only-session";
+
+/**
+ * Model-facing text for a synthetic tool result paired onto a forked session's interrupted tail.
+ *
+ * Consumers classify these placeholders structurally via {@link SyntheticToolResultDetails}
+ * (`__synthetic: true`, `executed: false`) rather than matching placeholder text.
+ */
+const INTERRUPTED_FORK_TOOL_RESULT_TEXT =
+	"Session forked before this tool call completed; no result is available in this fork.";
+
+/**
+ * Build a structurally classified synthetic tool result for an unanswered call left on a live
+ * parent's tail when forking with `repairInterruptedTail`.
+ */
+function createInterruptedForkToolResult(
+	toolCallId: string,
+	toolName: string,
+	timestamp: number,
+): ToolResultMessage<SyntheticToolResultDetails> {
+	const details: SyntheticToolResultDetails = {
+		__synthetic: true,
+		source: "assistant_stop_aborted",
+		executed: false,
+	};
+	return {
+		role: "toolResult",
+		toolCallId,
+		toolName,
+		content: [{ type: "text", text: INTERRUPTED_FORK_TOOL_RESULT_TEXT }],
+		details,
+		isError: true,
+		timestamp,
+	};
+}
 
 /**
  * How much text a session rewrite hands the filesystem at a time. Big enough
@@ -7236,15 +7277,7 @@ export class SessionManager {
 				const result: SessionEntry = {
 					...this.#freshEntryFields(),
 					type: "message",
-					message: {
-						role: "toolResult",
-						toolCallId: call.id,
-						toolName: call.name,
-						content: [{ type: "text", text: "Tool execution was aborted." }],
-						details: { __synthetic: true, source: "assistant_stop_aborted", executed: false },
-						isError: true,
-						timestamp: Date.now(),
-					},
+					message: createInterruptedForkToolResult(call.id, call.name, Date.now()),
 				};
 				// Stage the entire batch for the fork's atomic write without opening an append writer.
 				this.#entries.push(result);
