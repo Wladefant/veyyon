@@ -201,7 +201,7 @@ function partitionIncidentFamilies(tasks: readonly TaskDescriptor[], seed: strin
 	return { feedback, score, final };
 }
 
-function compareCodeUnits(left: string, right: string): number {
+export function compareCodeUnits(left: string, right: string): number {
 	return left < right ? -1 : left > right ? 1 : 0;
 }
 

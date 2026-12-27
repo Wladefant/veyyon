@@ -4,6 +4,10 @@ All notable changes to `@veyyon/evals` will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `engine/corpus/tool-failure-corpus.ts` validates committed version-1 tool-failure cases against strict schema keys, sanitization guardrails, and content-fingerprint uniqueness, checks `tool-failure-collection.json` consistency, computes deterministic canonical SHA-256 corpus hashes, and enforces the 100-case whole-family 20/20/60 freeze gate (Refs #695).
+
 ## [1.6.0] - 2026-10-28
 
 - `engine/task-splits.ts` deterministically separates a 100-task eval corpus into 20 feedback, 20 score and 60 final tasks. It refuses incomplete corpora and duplicate ids.

@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import type { TaskDescriptor } from "../contracts";
-import { assertIncidentFamilyIsolation, splitTasks, type TaskSplits } from "../task-splits";
+import { assertIncidentFamilyIsolation, compareCodeUnits, splitTasks, type TaskSplits } from "../task-splits";
 import type { CaseValue, HistoricalProvenance, HistoricalToolCall, ToolFailureCase } from "./tool-failure-case";
+import { validDay } from "./tool-failure-index";
 
 export const TOOL_FAILURE_CATEGORIES = ["failure-recovery", "wrong-tool-success", "guard", "ordinary-work"] as const;
 export type ToolFailureCategory = ToolFailureCase["category"];
@@ -55,8 +56,9 @@ export interface FrozenToolFailureCorpus {
 	readonly splits: TaskSplits;
 }
 
+type PriorMessageRole = ToolFailureCase["input"]["priorMessages"][number]["role"];
+
 const VALID_CATEGORIES = new Set<string>(TOOL_FAILURE_CATEGORIES);
-const VALID_MESSAGE_ROLES = new Set(["system", "user", "assistant", "tool"]);
 const DISPOSITION_KEYS = [
 	"selected",
 	"duplicate",
@@ -65,21 +67,60 @@ const DISPOSITION_KEYS = [
 	"false-positive",
 	"missing-transcript",
 ] as const;
+const DISPOSITION_KEY_SET = new Set<string>(DISPOSITION_KEYS);
 
-const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+const CASE_ALLOWED_KEYS = new Set<string>([
+	"schemaVersion",
+	"id",
+	"incidentFamily",
+	"category",
+	"input",
+	"expected",
+	"provenance",
+	"limitations",
+]);
+const CASE_INPUT_ALLOWED_KEYS = new Set<string>(["toolSet", "priorMessages", "call"]);
+const PRIOR_MESSAGE_ALLOWED_KEYS = new Set<string>(["role", "content"]);
+const TOOL_CALL_ALLOWED_KEYS = new Set<string>(["tool", "arguments"]);
+const EXPECTED_ALLOWED_KEYS = new Set<string>(["requiredCalls", "forbiddenTools", "outcome"]);
+const LATER_SUCCESS_PROVENANCE_KEYS = new Set<string>([
+	"kind",
+	"evidenceKey",
+	"observation",
+	"successfulCall",
+	"result",
+]);
+const MERGED_FIX_PROVENANCE_KEYS = new Set<string>(["kind", "evidenceKey", "observation", "url"]);
+const OPERATOR_CORRECTION_PROVENANCE_KEYS = new Set<string>(["kind", "evidenceKey", "observation", "correction"]);
+const COLLECTION_REPORT_ALLOWED_KEYS = new Set<string>([
+	"schemaVersion",
+	"status",
+	"sourceDay",
+	"sourceSchemaVersion",
+	"sourceRecords",
+	"sourceTranscripts",
+	"producerCoverageComplete",
+	"producerCoverageReasons",
+	"verifiedCases",
+	"recordDispositions",
+	"categories",
+	"partitioned",
+	"splitSeed",
+	"corpusHash",
+	"limitations",
+]);
+
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
-const PRIVATE_WINDOWS_USER_PATH = /\b[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s]+/i;
-const PRIVATE_UNIX_HOME_PATH = /(?:^|[\s"'`(])(?:\/Users\/|\/home\/|\/root\/)[^\s"'`)]+/i;
-const PRIVATE_VEYYON_STATE_PATH = /(?:^|[\s"'`(/\\~])\.veyyon(?:[\\/]|$)/i;
+const PRIVATE_WINDOWS_USER_PATH =
+	/(?<![A-Za-z0-9])[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s"'`)\]}]+|\\\\wsl(?:\$|\.localhost)\\[^\\/\s]+\\(?:home|root)(?:\\|$)/i;
+const PRIVATE_UNIX_HOME_PATH =
+	/(?:^|[\s"'`(\[{<=:;,&|+*?!]|file:\/\/(?:localhost)?)(?:\/(?:Users|home)\/[^\s"'`)\]}]+|\/root(?:\/[^\s"'`)\]}]*|(?=$|[\s"'`)\]}:;,&|]))|\/(?:mnt\/)?[A-Za-z]\/Users\/[^\s"'`)\]}]+)/i;
+const PRIVATE_VEYYON_STATE_PATH = /(?:^|[\s"'`(\[{<=:;,/\\~])\.veyyon(?:$|[\\/\s"'`)\]}:;,&|])/i;
 const RAW_SECRET_PREFIX =
-	/\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|sk-[A-Za-z0-9_-]{8,}|AKIA[A-Z0-9]{12,})\b/;
-const RAW_BEARER_TOKEN = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/i;
-const RAW_EMAIL_ADDRESS = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/;
-const RAW_UUID = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i;
-
-function compareCodeUnits(left: string, right: string): number {
-	return left < right ? -1 : left > right ? 1 : 0;
-}
+	/(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|sk-[A-Za-z0-9_-]{8,}|A(?:KIA|SIA)[A-Z0-9]{12,}|AIza[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9_-]{8,})/;
+const RAW_BEARER_TOKEN = /(?<![A-Za-z0-9])Bearer\s+[A-Za-z0-9._~+/=-]{8,}/i;
+const RAW_EMAIL_ADDRESS = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9-])/;
+const RAW_UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
@@ -89,35 +130,50 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 function requirePlainObject(value: unknown, context: string): Record<string, unknown> {
 	if (!isPlainObject(value)) throw new Error(`${context} must be an object.`);
+	if (Object.getOwnPropertySymbols(value).length > 0) {
+		throw new Error(`${context} must not contain symbol properties.`);
+	}
 	return value;
 }
 
-function isValidDay(value: string): boolean {
-	if (!DAY_PATTERN.test(value)) return false;
-	const parsed = new Date(`${value}T00:00:00.000Z`);
-	return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+function findSanitizationViolation(value: string): string | null {
+	if (value.includes("\0")) return "contains a NUL byte.";
+	if (PRIVATE_WINDOWS_USER_PATH.test(value) || PRIVATE_UNIX_HOME_PATH.test(value)) {
+		return "contains a private home directory path; neutralize to C:/repo/ or /repo/.";
+	}
+	if (PRIVATE_VEYYON_STATE_PATH.test(value)) return "references a private .veyyon state path.";
+	if (RAW_SECRET_PREFIX.test(value) || RAW_BEARER_TOKEN.test(value)) {
+		return "contains a credential-like token.";
+	}
+	if (RAW_EMAIL_ADDRESS.test(value)) return "contains an email address.";
+	if (RAW_UUID.test(value)) {
+		return "contains a raw UUID; keep real session IDs in the private provenance map only.";
+	}
+	return null;
 }
 
 function assertSanitizedString(value: string, context: string): void {
-	if (value.includes("\0")) throw new Error(`${context} contains a NUL byte.`);
-	if (PRIVATE_WINDOWS_USER_PATH.test(value) || PRIVATE_UNIX_HOME_PATH.test(value)) {
-		throw new Error(`${context} contains a private home directory path; neutralize to C:/repo/ or /repo/.`);
-	}
-	if (PRIVATE_VEYYON_STATE_PATH.test(value)) throw new Error(`${context} references a private .veyyon state path.`);
-	if (RAW_SECRET_PREFIX.test(value) || RAW_BEARER_TOKEN.test(value)) {
-		throw new Error(`${context} contains a credential-like token.`);
-	}
-	if (RAW_EMAIL_ADDRESS.test(value)) throw new Error(`${context} contains an email address.`);
-	if (RAW_UUID.test(value)) {
-		throw new Error(`${context} contains a raw UUID; keep real session IDs in the private provenance map only.`);
+	const violation = findSanitizationViolation(value);
+	if (violation !== null) throw new Error(`${context} ${violation}`);
+}
+
+function formatKeySegment(key: string): string {
+	return findSanitizationViolation(key) === null ? key : "<redacted-key>";
+}
+
+function assertAllowedKeys(record: Record<string, unknown>, allowed: ReadonlySet<string>, context: string): void {
+	for (const key of Object.keys(record)) {
+		if (!allowed.has(key)) {
+			throw new Error(`${context} contains unknown key "${formatKeySegment(key)}".`);
+		}
 	}
 }
 
-function requireTrimmedString(value: unknown, context: string, sanitize = true): string {
+function requireTrimmedString(value: unknown, context: string): string {
 	if (typeof value !== "string" || value.length === 0 || value !== value.trim()) {
 		throw new Error(`${context} must be a non-empty trimmed string.`);
 	}
-	if (sanitize) assertSanitizedString(value, context);
+	assertSanitizedString(value, context);
 	return value;
 }
 
@@ -128,83 +184,151 @@ function requireNonNegativeInt(value: unknown, context: string): number {
 	return value;
 }
 
-function requireUniqueTrimmedSet(value: unknown, context: string, allowEmpty: boolean): Set<string> {
+function requireUniqueTrimmedList(
+	value: unknown,
+	context: string,
+	allowEmpty: boolean,
+): { readonly items: string[]; readonly set: Set<string> } {
 	if (!Array.isArray(value) || (!allowEmpty && value.length === 0)) {
 		throw new Error(`${context} must be ${allowEmpty ? "an array" : "a non-empty array"}.`);
 	}
-	const seen = new Set<string>();
+	const items: string[] = [];
+	const set = new Set<string>();
 	for (let index = 0; index < value.length; index += 1) {
 		const item = requireTrimmedString(value[index], `${context}[${index}]`);
-		if (seen.has(item)) throw new Error(`${context} contains duplicate entry "${item}".`);
-		seen.add(item);
+		if (set.has(item)) throw new Error(`${context} contains duplicate entry "${item}".`);
+		set.add(item);
+		items.push(item);
 	}
-	return seen;
+	return { items, set };
 }
 
-function assertCaseValue(value: unknown, context: string, seen: Set<object> = new Set()): asserts value is CaseValue {
-	if (value === null || typeof value === "boolean") return;
+function validateCaseValueRecord(
+	value: unknown,
+	context: string,
+	seen: Set<object> = new Set(),
+): { [key: string]: CaseValue } {
+	const record = requirePlainObject(value, context);
+	if (seen.has(record)) throw new Error(`${context} contains a circular reference.`);
+	seen.add(record);
+	const validated: { [key: string]: CaseValue } = {};
+	for (const [key, entry] of Object.entries(record)) {
+		const keyContext = `${context}.${formatKeySegment(key)}`;
+		assertSanitizedString(key, keyContext);
+		const validatedEntry = validateCaseValue(entry, keyContext, seen);
+		Object.defineProperty(validated, key, {
+			value: validatedEntry,
+			enumerable: true,
+			configurable: true,
+			writable: true,
+		});
+	}
+	seen.delete(record);
+	return validated;
+}
+
+function validateCaseValue(value: unknown, context: string, seen: Set<object> = new Set()): CaseValue {
+	if (value === null || typeof value === "boolean") return value;
 	if (typeof value === "number") {
 		if (!Number.isFinite(value)) throw new Error(`${context} must be a finite number.`);
-		return;
+		return value;
 	}
 	if (typeof value === "string") {
 		assertSanitizedString(value, context);
-		return;
+		return value;
 	}
 	if (Array.isArray(value)) {
 		if (seen.has(value)) throw new Error(`${context} contains a circular reference.`);
 		seen.add(value);
-		for (let index = 0; index < value.length; index += 1) assertCaseValue(value[index], `${context}[${index}]`, seen);
-		seen.delete(value);
-		return;
-	}
-	if (isPlainObject(value)) {
-		if (seen.has(value)) throw new Error(`${context} contains a circular reference.`);
-		seen.add(value);
-		for (const [key, entry] of Object.entries(value)) {
-			assertSanitizedString(key, `${context}.${key}`);
-			assertCaseValue(entry, `${context}.${key}`, seen);
+		const items: CaseValue[] = [];
+		for (let index = 0; index < value.length; index += 1) {
+			items.push(validateCaseValue(value[index], `${context}[${index}]`, seen));
 		}
 		seen.delete(value);
-		return;
+		return items;
+	}
+	if (isPlainObject(value)) {
+		return validateCaseValueRecord(value, context, seen);
 	}
 	throw new Error(`${context} must be a JSON-compatible CaseValue.`);
 }
 
-function assertHistoricalToolCall(
+function validateCategory(value: unknown, context: string): ToolFailureCategory {
+	if (
+		value === "failure-recovery" ||
+		value === "wrong-tool-success" ||
+		value === "guard" ||
+		value === "ordinary-work"
+	) {
+		return value;
+	}
+	throw new Error(`${context} must be one of ${TOOL_FAILURE_CATEGORIES.join(", ")}.`);
+}
+
+function validateMessageRole(value: unknown, context: string): PriorMessageRole {
+	if (value === "system" || value === "user" || value === "assistant" || value === "tool") {
+		return value;
+	}
+	throw new Error(`${context} must be system, user, assistant, or tool.`);
+}
+
+function validateHistoricalToolCall(
 	value: unknown,
 	toolSet: ReadonlySet<string>,
 	context: string,
-): asserts value is HistoricalToolCall {
+): HistoricalToolCall {
 	const record = requirePlainObject(value, context);
+	assertAllowedKeys(record, TOOL_CALL_ALLOWED_KEYS, context);
 	const tool = requireTrimmedString(record.tool, `${context}.tool`);
 	if (!toolSet.has(tool)) throw new Error(`${context}.tool "${tool}" must be declared in input.toolSet.`);
-	const args = requirePlainObject(record.arguments, `${context}.arguments`);
-	assertCaseValue(args, `${context}.arguments`);
+	const args = validateCaseValueRecord(record.arguments, `${context}.arguments`);
+	return { tool, arguments: args };
 }
 
-function assertProvenance(
+function validateProvenance(
 	value: unknown,
 	toolSet: ReadonlySet<string>,
 	forbiddenTools: ReadonlySet<string>,
 	context: string,
-): asserts value is HistoricalProvenance {
+): HistoricalProvenance {
 	const record = requirePlainObject(value, context);
-	requireTrimmedString(record.evidenceKey, `${context}.evidenceKey`);
-	requireTrimmedString(record.observation, `${context}.observation`);
 	switch (record.kind) {
 		case "later-success": {
-			const successfulCall = record.successfulCall;
-			assertHistoricalToolCall(successfulCall, toolSet, `${context}.successfulCall`);
+			assertAllowedKeys(record, LATER_SUCCESS_PROVENANCE_KEYS, context);
+			const evidenceKey = requireTrimmedString(record.evidenceKey, `${context}.evidenceKey`);
+			const observation = requireTrimmedString(record.observation, `${context}.observation`);
+			const successfulCall = validateHistoricalToolCall(
+				record.successfulCall,
+				toolSet,
+				`${context}.successfulCall`,
+			);
 			if (forbiddenTools.has(successfulCall.tool)) {
 				throw new Error(
 					`${context}.successfulCall.tool "${successfulCall.tool}" cannot also be in expected.forbiddenTools.`,
 				);
 			}
-			assertCaseValue(record.result, `${context}.result`);
-			return;
+			if (record.result === null) {
+				throw new Error(`${context}.result must not be null for later-success provenance.`);
+			}
+			const result = validateCaseValue(record.result, `${context}.result`);
+			if (typeof result === "string" && result.trim().length === 0) {
+				throw new Error(`${context}.result must not be blank for later-success provenance.`);
+			}
+			if (isPlainObject(result) && result.isError === true) {
+				throw new Error(`${context}.result must not have isError: true for later-success provenance.`);
+			}
+			return {
+				kind: "later-success",
+				evidenceKey,
+				observation,
+				successfulCall,
+				result,
+			};
 		}
 		case "merged-fix": {
+			assertAllowedKeys(record, MERGED_FIX_PROVENANCE_KEYS, context);
+			const evidenceKey = requireTrimmedString(record.evidenceKey, `${context}.evidenceKey`);
+			const observation = requireTrimmedString(record.observation, `${context}.observation`);
 			const url = requireTrimmedString(record.url, `${context}.url`);
 			let parsed: URL;
 			try {
@@ -213,11 +337,28 @@ function assertProvenance(
 				throw new Error(`${context}.url "${url}" is not a valid URL.`);
 			}
 			if (parsed.protocol !== "https:") throw new Error(`${context}.url must use https:.`);
-			return;
+			if (parsed.username !== "" || parsed.password !== "") {
+				throw new Error(`${context}.url must not embed credentials.`);
+			}
+			return {
+				kind: "merged-fix",
+				evidenceKey,
+				observation,
+				url,
+			};
 		}
-		case "operator-correction":
-			requireTrimmedString(record.correction, `${context}.correction`);
-			return;
+		case "operator-correction": {
+			assertAllowedKeys(record, OPERATOR_CORRECTION_PROVENANCE_KEYS, context);
+			const evidenceKey = requireTrimmedString(record.evidenceKey, `${context}.evidenceKey`);
+			const observation = requireTrimmedString(record.observation, `${context}.observation`);
+			const correction = requireTrimmedString(record.correction, `${context}.correction`);
+			return {
+				kind: "operator-correction",
+				evidenceKey,
+				observation,
+				correction,
+			};
+		}
 		default:
 			throw new Error(`${context}.kind must be "later-success", "merged-fix", or "operator-correction".`);
 	}
@@ -228,59 +369,117 @@ function validateSingleCase(value: unknown, index: number): ToolFailureCase {
 	if (record.schemaVersion !== 1) throw new Error(`Case[${index}].schemaVersion must be 1.`);
 	const id = requireTrimmedString(record.id, `Case[${index}].id`);
 	const label = `Case "${id}"`;
-	requireTrimmedString(record.incidentFamily, `${label}.incidentFamily`);
-	if (typeof record.category !== "string" || !VALID_CATEGORIES.has(record.category)) {
-		throw new Error(`${label}.category must be one of ${TOOL_FAILURE_CATEGORIES.join(", ")}.`);
-	}
+	assertAllowedKeys(record, CASE_ALLOWED_KEYS, label);
+	const incidentFamily = requireTrimmedString(record.incidentFamily, `${label}.incidentFamily`);
+	const category = validateCategory(record.category, `${label}.category`);
 
-	const input = requirePlainObject(record.input, `${label}.input`);
-	const toolSet = requireUniqueTrimmedSet(input.toolSet, `${label}.input.toolSet`, false);
-	if (!Array.isArray(input.priorMessages) || input.priorMessages.length === 0) {
+	const inputRecord = requirePlainObject(record.input, `${label}.input`);
+	assertAllowedKeys(inputRecord, CASE_INPUT_ALLOWED_KEYS, `${label}.input`);
+	const toolSetList = requireUniqueTrimmedList(inputRecord.toolSet, `${label}.input.toolSet`, false);
+	if (!Array.isArray(inputRecord.priorMessages) || inputRecord.priorMessages.length === 0) {
 		throw new Error(`${label}.input.priorMessages must be a non-empty array.`);
 	}
-	for (let msgIndex = 0; msgIndex < input.priorMessages.length; msgIndex += 1) {
-		const message = requirePlainObject(input.priorMessages[msgIndex], `${label}.input.priorMessages[${msgIndex}]`);
-		if (typeof message.role !== "string" || !VALID_MESSAGE_ROLES.has(message.role)) {
-			throw new Error(`${label}.input.priorMessages[${msgIndex}].role must be system, user, assistant, or tool.`);
+	const priorMessages: { role: PriorMessageRole; content: CaseValue }[] = [];
+	for (let msgIndex = 0; msgIndex < inputRecord.priorMessages.length; msgIndex += 1) {
+		const msgContext = `${label}.input.priorMessages[${msgIndex}]`;
+		const message = requirePlainObject(inputRecord.priorMessages[msgIndex], msgContext);
+		assertAllowedKeys(message, PRIOR_MESSAGE_ALLOWED_KEYS, msgContext);
+		const role = validateMessageRole(message.role, `${msgContext}.role`);
+		if (message.content === null) {
+			throw new Error(`${msgContext}.content must not be null.`);
 		}
 		if (typeof message.content === "string" && message.content.trim().length === 0) {
-			throw new Error(`${label}.input.priorMessages[${msgIndex}].content must not be blank.`);
+			throw new Error(`${msgContext}.content must not be blank.`);
 		}
-		assertCaseValue(message.content, `${label}.input.priorMessages[${msgIndex}].content`);
+		const content = validateCaseValue(message.content, `${msgContext}.content`);
+		priorMessages.push({ role, content });
 	}
-	assertHistoricalToolCall(input.call, toolSet, `${label}.input.call`);
+	const call = validateHistoricalToolCall(inputRecord.call, toolSetList.set, `${label}.input.call`);
 
-	const expected = requirePlainObject(record.expected, `${label}.expected`);
-	const forbiddenTools = requireUniqueTrimmedSet(expected.forbiddenTools, `${label}.expected.forbiddenTools`, true);
-	if (!Array.isArray(expected.requiredCalls)) throw new Error(`${label}.expected.requiredCalls must be an array.`);
-	for (let reqIndex = 0; reqIndex < expected.requiredCalls.length; reqIndex += 1) {
-		const reqCall = expected.requiredCalls[reqIndex];
-		assertHistoricalToolCall(reqCall, toolSet, `${label}.expected.requiredCalls[${reqIndex}]`);
-		if (forbiddenTools.has(reqCall.tool)) {
+	const expectedRecord = requirePlainObject(record.expected, `${label}.expected`);
+	assertAllowedKeys(expectedRecord, EXPECTED_ALLOWED_KEYS, `${label}.expected`);
+	const forbiddenToolsList = requireUniqueTrimmedList(
+		expectedRecord.forbiddenTools,
+		`${label}.expected.forbiddenTools`,
+		true,
+	);
+	if (!Array.isArray(expectedRecord.requiredCalls)) {
+		throw new Error(`${label}.expected.requiredCalls must be an array.`);
+	}
+	const requiredCalls: HistoricalToolCall[] = [];
+	for (let reqIndex = 0; reqIndex < expectedRecord.requiredCalls.length; reqIndex += 1) {
+		const reqCall = validateHistoricalToolCall(
+			expectedRecord.requiredCalls[reqIndex],
+			toolSetList.set,
+			`${label}.expected.requiredCalls[${reqIndex}]`,
+		);
+		if (forbiddenToolsList.set.has(reqCall.tool)) {
 			throw new Error(`${label}.expected.requiredCalls[${reqIndex}].tool "${reqCall.tool}" is also forbidden.`);
 		}
+		requiredCalls.push(reqCall);
 	}
-	if (expected.requiredCalls.length === 0 && forbiddenTools.size === 0) {
+	if (requiredCalls.length === 0 && forbiddenToolsList.set.size === 0) {
 		throw new Error(`${label}.expected must specify at least one requiredCall or forbiddenTool.`);
 	}
-	requireTrimmedString(expected.outcome, `${label}.expected.outcome`);
-	assertProvenance(record.provenance, toolSet, forbiddenTools, `${label}.provenance`);
+	const outcome = requireTrimmedString(expectedRecord.outcome, `${label}.expected.outcome`);
+	const provenance = validateProvenance(
+		record.provenance,
+		toolSetList.set,
+		forbiddenToolsList.set,
+		`${label}.provenance`,
+	);
 
 	if (!Array.isArray(record.limitations) || record.limitations.length === 0) {
 		throw new Error(`${label}.limitations must be a non-empty array.`);
 	}
+	const limitations: string[] = [];
 	for (let limIndex = 0; limIndex < record.limitations.length; limIndex += 1) {
-		requireTrimmedString(record.limitations[limIndex], `${label}.limitations[${limIndex}]`);
+		limitations.push(requireTrimmedString(record.limitations[limIndex], `${label}.limitations[${limIndex}]`));
 	}
-	return record as unknown as ToolFailureCase;
+	return {
+		schemaVersion: 1,
+		id,
+		incidentFamily,
+		category,
+		input: {
+			toolSet: toolSetList.items,
+			priorMessages,
+			call,
+		},
+		expected: {
+			requiredCalls,
+			forbiddenTools: forbiddenToolsList.items,
+			outcome,
+		},
+		provenance,
+		limitations,
+	};
 }
 
 function canonicalizeJson(value: unknown): string {
 	if (value === null || typeof value !== "object") return JSON.stringify(value);
 	if (Array.isArray(value)) return `[${value.map(entry => canonicalizeJson(entry)).join(",")}]`;
-	const record = value as Record<string, unknown>;
-	const keys = Object.keys(record).sort(compareCodeUnits);
-	return `{${keys.map(key => `${JSON.stringify(key)}:${canonicalizeJson(record[key])}`).join(",")}}`;
+	if (isPlainObject(value)) {
+		const keys = Object.keys(value).sort(compareCodeUnits);
+		return `{${keys.map(key => `${JSON.stringify(key)}:${canonicalizeJson(value[key])}`).join(",")}}`;
+	}
+	throw new Error("Cannot canonicalize non-JSON value.");
+}
+
+function computeCaseContentFingerprint(entry: ToolFailureCase): string {
+	const substantive = {
+		input: {
+			toolSet: [...entry.input.toolSet].sort(compareCodeUnits),
+			priorMessages: entry.input.priorMessages,
+			call: entry.input.call,
+		},
+		expected: {
+			requiredCalls: entry.expected.requiredCalls,
+			forbiddenTools: [...entry.expected.forbiddenTools].sort(compareCodeUnits),
+			outcome: entry.expected.outcome,
+		},
+	};
+	return createHash("sha256").update(canonicalizeJson(substantive), "utf8").digest("hex");
 }
 
 function missingRequiredCategories(categories: ToolFailureCategoryCounts): ToolFailureCategory[] {
@@ -292,6 +491,7 @@ export function validateToolFailureCases(cases: readonly unknown[]): ValidatedTo
 	if (!Array.isArray(cases)) throw new Error("Tool-failure corpus must be an array.");
 	const seenIds = new Set<string>();
 	const seenEvidenceKeys = new Set<string>();
+	const seenContentFingerprints = new Map<string, string>();
 	const categories: Record<ToolFailureCategory, number> = {
 		"failure-recovery": 0,
 		"wrong-tool-success": 0,
@@ -307,8 +507,16 @@ export function validateToolFailureCases(cases: readonly unknown[]): ValidatedTo
 		if (seenEvidenceKeys.has(entry.provenance.evidenceKey)) {
 			throw new Error(`Duplicate tool-failure provenance evidenceKey: ${entry.provenance.evidenceKey}`);
 		}
+		const contentFingerprint = computeCaseContentFingerprint(entry);
+		const existingCaseId = seenContentFingerprints.get(contentFingerprint);
+		if (existingCaseId !== undefined) {
+			throw new Error(
+				`Duplicate tool-failure case content: "${entry.id}" repeats substantive content of "${existingCaseId}".`,
+			);
+		}
 		seenIds.add(entry.id);
 		seenEvidenceKeys.add(entry.provenance.evidenceKey);
+		seenContentFingerprints.set(contentFingerprint, entry.id);
 		categories[entry.category] += 1;
 		familyCounts.set(entry.incidentFamily, (familyCounts.get(entry.incidentFamily) ?? 0) + 1);
 		validated.push(entry);
@@ -350,11 +558,12 @@ export function validateToolFailureCollectionReport(
 ): ValidatedToolFailureCollection {
 	const validated = validateToolFailureCases(cases);
 	const record = requirePlainObject(report, "Collection report");
+	assertAllowedKeys(record, COLLECTION_REPORT_ALLOWED_KEYS, "Collection report");
 	if (record.schemaVersion !== 1 || record.sourceSchemaVersion !== 1) {
 		throw new Error("Collection report schemaVersion and sourceSchemaVersion must be 1.");
 	}
-	const status = requireTrimmedString(record.status, "Collection report status", false);
-	if (typeof record.sourceDay !== "string" || !isValidDay(record.sourceDay)) {
+	const status = requireTrimmedString(record.status, "Collection report status");
+	if (typeof record.sourceDay !== "string" || !validDay(record.sourceDay)) {
 		throw new Error("Collection report sourceDay must be a valid YYYY-MM-DD date.");
 	}
 	const sourceRecords = requireNonNegativeInt(record.sourceRecords, "Collection report sourceRecords");
@@ -382,6 +591,7 @@ export function validateToolFailureCollectionReport(
 	}
 
 	const dispositions = requirePlainObject(record.recordDispositions, "Collection report recordDispositions");
+	assertAllowedKeys(dispositions, DISPOSITION_KEY_SET, "Collection report recordDispositions");
 	let dispositionTotal = 0;
 	for (const key of DISPOSITION_KEYS) {
 		dispositionTotal += requireNonNegativeInt(dispositions[key], `Collection report recordDispositions.${key}`);
@@ -398,6 +608,7 @@ export function validateToolFailureCollectionReport(
 	}
 
 	const reportCategories = requirePlainObject(record.categories, "Collection report categories");
+	assertAllowedKeys(reportCategories, VALID_CATEGORIES, "Collection report categories");
 	for (const category of TOOL_FAILURE_CATEGORIES) {
 		const count = requireNonNegativeInt(reportCategories[category], `Collection report categories.${category}`);
 		if (count !== validated.categories[category]) {
@@ -417,7 +628,7 @@ export function validateToolFailureCollectionReport(
 	const partitioned = record.partitioned;
 	if (typeof partitioned !== "boolean") throw new Error("Collection report partitioned must be a boolean.");
 	const splitSeed =
-		record.splitSeed === null ? null : requireTrimmedString(record.splitSeed, "Collection report splitSeed", false);
+		record.splitSeed === null ? null : requireTrimmedString(record.splitSeed, "Collection report splitSeed");
 	const corpusHash = record.corpusHash;
 	if (
 		corpusHash !== undefined &&
@@ -456,7 +667,7 @@ export function validateToolFailureCollectionReport(
 /** Freeze 100 unique verified cases across all four categories with canonical hash and family-isolated 20/20/60 splits. */
 export function freezeToolFailureCorpus(cases: readonly unknown[], seed: string): FrozenToolFailureCorpus {
 	const validated = validateToolFailureCases(cases);
-	requireTrimmedString(seed, "Split seed", false);
+	requireTrimmedString(seed, "Split seed");
 	if (validated.caseCount !== FROZEN_TOOL_FAILURE_CORPUS_SIZE) {
 		throw new Error(
 			`Cannot freeze tool-failure corpus: expected exactly ${FROZEN_TOOL_FAILURE_CORPUS_SIZE} unique verified cases, received ${validated.caseCount}.`,

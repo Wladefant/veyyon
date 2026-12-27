@@ -42,7 +42,8 @@ The JSONL reader rejects a leading byte-order mark as `invalid-json`. It does no
 Do not freeze or score the corpus until exactly 100 unique verified cases exist across all four categories (`failure-recovery`, `wrong-tool-success`, `guard`, and `ordinary-work`).
 Do not pad a short collection with invented incidents or variants.
 `tool-failure-corpus.ts` owns committed case validation (`validateToolFailureCases`), collection-report consistency checks (`validateToolFailureCollectionReport`), canonical SHA-256 hashing (`computeToolFailureCorpusHash`), and the freeze gate (`freezeToolFailureCorpus`).
-`freezeToolFailureCorpus(cases, seed)` rejects any collection with fewer or more than 100 cases or with zero cases in any required category, projects cases with `metadata.incidentFamily`, and delegates to `task-splits.ts` (`splitTasks` + `assertIncidentFamilyIsolation`) so whole incident families partition into exact 20/20/60 sets without leakage.
+Validation rejects unknown extra keys on every validated case, input, prior message, call, expectation, provenance, and collection-report object; requires non-null prior-message content and non-null, non-error `later-success` results; rejects duplicate `id`, `provenance.evidenceKey`, and canonical substantive content fingerprints (so relabeled copies cannot pass validation or freeze); and enforces sanitization across case fields, nested argument keys and values, and report metadata (`status`, `splitSeed`, coverage reasons, limitations) while redacting sensitive key segments in error messages so rejected secrets or private paths are never echoed.
+`freezeToolFailureCorpus(cases, seed)` rejects any collection with fewer or more than 100 unique cases or with zero cases in any required category, projects cases with `metadata.incidentFamily`, and delegates to `task-splits.ts` (`splitTasks` + `assertIncidentFamilyIsolation`) so whole incident families partition into exact 20/20/60 sets without leakage.
 A family must never span partitions. If the family sizes cannot satisfy those counts, collection must continue.
 The committed 34-case collection stays unpartitioned (`partitioned: false`, `splitSeed: null`) and runs no solver, model score, or tool-description revision.
 
@@ -51,7 +52,7 @@ The consumer at https://github.com/Wladefant/superboard/issues/1470 receives eva
 ## What the suite does not catch
 
 Reader tests check the index boundary, newest-day selection, missing newest-day files, and digest consistency.
-Corpus contract tests check the committed 34 cases against `tool-failure-case.ts`, sanitization guardrails, `tool-failure-collection.json` count alignment, canonical hashing, and the 100-case freeze boundary.
+Corpus contract tests check the committed 34 cases against `tool-failure-case.ts`, strict schema key enforcement, sanitization guardrails and redacted error paths, content-fingerprint uniqueness, `tool-failure-collection.json` count alignment, pinned canonical hashing, and the 100-case freeze boundary.
 They do not prove trace authenticity, privacy completeness of uncommitted sources, tool availability, or causal fidelity after minimization.
 They do not execute calls, exercise provider decoders, validate runtime tools, score model choices, or establish performance gains.
 The collection report records the source coverage limits and each rejected-record reason.
