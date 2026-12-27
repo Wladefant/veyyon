@@ -1236,4 +1236,154 @@ describe("cross-host session-lifetime exclusive lease", () => {
 			await removeDirLink(linkDir).catch(() => undefined);
 		}
 	}, 15_000);
+
+	it("invalidates cached lease keys when an ancestor symlink or junction is retargeted before moveTo", async () => {
+		using tempDir = TempDir.createSync("session-lease-symlink-move-");
+		const real1 = path.join(tempDir.path(), "real1");
+		const real2 = path.join(tempDir.path(), "real2");
+		const real1Sessions = path.join(real1, "sessions");
+		const real2Sessions = path.join(real2, "sessions");
+		const movedCwd = path.join(tempDir.path(), "moved-cwd");
+		const movedSessions = path.join(tempDir.path(), "moved-sessions");
+		const linkDir = path.join(tempDir.path(), "link");
+		const linkSessions = path.join(linkDir, "sessions");
+		const real1File = path.join(real1Sessions, "s.jsonl");
+		const real1Artifacts = path.join(real1Sessions, "s");
+		const real2File = path.join(real2Sessions, "s.jsonl");
+		const real2Artifacts = path.join(real2Sessions, "s");
+		const real2ArtifactFile = path.join(real2Artifacts, "artifact.txt");
+		const linkFile = path.join(linkSessions, "s.jsonl");
+		const movedFile = path.join(movedSessions, "s.jsonl");
+		const movedArtifacts = path.join(movedSessions, "s");
+		const linkType = process.platform === "win32" ? "junction" : "dir";
+		const removeDirLink = async (target: string): Promise<void> => {
+			if (process.platform === "win32") {
+				await fs.rmdir(target);
+			} else {
+				await fs.unlink(target);
+			}
+		};
+
+		await fs.mkdir(real1Sessions, { recursive: true });
+		await fs.mkdir(real2Sessions, { recursive: true });
+		await fs.mkdir(movedCwd, { recursive: true });
+		const seeded = await seedSession(real1Sessions);
+		await fs.rename(seeded, real1File);
+		await fs.mkdir(real1Artifacts, { recursive: true });
+		await fs.writeFile(path.join(real1Artifacts, "artifact.txt"), "real1-artifact", "utf8");
+		await fs.symlink(real1, linkDir, linkType);
+
+		const manager = await SessionManager.open(linkFile, linkSessions, undefined, {
+			suppressBreadcrumb: true,
+			writerLease: true,
+		});
+		let holder2: SessionLeaseHandle | undefined;
+		try {
+			manager.appendMessage(userMessage("before-move-symlink-swap"));
+			await manager.flush();
+
+			await fs.copyFile(real1File, real2File);
+			await fs.mkdir(real2Artifacts, { recursive: true });
+			await fs.writeFile(real2ArtifactFile, "held-by-holder2", "utf8");
+			await removeDirLink(linkDir);
+			await fs.symlink(real2, linkDir, linkType);
+
+			holder2 = await acquireSessionLease(real2File);
+			const real2BytesBefore = await fs.readFile(real2File);
+			const real2ArtifactBefore = await fs.readFile(real2ArtifactFile, "utf8");
+
+			let moveError: unknown;
+			try {
+				await manager.moveTo(movedCwd, movedSessions);
+			} catch (error) {
+				moveError = error;
+			}
+			expect(moveError).toBeInstanceOf(SessionLeaseError);
+			expect((moveError as Error).message).toContain("Session is already held by another active writer");
+
+			const real2BytesAfter = await fs.readFile(real2File);
+			expect(real2BytesAfter.equals(real2BytesBefore)).toBe(true);
+			expect(await fs.readFile(real2ArtifactFile, "utf8")).toBe(real2ArtifactBefore);
+			await expect(fs.lstat(movedFile)).rejects.toThrow();
+			await expect(fs.lstat(movedArtifacts)).rejects.toThrow();
+		} finally {
+			await manager.close().catch(() => undefined);
+			if (holder2) await holder2.release();
+			await removeDirLink(linkDir).catch(() => undefined);
+		}
+	}, 15_000);
+
+	it("invalidates cached lease keys when an ancestor symlink or junction is retargeted before close() drops a resumed draft-only session", async () => {
+		using tempDir = TempDir.createSync("session-lease-symlink-draft-close-");
+		const real1 = path.join(tempDir.path(), "real1");
+		const real2 = path.join(tempDir.path(), "real2");
+		const real1Sessions = path.join(real1, "sessions");
+		const real2Sessions = path.join(real2, "sessions");
+		const linkDir = path.join(tempDir.path(), "link");
+		const linkSessions = path.join(linkDir, "sessions");
+		const linkType = process.platform === "win32" ? "junction" : "dir";
+		const removeDirLink = async (target: string): Promise<void> => {
+			if (process.platform === "win32") {
+				await fs.rmdir(target);
+			} else {
+				await fs.unlink(target);
+			}
+		};
+
+		await fs.mkdir(real1Sessions, { recursive: true });
+		await fs.mkdir(real2Sessions, { recursive: true });
+		const creator = SessionManager.create(real1, real1Sessions);
+		await creator.saveDraft("unsent draft text");
+		const createdFile = creator.getSessionFile();
+		if (!createdFile) throw new Error("Draft session did not materialize on disk");
+		await creator.close();
+
+		const sessionFileName = path.basename(createdFile);
+		const sessionStem = sessionFileName.slice(0, -".jsonl".length);
+		const real1File = path.join(real1Sessions, sessionFileName);
+		const real1Artifacts = path.join(real1Sessions, sessionStem);
+		const real2File = path.join(real2Sessions, sessionFileName);
+		const real2Artifacts = path.join(real2Sessions, sessionStem);
+		const real2ArtifactFile = path.join(real2Artifacts, "artifact.txt");
+		const linkFile = path.join(linkSessions, sessionFileName);
+		await fs.symlink(real1, linkDir, linkType);
+
+		const manager = await SessionManager.open(linkFile, linkSessions, undefined, {
+			suppressBreadcrumb: true,
+			writerLease: true,
+		});
+		let holder2: SessionLeaseHandle | undefined;
+		try {
+			expect(await manager.consumeDraft()).toBe("unsent draft text");
+
+			await fs.copyFile(real1File, real2File);
+			await fs.mkdir(real2Artifacts, { recursive: true });
+			for (const entry of await fs.readdir(real1Artifacts, { withFileTypes: true })) {
+				if (entry.isFile()) {
+					await fs.copyFile(path.join(real1Artifacts, entry.name), path.join(real2Artifacts, entry.name));
+				}
+			}
+			await fs.writeFile(real2ArtifactFile, "held-draft-artifact", "utf8");
+			await removeDirLink(linkDir);
+			await fs.symlink(real2, linkDir, linkType);
+
+			holder2 = await acquireSessionLease(real2File);
+			const real2BytesBefore = await fs.readFile(real2File);
+			const real2ArtifactBefore = await fs.readFile(real2ArtifactFile, "utf8");
+
+			await manager.close();
+
+			const real2BytesAfter = await fs.readFile(real2File);
+			expect(real2BytesAfter.equals(real2BytesBefore)).toBe(true);
+			expect(await fs.readFile(real2ArtifactFile, "utf8")).toBe(real2ArtifactBefore);
+			await expect(acquireSessionLease(real2File)).rejects.toThrow(SessionLeaseError);
+			expect(manager.hasWriterLease()).toBe(false);
+			const probeReal1 = await acquireSessionLease(real1File);
+			await probeReal1.release();
+		} finally {
+			await manager.close().catch(() => undefined);
+			if (holder2) await holder2.release();
+			await removeDirLink(linkDir).catch(() => undefined);
+		}
+	}, 15_000);
 });

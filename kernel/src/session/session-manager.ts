@@ -4713,6 +4713,7 @@ export class SessionManager {
 				oldSessionFile = this.#sessionFile;
 				newSessionFile = path.join(nextSessionDir, path.basename(oldSessionFile));
 				if (this.#usesFileSessionLease() && this.#writerLeaseEnabled) {
+					this.#invalidateLeaseKeyCache();
 					sourceLease = await this.#acquireLeaseForFile(oldSessionFile);
 					if (this.#isClosingOrClosed()) throw new Error("Cannot mutate a closed SessionManager");
 					if (oldSessionFile !== newSessionFile) {
@@ -5184,6 +5185,7 @@ export class SessionManager {
 		// about the turns that window appended to it. Dropping the session then
 		// deletes a real conversation, from a process that never held it and cannot
 		// report the loss.
+		this.#invalidateLeaseKeyCache();
 		try {
 			await this.#withMutationLease(sessionFile, async () => {
 				if (!(await this.#canDropDraftJournal(sessionFile))) {
