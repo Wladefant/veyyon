@@ -30,6 +30,10 @@ save before anyone builds it.
   corpus predicts.
 - `channel-split`: which channel an agent emits its line structure into: tool-call arguments or
   plain messages.
+- `provider-bound-tool-context`: captures exact serialized provider-bound request payloads across
+  task flat/batch mode, agent roster changes, edit modes, and MCP states, reporting characters,
+  UTF-8 bytes, and named tokenizer tokens per tool with separate system, description, schema,
+  model-list, and returned-data totals.
 
 ## Tools
 
