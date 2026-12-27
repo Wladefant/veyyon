@@ -30,6 +30,7 @@ import { SESSION_EXIT_CUSTOM_TYPE } from "./exit-diagnostics";
 import type { OperatorNotices } from "./operator-notices";
 import {
 	ColdEntryPayloads,
+	coldFieldsOf,
 	LEADING_ENTRY_ID,
 	MIN_COLD_LINE_BYTES,
 	RECORD_ONLY_ENTRY_TYPES,
@@ -6174,6 +6175,9 @@ export class SessionManager {
 		let changed = false;
 		for (const entry of this.#entries) {
 			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+			if (entry.message.provider !== "github-copilot") continue;
+			// Cold entries stay on disk; `restoreColdLine` applies the same sanitization on read-back.
+			if (coldFieldsOf(entry.message)?.includes("providerPayload")) continue;
 
 			const sanitized = sanitizeRehydratedOpenAIResponsesAssistantMessage(entry.message);
 			if (sanitized === entry.message) continue;

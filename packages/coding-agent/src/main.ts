@@ -124,6 +124,7 @@ type RunAcpMode = (
 	createSession: AcpSessionFactory,
 	initialSession?: AgentSession,
 	runtimeMCPConfig?: RuntimeMCPConfig,
+	sessionDir?: string,
 ) => Promise<never>;
 type RunPrintMode = (session: AgentSession, options: PrintModeOptions) => Promise<void>;
 type RunRpcMode = (attached: AttachableSession, options: RpcModeOptions) => Promise<never>;
@@ -2117,7 +2118,7 @@ async function runAcpLaunch(
 	// Branch-only protocol runner: keep ACP server code out of normal interactive startup.
 	const runAcpMode = launch.deps.runAcpMode ?? (await import("./modes/acp/acp-mode")).runAcpMode;
 	stopStartupWatchdog();
-	await runAcpMode(createAcpSession, undefined, sessionOptions.runtimeMCPConfig);
+	await runAcpMode(createAcpSession, undefined, sessionOptions.runtimeMCPConfig, launch.parsedArgs.sessionDir);
 }
 
 /** The extensions loaded ahead of the session, and the launch flags re-read against the flags they register. */

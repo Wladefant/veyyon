@@ -239,6 +239,11 @@ export interface SessionStorageWriter {
  * A read handle on the object a session path named when it was opened. Reads keep answering from
  * that object after the path is republished over, renamed or unlinked, so byte offsets recorded
  * against it stay valid for as long as the handle is open.
+ *
+ * Implementations may buffer sequential small reads in a read-ahead window assuming bytes already
+ * written to a pinned object stay immutable (normal session writes append at EOF or publish a new
+ * inode via atomic rename). Call {@link invalidate} to discard buffered bytes after an in-place
+ * rewrite on the same object; {@link scanLines} invalidates automatically before scanning.
  */
 export interface PinnedSessionReader {
 	/** {@link SessionStorageStat.identity} of the object the handle reads. */
@@ -253,6 +258,11 @@ export interface PinnedSessionReader {
 	 * holds one chunk and the heads, never the object.
 	 */
 	scanLines(from: number, headBytes: number, visit: (head: string, offset: number, length: number) => void): number;
+	/**
+	 * Discard any buffered read-ahead window so subsequent reads fetch directly from the pinned
+	 * object. Returns `true` when the immediately preceding {@link read} was served from the buffer.
+	 */
+	invalidate?(): boolean;
 	/** Release the handle. Later reads throw. */
 	close(): void;
 }
@@ -620,44 +630,112 @@ const pinnedReaderRegistry = new FinalizationRegistry<number>(fd => {
 	}
 });
 
+/** Positional synchronous read primitive used by {@link FilePinnedSessionReader}. */
+export type PinnedReadSync = (fd: number, buffer: Buffer, offset: number, length: number, position: number) => number;
+
 /** Bytes a {@link FilePinnedSessionReader.scanLines} pass reads at a time. */
 const SCAN_CHUNK_BYTES = 1 << 20;
+/** Read-ahead window for sequential small cold-entry reads (e.g. full-history replay). */
+const PINNED_READ_WINDOW_BYTES = 64 << 10;
 
-class FilePinnedSessionReader implements PinnedSessionReader {
+/**
+ * POSIX pinned descriptor reader with a bounded 64 KiB read-ahead window for sequential small
+ * reads. Avoiding a per-hit `fstatSync` preserves full syscall coalescing during replay; callers
+ * that detect an in-place rewrite on the same inode invalidate the window via {@link invalidate}
+ * (and {@link scanLines} invalidates automatically before scanning).
+ */
+export class FilePinnedSessionReader implements PinnedSessionReader {
 	readonly identity: string;
+	readonly #readSync: PinnedReadSync;
 	#fd: number | undefined;
+	#window: Buffer | undefined;
+	#windowStart = 0;
+	#windowFilled = 0;
+	#lastReadFromWindow = false;
 
-	constructor(fd: number, identity: string) {
+	constructor(fd: number, identity: string, readSync: PinnedReadSync = fs.readSync) {
 		this.#fd = fd;
 		this.identity = identity;
+		this.#readSync = readSync;
 		pinnedReaderRegistry.register(this, fd, this);
+	}
+
+	invalidate(): boolean {
+		const hadCachedRead = this.#lastReadFromWindow;
+		this.#windowStart = 0;
+		this.#windowFilled = 0;
+		this.#lastReadFromWindow = false;
+		return hadCachedRead;
 	}
 
 	read(offset: number, length: number): string {
 		const fd = this.#fd;
 		if (fd === undefined) throw new Error("Pinned session reader is closed");
-		const buffer = Buffer.allocUnsafe(length);
-		let filled = 0;
-		while (filled < length) {
-			const read = fs.readSync(fd, buffer, filled, length - filled, offset + filled);
-			if (read === 0) {
-				throw new Error(
-					`Short read from session object ${this.identity}: ${filled} of ${length} bytes at ${offset}`,
-				);
+		if (offset < 0 || length < 0) {
+			throw new RangeError(
+				`Invalid read range for session object ${this.identity}: offset=${offset}, length=${length}`,
+			);
+		}
+		if (length === 0) {
+			this.#lastReadFromWindow = false;
+			return "";
+		}
+		if (length > PINNED_READ_WINDOW_BYTES) {
+			this.#lastReadFromWindow = false;
+			const buffer = Buffer.allocUnsafe(length);
+			let filled = 0;
+			while (filled < length) {
+				const read = this.#readSync(fd, buffer, filled, length - filled, offset + filled);
+				if (read === 0) {
+					throw new Error(
+						`Short read from session object ${this.identity}: ${filled} of ${length} bytes at ${offset}`,
+					);
+				}
+				filled += read;
 			}
+			return buffer.toString("utf-8");
+		}
+		if (
+			this.#window !== undefined &&
+			offset >= this.#windowStart &&
+			offset + length <= this.#windowStart + this.#windowFilled
+		) {
+			this.#lastReadFromWindow = true;
+			const start = offset - this.#windowStart;
+			return this.#window.toString("utf-8", start, start + length);
+		}
+		// Reset window bounds before writing into the buffer so a mid-fill read error
+		// (e.g. EIO) never leaves stale or partially overwritten bytes advertised.
+		this.#windowStart = 0;
+		this.#windowFilled = 0;
+		this.#lastReadFromWindow = false;
+		if (this.#window === undefined) {
+			this.#window = Buffer.allocUnsafe(PINNED_READ_WINDOW_BYTES);
+		}
+		const window = this.#window;
+		let filled = 0;
+		while (filled < window.length) {
+			const read = this.#readSync(fd, window, filled, window.length - filled, offset + filled);
+			if (read === 0) break;
 			filled += read;
 		}
-		return buffer.toString("utf-8");
+		if (filled < length) {
+			throw new Error(`Short read from session object ${this.identity}: ${filled} of ${length} bytes at ${offset}`);
+		}
+		this.#windowStart = offset;
+		this.#windowFilled = filled;
+		return window.toString("utf-8", 0, length);
 	}
 
 	scanLines(from: number, headBytes: number, visit: (head: string, offset: number, length: number) => void): number {
 		const fd = this.#fd;
 		if (fd === undefined) throw new Error("Pinned session reader is closed");
+		this.invalidate();
 		const chunk = Buffer.allocUnsafe(SCAN_CHUNK_BYTES);
 		let lineStart = from;
 		let position = from;
 		for (;;) {
-			const read = fs.readSync(fd, chunk, 0, chunk.length, position);
+			const read = this.#readSync(fd, chunk, 0, chunk.length, position);
 			if (read === 0) return lineStart;
 			const view = chunk.subarray(0, read);
 			for (let newline = view.indexOf(10); newline !== -1; newline = view.indexOf(10, newline + 1)) {
@@ -682,6 +760,10 @@ class FilePinnedSessionReader implements PinnedSessionReader {
 		const fd = this.#fd;
 		if (fd === undefined) return;
 		this.#fd = undefined;
+		this.#window = undefined;
+		this.#windowStart = 0;
+		this.#windowFilled = 0;
+		this.#lastReadFromWindow = false;
 		pinnedReaderRegistry.unregister(this);
 		fs.close(fd, err => {
 			if (err) logger.debug("pinned session reader did not close", { identity: this.identity, error: err.message });

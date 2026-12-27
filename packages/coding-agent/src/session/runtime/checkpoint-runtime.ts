@@ -161,31 +161,28 @@ export class CheckpointRuntime {
 	 */
 	rehydrate(branch: Iterable<SessionEntry>): void {
 		this.clear();
-		let completed: CompletedRewindState | undefined;
-		let pending: CheckpointState | undefined;
+		const entries = Array.isArray(branch) ? branch : Array.from(branch);
 		let messageCount = 0;
-		for (const entry of branch) {
+		for (const entry of entries) {
 			if (entry.type === "message") messageCount++;
+		}
+		for (let index = entries.length - 1; index >= 0; index--) {
+			const entry = entries[index]!;
 			if (isSuccessfulCheckpointEntry(entry)) {
-				completed = undefined;
-				pending = {
+				this.#state = {
 					checkpointEntryId: entry.id,
 					startedAt: checkpointStartedAtFromEntry(entry) ?? entry.timestamp,
 					checkpointMessageCount: messageCount,
 				};
-				continue;
+				return;
 			}
-			const completedFromEntry = completedRewindFromEntry(entry);
-			if (completedFromEntry) {
-				completed = completedFromEntry;
-				pending = undefined;
+			const completed = completedRewindFromEntry(entry);
+			if (completed) {
+				this.#lastCompleted = completed;
+				return;
 			}
+			if (entry.type === "message") messageCount--;
 		}
-		if (pending) {
-			this.#state = pending;
-			return;
-		}
-		this.#lastCompleted = completed;
 	}
 
 	snapshot(): CheckpointSnapshot {

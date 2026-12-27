@@ -3,6 +3,7 @@ import type { AssistantMessage } from "@veyyon/ai";
 import { emptyUsage } from "@veyyon/catalog/models";
 import { collapseWhitespace, formatCount, truncate } from "@veyyon/utils";
 import { isRecord } from "@veyyon/utils/type-guards";
+import { coldToolCallCount, readColdEntry, readColdMessage } from "./session-cold-payloads";
 import { compactedHistoryEnd } from "./session-context";
 import type { SessionEntry } from "./session-entries";
 
@@ -124,10 +125,14 @@ function readPendingToolCalls(value: unknown): PendingToolCallDiagnostic[] | und
 }
 
 export function readSessionExit(entry: SessionEntry): SessionExitData | undefined {
-	if (entry.type !== "custom" || entry.customType !== SESSION_EXIT_CUSTOM_TYPE || !isRecord(entry.data)) {
+	if (entry.type !== "custom" || entry.customType !== SESSION_EXIT_CUSTOM_TYPE) {
 		return undefined;
 	}
-	const { reason, kind, recordedAt } = entry.data;
+	const resolved = readColdEntry(entry) ?? entry;
+	if (resolved.type !== "custom" || !isRecord(resolved.data)) {
+		return undefined;
+	}
+	const { reason, kind, recordedAt } = resolved.data;
 	if (
 		typeof reason !== "string" ||
 		(kind !== "normal" && kind !== "signal" && kind !== "fatal" && kind !== "process_exit") ||
@@ -139,7 +144,7 @@ export function readSessionExit(entry: SessionEntry): SessionExitData | undefine
 		reason,
 		kind,
 		recordedAt,
-		pendingToolCalls: readPendingToolCalls(entry.data.pendingToolCalls),
+		pendingToolCalls: readPendingToolCalls(resolved.data.pendingToolCalls),
 	};
 }
 
@@ -172,7 +177,12 @@ export function createInterruptedTurnAbortMessage(
 		break;
 	}
 	if (!tail || tailIndex > exitIndex) return undefined;
-	if (tail.role === "assistant" && !tail.content.some(isToolCallContent)) return undefined;
+	if (tail.role === "assistant") {
+		const coldToolCalls = coldToolCallCount(entries[tailIndex]!);
+		const hasToolCalls =
+			coldToolCalls !== undefined ? coldToolCalls > 0 : readColdMessage(tail).content.some(isToolCallContent);
+		if (!hasToolCalls) return undefined;
+	}
 
 	let previousAssistant: AssistantMessage | undefined;
 	for (let index = tailIndex; index >= 0; index--) {

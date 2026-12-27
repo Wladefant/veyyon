@@ -556,4 +556,44 @@ describe("ACP lazy startup", () => {
 			authStorage.close();
 		}
 	}, 15_000);
+
+	it("forwards --session-dir from CLI launch args into runAcpMode", async () => {
+		using tempDir = TempDir.createSync("@veyyon-acp-session-dir-forward-");
+		const cwd = tempDir.path();
+		const customSessionDir = path.join(cwd, "isolated-sessions");
+		const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
+		let observedSessionDir: string | undefined;
+		try {
+			const settings = Settings.isolated({});
+			const { runRootCommand } = await import("@veyyon/coding-agent/main");
+			const stopped = runRootCommand(
+				{
+					mode: "acp",
+					messages: [],
+					fileArgs: [],
+					unknownFlags: new Map(),
+					unrecognizedFlags: [],
+					noSkills: true,
+					noRules: true,
+					noTools: true,
+					noLsp: true,
+					noExtensions: true,
+					sessionDir: customSessionDir,
+				},
+				[],
+				{
+					discoverAuthStorage: async () => authStorage,
+					settings,
+					runAcpMode: async (...args: unknown[]) => {
+						observedSessionDir = typeof args[3] === "string" ? args[3] : undefined;
+						throw new Error("stop test session-dir forward");
+					},
+				},
+			);
+			await expect(stopped).rejects.toThrow("stop test session-dir forward");
+			expect(observedSessionDir).toBe(customSessionDir);
+		} finally {
+			authStorage.close();
+		}
+	});
 });

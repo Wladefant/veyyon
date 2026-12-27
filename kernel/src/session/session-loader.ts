@@ -21,6 +21,7 @@ import {
 	resolveTextBlobRef,
 	resolveTextBlobRefSync,
 } from "./blob-store";
+import { sanitizeRehydratedOpenAIResponsesAssistantMessage } from "./custom-message-payload";
 import type { OperatorNotices } from "./operator-notices";
 import { COLD_FIELD_RULES, coldFieldsOf } from "./session-cold-payloads";
 import { buildSessionContext, RESIDENT_SETTINGS_ENTRY_TYPES } from "./session-context";
@@ -1413,6 +1414,9 @@ export function restoreColdLine(line: string, blobs: BlobStore): SessionEntry {
 	const end = line.indexOf("\n");
 	const entry = JSON.parse(end === -1 ? line : line.slice(0, end)) as SessionEntry;
 	restoreEntryPayloadsSync(entry, blobs);
+	if (entry.type === "message" && entry.message.role === "assistant") {
+		entry.message = sanitizeRehydratedOpenAIResponsesAssistantMessage(entry.message);
+	}
 	return entry;
 }
 
