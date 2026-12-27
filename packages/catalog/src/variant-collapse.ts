@@ -340,12 +340,6 @@ function geminiProFamily(mode: "budget" | "google-level"): EffortVariantFamily {
  * only by unrelated aggregators, so the logical id introduced here never
  * collides with a CCA member.
  *
- * Gemini 4 Argon is served the same way: `gemini-4-argon-{low,medium,high}`
- * ("Gemini 4 Argon (Low/Medium/High)", 1,048,576-token context, 65,536 output
- * tokens), listed only to a client that reports `antigravity/hub` 3.0.0 or later.
- * Google rejects MINIMAL for Argon and the Antigravity client offers low, medium
- * and high, so its ladder has no minimal tier.
- *
  * Claude Opus 5.5 and Claude Sonnet 5.5 are served the same way on Antigravity:
  * `claude-{opus,sonnet}-5-5-{low,medium,high}`, with no bare id. Each collapses to
  * one row whose effort picks the tier. They carry no `off` route: thinking off
@@ -465,6 +459,10 @@ function gemini4LevelFamily(
 /** CCA families shared verbatim by both providers (transport-agnostic, or one transport both endpoints speak). */
 const SHARED_CCA_FAMILIES: readonly EffortVariantFamily[] = [
 	{
+		// Antigravity serves Gemini 4 Argon as `gemini-4-argon-{low,medium,high}`
+		// ("Gemini 4 Argon (Low/Medium/High)", 1,048,576-token context, 65,536 output
+		// tokens). Google rejects `thinkingBudget` and `MINIMAL` for Argon, so each
+		// tier routes on the `google-level` transport with `medium` as the default.
 		id: "gemini-4-argon",
 		name: "Gemini 4 Argon",
 		members: ["gemini-4-argon-low", "gemini-4-argon-medium", "gemini-4-argon-high"],
@@ -486,7 +484,11 @@ const SHARED_CCA_FAMILIES: readonly EffortVariantFamily[] = [
 	tierFamily("gemini-3.6-flash", "Gemini 3.6 Flash", GEMINI_3_FLASH_FAMILY_EFFORTS),
 	tierFamily("claude-opus-5-5", "Claude Opus 5.5", [Effort.Low, Effort.Medium, Effort.High]),
 	tierFamily("claude-sonnet-5-5", "Claude Sonnet 5.5", [Effort.Low, Effort.Medium, Effort.High]),
-	geminiLevelFamily("gemini-3.8-flash", "Gemini 3.8 Flash", "gemini-3.8-flash-tiered"),
+	geminiLevelFamily("gemini-3.8-flash", "Gemini 3.8 Flash", "gemini-3.8-flash-tiered", [
+		"gemini-3.8-flash-low",
+		"gemini-3.8-flash-medium",
+		"gemini-3.8-flash-high",
+	]),
 	geminiLevelFamily("gemini-3.7-flash", "Gemini 3.7 Flash", "gemini-3.7-flash-tiered"),
 	geminiLevelFamily("gemini-3.6-flash-tiered", "Gemini 3.6 Flash Tiered", "gemini-3.6-flash-tiered"),
 	{
