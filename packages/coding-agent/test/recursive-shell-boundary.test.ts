@@ -295,6 +295,43 @@ describe("recursive delete indirection", () => {
 		"./cat <<'EOF'\nrm -rf ./tree\nEOF",
 		"/tmp/cat <<'EOF'\nrm -rf ./tree\nEOF",
 		"echo $$'\\'; hash -p /bin/bash cat; cat <<'EOF'\nrm -rf ./tree\nEOF\n#'",
+		"\\hash -p /bin/bash cat; cat <<'EOF'\nrm -rf ./tree\nEOF",
+		"'hash' -p /bin/bash cat; cat <<'EOF'\nrm -rf ./tree\nEOF",
+		"\"hash\" -p /bin/bash cat; cat <<'EOF'\nrm -rf ./tree\nEOF",
+		"h''ash -p /bin/bash cat; cat <<'EOF'\nrm -rf ./tree\nEOF",
+		"ha\\sh -p /bin/bash cat; cat <<'EOF'\nrm -rf ./tree\nEOF",
+		"$'hash' -p /bin/bash cat; cat <<'EOF'\nrm -rf ./tree\nEOF",
+		"command -p hash -p /bin/bash cat; cat <<'EOF'\nrm -rf ./tree\nEOF",
+		"builtin -- hash -p /bin/bash cat; cat <<'EOF'\nrm -rf ./tree\nEOF",
+		"BASH_CMDS[cat]=/bin/bash; cat <<'EOF'\nrm -rf ./tree\nEOF",
+		"printf -v 'BASH_CMDS[cat]' /bin/bash; cat <<'EOF'\nrm -rf ./tree\nEOF",
+		"PATH=/tmp cat <<'EOF'\nrm -rf ./tree\nEOF",
+		"PATH=/tmp; cat <<'EOF'\nrm -rf ./tree\nEOF",
+		"X='1' hash -p /bin/bash cat; cat <<'EOF'\nrm -rf ./tree\nEOF",
+		"\\enable -f /tmp/evil.so cat; cat <<'EOF'\nrm -rf ./tree\nEOF",
+		"'alias' cat=bash; cat <<'EOF'\nrm -rf ./tree\nEOF",
+		"\\trap 'rm -rf ./tree' EXIT; cat <<'EOF'\nrm -rf ./tree\nEOF",
+		"\\source /tmp/evil.sh; cat <<'EOF'\nrm -rf ./tree\nEOF",
+		"'.' /tmp/evil.sh; cat <<'EOF'\nrm -rf ./tree\nEOF",
+		"'cat' <<'EOF'\nrm -rf ./tree\nEOF",
+		"\\cat <<'EOF'\nrm -rf ./tree\nEOF",
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion under test
+		"cat -s ${BASH_CMDS[cat]:=/bin/bash} <<'EOF'\nrm -rf ./tree\nEOF",
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion under test
+		"cat -s \"${BASH_CMDS[cat]:=/bin/bash}\" <<'EOF'\nrm -rf ./tree\nEOF",
+		"hash -p /bin/bash cat; echo \"$(cat <<'EOF'\nrm -rf ./tree\nEOF\n)\"",
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion under test
+		"echo \"${BASH_CMDS[cat]:=/bin/bash}$(cat <<'EOF'\nrm -rf ./tree\nEOF\n)\"",
+		"echo \"$(cat <<'EOF'\nrm -rf ./tree\nEOF\n)\" | bash",
+		"\\hash -p /bin/bash cat; eval \"cat <<'EOF'\nrm -rf ./tree\nEOF\"",
+		"PATH=/tmp bash -c \"cat <<'EOF'\nrm -rf ./tree\nEOF\"",
+		"echo $\\\n'\\''; rm -rf ./tree #'",
+		"echo $\\\n\\\n'\\''; rm -rf ./tree #'",
+		"echo $\\\n$'\\'; rm -rf ./tree #'",
+		'echo "$\\\n(rm -rf ./tree)"',
+		"r\\\nm -rf ./tree",
+		"rm --r\\\necursive ./tree",
+		"cat <<EOF\n$\\\n(rm -rf ./tree)\nEOF",
 	])("refuses %s before shell dispatch", command => {
 		expect(findRecursiveShellDeleteDenial(command, {})).toBeDefined();
 	});
@@ -351,6 +388,7 @@ describe("recursive delete indirection", () => {
 		'echo "$(echo hi # )\necho rm -rf ./tree)"',
 		"find ./tree -exec env echo rm -f {} +",
 		"echo \"$(echo ')'; echo rm -rf ./tree)\"",
+		"echo $\\\n'\\'; rm -rf ./tree #'",
 	])("permits ordinary cleanup or inert arguments in %s", command => {
 		expect(findRecursiveShellDeleteDenial(command, {})).toBeUndefined();
 	});
@@ -425,4 +463,17 @@ describe("double-dollar parameter parity across guards", () => {
 			expect(findRecursiveShellDeleteDenial(command, {})).toBeDefined();
 		},
 	);
+
+	it("flags critical risk and broad process stop after line-continued ANSI-C quote", () => {
+		const risk = findCriticalBashRisk("echo $\\\n'\\''; rm -rf / #'", "/home/tester", [], {});
+		expect(risk).toBeDefined();
+		expect(risk?.severity).toBe("destroys");
+		expect(findBroadProcessStopDenial("echo $\\\n'\\''; pkill node #'", {}, "/home/tester")).toBeDefined();
+	});
+
+	it("flags critical risk when a preceding command mutates state before a quoted heredoc", () => {
+		const risk = findCriticalBashRisk("\\hash -p /bin/bash cat; cat <<'EOF'\nrm -rf /\nEOF", "/home/tester", [], {});
+		expect(risk).toBeDefined();
+		expect(risk?.severity).toBe("destroys");
+	});
 });

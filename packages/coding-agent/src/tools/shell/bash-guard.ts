@@ -505,6 +505,8 @@ export interface CommandSpan {
 
 interface CommandSpanState {
 	unclosed?: boolean;
+	allowHeredocSkip?: boolean;
+	substitutionAllowHeredocSkip?: boolean[];
 }
 
 interface PendingHeredoc {
@@ -674,19 +676,45 @@ function decodeAnsiCQuote(line: string, start: number): { value: string; end: nu
 	return undefined;
 }
 
+function skipPosixLineContinuations(line: string, pos: number): number {
+	let cursor = pos;
+	while (line[cursor] === "\\" && line[cursor + 1] === "\n") {
+		cursor += 2;
+	}
+	return cursor;
+}
+
+function plainBraceExpansionEnd(line: string, openBrace: number): number {
+	let pos = skipPosixLineContinuations(line, openBrace + 1);
+	const first = line[pos];
+	if (first === undefined || !/[A-Za-z_]/.test(first)) return -1;
+	pos = skipPosixLineContinuations(line, pos + 1);
+	while (pos < line.length) {
+		const ch = line[pos]!;
+		if (ch === "}") return pos;
+		if (!/[A-Za-z0-9_]/.test(ch)) return -1;
+		pos = skipPosixLineContinuations(line, pos + 1);
+	}
+	return -1;
+}
+
 function parseHeredocOpener(
 	line: string,
 	start: number,
 ): { delimiter: string; quoted: boolean; plainQuoted: boolean; stripTabs: boolean; end: number } | undefined {
-	let pos = start + 2;
+	const secondLt = skipPosixLineContinuations(line, start + 1);
+	if (line[secondLt] !== "<") return undefined;
+	let pos = skipPosixLineContinuations(line, secondLt + 1);
 	const stripTabs = line[pos] === "-";
-	if (stripTabs) pos += 1;
-	while (pos < line.length && (line[pos] === " " || line[pos] === "\t")) pos += 1;
+	if (stripTabs) pos = skipPosixLineContinuations(line, pos + 1);
+	while (pos < line.length && (line[pos] === " " || line[pos] === "\t")) {
+		pos = skipPosixLineContinuations(line, pos + 1);
+	}
 	const tokenStart = pos;
 	let delimiter = "";
 	let quoted = false;
 	let hasToken = false;
-	let sawBackslash = false;
+	let sawBackslash = secondLt !== start + 1;
 	let sawSpecialQuote = false;
 	let sawUnquoted = false;
 	let quoteCount = 0;
@@ -718,31 +746,36 @@ function parseHeredocOpener(
 			pos += 1;
 			continue;
 		}
-		if (ch === "$" && line[pos + 1] === "$") {
-			hasToken = true;
-			sawUnquoted = true;
-			delimiter += "$$";
-			pos += 2;
-			continue;
-		}
-		if (ch === "$" && line[pos + 1] === "'") {
-			const decoded = decodeAnsiCQuote(line, pos + 2);
-			if (!decoded) return undefined;
-			quoted = true;
-			hasToken = true;
-			sawSpecialQuote = true;
-			delimiter += decoded.value;
-			pos = decoded.end;
-			continue;
-		}
-		if (ch === "$" && line[pos + 1] === '"') {
-			quoted = true;
-			hasToken = true;
-			sawSpecialQuote = true;
-			q = '"';
-			quoteCount += 1;
-			pos += 2;
-			continue;
+		if (ch === "$") {
+			const afterDollar = skipPosixLineContinuations(line, pos + 1);
+			if (afterDollar !== pos + 1) sawBackslash = true;
+			const next = line[afterDollar];
+			if (next === "$") {
+				hasToken = true;
+				sawUnquoted = true;
+				delimiter += "$$";
+				pos = afterDollar + 1;
+				continue;
+			}
+			if (next === "'") {
+				const decoded = decodeAnsiCQuote(line, afterDollar + 1);
+				if (!decoded) return undefined;
+				quoted = true;
+				hasToken = true;
+				sawSpecialQuote = true;
+				delimiter += decoded.value;
+				pos = decoded.end;
+				continue;
+			}
+			if (next === '"') {
+				quoted = true;
+				hasToken = true;
+				sawSpecialQuote = true;
+				q = '"';
+				quoteCount += 1;
+				pos = afterDollar + 1;
+				continue;
+			}
 		}
 		if (ch === "\\" && pos + 1 < line.length) {
 			quoted = true;
@@ -807,40 +840,48 @@ function consumeHeredocsStrict(
 	return { end: pos, terminated: true };
 }
 
-function isPureHeredocDataSink(spanText: string): boolean {
-	const words = splitCommandWords(spanText, "posix");
-	let index = 0;
-	while (index < words.length) {
-		const word = words[index]!;
-		if (!word.quotedStart) {
-			const redirect = POSIX_REDIRECT_WORD.exec(word.text);
-			if (redirect) {
-				index += redirect[1] ? 1 : 2;
-				continue;
-			}
+function leadingCommandStart(line: string, ignoreComments: boolean): number {
+	let pos = 0;
+	while (pos < line.length) {
+		const ch = line[pos]!;
+		if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+			pos += 1;
+			continue;
+		}
+		if (ignoreComments && ch === "#") {
+			const nl = line.indexOf("\n", pos);
+			if (nl === -1) return line.length;
+			pos = nl + 1;
+			continue;
 		}
 		break;
 	}
-	const commandWord = words[index];
-	if (!commandWord || commandWord.unquotedExpansion) return false;
-	if (/[/\\$`~=]/.test(commandWord.text)) return false;
-	if (HEREDOC_DATA_SINKS.has(commandWord.text)) return true;
-	if (commandWord.text !== "gh") return false;
-	let subIndex = index + 1;
-	while (subIndex < words.length) {
-		const word = words[subIndex]!;
-		if (!word.quotedStart) {
-			const redirect = POSIX_REDIRECT_WORD.exec(word.text);
-			if (redirect) {
-				subIndex += redirect[1] ? 1 : 2;
-				continue;
-			}
-		}
-		break;
-	}
-	const subcommand = words[subIndex];
-	if (!subcommand || subcommand.unquotedExpansion) return false;
-	return GH_HEREDOC_SUBCOMMANDS.has(subcommand.text);
+	return pos;
+}
+
+function isLeadingPureHeredocDataSink(
+	line: string,
+	ownerSpan: CommandSpan,
+	spanIndex: number,
+	ignoreComments: boolean,
+): boolean {
+	if (spanIndex !== 0) return false;
+	const cmdStart = leadingCommandStart(line, ignoreComments);
+	if (cmdStart < ownerSpan.start || cmdStart >= ownerSpan.end) return false;
+	const rawSpan = line.slice(cmdStart, ownerSpan.end);
+	const firstMatch = /^([A-Za-z0-9]+)(?=$|[ \t\r\n<>])/.exec(rawSpan);
+	if (!firstMatch) return false;
+	const commandName = firstMatch[1]!;
+	if (HEREDOC_DATA_SINKS.has(commandName)) return true;
+	if (commandName !== "gh") return false;
+	const subMatch = /^[ \t]+([a-z]+)(?=$|[ \t\r\n<>])/.exec(rawSpan.slice(commandName.length));
+	return subMatch !== null && GH_HEREDOC_SUBCOMMANDS.has(subMatch[1]!);
+}
+
+function isLeadingCleanCommandForSubstitution(line: string, spanStart: number, ignoreComments: boolean): boolean {
+	const cmdStart = leadingCommandStart(line, ignoreComments);
+	if (cmdStart < spanStart) return false;
+	return /^[A-Za-z0-9._/@+-]+(?=[ \t])/.test(line.slice(cmdStart));
 }
 
 function extractUnquotedHeredocSubstitutions(body: string, substitutions?: string[], state?: CommandSpanState): void {
@@ -853,23 +894,33 @@ function extractUnquotedHeredocSubstitutions(body: string, substitutions?: strin
 				continue;
 			}
 		}
-		if (ch === "$" && body[i + 1] === "$") {
-			i += 1;
-			continue;
-		}
-		if (ch === "$" && body[i + 1] === "(") {
-			const found = commandSubstitutionEnd(body, i + 1, "posix");
-			if (found === -1 && state) state.unclosed = true;
-			const stop = found === -1 ? body.length : found;
-			substitutions?.push(body.slice(i + 2, found === -1 ? stop : stop - 1));
-			i = stop - 1;
-			continue;
+		if (ch === "$") {
+			const afterDollar = skipPosixLineContinuations(body, i + 1);
+			const next = body[afterDollar];
+			if (next === "$") {
+				i = afterDollar;
+				continue;
+			}
+			if (next === "(") {
+				const found = commandSubstitutionEnd(body, afterDollar, "posix");
+				if (found === -1 && state) state.unclosed = true;
+				const stop = found === -1 ? body.length : found;
+				if (substitutions !== undefined) {
+					substitutions.push(body.slice(afterDollar + 1, found === -1 ? stop : stop - 1));
+					state?.substitutionAllowHeredocSkip?.push(false);
+				}
+				i = stop - 1;
+				continue;
+			}
 		}
 		if (ch === "`") {
 			const end = backtickEnd(body, i + 1);
 			if (end === -1 && state) state.unclosed = true;
 			const stop = end === -1 ? body.length : end + 1;
-			substitutions?.push(body.slice(i + 1, end === -1 ? body.length : end).replace(/\\([$\\`])/g, "$1"));
+			if (substitutions !== undefined) {
+				substitutions.push(body.slice(i + 1, end === -1 ? body.length : end).replace(/\\([$\\`])/g, "$1"));
+				state?.substitutionAllowHeredocSkip?.push(false);
+			}
 			i = stop - 1;
 		}
 	}
@@ -877,7 +928,6 @@ function extractUnquotedHeredocSubstitutions(body: string, substitutions?: strin
 
 function commandHasUnsafeHeredocContext(line: string, ignoreComments: boolean): boolean {
 	let quote: '"' | "'" | undefined;
-	let braceDepth = 0;
 	let wordStart = true;
 	let cmdPos = true;
 	let expectRedirectTarget = false;
@@ -905,7 +955,7 @@ function commandHasUnsafeHeredocContext(line: string, ignoreComments: boolean): 
 	for (let index = 0; index < line.length; index += 1) {
 		const ch = line[index]!;
 		if (isShellEscape(ch, quote, "posix") && index + 1 < line.length) {
-			if (!quote && line[index + 1] === "\n") {
+			if (line[index + 1] === "\n") {
 				index += 1;
 				continue;
 			}
@@ -917,28 +967,45 @@ function commandHasUnsafeHeredocContext(line: string, ignoreComments: boolean): 
 			index += 1;
 			continue;
 		}
-		if (!quote && ch === "$" && line[index + 1] === "$") {
-			markToken();
-			index += 1;
-			continue;
-		}
-		if (!quote && ch === "$" && line[index + 1] === "'") {
-			const found = ansiCQuoteEnd(line, index + 2);
-			if (found === -1) return true;
-			markToken();
-			index = found - 1;
-			continue;
-		}
-		if (quote !== "'" && ch === "$" && line[index + 1] === "(") {
-			const found = commandSubstitutionEnd(line, index + 1, "posix");
-			if (found === -1) return true;
-			if (!quote) markToken();
-			else {
-				wordStart = false;
-				prevUnescapedGt = false;
+		if (ch === "$") {
+			const afterDollar = skipPosixLineContinuations(line, index + 1);
+			const next = line[afterDollar];
+			if (!quote && next === "$") {
+				markToken();
+				index = afterDollar;
+				continue;
 			}
-			index = found - 1;
-			continue;
+			if (!quote && next === "'") {
+				const found = ansiCQuoteEnd(line, afterDollar + 1);
+				if (found === -1) return true;
+				markToken();
+				index = found - 1;
+				continue;
+			}
+			if (quote !== "'" && next === "(") {
+				const afterOpen = skipPosixLineContinuations(line, afterDollar + 1);
+				if (line[afterOpen] === "(") return true;
+				const found = commandSubstitutionEnd(line, afterDollar, "posix");
+				if (found === -1) return true;
+				if (!quote) markToken();
+				else {
+					wordStart = false;
+					prevUnescapedGt = false;
+				}
+				index = found - 1;
+				continue;
+			}
+			if (quote !== "'" && next === "{") {
+				const closeBrace = plainBraceExpansionEnd(line, afterDollar);
+				if (closeBrace === -1) return true;
+				if (!quote) markToken();
+				else {
+					wordStart = false;
+					prevUnescapedGt = false;
+				}
+				index = closeBrace;
+				continue;
+			}
 		}
 		if (quote !== "'" && ch === "`") {
 			const end = backtickEnd(line, index + 1);
@@ -956,26 +1023,15 @@ function commandHasUnsafeHeredocContext(line: string, ignoreComments: boolean): 
 			prevUnescapedGt = false;
 			continue;
 		}
-		if (ch === "$" && line[index + 1] === "{") {
-			braceDepth += 1;
-			markToken();
-			index += 1;
-			continue;
-		}
-		if (braceDepth > 0 && ch === "}") {
-			braceDepth -= 1;
-			markToken();
-			continue;
-		}
 		if (ch === '"' || ch === "'") {
 			quote = ch;
 			markToken();
 			continue;
 		}
-		if (braceDepth === 0 && (ch === "{" || ch === "}" || ch === "(" || ch === ")")) {
+		if (ch === "{" || ch === "}" || ch === "(" || ch === ")") {
 			return true;
 		}
-		if (ignoreComments && braceDepth === 0 && ch === "#" && wordStart) {
+		if (ignoreComments && ch === "#" && wordStart) {
 			const newline = line.indexOf("\n", index);
 			if (newline === -1) break;
 			const next = consumeNewline(newline);
@@ -989,22 +1045,28 @@ function commandHasUnsafeHeredocContext(line: string, ignoreComments: boolean): 
 			index = next;
 			continue;
 		}
-		if (
-			braceDepth === 0 &&
-			ch === "<" &&
-			line[index + 1] === "<" &&
-			line[index + 2] !== "<" &&
-			line[index - 1] !== "<"
-		) {
-			const opener = parseHeredocOpener(line, index);
-			if (opener) {
-				pendingHeredocs.push({ delimiter: opener.delimiter, stripTabs: opener.stripTabs });
-				wordStart = false;
-				expectRedirectTarget = false;
-				readingRedirectTarget = false;
-				prevUnescapedGt = false;
-				index = opener.end - 1;
-				continue;
+		if (ch === "<") {
+			const afterLt1 = skipPosixLineContinuations(line, index + 1);
+			if (line[afterLt1] === "<") {
+				const afterLt2 = skipPosixLineContinuations(line, afterLt1 + 1);
+				if (line[afterLt2] === "<") {
+					wordStart = false;
+					expectRedirectTarget = true;
+					readingRedirectTarget = false;
+					prevUnescapedGt = false;
+					index = afterLt2;
+					continue;
+				}
+				const opener = parseHeredocOpener(line, index);
+				if (opener) {
+					pendingHeredocs.push({ delimiter: opener.delimiter, stripTabs: opener.stripTabs });
+					wordStart = false;
+					expectRedirectTarget = false;
+					readingRedirectTarget = false;
+					prevUnescapedGt = false;
+					index = opener.end - 1;
+					continue;
+				}
 			}
 		}
 		if (ch === "|" && prevUnescapedGt) {
@@ -1014,9 +1076,10 @@ function commandHasUnsafeHeredocContext(line: string, ignoreComments: boolean): 
 			readingRedirectTarget = false;
 			continue;
 		}
-		if (braceDepth === 0 && ch === "|") {
-			if (line[index + 1] === "|") {
-				index += 1;
+		if (ch === "|") {
+			const afterPipe = skipPosixLineContinuations(line, index + 1);
+			if (line[afterPipe] === "|") {
+				index = afterPipe;
 				wordStart = true;
 				cmdPos = true;
 				expectRedirectTarget = false;
@@ -1026,15 +1089,26 @@ function commandHasUnsafeHeredocContext(line: string, ignoreComments: boolean): 
 			}
 			return true;
 		}
-		if (braceDepth === 0 && (ch === ";" || ch === "&")) {
-			if (ch === "&" && (line[index + 1] === ">" || line[index - 1] === ">" || line[index - 1] === "<")) {
-				prevUnescapedGt = false;
-				wordStart = false;
-				expectRedirectTarget = true;
-				readingRedirectTarget = false;
-				continue;
+		if (ch === ";" || ch === "&") {
+			if (ch === "&") {
+				const afterAmp = skipPosixLineContinuations(line, index + 1);
+				if (line[afterAmp] === ">") {
+					prevUnescapedGt = true;
+					wordStart = false;
+					expectRedirectTarget = true;
+					readingRedirectTarget = false;
+					index = afterAmp;
+					continue;
+				}
+				if (prevUnescapedGt || line[index - 1] === "<") {
+					prevUnescapedGt = false;
+					wordStart = false;
+					expectRedirectTarget = true;
+					readingRedirectTarget = false;
+					continue;
+				}
+				if (line[afterAmp] === "&") index = afterAmp;
 			}
-			if (ch === "&" && line[index + 1] === "&") index += 1;
 			wordStart = true;
 			cmdPos = true;
 			expectRedirectTarget = false;
@@ -1051,14 +1125,14 @@ function commandHasUnsafeHeredocContext(line: string, ignoreComments: boolean): 
 			prevUnescapedGt = false;
 			continue;
 		}
-		if (braceDepth === 0 && (ch === "<" || ch === ">")) {
+		if (ch === "<" || ch === ">") {
 			wordStart = false;
 			expectRedirectTarget = true;
 			readingRedirectTarget = false;
 			prevUnescapedGt = ch === ">";
 			continue;
 		}
-		if (braceDepth === 0 && wordStart) {
+		if (wordStart) {
 			let end = index;
 			while (end < line.length && !/[\s;|&(){}<>'"\\$`]/.test(line[end]!)) end += 1;
 			if (end > index) {
@@ -1102,7 +1176,7 @@ function commandHasUnsafeHeredocContext(line: string, ignoreComments: boolean): 
 		}
 		markToken();
 	}
-	return quote !== undefined || braceDepth > 0 || pendingHeredocs.length > 0;
+	return quote !== undefined || pendingHeredocs.length > 0;
 }
 
 /**
@@ -1134,6 +1208,19 @@ export function splitCommandSpans(
 		current = "";
 		start = end + 1;
 	};
+	const canSkipSubstitutionHeredoc = (): boolean => {
+		if (state?.allowHeredocSkip === false || syntax !== "posix" || spans.length !== 0) return false;
+		if (!isLeadingCleanCommandForSubstitution(line, start, ignoreComments)) return false;
+		if (unsafeHeredocContext === undefined) {
+			unsafeHeredocContext = commandHasUnsafeHeredocContext(line, ignoreComments);
+		}
+		return !unsafeHeredocContext;
+	};
+	const pushSubstitution = (subText: string): void => {
+		if (substitutions === undefined) return;
+		substitutions.push(subText);
+		state?.substitutionAllowHeredocSkip?.push(canSkipSubstitutionHeredoc());
+	};
 	const finishLine = (newlineIndex: number): number => {
 		push(newlineIndex);
 		wordStart = true;
@@ -1142,22 +1229,39 @@ export function splitCommandSpans(
 		let nextPos = newlineIndex;
 		if (pendingHeredocs.length > 0) {
 			if (unsafeHeredocContext === undefined) {
-				unsafeHeredocContext = syntax !== "posix" || commandHasUnsafeHeredocContext(line, ignoreComments);
+				unsafeHeredocContext =
+					state?.allowHeredocSkip === false ||
+					syntax !== "posix" ||
+					commandHasUnsafeHeredocContext(line, ignoreComments);
 			}
 			let bodyPos = newlineIndex + 1;
 			for (const heredoc of pendingHeredocs) {
 				const consumed = consumeHeredocBody(line, bodyPos, heredoc);
 				bodyPos = consumed.nextPos;
 				const body = line.slice(consumed.bodyStart, consumed.bodyEnd);
-				const ownerSpan = spans[heredoc.spanIndex]?.text ?? "";
-				const pureSink = !unsafeHeredocContext && ownerSpan !== "" && isPureHeredocDataSink(ownerSpan);
+				const ownerSpan = spans[heredoc.spanIndex];
+				const pureSink =
+					!unsafeHeredocContext &&
+					state?.allowHeredocSkip !== false &&
+					ownerSpan !== undefined &&
+					isLeadingPureHeredocDataSink(line, ownerSpan, heredoc.spanIndex, ignoreComments);
 				if (heredoc.quoted && heredoc.plainQuoted && pureSink) {
 					continue;
 				}
 				if (!heredoc.quoted && substitutions !== undefined) {
 					extractUnquotedHeredocSubstitutions(body, substitutions, state);
 				}
-				const nestedSpans = splitCommandSpans(body, ignoreComments, syntax, substitutions, state);
+				const nestedState: CommandSpanState = state
+					? {
+							...(state.unclosed ? { unclosed: true } : {}),
+							allowHeredocSkip: false,
+							...(state.substitutionAllowHeredocSkip
+								? { substitutionAllowHeredocSkip: state.substitutionAllowHeredocSkip }
+								: {}),
+						}
+					: { allowHeredocSkip: false };
+				const nestedSpans = splitCommandSpans(body, ignoreComments, syntax, substitutions, nestedState);
+				if (state && nestedState.unclosed) state.unclosed = true;
 				for (const nested of nestedSpans) {
 					spans.push({
 						text: nested.text,
@@ -1175,6 +1279,10 @@ export function splitCommandSpans(
 	for (let index = 0; index < line.length; index += 1) {
 		const character = line[index]!;
 		if (isShellEscape(character, quote, syntax) && index + 1 < line.length) {
+			if (syntax === "posix" && character === "\\" && line[index + 1] === "\n") {
+				index += 1;
+				continue;
+			}
 			wordStart = false;
 			prevUnescapedRedirect = false;
 			prevUnescapedGt = false;
@@ -1182,38 +1290,51 @@ export function splitCommandSpans(
 			index += 1;
 			continue;
 		}
-		if (syntax === "posix" && !quote && character === "$" && line[index + 1] === "$") {
-			wordStart = false;
-			prevUnescapedRedirect = false;
-			prevUnescapedGt = false;
-			current += "$$";
-			index += 1;
-			continue;
-		}
-		if (syntax === "posix" && !quote && character === "$" && line[index + 1] === "'") {
-			wordStart = false;
-			prevUnescapedRedirect = false;
-			prevUnescapedGt = false;
-			const found = ansiCQuoteEnd(line, index + 2);
-			const stop = found === -1 ? line.length : found;
-			current += line.slice(index, stop);
-			index = stop - 1;
-			continue;
-		}
-		// Substitutions run in the outer shell even inside double quotes, and
-		// even when the receiving command is isolated in a container.
 		const expands = !quote || (quote === '"' && substitutions !== undefined);
-		if (expands && syntax !== "cmd" && character === "$" && line[index + 1] === "(") {
-			wordStart = false;
-			prevUnescapedRedirect = false;
-			prevUnescapedGt = false;
-			const found = commandSubstitutionEnd(line, index + 1, syntax);
-			if (found === -1 && state) state.unclosed = true;
-			const stop = found === -1 ? line.length : found;
-			substitutions?.push(line.slice(index + 2, found === -1 ? stop : stop - 1));
-			current += line.slice(index, stop);
-			index = stop - 1;
-			continue;
+		if (character === "$") {
+			const afterDollar = syntax === "posix" ? skipPosixLineContinuations(line, index + 1) : index + 1;
+			const nextChar = line[afterDollar];
+			if (syntax === "posix" && !quote && nextChar === "$") {
+				wordStart = false;
+				prevUnescapedRedirect = false;
+				prevUnescapedGt = false;
+				current += "$$";
+				index = afterDollar;
+				continue;
+			}
+			if (syntax === "posix" && !quote && nextChar === "'") {
+				wordStart = false;
+				prevUnescapedRedirect = false;
+				prevUnescapedGt = false;
+				const found = ansiCQuoteEnd(line, afterDollar + 1);
+				const stop = found === -1 ? line.length : found;
+				current += `$${line.slice(afterDollar, stop)}`;
+				index = stop - 1;
+				continue;
+			}
+			// Substitutions run in the outer shell even inside double quotes, and
+			// even when the receiving command is isolated in a container.
+			if (expands && syntax !== "cmd" && nextChar === "(") {
+				wordStart = false;
+				prevUnescapedRedirect = false;
+				prevUnescapedGt = false;
+				const found = commandSubstitutionEnd(line, afterDollar, syntax);
+				if (found === -1 && state) state.unclosed = true;
+				const stop = found === -1 ? line.length : found;
+				pushSubstitution(line.slice(afterDollar + 1, found === -1 ? stop : stop - 1));
+				current += `$${line.slice(afterDollar, stop)}`;
+				index = stop - 1;
+				continue;
+			}
+			if (!quote && syntax !== "cmd" && nextChar === "{") {
+				braceDepth += 1;
+				wordStart = false;
+				prevUnescapedRedirect = false;
+				prevUnescapedGt = false;
+				current += "${";
+				index = afterDollar;
+				continue;
+			}
 		}
 		if (expands && syntax === "posix" && character === "`") {
 			wordStart = false;
@@ -1222,7 +1343,7 @@ export function splitCommandSpans(
 			const end = backtickEnd(line, index + 1);
 			if (end === -1 && state) state.unclosed = true;
 			const stop = end === -1 ? line.length : end + 1;
-			substitutions?.push(line.slice(index + 1, end === -1 ? line.length : end).replace(/\\([$\\`])/g, "$1"));
+			pushSubstitution(line.slice(index + 1, end === -1 ? line.length : end).replace(/\\([$\\`])/g, "$1"));
 			current += line.slice(index, stop);
 			index = stop - 1;
 			continue;
@@ -1232,15 +1353,6 @@ export function splitCommandSpans(
 			prevUnescapedRedirect = false;
 			prevUnescapedGt = false;
 			current += character;
-			continue;
-		}
-		if (syntax !== "cmd" && character === "$" && line[index + 1] === "{") {
-			braceDepth += 1;
-			wordStart = false;
-			prevUnescapedRedirect = false;
-			prevUnescapedGt = false;
-			current += "${";
-			index += 1;
 			continue;
 		}
 		if (braceDepth > 0 && character === "}") {
@@ -1271,44 +1383,45 @@ export function splitCommandSpans(
 			current += character;
 			continue;
 		}
-		if (
-			syntax === "posix" &&
-			braceDepth === 0 &&
-			character === "&" &&
-			line[index + 1] === ">" &&
-			line[index - 1] !== "&" &&
-			line[index - 1] !== "|"
-		) {
-			prevUnescapedRedirect = true;
-			prevUnescapedGt = true;
-			wordStart = false;
-			current += "&>";
-			index += 1;
-			continue;
-		}
-		if (
-			syntax === "posix" &&
-			braceDepth === 0 &&
-			character === "<" &&
-			line[index + 1] === "<" &&
-			line[index + 2] !== "<" &&
-			line[index - 1] !== "<"
-		) {
-			const opener = parseHeredocOpener(line, index);
-			if (opener) {
-				pendingHeredocs.push({
-					delimiter: opener.delimiter,
-					stripTabs: opener.stripTabs,
-					quoted: opener.quoted,
-					plainQuoted: opener.plainQuoted,
-					spanIndex: spans.length,
-				});
+		if (syntax === "posix" && braceDepth === 0 && character === "&") {
+			const afterAmp = skipPosixLineContinuations(line, index + 1);
+			if (line[afterAmp] === ">" && line[index - 1] !== "&" && line[index - 1] !== "|") {
+				prevUnescapedRedirect = true;
+				prevUnescapedGt = true;
 				wordStart = false;
-				prevUnescapedRedirect = false;
-				prevUnescapedGt = false;
-				current += line.slice(index, opener.end);
-				index = opener.end - 1;
+				current += "&>";
+				index = afterAmp;
 				continue;
+			}
+		}
+		if (syntax === "posix" && braceDepth === 0 && character === "<") {
+			const afterLt1 = skipPosixLineContinuations(line, index + 1);
+			if (line[afterLt1] === "<") {
+				const afterLt2 = skipPosixLineContinuations(line, afterLt1 + 1);
+				if (line[afterLt2] === "<") {
+					wordStart = false;
+					prevUnescapedRedirect = false;
+					prevUnescapedGt = false;
+					current += "<<<";
+					index = afterLt2;
+					continue;
+				}
+				const opener = parseHeredocOpener(line, index);
+				if (opener) {
+					pendingHeredocs.push({
+						delimiter: opener.delimiter,
+						stripTabs: opener.stripTabs,
+						quoted: opener.quoted,
+						plainQuoted: opener.plainQuoted,
+						spanIndex: spans.length,
+					});
+					wordStart = false;
+					prevUnescapedRedirect = false;
+					prevUnescapedGt = false;
+					current += line.slice(index, opener.end);
+					index = opener.end - 1;
+					continue;
+				}
 			}
 		}
 		if (ignoreComments && braceDepth === 0 && character === "#" && wordStart) {
@@ -1406,52 +1519,81 @@ function commandSubstitutionEnd(line: string, open: number, syntax: ShellSyntax)
 		const frame = stack.at(-1)!;
 		const ch = line[index]!;
 		if (isShellEscape(ch, frame.quote, syntax)) {
+			if (syntax === "posix" && ch === "\\" && line[index + 1] === "\n") {
+				index++;
+				continue;
+			}
 			if (!frame.quote && frame.kind !== "brace") {
-				if (syntax === "posix" && ch === "\\" && line[index + 1] === "\n") {
-					index++;
-					continue;
+				markCaseToken(frame);
+				frame.wordStart = false;
+				frame.cmdPos = false;
+				frame.prefixMod = undefined;
+			}
+			index++;
+			continue;
+		}
+		if (ch === "$") {
+			const afterDollar = syntax === "posix" ? skipPosixLineContinuations(line, index + 1) : index + 1;
+			const nextChar = line[afterDollar];
+			if (
+				syntax === "posix" &&
+				!frame.quote &&
+				(frame.kind !== "brace" || !frame.inDoubleQuote) &&
+				nextChar === "$"
+			) {
+				if (frame.kind !== "brace") {
+					markCaseToken(frame);
+					frame.wordStart = false;
+					frame.cmdPos = false;
+					frame.prefixMod = undefined;
 				}
-				markCaseToken(frame);
-				frame.wordStart = false;
-				frame.cmdPos = false;
-				frame.prefixMod = undefined;
+				index = afterDollar;
+				continue;
 			}
-			index++;
-			continue;
-		}
-		if (
-			syntax === "posix" &&
-			!frame.quote &&
-			(frame.kind !== "brace" || !frame.inDoubleQuote) &&
-			ch === "$" &&
-			line[index + 1] === "$"
-		) {
-			if (frame.kind !== "brace") {
-				markCaseToken(frame);
-				frame.wordStart = false;
-				frame.cmdPos = false;
-				frame.prefixMod = undefined;
+			if (
+				syntax === "posix" &&
+				!frame.quote &&
+				(frame.kind !== "brace" || !frame.inDoubleQuote) &&
+				nextChar === "'"
+			) {
+				const end = ansiCQuoteEnd(line, afterDollar + 1);
+				if (end < 0) return -1;
+				if (frame.kind !== "brace") {
+					markCaseToken(frame);
+					frame.wordStart = false;
+					frame.cmdPos = false;
+					frame.prefixMod = undefined;
+				}
+				index = end - 1;
+				continue;
 			}
-			index++;
-			continue;
-		}
-		if (
-			syntax === "posix" &&
-			!frame.quote &&
-			(frame.kind !== "brace" || !frame.inDoubleQuote) &&
-			ch === "$" &&
-			line[index + 1] === "'"
-		) {
-			const end = ansiCQuoteEnd(line, index + 2);
-			if (end < 0) return -1;
-			if (frame.kind !== "brace") {
-				markCaseToken(frame);
-				frame.wordStart = false;
-				frame.cmdPos = false;
-				frame.prefixMod = undefined;
+			if (frame.quote !== "'" && nextChar === "(") {
+				if (!frame.quote && frame.kind !== "brace") {
+					markCaseToken(frame);
+					frame.wordStart = false;
+					frame.cmdPos = false;
+					frame.prefixMod = undefined;
+				}
+				stack.push({ kind: "cmdsub", cmdPos: true, wordStart: true, pendingHeredocs: [] });
+				index = afterDollar;
+				continue;
 			}
-			index = end - 1;
-			continue;
+			if (syntax !== "cmd" && frame.quote !== "'" && nextChar === "{") {
+				if (!frame.quote && frame.kind !== "brace") {
+					markCaseToken(frame);
+					frame.wordStart = false;
+					frame.cmdPos = false;
+					frame.prefixMod = undefined;
+				}
+				stack.push({
+					kind: "brace",
+					inDoubleQuote: frame.quote === '"' || frame.inDoubleQuote === true,
+					cmdPos: false,
+					wordStart: false,
+				});
+				index = afterDollar;
+				continue;
+			}
 		}
 		if (frame.quote !== "'" && syntax === "posix" && ch === "`") {
 			const end = backtickEnd(line, index + 1);
@@ -1463,33 +1605,6 @@ function commandSubstitutionEnd(line: string, open: number, syntax: ShellSyntax)
 				frame.prefixMod = undefined;
 			}
 			index = end;
-			continue;
-		}
-		if (frame.quote !== "'" && ch === "$" && line[index + 1] === "(") {
-			if (!frame.quote && frame.kind !== "brace") {
-				markCaseToken(frame);
-				frame.wordStart = false;
-				frame.cmdPos = false;
-				frame.prefixMod = undefined;
-			}
-			stack.push({ kind: "cmdsub", cmdPos: true, wordStart: true, pendingHeredocs: [] });
-			index++;
-			continue;
-		}
-		if (syntax !== "cmd" && frame.quote !== "'" && ch === "$" && line[index + 1] === "{") {
-			if (!frame.quote && frame.kind !== "brace") {
-				markCaseToken(frame);
-				frame.wordStart = false;
-				frame.cmdPos = false;
-				frame.prefixMod = undefined;
-			}
-			stack.push({
-				kind: "brace",
-				inDoubleQuote: frame.quote === '"' || frame.inDoubleQuote === true,
-				cmdPos: false,
-				wordStart: false,
-			});
-			index++;
 			continue;
 		}
 		if (frame.quote) {
@@ -1512,21 +1627,26 @@ function commandSubstitutionEnd(line: string, open: number, syntax: ShellSyntax)
 			index = nextIndex;
 			continue;
 		}
-		if (
-			syntax === "posix" &&
-			ch === "<" &&
-			line[index + 1] === "<" &&
-			line[index + 2] !== "<" &&
-			line[index - 1] !== "<"
-		) {
-			const opener = parseHeredocOpener(line, index);
-			if (opener) {
-				activeSubstitutionHeredocs(stack).push({ delimiter: opener.delimiter, stripTabs: opener.stripTabs });
-				frame.wordStart = false;
-				frame.cmdPos = false;
-				frame.prefixMod = undefined;
-				index = opener.end - 1;
-				continue;
+		if (syntax === "posix" && ch === "<") {
+			const afterLt1 = skipPosixLineContinuations(line, index + 1);
+			if (line[afterLt1] === "<") {
+				const afterLt2 = skipPosixLineContinuations(line, afterLt1 + 1);
+				if (line[afterLt2] === "<") {
+					frame.wordStart = false;
+					frame.cmdPos = false;
+					frame.prefixMod = undefined;
+					index = afterLt2;
+					continue;
+				}
+				const opener = parseHeredocOpener(line, index);
+				if (opener) {
+					activeSubstitutionHeredocs(stack).push({ delimiter: opener.delimiter, stripTabs: opener.stripTabs });
+					frame.wordStart = false;
+					frame.cmdPos = false;
+					frame.prefixMod = undefined;
+					index = opener.end - 1;
+					continue;
+				}
 			}
 		}
 		if (ch === "'" || ch === '"') {
@@ -1850,6 +1970,10 @@ function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): Pars
 	for (let index = 0; index < segment.length; index += 1) {
 		const character = segment[index]!;
 		if (isShellEscape(character, quote, syntax) && index + 1 < segment.length) {
+			if (syntax === "posix" && character === "\\" && segment[index + 1] === "\n") {
+				index += 1;
+				continue;
+			}
 			if (quote && current.length === 0 && syntax !== "cmd") quotedStart = true;
 			current += segment[index + 1]!;
 			if (!hasLiveExpansion) literal = true;
@@ -1858,15 +1982,25 @@ function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): Pars
 			continue;
 		}
 		if (quote) {
-			if (quote === '"' && syntax !== "cmd" && character === "$" && segment[index + 1] === "(") {
+			if (quote === '"' && syntax !== "cmd" && character === "$") {
+				const afterDollar = syntax === "posix" ? skipPosixLineContinuations(segment, index + 1) : index + 1;
+				if (segment[afterDollar] === "(") {
+					if (current.length === 0) quotedStart = true;
+					const stop = endOfCommandSubstitution(segment, afterDollar, syntax);
+					literal = false;
+					hasLiveExpansion = true;
+					hasCommandSubstitution = true;
+					current += `$${segment.slice(afterDollar, stop)}`;
+					started = true;
+					index = stop - 1;
+					continue;
+				}
 				if (current.length === 0) quotedStart = true;
-				const stop = endOfCommandSubstitution(segment, index + 1, syntax);
 				literal = false;
 				hasLiveExpansion = true;
-				hasCommandSubstitution = true;
-				current += segment.slice(index, stop);
+				current += "$";
 				started = true;
-				index = stop - 1;
+				index = afterDollar - 1;
 				continue;
 			}
 			if (quote === '"' && syntax === "posix" && character === "`") {
@@ -1886,7 +2020,7 @@ function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): Pars
 				continue;
 			}
 			if (current.length === 0 && syntax !== "cmd") quotedStart = true;
-			if (quote === '"' && syntax !== "cmd" && (character === "$" || character === "`")) {
+			if (quote === '"' && syntax !== "cmd" && character === "`") {
 				literal = false;
 				hasLiveExpansion = true;
 			}
@@ -1894,30 +2028,54 @@ function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): Pars
 			started = true;
 			continue;
 		}
-		if (syntax === "posix" && character === "$" && segment[index + 1] === "$") {
-			current += "$$";
-			literal = false;
-			hasLiveExpansion = true;
-			started = true;
-			index += 1;
-			continue;
-		}
-		if (syntax === "posix" && character === "$" && segment[index + 1] === "'") {
-			const decoded = decodeAnsiCQuote(segment, index + 2);
-			if (decoded) {
-				if (current.length === 0 && decoded.value.length > 0) quotedStart = true;
-				current += decoded.value;
-				if (!hasLiveExpansion) literal = true;
+		if (character === "$") {
+			const afterDollar = syntax === "posix" ? skipPosixLineContinuations(segment, index + 1) : index + 1;
+			const nextChar = segment[afterDollar];
+			if (syntax === "posix" && nextChar === "$") {
+				current += "$$";
+				literal = false;
+				hasLiveExpansion = true;
 				started = true;
-				index = decoded.end - 1;
+				index = afterDollar;
 				continue;
 			}
-		}
-		if (syntax === "posix" && character === "$" && segment[index + 1] === '"') {
-			quote = '"';
-			started = true;
-			index += 1;
-			continue;
+			if (syntax === "posix" && nextChar === "'") {
+				const decoded = decodeAnsiCQuote(segment, afterDollar + 1);
+				if (decoded) {
+					if (current.length === 0 && decoded.value.length > 0) quotedStart = true;
+					current += decoded.value;
+					if (!hasLiveExpansion) literal = true;
+					started = true;
+					index = decoded.end - 1;
+					continue;
+				}
+			}
+			if (syntax === "posix" && nextChar === '"') {
+				quote = '"';
+				started = true;
+				index = afterDollar;
+				continue;
+			}
+			if (nextChar === "(") {
+				const stop = endOfCommandSubstitution(segment, afterDollar, syntax);
+				literal = false;
+				hasLiveExpansion = true;
+				hasCommandSubstitution = true;
+				if (syntax === "posix") unquotedExpansion = true;
+				current += `$${segment.slice(afterDollar, stop)}`;
+				started = true;
+				index = stop - 1;
+				continue;
+			}
+			if (syntax === "posix" && /[A-Za-z_{]/.test(nextChar ?? "")) {
+				literal = false;
+				hasLiveExpansion = true;
+				unquotedExpansion = true;
+				current += "$";
+				started = true;
+				index = afterDollar - 1;
+				continue;
+			}
 		}
 		// A command substitution is one word even when it contains spaces, so
 		// `$(cat a b)` does not arrive as two targets, neither of which looks
@@ -1934,17 +2092,6 @@ function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): Pars
 			index = stop - 1;
 			continue;
 		}
-		if (character === "$" && segment[index + 1] === "(") {
-			const stop = endOfCommandSubstitution(segment, index + 1, syntax);
-			literal = false;
-			hasLiveExpansion = true;
-			hasCommandSubstitution = true;
-			if (syntax === "posix") unquotedExpansion = true;
-			current += segment.slice(index, stop);
-			started = true;
-			index = stop - 1;
-			continue;
-		}
 		if (character === '"' || (syntax !== "cmd" && character === "'")) {
 			quote = character;
 			if (character === "'" && !hasLiveExpansion) literal = true;
@@ -1954,11 +2101,6 @@ function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): Pars
 		if (character === " " || character === "\t") {
 			push();
 			continue;
-		}
-		if (syntax === "posix" && character === "$" && /[A-Za-z_{]/.test(segment[index + 1] ?? "")) {
-			literal = false;
-			hasLiveExpansion = true;
-			unquotedExpansion = true;
 		}
 		current += character;
 		started = true;
@@ -3827,16 +3969,16 @@ function inspectScriptWord(
 		const expanded = expandCarriedScriptText(scriptWord.text, env, carried);
 		if (expanded.opaque) return OPAQUE_SHELL_DENIAL;
 		for (const val of expanded.values) {
-			const valueDenial = recursiveDeleteInText(val, env, syntax, depth + 1, findAction);
+			const valueDenial = recursiveDeleteInText(val, env, syntax, depth + 1, findAction, undefined, false, false);
 			if (valueDenial === RECURSIVE_DELETE_DENIAL) return valueDenial;
 		}
 		for (const text of expanded.texts) {
-			const denial = recursiveDeleteInText(text, env, syntax, depth + 1, findAction, innerCarried, inEval);
+			const denial = recursiveDeleteInText(text, env, syntax, depth + 1, findAction, innerCarried, inEval, false);
 			if (denial) return denial;
 		}
 		return undefined;
 	}
-	return recursiveDeleteInText(scriptWord.text, env, syntax, depth + 1, findAction, innerCarried, inEval);
+	return recursiveDeleteInText(scriptWord.text, env, syntax, depth + 1, findAction, innerCarried, inEval, false);
 }
 
 function recursiveDeleteInArgv(
@@ -3864,6 +4006,7 @@ function recursiveDeleteInArgv(
 			findAction,
 			childCarried ?? carried,
 			inEval,
+			false,
 		);
 		if (denial) return denial;
 	}
@@ -3932,6 +4075,7 @@ function recursiveDeleteInArgv(
 									findAction,
 									carried,
 									inEval,
+									false,
 								);
 								if (textDenial) return textDenial;
 							}
@@ -4069,7 +4213,16 @@ function recursiveDeleteInArgv(
 		if (name === "eval" && args.length - first === 1) {
 			const subBody = wholeCommandSubstitutionBody(args[first]!.text);
 			if (subBody !== undefined) {
-				const innerDenial = recursiveDeleteInText(subBody, env, "posix", depth + 1, findAction);
+				const innerDenial = recursiveDeleteInText(
+					subBody,
+					env,
+					"posix",
+					depth + 1,
+					findAction,
+					undefined,
+					false,
+					false,
+				);
 				if (innerDenial) return innerDenial;
 				return isSafeEvalSubstitutionProducer(subBody, env) ? undefined : OPAQUE_SHELL_DENIAL;
 			}
@@ -4121,15 +4274,26 @@ function recursiveDeleteInText(
 	findAction = false,
 	initialCarried?: ReadonlyMap<string, CarriedVarEntry>,
 	inEval = false,
+	allowHeredocSkip = true,
 ): string | undefined {
 	if (depth > MAX_INTERPRETED_SHELL_DEPTH) return OPAQUE_SHELL_DENIAL;
 	const home = syntax === "posix" ? resolveGuardHome(env) : "";
 	const substitutions: string[] = [];
-	const spanState: CommandSpanState = {};
+	const substitutionAllowHeredocSkip: boolean[] = [];
+	const spanState: CommandSpanState = { allowHeredocSkip, substitutionAllowHeredocSkip };
 	const spans = splitCommandSpans(command, syntax !== "cmd", syntax, substitutions, spanState);
 	if (spanState.unclosed) return OPAQUE_SHELL_DENIAL;
-	for (const script of substitutions) {
-		const denial = recursiveDeleteInText(script, env, syntax, depth + 1, findAction);
+	for (let i = 0; i < substitutions.length; i += 1) {
+		const denial = recursiveDeleteInText(
+			substitutions[i]!,
+			env,
+			syntax,
+			depth + 1,
+			findAction,
+			undefined,
+			false,
+			substitutionAllowHeredocSkip[i] ?? false,
+		);
 		if (denial) return denial;
 	}
 	const carried = new Map<string, CarriedVarEntry>();
