@@ -1,12 +1,11 @@
 /**
- * What a message from an MCP server is, and the one place every transport decides it.
+ * What a message from an MCP server is, and the shared classification and redacted diagnostic
+ * helpers every transport uses.
  *
  * WHY THIS EXISTS. The stdio, Streamable HTTP and legacy SSE transports each classified a
  * server's messages with their own copy of the same branches, and the copies drifted: one read a
- * batch and another did not, one treated a method with a null id as a notification and two dropped
- * it, one logged a frame it could not read and two dropped it, and only two of the three reported an
- * error the server could not attribute to a request. {@link routeIncomingMessage} is the
- * classification; a transport supplies what it does with each kind.
+ * batch and another did not, one logged a frame it could not read and two dropped or renamed it,
+ * and only two of the three reported an error the server could not attribute to a request.
  *
  * JSON-RPC 2.0 requires `"id": null` on an error found before the request's id could be read: a
  * parse error, an invalid envelope. A dispatcher that tests `message.id != null` matches such a
@@ -16,10 +15,17 @@
  * emits exactly this shape (`err(null, -32700, "Parse error")` in `@veyyon/mnemopi`). A connection
  * that cannot parse what we send is broken for every request on it, not one, so an unattributable
  * error fails ALL of them with the server's own code and message.
+ *
+ * By contrast, a method-bearing frame carrying `"id": null` violates JSON-RPC 2.0 / MCP (requests
+ * require a string or number `id`; notifications omit `id`) and is rejected with a redacted warning.
+ * Neither unreadable frames nor unattributable peer error text are written to persistent logs.
  */
-import { logger, truncate } from "@veyyon/utils";
+import { logger } from "@veyyon/utils";
 import { isRecord } from "@veyyon/utils/type-guards";
 import type { JsonRpcError, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse } from "./types";
+
+/** Static classification logged when a transport ignores an unreadable or invalid server frame. */
+export type IgnoredMessageFailureType = "syntax" | "type" | "envelope" | "handler";
 
 /** One in-flight request, as each transport's pending map holds it. */
 export interface RejectablePendingRequest {
@@ -44,13 +50,31 @@ export interface IncomingMessageRoutes {
 }
 
 /**
- * The message is a response carrying an error that names no request.
+ * The message is a valid JSON-RPC 2.0 error response that names no request (`"id": null`).
  *
- * Requires `error` rather than accepting any null-id response: a null id with a `result` is not
- * something the spec produces, and treating it as a failure would invent one.
+ * Requires `jsonrpc: "2.0"`, no `method`, no `result`, and a well-formed `error` object rather than
+ * accepting any null-id frame: a null id with a `result` or `method` is malformed, not an error
+ * report.
  */
-export function isUnattributableError(message: JsonRpcMessage): message is JsonRpcResponse {
-	return "id" in message && message.id === null && "error" in message && message.error != null;
+export function isUnattributableError(
+	message: JsonRpcMessage,
+): message is JsonRpcResponse & { id: null; error: JsonRpcError } {
+	if (
+		!("id" in message) ||
+		message.id !== null ||
+		"method" in message ||
+		"result" in message ||
+		!("error" in message) ||
+		!isRecord(message.error)
+	) {
+		return false;
+	}
+	return (
+		message.jsonrpc === "2.0" &&
+		typeof message.error.code === "number" &&
+		Number.isSafeInteger(message.error.code) &&
+		typeof message.error.message === "string"
+	);
 }
 
 /** The operator-facing text for a JSON-RPC error, in the one format every transport uses. */
@@ -80,15 +104,17 @@ export function rejectAllPending<TRequest extends RejectablePendingRequest>(
 }
 
 /**
- * Log an unattributable error and return the error a transport passes to `onError`.
+ * Log an unattributable error without peer-controlled text and return the error a transport passes
+ * to callers or `onError`.
  *
  * @param failedRequests how many in-flight requests the error failed, from {@link rejectAllPending}.
  */
 export function reportUnattributableError(server: string, error: JsonRpcError, failedRequests: number): Error {
+	// An unattributable parse/invalid-envelope error can echo private request bytes in the peer's
+	// message. Persist only a validated numeric code and the failed-request count, never peer text.
 	logger.warn("MCP server reported an error it could not attribute to a request", {
 		server,
-		code: error.code,
-		message: error.message,
+		code: typeof error.code === "number" && Number.isSafeInteger(error.code) ? error.code : null,
 		failedRequests,
 	});
 	return new Error(describeJsonRpcError(error));
@@ -97,51 +123,79 @@ export function reportUnattributableError(server: string, error: JsonRpcError, f
 /**
  * Hand each message of one frame from a server to the route for its kind.
  *
- * A batch routes each member in order. A member with a `method` is a server request when it carries
- * an id and a notification when its id is absent or null. A member with an id and no `method` is a
- * response. A frame that is none of these is reported through {@link reportIgnoredMessage} and
- * dropped, because no route can act on it.
+ * A flat batch routes each member in order; nested arrays and non-objects are ignored as `"type"`.
+ * A valid method-bearing frame is a server request when it carries a string or number `id` and a
+ * notification only when `id` is omitted; a method-bearing frame with `"id": null` or malformed
+ * envelope fields is rejected through {@link reportIgnoredMessage}.
  */
 export function routeIncomingMessage(frame: unknown, routes: IncomingMessageRoutes): void {
-	if (Array.isArray(frame)) {
-		for (const member of frame) routeIncomingMessage(member, routes);
-		return;
+	const members = Array.isArray(frame) ? frame : [frame];
+	for (const member of members) {
+		if (Array.isArray(member) || !isRecord(member)) {
+			reportIgnoredMessage(routes.server(), "type");
+			continue;
+		}
+		const message = member as unknown as JsonRpcMessage;
+		if ("method" in member) {
+			const params = member.params;
+			if (
+				member.jsonrpc !== "2.0" ||
+				typeof member.method !== "string" ||
+				(params !== undefined && !isRecord(params)) ||
+				("id" in member && typeof member.id !== "string" && typeof member.id !== "number") ||
+				"result" in member ||
+				"error" in member
+			) {
+				reportIgnoredMessage(routes.server(), "envelope");
+				continue;
+			}
+			if ("id" in member) routes.serverRequest(message as JsonRpcRequest);
+			else routes.notification(member.method, member.params);
+			continue;
+		}
+		if (isUnattributableError(message)) {
+			routes.unattributableError(message.error);
+			continue;
+		}
+		if (typeof member.id === "string" || typeof member.id === "number") {
+			routes.response(message as AttributedResponse);
+			continue;
+		}
+		reportIgnoredMessage(routes.server(), "envelope");
 	}
-	if (!isRecord(frame)) {
-		reportIgnoredMessage(routes.server(), frame, NOT_JSON_RPC);
-		return;
-	}
-	const message = frame as unknown as JsonRpcMessage;
-	if (isUnattributableError(message)) {
-		routes.unattributableError(message.error as JsonRpcError);
-		return;
-	}
-	const attributed = frame.id !== undefined && frame.id !== null;
-	if (typeof frame.method === "string") {
-		if (attributed) routes.serverRequest(message as JsonRpcRequest);
-		else routes.notification(frame.method, frame.params);
-		return;
-	}
-	if (attributed) {
-		routes.response(message as AttributedResponse);
-		return;
-	}
-	reportIgnoredMessage(routes.server(), frame, NOT_JSON_RPC);
 }
 
-const NOT_JSON_RPC = "not a JSON-RPC request, response or notification";
-
 /**
- * Log a message from a server that no route acted on, with why. A dropped message may have been the
- * response a request is waiting for, so the report connects it to the hang the operator sees.
+ * Log a message from a server that no route acted on, without writing raw frame bytes to logs.
+ *
+ * A dropped message may have been the response a request is waiting for, so the report names the
+ * server, records a static failure classification, and connects it to the hang the operator sees.
  */
-export function reportIgnoredMessage(server: string, frame: unknown, reason: string): void {
+export function reportIgnoredMessage(server: string, failureType: IgnoredMessageFailureType): void {
 	logger.warn("Ignored an unreadable message from an MCP server", {
 		server,
-		error: reason,
-		// Truncated: a server can send an arbitrarily large frame, and the log identifies WHICH
-		// message was lost rather than reproducing it.
-		line: truncate(String(JSON.stringify(frame) ?? frame), 500),
+		failureType,
 		fix: "If a tool call from this server hangs, this is likely why. Check the server's own logs.",
 	});
+}
+
+/** Keep the first diagnostic of each kind per wire frame, even for large flat batches. */
+export class FrameDiagnostics {
+	#ignored = false;
+	#reported = false;
+	deliveryReported = false;
+
+	constructor(readonly server: string) {}
+
+	ignore(failureType: IgnoredMessageFailureType): void {
+		if (this.#ignored) return;
+		this.#ignored = true;
+		reportIgnoredMessage(this.server, failureType);
+	}
+
+	unattributable(error: JsonRpcError, failedRequests: number): Error | undefined {
+		if (this.#reported) return;
+		this.#reported = true;
+		return reportUnattributableError(this.server, error, failedRequests);
+	}
 }

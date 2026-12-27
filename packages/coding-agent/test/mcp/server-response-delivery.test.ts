@@ -19,6 +19,7 @@
  * but no case here resets a connection.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { setTimeout } from "node:timers/promises";
 import { HttpTransport } from "@veyyon/coding-agent/mcp/transports/http";
 import { reportUndeliveredServerResponse } from "@veyyon/coding-agent/mcp/transports/server-response-delivery";
 import { LegacySseTransport } from "@veyyon/coding-agent/mcp/transports/sse";
@@ -87,6 +88,14 @@ describe("reportUndeliveredServerResponse", () => {
 		expect(warnings[0]?.fields.responseKind).toBe("error");
 	});
 
+	it("drops URL queries and arbitrary fetch errors even when the cause repeats the URL", () => {
+		const url = "https://host/rpc?api_key=SECRET";
+		report({ url, cause: new Error(`POST ${url}: private response body`) });
+		expect(warnings[0]?.fields.server).toBe("https://host/rpc");
+		expect(JSON.stringify(warnings)).not.toContain("SECRET");
+		expect(JSON.stringify(warnings)).not.toContain("private response body");
+	});
+
 	it("reports the underlying cause, not just that delivery failed", () => {
 		// A connection reset and a timeout need different responses from the
 		// operator, so the distinction has to survive into the log.
@@ -136,12 +145,21 @@ describe("both transports report an answer the server did not accept", () => {
 	const REPORT_DEADLINE_MS = 2_000;
 	const encoder = new TextEncoder();
 
+	let eventData: string;
+	let posts: number;
+	let debug: unknown[][];
 	let warnings: Array<{ message: string; fields: Record<string, unknown> }>;
 	let server: Bun.Server<undefined> | undefined;
 	let closeTransport: (() => Promise<void>) | undefined;
 
 	beforeEach(() => {
 		warnings = [];
+		posts = 0;
+		eventData = JSON.stringify(QUESTION);
+		debug = [];
+		vi.spyOn(logger, "debug").mockImplementation((...args) => {
+			debug.push(args);
+		});
 		vi.spyOn(logger, "warn").mockImplementation((message: string, fields?: Record<string, unknown>) => {
 			warnings.push({ message, fields: fields ?? {} });
 		});
@@ -170,16 +188,17 @@ describe("both transports report an answer the server did not accept", () => {
 			async fetch(req) {
 				const body = (await req.json()) as JsonRpcMessage;
 				if ("method" in body && !("id" in body)) {
-					return new Response(`data: ${JSON.stringify(QUESTION)}\n\n`, {
+					return new Response(`data: ${eventData}\n\n`, {
 						headers: { "Content-Type": "text/event-stream" },
 					});
 				}
 				reply.resolve(body);
-				return new Response("answer refused", { status: answerStatus });
+				posts++;
+				return new Response("answer refused SECRET", { status: answerStatus });
 			},
 		});
 		const url = `http://127.0.0.1:${server.port}/mcp`;
-		const transport = new HttpTransport({ type: "http", url, timeout: REPORT_DEADLINE_MS });
+		const transport = new HttpTransport({ type: "http", url: `${url}?api_key=SECRET`, timeout: REPORT_DEADLINE_MS });
 		transport.onRequest = async () => ({});
 		closeTransport = () => transport.close();
 		await transport.connect();
@@ -196,18 +215,23 @@ describe("both transports report an answer the server did not accept", () => {
 				if (req.method === "GET") {
 					const stream = new ReadableStream<Uint8Array>({
 						start(controller) {
-							controller.enqueue(encoder.encode("event: endpoint\ndata: /mcp/messages\n\n"));
-							controller.enqueue(encoder.encode(`event: message\ndata: ${JSON.stringify(QUESTION)}\n\n`));
+							controller.enqueue(encoder.encode("event: endpoint\ndata: /mcp/messages?api_key=SECRET\n\n"));
+							controller.enqueue(encoder.encode(`event: message\ndata: ${eventData}\n\n`));
 						},
 					});
 					return new Response(stream, { headers: { "Content-Type": "text/event-stream" } });
 				}
 				reply.resolve((await req.json()) as JsonRpcMessage);
-				return new Response("answer refused", { status: answerStatus });
+				posts++;
+				return new Response("answer refused SECRET", { status: answerStatus });
 			},
 		});
 		const url = `http://127.0.0.1:${server.port}/mcp/sse`;
-		const transport = new LegacySseTransport({ type: "sse", url, timeout: REPORT_DEADLINE_MS });
+		const transport = new LegacySseTransport({
+			type: "sse",
+			url: `${url}?api_key=SECRET`,
+			timeout: REPORT_DEADLINE_MS,
+		});
 		transport.onRequest = async () => ({});
 		closeTransport = () => transport.close();
 		await transport.connect();
@@ -216,17 +240,48 @@ describe("both transports report an answer the server did not accept", () => {
 
 	/** Every transport that answers server requests over HTTP. A new one belongs here. */
 	const TRANSPORTS = [
-		{ name: "streamable HTTP", ask: askOverStreamableHttp, statusOnly: true },
-		{ name: "legacy HTTP+SSE", ask: askOverLegacySse, statusOnly: false },
+		{ name: "streamable HTTP", ask: askOverStreamableHttp },
+		{ name: "legacy HTTP+SSE", ask: askOverLegacySse },
 	];
 
 	/** Wait for the report, bounded so a missing one fails rather than hangs. */
 	async function reportsWithin(deadlineMs: number): Promise<void> {
 		const deadline = Date.now() + deadlineMs;
-		while (warnings.length === 0 && Date.now() < deadline) await Bun.sleep(5);
+		while (warnings.length === 0 && Date.now() < deadline) await setTimeout(5);
 	}
 
+	it("keeps the query out of malformed legacy SSE diagnostics after the endpoint event", async () => {
+		eventData = "not-json";
+		await askOverLegacySse(500);
+		const deadline = Date.now() + REPORT_DEADLINE_MS;
+		while (!debug.length && Date.now() < deadline) await setTimeout(5);
+		expect(debug.some(([message]) => message === "Legacy SSE stream error")).toBe(true);
+		expect(JSON.stringify({ warnings, debug })).not.toContain("SECRET");
+	});
+
+	it("rejects oversized legacy SSE batches before dispatch", async () => {
+		eventData = JSON.stringify(Array(257).fill(QUESTION));
+		await askOverLegacySse(500);
+		const deadline = Date.now() + REPORT_DEADLINE_MS;
+		while (!debug.length && Date.now() < deadline) await setTimeout(5);
+		expect(debug.some(([message]) => message === "Legacy SSE stream error")).toBe(true);
+		expect(posts).toBe(0);
+	});
+
 	for (const transport of TRANSPORTS) {
+		it(`${transport.name} reports only one delivery failure for a batch of pings`, async () => {
+			eventData = JSON.stringify(Array.from({ length: 8 }, (_, id) => ({ ...QUESTION, id })));
+			await transport.ask(500);
+			const deadline = Date.now() + REPORT_DEADLINE_MS;
+			while (posts < 8 && Date.now() < deadline) await setTimeout(5);
+			expect(posts).toBe(8);
+			await reportsWithin(REPORT_DEADLINE_MS);
+			await setTimeout(50);
+			expect(warnings).toHaveLength(1);
+			expect(warnings[0]?.fields.error).toBe("HTTP 500");
+			expect(JSON.stringify({ warnings, debug })).not.toContain("SECRET");
+		});
+
 		for (const status of [400, 401, 500]) {
 			it(`${transport.name} reports a reply the server answered with HTTP ${status}`, async () => {
 				const asked = await transport.ask(status);
@@ -241,8 +296,8 @@ describe("both transports report an answer the server did not accept", () => {
 				);
 				expect(warnings[0]?.fields).toMatchObject({ server: asked.url, requestId: QUESTION_ID });
 				const diagnostic = String(warnings[0]?.fields.error);
-				if (transport.statusOnly) expect(diagnostic).toBe(`HTTP ${status}`);
-				else expect(diagnostic).toContain(`HTTP ${status}: answer refused`);
+				expect(diagnostic).toBe(`HTTP ${status}`);
+				expect(JSON.stringify({ warnings, debug })).not.toContain("SECRET");
 			});
 		}
 
