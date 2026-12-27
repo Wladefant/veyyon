@@ -8,6 +8,7 @@ import { expandTilde, stripWindowsExtendedLengthPathPrefix } from "@veyyon/utils
 import { READ_SELECTOR_RANGE_LIST_SRC, splitReadSelector } from "@veyyon/utils/read-selector";
 import { trimTrailingSlashes, URL_SCHEME_PREFIX_RE } from "@veyyon/utils/url";
 import { ToolError } from "./tool-errors";
+import { assertWindowsStreamOpenable, assertWindowsStreamOpenableSync, CURRENT_PLATFORM } from "./windows-ntfs-stream";
 
 // NOTHING HERE MAY IMPORT `../internal-urls`, DIRECTLY OR THROUGH A BARREL.
 // This module is imported for small path helpers all over the package, and a
@@ -71,10 +72,6 @@ const INTERNAL_SCHEMES_WITH_SELECTORS: Record<string, true> = {
 // tries the exact URI before interpreting any suffix as a read selector.
 const OPAQUE_RESOURCE_SCHEMES: ReadonlySet<string> = new Set(["mcp"]);
 const NARROW_NO_BREAK_SPACE = "\u202F";
-// Read once. `process.platform` is a getter, and resolving it per call was
-// measurably expensive on the hot path, so it is read once rather than as a
-// default argument evaluated on every `resolveToCwd`.
-const CURRENT_PLATFORM: NodeJS.Platform = process.platform;
 // Every scheme the internal-URL router registers. A scheme missing here is read
 // as a filesystem path: it escapes `assertNotInternalUrl`, gets its backslashes
 // rewritten, and is measured against the cwd boundary as though it named a file.
@@ -418,19 +415,7 @@ export async function probeLiteralPathExists(filePath: string, cwd: string): Pro
 	}
 	try {
 		const stat = await fs.promises.lstat(resolved);
-		// Windows can report the base file for a missing NTFS stream. Confirm
-		// selector-shaped streams with an open before treating them as literal.
-		if (CURRENT_PLATFORM === "win32" && stat.isFile() && splitPathAndSel(filePath).sel !== undefined) {
-			let handle: fs.promises.FileHandle | undefined;
-			try {
-				handle = await fs.promises.open(resolved, "r");
-			} catch (openErr) {
-				if (isMissingPath(openErr)) return "missing";
-				return "unknown";
-			} finally {
-				await handle?.close();
-			}
-		}
+		await assertWindowsStreamOpenable(resolved, stat);
 		return "exists";
 	} catch (err) {
 		if (isMissingPath(err)) return "missing";
@@ -1078,7 +1063,9 @@ const DELIMITED_SPLIT_LADDER: ReadonlyArray<{
 
 function probeLiteralExistsSync(filePath: string, cwd: string): boolean {
 	try {
-		fs.lstatSync(resolveReadPath(filePath, cwd));
+		const resolved = resolveReadPath(filePath, cwd);
+		const stat = fs.lstatSync(resolved);
+		assertWindowsStreamOpenableSync(resolved, stat);
 		return true;
 	} catch (err) {
 		// A path over the byte limit cannot name an existing entry, so it does
@@ -1090,7 +1077,9 @@ function probeLiteralExistsSync(filePath: string, cwd: string): boolean {
 
 async function probeLiteralExistsAsync(filePath: string, cwd: string): Promise<boolean> {
 	try {
-		await fs.promises.lstat(resolveReadPath(filePath, cwd));
+		const resolved = resolveReadPath(filePath, cwd);
+		const stat = await fs.promises.lstat(resolved);
+		await assertWindowsStreamOpenable(resolved, stat);
 		return true;
 	} catch (err) {
 		if (err instanceof PathLengthLimitError || isMissingPath(err) || isEnoent(err)) return false;
@@ -1103,7 +1092,9 @@ function probePartResolvesSync(entry: string, cwd: string, splitter: PathEntrySp
 	const peeled = splitPathAndSel(entry).path;
 	const { basePath } = splitter(peeled);
 	try {
-		fs.statSync(resolveToCwd(basePath, cwd));
+		const resolved = resolveToCwd(basePath, cwd);
+		const stat = fs.statSync(resolved);
+		assertWindowsStreamOpenableSync(resolved, stat);
 		return true;
 	} catch (err) {
 		if (err instanceof PathLengthLimitError || isMissingPath(err)) return false;
@@ -1122,7 +1113,9 @@ async function probePartResolvesAsync(entry: string, cwd: string, splitter: Path
 	const peeled = splitPathAndSel(entry).path;
 	const { basePath } = splitter(peeled);
 	try {
-		await fs.promises.stat(resolveToCwd(basePath, cwd));
+		const resolved = resolveToCwd(basePath, cwd);
+		const stat = await fs.promises.stat(resolved);
+		await assertWindowsStreamOpenable(resolved, stat);
 		return true;
 	} catch (err) {
 		if (err instanceof PathLengthLimitError || isEnoent(err) || isMissingPath(err)) return false;
@@ -1327,7 +1320,9 @@ export function parseSearchPath(filePath: string): ParsedSearchPath {
 export async function parseSearchPathPreferringLiteral(filePath: string, cwd: string): Promise<ParsedSearchPath> {
 	if (!hasGlobPathChars(filePath) || isInternalUrlPath(filePath)) return parseSearchPath(filePath);
 	try {
-		await fs.promises.stat(resolveToCwd(filePath, cwd));
+		const resolved = resolveToCwd(filePath, cwd);
+		const stat = await fs.promises.stat(resolved);
+		await assertWindowsStreamOpenable(resolved, stat);
 		return { basePath: normalizePathSeparators(filePath) };
 	} catch {
 		return parseSearchPath(filePath);
@@ -1447,6 +1442,7 @@ async function resolveSearchPathItems(
 			const parsedPath = await parseSearchPathPreferringLiteral(item, cwd);
 			const absoluteBasePath = resolveToCwd(parsedPath.basePath, cwd);
 			const stat = await fs.promises.stat(absoluteBasePath);
+			await assertWindowsStreamOpenable(absoluteBasePath, stat);
 			return { raw: item, parsedPath, absoluteBasePath, stat };
 		}),
 	);
@@ -1580,7 +1576,8 @@ export async function partitionExistingPaths(
 			const { basePath } = splitter(item);
 			const absoluteBasePath = resolveToCwd(basePath, cwd);
 			try {
-				await fs.promises.stat(absoluteBasePath);
+				const stat = await fs.promises.stat(absoluteBasePath);
+				await assertWindowsStreamOpenable(absoluteBasePath, stat);
 				return { item, exists: true } as const;
 			} catch (err) {
 				if (isEnoent(err)) return { item, exists: false } as const;
