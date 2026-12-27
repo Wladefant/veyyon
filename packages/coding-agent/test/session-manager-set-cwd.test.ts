@@ -2,7 +2,9 @@ import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
-import { FileSessionStorage } from "@veyyon/kernel/session/session-storage";
+import { FileSessionStorage, MemorySessionStorage } from "@veyyon/kernel/session/session-storage";
+import { setAgentDir } from "@veyyon/utils";
+import { captureDirOverrides, restoreDirOverrides } from "@veyyon/utils/dirs";
 import { restorePlatform, setPlatform } from "../../utils/test/helpers/platform-override";
 import { useTempDirs } from "./helpers/temp-dirs";
 
@@ -92,5 +94,55 @@ describe("SessionManager.setCwd", () => {
 
 		await expect(manager.setCwd(missing, { validate: true })).rejects.toThrow(/Directory does not exist/);
 		expect(manager.getCwd()).toBe(path.resolve(start));
+	});
+
+	it("normalizes Windows drive-letter casing and extended-length prefixes in resolveSessionCwd", async () => {
+		const dirOverrides = captureDirOverrides();
+		const agentRoot = makeTempDir("@pi-setcwd-win-agent-");
+		setAgentDir(agentRoot);
+		setPlatform("win32");
+		try {
+			const manager = SessionManager.inMemory("c:/proj/start");
+			expect(manager.getCwd()).toBe("C:\\proj\\start");
+			expect(manager.getHeader()?.cwd).toBe("C:\\proj\\start");
+
+			const events: Array<{ previous: string; next: string }> = [];
+			manager.onCwdChanged((previous, next) => {
+				events.push({ previous, next });
+			});
+
+			const moved = await manager.setCwd("c:/proj/dest", { validate: false });
+			expect(moved).toBe("C:\\proj\\dest");
+			expect(manager.getCwd()).toBe("C:\\proj\\dest");
+			expect(manager.getHeader()?.cwd).toBe("C:\\proj\\dest");
+			expect(events).toEqual([{ previous: "C:\\proj\\start", next: "C:\\proj\\dest" }]);
+
+			const repeat = await manager.setCwd("C:\\proj\\dest", { validate: false });
+			expect(repeat).toBe("C:\\proj\\dest");
+			expect(events).toHaveLength(1);
+
+			const verbatim = await manager.setCwd("\\\\?\\c:\\proj\\verbatim", { validate: false });
+			expect(verbatim).toBe("C:\\proj\\verbatim");
+
+			const storage = new MemorySessionStorage();
+			const pinned = SessionManager.create("c:/proj/start", path.join(agentRoot, "pinned"), storage);
+			expect(pinned.getCwd()).toBe("C:\\proj\\start");
+			await pinned.moveTo("c:/proj/moved");
+			expect(pinned.getCwd()).toBe("C:\\proj\\moved");
+			expect(pinned.getHeader()?.cwd).toBe("C:\\proj\\moved");
+
+			const emptyFile = SessionManager.createEmptySessionFile("c:/proj/empty", storage);
+			const emptyContent = storage.readTextSync(emptyFile);
+			if (!emptyContent) throw new Error("Expected empty session file content");
+			const emptyHeader = emptyContent
+				.split("\n")
+				.filter(Boolean)
+				.map(line => JSON.parse(line) as { type?: string; cwd?: string })
+				.find(row => row.type === "session");
+			expect(emptyHeader?.cwd).toBe("C:\\proj\\empty");
+		} finally {
+			restorePlatform();
+			restoreDirOverrides(dirOverrides);
+		}
 	});
 });

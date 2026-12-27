@@ -18,6 +18,7 @@ import {
 	prompt,
 	readdirIfPresent,
 } from "@veyyon/utils";
+import { normalizeWindowsDriveLetter, stripWindowsExtendedLengthPathPrefix } from "@veyyon/utils/path";
 import { isSessionFileName, sessionFileStem } from "@veyyon/utils/session-file";
 
 /** Memory passes request Low/Medium by convention; a model with a narrower ladder moves the level. */
@@ -612,7 +613,10 @@ function markPhase2FailureWithFallback(
 	}
 }
 
-async function collectThreads(session: AgentSession, currentThreadId?: string): Promise<MemoryThread[]> {
+export async function collectThreads(
+	session: { sessionManager: { getSessionDir(): string } },
+	currentThreadId?: string,
+): Promise<MemoryThread[]> {
 	const sessionDir = session.sessionManager.getSessionDir();
 	const files = await fs.readdir(sessionDir);
 	const threads: MemoryThread[] = [];
@@ -640,7 +644,9 @@ async function collectThreads(session: AgentSession, currentThreadId?: string): 
 					continue;
 				}
 				if (header?.type === "session") {
-					if (typeof header.cwd === "string") cwd = header.cwd;
+					if (typeof header.cwd === "string") {
+						cwd = normalizeWindowsDriveLetter(stripWindowsExtendedLengthPathPrefix(header.cwd));
+					}
 					if (typeof header.id === "string") id = header.id;
 				}
 				break;
@@ -815,7 +821,7 @@ async function runStage1Job(options: {
 	}
 }
 
-async function syncPhase2Artifacts(memoryRoot: string, outputs: Stage1OutputRow[]): Promise<void> {
+export async function syncPhase2Artifacts(memoryRoot: string, outputs: Stage1OutputRow[]): Promise<void> {
 	const summariesDir = path.join(memoryRoot, "rollout_summaries");
 	await fs.mkdir(summariesDir, { recursive: true });
 

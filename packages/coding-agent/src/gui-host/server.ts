@@ -3,6 +3,7 @@ import * as net from "node:net";
 import * as path from "node:path";
 import type { AuthStorage } from "@veyyon/ai";
 import { errorMessage, getAgentDir, logger } from "@veyyon/utils";
+import { normalizeWindowsDriveLetter, stripWindowsExtendedLengthPathPrefix } from "@veyyon/utils/path";
 import {
 	type HostActionOutcome,
 	type HostTelemetryOptions,
@@ -157,7 +158,9 @@ export class GuiHostServer {
 	#tcpAuthTimeoutMs: number;
 
 	constructor(options: GuiHostServerOptions = {}) {
-		this.#cwd = options.cwd ?? process.cwd();
+		const rawCwd = options.cwd ?? process.cwd();
+		const pathOps = process.platform === "win32" ? path.win32 : path;
+		this.#cwd = normalizeWindowsDriveLetter(pathOps.resolve(stripWindowsExtendedLengthPathPrefix(rawCwd)));
 		this.#agentDir = options.agentDir ?? getAgentDir();
 		this.#authStorage = options.authStorage ? Promise.resolve(options.authStorage) : null;
 		this.#parsedEndpoint = parseEndpoint(options.endpoint ?? "", this.#agentDir);

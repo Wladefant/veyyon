@@ -45,6 +45,7 @@ import {
 	resolveGlobalDefaultProfile,
 } from "./global-config";
 import { logFileName } from "./log-file";
+import { normalizeWindowsDriveLetter, stripWindowsExtendedLengthPathPrefix } from "./path";
 import { isUuid } from "./regex";
 import { bareVersion } from "./semver";
 import { errorMessage } from "./type-guards";
@@ -273,7 +274,7 @@ function standardizeMacOSPath(p: string): string {
 	return p;
 }
 
-let projectDir = standardizeMacOSPath(process.cwd());
+let projectDir = normalizeWindowsDriveLetter(standardizeMacOSPath(stripWindowsExtendedLengthPathPrefix(process.cwd())));
 
 /** Get the project directory. */
 export function getProjectDir(): string {
@@ -297,7 +298,9 @@ export function getProjectDir(): string {
  * usable state to fall back to.
  */
 export function setProjectDir(dir: string): void {
-	const resolved = standardizeMacOSPath(path.resolve(dir));
+	const resolved = normalizeWindowsDriveLetter(
+		standardizeMacOSPath(path.resolve(stripWindowsExtendedLengthPathPrefix(dir))),
+	);
 	try {
 		process.chdir(resolved);
 	} catch (error) {

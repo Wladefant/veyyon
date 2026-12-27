@@ -3,7 +3,7 @@ import * as path from "node:path";
 import * as url from "node:url";
 import { isEnoent, isMissingPath } from "@veyyon/utils/fs-error";
 import { tryParseJson } from "@veyyon/utils/json";
-import { expandTilde, stripWindowsExtendedLengthPathPrefix } from "@veyyon/utils/path";
+import { expandTilde, normalizeWindowsDriveLetter, stripWindowsExtendedLengthPathPrefix } from "@veyyon/utils/path";
 // Owners, not the `@veyyon/utils` barrel: 5 modules against 74.
 import { READ_SELECTOR_RANGE_LIST_SRC, splitReadSelector } from "@veyyon/utils/read-selector";
 import { trimTrailingSlashes, URL_SCHEME_PREFIX_RE } from "@veyyon/utils/url";
@@ -809,13 +809,17 @@ export function resolveToCwd(filePath: string, cwd: string): string {
 
 	assertNotInternalUrl(expandedAndNormalized, normalized);
 
+	const normalizedCwd = stripWindowsExtendedLengthPathPrefix(cwd);
 	if (/^\/+$/.test(expanded)) {
-		return cwd;
+		return normalizeWindowsDriveLetter(normalizedCwd);
 	}
 	// Length is checked on the RESOLVED path, because that is the string the
 	// syscall receives: a short relative path under a deep cwd can exceed the
 	// total limit while looking fine on its own.
-	const resolved = path.isAbsolute(expanded) ? expanded : path.resolve(cwd, expanded);
+	const pathOps = process.platform === "win32" ? path.win32 : path;
+	const resolved = normalizeWindowsDriveLetter(
+		pathOps.isAbsolute(expanded) ? expanded : pathOps.resolve(normalizedCwd, expanded),
+	);
 	assertPathLengthWithinLimits(filePath, resolved);
 	assertNoWindowsReservedName(filePath, resolved);
 	return resolved;

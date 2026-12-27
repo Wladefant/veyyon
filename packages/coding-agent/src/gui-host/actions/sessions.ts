@@ -1,6 +1,8 @@
+import * as path from "node:path";
 import type { SessionEntry } from "@veyyon/kernel/session/session-entries";
 import { withSessionLease } from "@veyyon/kernel/session/session-lease";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
+import { normalizeWindowsDriveLetter, stripWindowsExtendedLengthPathPrefix } from "@veyyon/utils/path";
 import { disposeTurnSession, getOrCreateAgentSession, settleRunningTurn } from "../turns";
 import {
 	activateSession as activate,
@@ -17,6 +19,12 @@ import {
 	wireSessionManager,
 } from "./active-session";
 import type { ActionHandler, ActionHandlersMap } from "./types";
+
+function canonicalizeWorkspaceCwd(cwd: string): string {
+	const stripped = stripWindowsExtendedLengthPathPrefix(cwd);
+	const pathOps = process.platform === "win32" ? path.win32 : path;
+	return normalizeWindowsDriveLetter(pathOps.resolve(stripped));
+}
 
 const handleListSessions: ActionHandler = async ctx => {
 	await emitSessionList(ctx);
@@ -42,7 +50,7 @@ const handleOpenSession: ActionHandler<SessionRef | undefined> = async (ctx, pay
 		const sm = await activate(ctx, payload.session);
 		if (!sm) return;
 		emitActiveSessionAndTranscript(ctx, sm);
-		if (previousCwd !== sm.getCwd()) await ctx.clientState.republishWorkspace?.();
+		if (canonicalizeWorkspaceCwd(previousCwd) !== sm.getCwd()) await ctx.clientState.republishWorkspace?.();
 		ctx.reply.success();
 	} catch (error) {
 		failure(ctx, "OPEN_SESSION_FAILED", error);
@@ -56,7 +64,7 @@ interface CreateSessionPayload {
 
 const handleCreateSession: ActionHandler<CreateSessionPayload | undefined> = async (ctx, payload) => {
 	try {
-		const workspace = payload?.workspace ?? ctx.cwd;
+		const workspace = canonicalizeWorkspaceCwd(payload?.workspace ?? ctx.cwd);
 		const agent = ctx.clientState.agentSession;
 		// A new session replaces the one the turn is running on, whether the
 		// agent session reloads in place or is disposed for another workspace.

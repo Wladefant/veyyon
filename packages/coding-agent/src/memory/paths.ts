@@ -16,8 +16,9 @@
  */
 
 import * as path from "node:path";
-// Owners, not the `@veyyon/utils` barrel: 1 module against 74.
+// Owners, not the `@veyyon/utils` barrel: 2 modules against 95.
 import { getMemoriesDir } from "@veyyon/utils/dirs";
+import { normalizeWindowsDriveLetter, stripWindowsExtendedLengthPathPrefix } from "@veyyon/utils/path";
 
 /**
  * A project's memory root: `<agentDir>/memories/--<encoded cwd>--`.
@@ -42,5 +43,6 @@ export function getMemoryRoot(agentDir: string, cwd: string): string {
  * and nothing should try to decode it. Read the project path from the session, never from this name.
  */
 function encodeProjectPath(cwd: string): string {
-	return `--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
+	const normalized = normalizeWindowsDriveLetter(stripWindowsExtendedLengthPathPrefix(cwd));
+	return `--${normalized.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
 }

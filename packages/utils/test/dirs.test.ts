@@ -3,7 +3,15 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import * as path from "node:path";
 import { normalizeProfileName } from "../src/config-root";
-import { getWorktreeDir, getWorktreesDir, hashPath, resolveProfileEnv, setWorktreesDir } from "../src/dirs";
+import {
+	getProjectDir,
+	getWorktreeDir,
+	getWorktreesDir,
+	hashPath,
+	resolveProfileEnv,
+	setProjectDir,
+	setWorktreesDir,
+} from "../src/dirs";
 import { normalizePathForComparison, pathIsWithin, relativePathWithinRoot, resolveEquivalentPath } from "../src/path";
 
 // dirs.ts owns veyyon's on-disk layout: profile-name validation, path
@@ -245,3 +253,22 @@ describe("worktree base resolution", () => {
 		expect(getWorktreeDir("checkout-1")).toBe(path.join(path.normalize(abs), "checkout-1"));
 	});
 });
+
+if (process.platform === "win32") {
+	describe("setProjectDir Windows drive normalization", () => {
+		it("normalizes lowercase drive letters and extended-length prefixes", async () => {
+			const previous = getProjectDir();
+			const dir = path.resolve(await tempRoot("dirs-proj-"));
+			const lowercase = dir.replace(/^([A-Z]):/, (_, drive: string) => `${drive.toLowerCase()}:`);
+			try {
+				setProjectDir(lowercase);
+				expect(getProjectDir()).toBe(dir);
+
+				setProjectDir(`\\\\?\\${lowercase}`);
+				expect(getProjectDir()).toBe(dir);
+			} finally {
+				setProjectDir(previous);
+			}
+		});
+	});
+}

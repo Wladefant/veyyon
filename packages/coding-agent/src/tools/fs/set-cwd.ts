@@ -13,6 +13,7 @@ import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallb
 import { type } from "@veyyon/ai/utils/schema/arktype";
 import { toolSchema } from "@veyyon/ai/utils/schema/tool-schema";
 import { errorMessage, prompt } from "@veyyon/utils";
+import { normalizeWindowsDriveLetter, stripWindowsExtendedLengthPathPrefix } from "@veyyon/utils/path";
 import { toolsPrompts } from "../../prompts/tools/rows";
 import type { ToolSession } from "..";
 import { resolveToCwd } from "../core/path-utils";
@@ -119,6 +120,11 @@ async function describeRuleChange(previous: string, cwd: string): Promise<RuleCh
 	return change;
 }
 
+function canonicalizePreviousCwd(cwd: string): string {
+	const pathOps = process.platform === "win32" ? path.win32 : path;
+	return normalizeWindowsDriveLetter(pathOps.resolve(stripWindowsExtendedLengthPathPrefix(cwd)));
+}
+
 export class SetCwdTool implements AgentTool<typeof setCwdSchema.value, SetCwdToolDetails> {
 	readonly name = SET_CWD_TOOL_NAME;
 	readonly label = "SetCwd";
@@ -156,7 +162,7 @@ export class SetCwdTool implements AgentTool<typeof setCwdSchema.value, SetCwdTo
 	formatApprovalDetails = (args: unknown): string[] => {
 		const raw = (args as Partial<SetCwdToolInput>)?.path;
 		const requested = typeof raw === "string" ? raw.trim() : "";
-		const previous = path.resolve(this.#session.cwd);
+		const previous = canonicalizePreviousCwd(this.#session.cwd);
 		const next = requested ? resolveToCwd(requested, previous) : "(missing path)";
 		return [`Working directory: ${previous} → ${next}`];
 	};
@@ -180,7 +186,7 @@ export class SetCwdTool implements AgentTool<typeof setCwdSchema.value, SetCwdTo
 		// below, and a relative one made a successful re-root read as `Session cwd is now .
 		// (previously .)`. The session is the authority and now always answers absolute, so this is
 		// belt and braces for a `ToolSession` supplied by an embedder rather than by `sdk.ts`.
-		const previous = path.resolve(this.#session.cwd);
+		const previous = canonicalizePreviousCwd(this.#session.cwd);
 		const resolved = resolveToCwd(raw, previous);
 		let cwd: string;
 		try {

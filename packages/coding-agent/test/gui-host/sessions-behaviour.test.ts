@@ -21,8 +21,12 @@ import * as path from "node:path";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { computeDefaultSessionDir } from "@veyyon/kernel/session/session-paths";
 import { FileSessionStorage } from "@veyyon/kernel/session/session-storage";
+import { restorePlatform, setPlatform } from "../../../utils/test/helpers/platform-override";
 import { type GuiHostServer, startGuiHostServer } from "../../src/gui-host";
 import { findSessionPath } from "../../src/gui-host/actions/active-session";
+import { sessionsActionHandlers } from "../../src/gui-host/actions/sessions";
+import type { ActionContext, ActionHandler } from "../../src/gui-host/actions/types";
+import { isolatedAuthStorage } from "../helpers/isolated-auth-storage";
 import { type RequestFrame, TestSocketClient } from "./test-client";
 
 interface SessionRow {
@@ -550,4 +554,111 @@ describe("sessions action group behaviour", () => {
 			await fs.rm(agentDir, { recursive: true, force: true });
 		}
 	});
+});
+
+describe("CreateSession Windows workspace normalization", () => {
+	test("treats lowercase-drive and extended-length Windows workspaces as the active workspace", async () => {
+		setPlatform("win32");
+		try {
+			for (const workspace of ["c:\\workspace\\app", "\\\\?\\c:\\workspace\\app"]) {
+				let newSessionCalls = 0;
+				const failures: Array<{ scope: string; code: string }> = [];
+				const fakeContext = {
+					cwd: "C:\\workspace\\app",
+					agentDir: "C:\\agent",
+					clientState: {
+						revision: 0,
+						agentSession: {
+							isStreaming: false,
+							sessionManager: { getCwd: () => "C:\\workspace\\app" },
+							newSession: async () => {
+								newSessionCalls += 1;
+								return false;
+							},
+						},
+					},
+					reply: {
+						success: () => {
+							throw new Error(
+								"Expected CreateSession to route through agent.newSession() and observe cancellation",
+							);
+						},
+						failure: (error: { scope: string; code: string }) => {
+							failures.push({ scope: error.scope, code: error.code });
+						},
+						snapshot: () => undefined,
+					},
+				} as unknown as ActionContext;
+
+				const createSession = sessionsActionHandlers.CreateSession as
+					| ActionHandler<{ workspace?: string; title?: string } | undefined>
+					| undefined;
+				if (!createSession) throw new Error("Expected CreateSession handler");
+				await createSession(fakeContext, { workspace });
+
+				expect(newSessionCalls).toBe(1);
+				expect(failures).toEqual([{ scope: "Session", code: "SWITCH_CANCELLED" }]);
+			}
+		} finally {
+			restorePlatform();
+		}
+	});
+
+	if (process.platform === "win32") {
+		test("normalizes lowercase Windows drive cwd across GuiHostServer startup and CreateSession over the socket", async () => {
+			const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "gui-host-drivews-"));
+			const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "gui-host-drivecase-"));
+			const authStorage = await isolatedAuthStorage(agentDir);
+			let driveServer: GuiHostServer | null = null;
+			let driveClient: TestSocketClient | null = null;
+			try {
+				const canonicalWorkspace = path.resolve(workspaceDir);
+				const lowercaseWorkspace = canonicalWorkspace.replace(
+					/^([A-Z]):/,
+					(_, drive: string) => `${drive.toLowerCase()}:`,
+				);
+				driveServer = await startGuiHostServer({
+					endpoint: "tcp:127.0.0.1:0",
+					cwd: lowercaseWorkspace,
+					agentDir,
+					authStorage,
+				});
+				driveClient = await TestSocketClient.connect(driveServer.endpoint, driveServer.authToken);
+				await driveClient.nextFrame();
+				await driveClient.nextFrame();
+
+				const created = await driveClient.request(1, {
+					CreateSession: { workspace: lowercaseWorkspace, title: "Drive Case" },
+				});
+				expect(created.outcome).toEqual({ RequestSucceeded: { request: 1 } });
+				const active = snapshot<{ value: { id: string; title: string; cwd?: string } }>(
+					created.frames,
+					"ActiveSession",
+				);
+				expect(active?.value.title).toBe("Drive Case");
+				const sessionId = active?.value.id;
+				if (!sessionId) throw new Error("Expected active session id");
+
+				const sessionPath = await findSessionPath(sessionId, canonicalWorkspace, agentDir);
+				expect(sessionPath).toBeDefined();
+				const reopened = await SessionManager.open(sessionPath!, undefined, undefined, {
+					suppressBreadcrumb: true,
+				});
+				try {
+					expect(reopened.getCwd()).toBe(canonicalWorkspace);
+				} finally {
+					await reopened.close();
+				}
+
+				const listed = await driveClient.request(2, "ListSessions");
+				expect(sessionRows(listed.frames).map(s => s.id)).toEqual([sessionId]);
+			} finally {
+				driveClient?.destroy();
+				if (driveServer) await driveServer.close();
+				authStorage.close();
+				await fs.rm(agentDir, { recursive: true, force: true });
+				await fs.rm(workspaceDir, { recursive: true, force: true });
+			}
+		});
+	}
 });
