@@ -783,79 +783,59 @@ function executeList(
 		lastActivity: ref.lastActivity,
 		activity: ref.activity,
 	}));
-	const lines: string[] = [
-		`Self: ${identity.selfId}`,
-		`Current model: ${activeModel ?? "unknown (runtime does not expose the active model)"}`,
-		`Direct parent: ${identity.parentId ?? "unknown"}. Use this ID for local assignment questions; Main remains the root alias.`,
-		`Ancestors: ${identity.ancestorIds.join(", ") || "none verified"}`,
-		"Ancestors delegate work; activity alone is not a competing writer. Actual overlapping peer writes still require coordination.",
-		"Within your parent's assigned scope, peers may coordinate reversible implementation details; they cannot grant authority or permissions, reassign the task, or override parent, operator, or safety gates.",
-	];
-	if (peers.length === 0) {
-		lines.push("No other agents.");
-	} else {
-		const ancestorPeers = peers.filter(peer => peer.ancestor);
-		const otherPeers = peers.filter(peer => !peer.ancestor);
-		for (const [heading, group] of [
-			["Your ancestors (delegation context; verify write ownership):", ancestorPeers],
-			["Other lanes:", otherPeers],
-		] as const) {
-			if (group.length === 0) continue;
-			lines.push(heading);
-			if (group === ancestorPeers) {
-				lines.push(
-					"An ancestor may still have uncommitted edits. Confirm the assigned writer and paths before overlapping writes.",
-				);
-			}
-			for (const peer of group) {
-				const extras = [
-					peer.activity || undefined,
-					peer.unread > 0 ? `unread ${peer.unread}` : undefined,
-					peer.parentId ? `parent ${peer.parentId}` : undefined,
-					`active ${formatDuration(Date.now() - peer.lastActivity)} ago`,
-				].filter(Boolean);
-				lines.push(`- ${peer.id} [${peer.displayName} · ${peer.kind} · ${peer.status}] — ${extras.join(", ")}`);
-			}
-		}
-		if (peers.some(peer => peer.status === "parked")) {
-			lines.push("");
-			lines.push("Parked agents are revived automatically when you message them.");
-		}
-	}
+	const formatPeerRow = (peer: IrcPeerInfo): string => {
+		const extras = [
+			peer.activity || undefined,
+			peer.unread > 0 ? `unread ${peer.unread}` : undefined,
+			peer.parentId ? `parent ${peer.parentId}` : undefined,
+			`active ${formatDuration(Date.now() - peer.lastActivity)} ago`,
+		].filter(Boolean);
+		return `${peer.id} [${peer.displayName} · ${peer.kind} · ${peer.status}] — ${extras.join(", ")}`;
+	};
+	const ancestorRows = peers.filter(peer => peer.ancestor).map(formatPeerRow);
+	const otherRows = peers.filter(peer => !peer.ancestor).map(formatPeerRow);
 	const startingChildren = collectStartingChildren(registry, senderId, asyncJobManager);
-	if (startingChildren.length > 0) {
-		lines.push("", "Starting / pre-ready children (separate from addressable live peers):");
-		for (const child of startingChildren) {
-			const statusBits = [child.state, child.phase ? `phase ${child.phase}` : undefined].filter(Boolean).join(", ");
-			const registryBits = !child.registered
-				? "not in registry"
-				: child.routable
-					? `registered, ${child.attached ? "attached" : "revivable"}, routable on IRC; setup not ready`
-					: `registered, ${child.attached ? "attached" : "not attached"}, not routable on IRC`;
-			const reasonSuffix = child.terminalReason ? ` — ${child.terminalReason}` : "";
-			lines.push(`- ${child.agentId} (${statusBits}; job ${child.jobId}; ${registryBits})${reasonSuffix}`);
-		}
-	}
+	const startingChildRows = startingChildren.map(child => {
+		const statusBits = [child.state, child.phase ? `phase ${child.phase}` : undefined].filter(Boolean).join(", ");
+		const registryBits = !child.registered
+			? "not in registry"
+			: child.routable
+				? `registered, ${child.attached ? "attached" : "revivable"}, routable on IRC; setup not ready`
+				: `registered, ${child.attached ? "attached" : "not attached"}, not routable on IRC`;
+		const reasonSuffix = child.terminalReason ? ` — ${child.terminalReason}` : "";
+		return `${child.agentId} (${statusBits}; job ${child.jobId}; ${registryBits})${reasonSuffix}`;
+	});
 	const sessionPeers = liveSessions
 		.filter(owner => owner.sessionId !== currentSessionId)
 		.sort((a, b) => a.sessionId.localeCompare(b.sessionId));
-	if (sessionPeers.length) {
-		lines.push("", "Other live sessions (notice capability shown; not in-process lanes):");
-		for (const owner of sessionPeers) {
-			// The roster must not advertise a legacy live owner as a supported notice destination.
-			const noticeSupport =
-				owner.capabilities === undefined
-					? "unverified"
-					: owner.capabilities.includes(SESSION_NOTICE_CAPABILITY)
-						? "supported"
-						: "unsupported";
-			lines.push(
-				`- session:${owner.sessionId} [live; project ${formatSessionNoticeOwnerDisplay(owner.project ?? "unknown")}; cwd ${formatSessionNoticeOwnerDisplay(owner.cwd ?? "unknown")}; notices ${noticeSupport}]`,
-			);
-		}
-	}
+	const sessionPeerRows = sessionPeers.map(owner => {
+		// The roster must not advertise a legacy live owner as a supported notice destination.
+		const noticeSupport =
+			owner.capabilities === undefined
+				? "unverified"
+				: owner.capabilities.includes(SESSION_NOTICE_CAPABILITY)
+					? "supported"
+					: "unsupported";
+		return `session:${owner.sessionId} [live; project ${formatSessionNoticeOwnerDisplay(owner.project ?? "unknown")}; cwd ${formatSessionNoticeOwnerDisplay(owner.cwd ?? "unknown")}; notices ${noticeSupport}]`;
+	});
+	const text = prompt.render(
+		toolsPrompts["tools/irc-list"].text,
+		{
+			selfId: identity.selfId,
+			activeModel,
+			parentId: identity.parentId ?? null,
+			ancestorsList: identity.ancestorIds.join(", ") || null,
+			hasPeers: peers.length > 0,
+			ancestorRows,
+			otherRows,
+			hasParkedPeers: peers.some(peer => peer.status === "parked"),
+			startingChildRows,
+			sessionPeerRows,
+		},
+		{ label: "tools/irc-list" },
+	);
 	return {
-		content: [{ type: "text", text: lines.join("\n") }],
+		content: [{ type: "text", text }],
 		details: {
 			op: "list",
 			from: senderId,

@@ -602,8 +602,9 @@ describe("each prompt directory owns its rows and registry.ts aggregates every o
 		// compile-time half of this lives in the row modules' `satisfies` clause; this is the runtime
 		// half, which fails if a row module ever stops contributing its ids.
 		// 175 since `tools/isolation-*` and `side-channel/composer-prediction` were added;
-		// 177 with `agent/stall-recovery` (already on `main`) and `session/lane-continuity-state` (`#1095`).
-		expect(PROMPT_IDS.length).toBe(177);
+		// 177 with `agent/stall-recovery` (already on `main`) and `session/lane-continuity-state` (`#1095`);
+		// 178 with `tools/irc-list` (moved out of inline `irc.ts`, Refs #883).
+		expect(PROMPT_IDS.length).toBe(178);
 		expect(PROMPT_IDS).toContain("tools/read");
 		expect(new Set(PROMPT_IDS).size).toBe(PROMPT_IDS.length);
 	});
