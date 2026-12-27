@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { resolveSessionContextWindow } from "../src/context-window";
-import { getBundledChatModels, getBundledModels } from "../src/models";
+import { getBundledChatModels, getBundledChatProviders, getBundledModels, getBundledProviders } from "../src/models";
 
 // Defect: a catalog row advertising 1M (or a 922K ceiling) reached compaction and
 // budgeting unclamped, so a session crossed the premium long-context tier or the
@@ -41,5 +41,17 @@ describe("getBundledChatModels", () => {
 		expect(getBundledModels("openai-codex").some(m => m.id === "gpt-image-2")).toBe(true);
 		expect(getBundledChatModels("openai-codex").some(m => m.id === "gpt-image-2")).toBe(false);
 		expect(getBundledChatModels("openai-codex").length).toBeGreaterThan(0);
+	});
+});
+
+describe("getBundledChatProviders", () => {
+	it("omits runner-only providers while keeping providers with at least one chat model", () => {
+		const chatProviders = getBundledChatProviders();
+		expect(chatProviders).toContain("openai-codex");
+		expect(chatProviders).not.toContain("local");
+		expect(chatProviders).not.toContain("web");
+		expect(chatProviders).toEqual(
+			getBundledProviders().filter(provider => getBundledChatModels(provider).length > 0),
+		);
 	});
 });

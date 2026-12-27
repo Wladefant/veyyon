@@ -1,8 +1,13 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import * as path from "node:path";
-import { buildModel } from "./build";
-import { type CatalogSpan, indexCatalogModelSpans, indexCatalogSpans } from "./catalog-spans";
+import { buildModel, resolveSpecModelKind } from "./build";
+import {
+	type CatalogSpan,
+	indexCatalogModelSpans,
+	indexCatalogProvidersByModelKind,
+	indexCatalogSpans,
+} from "./catalog-spans";
 import type { ModelReferenceCandidate } from "./identity/reference";
 import modelsJsonAsset from "./models.json" with { type: "file" };
 import { type Api, type Model, type ModelSpec, modelKind, type Usage } from "./types";
@@ -55,6 +60,7 @@ let parsedModels: BundledModelsJson | undefined;
  */
 let catalogRead: { bytes: Buffer; spans: ReadonlyMap<string, CatalogSpan> | null } | undefined;
 let bundledProviderNames: readonly GeneratedProvider[] | undefined;
+let bundledChatProviderNames: readonly GeneratedProvider[] | undefined;
 let bundledModelKeys: BundledModelKeys | undefined;
 let releaseTimer: NodeJS.Timeout | undefined;
 const releaseListeners: Array<() => void> = [];
@@ -224,6 +230,57 @@ export function getBundledProviders(): GeneratedProvider[] {
 		bundledProviderNames = spans === null ? Object.keys(getParsedModels()) : Array.from(spans.keys());
 	}
 	return bundledProviderNames.slice();
+}
+
+/**
+ * Bundled providers holding at least one chat model (`modelKind === "chat"`), in catalog order.
+ * Reads span metadata only on a cold catalog, so listing chat providers neither parses the whole
+ * document nor builds any model.
+ */
+export function getBundledChatProviders(): GeneratedProvider[] {
+	if (snapshotStore) {
+		const full = restoreFullRegistryFromSnapshotIfAvailable();
+		if (full) {
+			const chatProviders: GeneratedProvider[] = [];
+			for (const [provider, models] of full) {
+				for (const model of models.values()) {
+					if (modelKind(model) === "chat") {
+						chatProviders.push(provider);
+						break;
+					}
+				}
+			}
+			return chatProviders;
+		}
+	}
+	// The chat provider list outlives the parsed catalog, so listing providers never reads the catalog again.
+	if (bundledChatProviderNames === undefined) {
+		let matched: string[] | null = null;
+		if (parsedModels === undefined) {
+			const { bytes, spans } = readCatalog();
+			if (spans !== null) {
+				matched = indexCatalogProvidersByModelKind(
+					bytes,
+					spans,
+					(provider, kind) => resolveSpecModelKind({ provider, kind: kind as ModelSpec<Api>["kind"] }) === "chat",
+				);
+			}
+		}
+		if (matched === null) {
+			const parsed = getParsedModels();
+			matched = [];
+			for (const [provider, specs] of Object.entries(parsed)) {
+				for (const spec of Object.values(specs)) {
+					if (resolveSpecModelKind(spec) === "chat") {
+						matched.push(provider);
+						break;
+					}
+				}
+			}
+		}
+		bundledChatProviderNames = matched;
+	}
+	return bundledChatProviderNames.slice();
 }
 
 export function getBundledModels(provider: GeneratedProvider): Model<Api>[] {

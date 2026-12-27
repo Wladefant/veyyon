@@ -15,6 +15,7 @@
 import { getBundledModelReferenceIndex, resolveBundledModelReference } from "@veyyon/catalog/identity/bundled";
 import {
 	type GeneratedProvider,
+	getBundledChatProviders,
 	getBundledModel,
 	getBundledModels,
 	getBundledProviders,
@@ -95,6 +96,7 @@ function readEveryPath(): string | undefined {
 	const reference = resolveBundledModelReference(REFERENCE_ID)?.id;
 	const keys = readBundledModelKeys();
 	keys.candidateAt(keys.ids.length - 1);
+	getBundledChatProviders();
 	for (const provider of getBundledProviders()) {
 		const models = getBundledModels(provider as GeneratedProvider);
 		const first = models[0];
@@ -125,6 +127,7 @@ const reachableAfterRelease = await reachable(first.refs);
 
 const armedBeforeList = armed;
 getBundledProviders();
+getBundledChatProviders();
 const providerListParsed = armed !== armedBeforeList;
 
 const reparsedEqual = JSON.stringify([...iterateBundledModelMetadata()]) === first.serialized;

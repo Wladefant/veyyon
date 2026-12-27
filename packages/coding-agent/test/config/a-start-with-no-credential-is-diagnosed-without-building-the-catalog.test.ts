@@ -17,15 +17,25 @@
  * the catalog to match the id against unauthenticated models, and the empty-registry branch,
  * which a registry holding the bundled catalog cannot reach.
  */
-import { describe, expect, it, spyOn } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { Api, Model } from "@veyyon/ai";
 import { AuthStorage } from "@veyyon/ai/auth-storage";
+import * as catalogBuild from "@veyyon/catalog/build";
+import { writeModelCache } from "@veyyon/catalog/model-cache";
 import { getBundledModels } from "@veyyon/catalog/models";
+import { TYPESAFE_STATIC_MODELS } from "@veyyon/catalog/provider-models/special";
 import { ModelRegistry } from "@veyyon/coding-agent/config/model-registry";
 import { modelResolutionFailureMessage } from "@veyyon/coding-agent/config/model-resolution-failure";
 import { useTempDirs } from "../helpers/temp-dirs";
+
+const openedAuthStores: AuthStorage[] = [];
+afterEach(() => {
+	for (const authStorage of openedAuthStores.splice(0)) {
+		authStorage.close();
+	}
+});
 
 const makeTempDir = useTempDirs();
 
@@ -39,6 +49,8 @@ const MODEL_LIMITS = { contextWindow: 64000, maxTokens: 4096 };
 /** A registry over an empty auth store, with the models.yml provider when `configProvider` is set. */
 async function openRegistry(
 	configProvider: boolean,
+	provider = CONFIG_PROVIDER,
+	id = "cfg-model",
 ): Promise<{ registry: ModelRegistry; authStorage: AuthStorage; modelsPath: string }> {
 	const dir = makeTempDir("@no-credential-");
 	const modelsPath = path.join(dir, "models.yml");
@@ -47,17 +59,18 @@ async function openRegistry(
 			modelsPath,
 			JSON.stringify({
 				providers: {
-					[CONFIG_PROVIDER]: {
+					[provider]: {
 						baseUrl: "https://cfg.example.com/v1",
 						api: "openai-completions",
 						apiKey: "literal:TEST_KEY",
-						models: [{ id: "cfg-model", name: "cfg-model", ...MODEL_LIMITS }],
+						models: [{ id, name: id, ...MODEL_LIMITS }],
 					},
 				},
 			}),
 		);
 	}
 	const authStorage = await AuthStorage.create(path.join(dir, "auth.db"));
+	openedAuthStores.push(authStorage);
 	return { registry: new ModelRegistry(authStorage, modelsPath, { snapshotIo: false }), authStorage, modelsPath };
 }
 
@@ -96,7 +109,18 @@ function providersListedBy(models: readonly Model<Api>[]): string[] {
 describe("ModelRegistry.getProviders", () => {
 	it("names the providers the catalog lists, in its order, whether or not the catalog is built", async () => {
 		const { registry, modelsPath } = await openRegistry(true);
-		const unbuilt = registry.getProviders();
+		const buildSpy = spyOn(catalogBuild, "buildModel");
+		let unbuilt: string[];
+		try {
+			unbuilt = registry.getProviders();
+			expect(buildSpy.mock.calls.length).toBe(0);
+		} finally {
+			buildSpy.mockRestore();
+		}
+		expect(unbuilt).not.toContain("local");
+		expect(unbuilt).not.toContain("web");
+		expect(unbuilt).toContain("openai-codex");
+
 		const catalog = registry.getAll();
 		expect(unbuilt).toEqual(providersListedBy(catalog));
 		expect(unbuilt).toContain(CONFIG_PROVIDER);
@@ -115,6 +139,49 @@ describe("ModelRegistry.getProviders", () => {
 		const reloaded = registry.getProviders();
 		expect(reloaded).toEqual(providersListedBy(registry.getAll()));
 		expect(reloaded).toContain(RUNTIME_PROVIDER);
+	});
+
+	for (const [id, hasChat] of [
+		["kokoro", false],
+		["local-chat", true],
+	] as const) {
+		it(`keeps cold and built provider lists in sync for a local/${id} overlay`, async () => {
+			const { registry } = await openRegistry(true, "local", id);
+			const buildSpy = spyOn(catalogBuild, "buildModel");
+			let cold: string[];
+			try {
+				cold = registry.getProviders();
+				expect(buildSpy.mock.calls.length).toBe(0);
+			} finally {
+				buildSpy.mockRestore();
+			}
+			expect(cold.includes("local")).toBe(hasChat);
+			const catalog = registry.getAll();
+			expect(catalog.some(model => model.provider === "local" && model.id === id)).toBe(hasChat);
+			expect(cold).toEqual(providersListedBy(catalog));
+			expect(registry.getProviders()).toEqual(cold);
+		});
+	}
+
+	it("omits cached non-chat specialist providers before and after the catalog is built", async () => {
+		const dir = makeTempDir("@no-credential-cached-runner-");
+		const modelsPath = path.join(dir, "models.yml");
+		const cacheDbPath = path.join(dir, "models.db");
+		writeModelCache(
+			"typesafe",
+			Date.now(),
+			[catalogBuild.buildModel(TYPESAFE_STATIC_MODELS[0]!)],
+			true,
+			"test-typesafe",
+			cacheDbPath,
+		);
+		const authStorage = await AuthStorage.create(path.join(dir, "auth.db"));
+		openedAuthStores.push(authStorage);
+		const registry = new ModelRegistry(authStorage, modelsPath, { snapshotIo: false });
+
+		const unbuilt = registry.getProviders();
+		expect(unbuilt).not.toContain("typesafe");
+		expect(unbuilt).toEqual(providersListedBy(registry.getAll()));
 	});
 
 	it("leaves out a provider a sign-in removed every model of, once the catalog is built", async () => {

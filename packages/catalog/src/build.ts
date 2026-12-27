@@ -17,8 +17,30 @@ import { buildGoogleCompat } from "./compat/google";
 import { buildOpenAICompat, buildOpenAIResponsesCompat, buildOpenRouterCompat } from "./compat/openai";
 import { shareCompat } from "./compat/share";
 import { resolveModelThinking } from "./model-thinking";
-import { type Api, type CompatOf, MODEL_KINDS, type Model, type ModelSpec, type WebSearchGrounding } from "./types";
+import {
+	type Api,
+	type CompatOf,
+	MODEL_KINDS,
+	type Model,
+	type ModelKind,
+	type ModelSpec,
+	type WebSearchGrounding,
+} from "./types";
 import { cleanModelName, normalizeModelCost } from "./utils";
+
+function matchSpecModelKind(spec: Pick<ModelSpec<Api>, "provider" | "kind">): ModelKind | undefined {
+	const rawKind =
+		spec.kind ?? (spec.provider === "typesafe" ? "judge" : spec.provider === "web" ? "search" : undefined);
+	return MODEL_KINDS.find(k => k === rawKind);
+}
+
+/**
+ * Effective {@link ModelKind} a raw catalog spec resolves to in {@link buildModel}.
+ * Shared so callers can classify a spec's kind without building compat or thinking metadata.
+ */
+export function resolveSpecModelKind(spec: Pick<ModelSpec<Api>, "provider" | "kind">): ModelKind {
+	return matchSpecModelKind(spec) ?? "chat";
+}
 
 function resolveProviderWebSearch(provider: string): WebSearchGrounding | undefined {
 	switch (provider) {
@@ -41,9 +63,7 @@ function resolveProviderWebSearch(provider: string): WebSearchGrounding | undefi
 
 export function buildModel<TApi extends Api>(spec: ModelSpec<TApi>): Model<TApi> {
 	const compat = shareCompat(buildCompat(spec)) as CompatOf<TApi>;
-	const rawKind =
-		spec.kind ?? (spec.provider === "typesafe" ? "judge" : spec.provider === "web" ? "search" : undefined);
-	const resolvedKind = MODEL_KINDS.find(k => k === rawKind);
+	const resolvedKind = matchSpecModelKind(spec);
 	const isSpecialistProvider = spec.provider === "typesafe" || spec.provider === "web";
 	const kind = resolvedKind === "chat" ? (isSpecialistProvider ? "chat" : undefined) : resolvedKind;
 
