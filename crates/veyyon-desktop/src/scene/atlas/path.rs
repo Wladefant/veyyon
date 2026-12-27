@@ -9,8 +9,8 @@ use std::{
 use super::{
 	AtlasManifestError,
 	resolve::{
-		canonical_or_normalized, ends_with_dir_marker, manifest_dir_of, path_has_nul,
-		path_to_posix_string, resolve_target_path,
+		ends_with_dir_marker, manifest_dir_of, path_has_nul, path_to_posix_string,
+		resolve_target_path,
 	},
 };
 
@@ -80,7 +80,7 @@ pub fn validate_out_dir_within_manifest_dir(
 		reason: format!("ancestor {} exists and is not a directory", ancestor.display()),
 	})?;
 
-	let resolved_manifest_dir = canonical_or_normalized(manifest_dir_of(manifest_path))?;
+	let resolved_manifest_dir = resolve_target_path(manifest_dir_of(manifest_path))?;
 	let resolved_out = resolve_target_path(out_dir)?;
 	if resolved_out.strip_prefix(&resolved_manifest_dir).is_err() {
 		return Err(AtlasManifestError::OutputOutsideManifestDir {
@@ -129,7 +129,7 @@ pub fn resolve_screenshot_path(
 	validate_screenshot_path(screenshot_path)?;
 	ensure_no_capture_collision(manifest_path, screenshot_path)?;
 
-	let resolved_manifest_dir = canonical_or_normalized(manifest_dir_of(manifest_path))?;
+	let resolved_manifest_dir = resolve_target_path(manifest_dir_of(manifest_path))?;
 	let resolved_screenshot = resolve_target_path(screenshot_path)?;
 
 	let Ok(relative) = resolved_screenshot.strip_prefix(&resolved_manifest_dir) else {
@@ -249,6 +249,10 @@ fn validate_screenshot_path(path: &Path) -> Result<(), AtlasManifestError> {
 			reason: "screenshot must have a .png, .webp, .jpg, or .jpeg extension".to_owned(),
 		});
 	}
+	validate_ancestors_are_dirs(path, |ancestor| AtlasManifestError::InvalidScreenshotPath {
+		path:   path.to_path_buf(),
+		reason: format!("ancestor {} exists and is not a directory", ancestor.display()),
+	})?;
 	Ok(())
 }
 

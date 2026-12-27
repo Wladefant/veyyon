@@ -323,3 +323,70 @@ fn upfront_validation_blocks_render_session_and_run_scene_before_gpu() {
 		assert_ne!(exit_code, 0, "run_scene must exit non-zero before opening any GPU window");
 	}
 }
+
+#[test]
+fn symlinked_scene_folder_fails_closed_before_opening_session_or_writing_outside() {
+	let is_empty = |dir: &Path| fs::read_dir(dir).expect("read dir").next().is_none();
+	let tree = scratch_dir("atlas-symlinked-scene-folder");
+	let registry = SceneRegistry::new();
+	let run_dir = tree.path().join("run");
+	let shots = run_dir.join("shots");
+	let outside = tree.path().join("outside");
+	fs::create_dir_all(&shots).expect("create shots dir");
+	fs::create_dir_all(&outside).expect("create outside dir");
+
+	let scene_link = shots.join("queue-card");
+	#[cfg(unix)]
+	std::os::unix::fs::symlink(&outside, scene_link).expect("symlink shots/queue-card -> outside");
+	#[cfg(windows)]
+	{
+		let out = std::process::Command::new("cmd")
+			.args(["/C", "mklink", "/J"])
+			.arg(scene_link)
+			.arg(&outside)
+			.output()
+			.expect("invoke mklink /J");
+		assert!(out.status.success(), "mklink /J failed: {}", String::from_utf8_lossy(&out.stderr));
+	}
+
+	let manifest = run_dir.join("desktop-run.json");
+	let cmd = render_cmd("queue-card/*", run_dir.join("shots"), Some(manifest.clone()), false);
+	let mut backend = StubBackend::new(std::iter::empty(), 1);
+	assert!(render_with_backend(&registry, &cmd, "dark", &mut backend).is_err());
+	assert_eq!(backend.session_opened, 0, "linked scene folder must fail before opening session");
+	assert!(backend.written_pngs.is_empty(), "linked scene folder must write no PNGs");
+	assert!(is_empty(&outside), "zero files may be written into outside target");
+	assert!(!manifest.exists(), "manifest must not be created on rejected scene folder");
+
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::symlink;
+
+		symlink(outside.join("sheet.png"), shots.join("contact-sheet.png"))
+			.expect("symlink contact-sheet.png -> outside/sheet.png");
+		let sheet_cmd = render_cmd("queue-card/rest", shots, Some(manifest), true);
+		let mut sheet_backend = StubBackend::new(std::iter::empty(), 1);
+		assert!(render_with_backend(&registry, &sheet_cmd, "dark", &mut sheet_backend).is_err());
+		assert_eq!(sheet_backend.session_opened, 0);
+		assert!(is_empty(&outside));
+
+		let w_dir = tree.path().join("w");
+		let w_run = w_dir.join("run");
+		let srv_checkout = tree.path().join("srv").join("checkout");
+		let repo = srv_checkout.join("repo");
+		fs::create_dir_all(&w_run).expect("create w/run");
+		fs::create_dir_all(&repo).expect("create srv/checkout/repo");
+		let alias = w_dir.join("alias");
+		symlink(repo, &alias).expect("symlink alias -> repo");
+		let alias_cmd = render_cmd(
+			"queue-card/rest",
+			alias.join("..").join("run").join("shots"),
+			Some(w_run.join("desktop-run.json")),
+			false,
+		);
+		let mut alias_backend = StubBackend::new(std::iter::empty(), 1);
+		assert!(render_with_backend(&registry, &alias_cmd, "dark", &mut alias_backend).is_err());
+		assert_eq!(alias_backend.session_opened, 0);
+		assert!(!srv_checkout.join("run").exists());
+	}
+}

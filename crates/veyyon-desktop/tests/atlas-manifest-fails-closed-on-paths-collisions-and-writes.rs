@@ -319,3 +319,58 @@ fn atomic_write_preserves_existing_manifest_on_failure_and_leaves_no_temp_files(
 		fs::set_permissions(&ro_manifest, writable).expect("restore writable");
 	}
 }
+
+#[cfg(unix)]
+#[test]
+fn unix_symlink_parent_traversal_cannot_escape_manifest_dir() {
+	use std::os::unix::fs::symlink;
+
+	let tree = scratch_dir("atlas-unix-symlink-parent");
+	let w_dir = tree.path().join("w");
+	let w_run = w_dir.join("run");
+	let srv_checkout = tree.path().join("srv").join("checkout");
+	let repo = srv_checkout.join("repo");
+	fs::create_dir_all(&w_run).expect("create /w/run");
+	fs::create_dir_all(&repo).expect("create /srv/checkout/repo");
+
+	let alias = w_dir.join("alias");
+	symlink(repo, &alias).expect("symlink /w/alias -> /srv/checkout/repo");
+
+	let manifest = w_run.join("desktop-run.json");
+	let escaped_out = alias.join("..").join("run").join("shots");
+	assert!(matches!(
+		validate_out_dir_within_manifest_dir(&manifest, &escaped_out),
+		Err(AtlasManifestError::OutputOutsideManifestDir { .. })
+	));
+	assert!(matches!(
+		resolve_screenshot_path(&manifest, &png_path(&escaped_out, "queue-card/rest")),
+		Err(AtlasManifestError::ScreenshotOutsideManifestDir { .. })
+	));
+
+	let alias_manifest = alias.join("..").join("run").join("desktop-run.json");
+	let w_shots = w_run.join("shots");
+	assert!(matches!(
+		validate_out_dir_within_manifest_dir(&alias_manifest, &w_shots),
+		Err(AtlasManifestError::OutputOutsideManifestDir { .. })
+	));
+	assert!(matches!(
+		resolve_screenshot_path(&alias_manifest, &png_path(&w_shots, "queue-card/rest")),
+		Err(AtlasManifestError::ScreenshotOutsideManifestDir { .. })
+	));
+
+	let srv_shots = srv_checkout.join("run").join("shots");
+	assert!(validate_out_dir_within_manifest_dir(&alias_manifest, &srv_shots).is_ok());
+	assert_eq!(
+		resolve_screenshot_path(&alias_manifest, &png_path(&srv_shots, "queue-card/rest"))
+			.expect("same physical parent resolves relative path"),
+		"shots/queue-card/rest.png"
+	);
+
+	let rel_alias = w_dir.join("rel-alias");
+	symlink(Path::new("../srv/checkout/repo"), &rel_alias).expect("create relative symlink");
+	let rel_escaped_out = rel_alias.join("..").join("run").join("shots");
+	assert!(matches!(
+		validate_out_dir_within_manifest_dir(&manifest, &rel_escaped_out),
+		Err(AtlasManifestError::OutputOutsideManifestDir { .. })
+	));
+}

@@ -182,7 +182,7 @@ fn render(
 
 struct HeadlessRenderBackend<'a> {
 	assets: &'a Assets<'a>,
-	cx:     Option<veyyon_gpui::HeadlessAppContext>,
+	cx:     Option<veyyon_desktop_scene::Headless>,
 }
 
 struct HeadlessRenderSession<'a, 'cx> {
@@ -231,6 +231,7 @@ impl RenderBackend for HeadlessRenderBackend<'_> {
 	where
 		F: FnMut(&mut dyn RenderSession<Cell = Self::Cell>) -> Result<(), Box<dyn std::error::Error>>,
 	{
+		self.cx = None;
 		let cx = self.cx.insert(headless_context()?);
 		let window = SceneWindow::open(cx, options)?;
 		let mut session = HeadlessRenderSession { assets: self.assets, window };

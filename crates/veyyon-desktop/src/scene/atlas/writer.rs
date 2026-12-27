@@ -7,7 +7,7 @@
 use std::{
 	ffi::{OsStr, OsString},
 	fs::{self, OpenOptions},
-	io::{self, Write as _},
+	io::Write as _,
 	path::{Path, PathBuf},
 	sync::atomic::{AtomicU64, Ordering},
 };
@@ -33,25 +33,29 @@ pub fn write_atlas_manifest(
 			.map_err(|source| AtlasManifestError::CreateDir { path: parent.to_path_buf(), source })?;
 	}
 	let temp_path = sibling_temp_path(path);
-	let write_result = write_and_sync(&temp_path, json.as_bytes());
-	if let Err(source) = write_result {
-		let _ = fs::remove_file(&temp_path);
-		return Err(AtlasManifestError::Write { path: path.to_path_buf(), source });
-	}
-	if let Err(source) = fs::rename(&temp_path, path) {
-		let _ = fs::remove_file(&temp_path);
-		return Err(AtlasManifestError::Write { path: path.to_path_buf(), source });
-	}
-	Ok(())
+	write_temp_and_rename(path, &temp_path, json.as_bytes())
 }
 
-fn write_and_sync(temp_path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn write_temp_and_rename(
+	path: &Path,
+	temp_path: &Path,
+	bytes: &[u8],
+) -> Result<(), AtlasManifestError> {
 	let mut file = OpenOptions::new()
 		.write(true)
 		.create_new(true)
-		.open(temp_path)?;
-	file.write_all(bytes)?;
-	file.sync_all()?;
+		.open(temp_path)
+		.map_err(|source| AtlasManifestError::Write { path: path.to_path_buf(), source })?;
+	if let Err(source) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+		drop(file);
+		let _ = fs::remove_file(temp_path);
+		return Err(AtlasManifestError::Write { path: path.to_path_buf(), source });
+	}
+	drop(file);
+	if let Err(source) = fs::rename(temp_path, path) {
+		let _ = fs::remove_file(temp_path);
+		return Err(AtlasManifestError::Write { path: path.to_path_buf(), source });
+	}
 	Ok(())
 }
 
@@ -64,5 +68,35 @@ fn sibling_temp_path(path: &Path) -> PathBuf {
 	match path.parent() {
 		Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
 		_ => PathBuf::from(name),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::io;
+
+	use veyyon_test_scratch::scratch_dir;
+
+	use super::*;
+
+	#[test]
+	fn existing_temp_file_is_not_unlinked_when_create_new_fails() {
+		let tree = scratch_dir("atlas-writer-existing-temp");
+		let manifest_path = tree.path().join("desktop-run.json");
+		let existing_temp = tree.path().join("desktop-run.json.writing.preexisting");
+		fs::write(&existing_temp, b"keep me").expect("seed pre-existing temp file");
+
+		let err = write_temp_and_rename(&manifest_path, &existing_temp, b"{}\n")
+			.expect_err("create_new must fail when temp path already exists");
+		assert!(matches!(
+			err,
+			AtlasManifestError::Write { ref source, .. }
+				if source.kind() == io::ErrorKind::AlreadyExists
+		));
+		assert_eq!(
+			fs::read(existing_temp).expect("pre-existing temp file must remain intact"),
+			b"keep me"
+		);
+		assert!(!manifest_path.exists());
 	}
 }

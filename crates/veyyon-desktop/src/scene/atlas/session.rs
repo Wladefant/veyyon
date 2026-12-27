@@ -14,7 +14,7 @@ use veyyon_desktop_scene::{RenderOptions, Scene, SceneRegistry};
 
 use super::{
 	AtlasCapture, AtlasManifest, AtlasManifestError, AtlasViewport, ensure_no_capture_collision,
-	validate_dpi_scale, validate_manifest_path, validate_metadata_token,
+	resolve_screenshot_path, validate_dpi_scale, validate_manifest_path, validate_metadata_token,
 	validate_out_dir_within_manifest_dir, write_atlas_manifest,
 };
 use crate::{
@@ -163,14 +163,14 @@ fn validate_planned_capture_paths(
 	scenes: &[Scene],
 ) -> Result<(), AtlasManifestError> {
 	if contact_sheet {
-		ensure_no_capture_collision(manifest_path, &out_dir.join("contact-sheet.png"))?;
+		let _ = resolve_screenshot_path(manifest_path, &out_dir.join("contact-sheet.png"))?;
 		for page_no in 1..=scenes.len() {
 			let page_path = out_dir.join(format!("contact-sheet-{page_no:02}.png"));
-			ensure_no_capture_collision(manifest_path, &page_path)?;
+			let _ = resolve_screenshot_path(manifest_path, &page_path)?;
 		}
 	} else {
 		for scene in scenes {
-			ensure_no_capture_collision(manifest_path, &png_path(out_dir, &scene.name))?;
+			let _ = resolve_screenshot_path(manifest_path, &png_path(out_dir, &scene.name))?;
 		}
 	}
 	Ok(())
