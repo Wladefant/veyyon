@@ -217,6 +217,29 @@ describe("OVH related-test selector", () => {
 				"packages/pkg-b/test/fixtures/server.ts": "export const fixture = false;\n",
 				"packages/pkg-a/test/server-consumer.test.ts":
 					'import * as path from "node:path";\nexport const fixture = path.join(import.meta.dir, "fixtures", "server.ts");\n',
+				"packages/pkg-a/test/fixtures/dirname-server.ts": "export type DirnameReport = { ok: boolean };\n",
+				"packages/pkg-b/test/fixtures/dirname-server.ts": "export const other = false;\n",
+				"packages/pkg-a/test/dirname-server-consumer.test.ts":
+					'import * as path from "node:path";\nimport type { DirnameReport } from "./fixtures/dirname-server.js";\nexport const fixture = path.join(import.meta.dirname, "fixtures", "dirname-server.ts");\nexport const report: DirnameReport = { ok: true };\n',
+				"packages/pkg-a/test/fixtures/resolved-server.py": "print('ok')\n",
+				"packages/pkg-a/test/sub/resolved-server-consumer.test.ts":
+					'import * as path from "node:path";\nexport const fixture = path.resolve(import.meta.dir, "..", "fixtures", "resolved-server.py");\n',
+				"packages/pkg-a/test/fixtures/single-arg.ts": "export const single = true;\n",
+				"packages/pkg-a/test/single-arg-consumer.test.ts":
+					'import { join } from "node:path";\nexport const fixture = join(import.meta.dirname, "fixtures/single-arg.ts");\n',
+				"packages/pkg-a/test/fixtures/dunder-server.ts": "export const dunder = true;\n",
+				"packages/pkg-a/test/dunder-server-consumer.test.ts":
+					'import { resolve as resolvePath } from "node:path";\nexport const fixture = resolvePath(__dirname, "fixtures/dunder-server.ts");\n',
+				"packages/pkg-a/test/fixtures/url-server.ts": "export const urlFixture = true;\n",
+				"packages/pkg-a/test/url-server-consumer.test.ts":
+					'import { dirname, resolve } from "node:path";\nimport { fileURLToPath } from "node:url";\nexport const fixture = resolve(dirname(fileURLToPath(import.meta.url)), "fixtures", "url-server.ts");\n',
+				"packages/pkg-a/test/fixtures/abs-only.ts": "export const absOnly = true;\n",
+				"packages/pkg-a/test/fixtures/escape-only.ts": "export const escapeOnly = true;\n",
+				"packages/pkg-a/test/fixtures/non-path.ts": "export const nonPath = true;\n",
+				"packages/pkg-a/test/path-negative-controls.test.ts":
+					'import * as path from "node:path";\nexport const abs = path.resolve(import.meta.dirname, "/fixtures", "abs-only.ts");\nexport const escaped = path.join(import.meta.dirname, "..", "..", "..", "..", "packages", "pkg-a", "test", "fixtures", "escape-only.ts");\n',
+				"packages/pkg-a/test/non-path-resolve.test.ts":
+					'import { join } from "node:path";\nconst resolve = (...parts: string[]) => parts.join("/");\nexport const joined = join(import.meta.dirname, "other");\nexport const fixture = resolve(import.meta.dirname, "fixtures", "non-path.ts");\n',
 				"packages/pkg-a/src/mod-a.ts": 'export const a = "alpha";\n',
 				"packages/pkg-a/src/mod-b.ts": 'console.log("barrel side effect");\nexport const b = "beta";\n',
 				"packages/pkg-a/src/types.ts": "export type SharedType = { value: string };\n",
@@ -263,6 +286,46 @@ describe("OVH related-test selector", () => {
 		it("does not select the consumer for an equally named fixture in another package", () => {
 			const output = runSelector(["packages/pkg-b/test/fixtures/server.ts"], { cwd: fixtureDir });
 			expect(parseSelectedTests(output)).toEqual([]);
+		});
+
+		it("selects import.meta.dirname split fixture consumers even when their only static import is type-only under --typecheck-planned", () => {
+			const output = runSelector(["packages/pkg-a/test/fixtures/dirname-server.ts"], {
+				cwd: fixtureDir,
+				extraArgs: ["--typecheck-planned"],
+			});
+			expect(parseSelectedTests(output)).toEqual(["packages/pkg-a/test/dirname-server-consumer.test.ts"]);
+			const otherPackage = runSelector(["packages/pkg-b/test/fixtures/dirname-server.ts"], {
+				cwd: fixtureDir,
+				extraArgs: ["--typecheck-planned"],
+			});
+			expect(parseSelectedTests(otherPackage)).toEqual([]);
+		});
+
+		it("selects path.resolve, 2-arg join, __dirname, and fileURLToPath(import.meta.url) fixture consumers", () => {
+			expect(
+				parseSelectedTests(runSelector(["packages/pkg-a/test/fixtures/resolved-server.py"], { cwd: fixtureDir })),
+			).toEqual(["packages/pkg-a/test/sub/resolved-server-consumer.test.ts"]);
+			expect(
+				parseSelectedTests(runSelector(["packages/pkg-a/test/fixtures/single-arg.ts"], { cwd: fixtureDir })),
+			).toEqual(["packages/pkg-a/test/single-arg-consumer.test.ts"]);
+			expect(
+				parseSelectedTests(runSelector(["packages/pkg-a/test/fixtures/dunder-server.ts"], { cwd: fixtureDir })),
+			).toEqual(["packages/pkg-a/test/dunder-server-consumer.test.ts"]);
+			expect(
+				parseSelectedTests(runSelector(["packages/pkg-a/test/fixtures/url-server.ts"], { cwd: fixtureDir })),
+			).toEqual(["packages/pkg-a/test/url-server-consumer.test.ts"]);
+		});
+
+		it("does not link absolute path.resolve segments, out-of-repo joins, or non-path resolve helpers when node:path is imported", () => {
+			expect(
+				parseSelectedTests(runSelector(["packages/pkg-a/test/fixtures/abs-only.ts"], { cwd: fixtureDir })),
+			).toEqual([]);
+			expect(
+				parseSelectedTests(runSelector(["packages/pkg-a/test/fixtures/escape-only.ts"], { cwd: fixtureDir })),
+			).toEqual([]);
+			expect(
+				parseSelectedTests(runSelector(["packages/pkg-a/test/fixtures/non-path.ts"], { cwd: fixtureDir })),
+			).toEqual([]);
 		});
 
 		it("retains consumer when importing a value re-exported by a barrel from changed module", () => {

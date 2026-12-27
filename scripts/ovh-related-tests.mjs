@@ -287,37 +287,90 @@ for (const target of changedSet) {
 const refReverse = new Map();
 const tracked = new Set(allTracked);
 
-function pathJoinBindings(ast) {
+function pathRelativeBindings(ast) {
   const namespaces = new Set();
-  const functions = new Set();
+  const joinFunctions = new Set();
+  const resolveFunctions = new Set();
+  const dirnameFunctions = new Set();
+  const urlNamespaces = new Set();
+  const fileUrlFunctions = new Set();
   for (const statement of ast.statements) {
-    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) ||
-        !['node:path', 'path'].includes(statement.moduleSpecifier.text)) continue;
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
+    const spec = statement.moduleSpecifier.text;
     const clause = statement.importClause;
     if (!clause || clause.isTypeOnly) continue;
-    if (clause.name) namespaces.add(clause.name.text);
-    const bindings = clause.namedBindings;
-    if (!bindings) continue;
-    if (ts.isNamespaceImport(bindings)) namespaces.add(bindings.name.text);
-    else for (const element of bindings.elements) {
-      if (!element.isTypeOnly && (element.propertyName ?? element.name).text === 'join') functions.add(element.name.text);
+    if (['node:path', 'path', 'node:path/posix', 'path/posix'].includes(spec)) {
+      if (clause.name) namespaces.add(clause.name.text);
+      const bindings = clause.namedBindings;
+      if (!bindings) continue;
+      if (ts.isNamespaceImport(bindings)) namespaces.add(bindings.name.text);
+      else for (const element of bindings.elements) {
+        if (element.isTypeOnly) continue;
+        const imported = (element.propertyName ?? element.name).text;
+        if (imported === 'join') joinFunctions.add(element.name.text);
+        else if (imported === 'resolve') resolveFunctions.add(element.name.text);
+        else if (imported === 'dirname') dirnameFunctions.add(element.name.text);
+      }
+    } else if (['node:url', 'url'].includes(spec)) {
+      if (clause.name) urlNamespaces.add(clause.name.text);
+      const bindings = clause.namedBindings;
+      if (!bindings) continue;
+      if (ts.isNamespaceImport(bindings)) urlNamespaces.add(bindings.name.text);
+      else for (const element of bindings.elements) {
+        if (!element.isTypeOnly && (element.propertyName ?? element.name).text === 'fileURLToPath') {
+          fileUrlFunctions.add(element.name.text);
+        }
+      }
     }
   }
-  return { namespaces, functions };
+  return { namespaces, joinFunctions, resolveFunctions, dirnameFunctions, urlNamespaces, fileUrlFunctions };
 }
 
-function splitFixturePath(node, consumer, joins) {
+function isImportMetaProperty(expr, property) {
+  return ts.isPropertyAccessExpression(expr) && expr.name.text === property &&
+    ts.isMetaProperty(expr.expression) && expr.expression.keywordToken === ts.SyntaxKind.ImportKeyword;
+}
+
+function isPathMethodCall(call, method, namespaces, functions) {
+  if (ts.isIdentifier(call)) return functions.has(call.text);
+  if (!ts.isPropertyAccessExpression(call) || call.name.text !== method) return false;
+  if (ts.isIdentifier(call.expression)) return namespaces.has(call.expression.text);
+  return ts.isPropertyAccessExpression(call.expression) && call.expression.name.text === 'posix' &&
+    ts.isIdentifier(call.expression.expression) && namespaces.has(call.expression.expression.text);
+}
+
+function isConsumerDirExpr(expr, bindings) {
+  if (isImportMetaProperty(expr, 'dir') || isImportMetaProperty(expr, 'dirname')) return true;
+  if (ts.isIdentifier(expr) && expr.text === '__dirname') return true;
+  if (ts.isCallExpression(expr) && expr.arguments.length === 1 &&
+      isPathMethodCall(expr.expression, 'dirname', bindings.namespaces, bindings.dirnameFunctions)) {
+    const [arg] = expr.arguments;
+    if (ts.isCallExpression(arg) && arg.arguments.length === 1 && isImportMetaProperty(arg.arguments[0], 'url')) {
+      const target = arg.expression;
+      if (ts.isIdentifier(target)) return bindings.fileUrlFunctions.has(target.text);
+      return ts.isPropertyAccessExpression(target) && target.name.text === 'fileURLToPath' &&
+        ts.isIdentifier(target.expression) && bindings.urlNamespaces.has(target.expression.text);
+    }
+  }
+  return false;
+}
+
+function splitFixturePath(node, consumer, bindings) {
+  if (node.arguments.length < 2) return null;
   const [dir] = node.arguments;
-  if (node.arguments.length < 3 || !ts.isPropertyAccessExpression(dir) || dir.name.text !== 'dir' ||
-      !ts.isMetaProperty(dir.expression) || dir.expression.keywordToken !== ts.SyntaxKind.ImportKeyword) return null;
+  if (!isConsumerDirExpr(dir, bindings)) return null;
   const call = node.expression;
-  const isJoin = ts.isIdentifier(call) ? joins.functions.has(call.text) :
-    ts.isPropertyAccessExpression(call) && call.name.text === 'join' &&
-    ts.isIdentifier(call.expression) && joins.namespaces.has(call.expression.text);
-  if (!isJoin) return null;
+  const method = isPathMethodCall(call, 'join', bindings.namespaces, bindings.joinFunctions) ? 'join' :
+    isPathMethodCall(call, 'resolve', bindings.namespaces, bindings.resolveFunctions) ? 'resolve' : null;
+  if (!method) return null;
   const parts = node.arguments.slice(1);
   if (!parts.every(part => ts.isStringLiteral(part) || ts.isNoSubstitutionTemplateLiteral(part))) return null;
-  return path.posix.join(path.posix.dirname(consumer), ...parts.map(part => part.text));
+  const segments = parts.map(part => part.text);
+  if (segments.some(seg => seg.includes('\0') || seg.includes('\\') || /^[A-Za-z]:/.test(seg))) return null;
+  if (method === 'resolve' && segments.some(seg => seg.startsWith('/'))) return null;
+  const resolved = path.posix.join(path.posix.dirname(consumer), ...segments);
+  if (!resolved || resolved === '.' || resolved === '..' || resolved.startsWith('../') || resolved.startsWith('/')) return null;
+  return resolved;
 }
 
 const quotedPath = /(['"])([^'"\r\n]{1,512})\1/g;
@@ -329,15 +382,16 @@ for (const consumer of allTracked) {
   const moduleRanges = [];
   if (jsTsRx.test(consumer)) {
     const { ast } = astFor(consumer);
-    const joins = pathJoinBindings(ast);
+    const pathBindings = pathRelativeBindings(ast);
+    const hasPathCalls = pathBindings.namespaces.size || pathBindings.joinFunctions.size || pathBindings.resolveFunctions.size;
     for (const statement of ast.statements) {
       if ((ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement)) && statement.moduleSpecifier) moduleRanges.push([statement.moduleSpecifier.getStart(ast), statement.moduleSpecifier.getEnd()]);
     }
     const visit = node => {
       if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) literalsFound.push({ value: node.text, start: node.getStart(ast) });
       // Follow only exact tracked paths, not basename matches across packages.
-      if (ts.isCallExpression(node) && (joins.namespaces.size || joins.functions.size)) {
-        const target = splitFixturePath(node, consumer, joins);
+      if (ts.isCallExpression(node) && hasPathCalls) {
+        const target = splitFixturePath(node, consumer, pathBindings);
         if (target && target !== consumer && (tracked.has(target) || deletedChanged.has(target))) edge(refReverse, target, consumer);
       }
       if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(node.expression) && node.expression.text === 'require'))) {
