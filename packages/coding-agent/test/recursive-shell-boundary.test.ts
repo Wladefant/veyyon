@@ -533,6 +533,21 @@ describe("recursive delete indirection", () => {
 		"[[ x == $$'\\' && y =~ b|#c ]]; rm -rf victim",
 		'echo "$(case x in x) echo \'"\';; esac)"; [[ a =~ b|#c ]]; rm -rf victim',
 		'echo "$(case "$x" in (x) echo \'"\';; esac)"; [[ a =~ b|#c ]]; rm -rf victim',
+		// v12 — monotone )# comment parity vs word-paren )# neutralization
+		"f()# don't keep temp files\n{ :; }\nrm -rf victim",
+		"time (true)# don't\nrm -rf victim",
+		"time -p (true)# don't\nrm -rf victim",
+		"coproc (true)# don't\nrm -rf victim",
+		"function f (true)# don't\nrm -rf victim",
+		"case x in (x)# don't\n;; esac\nrm -rf victim",
+		": <(case x in x)# don't\nrm -rf victim",
+		": $(true)#; [[ a =~ b|#c ]]; rm -rf victim",
+		"a=(1)#'\n'; [[ a =~ b|#c ]]; rm -rf victim",
+		": <(true)#'\n'; [[ a =~ b|#c ]]; rm -rf victim",
+		": $(true)#'\n'; [[ a =~ b|#c ]]; rm -rf victim",
+		"a=(1)#''; [[ a =~ b|#c ]]; rm -rf victim",
+		": <(true)#''; [[ a =~ b|#c ]]; rm -rf victim",
+		": $(true)#''; [[ a =~ b|#c ]]; rm -rf victim",
 	])("refuses %s before shell dispatch", command => {
 		expect(findRecursiveShellDeleteDenial(command, {})).toBeDefined();
 	});
@@ -614,6 +629,9 @@ describe("recursive delete indirection", () => {
 		"[[ -n a # previously: cd x; rm -rf ./dist\n]] && echo ok",
 		"[[ (x =~ (a)]])]] && echo ok # rm -rf ./dist",
 		"cat <<EOF > notes.md\n[[\nEOF\necho ok # usage: make && rm -rf ./dist\n[[ -d x ]] && echo ok",
+		"f()# was: x && rm -rf ./dist\n{ :; }",
+		"time (true)# was: x && rm -rf ./dist",
+		"case x in (x)# was: x && rm -rf ./dist\n;; esac",
 		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion under test
 		"echo $(( ${a:-1} + 2 ))",
 		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion under test
@@ -770,6 +788,12 @@ describe("heredoc and arithmetic lexer parity across guards", () => {
 		"echo $$'\\'; [[ a =~ b|#c ]]; rm -rf / #'",
 		"echo $${; [[ a =~ b|#c ]]; rm -rf /",
 		'echo "$(case x in x) echo \'"\';; esac)"; [[ a =~ b|#c ]]; rm -rf /',
+		"f()# don't keep temp files\n{ :; }\nrm -rf /",
+		"time (true)# don't\nchmod -R 777 /",
+		"coproc (true)# don't\nchmod -R 777 /",
+		"case x in (x)# don't\n;; esac\nrm -rf /",
+		": <(case x in x)# don't\nrm -rf /",
+		": $(true)#; [[ a =~ b|#c ]]; rm -rf /",
 		": # '\n[[ x =~ a|#b ]]; rm -rf /\n: # '",
 		"[[ a == b ]] && : # ((\nchmod -R 777 /\n: ))",
 		"(\n(# ((\nchmod -R 777 /\n: ))",
@@ -816,6 +840,17 @@ describe("heredoc and arithmetic lexer parity across guards", () => {
 		"echo $$'\\'; [[ a =~ b|#c ]]; pkill node #'",
 		"echo $${; [[ a =~ b|#c ]]; pkill node",
 		'echo "$(case x in x) echo \'"\';; esac)"; [[ a =~ b|#c ]]; pkill node',
+		"f()# don't keep temp files\n{ :; }\npkill node",
+		"time (true)# don't\npkill node",
+		"time -p (true)# don't\npkill node",
+		"coproc (true)# don't\npkill node",
+		"function f (true)# don't\npkill node",
+		"case x in (x)# don't\n;; esac\npkill node",
+		": <(case x in x)# don't\npkill node",
+		": $(true)#; [[ a =~ b|#c ]]; pkill node",
+		"a=(1)#'\n'; pkill node",
+		": <(true)#'\n'; pkill node",
+		": $(true)#'\n'; pkill node",
 		": # '\n[[ x =~ a|#b ]]; pkill node\n: # '",
 		": # ((\npkill node\n: ))",
 		": # $[\npkill node\n: ]",
@@ -845,6 +880,10 @@ describe("heredoc and arithmetic lexer parity across guards", () => {
 		expect(bashCredentialTargets(": # ((\ncat ~/.ssh/id_rsa\n: ))", { HOME: "/home/tester" })).toContain(
 			"/home/tester/.ssh/id_rsa",
 		);
+		expect(bashCredentialTargets("f()# don't\n{ :; }\ncat ~/.ssh/id_rsa", { HOME: "/home/tester" })).toContain(
+			"/home/tester/.ssh/id_rsa",
+		);
+		expect(isHomedirUnsafePackageCommand("f()# don't\n{ :; }\nnpm install express")).toBe(true);
 	});
 
 	it.each([
@@ -858,6 +897,9 @@ describe("heredoc and arithmetic lexer parity across guards", () => {
 		"cat <<EOF > notes.md\n[[\nEOF\necho ok # usage: make && rm -rf ./dist\n[[ -d x ]] && echo ok",
 		"a=(1) # comment: rm -rf ./dist; pkill node\n[[ -d x ]] && echo ok",
 		"case x in x)#comment: rm -rf ./dist\n[[ -d x ]] && echo ok;; esac",
+		"f()# was: x && rm -rf ./dist\n{ :; }",
+		"time (true)# was: x && rm -rf ./dist",
+		"case x in (x)# was: x && rm -rf ./dist\n;; esac",
 	])("keeps comments outside [[ ... ]] inert across all guards in %s", command => {
 		expect(findRecursiveShellDeleteDenial(command, {})).toBeUndefined();
 		expect(findCriticalBashRisk(command, "/home/tester", [], {})).toBeUndefined();
