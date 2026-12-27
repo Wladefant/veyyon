@@ -101,10 +101,17 @@ afterAll(() => {
 	for (const scratch of scratches) scratch.removeSync();
 });
 
+const PRECONDITION_GATED_TOOLS = ["debug", "github", "secret_request", "ssh"] as const;
+
 describe("a session builds the schema of no tool it has not activated", () => {
 	it("constructs every built-in and hidden factory's tool, so every tool is checked", () => {
 		expect(cold.unbuiltFactories).toEqual([]);
 		expect(prewarmed.unbuiltFactories).toEqual([]);
+	});
+
+	it("registers precondition-gated tools on both cold and prewarmed sessions", () => {
+		expect(PRECONDITION_GATED_TOOLS.filter(name => !cold.sessionTools.includes(name))).toEqual([]);
+		expect(PRECONDITION_GATED_TOOLS.filter(name => !prewarmed.sessionTools.includes(name))).toEqual([]);
 	});
 
 	it("checks a tool schema for every tool the session registers, with inactive tools among them", () => {
