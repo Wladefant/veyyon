@@ -150,6 +150,7 @@ resolve_workspace_relpath() {
 	local raw_target=$1
 	local norm_root=$2
 	local norm_phys_root=$3
+	local rel_prefix=${4:-../../}
 	local rel=""
 	local norm_target=""
 	[ -n "$raw_target" ] || return 1
@@ -159,8 +160,8 @@ resolve_workspace_relpath() {
 		esac
 	fi
 	case "$raw_target" in
-	../../*)
-		rel=${raw_target#../../}
+	"${rel_prefix}"*)
+		rel=${raw_target#"$rel_prefix"}
 		;;
 	/* | [A-Za-z]:/* | //?/*)
 		norm_target=$(normalize_host_path "$raw_target")
@@ -183,7 +184,147 @@ resolve_workspace_relpath() {
 		esac
 	done
 	is_safe_relpath "$rel" || return 1
+	case "$rel" in
+	node_modules | node_modules/*) return 1 ;;
+	esac
 	printf '%s\n' "$rel"
+}
+
+is_safe_workspace_pattern() {
+	case "$1" in
+	"" | /* | . | ./* | .. | ../* | */. | */./* | */.. | */../* | *'*'*'*'* | *'*'*/*) return 1 ;;
+	*) return 0 ;;
+	esac
+}
+
+extract_workspace_patterns() {
+	local manifest="$1/package.json"
+	local flat=""
+	local after=""
+	local list=""
+	[ -f "$manifest" ] || return 0
+	flat=$(tr '\n\r\t' '   ' <"$manifest")
+	case "$flat" in
+	*'"workspaces"'*)
+		after=${flat#*'"workspaces"'}
+		after=${after#*:}
+		while [ "${after# }" != "$after" ]; do
+			after=${after# }
+		done
+		case "$after" in
+		'['*)
+			list=${after#'['}
+			list=${list%%']'*}
+			;;
+		'{'*)
+			case "$after" in
+			*'"packages"'*)
+				after=${after#*'"packages"'}
+				after=${after#*:}
+				while [ "${after# }" != "$after" ]; do
+					after=${after# }
+				done
+				case "$after" in
+				'['*)
+					list=${after#'['}
+					list=${list%%']'*}
+					;;
+				esac
+				;;
+			esac
+			;;
+		esac
+		;;
+	esac
+	[ -n "$list" ] || return 0
+	printf '%s\n' "$list" | grep -oE '"[A-Za-z0-9._/*-]+"' | tr -d '"' || true
+}
+
+read_package_name() {
+	local pkg_file=$1
+	local tab=$'\t'
+	local name=""
+	[ -f "$pkg_file" ] || return 1
+	name=$(tr -d '\r' <"$pkg_file" | sed -n -e 's/^  "name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' -e "s/^${tab}\"name\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -n1)
+	if [ -z "$name" ]; then
+		name=$(tr -d '\r' <"$pkg_file" | sed -n 's/^[[:space:]]*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)
+	fi
+	if [ -z "$name" ]; then
+		name=$(tr '\n\r\t' '   ' <"$pkg_file" | grep -oE '"name"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n1 | sed 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/' || true)
+	fi
+	case "$name" in
+	"" | *..* | /* | */ | *' '* | *'\'*) return 1 ;;
+	@*/*/*) return 1 ;;
+	@*/* | [A-Za-z0-9._-]*)
+		printf '%s\n' "$name"
+		return 0
+		;;
+	*) return 1 ;;
+	esac
+}
+
+list_declared_workspace_packages() {
+	local tree_root=$1
+	local pat=""
+	local pat_parent=""
+	local pat_seg=""
+	local prefix=""
+	local suffix=""
+	local dir=""
+	local pkg_name=""
+	[ -f "$tree_root/package.json" ] || return 0
+	while IFS= read -r pat; do
+		[ -n "$pat" ] || continue
+		is_safe_workspace_pattern "$pat" || continue
+		case "$pat" in
+		*'*'*)
+			case "$pat" in
+			*/*)
+				pat_parent=${pat%/*}
+				pat_seg=${pat##*/}
+				prefix=${pat_seg%%\**}
+				suffix=${pat_seg#*\*}
+				for dir in "$tree_root/$pat_parent/$prefix"*"$suffix"; do
+					[ -d "$dir" ] && [ -f "$dir/package.json" ] || continue
+					if pkg_name=$(read_package_name "$dir/package.json"); then
+						printf '%s\n' "$pkg_name"
+					fi
+				done
+				;;
+			*)
+				prefix=${pat%%\**}
+				suffix=${pat#*\*}
+				for dir in "$tree_root/$prefix"*"$suffix"; do
+					[ -d "$dir" ] && [ -f "$dir/package.json" ] || continue
+					if pkg_name=$(read_package_name "$dir/package.json"); then
+						printf '%s\n' "$pkg_name"
+					fi
+				done
+				;;
+			esac
+			;;
+		*)
+			if [ -d "$tree_root/$pat" ] && [ -f "$tree_root/$pat/package.json" ]; then
+				if pkg_name=$(read_package_name "$tree_root/$pat/package.json"); then
+					printf '%s\n' "$pkg_name"
+				fi
+			fi
+			;;
+		esac
+	done <<EOF
+$(extract_workspace_patterns "$tree_root")
+EOF
+}
+
+is_in_newline_list() {
+	local needle=$1
+	local haystack=$2
+	local nl=$'\n'
+	[ -n "$needle" ] && [ -n "$haystack" ] || return 1
+	case "${nl}${haystack}${nl}" in
+	*"${nl}${needle}${nl}"*) return 0 ;;
+	*) return 1 ;;
+	esac
 }
 
 has_cmd_metachars() {
@@ -262,9 +403,15 @@ unlink_entry() {
 	fi
 }
 
+created_workspace_scopes=""
+linked_workspace_entries=""
+
 unlink_node_modules() {
 	local dst="$1/node_modules"
 	local entry=""
+	local scope=""
+	local scopes="@veyyon"
+	local nl=$'\n'
 	[ -d "$dst" ] || [ -L "$dst" ] || return 0
 	if [ -L "$dst" ]; then
 		if ! rm -f "$dst"; then
@@ -273,20 +420,35 @@ unlink_node_modules() {
 		fi
 		return 0
 	fi
-	if [ -d "$dst/@veyyon" ] && [ ! -L "$dst/@veyyon" ]; then
-		for entry in "$dst/@veyyon"/* "$dst/@veyyon"/.[!.]* "$dst/@veyyon"/..?*; do
-			unlink_entry "$entry" || return 1
-		done
-		if ! rmdir "$dst/@veyyon"; then
-			echo "pre-push: failed to remove directory $dst/@veyyon." >&2
-			return 1
-		fi
-	elif [ -L "$dst/@veyyon" ]; then
-		if ! rm -f "$dst/@veyyon"; then
-			echo "pre-push: failed to unlink symlink $dst/@veyyon." >&2
-			return 1
-		fi
+	if [ -n "$created_workspace_scopes" ]; then
+		while IFS= read -r scope; do
+			[ -n "$scope" ] || continue
+			if ! is_in_newline_list "$scope" "$scopes"; then
+				scopes="${scopes}${nl}${scope}"
+			fi
+		done <<EOF
+$created_workspace_scopes
+EOF
 	fi
+	while IFS= read -r scope; do
+		[ -n "$scope" ] || continue
+		if [ -d "$dst/$scope" ] && [ ! -L "$dst/$scope" ]; then
+			for entry in "$dst/$scope"/* "$dst/$scope"/.[!.]* "$dst/$scope"/..?*; do
+				unlink_entry "$entry" || return 1
+			done
+			if ! rmdir "$dst/$scope"; then
+				echo "pre-push: failed to remove directory $dst/$scope." >&2
+				return 1
+			fi
+		elif [ -L "$dst/$scope" ]; then
+			if ! rm -f "$dst/$scope"; then
+				echo "pre-push: failed to unlink symlink $dst/$scope." >&2
+				return 1
+			fi
+		fi
+	done <<EOF
+$scopes
+EOF
 	for entry in "$dst"/* "$dst"/.[!.]* "$dst"/..?*; do
 		unlink_entry "$entry" || return 1
 	done
@@ -296,6 +458,30 @@ unlink_node_modules() {
 	fi
 }
 
+verify_single_workspace_link() {
+	local link=$1
+	local wt_root=$2
+	local norm_wt=$3
+	local norm_phys_wt=$4
+	local resolved=""
+	local norm_resolved=""
+	[ -L "$link" ] || [ -e "$link" ] || return 0
+	resolved=$(cd "$link" 2>/dev/null && pwd -P || true)
+	if [ -z "$resolved" ]; then
+		echo "pre-push: REFUSED. Worktree workspace link $link does not resolve inside $wt_root." >&2
+		return 1
+	fi
+	norm_resolved=$(normalize_host_path "$resolved")
+	if strip_root_prefix "$norm_resolved" "$norm_wt" >/dev/null; then
+		return 0
+	fi
+	if [ "$norm_phys_wt" != "$norm_wt" ] && strip_root_prefix "$norm_resolved" "$norm_phys_wt" >/dev/null; then
+		return 0
+	fi
+	echo "pre-push: REFUSED. Worktree workspace link $link resolves outside $wt_root ($resolved)." >&2
+	return 1
+}
+
 verify_worktree_workspace_links() {
 	local wt_root=$1
 	local wt_scope="$wt_root/node_modules/@veyyon"
@@ -303,29 +489,60 @@ verify_worktree_workspace_links() {
 	local phys_wt=""
 	local norm_phys_wt=""
 	local link=""
-	local resolved=""
-	local norm_resolved=""
-	[ -d "$wt_scope" ] || return 0
+	if [ -z "$linked_workspace_entries" ] && [ ! -d "$wt_scope" ]; then
+		return 0
+	fi
 	norm_wt=$(normalize_host_path "$wt_root")
 	phys_wt=$(cd "$wt_root" 2>/dev/null && pwd -P || printf '%s' "$wt_root")
 	norm_phys_wt=$(normalize_host_path "$phys_wt")
-	for link in "$wt_scope"/*; do
-		[ -L "$link" ] || [ -e "$link" ] || continue
-		resolved=$(cd "$link" 2>/dev/null && pwd -P || true)
-		if [ -z "$resolved" ]; then
-			echo "pre-push: REFUSED. Worktree workspace link $link does not resolve inside $wt_root." >&2
-			return 1
-		fi
-		norm_resolved=$(normalize_host_path "$resolved")
-		if strip_root_prefix "$norm_resolved" "$norm_wt" >/dev/null; then
-			continue
-		fi
-		if [ "$norm_phys_wt" != "$norm_wt" ] && strip_root_prefix "$norm_resolved" "$norm_phys_wt" >/dev/null; then
-			continue
-		fi
-		echo "pre-push: REFUSED. Worktree workspace link $link resolves outside $wt_root ($resolved)." >&2
+	if [ -n "$linked_workspace_entries" ]; then
+		while IFS= read -r link; do
+			[ -n "$link" ] || continue
+			verify_single_workspace_link "$link" "$wt_root" "$norm_wt" "$norm_phys_wt" || return 1
+		done <<EOF
+$linked_workspace_entries
+EOF
+	fi
+	if [ -d "$wt_scope" ]; then
+		for link in "$wt_scope"/*; do
+			[ -L "$link" ] || [ -e "$link" ] || continue
+			if is_in_newline_list "$link" "$linked_workspace_entries"; then
+				continue
+			fi
+			verify_single_workspace_link "$link" "$wt_root" "$norm_wt" "$norm_phys_wt" || return 1
+		done
+	fi
+}
+
+link_workspace_entry() {
+	local wt_root=$1
+	local src_entry=$2
+	local dst_entry=$3
+	local pkg_label=$4
+	local rel_prefix=$5
+	local norm_root=$6
+	local norm_phys_root=$7
+	local target=""
+	local rel_target=""
+	local nl=$'\n'
+	target=$(readlink "$src_entry" 2>/dev/null || true)
+	# Every workspace member is linked relative to the repository root (or via an absolute
+	# NTFS junction on Windows), whatever root it sits under: `../../packages/ai`,
+	# `../../hosts/terminal/engine`, `../../plugins/web`, `../../kernel`, or unscoped
+	# `../plugins/argot` and `../clients/python/veybot/web`. Matching `@veyyon/*` alone
+	# left unscoped workspace packages pointing straight back to the dirty tree (or a
+	# poisoned sibling worktree), giving a module two identities or reading uncommitted edits.
+	if ! rel_target=$(resolve_workspace_relpath "$target" "$norm_root" "$norm_phys_root" "$rel_prefix"); then
+		echo "pre-push: REFUSED. Workspace link $src_entry resolves outside $repo_root (${target:-not a link})." >&2
+		echo "          Repair workspace links in node_modules (e.g. bun install) or push with VEYYON_SKIP_PREPUSH=1." >&2
 		return 1
-	done
+	fi
+	if [ ! -e "$wt_root/$rel_target" ]; then
+		echo "pre-push: skipping $pkg_label -> $rel_target (target absent from checked-out commit; e.g. uncommitted package or nested worktree path)" >&2
+		return 0
+	fi
+	link_entry "$wt_root/$rel_target" "$dst_entry" || return 1
+	linked_workspace_entries="${linked_workspace_entries}${linked_workspace_entries:+$nl}$dst_entry"
 }
 
 link_node_modules() {
@@ -333,45 +550,99 @@ link_node_modules() {
 	local dst="$1/node_modules"
 	local entry=""
 	local name=""
+	local scope=""
+	local pkg_id=""
 	local target=""
 	local rel_target=""
 	local norm_repo_root=""
 	local phys_repo_root=""
 	local norm_phys_repo_root=""
+	local declared_workspaces=""
+	local workspace_scopes="@veyyon"
+	local nl=$'\n'
+	created_workspace_scopes=""
+	linked_workspace_entries=""
 	[ -d "$src" ] || return 0
 	mkdir -p "$dst"
-	for entry in "$src"/* "$src"/.[!.]* "$src"/..?*; do
-		[ -e "$entry" ] || continue
-		name=${entry##*/}
-		[ "$name" = "@veyyon" ] && continue
-		link_entry "$entry" "$dst/$name"
-	done
-	[ -d "$src/@veyyon" ] || return 0
-	mkdir -p "$dst/@veyyon"
 	norm_repo_root=$(normalize_host_path "$repo_root")
 	phys_repo_root=$(cd "$repo_root" 2>/dev/null && pwd -P || printf '%s' "$repo_root")
 	norm_phys_repo_root=$(normalize_host_path "$phys_repo_root")
-	for entry in "$src/@veyyon"/*; do
+	declared_workspaces=$(
+		{
+			list_declared_workspace_packages "$repo_root"
+			list_declared_workspace_packages "$1"
+		} | sort -u
+	)
+	if [ -n "$declared_workspaces" ]; then
+		while IFS= read -r pkg_id; do
+			case "$pkg_id" in
+			@*/*)
+				scope=${pkg_id%%/*}
+				if ! is_in_newline_list "$scope" "$workspace_scopes"; then
+					workspace_scopes="${workspace_scopes}${nl}${scope}"
+				fi
+				;;
+			esac
+		done <<EOF
+$declared_workspaces
+EOF
+	fi
+	for entry in "$src"/* "$src"/.[!.]* "$src"/..?*; do
 		[ -L "$entry" ] || [ -e "$entry" ] || continue
 		name=${entry##*/}
-		target=$(readlink "$entry" 2>/dev/null || true)
-		# Every workspace member is linked relative to the repository root, whatever root it sits
-		# under: `../../packages/ai`, `../../hosts/terminal/engine`, `../../plugins/web`,
-		# `../../kernel`. Matching `packages/*` alone sent the other eight back to the dirty tree,
-		# which is the failure this whole function exists to prevent, and it also gave a module two
-		# identities in one program: `@veyyon/tui` resolved outside the checkout while a relative
-		# import of the same file resolved inside it.
-		if ! rel_target=$(resolve_workspace_relpath "$target" "$norm_repo_root" "$norm_phys_repo_root"); then
-			echo "pre-push: REFUSED. Workspace link $entry resolves outside $repo_root (${target:-not a link})." >&2
-			echo "          Repair node_modules/@veyyon links (e.g. bun install) or push with VEYYON_SKIP_PREPUSH=1." >&2
-			return 1
-		fi
-		if [ ! -e "$1/$rel_target" ]; then
-			echo "pre-push: skipping @veyyon/$name -> $rel_target (target absent from checked-out commit; e.g. uncommitted package or nested worktree path)" >&2
+		if is_in_newline_list "$name" "$workspace_scopes"; then
 			continue
 		fi
-		link_entry "$1/$rel_target" "$dst/@veyyon/$name"
+		if is_in_newline_list "$name" "$declared_workspaces"; then
+			link_workspace_entry "$1" "$entry" "$dst/$name" "$name" "../" "$norm_repo_root" "$norm_phys_repo_root" || return 1
+			continue
+		fi
+		if [ -L "$entry" ]; then
+			target=$(readlink "$entry" 2>/dev/null || true)
+			if [ -n "$target" ] && rel_target=$(resolve_workspace_relpath "$target" "$norm_repo_root" "$norm_phys_repo_root" "../"); then
+				if [ ! -e "$1/$rel_target" ]; then
+					echo "pre-push: skipping $name -> $rel_target (target absent from checked-out commit; e.g. uncommitted package or nested worktree path)" >&2
+					continue
+				fi
+				link_entry "$1/$rel_target" "$dst/$name" || return 1
+				linked_workspace_entries="${linked_workspace_entries}${linked_workspace_entries:+$nl}$dst/$name"
+				continue
+			fi
+		fi
+		[ -e "$entry" ] || continue
+		link_entry "$entry" "$dst/$name" || return 1
 	done
+	while IFS= read -r scope; do
+		[ -n "$scope" ] || continue
+		[ -d "$src/$scope" ] || continue
+		mkdir -p "$dst/$scope"
+		created_workspace_scopes="${created_workspace_scopes}${created_workspace_scopes:+$nl}$scope"
+		for entry in "$src/$scope"/*; do
+			[ -L "$entry" ] || [ -e "$entry" ] || continue
+			name=${entry##*/}
+			pkg_id="$scope/$name"
+			if [ "$scope" = "@veyyon" ] || is_in_newline_list "$pkg_id" "$declared_workspaces"; then
+				link_workspace_entry "$1" "$entry" "$dst/$scope/$name" "$pkg_id" "../../" "$norm_repo_root" "$norm_phys_repo_root" || return 1
+				continue
+			fi
+			if [ -L "$entry" ]; then
+				target=$(readlink "$entry" 2>/dev/null || true)
+				if [ -n "$target" ] && rel_target=$(resolve_workspace_relpath "$target" "$norm_repo_root" "$norm_phys_repo_root" "../../"); then
+					if [ ! -e "$1/$rel_target" ]; then
+						echo "pre-push: skipping $pkg_id -> $rel_target (target absent from checked-out commit; e.g. uncommitted package or nested worktree path)" >&2
+						continue
+					fi
+					link_entry "$1/$rel_target" "$dst/$scope/$name" || return 1
+					linked_workspace_entries="${linked_workspace_entries}${linked_workspace_entries:+$nl}$dst/$scope/$name"
+					continue
+				fi
+			fi
+			[ -e "$entry" ] || continue
+			link_entry "$entry" "$dst/$scope/$name" || return 1
+		done
+	done <<EOF
+$workspace_scopes
+EOF
 	verify_worktree_workspace_links "$1"
 }
 
