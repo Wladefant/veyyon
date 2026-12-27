@@ -15,8 +15,9 @@
  * local vocabulary turns this suite red, because the sentences that belong to the wider set only are
  * asserted NOT to reconnect an MCP session.
  *
- * Not caught here: whether the reconnect itself succeeds, and the attempt bound around it. Both are
- * pinned by `mcp-reconnect.test.ts`, which drives `MCPTool.execute`.
+ * Not caught here: whether the reconnect itself succeeds, and the full no-replay fence across
+ * direct/deferred error shapes. Those are pinned by `mcp-reconnect.test.ts` and
+ * `a-lost-mcp-tool-response-does-not-replay-side-effects.test.ts`, which drive `MCPTool.execute`.
  */
 import { describe, expect, it } from "bun:test";
 import {
@@ -142,7 +143,7 @@ describe("each layer keeps only the rules that are its own", () => {
 });
 
 describe("an unreachable host reconnects the real tool call", () => {
-	it("retries once through a fresh connection and ends", async () => {
+	it("surfaces an unknown outcome without implicit replay and serves a subsequent explicit call on the fresh connection", async () => {
 		let failures = 0;
 		let successes = 0;
 		let reconnects = 0;
@@ -159,12 +160,29 @@ describe("an unreachable host reconnects the real tool call", () => {
 			return makeConnection(reopened, "test-server-reopened");
 		};
 
+		const noop = () => {};
+		const noCtx = {} as Parameters<MCPTool["execute"]>[3];
 		const tool = new MCPTool(makeConnection(unreachable), TOOL_DEF, reconnect);
-		const result = await tool.execute("call-1", {}, () => {}, {} as Parameters<MCPTool["execute"]>[3]);
+		const first = await tool.execute("call-1", {}, noop, noCtx);
+
+		expect(reconnects).toBe(1);
+		expect(failures).toBe(1);
+		expect(successes).toBe(0);
+		expect(first.isError).toBe(true);
+		expect(first.details?.isError).toBe(true);
+		expect(first.content[0]).toEqual({
+			type: "text",
+			text: expect.stringMatching(/outcome unknown:.*Do not automatically repeat this call\./),
+		});
+		expect(JSON.stringify(first)).not.toContain("EHOSTUNREACH");
+
+		const second = await tool.execute("call-2", {}, noop, noCtx);
 
 		expect(reconnects).toBe(1);
 		expect(failures).toBe(1);
 		expect(successes).toBe(1);
-		expect(result.content[0]).toEqual({ type: "text", text: "ok" });
+		expect(second.isError).not.toBe(true);
+		expect(second.details?.isError).toBe(false);
+		expect(second.content[0]).toEqual({ type: "text", text: "ok" });
 	});
 });
