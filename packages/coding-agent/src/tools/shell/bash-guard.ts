@@ -510,19 +510,28 @@ interface QuotedHeredocBody {
 	readonly proseSink: boolean;
 }
 
+interface HeredocBudget {
+	openers: number;
+	exceeded: boolean;
+}
+
 interface CommandSpanState {
 	unclosed?: boolean;
 	unclosedQuoteIndex?: number;
 	sawHeredoc?: boolean;
 	sawNonProseHeredoc?: boolean;
+	heredocLimitExceeded?: boolean;
 	heredocRestartOffsets?: number[];
 	quotedHeredocBodies?: QuotedHeredocBody[];
+	substitutionSpanIndices?: number[];
 	continuePastUnclosed?: boolean;
 	visitedFreshLineStarts?: Set<number>;
 	visitedFreshWithEquals?: Set<number>;
 	absoluteOffset?: number;
 	stopAtVisitedFresh?: boolean;
 	useEqualsVisitedFresh?: boolean;
+	charsScanned?: number;
+	heredocBudget?: HeredocBudget;
 }
 
 interface ArithmeticDoubleParenResult {
@@ -547,14 +556,23 @@ interface ScanCache {
 	readonly lastCloseParen: number;
 	readonly lastCloseBracket: number;
 	readonly heredocRestartOffsets: number[];
+	readonly heredocBudget: HeredocBudget;
 	sawHeredoc: boolean;
 	sawNonProseHeredoc: boolean;
+	heredocLimitExceeded: boolean;
 	depthExceeded: boolean;
 }
 
 const MAX_ARITH_SCAN_DEPTH = 128;
+const MAX_HEREDOC_BODY_DEPTH = 8;
+const MAX_HEREDOC_OPENERS = 48;
+const MAX_FLAT_HEREDOC_RESTARTS = 48;
 
-function createScanCache(line: string): ScanCache {
+function maxFlatScanChars(commandLength: number): number {
+	return Math.max(commandLength * 4, 32_768);
+}
+
+function createScanCache(line: string, heredocBudget: HeredocBudget = { openers: 0, exceeded: false }): ScanCache {
 	return {
 		arith: new Map(),
 		legacyArithPlain: new Map(),
@@ -563,8 +581,10 @@ function createScanCache(line: string): ScanCache {
 		lastCloseParen: line.lastIndexOf(")"),
 		lastCloseBracket: line.lastIndexOf("]"),
 		heredocRestartOffsets: [],
+		heredocBudget,
 		sawHeredoc: false,
 		sawNonProseHeredoc: false,
+		heredocLimitExceeded: false,
 		depthExceeded: false,
 	};
 }
@@ -1177,26 +1197,44 @@ function consumeHeredocBody(
 	heredoc: Pick<PendingHeredoc, "delimiter" | "stripTabs" | "quoted">,
 	allowCrlfTerminator = false,
 ): { bodyStart: number; bodyEnd: number; nextPos: number; terminated: boolean } {
+	const delimLen = heredoc.delimiter.length;
 	let pos = start;
 	while (pos <= line.length) {
 		const lineStart = pos;
 		let nextNewline = line.indexOf("\n", pos);
-		let rawLine = nextNewline === -1 ? line.slice(pos) : line.slice(pos, nextNewline);
+		const lineEnd = nextNewline === -1 ? line.length : nextNewline;
 		pos = nextNewline === -1 ? line.length : nextNewline + 1;
+		// Fast path: avoid per-line string allocation when no `\<newline>` continuation is possible.
+		const mayContinue = !heredoc.quoted && nextNewline !== -1 && lineEnd > lineStart && line[lineEnd - 1] === "\\";
+		if (!mayContinue) {
+			let contentStart = lineStart;
+			if (heredoc.stripTabs) {
+				while (contentStart < lineEnd && line[contentStart] === "\t") contentStart += 1;
+			}
+			const rawLen = lineEnd - contentStart;
+			if (
+				(rawLen === delimLen && line.startsWith(heredoc.delimiter, contentStart)) ||
+				(allowCrlfTerminator &&
+					rawLen === delimLen + 1 &&
+					line[lineEnd - 1] === "\r" &&
+					line.startsWith(heredoc.delimiter, contentStart))
+			) {
+				return { bodyStart: start, bodyEnd: lineStart, nextPos: pos, terminated: true };
+			}
+			if (nextNewline === -1) break;
+			continue;
+		}
 		// Unquoted heredocs process POSIX `\<newline>` continuations across logical lines,
 		// including a continued terminator like `EO\<newline>F`.
-		if (!heredoc.quoted && nextNewline !== -1) {
-			let logicalLine = rawLine;
-			while (nextNewline !== -1 && endsWithOddBackslashes(logicalLine)) {
-				logicalLine = logicalLine.slice(0, -1);
-				nextNewline = line.indexOf("\n", pos);
-				const continuation = nextNewline === -1 ? line.slice(pos) : line.slice(pos, nextNewline);
-				pos = nextNewline === -1 ? line.length : nextNewline + 1;
-				logicalLine += continuation;
-			}
-			rawLine = logicalLine;
+		let logicalLine = line.slice(lineStart, lineEnd);
+		while (nextNewline !== -1 && endsWithOddBackslashes(logicalLine)) {
+			logicalLine = logicalLine.slice(0, -1);
+			nextNewline = line.indexOf("\n", pos);
+			const continuation = nextNewline === -1 ? line.slice(pos) : line.slice(pos, nextNewline);
+			pos = nextNewline === -1 ? line.length : nextNewline + 1;
+			logicalLine += continuation;
 		}
-		const candidate = heredoc.stripTabs ? rawLine.replace(/^\t+/, "") : rawLine;
+		const candidate = heredoc.stripTabs ? logicalLine.replace(/^\t+/, "") : logicalLine;
 		const withoutCr = allowCrlfTerminator && candidate.endsWith("\r") ? candidate.slice(0, -1) : candidate;
 		if (candidate === heredoc.delimiter || withoutCr === heredoc.delimiter) {
 			return { bodyStart: start, bodyEnd: lineStart, nextPos: pos, terminated: true };
@@ -1206,9 +1244,15 @@ function consumeHeredocBody(
 	return { bodyStart: start, bodyEnd: line.length, nextPos: line.length, terminated: false };
 }
 
-function extractUnquotedHeredocSubstitutions(body: string, substitutions?: string[], state?: CommandSpanState): void {
-	const cache = createScanCache(body);
+function extractUnquotedHeredocSubstitutions(
+	body: string,
+	substitutions?: string[],
+	state?: CommandSpanState,
+	heredocBudget?: HeredocBudget,
+): void {
+	const cache = createScanCache(body, heredocBudget);
 	for (let i = 0; i < body.length; i += 1) {
+		if (cache.heredocBudget.exceeded) break;
 		const ch = body[i]!;
 		if (ch === "\\" && i + 1 < body.length) {
 			const next = body[i + 1]!;
@@ -1260,10 +1304,17 @@ function extractUnquotedHeredocSubstitutions(body: string, substitutions?: strin
 			i = stop - 1;
 		}
 	}
-	if (state && cache.depthExceeded) state.unclosed = true;
+	if (state && (cache.depthExceeded || cache.heredocLimitExceeded || cache.heredocBudget.exceeded)) {
+		state.unclosed = true;
+		if (cache.heredocLimitExceeded || cache.heredocBudget.exceeded) {
+			state.heredocLimitExceeded = true;
+		}
+	}
 }
 
-const PROSE_SINK_COMMANDS = new Set(["cat", "tee", "/bin/cat", "/usr/bin/cat", "/bin/tee", "/usr/bin/tee"]);
+const PROSE_SINK_CAT_COMMANDS = new Set(["cat", "/bin/cat", "/usr/bin/cat"]);
+const PROSE_SINK_TEE_COMMANDS = new Set(["tee", "/bin/tee", "/usr/bin/tee"]);
+const PROSE_SINK_TEE_FLAGS = new Set(["-a", "-i", "--append", "--ignore-interrupts"]);
 const PROSE_SINK_FILE_REDIRECT = /^(?:[12])?(?:>>|>\||>)(.*)$/;
 const PROSE_SINK_HEREDOC_REDIRECT = /^<<-?(.*)$/;
 
@@ -1277,7 +1328,8 @@ function isProseSinkHeredocSegment(segmentText: string): boolean {
 	if (/[\r\n\v\f\u00A0|;&()[\]{}`#]/.test(segmentText)) return false;
 	if (/\$\(|\$\[|\$\{|\$'/.test(segmentText)) return false;
 	const words = splitCommandWords(segmentText, "posix");
-	let commandWord: ParsedShellWord | undefined;
+	let sinkKind: "cat" | "tee" | undefined;
+	let positionalCount = 0;
 	for (let i = 0; i < words.length; i += 1) {
 		const word = words[i]!;
 		if (!word.quotedStart && POSIX_REDIRECT_WORD.test(word.text)) {
@@ -1292,15 +1344,33 @@ function isProseSinkHeredocSegment(segmentText: string): boolean {
 			if (!isProseSinkPathSafe(target)) return false;
 			continue;
 		}
-		if (commandWord === undefined) {
+		if (sinkKind === undefined) {
 			if (word.hasCommandSubstitution || word.unquotedExpansion || /[$`=]/.test(word.text)) return false;
-			if (!PROSE_SINK_COMMANDS.has(word.text)) return false;
-			commandWord = word;
-			continue;
+			if (PROSE_SINK_CAT_COMMANDS.has(word.text)) {
+				sinkKind = "cat";
+				continue;
+			}
+			if (PROSE_SINK_TEE_COMMANDS.has(word.text)) {
+				sinkKind = "tee";
+				continue;
+			}
+			return false;
 		}
-		if (word.hasCommandSubstitution || !isProseSinkPathSafe(word.text)) return false;
+		if (word.hasCommandSubstitution || word.unquotedExpansion) return false;
+		if (sinkKind === "cat") {
+			// A `cat` prose sink accepts at most a single `-` stdin operand, never
+			// arbitrary positional operands (e.g. `cat 5 bash <<'EOF'`).
+			if (word.text === "-" && positionalCount === 0) {
+				positionalCount += 1;
+				continue;
+			}
+			return false;
+		}
+		if (PROSE_SINK_TEE_FLAGS.has(word.text)) continue;
+		if (word.text.startsWith("-") || positionalCount >= 1 || !isProseSinkPathSafe(word.text)) return false;
+		positionalCount += 1;
 	}
-	return commandWord !== undefined;
+	return sinkKind !== undefined;
 }
 
 function isProseSinkHeredoc(
@@ -1336,6 +1406,12 @@ function recordHeredocOpenerOffsets(line: string, openerIndex: number, cache: Sc
 	}
 }
 
+function isCommandPositionPrefix(text: string): boolean {
+	const trimmed = text.trim();
+	if (trimmed === "") return true;
+	return trimmed.split(/[ \t]+/).every(token => COMMAND_POSITION_KEYWORDS.has(token) || token === "time");
+}
+
 /**
  * The same split, keeping where in the line each command sat.
  *
@@ -1349,20 +1425,30 @@ export function splitCommandSpans(
 	substitutions?: string[],
 	state?: CommandSpanState,
 	heredocs = true,
+	heredocDepth = 0,
 ): CommandSpan[] {
-	const cache = createScanCache(line);
+	const heredocBudget = state?.heredocBudget ?? { openers: 0, exceeded: false };
+	const cache = createScanCache(line, heredocBudget);
 	const spans: CommandSpan[] = [];
+	const padSubSpanIndices = (beforeCount: number, spanIndex: number): void => {
+		if (!substitutions || !state?.substitutionSpanIndices) return;
+		while (state.substitutionSpanIndices.length < substitutions.length) {
+			state.substitutionSpanIndices.push(state.substitutionSpanIndices.length >= beforeCount ? spanIndex : -1);
+		}
+	};
 	let current = "";
 	let start = 0;
 	let quote: '"' | "'" | undefined;
 	let quoteStart = -1;
 	let inComment = false;
+	let inCond = false;
 	let wordStart = true;
 	let braceDepth = 0;
 	let prevUnescapedRedirect = false;
 	let prevUnescapedGt = false;
 	let sawEquals = false;
 	let stoppedEarly = false;
+	let scannedEnd = 0;
 	const pendingHeredocs: PendingHeredoc[] = [];
 	const push = (end: number): void => {
 		for (const pending of pendingHeredocs) {
@@ -1383,6 +1469,7 @@ export function splitCommandSpans(
 			const crlfOpener = newlineIndex > 0 && line[newlineIndex - 1] === "\r";
 			let bodyPos = newlineIndex + 1;
 			for (const heredoc of pendingHeredocs) {
+				if (heredocBudget.exceeded) break;
 				const consumed = consumeHeredocBody(line, bodyPos, heredoc, crlfOpener);
 				bodyPos = consumed.nextPos;
 				if (bodyPos < line.length) {
@@ -1412,15 +1499,28 @@ export function splitCommandSpans(
 					continue;
 				}
 				if (!heredoc.quoted && substitutions !== undefined) {
-					extractUnquotedHeredocSubstitutions(body, substitutions, state);
+					const beforeSub = substitutions.length;
+					extractUnquotedHeredocSubstitutions(body, substitutions, state, heredocBudget);
+					padSubSpanIndices(beforeSub, -1);
+					if (heredocBudget.exceeded) {
+						cache.heredocLimitExceeded = true;
+						break;
+					}
+				}
+				if (heredocDepth >= MAX_HEREDOC_BODY_DEPTH) {
+					heredocBudget.exceeded = true;
+					cache.heredocLimitExceeded = true;
+					break;
 				}
 				// Always scan heredoc bodies fail-closed (never skip them for data sinks,
 				// because a persistent shell session can redefine commands like `cat` or
 				// `tee` across calls). If a body ends with an unclosed quote, also scan
 				// the text after that quote so an unmatched quote cannot hide a delete.
 				let bodyOffset = 0;
+				let nestedTailCount = 0;
 				while (bodyOffset <= body.length) {
-					const nestedState: CommandSpanState = {};
+					const beforeNestedSubs = substitutions?.length ?? 0;
+					const nestedState: CommandSpanState = { heredocBudget };
 					const nestedSpans = splitCommandSpans(
 						bodyOffset === 0 ? body : body.slice(bodyOffset),
 						ignoreComments,
@@ -1428,8 +1528,24 @@ export function splitCommandSpans(
 						substitutions,
 						nestedState,
 						heredocs,
+						heredocDepth + 1,
 					);
+					padSubSpanIndices(beforeNestedSubs, -1);
 					if (state && nestedState.unclosed) state.unclosed = true;
+					if (nestedState.sawNonProseHeredoc) cache.sawNonProseHeredoc = true;
+					if (nestedState.heredocLimitExceeded || heredocBudget.exceeded) {
+						heredocBudget.exceeded = true;
+						cache.heredocLimitExceeded = true;
+						break;
+					}
+					if (nestedState.heredocRestartOffsets !== undefined) {
+						for (const nestedOffset of nestedState.heredocRestartOffsets) {
+							const absOffset = consumed.bodyStart + bodyOffset + nestedOffset;
+							if (absOffset >= 0 && absOffset < line.length) {
+								cache.heredocRestartOffsets.push(absOffset);
+							}
+						}
+					}
 					for (const nested of nestedSpans) {
 						spans.push({
 							text: nested.text,
@@ -1438,6 +1554,8 @@ export function splitCommandSpans(
 						});
 					}
 					if (nestedState.unclosedQuoteIndex === undefined) break;
+					nestedTailCount += 1;
+					if (nestedTailCount > MAX_UNCLOSED_QUOTE_TAIL_RESTARTS) break;
 					bodyOffset += nestedState.unclosedQuoteIndex + 1;
 				}
 			}
@@ -1451,10 +1569,12 @@ export function splitCommandSpans(
 				if (visitedWithEquals === undefined || !sawEquals) {
 					if (state.visitedFreshLineStarts.has(absNext)) {
 						stoppedEarly = true;
+						scannedEnd = newlineIndex + 1;
 						return line.length;
 					}
 				} else if (state.useEqualsVisitedFresh && visitedWithEquals.has(absNext)) {
 					stoppedEarly = true;
+					scannedEnd = newlineIndex + 1;
 					return line.length;
 				}
 			}
@@ -1467,6 +1587,12 @@ export function splitCommandSpans(
 		return nextPos;
 	};
 	for (let index = 0; index < line.length; index += 1) {
+		if (heredocBudget.exceeded || cache.heredocLimitExceeded) {
+			stoppedEarly = true;
+			scannedEnd = index;
+			break;
+		}
+		scannedEnd = index + 1;
 		const character = line[index]!;
 		if (inComment) {
 			if (character === "\n") {
@@ -1520,8 +1646,10 @@ export function splitCommandSpans(
 				if (syntax === "posix") {
 					const afterOpen = skipPosixLineContinuations(line, afterDollar + 1);
 					if (line[afterOpen] === "(") {
+						const beforeArithSubs = substitutions?.length ?? 0;
 						const arith = arithmeticDoubleParenEnd(line, afterDollar, substitutions, state, heredocs, cache);
 						if (arith !== undefined) {
+							padSubSpanIndices(beforeArithSubs, -1);
 							current += `$${line.slice(afterDollar, arith.end)}`;
 							index = arith.end - 1;
 							continue;
@@ -1542,7 +1670,9 @@ export function splitCommandSpans(
 					}
 				}
 				const stop = found === -1 ? line.length : found;
+				const beforeSub = substitutions?.length ?? 0;
 				substitutions?.push(line.slice(afterDollar + 1, found === -1 ? stop : stop - 1));
+				padSubSpanIndices(beforeSub, spans.length);
 				current += `$${line.slice(afterDollar, stop)}`;
 				index = stop - 1;
 				continue;
@@ -1551,7 +1681,9 @@ export function splitCommandSpans(
 				wordStart = false;
 				prevUnescapedRedirect = false;
 				prevUnescapedGt = false;
+				const beforeLegacySubs = substitutions?.length ?? 0;
 				const found = legacyArithmeticEnd(line, afterDollar, quote === '"', substitutions, state, heredocs, cache);
+				padSubSpanIndices(beforeLegacySubs, -1);
 				if (found !== -1) {
 					current += `$${line.slice(afterDollar, found)}`;
 					index = found - 1;
@@ -1598,7 +1730,9 @@ export function splitCommandSpans(
 				}
 			}
 			const stop = end === -1 ? line.length : end + 1;
+			const beforeBt = substitutions?.length ?? 0;
 			substitutions?.push(line.slice(index + 1, end === -1 ? line.length : end).replace(/\\([$\\`])/g, "$1"));
+			padSubSpanIndices(beforeBt, -1);
 			current += line.slice(index, stop);
 			index = stop - 1;
 			continue;
@@ -1621,7 +1755,42 @@ export function splitCommandSpans(
 			current += "}";
 			continue;
 		}
-		if (braceDepth === 0 && character === "#" && wordStart) {
+		if (
+			syntax === "posix" &&
+			!inCond &&
+			braceDepth === 0 &&
+			character === "[" &&
+			wordStart &&
+			line[index + 1] === "[" &&
+			(index + 2 === line.length || isPosixBlankOrNewline(line, index + 2)) &&
+			isCommandPositionPrefix(current)
+		) {
+			inCond = true;
+			wordStart = false;
+			prevUnescapedRedirect = false;
+			prevUnescapedGt = false;
+			current += "[[";
+			index += 1;
+			continue;
+		}
+		if (
+			syntax === "posix" &&
+			inCond &&
+			braceDepth === 0 &&
+			character === "]" &&
+			wordStart &&
+			line[index + 1] === "]" &&
+			(index + 2 === line.length || isPosixTokenBreak(line, index + 2))
+		) {
+			inCond = false;
+			wordStart = false;
+			prevUnescapedRedirect = false;
+			prevUnescapedGt = false;
+			current += "]]";
+			index += 1;
+			continue;
+		}
+		if (!inCond && braceDepth === 0 && character === "#" && wordStart) {
 			if (ignoreComments) {
 				const newline = line.indexOf("\n", index);
 				if (newline === -1) break;
@@ -1654,8 +1823,10 @@ export function splitCommandSpans(
 		) {
 			const afterOpen = skipPosixLineContinuations(line, index + 1);
 			if (line[afterOpen] === "(") {
+				const beforeArithSubs = substitutions?.length ?? 0;
 				const arith = arithmeticDoubleParenEnd(line, index, substitutions, state, heredocs, cache);
 				if (arith !== undefined) {
+					padSubSpanIndices(beforeArithSubs, -1);
 					push(index);
 					const innerText = line.slice(arith.innerStart, arith.innerEnd).trim();
 					if (innerText !== "") {
@@ -1708,6 +1879,14 @@ export function splitCommandSpans(
 				const opener = parseHeredocOpener(line, index);
 				if (opener) {
 					cache.sawHeredoc = true;
+					heredocBudget.openers += 1;
+					if (heredocBudget.openers > MAX_HEREDOC_OPENERS) {
+						heredocBudget.exceeded = true;
+						cache.heredocLimitExceeded = true;
+						stoppedEarly = true;
+						scannedEnd = index + 1;
+						break;
+					}
 					recordHeredocOpenerOffsets(line, index, cache);
 					pendingHeredocs.push({
 						delimiter: opener.delimiter,
@@ -1748,6 +1927,7 @@ export function splitCommandSpans(
 		prevUnescapedGt = syntax === "posix" && braceDepth === 0 && character === ">";
 		current += character;
 	}
+	if (state) state.charsScanned = scannedEnd;
 	if (!stoppedEarly) {
 		push(line.length);
 		if (quote !== undefined && quoteStart !== -1 && state) {
@@ -1758,6 +1938,12 @@ export function splitCommandSpans(
 		state.sawHeredoc = true;
 	}
 	if (state && (cache.sawNonProseHeredoc || pendingHeredocs.length > 0)) {
+		state.sawNonProseHeredoc = true;
+	}
+	if (state && (cache.heredocLimitExceeded || heredocBudget.exceeded)) {
+		state.heredocLimitExceeded = true;
+		state.unclosed = true;
+		state.sawHeredoc = true;
 		state.sawNonProseHeredoc = true;
 	}
 	if (state && cache.heredocRestartOffsets.length > 0) {
@@ -1774,6 +1960,7 @@ interface SubstitutionFrame {
 	readonly openIndex?: number;
 	quote?: '"' | "'";
 	readonly inDoubleQuote?: boolean;
+	inCond?: boolean;
 	cmdPos: boolean;
 	wordStart: boolean;
 	pendingHeredocs?: PendingSubstitutionHeredoc[];
@@ -2037,7 +2224,7 @@ function commandSubstitutionEnd(
 			}
 			continue;
 		}
-		if (ch === "#" && frame.wordStart) {
+		if (!frame.inCond && ch === "#" && frame.wordStart) {
 			const newline = line.indexOf("\n", index);
 			if (newline < 0) return failClosed();
 			const nextIndex = consumeSubNewline(newline, frame);
@@ -2059,6 +2246,12 @@ function commandSubstitutionEnd(
 				const opener = parseHeredocOpener(line, index);
 				if (opener) {
 					cache.sawHeredoc = true;
+					cache.heredocBudget.openers += 1;
+					if (cache.heredocBudget.openers > MAX_HEREDOC_OPENERS) {
+						cache.heredocBudget.exceeded = true;
+						cache.heredocLimitExceeded = true;
+						return failClosed();
+					}
 					recordHeredocOpenerOffsets(line, index, cache);
 					const heredocFrame = activeSubstitutionHeredocFrame(stack);
 					const inCmdSub = frame.kind === "cmdsub";
@@ -2130,7 +2323,12 @@ function commandSubstitutionEnd(
 			frame.wordStart = false;
 			frame.cmdPos = false;
 			frame.prefixMod = undefined;
-			stack.push({ kind: "subshell", cmdPos: isSubshell, wordStart: isSubshell });
+			stack.push({
+				kind: "subshell",
+				cmdPos: isSubshell,
+				wordStart: isSubshell,
+				...(frame.inCond ? { inCond: true } : {}),
+			});
 			continue;
 		}
 		if (ch === ")") {
@@ -2243,7 +2441,23 @@ function commandSubstitutionEnd(
 					index = end - 1;
 					continue;
 				}
+				if (frame.inCond && word === "]]" && wordBoundary) {
+					frame.inCond = false;
+					frame.wordStart = false;
+					frame.cmdPos = false;
+					frame.prefixMod = undefined;
+					index = end - 1;
+					continue;
+				}
 				if (frame.cmdPos) {
+					if (!frame.inCond && word === "[[" && (end >= line.length || isPosixBlankOrNewline(line, end))) {
+						frame.inCond = true;
+						frame.wordStart = false;
+						frame.cmdPos = false;
+						frame.prefixMod = undefined;
+						index = end - 1;
+						continue;
+					}
 					if (frame.kind === "case" && frame.casePhase === "body" && word === "esac" && wordBoundary) {
 						stack.pop();
 						const parent = stack.at(-1);
@@ -3496,17 +3710,24 @@ function splitFlatCommandSpansWithTails(
 	command: string,
 	ignoreComments: boolean,
 	initialOffsets?: readonly number[],
-): CommandSpan[] {
+): { spans: CommandSpan[]; limitExceeded: boolean } {
 	const all: CommandSpan[] = [];
 	const visitedFreshLineStarts = new Set<number>();
 	const queued = new Set<number>(initialOffsets && initialOffsets.length > 0 ? initialOffsets : [0]);
 	queued.add(0);
 	const pending = [...queued].sort((a, b) => a - b);
+	const charBudget = maxFlatScanChars(command.length);
 	let tailRestarts = 0;
+	let restarts = 0;
+	let charsScanned = 0;
 	for (let idx = 0; idx < pending.length; idx += 1) {
 		const offset = pending[idx]!;
 		if (offset > command.length) continue;
 		if (offset > 0 && visitedFreshLineStarts.has(offset)) continue;
+		restarts += 1;
+		if (restarts > MAX_FLAT_HEREDOC_RESTARTS || charsScanned > charBudget) {
+			return { spans: all, limitExceeded: true };
+		}
 		if (offset === 0 || command[offset - 1] === "\n") {
 			visitedFreshLineStarts.add(offset);
 		}
@@ -3517,6 +3738,7 @@ function splitFlatCommandSpansWithTails(
 			stopAtVisitedFresh: true,
 		};
 		const spans = splitCommandSpans(slice, ignoreComments, "posix", undefined, sliceState, false);
+		charsScanned += sliceState.charsScanned ?? slice.length;
 		for (const span of spans) {
 			all.push({ text: span.text, start: offset + span.start, end: offset + span.end });
 		}
@@ -3529,7 +3751,7 @@ function splitFlatCommandSpansWithTails(
 			}
 		}
 	}
-	return all;
+	return { spans: all, limitExceeded: false };
 }
 
 export function findBuildSlotDenial(
@@ -3542,21 +3764,17 @@ export function findBuildSlotDenial(
 	const canonical = process.platform === "win32" ? canonicalPath.toLowerCase() : canonicalPath;
 	const home = resolveGuardHome(env);
 	const state: CommandSpanState = {};
-	const primary = findBuildSlotDenialInSpans(
-		splitCommandSpans(command, true, "posix", undefined, state, true),
-		canonical,
-		home,
-		env,
-		callEnv,
-	);
+	const primarySpans = splitCommandSpans(command, true, "posix", undefined, state, true);
+	if (state.heredocLimitExceeded) {
+		return "Refused command exceeding the shell heredoc inspection limit.";
+	}
+	const primary = findBuildSlotDenialInSpans(primarySpans, canonical, home, env, callEnv);
 	if (primary || !state.sawHeredoc) return primary;
-	return findBuildSlotDenialInSpans(
-		splitFlatCommandSpansWithTails(command, true, collectFlatRestartOffsets(command, state)),
-		canonical,
-		home,
-		env,
-		callEnv,
-	);
+	const flat = splitFlatCommandSpansWithTails(command, true, collectFlatRestartOffsets(command, state));
+	if (flat.limitExceeded) {
+		return "Refused command exceeding the shell heredoc inspection limit.";
+	}
+	return findBuildSlotDenialInSpans(flat.spans, canonical, home, env, callEnv);
 }
 
 const PROCESS_STOP_DENIAL = "Stopping processes by name or pattern is blocked. Use a verified process ID (PID).";
@@ -3615,19 +3833,13 @@ export function findBroadProcessStopDenial(
 	if (depth > MAX_INTERPRETED_SHELL_DEPTH) return undefined;
 	if (command === "") return undefined;
 	const state: CommandSpanState = {};
-	const primary = findBroadProcessStopInSpans(
-		splitCommandSpans(command, true, "posix", undefined, state, true),
-		env,
-		home,
-		depth,
-	);
+	const primarySpans = splitCommandSpans(command, true, "posix", undefined, state, true);
+	if (state.heredocLimitExceeded) return PROCESS_STOP_DENIAL;
+	const primary = findBroadProcessStopInSpans(primarySpans, env, home, depth);
 	if (primary || !state.sawHeredoc) return primary;
-	return findBroadProcessStopInSpans(
-		splitFlatCommandSpansWithTails(command, true, collectFlatRestartOffsets(command, state)),
-		env,
-		home,
-		depth,
-	);
+	const flat = splitFlatCommandSpansWithTails(command, true, collectFlatRestartOffsets(command, state));
+	if (flat.limitExceeded) return PROCESS_STOP_DENIAL;
+	return findBroadProcessStopInSpans(flat.spans, env, home, depth);
 }
 
 function processCommandName(word: string): string {
@@ -4956,7 +5168,7 @@ function recordCarriedValue(carried: Map<string, CarriedVarEntry>, name: string,
 	else entry.values.add(value);
 }
 
-const PROSE_SINK_DISALLOWED_COMMANDS = new Set([
+const PROSE_SINK_SHELL_MUTATORS_AND_COMPOUNDS = new Set([
 	"eval",
 	"trap",
 	"bash",
@@ -4977,6 +5189,15 @@ const PROSE_SINK_DISALLOWED_COMMANDS = new Set([
 	"enable",
 	"builtin",
 	"shopt",
+	"declare",
+	"typeset",
+	"local",
+	"readonly",
+	"unset",
+	"set",
+	"read",
+	"mapfile",
+	"readarray",
 	"source",
 	".",
 	"exec",
@@ -4986,48 +5207,61 @@ const PROSE_SINK_DISALLOWED_COMMANDS = new Set([
 	"doas",
 	"su",
 	"xargs",
+	"time",
+	"timeout",
+	"nice",
+	"ionice",
+	"coproc",
+	"if",
+	"then",
+	"elif",
+	"else",
+	"fi",
+	"while",
+	"until",
+	"for",
+	"select",
+	"do",
+	"done",
+	"case",
+	"esac",
+	"{",
+	"}",
+	"!",
 	"cmd",
 	"powershell",
 	"pwsh",
-	"python",
-	"python2",
-	"python3",
-	"node",
-	"bun",
-	"deno",
-	"perl",
-	"ruby",
-	"php",
-	"awk",
-	"gawk",
-	"mawk",
-	"lua",
-	"tclsh",
-	"expect",
-	"m4",
-	"make",
-	"osascript",
-	"wscript",
-	"cscript",
 ]);
 
-const PROSE_SINK_DISALLOWED_ASSIGNMENTS = /^(?:PATH|BASH_ENV|ENV|IFS|LD_PRELOAD)=/;
+const PROSE_SINK_DISALLOWED_ASSIGNMENTS = /^(?:PATH|BASH_ENV|ENV|IFS|LD_PRELOAD|LD_LIBRARY_PATH|PROMPT_COMMAND)=/;
+const PROSE_SUB_GIT_COMMANDS = new Set(["git", "/bin/git", "/usr/bin/git"]);
+const PROSE_SUB_GH_COMMANDS = new Set(["gh", "/usr/bin/gh", "/usr/local/bin/gh", "/opt/homebrew/bin/gh"]);
+const PROSE_SUB_GH_PR_ACTIONS = new Set(["create", "edit", "comment", "review", "merge"]);
+const PROSE_SUB_GH_ISSUE_ACTIONS = new Set(["create", "edit", "comment"]);
+const PROSE_SUB_GH_RELEASE_ACTIONS = new Set(["create", "edit"]);
+const PROSE_SUB_GH_VALUE_FLAGS = new Set(["--body", "-b", "--notes", "-n", "--title", "-t"]);
 
-function canAllowProseSinkInCommand(command: string, spans: readonly CommandSpan[]): boolean {
+/**
+ * Whole-command pre-checks required before ANY quoted heredoc in `command` may
+ * be treated as literal prose (`ignoreOpaque = true`). Fails closed on any
+ * command-table hijacking (`BASH_CMDS`, functions, `alias`, `hash`, `PATH=`),
+ * process substitution (`<(`/ `>(`), pipes, compound wrappers (`{`, `(`, `if`,
+ * `for`, `while`, `case`, `coproc`, `time`), or shell/wrapper commands.
+ */
+function passesProseSinkWholeCommandPreChecks(command: string, spans: readonly CommandSpan[]): boolean {
 	for (const span of spans) {
-		if (command[span.end] === "(") {
-			let look = span.end + 1;
-			while (look < command.length && (command[look] === " " || command[look] === "\t")) look += 1;
-			if (command[look] === ")") return false;
-		}
-		if (command[span.end] === "|" && command[span.end + 1] !== "|") {
-			return false;
-		}
+		if (/\bBASH_CMDS\b/.test(span.text)) return false;
+		const beforeChar = span.start > 0 ? command[span.start - 1] : undefined;
+		const afterChar = span.end < command.length ? command[span.end] : undefined;
+		if (beforeChar === "(" || beforeChar === ")" || afterChar === "(" || afterChar === ")") return false;
+		if (afterChar === "|" && command[span.end + 1] !== "|") return false;
 		const raw = splitCommandWords(span.text, "posix");
 		let i = 0;
 		while (i < raw.length) {
 			const w = raw[i]!;
 			if (!w.quotedStart && POSIX_REDIRECT_WORD.test(w.text)) {
+				// Reject here-strings (`<<<`) or process-substitution redirects.
+				if (w.text.startsWith("<<<")) return false;
 				const match = POSIX_REDIRECT_WORD.exec(w.text);
 				i += match?.[1] ? 1 : 2;
 				continue;
@@ -5039,6 +5273,10 @@ function canAllowProseSinkInCommand(command: string, spans: readonly CommandSpan
 			}
 			break;
 		}
+		for (const word of raw) {
+			if (!word.quotedStart && word.text.startsWith("<<<")) return false;
+			if (!word.quotedStart && (word.text === "{" || word.text === "}")) return false;
+		}
 		const head = raw[i];
 		if (!head) continue;
 		if (head.text.includes("()")) return false;
@@ -5047,9 +5285,101 @@ function canAllowProseSinkInCommand(command: string, spans: readonly CommandSpan
 		if (DECLARATION_BUILTINS.has(cmdName)) {
 			if (raw.slice(i + 1).some(arg => PROSE_SINK_DISALLOWED_ASSIGNMENTS.test(arg.text))) return false;
 		}
-		if (PROSE_SINK_DISALLOWED_COMMANDS.has(cmdName) || /^python3?\.\d+$/.test(cmdName)) return false;
+		if (PROSE_SINK_SHELL_MUTATORS_AND_COMPOUNDS.has(cmdName)) return false;
 	}
 	return true;
+}
+
+/**
+ * Strict allowlist for command-substitution prose hosts: ONLY literal `git`
+ * (`commit` / `tag` with `-m` / `--message`) or literal `gh` (`pr` / `issue` /
+ * `release` with `--body` / `--notes` / `--title`) where every command
+ * substitution in the span sits in the message/body value slot.
+ */
+function isAllowedProseSubHostSpan(spanText: string): boolean {
+	const raw = splitCommandWords(spanText, "posix");
+	if (raw.length < 3) return false;
+	for (const word of raw) {
+		if (!word.quotedStart && POSIX_REDIRECT_WORD.test(word.text)) return false;
+	}
+	const head = raw[0]!;
+	if (head.hasCommandSubstitution || head.unquotedExpansion || /[$`=]/.test(head.text)) return false;
+	if (PROSE_SUB_GIT_COMMANDS.has(head.text)) {
+		let idx = 1;
+		while (idx < raw.length) {
+			const w = raw[idx]!;
+			if (w.hasCommandSubstitution) return false;
+			if (w.text === "--no-pager") {
+				idx += 1;
+				continue;
+			}
+			if (w.text === "-C") {
+				const dir = raw[idx + 1];
+				if (!dir || dir.hasCommandSubstitution || !isProseSinkPathSafe(dir.text)) return false;
+				idx += 2;
+				continue;
+			}
+			break;
+		}
+		const subcmd = raw[idx]?.text;
+		if (subcmd !== "commit" && subcmd !== "tag") return false;
+		for (let i = idx + 1; i < raw.length; i += 1) {
+			const w = raw[i]!;
+			if (!w.hasCommandSubstitution) continue;
+			const prev = raw[i - 1]?.text ?? "";
+			const prevIsMessageFlag = prev === "--message" || /^-[a-zA-Z]*m$/.test(prev);
+			const inlineMessageFlag = w.text.startsWith("--message=$(") || /^-[a-zA-Z]*m\$\(/.test(w.text);
+			if (!prevIsMessageFlag && !inlineMessageFlag) return false;
+		}
+		return true;
+	}
+	if (PROSE_SUB_GH_COMMANDS.has(head.text)) {
+		const group = raw[1]?.text;
+		const action = raw[2]?.text;
+		const validPair =
+			(group === "pr" && action !== undefined && PROSE_SUB_GH_PR_ACTIONS.has(action)) ||
+			(group === "issue" && action !== undefined && PROSE_SUB_GH_ISSUE_ACTIONS.has(action)) ||
+			(group === "release" && action !== undefined && PROSE_SUB_GH_RELEASE_ACTIONS.has(action));
+		if (!validPair) return false;
+		for (let i = 3; i < raw.length; i += 1) {
+			const w = raw[i]!;
+			if (!w.hasCommandSubstitution) continue;
+			const prev = raw[i - 1]?.text ?? "";
+			const prevIsAllowed = PROSE_SUB_GH_VALUE_FLAGS.has(prev);
+			const inlineAllowed =
+				w.text.startsWith("--body=$(") ||
+				w.text.startsWith("--notes=$(") ||
+				w.text.startsWith("--title=$(") ||
+				/^-[bnt]\$\(/.test(w.text);
+			if (!prevIsAllowed && !inlineAllowed) return false;
+		}
+		return true;
+	}
+	return false;
+}
+
+/**
+ * True ONLY when a command substitution body is a single bare `cat <<'EOF'...`
+ * (or `<<-'EOF'`) quoted heredoc with no pipes, output redirects, or trailing
+ * commands.
+ */
+function isSingleBareCatQuotedHeredoc(sub: string): boolean {
+	const trimmedStart = sub.replace(/^[ \t\r\n]+/, "");
+	const firstNl = trimmedStart.indexOf("\n");
+	if (firstNl === -1) return false;
+	const crlfOpener = firstNl > 0 && trimmedStart[firstNl - 1] === "\r";
+	const firstLine = (crlfOpener ? trimmedStart.slice(0, firstNl - 1) : trimmedStart.slice(0, firstNl)).trim();
+	if (/[\r\n\v\f\u00A0|;&()[\]{}`#>]/.test(firstLine)) return false;
+	if (!isProseSinkHeredocSegment(firstLine)) return false;
+	const words = splitCommandWords(firstLine, "posix");
+	if (!words.some(w => PROSE_SINK_CAT_COMMANDS.has(w.text))) return false;
+	const ltIndex = firstLine.indexOf("<<");
+	if (ltIndex === -1) return false;
+	const opener = parseHeredocOpener(firstLine, ltIndex);
+	if (!opener?.quoted) return false;
+	const consumed = consumeHeredocBody(trimmedStart, firstNl + 1, opener, crlfOpener);
+	if (!consumed.terminated) return false;
+	return trimmedStart.slice(consumed.nextPos).trim() === "";
 }
 
 function blankProseHeredocRanges(command: string, bodies: readonly QuotedHeredocBody[]): string {
@@ -5074,11 +5404,21 @@ function recursiveDeleteInQuotedHeredocBody(
 	depth: number,
 	findAction: boolean,
 	ignoreOpaque: boolean,
+	bodyStart = 0,
+	parentRestartOffsets?: number[],
+	heredocBudget?: HeredocBudget,
+	heredocDepth = 0,
+	resolvedHome?: string,
 ): string | undefined {
 	let bodyOffset = 0;
+	let tailCount = 0;
+	// Verified prose-sink bodies (`ignoreOpaque === true`) scan flat (`heredocs = false`)
+	// so literal `<<` operators inside Markdown/C++ prose cannot trigger false heredocs
+	// or hit heredoc opener caps while literal `rm -rf` commands remain denied.
+	const scanHeredocs = !ignoreOpaque;
 	while (bodyOffset <= body.length) {
 		const slice = bodyOffset === 0 ? body : body.slice(bodyOffset);
-		const sliceState: CommandSpanState = {};
+		const sliceState: CommandSpanState = { ...(heredocBudget ? { heredocBudget } : {}) };
 		const denial = recursiveDeleteInText(
 			slice,
 			env,
@@ -5088,12 +5428,21 @@ function recursiveDeleteInQuotedHeredocBody(
 			undefined,
 			false,
 			ignoreOpaque,
-			true,
+			scanHeredocs,
 			sliceState,
 			ignoreOpaque,
+			resolvedHome,
+			heredocDepth,
 		);
 		if (denial) return denial;
+		if (parentRestartOffsets && sliceState.heredocRestartOffsets !== undefined) {
+			for (const nestedOffset of sliceState.heredocRestartOffsets) {
+				parentRestartOffsets.push(bodyStart + bodyOffset + nestedOffset);
+			}
+		}
 		if (sliceState.unclosedQuoteIndex === undefined) break;
+		tailCount += 1;
+		if (tailCount > MAX_UNCLOSED_QUOTE_TAIL_RESTARTS) break;
 		bodyOffset += sliceState.unclosedQuoteIndex + 1;
 	}
 	return undefined;
@@ -5114,13 +5463,18 @@ function recursiveDeleteInText(
 	outSpanState?: CommandSpanState,
 	allowProseSink = true,
 	resolvedHome?: string,
+	heredocDepth = 0,
 ): string | undefined {
 	if (depth > MAX_INTERPRETED_SHELL_DEPTH) return ignoreOpaque ? undefined : OPAQUE_SHELL_DENIAL;
 	const home = resolvedHome ?? (syntax === "posix" ? resolveGuardHome(env) : "");
 	const substitutions: string[] = [];
+	const substitutionSpanIndices: number[] = [];
 	const quotedHeredocBodies: QuotedHeredocBody[] = [];
+	const heredocBudget = outSpanState?.heredocBudget ?? { openers: 0, exceeded: false };
 	const spanState: CommandSpanState = {
 		quotedHeredocBodies,
+		substitutionSpanIndices,
+		heredocBudget,
 		...(ignoreOpaque ? { continuePastUnclosed: true } : {}),
 		...(outSpanState?.visitedFreshLineStarts !== undefined
 			? {
@@ -5132,14 +5486,30 @@ function recursiveDeleteInText(
 				}
 			: {}),
 	};
-	const spans = splitCommandSpans(command, syntax !== "cmd", syntax, substitutions, spanState, heredocs);
-	if (outSpanState && spanState.unclosedQuoteIndex !== undefined) {
-		outSpanState.unclosedQuoteIndex = spanState.unclosedQuoteIndex;
+	const spans = splitCommandSpans(command, syntax !== "cmd", syntax, substitutions, spanState, heredocs, heredocDepth);
+	if (outSpanState) {
+		if (spanState.unclosedQuoteIndex !== undefined) outSpanState.unclosedQuoteIndex = spanState.unclosedQuoteIndex;
+		if (spanState.charsScanned !== undefined) outSpanState.charsScanned = spanState.charsScanned;
+		if (spanState.heredocLimitExceeded) outSpanState.heredocLimitExceeded = true;
+		if (spanState.heredocRestartOffsets !== undefined) {
+			outSpanState.heredocRestartOffsets = spanState.heredocRestartOffsets;
+		}
 	}
-	if (spanState.unclosed && !ignoreOpaque) return OPAQUE_SHELL_DENIAL;
-	const proseAllowedHere =
-		heredocs && allowProseSink && !inEval && (syntax !== "posix" || canAllowProseSinkInCommand(command, spans));
-	for (const sub of substitutions) {
+	if ((spanState.unclosed || spanState.heredocLimitExceeded) && !ignoreOpaque) return OPAQUE_SHELL_DENIAL;
+	const prosePreChecksPass =
+		heredocs &&
+		allowProseSink &&
+		!inEval &&
+		(syntax !== "posix" || passesProseSinkWholeCommandPreChecks(command, spans));
+	for (let subIdx = 0; subIdx < substitutions.length; subIdx += 1) {
+		const sub = substitutions[subIdx]!;
+		const ownerSpanIdx = substitutionSpanIndices[subIdx] ?? -1;
+		const ownerSpan = ownerSpanIdx >= 0 ? spans[ownerSpanIdx] : undefined;
+		const subAllowProse =
+			prosePreChecksPass &&
+			ownerSpan !== undefined &&
+			isAllowedProseSubHostSpan(ownerSpan.text) &&
+			isSingleBareCatQuotedHeredoc(sub);
 		const denial = recursiveDeleteInText(
 			sub,
 			env,
@@ -5151,16 +5521,36 @@ function recursiveDeleteInText(
 			ignoreOpaque,
 			heredocs,
 			undefined,
-			proseAllowedHere,
+			subAllowProse,
+			home,
+			0,
+		);
+		if (denial) return denial;
+	}
+	const extraRestartOffsets: number[] = [];
+	for (const entry of quotedHeredocBodies) {
+		const bodyIgnoreOpaque = ignoreOpaque || (prosePreChecksPass && entry.proseSink);
+		if (!bodyIgnoreOpaque && heredocDepth >= MAX_HEREDOC_BODY_DEPTH) return OPAQUE_SHELL_DENIAL;
+		const denial = recursiveDeleteInQuotedHeredocBody(
+			entry.body,
+			env,
+			syntax,
+			depth,
+			findAction,
+			bodyIgnoreOpaque,
+			entry.bodyStart,
+			bodyIgnoreOpaque ? undefined : extraRestartOffsets,
+			bodyIgnoreOpaque ? undefined : heredocBudget,
+			heredocDepth + 1,
 			home,
 		);
 		if (denial) return denial;
 	}
-	for (const entry of quotedHeredocBodies) {
-		const bodyIgnoreOpaque = ignoreOpaque || (proseAllowedHere && entry.proseSink);
-		const denial = recursiveDeleteInQuotedHeredocBody(entry.body, env, syntax, depth, findAction, bodyIgnoreOpaque);
-		if (denial) return denial;
+	if (extraRestartOffsets.length > 0) {
+		spanState.heredocRestartOffsets = [...(spanState.heredocRestartOffsets ?? []), ...extraRestartOffsets];
+		if (outSpanState) outSpanState.heredocRestartOffsets = spanState.heredocRestartOffsets;
 	}
+	if (heredocBudget.exceeded && !ignoreOpaque) return OPAQUE_SHELL_DENIAL;
 	const carried = new Map<string, CarriedVarEntry>();
 	if (initialCarried) {
 		for (const [name, entry] of initialCarried) {
@@ -5272,21 +5662,28 @@ function recursiveDeleteInText(
 	// earlier real heredocs with apostrophes cannot flip quote parity for a later
 	// false heredoc, while remaining linear-time).
 	if (heredocs && syntax === "posix" && spanState.sawHeredoc) {
-		const strictFlat = !ignoreOpaque && (spanState.sawNonProseHeredoc === true || !proseAllowedHere);
+		const strictFlat = !ignoreOpaque && (spanState.sawNonProseHeredoc === true || !prosePreChecksPass);
 		const flatSource =
-			strictFlat && proseAllowedHere ? blankProseHeredocRanges(command, quotedHeredocBodies) : command;
+			strictFlat && prosePreChecksPass ? blankProseHeredocRanges(command, quotedHeredocBodies) : command;
 		const flatIgnoreOpaque = !strictFlat;
 		const visitedFreshLineStarts = new Set<number>();
 		const visitedFreshWithEquals = new Set<number>();
 		const initialOffsets = collectFlatRestartOffsets(flatSource, spanState);
 		const queued = new Set<number>(initialOffsets);
 		const pending = [...initialOffsets];
+		const charBudget = maxFlatScanChars(flatSource.length);
 		let tailRestarts = 0;
 		let equalsRestarts = 0;
+		let restarts = 0;
+		let charsScanned = 0;
 		for (let idx = 0; idx < pending.length; idx += 1) {
 			const flatOffset = pending[idx]!;
 			if (flatOffset > flatSource.length) continue;
 			if (flatOffset > 0 && visitedFreshLineStarts.has(flatOffset)) continue;
+			restarts += 1;
+			if (restarts > MAX_FLAT_HEREDOC_RESTARTS || charsScanned > charBudget) {
+				return ignoreOpaque ? undefined : OPAQUE_SHELL_DENIAL;
+			}
 			if (flatOffset === 0 || flatSource[flatOffset - 1] === "\n") {
 				visitedFreshLineStarts.add(flatOffset);
 			}
@@ -5309,10 +5706,11 @@ function recursiveDeleteInText(
 				flatIgnoreOpaque,
 				false,
 				flatState,
-				proseAllowedHere,
+				prosePreChecksPass,
 				home,
 			);
 			if (flatDenial) return flatDenial;
+			charsScanned += flatState.charsScanned ?? slice.length;
 			if (slice.includes("=")) equalsRestarts += 1;
 			if (flatState.unclosedQuoteIndex !== undefined && tailRestarts < MAX_UNCLOSED_QUOTE_TAIL_RESTARTS) {
 				const tailOffset = flatOffset + flatState.unclosedQuoteIndex + 1;
@@ -5569,6 +5967,14 @@ export function findCriticalBashRisk(
 ): CriticalBashRisk | undefined {
 	const state: CommandSpanState = {};
 	const spans = splitCommandSpans(command, false, "posix", undefined, state, true);
+	if (state.heredocLimitExceeded) {
+		return {
+			command: "heredoc",
+			argument: "<<",
+			reason: "command exceeds the heredoc inspection limit, so there is no telling what it deletes",
+			severity: "destroys",
+		};
+	}
 	const primary = findCriticalBashRiskInSpans(spans, home, extraProtectedPaths, env, cwd, depth);
 	if (primary?.severity === "destroys" || !state.sawHeredoc) return primary;
 	let fallback: CriticalBashRisk | undefined = primary;
@@ -5577,12 +5983,24 @@ export function findCriticalBashRisk(
 	const initialOffsets = collectFlatRestartOffsets(command, state);
 	const queued = new Set<number>(initialOffsets);
 	const pending = [...initialOffsets];
+	const charBudget = maxFlatScanChars(command.length);
 	let tailRestarts = 0;
 	let equalsRestarts = 0;
+	let restarts = 0;
+	let charsScanned = 0;
 	for (let idx = 0; idx < pending.length; idx += 1) {
 		const flatOffset = pending[idx]!;
 		if (flatOffset > command.length) continue;
 		if (flatOffset > 0 && visitedFreshLineStarts.has(flatOffset)) continue;
+		restarts += 1;
+		if (restarts > MAX_FLAT_HEREDOC_RESTARTS || charsScanned > charBudget) {
+			return {
+				command: "heredoc",
+				argument: "<<",
+				reason: "command exceeds the heredoc inspection limit, so there is no telling what it deletes",
+				severity: "destroys",
+			};
+		}
 		if (flatOffset === 0 || command[flatOffset - 1] === "\n") {
 			visitedFreshLineStarts.add(flatOffset);
 		}
@@ -5595,6 +6013,7 @@ export function findCriticalBashRisk(
 			useEqualsVisitedFresh: equalsRestarts >= MAX_EQUALS_CARRIED_RESTARTS,
 		};
 		const flatSpans = splitCommandSpans(slice, false, "posix", undefined, flatState, false);
+		charsScanned += flatState.charsScanned ?? slice.length;
 		const flat = findCriticalBashRiskInSpans(flatSpans, home, extraProtectedPaths, env, cwd, depth);
 		if (flat?.severity === "destroys") return flat;
 		fallback ??= flat;
@@ -5891,8 +6310,8 @@ export function bashCredentialTargets(command: string, env: NodeJS.ProcessEnv = 
 	};
 	const state: CommandSpanState = {};
 	collect(splitCommandSpans(command, false, "posix", undefined, state, true));
-	if (state.sawHeredoc) {
-		collect(splitFlatCommandSpansWithTails(command, false, collectFlatRestartOffsets(command, state)));
+	if (state.sawHeredoc && !state.heredocLimitExceeded) {
+		collect(splitFlatCommandSpansWithTails(command, false, collectFlatRestartOffsets(command, state)).spans);
 	}
 	return Array.from(found);
 }
@@ -5949,11 +6368,12 @@ function hasHomedirUnsafePackageInSpans(spans: readonly CommandSpan[]): boolean 
 
 export function isHomedirUnsafePackageCommand(command: string): boolean {
 	const state: CommandSpanState = {};
-	if (hasHomedirUnsafePackageInSpans(splitCommandSpans(command, false, "posix", undefined, state, true))) {
+	const primarySpans = splitCommandSpans(command, false, "posix", undefined, state, true);
+	if (state.heredocLimitExceeded) return true;
+	if (hasHomedirUnsafePackageInSpans(primarySpans)) {
 		return true;
 	}
 	if (!state.sawHeredoc) return false;
-	return hasHomedirUnsafePackageInSpans(
-		splitFlatCommandSpansWithTails(command, false, collectFlatRestartOffsets(command, state)),
-	);
+	const flat = splitFlatCommandSpansWithTails(command, false, collectFlatRestartOffsets(command, state));
+	return flat.limitExceeded || hasHomedirUnsafePackageInSpans(flat.spans);
 }

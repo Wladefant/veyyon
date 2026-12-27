@@ -431,10 +431,42 @@ describe("recursive delete indirection", () => {
 		"((echo `: # )`; rm -rf victim; echo `: # (`))",
 		"x=$((echo $[ `: # )` ]; rm -rf victim; echo $[ `: # (` ]))",
 		"x=$((echo $(cat <<X\n)\nX\n); rm -rf victim; echo $(cat <<Y\n(\nY\n)))",
-		// `#` immediately after non-subshell `(` does not start a comment
+		// `#` immediately after non-subshell `(` and anywhere inside `[[ ... ]]` does not start a comment
 		"[[ x =~ (#) ]]; rm -rf victim",
 		"a=(#); rm -rf victim",
 		'echo "$([[ x =~ (#) ]]; rm -rf victim)"',
+		"[[ x =~ a|#b ]]; rm -rf victim",
+		"[[ x =~ ( #) ]]; rm -rf victim",
+		"[[ x =~ (&#) ]]; rm -rf victim",
+		"[[ x == @( #) ]]; rm -rf victim",
+		"if [[ $v =~ ^(foo|#bar) ]]; then :; fi; rm -rf victim",
+		"if ! [[ $v =~ ^(foo|#bar) ]]; then :; fi; rm -rf victim",
+		"[[ x =~ a|(#) ]]; rm -rf victim",
+		"[[ x =~ (;#) ]]; rm -rf victim",
+		"[[ x == a &&\n#b == c ]]; rm -rf victim",
+		'[[ a == "]]" && x =~ ( #) ]]; rm -rf victim',
+		'echo "$([[ x =~ a|#b ]]; rm -rf victim)"',
+		'echo "$([[ x =~ ( #) ]]; rm -rf victim)"',
+		// Nested heredoc restart offsets (carried up to parent)
+		'[[ a =~ (<<x1) ]]\ncat <<A\n\'\nA\n[[ a =~ (<<x2) ]]\necho "\nx2\n"; rm -rf victim; : "\n# \'"\nx1',
+		'[[ a =~ (<<x1) ]]\ncat <<A\n\'\nA\n[[ a =~ (<<x2) ]]\necho "\nx2\n"; rm -rf victim; : "\n# \'"',
+		'{\n[[ a =~ (<<x1) ]]\ncat <<A\n\'\nA\n[[ a =~ (<<x2) ]]\necho "\nx2\n"; rm -rf victim; : "\n# \'"\nx1\n}',
+		'cat <<x1\ncat <<A\n\'\nA\n[[ a =~ (<<x2) ]]\necho "\nx2\n"; rm -rf victim; : "\n# \'"\nx1',
+		"[[ a =~ (<<'x1') ]]\ncat <<A\n'\nA\n[[ a =~ (<<x2) ]]\necho \"\nx2\n\"; rm -rf victim; : \"\n# '\"\nx1",
+		"[[ a =~ (<<'x1') ]]\ncat <<A\n'\nA\n[[ a =~ (<<x2) ]]\necho \"\nx1\nx2\n\"; rm -rf victim; : \"\n# '\"",
+		// Strict prose-sink allowlist rejects compound, process-sub, wrapper, and BASH_CMDS spoofs
+		"{ cat <<'EOF'\n$(echo rm -rf victim)\nEOF\n} > >(nice bash)",
+		"timeout 5 bash <(cat <<'EOF'\n$(echo rm -rf victim)\nEOF\n)",
+		"time bash <<< \"$(cat <<'EOF'\n$(echo rm -rf victim)\nEOF\n)\"",
+		"BASH_CMDS[cat]=/usr/bin/timeout\ncat 5 bash <<'EOF'\n$(echo rm -rf victim)\nEOF",
+		"{ cat <<'EOF'\n$(echo rm -rf victim)\nEOF\n} > >({ bash; })",
+		"if bash <(cat <<'EOF'\n$(echo rm -rf victim)\nEOF\n); then :; fi",
+		"BASH_CMDS[tee]=/usr/bin/nice\ntee bash <<'EOF'\n$(echo rm -rf victim)\nEOF",
+		"time . <(cat <<'EOF'\n$(echo rm -rf victim)\nEOF\n)",
+		"coproc nice bash <<< \"$(cat <<'EOF'\n$(echo rm -rf victim)\nEOF\n)\"",
+		"cat 5 bash <<'EOF'\n$(echo rm -rf victim)\nEOF",
+		"cat > notes.md <<'EOF' && node -v\nrm -rf victim\nEOF",
+		"git commit -m \"$(cat <<'EOF'\n$(echo rm -rf victim)\nEOF\n; bash)\"",
 	])("refuses %s before shell dispatch", command => {
 		expect(findRecursiveShellDeleteDenial(command, {})).toBeDefined();
 	});
@@ -483,17 +515,26 @@ describe("recursive delete indirection", () => {
 		"git commit -m \"$(cat <<'EOF'\nFix `foo` token\nEOF\n)\"",
 		"git commit -m \"$(cat <<'EOF'\nFix ` token\nEOF\n)\"",
 		"cat <<'EOF' > notes.md\n```sh\necho hi\n```\nEOF",
+		"cat > notes.md <<'EOF' && node -v\n```sh\necho hi\n```\ndon't crash $(foo) `$HOME`\nEOF",
+		"cat > notes.md <<'EOF' && bun run build\n```sh\necho hi\n```\ndon't crash $(foo) `$HOME`\nEOF",
+		"cat > notes.md <<'EOF'; node -v\n```sh\necho hi\n```\ndon't crash $(foo) `$HOME`\nEOF",
+		"cat > notes.md <<'EOF'\n```sh\necho hi\n```\ndon't crash $(foo) `$HOME`\nEOF\nnode -v",
 		"tee <<'EOF' notes.md\n```sh\necho hi\n```\nEOF",
 		"tee -a notes.md <<'EOF'\nHere is `$HOME` and $(foo) and ` and $(( and $[\nEOF",
 		"gh pr create --body \"$(cat <<'EOF'\n```sh\necho hi\n```\nEOF\n)\"",
 		"gh pr create --body \"$(cat <<'EOF'\nHere is `$HOME` and $(foo)\nEOF\n)\"",
+		"gh pr edit 1718 --body \"$(cat <<'EOF'\ndon't crash on `$HOME`\nEOF\n)\"",
+		"gh issue comment 1189 --body \"$(cat <<'EOF'\nHere is `$(foo)`\nEOF\n)\"",
 		"git commit -m \"$(cat <<'EOF'\nUse $((1+1)) and $[1+1] and $(foo) and `$HOME`\nEOF\n)\"",
 		"git commit -m \"$(cat <<'EOF'\nUse $( and $(( and $[ and ` in prose\nEOF\n)\"",
 		"git add -A && git commit -m \"$(cat <<'EOF'\nfix: don't crash on `$(foo)`\nEOF\n)\"",
+		"git tag -a v1.0 -m \"$(cat <<'EOF'\nRelease `notes`\nEOF\n)\"",
 		"cat <<'EOF'\n`$HOME`\nEOF",
 		"x=$(( `echo 1` + 2 ))",
 		"x=$(( 1 + $[ (2 * 3) ] ))",
 		'echo "$([[ x =~ (#) ]]; echo ok)"',
+		"[[ x =~ ( #) ]]; echo ok",
+		'echo "$([[ x =~ ( #) ]]; echo ok)"',
 		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion under test
 		"echo $(( ${a:-1} + 2 ))",
 		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion under test
@@ -621,7 +662,12 @@ describe("heredoc and arithmetic lexer parity across guards", () => {
 		"cat <<'A'\ndon't\nA\na[1<<x]=1\necho '\nx]=1\n'; rm -rf /",
 		'cat <<A\n\'\nA\n[[ a =~ (<<x) ]]\necho "\nx\n"; chmod -R 777 /; : "\n# \'"\n# "',
 		'cat <<A\n\'\nA\n[[ a =~ (<<x) ]]\necho "\nx\n"; rm -rf /; : "\n# \'"\n# "',
+		'[[ a =~ (<<x1) ]]\ncat <<A\n\'\nA\n[[ a =~ (<<x2) ]]\necho "\nx2\n"; rm -rf /; : "\n# \'"\nx1',
+		'[[ a =~ (<<x1) ]]\ncat <<A\n\'\nA\n[[ a =~ (<<x2) ]]\necho "\nx2\n"; rm -rf ~; : "\n# \'"\nx1',
 		"[[ x =~ (#) ]]; rm -rf /",
+		"[[ x =~ ( #) ]]; rm -rf /",
+		"[[ x =~ a|#b ]]; rm -rf /",
+		"[[ a == b ]] && : # ((\nchmod -R 777 /\n: ))",
 		"(\n(# ((\nchmod -R 777 /\n: ))",
 		": # ((\nchmod -R 777 /\n: ))",
 		": # $[\nchmod -R 777 /\n: ]",
@@ -642,6 +688,9 @@ describe("heredoc and arithmetic lexer parity across guards", () => {
 		"if((1<<x)); then :; fi\necho '\nx\n'; pkill node",
 		"a[1<<x]=1\necho '\nx]=1\n'; pkill node",
 		'cat <<A\n\'\nA\n[[ a =~ (<<x) ]]\necho "\nx\n"; pkill node; : "\n# \'"\n# "',
+		'[[ a =~ (<<x1) ]]\ncat <<A\n\'\nA\n[[ a =~ (<<x2) ]]\necho "\nx2\n"; pkill node; : "\n# \'"\nx1',
+		"[[ x =~ a|#b ]]; pkill node",
+		"[[ x =~ ( #) ]]; pkill node",
 		": # ((\npkill node\n: ))",
 		": # $[\npkill node\n: ]",
 	])("blocks broad process stop in %s", command => {
@@ -701,5 +750,20 @@ describe("linear-time arithmetic and nested delimiter scanning", () => {
 		expect(findRecursiveShellDeleteDenial(balancedSubshellDelete, {})).toBeDefined();
 		const elapsedMs = performance.now() - start;
 		expect(elapsedMs).toBeLessThan(200);
+	});
+
+	it("bounds 54 KB repeated false heredocs and 6,400 distinct openers in < 200ms without stack overflow", () => {
+		const repeated54kb = "[[ a =~ (<<x) ]]\n".repeat(3200);
+		const distinct6400 = Array.from({ length: 6400 }, (_, i) => `[[ a =~ (<<x${i}) ]]`).join("\n");
+
+		for (const input of [repeated54kb, distinct6400]) {
+			const start = performance.now();
+			expect(findRecursiveShellDeleteDenial(input, {})).toBeDefined();
+			expect(findCriticalBashRisk(input, "/home/tester", [], {})?.severity).toBe("destroys");
+			expect(findBroadProcessStopDenial(input, {}, "/home/tester")).toBeDefined();
+			expect(hostReachableCommand(input, "/home/tester", {})).toBe(input);
+			const elapsedMs = performance.now() - start;
+			expect(elapsedMs).toBeLessThan(200);
+		}
 	});
 });
