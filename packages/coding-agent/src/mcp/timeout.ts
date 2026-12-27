@@ -40,7 +40,7 @@ export interface MCPTimeoutOperation {
 }
 
 export function createMCPTimeout(timeoutMs: number, signal?: AbortSignal): MCPTimeoutOperation {
-	if (!isMCPTimeoutEnabled(timeoutMs)) {
+	if (!isMCPTimeoutEnabled(timeoutMs) || signal?.aborted) {
 		return {
 			signal,
 			clear: () => {},
@@ -59,11 +59,18 @@ export function createMCPTimeout(timeoutMs: number, signal?: AbortSignal): MCPTi
 		() => abortController.abort(new DOMException(`MCP call exceeded ${timeoutMs}ms`, "TimeoutError")),
 		timeoutMs,
 	);
+	const onSignalAbort = (): void => {
+		clearTimeout(timeoutId);
+	};
+	signal?.addEventListener("abort", onSignalAbort, { once: true });
 	const operationSignal = signal ? AbortSignal.any([signal, abortController.signal]) : abortController.signal;
 
 	return {
 		signal: operationSignal,
-		clear: () => clearTimeout(timeoutId),
+		clear: () => {
+			clearTimeout(timeoutId);
+			signal?.removeEventListener("abort", onSignalAbort);
+		},
 		// Ask the error first. The second test is not a fallback in the banned
 		// sense — it is the case where a transport swallows the reason and throws
 		// its own generic AbortError, which the MCP SDK's fetch wrappers do, and

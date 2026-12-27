@@ -55,6 +55,8 @@ export interface LoadMCPConfigsResult {
 	 * the same `onStatus` failure channel a refused server config uses.
 	 */
 	warnings: string[];
+	/** Server names suppressed by the active profile's `disabledServers` list. */
+	disabledServers?: ReadonlySet<string>;
 }
 
 /**
@@ -164,7 +166,7 @@ export async function loadAllMCPConfigs(cwd: string, options?: LoadMCPConfigsOpt
 	}
 
 	for (const warning of result.warnings) logger.warn(warning);
-	return { configs, exaApiKeys, sources, warnings: result.warnings };
+	return { configs, exaApiKeys, sources, warnings: result.warnings, disabledServers };
 }
 
 /** Pattern to match Exa MCP servers */

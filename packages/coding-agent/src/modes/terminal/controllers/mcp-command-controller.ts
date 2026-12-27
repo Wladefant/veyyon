@@ -100,6 +100,7 @@ interface ConfiguredServer {
  */
 interface ResolvedServer extends ConfiguredServer {
 	discovered: boolean;
+	runtime: boolean;
 }
 
 /** The server name a `/mcp <verb> <name>` subcommand acts on: the first word after the verb, if any. */
@@ -144,6 +145,15 @@ export class MCPCommandController {
 		);
 	}
 
+	#isRuntimeServer(name: string): boolean {
+		const manager = this.ctx.mcpManager;
+		if (!manager) return false;
+		if (typeof manager.isRuntimeServer === "function" && manager.isRuntimeServer(name)) {
+			return true;
+		}
+		return typeof manager.getSource === "function" && manager.getSource(name)?.provider === "runtime";
+	}
+
 	/**
 	 * Handle /mcp add - Launch interactive wizard or quick-add from args
 	 */
@@ -154,6 +164,12 @@ export class MCPCommandController {
 			return;
 		}
 		const { quickConfig, initialName } = parsed;
+		if (initialName && this.#isRuntimeServer(initialName)) {
+			this.ctx.showError(
+				`MCP server "${initialName}" is provided by --mcp-config for this run and cannot be added to profile mcp.json. Choose a different server name.`,
+			);
+			return;
+		}
 		if (!quickConfig || !initialName) {
 			this.#openAddWizard(initialName);
 			return;
@@ -343,8 +359,25 @@ export class MCPCommandController {
 	 * messaging and skip pointless writes when there is nothing to persist.
 	 */
 	async #resolveServerForAuth(name: string): Promise<ResolvedServer | null> {
+		if (this.#isRuntimeServer(name)) {
+			const runtimeServer =
+				typeof this.ctx.mcpManager?.getRuntimeServer === "function"
+					? this.ctx.mcpManager.getRuntimeServer(name)
+					: undefined;
+			const config = runtimeServer?.config ?? this.ctx.mcpManager?.getServerConfig(name);
+			if (config) {
+				return {
+					filePath: getMCPConfigPath("user", getProjectDir()),
+					scope: "user",
+					config,
+					discovered: true,
+					runtime: true,
+				};
+			}
+		}
+
 		const found = await findConfiguredServer(name);
-		if (found) return { ...found, discovered: false };
+		if (found) return { ...found, discovered: false, runtime: false };
 
 		const config = this.ctx.mcpManager?.getServerConfig(name);
 		const source = this.ctx.mcpManager?.getSource(name);
@@ -355,6 +388,7 @@ export class MCPCommandController {
 			scope: "user",
 			config,
 			discovered: true,
+			runtime: source.provider === "runtime",
 		};
 	}
 
@@ -412,6 +446,12 @@ export class MCPCommandController {
 	}
 
 	async #handleWizardComplete(name: string, config: MCPServerConfig): Promise<void> {
+		if (this.#isRuntimeServer(name)) {
+			this.ctx.showError(
+				`MCP server "${name}" is provided by --mcp-config for this run and cannot be added to profile mcp.json. Choose a different server name.`,
+			);
+			return;
+		}
 		try {
 			const filePath = getMCPConfigPath("user", getProjectDir());
 			await addMCPServer(filePath, name, config);
@@ -498,6 +538,12 @@ export class MCPCommandController {
 			const filePath = getMCPConfigPath("user", getProjectDir());
 			const config = await readMCPConfigFile(filePath);
 			if (!config.mcpServers?.[name]) {
+				if (this.#isRuntimeServer(name)) {
+					this.ctx.showError(
+						`MCP server "${name}" is provided by --mcp-config for this run and is not stored in ${shortenPath(filePath)}.`,
+					);
+					return;
+				}
 				this.ctx.showError(`Server "${name}" not found in ${shortenPath(filePath)}.`);
 				return;
 			}
@@ -657,6 +703,12 @@ export class MCPCommandController {
 				this.ctx.showError(`Server "${name}" not found.`);
 				return;
 			}
+			if (found.runtime) {
+				this.ctx.showError(
+					`MCP server "${name}" is provided by --mcp-config for this run and cannot be modified in profile mcp.json. Update the --mcp-config file instead.`,
+				);
+				return;
+			}
 
 			const removedUrlKeyedCredential = await this.#removeStoredOAuth(found.config);
 			if (!found.discovered || found.config.auth?.type === "oauth") {
@@ -699,6 +751,12 @@ export class MCPCommandController {
 			const found = await this.#resolveServerForAuth(name);
 			if (!found) {
 				this.ctx.showError(`Server "${name}" not found.`);
+				return;
+			}
+			if (found.runtime) {
+				this.ctx.showError(
+					`MCP server "${name}" is provided by --mcp-config for this run and cannot be modified in profile mcp.json. Update the --mcp-config file instead.`,
+				);
 				return;
 			}
 			if (found.config.enabled === false) {
@@ -856,13 +914,20 @@ export class MCPCommandController {
 		}
 
 		const { configs, sources } = await loadAllMCPConfigs(getProjectDir());
-		const config = configs[name];
+		let config = configs[name];
+		let source = sources[name];
+		if (!config && typeof this.ctx.mcpManager.getRuntimeServer === "function") {
+			const runtimeServer = this.ctx.mcpManager.getRuntimeServer(name);
+			if (runtimeServer) {
+				config = runtimeServer.config;
+				source = runtimeServer.source;
+			}
+		}
 		if (!config) {
 			await this.ctx.session.refreshMCPTools(this.ctx.mcpManager.getTools());
 			return;
 		}
 
-		const source = sources[name];
 		const result = await this.ctx.mcpManager.connectServers({ [name]: config }, source ? { [name]: source } : {});
 		await this.ctx.session.refreshMCPTools(this.ctx.mcpManager.getTools());
 		this.#showMCPConnectionErrors(result.errors);
@@ -878,6 +943,12 @@ export class MCPCommandController {
 	async #reloadMCP(): Promise<void> {
 		if (!this.ctx.mcpManager) {
 			return;
+		}
+
+		// Validate discovery and run-only collisions BEFORE disconnecting live servers
+		// so a conflicting profile edit cannot tear down healthy MCP connections.
+		if (typeof this.ctx.mcpManager.validateDiscovery === "function") {
+			await this.ctx.mcpManager.validateDiscovery();
 		}
 
 		// A reload re-reads the config files, so the credentials a `!command` in them mints or

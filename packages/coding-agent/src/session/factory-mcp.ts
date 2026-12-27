@@ -9,11 +9,13 @@ import {
 	type MCPDiscoverOptions,
 	type MCPLoadResult,
 	MCPManager,
+	type MCPServerConfig,
 	MCPToolCache,
 	parseMCPToolName,
 } from "../mcp";
 import type { RuntimeMCPConfig } from "../mcp/runtime-config";
-import { MCP_CONNECTION_STATUS_EVENT_CHANNEL } from "../mcp/startup-events";
+import { MCP_CONNECTION_STATUS_EVENT_CHANNEL, type McpConnectionStatusEvent } from "../mcp/startup-events";
+import { isMCPTimeoutEnabled, resolveMCPTimeoutMs } from "../mcp/timeout";
 import type { Tool } from "../tools";
 import type { EventBus } from "../utils/event-bus";
 import type { AgentSession } from "./agent-session";
@@ -136,13 +138,56 @@ export interface SessionMCPStartup {
 	startDeferred?: StartDeferredMCPDiscovery;
 }
 
+async function awaitRuntimeMCPStartupStatus(
+	name: string,
+	config: MCPServerConfig,
+	statusPromise: Promise<McpConnectionStatusEvent>,
+	signal: AbortSignal,
+): Promise<McpConnectionStatusEvent> {
+	if (signal.aborted) {
+		throw new Error(`mcp:${name}: startup aborted`);
+	}
+	const timeoutMs = resolveMCPTimeoutMs(config.timeout);
+	const gate = Promise.withResolvers<McpConnectionStatusEvent>();
+	const onAbort = (): void => {
+		gate.reject(new Error(`mcp:${name}: startup aborted`));
+	};
+	signal.addEventListener("abort", onAbort, { once: true });
+	let timer: NodeJS.Timeout | undefined;
+	if (isMCPTimeoutEnabled(timeoutMs)) {
+		timer = setTimeout(() => {
+			gate.reject(new Error(`mcp:${name}: connection timed out after ${timeoutMs}ms`));
+		}, timeoutMs);
+	}
+	try {
+		return await Promise.race([statusPromise, gate.promise]);
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+		signal.removeEventListener("abort", onAbort);
+	}
+}
+
 /** Create the session's MCP manager, connecting its servers now or once the session exists. */
 export async function startSessionMCP(inputs: SessionMCPStartupInputs): Promise<SessionMCPStartup> {
 	const { settings } = inputs;
 	const startupQuiet = settings.get("startup.quiet");
+	const runtimeConfigs = inputs.runtimeConfig?.configs;
+	const runtimeStartupStatuses = new Map<
+		string,
+		{ promise: Promise<McpConnectionStatusEvent>; resolve: (event: McpConnectionStatusEvent) => void }
+	>();
+	if (runtimeConfigs) {
+		for (const name of Object.keys(runtimeConfigs)) {
+			const status = Promise.withResolvers<McpConnectionStatusEvent>();
+			runtimeStartupStatuses.set(name, { promise: status.promise, resolve: status.resolve });
+		}
+	}
 	const discoverOptions: MCPDiscoverOptions = {
 		runtimeConfig: inputs.runtimeConfig,
 		onStatus: event => {
+			if (event.type === "connected" || event.type === "failed") {
+				runtimeStartupStatuses.get(event.serverName)?.resolve(event);
+			}
 			if (!inputs.hasUI || startupQuiet) return;
 			if (event.type === "connecting" && event.serverNames.length === 0) return;
 			inputs.eventBus.emit(MCP_CONNECTION_STATUS_EVENT_CHANNEL, event);
@@ -175,7 +220,7 @@ export async function startSessionMCP(inputs: SessionMCPStartupInputs): Promise<
 	});
 	if (settings.get("mcp.notifications")) result.manager.setNotificationsEnabled(true);
 	const runtimeFailures = result.errors.filter(error =>
-		Object.hasOwn(inputs.runtimeConfig?.configs ?? {}, error.path.replace(/^mcp:/, "")),
+		Object.hasOwn(runtimeConfigs ?? {}, error.path.replace(/^mcp:/, "")),
 	);
 	if (runtimeFailures.length > 0) {
 		await result.manager.disconnectAll();
@@ -183,11 +228,60 @@ export async function startSessionMCP(inputs: SessionMCPStartupInputs): Promise<
 			`Run-only MCP connection failed: ${runtimeFailures.map(error => `${error.path}: ${error.error}`).join("; ")}`,
 		);
 	}
+	let awaitedRuntimeServers = false;
+	if (runtimeConfigs && runtimeStartupStatuses.size > 0) {
+		const connectedServers = new Set(result.connectedServers);
+		const pendingRuntime = Array.from(runtimeStartupStatuses.entries()).filter(
+			([name]) => !connectedServers.has(name),
+		);
+		if (pendingRuntime.length > 0) {
+			awaitedRuntimeServers = true;
+			const abortController = new AbortController();
+			const unsubscribe = result.manager.addConnectionStatusListener(event => {
+				if (event.type === "connected" || event.type === "failed") {
+					runtimeStartupStatuses.get(event.serverName)?.resolve(event);
+				}
+			});
+			try {
+				for (const [name, status] of pendingRuntime) {
+					const readiness = result.manager.getStartupReadiness(name);
+					if (readiness.status === "ready") {
+						status.resolve({ type: "connected", serverName: name });
+					} else if (readiness.status === "failed") {
+						status.resolve({ type: "failed", serverName: name, error: readiness.error });
+					}
+				}
+				await Promise.all(
+					pendingRuntime.map(async ([name, status]) => {
+						const event = await awaitRuntimeMCPStartupStatus(
+							name,
+							runtimeConfigs[name],
+							status.promise,
+							abortController.signal,
+						);
+						if (event.type === "failed") {
+							throw new Error(`mcp:${name}: ${event.error}`);
+						}
+					}),
+				);
+			} catch (error) {
+				abortController.abort();
+				await result.manager.disconnectAll();
+				throw new Error(`Run-only MCP connection failed: ${errorMessage(error)}`);
+			} finally {
+				abortController.abort();
+				unsubscribe();
+			}
+		}
+	}
 	applyMCPEnvironment(result);
 	for (const { path, error } of result.errors) {
 		logger.error("MCP tool load failed", { path, error });
 	}
-	return { manager: result.manager, tools: result.tools.map(loaded => loaded.tool) };
+	return {
+		manager: result.manager,
+		tools: awaitedRuntimeServers ? result.manager.getTools() : result.tools.map(loaded => loaded.tool),
+	};
 }
 
 /** What {@link openSessionMCP} reads. */

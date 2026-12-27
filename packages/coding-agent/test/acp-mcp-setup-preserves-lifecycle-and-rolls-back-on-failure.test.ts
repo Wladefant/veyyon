@@ -42,6 +42,12 @@ import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } f
 //    `#sessions` when another overlapping load/resume had already reclaimed the
 //    session during an active turn, stalling until the turn finished because
 //    `AgentSession.waitForQuiescence()` cannot observe abort inside `waitForIdle()`.
+// 7. `#forkManagedSession` left an orphaned forked transcript on disk when
+//    `#registerPreparedSession` rejected during MCP setup, because `dropSession`
+//    only ran before registration.
+// 8. `#configureMcpServers` did not serialize `refreshMCPTools` + commit across
+//    overlapping background reclaims, allowing a losing load to overwrite the
+//    winner's active tools with a manager it immediately disconnected.
 //
 // Class closed: real `AcpAgent`, `AgentSession`, `ToolActivation`, `AuthStorage`,
 // `BackgroundSessions`, and loopback HTTP MCP servers exercise every setup,
@@ -78,12 +84,14 @@ async function startLoopbackMcpServer(options: {
 	toolName?: string;
 	toolResultText?: string;
 	failHttpStatus?: number;
+	failAfterInitializeCount?: number;
 	holdRequests?: boolean;
 	requestGate?: Promise<void>;
 }): Promise<LoopbackMcpServer> {
 	const receivedAuthHeaders: Array<string | undefined> = [];
 	let toolCalls = 0;
 	let deletes = 0;
+	let initializeCount = 0;
 	const firstRequest = Promise.withResolvers<void>();
 	const sessionId = `mcp-session-${options.serverName}`;
 
@@ -129,6 +137,11 @@ async function startLoopbackMcpServer(options: {
 			return;
 		}
 		if (message.method === "initialize") {
+			initializeCount++;
+			if (options.failAfterInitializeCount !== undefined && initializeCount > options.failAfterInitializeCount) {
+				response.writeHead(503, { "Content-Type": "text/plain" }).end("subsequent connect rejected");
+				return;
+			}
 			response.writeHead(200, { "Content-Type": "application/json", "mcp-session-id": sessionId });
 			response.end(
 				JSON.stringify({
@@ -258,6 +271,7 @@ async function createRealSessionHarness(options?: {
 	withExtension?: boolean;
 	streamFn?: StreamFn;
 	mcpStartupTimeoutMs?: number;
+	onRebuildSystemPrompt?: (toolNames: string[]) => Promise<void>;
 }): Promise<RealSessionHarness> {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "veyyon-acp-mcp-775-"));
 	cleanupDirs.push(root);
@@ -331,6 +345,9 @@ async function createRealSessionHarness(options?: {
 			toolRegistry: new Map<string, AgentTool>(),
 			extensionRunner: extensionRunner as unknown as AgentSession["extensionRunner"],
 			rebuildSystemPrompt: async (toolNames: string[]) => {
+				if (options?.onRebuildSystemPrompt) {
+					await options.onRebuildSystemPrompt(toolNames);
+				}
 				if (rebuildFailure) {
 					throw rebuildFailure;
 				}
@@ -463,6 +480,20 @@ function makeAssistantMessage(text: string) {
 		stopReason: "stop" as const,
 		timestamp: Date.now(),
 	};
+}
+
+async function collectJsonlFiles(dir: string): Promise<string[]> {
+	const found: string[] = [];
+	const entries = await fs.readdir(dir, { withFileTypes: true });
+	for (const entry of entries) {
+		const full = path.join(dir, entry.name);
+		if (entry.isDirectory()) {
+			found.push(...(await collectJsonlFiles(full)));
+		} else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+			found.push(full);
+		}
+	}
+	return found.sort();
 }
 
 describe("ACP MCP setup preserves lifecycle boundaries and rolls back on failure", () => {
@@ -985,5 +1016,126 @@ describe("ACP MCP setup preserves lifecycle boundaries and rolls back on failure
 		abortHarness.abortController.abort();
 		await expect(pendingSession).rejects.toThrow(/ACP connection closed/i);
 		expect(Date.now() - abortStart).toBeLessThan(5_000);
+	}, 15_000);
+
+	it("drops the unacknowledged forked transcript and suppresses session_start when session/fork fails MCP setup", async () => {
+		const failingMcp = await startLoopbackMcpServer({
+			serverName: "fork-fail",
+			failHttpStatus: 500,
+		});
+		cleanupServers.push(failingMcp);
+
+		const harness = await createRealSessionHarness({ withExtension: true });
+		const source = await harness.agent.newSession({ cwd: harness.cwd, mcpServers: [] });
+		const sourceSession = harness.sessions.find(candidate => candidate.sessionId === source.sessionId);
+		if (!sourceSession) throw new Error("Expected source AgentSession");
+		sourceSession.sessionManager.appendMessage({ role: "user", content: "keep me intact", timestamp: Date.now() });
+		await sourceSession.sessionManager.flush();
+
+		const sourceFile = sourceSession.sessionManager.getSessionFile();
+		if (!sourceFile) throw new Error("Expected source session file");
+		const sourceBytesBefore = await fs.readFile(sourceFile, "utf8");
+		const filesBefore = await collectJsonlFiles(path.join(harness.root, "agent"));
+		expect(filesBefore).toEqual([sourceFile]);
+		expect(harness.extensionStartCount()).toBe(1);
+
+		await expect(
+			harness.agent.unstable_forkSession({
+				sessionId: source.sessionId,
+				cwd: harness.cwd,
+				mcpServers: [{ type: "http", name: "broken", url: failingMcp.url, headers: [] }],
+			}),
+		).rejects.toThrow(/broken/i);
+
+		expect(harness.extensionStartCount()).toBe(1);
+		expect(await collectJsonlFiles(path.join(harness.root, "agent"))).toEqual([sourceFile]);
+		expect(await fs.readFile(sourceFile, "utf8")).toBe(sourceBytesBefore);
+		const listed = await harness.agent.listSessions({ cwd: harness.cwd });
+		expect(listed.sessions.map(item => item.sessionId)).toEqual([source.sessionId]);
+	}, 15_000);
+
+	it("serializes MCP refresh and commit across overlapping background reclaims so a losing load never leaves disconnected tools", async () => {
+		const alpha = await startLoopbackMcpServer({
+			serverName: "alpha",
+			toolName: "ping",
+			toolResultText: "live-from-alpha",
+			failAfterInitializeCount: 1,
+		});
+		const beta = await startLoopbackMcpServer({
+			serverName: "beta",
+			toolName: "ping",
+			toolResultText: "live-from-beta",
+			failAfterInitializeCount: 1,
+		});
+		cleanupServers.push(alpha, beta);
+
+		const alphaRefreshEntered = Promise.withResolvers<void>();
+		const alphaRefreshRelease = Promise.withResolvers<void>();
+		const streams = createControlledStreamController();
+		const harness = await createRealSessionHarness({
+			streamFn: streams.streamFn,
+			onRebuildSystemPrompt: async toolNames => {
+				if (toolNames.includes("mcp__alpha_ping")) {
+					alphaRefreshEntered.resolve();
+					await alphaRefreshRelease.promise;
+				}
+			},
+		});
+
+		try {
+			const created = await harness.agent.newSession({ cwd: harness.cwd, mcpServers: [] });
+			const session = harness.sessions.find(candidate => candidate.sessionId === created.sessionId);
+			if (!session) throw new Error("Expected created AgentSession");
+
+			const promptPromise = harness.agent.prompt({
+				sessionId: created.sessionId,
+				prompt: [{ type: "text", text: "turn during concurrent reclaim" }],
+			} as PromptRequest);
+			while (streams.turns.length < 1) {
+				await delay(0);
+			}
+			const turn = streams.turns[0]!;
+			await turn.entered;
+
+			const handoff = await harness.agent.extMethod("_veyyon/sessions/background", { sessionId: created.sessionId });
+			expect(handoff.background).not.toBeNull();
+
+			// Start alpha reclaim and pause inside its `refreshMCPTools` -> `rebuildSystemPrompt`.
+			const alphaResume = harness.agent.resumeSession({
+				sessionId: created.sessionId,
+				cwd: harness.cwd,
+				mcpServers: [{ type: "http", name: "alpha", url: alpha.url, headers: [] }],
+			});
+			await alphaRefreshEntered.promise;
+
+			// Start beta reclaim concurrently; it connects once while alpha holds the commit lock.
+			const betaResume = harness.agent.resumeSession({
+				sessionId: created.sessionId,
+				cwd: harness.cwd,
+				mcpServers: [{ type: "http", name: "beta", url: beta.url, headers: [] }],
+			});
+			await beta.firstRequestSeen;
+			await delay(50);
+
+			// Release alpha's commit. With serialized commits, alpha commits cleanly, beta sees
+			// `canCommit() === false` without touching active tools, disconnects its candidate
+			// manager, and fails cleanly when retrying against the now-503 beta server.
+			alphaRefreshRelease.resolve();
+			await alphaResume;
+			await expect(betaResume).rejects.toThrow(/beta/i);
+
+			expect(BackgroundSessions.global().list()).toEqual([]);
+			expect(session.agent.state.tools.map(tool => tool.name)).toEqual(["mcp__alpha_ping"]);
+			const call = await session.agent.state.tools[0]!.execute("call-alpha-live", {}, undefined, undefined as never);
+			expect(call.content[0]).toEqual({ type: "text", text: "live-from-alpha" });
+			expect(beta.deleteCount()).toBeGreaterThanOrEqual(1);
+
+			turn.finish("done");
+			const result = await promptPromise;
+			expect(result.stopReason).toBe("end_turn");
+		} finally {
+			alphaRefreshRelease.resolve();
+			streams.abortAll();
+		}
 	}, 15_000);
 });
