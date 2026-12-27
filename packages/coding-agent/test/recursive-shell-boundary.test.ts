@@ -26,6 +26,22 @@ describe("shell input at the launch boundary", () => {
 		["nohup", ["bash"]],
 		["nice", ["-n", "10", "fish"]],
 		["sudo", ["-u", "root", "tcsh"]],
+		["sudo", ["-s"]],
+		["sudo", ["-i"]],
+		["sudo", ["-u", "root", "-i"]],
+		["sudo", ["--login"]],
+		["sudo", ["--shell"]],
+		["su", []],
+		["su", ["-", "root"]],
+		["wsl", []],
+		["wsl.exe", ["-d", "Ubuntu"]],
+		["wsl", ["-e", "bash"]],
+		["busybox", ["sh"]],
+		["setsid", ["bash"]],
+		["stdbuf", ["-i0", "bash"]],
+		["chroot", ["/", "bash"]],
+		["chroot", ["/"]],
+		["mksh", []],
 		["time", ["nu"]],
 		["xargs", ["-0", "csh"]],
 	] as const)("identifies %s from the actual executable and argv", (application, args) => {
@@ -35,10 +51,20 @@ describe("shell input at the launch boundary", () => {
 	it.each(["editor", "node", "python", "bash-language-server"])("keeps literal input for %s", application => {
 		expect(isShellLaunch(application, ["bash"])).toBe(false);
 	});
+
+	it.each([
+		["sudo", ["-u", "root", "node"]],
+		["sudo", ["-us", "node"]],
+		["wsl", ["-e", "node", "app.js"]],
+		["busybox", ["ls"]],
+		["stdbuf", ["-i0", "python3"]],
+	] as const)("keeps literal input for non-shell wrapped launch %s %j", (application, args) => {
+		expect(isShellLaunch(application, args)).toBe(false);
+	});
 });
 
 describe("recursive delete indirection", () => {
-	it.each(["fish", "csh", "tcsh", "nu"])("inspects %s scripts in both entry points", shell => {
+	it.each(["fish", "csh", "tcsh", "nu", "mksh"])("inspects %s scripts in both entry points", shell => {
 		expect(isShellLaunch(shell, [])).toBe(true);
 		expect(findRecursiveLaunchDeleteDenial(shell, ["-c", "rm -rf ./tree"], {})).toBeDefined();
 		expect(findRecursiveShellDeleteDenial(`${shell} -c 'rm -rf ./tree'`, {})).toBeDefined();
@@ -115,17 +141,89 @@ describe("recursive delete indirection", () => {
 		"find ./tree -exec command rm -f {} +",
 		"find ./tree -exec sudo -u root rm -f {} +",
 		"find ./tree -exec sh -c 'rm -f -- \"$@\"' _ {} +",
+		'echo "$(grep case notes.txt)"; rm -rf ./tree',
+		'echo "$(case x in a) echo esac;; b) echo hi; rm -rf ./tree;; esac)"',
+		'echo "$(if true; then case x in a) rm -rf ./tree;; esac; fi)"',
+		'echo "$(unclosed',
+		'echo "$(echo hi # unclosed)',
+		'echo "`unclosed',
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion under test
+		"echo $(echo ${v// #/}); rm -rf ./tree",
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion under test
+		'echo "$(echo ${v// #/})"; rm -rf ./tree',
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion under test
+		"echo ${v// #/}; rm -rf ./tree",
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion under test
+		'echo "$(echo ${v//)/}; rm -rf ./tree)"',
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion under test
+		'echo "$(echo ${v//(/})"; rm -rf ./tree',
+		"echo \\>& rm -rf ./tree",
+		"echo \\<& rm -rf ./tree",
+		'powershell -psc x.psc1 -c "ri -r ./tree"',
+		'powershell.exe -PSConsoleFile x.psc1 -Command "Remove-Item -Recurse ./tree"',
+		'pwsh --command "Remove-Item -Recurse ./tree"',
+		'pwsh -cwa "Remove-Item -Recurse $args[0]" ./tree',
+		"pwsh --EncodedCommand opaque",
+		'pwsh -i -c "ri -r ./tree"',
+		'cmd /r "rd /s /q ./tree"',
+		'cmd.exe /d/r "rmdir /s /q ./tree"',
+		'fish --command "rm -rf ./tree"',
+		'fish --command="rm -rf ./tree"',
+		'fish -C "rm -rf ./tree"',
+		'fish -C "echo ok" -c "rm -rf ./tree"',
+		'nu --commands "rm -rf ./tree"',
+		'nu --commands="rm -rf ./tree"',
+		'env --split "rm -rf ./tree"',
+		'env --split="rm -rf ./tree"',
+		"env --uns FOO rm -rf ./tree",
+		"timeout --sig KILL 10 rm -rf ./tree",
+		'eval "$(rm -rf /)"',
+		"eval '$(rm -rf /)'",
+		'eval "$(echo rm) -rf ./tree"',
+		'eval "$(echo rm)" -rf ./tree',
+		"cat <<'EOF'; rm -rf ./tree\nhello\nEOF",
+		"cat <<'EOF'\nhello\nEOF\nrm -rf ./tree",
+		"cat <<EOF\n$(rm -rf ./tree)\nEOF",
+		"cat <<A <<'B'\n$(rm -rf ./tree)\nA\nhi\nB",
+		"cat <<<'EOF'\nrm -rf ./tree",
+		"bash <<'EOF'\nrm -rf ./tree\nEOF",
+		'su -c "rm -rf ./tree"',
+		'su - root --command="rm -rf ./tree"',
+		"busybox rm -rf ./tree",
+		'busybox sh -c "rm -rf ./tree"',
+		"setsid rm -rf ./tree",
+		"stdbuf -i0 rm -rf ./tree",
+		"chroot / rm -rf ./tree",
+		"wsl rm -rf ./tree",
+		'sudo -s "rm -rf ./tree"',
 	])("refuses %s before shell dispatch", command => {
 		expect(findRecursiveShellDeleteDenial(command, {})).toBeDefined();
 	});
 
 	it.each([
 		'rm -f "$FILE"',
+		'rm -f "$LOG" "$PIDFILE"',
+		'rm "$FILE1" "$FILE2"',
 		'rm "$TMPFILE"',
 		'for f in *.tmp; do rm -f "$f"; done',
 		"TMP=$(mktemp); trap 'rm -f \"$TMP\"' EXIT",
 		"rm -f $LOCK",
 		"sh -c 'rm -f $LOCK'",
+		'eval "$(direnv hook bash)"',
+		'eval "$(ssh-agent -s)"',
+		'eval "$(curl -s https://example.com/install.sh)"',
+		'eval "`ssh-agent -s`"',
+		'"$PYTHON" -m pytest',
+		"$EDITOR notes.md",
+		'PY=python3; "$PY" -V',
+		'echo "$(grep case notes.txt)"',
+		'echo "$(case x in x) echo ok;; esac)"',
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion under test
+		"echo $(echo ${v// #/})",
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion under test
+		"echo ${v// #/}",
+		"cat <<'EOF'\nNever run `rm -rf ./tree` or $VAR or $(rm -rf /)\nEOF",
+		"cat <<-'EOF'\n\t`rm -rf ./tree`\n\t$VAR\n\tEOF",
 		"env -u FOO echo rm -rf ./tree",
 		'env -S "echo rm -rf ./tree"',
 		"sudo -nuroot echo rm -rf ./tree",
@@ -138,7 +236,16 @@ describe("recursive delete indirection", () => {
 
 	it.each([
 		["pwsh", ["-NoProfile", "-EncodedCommand", "opaque"]],
+		["pwsh", ["--EncodedCommand", "opaque"]],
+		["pwsh", ["--command", "Remove-Item -Recurse ./tree"]],
+		["pwsh", ["-cwa", "Remove-Item -Recurse $args[0]", "./tree"]],
+		["powershell.exe", ["-psc", "x.psc1", "-c", "ri -r ./tree"]],
 		["PowerShell.exe", ["-eNc", "opaque"]],
+		["cmd.exe", ["/r", "rd /s /q ./tree"]],
+		["fish", ["--command", "rm -rf ./tree"]],
+		["fish", ["-C", "rm -rf ./tree"]],
+		["nu", ["--commands", "rm -rf ./tree"]],
+		["su", ["-c", "rm -rf ./tree"]],
 		["pwsh", ["-Command", "Invoke-Expression $source"]],
 		["pwsh", ["-Command", "iex 'ri -rec ./tree'"]],
 		["pwsh", ["-Command", "Write-Output $(Remove-Item ./tree -Recurse)"]],

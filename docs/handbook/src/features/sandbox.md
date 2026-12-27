@@ -86,16 +86,19 @@ process exit status follows the run.
 
 ## Recursive shell deletes
 
-`bash` and `launch start` refuse recognized recursive shell deletes, such as `rm -rf`,
-PowerShell `Remove-Item -Recurse`, and `cmd /c rd /s`. Approval settings cannot
+`bash` and `launch start` refuse recognized recursive shell deletes, including `rm -rf`,
+`find -delete`, `find -exec`/`-execdir`/`-ok`/`-okdir` delete actions, PowerShell
+`Remove-Item -Recurse`, and `cmd /c` or `cmd /r` `rd /s`. Approval settings cannot
 override the refusal. A workspace or temp path does not make a shell delete safe.
 Use an approved cleanup operation, such as `wt_remove.py` for worktrees.
 
 The broker checks the saved command on each start and restart. It refuses
-`launch send` text and keys to recognized shells because multiple writes can form
-one command. Signals remain available. Start an editor or REPL directly to send
-it literal input. Encoded PowerShell commands and shell scripts nested beyond
-the inspection limit are refused.
+`launch send` text and keys to recognized and wrapped shells (such as `sudo -s`/`-i`,
+`su`, `wsl`, `busybox sh`, `setsid`, `stdbuf`, and `chroot`) because multiple writes can
+form one command. Signals remain available. Start an editor or REPL directly to send
+it literal input. Command substitutions, unclosed substitutions, encoded PowerShell
+commands, PowerShell `Invoke-Expression`/`iex`, dynamic delete invocations, and shell
+scripts nested beyond the inspection limit are refused.
 
 The guard does not inspect scripts fed to a shell through pipes or here-strings.
 Arbitrary executables, renamed interpreters, scripts on disk and programs that

@@ -71,6 +71,7 @@ const MEMBERS: Record<string, MemberDecision> = {
 	zsh: { readable: script => `zsh -c "${script}"`, opaque: 'zsh -c "$SCRIPT"' },
 	dash: { readable: script => `dash -c "${script}"`, opaque: 'dash -c "$SCRIPT"' },
 	ksh: { readable: script => `ksh -c "${script}"`, opaque: 'ksh -c "$SCRIPT"' },
+	mksh: { readable: script => `mksh -c "${script}"`, opaque: 'mksh -c "$SCRIPT"' },
 	ash: { readable: script => `ash -c "${script}"`, opaque: 'ash -c "$SCRIPT"' },
 	fish: { readable: script => `fish -c "${script}"`, opaque: 'fish -c "$SCRIPT"' },
 	csh: { readable: script => `csh -c "${script}"`, opaque: 'csh -c "$SCRIPT"' },
