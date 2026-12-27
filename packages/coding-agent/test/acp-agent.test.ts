@@ -279,6 +279,9 @@ class FakeAgentSession {
 	async refreshExternalTurn(): Promise<readonly string[]> {
 		return await this.sessionManager.refreshExternalTurn();
 	}
+	createDisplayMessageTransform(): (message: AgentMessage) => AgentMessage {
+		return message => message;
+	}
 	buildDisplayMessagesForEntry(entry: SessionEntry): AgentMessage[] {
 		return this.sessionManager
 			.buildEntryContext(entry)

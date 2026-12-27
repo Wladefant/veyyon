@@ -5,6 +5,7 @@
 // obfuscator's deobfuscate direction, so expansion runs at the same two seams and
 // reuses the same content/JSON walkers (secrets/obfuscator) - one walk, one place.
 
+import type { AgentMessage } from "@veyyon/agent-core";
 import type { AssistantMessage } from "@veyyon/ai";
 import {
 	getStreamingPartialJson,
@@ -19,7 +20,7 @@ import { makeStreamDecoder, type StreamDecoder } from "argot/stream";
 import type { Vocabulary } from "argot/types";
 import { stripThinkingSelector } from "./config/model-resolver";
 import { type JsonWithOptionalFields, mapJsonStrings } from "./json-transform";
-import { mapAgentMessageStrings, mapAssistantContentStrings } from "./secrets/obfuscator";
+import { mapAgentMessage, mapAgentMessageStrings, mapAssistantContentStrings } from "./secrets/obfuscator";
 
 /**
  * Adapt veyyon's three settings fields to an argot gate. The gate SHAPE and its
@@ -495,6 +496,18 @@ export function expandAssistantContent(
  * text flip back to a handle the moment the model stopped writing.
  */
 const DISPLAY_WALK = { includeThinking: true } as const;
+
+/**
+ * Expand handles in one persisted transcript message for streaming display
+ * replay (e.g. ACP `session/load`). Uses the same model-authored message walk
+ * and `DISPLAY_WALK` options as {@link expandSessionContext}, without
+ * materializing a full `SessionContext` array. Identity when no dictionary is
+ * loaded or when the message carries no handle.
+ */
+export function expandAgentMessage(argot: ArgotSession, message: AgentMessage): AgentMessage {
+	if (!argot.loaded) return message;
+	return mapAgentMessage(message, s => argot.expand(s), DISPLAY_WALK);
+}
 
 /**
  * Expand handles across a whole persisted transcript for display/export/resume.

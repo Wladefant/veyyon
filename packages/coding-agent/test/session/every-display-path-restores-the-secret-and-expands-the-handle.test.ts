@@ -198,6 +198,31 @@ describe("the display copy", () => {
 		]);
 	});
 
+	it("transforms streamed replay messages with both transforms while leaving user and unchanged messages identical", async () => {
+		const { session, placeholder } = await createFixture();
+		const toDisplay = session.createDisplayMessageTransform();
+		const userMessage = userSaying(`literal ${placeholder} and ${HANDLE}`);
+		const plainAssistant = assistantSaying([{ type: "text", text: "nothing to rewrite" }]);
+		const encodedAssistant = assistantSaying([
+			{ type: "thinking", thinking: `reasoning about ${HANDLE} with ${placeholder}` },
+			{ type: "text", text: `found ${placeholder} in ${HANDLE}` },
+			{ type: "toolCall", id: "call_stream", name: "read", arguments: { target: `${placeholder} at ${HANDLE}` } },
+		]);
+
+		expect(toDisplay(userMessage)).toBe(userMessage);
+		expect(toDisplay(plainAssistant)).toBe(plainAssistant);
+		expect(toDisplay(encodedAssistant)).toMatchObject({
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: `reasoning about ${EXPANSION} with ${placeholder}` },
+				{ type: "text", text: `found ${MATCHED} in ${EXPANSION}` },
+				{ type: "toolCall", id: "call_stream", name: "read", arguments: { target: `${MATCHED} at ${EXPANSION}` } },
+			],
+		});
+		// Stored message object stays untouched.
+		expect(encodedAssistant.content[1]).toEqual({ type: "text", text: `found ${placeholder} in ${HANDLE}` });
+	});
+
 	it("expands the handle in entries a viewer parsed off disk and leaves the entries it was given alone", async () => {
 		const { session } = await createFixture();
 		session.sessionManager.appendMessage(assistantSaying([{ type: "text", text: `restarted ${HANDLE}` }]));
