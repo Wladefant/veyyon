@@ -22,8 +22,10 @@ use veyyon_desktop_tokens::{Theme, TokenError, Tokens, dump_to_dir};
 
 pub use self::{
 	atlas::{
-		AtlasCapture, AtlasManifest, AtlasManifestError, AtlasViewport, current_os,
-		resolve_screenshot_path, title_for_scene, validate_manifest_path, write_atlas_manifest,
+		AtlasCapture, AtlasManifest, AtlasManifestError, AtlasViewport, RenderBackend, RenderSession,
+		SceneOutput, WrittenSheet, current_os, ensure_no_capture_collision, render_with_backend,
+		resolve_screenshot_path, title_for_scene, validate_manifest_path,
+		validate_out_dir_within_manifest_dir, write_atlas_manifest,
 	},
 	build::{SceneBuildError, SceneRoot, build},
 	render::{Assets, Rendered, SceneRenderError, SceneWindow, matching},
@@ -40,7 +42,7 @@ const OK: i32 = 0;
 const FAILED: i32 = 1;
 
 impl FrameArgs {
-	fn options(&self) -> RenderOptions {
+	pub(crate) fn options(&self) -> RenderOptions {
 		RenderOptions {
 			width: self.width,
 			height: self.height,
@@ -168,86 +170,86 @@ fn render(
 	registry: &SceneRegistry,
 	command: &RenderCommand,
 ) -> Result<(), Box<dyn std::error::Error>> {
-	if let Some(manifest_path) = &command.atlas_manifest {
-		validate_manifest_path(manifest_path)?;
-	}
-	let scenes = matching(registry, &command.pattern)?;
 	let theme = command.frame.theme(bundle)?;
 	let assets = Assets {
 		tokens:       &bundle.tokens,
 		theme:        &theme,
 		surface_path: &bundle.surface_path,
 	};
-	let options = command.frame.options();
-	let mut cx = headless_context()?;
-	let mut cells = Vec::with_capacity(scenes.len());
-	let mut captures = Vec::new();
-	let mut rendered = 0usize;
-	let mut window = SceneWindow::open(&mut cx, &options)?;
-	for scene in &scenes {
-		let Rendered { captured, unprojected } = match window.render(&assets, scene) {
+	let mut backend = HeadlessRenderBackend { assets: &assets, cx: None };
+	render_with_backend(registry, command, &theme.appearance, &mut backend)
+}
+
+struct HeadlessRenderBackend<'a> {
+	assets: &'a Assets<'a>,
+	cx:     Option<veyyon_gpui::HeadlessAppContext>,
+}
+
+struct HeadlessRenderSession<'a, 'cx> {
+	assets: &'a Assets<'a>,
+	window: SceneWindow<'cx>,
+}
+
+impl RenderSession for HeadlessRenderSession<'_, '_> {
+	type Cell = SheetCell;
+
+	fn render_scene(
+		&mut self,
+		scene: &veyyon_desktop_scene::Scene,
+	) -> Result<SceneOutput<Self::Cell>, Box<dyn std::error::Error>> {
+		let Rendered { captured, unprojected } = match self.window.render(self.assets, scene) {
 			Ok(rendered) => rendered,
 			Err(SceneRenderError::Build(SceneBuildError::Unreachable { reason, .. })) => {
-				println!("{}\tskipped, unreachable: {reason}", scene.name);
-				continue;
+				return Ok(SceneOutput::Unreachable(reason));
 			},
 			Err(error) => return Err(error.into()),
 		};
-		rendered += 1;
 		for id in unprojected {
 			eprintln!("{}\tread an availability no projection set: {id:?}", scene.name);
 		}
-		let sheet_cell = cell(&scene.name, captured, &assets)?;
-		if command.contact_sheet {
-			cells.push(sheet_cell);
-		} else {
-			let path = png_path(&command.out, &scene.name);
-			write_png(&sheet_cell.frame, &path)?;
-			println!("\t-> {}", path.display());
-			if let Some(manifest_path) = &command.atlas_manifest {
-				captures.push(AtlasCapture::for_scene(
-					&scene.name,
-					&path,
-					manifest_path,
-					&options,
-					&theme.appearance,
-				)?);
-			}
-		}
+		Ok(SceneOutput::Rendered(cell(&scene.name, captured, self.assets)?))
 	}
-	if rendered == 0 {
-		return Err(SceneRenderError::NoMatch(command.pattern.clone()).into());
+
+	fn write_scene_png(
+		&mut self,
+		cell: &Self::Cell,
+		path: &Path,
+	) -> Result<(), Box<dyn std::error::Error>> {
+		write_png(&cell.frame, path)?;
+		Ok(())
 	}
-	drop(window);
-	if command.contact_sheet {
-		let sheets = write_sheets(&mut cx, cells, command)?;
-		if let Some(manifest_path) = &command.atlas_manifest {
-			for sheet in sheets {
-				captures.push(AtlasCapture::for_contact_sheet(
-					&sheet.view,
-					&sheet.title,
-					&sheet.path,
-					manifest_path,
-					sheet.viewport,
-					options.scale_factor,
-					&theme.appearance,
-				)?);
-			}
-		}
-	}
-	if let Some(manifest_path) = &command.atlas_manifest {
-		let manifest = AtlasManifest::new(captures)?;
-		write_atlas_manifest(&manifest, manifest_path)?;
-		println!("atlas manifest -> {}", manifest_path.display());
-	}
-	Ok(())
 }
 
-struct WrittenSheet {
-	view:     String,
-	title:    String,
-	path:     PathBuf,
-	viewport: AtlasViewport,
+impl RenderBackend for HeadlessRenderBackend<'_> {
+	type Cell = SheetCell;
+
+	fn run_session<F>(
+		&mut self,
+		options: &RenderOptions,
+		mut run_loop: F,
+	) -> Result<(), Box<dyn std::error::Error>>
+	where
+		F: FnMut(&mut dyn RenderSession<Cell = Self::Cell>) -> Result<(), Box<dyn std::error::Error>>,
+	{
+		let cx = self.cx.insert(headless_context()?);
+		let window = SceneWindow::open(cx, options)?;
+		let mut session = HeadlessRenderSession { assets: self.assets, window };
+		let result = run_loop(&mut session);
+		drop(session);
+		result
+	}
+
+	fn write_sheets(
+		&mut self,
+		cells: Vec<Self::Cell>,
+		command: &RenderCommand,
+	) -> Result<Vec<WrittenSheet>, Box<dyn std::error::Error>> {
+		let cx = self
+			.cx
+			.as_mut()
+			.expect("headless context is opened before writing contact sheets");
+		write_sheets(cx, cells, command)
+	}
 }
 
 /// Writes the sheet set the cells need.
