@@ -69,6 +69,7 @@ export interface TerminalControlTarget {
 	registrySnapshot?(sessionId: string): RegistrySnapshotObservation | undefined;
 	registerSecretIntake?(registration: TerminalSecretRegistration): Promise<TerminalSecretActorContext>;
 	secretIntakeContext?(): TerminalSecretActorContext | undefined;
+	pendingSecretRequests?(): readonly SecretRequestMetadata[];
 	secretRequest?(request: TerminalSecretRequest): Promise<SecretRequestMetadata>;
 }
 
@@ -798,15 +799,37 @@ export async function serveTerminalControl(
 								) {
 									throw new Error("Terminal session detached or changed; rediscover its owner");
 								}
-								subscribers.add(socket);
 								const isNewListener = !unsubscribe;
-								startEvents();
+								let pendingSecrets: readonly SecretRequestMetadata[] = [];
+								if (!isNewListener && target.pendingSecretRequests) {
+									pendingSecrets = target.pendingSecretRequests();
+								}
+								subscribers.add(socket);
+								try {
+									startEvents();
+								} catch (error) {
+									subscribers.delete(socket);
+									if (!subscribers.size) stopEvents();
+									throw error;
+								}
 								if (
 									!isNewListener &&
 									currentStreamingEvent?.active &&
 									currentStreamingEvent.sessionId === publishedSessionId
 								) {
 									send(socket, { event: currentStreamingEvent });
+								}
+								for (const secretRequest of pendingSecrets) {
+									send(socket, {
+										event: {
+											kind:
+												secretRequest.status === "pending"
+													? "secret_request_created"
+													: "secret_request_updated",
+											sessionId: publishedSessionId,
+											request: secretRequest,
+										},
+									});
 								}
 								for (const record of deliveries.values()) {
 									if (record.sessionId !== request.sessionId) continue;
