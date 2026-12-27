@@ -1,4 +1,15 @@
-import { errorMessage, logger } from "@veyyon/utils";
+import { logger } from "@veyyon/utils";
+import { redactUrlForLog } from "../json-rpc";
+
+// Fetch errors may contain the request URL or peer bytes. Only retain known safe diagnostics.
+function deliveryFailure(cause: unknown): string {
+	const message = cause instanceof Error ? cause.message : cause;
+	if (typeof message === "string" && /^HTTP [1-5][0-9]{2}$/.test(message)) return message;
+	if (message === "aborted" || (cause instanceof Error && cause.name === "AbortError")) return "aborted";
+	if (message === "The operation timed out" || (cause instanceof Error && cause.name === "TimeoutError"))
+		return "The operation timed out";
+	return "Response delivery failed";
+}
 
 /**
  * Report a JSON-RPC response that never reached the server.
@@ -27,10 +38,10 @@ export function reportUndeliveredServerResponse(details: {
 	cause: unknown;
 }): void {
 	logger.warn("Could not deliver a response to an MCP server request; the server is still waiting for it", {
-		server: details.url,
+		server: redactUrlForLog(details.url),
 		requestId: details.requestId,
 		responseKind: details.kind,
-		error: errorMessage(details.cause),
+		error: deliveryFailure(details.cause),
 		fix: "The server may have disconnected. If its tool calls hang, reconnect it with `/mcp`.",
 	});
 }

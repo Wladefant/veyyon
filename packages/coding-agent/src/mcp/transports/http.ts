@@ -47,7 +47,7 @@ import {
 
 const HTTP_SSE_CONNECT_TIMEOUT_MS = 1_000;
 // A single untrusted SSE event must not fan out unbounded work or log volume.
-const MAX_HTTP_SSE_BATCH_MEMBERS = 256;
+export const MAX_HTTP_SSE_BATCH_MEMBERS = 256;
 // Count request handling AND its HTTP response delivery in the same budget.
 const MAX_PENDING_HTTP_SSE_SERVER_REQUESTS = 32;
 
@@ -114,7 +114,7 @@ async function sendJsonRpc(
  * POST one JSON-RPC message to `url` for either HTTP transport. A 401 or 403 runs the target's
  * credential refresh once and sends the message again with the refreshed headers, rebuilding
  * provider-bound tool arguments for the new attempt. Only a 2xx response is returned.
- * The Streamable HTTP reply path discards error bodies and reports only the status.
+ * The server reply path discards error bodies and reports only the status.
  */
 export async function postJsonRpc(
 	target: JsonRpcPostTarget,
@@ -157,13 +157,15 @@ export async function deliverServerResponse(
 	url: string,
 	body: ServerRequestResponse,
 	timeoutMs: number,
-	failureDetail?: "status",
+	diagnostics: FrameDiagnostics,
 ): Promise<void> {
 	const operation = createMCPTimeout(timeoutMs);
 	try {
-		const response = await postJsonRpc(target, url, body, operation.signal, failureDetail);
+		const response = await postJsonRpc(target, url, body, operation.signal, "status");
 		await response.body?.cancel();
 	} catch (cause) {
+		if (diagnostics.deliveryReported) return;
+		diagnostics.deliveryReported = true;
 		reportUndeliveredServerResponse({
 			url: target.serverUrl(),
 			requestId: body.id,
@@ -381,7 +383,10 @@ export class HttpTransport implements MCPTransport {
 	}
 
 	/** Validate and admit an untrusted SSE event using bounded per-frame work. */
-	async #dispatchSSEMessage(message: unknown): Promise<void> {
+	async #dispatchSSEMessage(
+		message: unknown,
+		diagnostics = new FrameDiagnostics(redactUrlForLog(this.config.url)),
+	): Promise<void> {
 		const members = Array.isArray(message) ? message : [message];
 		if (members.length > MAX_HTTP_SSE_BATCH_MEMBERS) {
 			// Fail the connection instead of silently stranding valid request IDs.
@@ -393,7 +398,6 @@ export class HttpTransport implements MCPTransport {
 			}
 			return;
 		}
-		const diagnostics = new FrameDiagnostics(redactUrlForLog(this.config.url));
 		let requestCapacityExceeded = false;
 		for (const member of members) {
 			if (!this.#connected) return;
@@ -414,16 +418,19 @@ export class HttpTransport implements MCPTransport {
 					requestCapacityExceeded = true;
 					// Apply reader backpressure instead of creating another unbounded
 					// set of response POSTs when the handler budget is full.
-					await this.#sendServerResponse({
-						jsonrpc: "2.0",
-						id: member.id,
-						error: { code: -32000, message: "Server busy" },
-					});
+					await this.#sendServerResponse(
+						{
+							jsonrpc: "2.0",
+							id: member.id,
+							error: { code: -32000, message: "Server busy" },
+						},
+						diagnostics,
+					);
 					continue;
 				}
 				this.#pendingSSEServerRequests++;
 				void answerServerRequest(this.onRequest, member as JsonRpcRequest)
-					.then(body => this.#sendServerResponse(body))
+					.then(body => this.#sendServerResponse(body, diagnostics))
 					.catch(() => logger.warn("MCP HTTP SSE server request could not be completed"))
 					.finally(() => {
 						this.#pendingSSEServerRequests--;
@@ -728,7 +735,7 @@ export class HttpTransport implements MCPTransport {
 							continue;
 						}
 						if (!this.#connected) continue;
-						await this.#dispatchSSEMessage(message);
+						await this.#dispatchSSEMessage(message, diagnostics);
 					}
 				}
 				if (!captured) {
@@ -767,14 +774,14 @@ export class HttpTransport implements MCPTransport {
 	 * dead connection cannot be talked into life from here. What changes is that
 	 * the undelivered reply is reported.
 	 */
-	async #sendServerResponse(body: ServerRequestResponse): Promise<void> {
+	async #sendServerResponse(body: ServerRequestResponse, diagnostics: FrameDiagnostics): Promise<void> {
 		if (!this.#connected) return;
 		await deliverServerResponse(
 			this.#postTarget,
 			this.config.url,
 			body,
 			resolveMCPTimeoutMs(this.config.timeout),
-			"status",
+			diagnostics,
 		);
 	}
 	async notify(method: string, params?: Record<string, unknown>): Promise<void> {

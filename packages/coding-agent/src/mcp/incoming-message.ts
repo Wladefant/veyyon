@@ -183,6 +183,7 @@ export function reportIgnoredMessage(server: string, failureType: IgnoredMessage
 export class FrameDiagnostics {
 	#ignored = false;
 	#reported = false;
+	deliveryReported = false;
 
 	constructor(readonly server: string) {}
 
