@@ -636,7 +636,7 @@ export class AgentSession {
 		estimateStoredContextTokens: () => this.#context.estimateStoredTokens(),
 		memoryBackendContext: (preparation, signal) => collectMemoryBackendContext(this, preparation, signal),
 		withPlanProtection: config => this.#planMode.withProtection(config),
-		offloadAndApplyShakeRegions: regions => this.#rewrites.offloadAndApply(regions),
+		offloadAndApplyShakeRegions: (regions, signal) => this.#rewrites.offloadAndApply(regions, signal),
 		rebasePendingContextSnapshotAfterHistoryRewrite: () => this.#context.rebaseAfterHistoryRewrite(),
 		resetAllAdvisorRuntimes: () => this.#resetAllAdvisorRuntimes(),
 		afterHistoryCompacted: () => {
@@ -5178,8 +5178,8 @@ export class AgentSession {
 	 * Strip image blocks from every message on the current branch and persist the rewrite. Returns
 	 * `{ removed: 0 }` without a rewrite when the branch holds no image.
 	 */
-	dropImages(): Promise<{ removed: number }> {
-		return this.#rewrites.dropImages();
+	dropImages(opts?: { signal?: AbortSignal }): Promise<{ removed: number }> {
+		return this.#rewrites.dropImages(opts);
 	}
 
 	/**
@@ -5237,7 +5237,7 @@ export class AgentSession {
 		// the idle pass exists for; compacting again on top of it would pay twice.
 		let continuationScheduled = false;
 		try {
-			if (await this.#compaction.portUnreadableRemoteCompaction()) return;
+			if ((await this.#compaction.portUnreadableRemoteCompaction()) !== "skipped") return;
 			({ continuationScheduled } = await this.#compaction.runAutoCompaction("idle", false));
 		} finally {
 			if (!continuationScheduled && !this.isCompacting && !this.#abortInProgress) this.#queue.scheduleDrain();

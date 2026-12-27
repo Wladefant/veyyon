@@ -1033,10 +1033,15 @@ export async function serveTerminalControl(
 					}
 				};
 				// Read-only snapshots, readback and ack admission do not wait for a plain delivery.
+				// Abort preempts the per-socket queue only while work is active or a delivery is already
+				// in flight; when idle with nothing in flight, stay ordered behind an unstarted non-ack
+				// deliver in the same batch so abort does not jump ahead of the turn it targets.
+				const abortMayPreempt = request?.op === "abort" && (pendingDeliveries > 0 || target.isIdle?.() !== true);
 				if (
 					request?.op === "registrySnapshot" ||
 					request?.op === "deliveryCapacity" ||
 					request?.op === "deliveryStatus" ||
+					abortMayPreempt ||
 					(request?.op === "deliver" && request.ack === true)
 				) {
 					void handle();

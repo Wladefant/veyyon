@@ -94,6 +94,12 @@ function connect(owner: TerminalOwner) {
 				`${JSON.stringify({ version: 1, token: owner.token, sessionId: owner.sessionId, ...request })}\n`,
 			);
 		},
+		sendBatch(requests: Record<string, unknown>[]) {
+			const payload = requests
+				.map(request => JSON.stringify({ version: 1, token: owner.token, sessionId: owner.sessionId, ...request }))
+				.join("\n");
+			socket.write(`${payload}\n`);
+		},
 		/** Resolves with the first frame, seen or future, that matches. Bounded against a dead socket. */
 		next(match: (frame: Record<string, any>) => boolean): Promise<Record<string, any>> {
 			const seen = frames.find(match);
@@ -116,7 +122,12 @@ function connect(owner: TerminalOwner) {
 async function serve(
 	deliver: TerminalControlTarget["deliver"],
 	sessionId: () => string = () => "busy",
-	options: { idle?: () => boolean; reserveExit?: () => void; shutdown?: () => void } = {},
+	options: {
+		idle?: () => boolean;
+		reserveExit?: () => void;
+		shutdown?: () => void;
+		abort?: () => Promise<boolean>;
+	} = {},
 ) {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "terminal-ack-"));
 	cleanup.push(() => fs.rm(root, { recursive: true, force: true }));
@@ -127,7 +138,7 @@ async function serve(
 			isIdle: options.idle ?? (() => true),
 			shutdown: async () => options.shutdown?.(),
 			reserveExit: options.reserveExit ?? (() => {}),
-			abort: async () => false,
+			abort: options.abort ?? (async () => false),
 			history: () => [],
 			subscribe: () => () => {},
 		},
@@ -1182,5 +1193,105 @@ test("keeps the steering stall timer armed across an A -> B -> A session switch 
 		configDirSpy.mockRestore();
 		await managerB.close();
 		await managerA.close();
+	}
+});
+
+test("abort bypasses a blocked non-ack delivery on the same socket", async () => {
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	let aborted = false;
+	const owner = await serve(
+		async () => {
+			entered.resolve();
+			await release.promise;
+			return "queued";
+		},
+		() => "stalled",
+		{
+			abort: async () => {
+				aborted = true;
+				return true;
+			},
+		},
+	);
+	const client = connect(owner);
+	try {
+		client.send({ id: "slow-deliver", op: "deliver", text: "queued input", mode: "steer" });
+		await entered.promise;
+		client.send({ id: "stop", op: "abort" });
+		const abortReply = await client.next(frame => frame.id === "stop");
+		expect(abortReply).toMatchObject({ ok: true, result: true });
+		expect(aborted).toBe(true);
+		release.resolve();
+		const deliverReply = await client.next(frame => frame.id === "slow-deliver");
+		expect(deliverReply).toMatchObject({ ok: true, result: "queued" });
+	} finally {
+		release.resolve();
+	}
+});
+
+test("abort stays ordered behind an unstarted non-ack delivery in the same batch while idle", async () => {
+	const order: string[] = [];
+	let running = false;
+	const owner = await serve(
+		async () => {
+			order.push("deliver");
+			running = true;
+			return "started";
+		},
+		() => "idle-batch",
+		{
+			idle: () => !running,
+			abort: async () => {
+				order.push("abort");
+				const wasRunning = running;
+				running = false;
+				return wasRunning;
+			},
+		},
+	);
+	const client = connect(owner);
+	client.sendBatch([
+		{ id: "d1", op: "deliver", text: "start turn", mode: "auto" },
+		{ id: "a1", op: "abort" },
+	]);
+	const deliverReply = await client.next(frame => frame.id === "d1");
+	const abortReply = await client.next(frame => frame.id === "a1");
+	expect(deliverReply).toMatchObject({ ok: true, result: "started" });
+	expect(abortReply).toMatchObject({ ok: true, result: true });
+	expect(order).toEqual(["deliver", "abort"]);
+});
+
+test("abort preempts a batched non-ack delivery while the terminal is busy or compacting", async () => {
+	const releaseDeliver = Promise.withResolvers<void>();
+	let busy = true;
+	const owner = await serve(
+		async () => {
+			await releaseDeliver.promise;
+			return "queued";
+		},
+		() => "compacting-batch",
+		{
+			idle: () => !busy,
+			abort: async () => {
+				busy = false;
+				return true;
+			},
+		},
+	);
+	const client = connect(owner);
+	try {
+		client.sendBatch([
+			{ id: "d1", op: "deliver", text: "steer during compaction", mode: "steer" },
+			{ id: "a1", op: "abort" },
+		]);
+		const abortReply = await client.next(frame => frame.id === "a1");
+		expect(abortReply).toMatchObject({ ok: true, result: true });
+		expect(busy).toBe(false);
+		releaseDeliver.resolve();
+		const deliverReply = await client.next(frame => frame.id === "d1");
+		expect(deliverReply).toMatchObject({ ok: true, result: "queued" });
+	} finally {
+		releaseDeliver.resolve();
 	}
 });

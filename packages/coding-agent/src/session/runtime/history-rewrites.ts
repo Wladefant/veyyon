@@ -47,6 +47,7 @@ import {
 } from "@veyyon/kernel/session/agent-session-compaction-policy";
 import type { SessionEntry } from "@veyyon/kernel/session/session-entries";
 import type { ShakeMode, ShakeResult } from "@veyyon/kernel/session/shake-types";
+import { untilAborted } from "@veyyon/utils";
 import type { Settings } from "../../config/settings";
 import { stripImagesFromMessage } from "../messages";
 
@@ -67,7 +68,7 @@ export interface ElisionOutcome {
 /** The session log slice a rewrite reads and persists. `SessionManager` satisfies this. */
 export interface HistoryRewritesStore {
 	getBranch(): SessionEntry[];
-	rewriteEntries(updated?: Iterable<SessionEntry>): Promise<void>;
+	rewriteEntries(updated?: Iterable<SessionEntry>, stagingSignal?: AbortSignal, rollback?: () => void): Promise<void>;
 	saveArtifact(content: string, toolType: string): Promise<string | undefined>;
 }
 
@@ -178,7 +179,8 @@ export class HistoryRewrites {
 	 * with no content reads `[image removed]`. Returns `{ removed: 0 }` without a rewrite when the
 	 * branch holds no image.
 	 */
-	async dropImages(): Promise<{ removed: number }> {
+	async dropImages(opts: { signal?: AbortSignal } = {}): Promise<{ removed: number }> {
+		opts.signal?.throwIfAborted();
 		const branchEntries = this.#host.sessionStore.getBranch();
 		let removed = 0;
 		const updated: SessionEntry[] = [];
@@ -208,7 +210,7 @@ export class HistoryRewrites {
 			}
 		}
 		if (removed === 0) return { removed: 0 };
-		await this.#archiveAndCommit(branchEntries, updated, "drop-images");
+		await this.#archiveAndCommit(branchEntries, updated, "drop-images", opts.signal);
 		return { removed };
 	}
 
@@ -232,9 +234,11 @@ export class HistoryRewrites {
 			}
 			case "toolResult": {
 				const details = message.details as { images?: unknown } | null | undefined;
-				const hasDetailImages = Array.isArray(details?.images) && details.images.some(
-					(part: unknown) => !!part && typeof part === "object" && "type" in part && part.type === "image",
-				);
+				const hasDetailImages =
+					Array.isArray(details?.images) &&
+					details.images.some(
+						(part: unknown) => !!part && typeof part === "object" && "type" in part && part.type === "image",
+					);
 				if (!hasDetailImages && !message.content.some(part => part.type === "image")) return undefined;
 				if (hasDetailImages && message.details && typeof message.details === "object") {
 					return {
@@ -246,7 +250,7 @@ export class HistoryRewrites {
 			}
 			case "fileMention":
 				if (!message.files.some(file => file.image)) return undefined;
-				return { ...message, files: message.files.map(file => file.image ? { ...file } : file) };
+				return { ...message, files: message.files.map(file => (file.image ? { ...file } : file)) };
 			default:
 				return undefined;
 		}
@@ -258,8 +262,9 @@ export class HistoryRewrites {
 	 * placeholders that link the saved original. Zero counts when nothing is eligible.
 	 */
 	async shake(mode: ShakeMode, opts: { config?: ShakeConfig; signal?: AbortSignal } = {}): Promise<ShakeResult> {
+		opts.signal?.throwIfAborted();
 		if (mode === "images") {
-			const { removed } = await this.dropImages();
+			const { removed } = await this.dropImages({ signal: opts.signal });
 			return { mode, toolResultsDropped: 0, blocksDropped: 0, imagesDropped: removed, tokensFreed: 0 };
 		}
 		const host = this.#host;
@@ -279,7 +284,7 @@ export class HistoryRewrites {
 			collectRedundantToolResultRegions(branchEntries, config).filter(region => !heavyToolResults.has(region.entry)),
 		);
 		if (regions.length === 0) return { mode, toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 };
-		const applied = await this.offloadAndApply(regions);
+		const applied = await this.offloadAndApply(regions, opts.signal);
 		return {
 			mode,
 			toolResultsDropped: applied.toolResultsDropped,
@@ -319,7 +324,8 @@ export class HistoryRewrites {
 	 * Save `regions` to one recovery artifact, splice their placeholders in place, and commit the
 	 * rewrite. `regions` is non-empty.
 	 */
-	async offloadAndApply(regions: ShakeRegion[]): Promise<ElisionOutcome> {
+	async offloadAndApply(regions: ShakeRegion[], signal?: AbortSignal): Promise<ElisionOutcome> {
+		signal?.throwIfAborted();
 		// A shake region was selected against this branch. An async artifact write must not
 		// let a newer tool result be elided using a recovery file containing older bytes.
 		const branch = this.#host.sessionStore.getBranch();
@@ -332,7 +338,8 @@ export class HistoryRewrites {
 			selected.set(region.entry, JSON.stringify(region.entry));
 		}
 		const leaf = branch.at(-1);
-		const artifactId = await this.#saveArtifact(regions);
+		const artifactId = await this.#saveArtifact(regions, signal);
+		signal?.throwIfAborted();
 		// Never mutate or persist elided messages without an addressable copy of
 		// their exact originals. Keeping the bytes in context is preferable to an
 		// apparently successful reduction that cannot be recovered after restart.
@@ -364,12 +371,20 @@ export class HistoryRewrites {
 		const originals = [...selected.keys()].map(entry => ({ entry, before: structuredClone(entry) }));
 		applyShakeRegions(items);
 		const applied = new Map(originals.map(({ entry }) => [entry, JSON.stringify(entry)]));
-		try {
-			await this.#host.sessionStore.rewriteEntries(regions.map(region => region.entry));
-		} catch (error) {
+		const rollback = (): void => {
 			for (const { entry, before } of originals) {
 				if (JSON.stringify(entry) === applied.get(entry)) Object.assign(entry, before);
 			}
+		};
+		try {
+			const updated = regions.map(region => region.entry);
+			if (signal) {
+				await this.#host.sessionStore.rewriteEntries(updated, signal, rollback);
+			} else {
+				await this.#host.sessionStore.rewriteEntries(updated);
+			}
+		} catch (error) {
+			rollback();
 			throw error;
 		}
 		this.#refreshContext();
@@ -403,21 +418,27 @@ export class HistoryRewrites {
 		branch: SessionEntry[],
 		updated: SessionEntry[],
 		operation: string,
+		signal?: AbortSignal,
 	): Promise<{ changedCount: number; tokensSaved: number }> {
+		signal?.throwIfAborted();
 		const byId = new Map(branch.map(entry => [entry.id, entry]));
-		const changes = updated.map(replacement => {
-			const original = byId.get(replacement.id);
-			if (!original || original === replacement) throw new Error("History rewrite requires staged replacements");
-			return {
-				original,
-				replacement,
-				previous: { ...original },
-				serialized: JSON.stringify(original),
-				appliedSerialized: "",
-			};
-		}).filter(change =>
-			operation === "drop-images" || this.#unprofitableRecoveryCandidates.get(change.original) !== change.serialized,
-		);
+		const changes = updated
+			.map(replacement => {
+				const original = byId.get(replacement.id);
+				if (!original || original === replacement) throw new Error("History rewrite requires staged replacements");
+				return {
+					original,
+					replacement,
+					previous: { ...original },
+					serialized: JSON.stringify(original),
+					appliedSerialized: "",
+				};
+			})
+			.filter(
+				change =>
+					operation === "drop-images" ||
+					this.#unprofitableRecoveryCandidates.get(change.original) !== change.serialized,
+			);
 		// This memo is a pruning cost decision, not an image-removal permission.
 		// An unchanged image-bearing result must still be archived and stripped.
 		if (changes.length === 0) return { changedCount: 0, tokensSaved: 0 };
@@ -427,21 +448,31 @@ export class HistoryRewrites {
 			branchLeafId: branch.at(-1)?.id ?? null,
 			entries: changes.map(change => change.original),
 		});
-		const artifactId = await this.#host.sessionStore.saveArtifact(archive, operation);
+		let artifactId: string | undefined;
+		try {
+			artifactId = await untilAborted(signal, () => this.#host.sessionStore.saveArtifact(archive, operation));
+		} catch (error) {
+			signal?.throwIfAborted();
+			throw error;
+		}
+		signal?.throwIfAborted();
 		if (!artifactId) throw new Error("Cannot rewrite history: recovery artifact was not saved");
 		const currentBranch = this.#host.sessionStore.getBranch();
 		const currentEntries = new Set(currentBranch);
 		if (
 			currentBranch.at(-1) !== branch.at(-1) ||
-			changes.some(change => !currentEntries.has(change.original) || JSON.stringify(change.original) !== change.serialized)
+			changes.some(
+				change => !currentEntries.has(change.original) || JSON.stringify(change.original) !== change.serialized,
+			)
 		) {
 			throw new Error("History changed while preserving original entries; retry the rewrite");
 		}
 		let tokensSaved = 0;
 		const committed = changes.filter(({ original, replacement, serialized }) => {
-			const notice = replacement.type === "message" && replacement.message.role === "toolResult"
-				? replacement.message.content[0]
-				: undefined;
+			const notice =
+				replacement.type === "message" && replacement.message.role === "toolResult"
+					? replacement.message.content[0]
+					: undefined;
 			const useless = operation !== "drop-images" && notice?.type === "text" && notice.text === USELESS_NOTICE;
 			const reference = `\n[recover: artifact://${artifactId} (entry ${original.id})]`;
 			this.#appendRecoveryReference(original, replacement, reference);
@@ -463,19 +494,35 @@ export class HistoryRewrites {
 			Object.assign(original, replacement);
 			change.appliedSerialized = JSON.stringify(original);
 		}
-		try {
-			await this.#host.sessionStore.rewriteEntries(committed.map(change => change.original));
-		} catch (error) {
+		const rollback = (): void => {
 			for (const { original, previous, replacement, appliedSerialized } of committed) {
 				// Never roll back a record another owner changed during persistence.
 				if (JSON.stringify(original) !== appliedSerialized) continue;
-				if (original.type === "message" && replacement.type === "message" && original.message === replacement.message) {
+				if (
+					original.type === "message" &&
+					replacement.type === "message" &&
+					original.message === replacement.message
+				) {
 					Object.assign(original, previous);
 				}
-				if (original.type === "custom_message" && replacement.type === "custom_message" && original.content === replacement.content) {
+				if (
+					original.type === "custom_message" &&
+					replacement.type === "custom_message" &&
+					original.content === replacement.content
+				) {
 					Object.assign(original, previous);
 				}
 			}
+		};
+		try {
+			const entries = committed.map(change => change.original);
+			if (signal) {
+				await this.#host.sessionStore.rewriteEntries(entries, signal, rollback);
+			} else {
+				await this.#host.sessionStore.rewriteEntries(entries);
+			}
+		} catch (error) {
+			rollback();
 			throw error;
 		}
 		this.#refreshContext();
@@ -484,9 +531,10 @@ export class HistoryRewrites {
 
 	#appendRecoveryReference(original: SessionEntry, replacement: SessionEntry, reference: string): void {
 		if (replacement.type === "custom_message") {
-			replacement.content = typeof replacement.content === "string"
-				? replacement.content + reference
-				: [...replacement.content, { type: "text", text: reference }];
+			replacement.content =
+				typeof replacement.content === "string"
+					? replacement.content + reference
+					: [...replacement.content, { type: "text", text: reference }];
 			return;
 		}
 		if (replacement.type !== "message") return;
@@ -499,9 +547,10 @@ export class HistoryRewrites {
 			case "developer":
 			case "custom":
 			case "hookMessage": {
-				const content = typeof message.content === "string"
-					? message.content + reference
-					: [...message.content, { type: "text" as const, text: reference }];
+				const content =
+					typeof message.content === "string"
+						? message.content + reference
+						: [...message.content, { type: "text" as const, text: reference }];
 				// These roles share this content shape; the cast mirrors stripImagesFromMessage.
 				(message as { content: typeof content }).content = content;
 				return;
@@ -534,15 +583,20 @@ export class HistoryRewrites {
 	 * `artifact://<id>`. `undefined` when the session is not persisted or the write fails; the
 	 * callers must refuse to replace the originals when no artifact id is returned.
 	 */
-	async #saveArtifact(regions: ShakeRegion[]): Promise<string | undefined> {
+	async #saveArtifact(regions: ShakeRegion[], signal?: AbortSignal): Promise<string | undefined> {
+		signal?.throwIfAborted();
 		const parts: string[] = [];
 		for (let i = 0; i < regions.length; i++) {
 			const region = regions[i];
 			parts.push(`### region ${i + 1} (${region.label}, ~${region.tokens} tok)`, "", region.originalText, "");
 		}
 		try {
-			return await this.#host.sessionStore.saveArtifact(parts.join("\n"), "shake");
-		} catch {
+			return await untilAborted(signal, () => this.#host.sessionStore.saveArtifact(parts.join("\n"), "shake"));
+		} catch (error) {
+			if (signal?.aborted) {
+				signal.throwIfAborted();
+				throw error;
+			}
 			return undefined;
 		}
 	}
@@ -561,4 +615,3 @@ function shakeElidePlaceholder(region: ShakeRegion, index: number, artifactId: s
 		: `[${verb} ~${region.tokens} tokens]`;
 	return truncated ? `\n${marker}\n` : marker;
 }
-

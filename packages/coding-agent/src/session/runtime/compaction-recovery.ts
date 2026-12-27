@@ -34,7 +34,7 @@ import {
 import { contextCompaction } from "@veyyon/kernel/session/session-context";
 import type { SessionManager } from "@veyyon/kernel/session/session-manager";
 import type { ShakeMode, ShakeResult } from "@veyyon/kernel/session/shake-types";
-import { errorMessage, formatCount, logger } from "@veyyon/utils";
+import { errorMessage, formatCount, isTimeoutError, logger } from "@veyyon/utils";
 import { resolveModelCompactionSettings } from "../../config/compaction-strategy";
 import type { Settings } from "../../config/settings";
 import type { ContextUsage } from "../../extensibility/extensions/types";
@@ -50,7 +50,7 @@ export interface CompactionRecoverySession {
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
 	getContextUsage(options?: { contextWindow?: number }): ContextUsage | undefined;
 	shake(mode: ShakeMode, opts?: { config?: ShakeConfig; signal?: AbortSignal }): Promise<ShakeResult>;
-	dropImages(): Promise<{ removed: number }>;
+	dropImages(opts?: { signal?: AbortSignal }): Promise<{ removed: number }>;
 }
 
 /** What {@link CompactionRecovery} needs from the session beyond its public surface. */
@@ -63,7 +63,7 @@ export interface CompactionRecoveryHost {
 	/** `config` with the approved plan file added to its protected tools. */
 	withPlanProtection(config: ShakeConfig): ShakeConfig;
 	/** Offload `regions` to one recovery artifact and replace each with a placeholder. */
-	offloadAndApplyShakeRegions(regions: ShakeRegion[]): Promise<ElisionOutcome>;
+	offloadAndApplyShakeRegions(regions: ShakeRegion[], signal?: AbortSignal): Promise<ElisionOutcome>;
 	rebasePendingContextSnapshotAfterHistoryRewrite(): void;
 }
 
@@ -239,6 +239,7 @@ export class CompactionRecovery {
 		// frees bytes no tier return value states.
 		const hasProgress = (): boolean =>
 			this.#compactionMeets(options.bar) && (target === 0 || startTokens - liveTokens() >= target);
+		const operatorAborted = (): boolean => signal.aborted && !isTimeoutError(signal.reason);
 		let elided = 0;
 		let elidedTokens = 0;
 		let elideSink = "placeholders";
@@ -249,10 +250,12 @@ export class CompactionRecovery {
 				elidedTokens = result.tokensFreed;
 				if (result.artifactId) elideSink = "an artifact";
 			} catch (error) {
+				if (signal.aborted) return false;
 				logger.warn("Dead-end shake rescue failed", {
 					error: errorMessage(error),
 				});
 			}
+			if (operatorAborted()) return false;
 			if (elided > 0 && hasProgress()) {
 				this.#session.emitNotice(
 					"info",
@@ -266,12 +269,14 @@ export class CompactionRecovery {
 		if (signal.aborted) return false;
 		let imagesDropped = 0;
 		try {
-			imagesDropped = (await this.#session.dropImages()).removed;
+			imagesDropped = (await this.#session.dropImages({ signal })).removed;
 		} catch (error) {
+			if (signal.aborted) return false;
 			logger.warn("Dead-end image-drop rescue failed", {
 				error: errorMessage(error),
 			});
 		}
+		if (operatorAborted()) return false;
 		if (imagesDropped > 0 && hasProgress()) {
 			this.#session.emitNotice(
 				"info",
@@ -281,7 +286,8 @@ export class CompactionRecovery {
 			return true;
 		}
 		if (signal.aborted) return false;
-		const truncated = await this.#truncateOversizedTail(options.bar, target);
+		const truncated = await this.#truncateOversizedTail(options.bar, target, signal);
+		if (operatorAborted()) return false;
 		if (truncated.texts > 0 && hasProgress()) {
 			const imagePart = imagesDropped > 0 ? `dropped ${formatCount("attached image", imagesDropped)} and ` : "";
 			this.#session.emitNotice(
@@ -291,6 +297,7 @@ export class CompactionRecovery {
 			);
 			return true;
 		}
+		if (signal.aborted) return false;
 		return false;
 	}
 
@@ -312,7 +319,9 @@ export class CompactionRecovery {
 	async #truncateOversizedTail(
 		bar: CompactionBar,
 		minTokensToFree = 0,
+		signal?: AbortSignal,
 	): Promise<{ texts: number; tokensFreed: number; sink: string }> {
+		if (signal?.aborted) return { texts: 0, tokensFreed: 0, sink: "placeholders" };
 		// The larger of the two budgets: the live context over `bar`, and what the
 		// summarization payload is over the widest candidate window. Cutting only
 		// to the bar leaves a payload no candidate can summarize.
@@ -332,13 +341,14 @@ export class CompactionRecovery {
 		});
 		if (regions.length === 0) return { texts: 0, tokensFreed: 0, sink: "placeholders" };
 		try {
-			const applied = await this.#host.offloadAndApplyShakeRegions(regions);
+			const applied = await this.#host.offloadAndApplyShakeRegions(regions, signal);
 			return {
 				texts: applied.blocksDropped,
 				tokensFreed: applied.tokensFreed,
 				sink: applied.artifactId ? "an artifact" : "placeholders",
 			};
 		} catch (error) {
+			if (signal?.aborted) return { texts: 0, tokensFreed: 0, sink: "placeholders" };
 			logger.warn("Dead-end truncation rescue failed", { error: errorMessage(error) });
 			return { texts: 0, tokensFreed: 0, sink: "placeholders" };
 		}
