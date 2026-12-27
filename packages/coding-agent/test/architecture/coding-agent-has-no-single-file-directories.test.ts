@@ -38,8 +38,16 @@ const SRC = repoPath("packages/coding-agent/src");
  * It went from 42 to 43 when the palette came out of the terminal tree: the
  * HTML export, the headless modes and the tool renderers all read it, so
  * `theme/` is a concern of the package rather than a part of the terminal.
+ *
+ * It went from 43 to 45 after `tui/` moved under `modes/terminal/draw/` and
+ * `web/` moved under `tools/web/search/` (43 -> 41) and four distinct
+ * multi-file subsystems landed at top level: `gui-host/` (desktop GUI host
+ * server and actions), `native-control/` (authenticated Telegram worker
+ * control host and bridge), `checkpoints/` (encrypted cloud checkpoints,
+ * lease fencing, native recovery and handoff), and `shared-knowledge/`
+ * (text knowledge sync catalog, 3-way comparator and CLI syncer).
  */
-const TOP_LEVEL_DIRECTORY_CEILING = 43;
+const TOP_LEVEL_DIRECTORY_CEILING = 45;
 
 /** Concerns that were merged, and the directories they were merged out of. */
 const MERGED: ReadonlyArray<{ readonly into: string; readonly from: readonly string[] }> = [
