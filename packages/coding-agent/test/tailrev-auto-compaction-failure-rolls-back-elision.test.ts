@@ -20,6 +20,7 @@
  * from the aborted-after-summary return) and the matching test fails.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@veyyon/agent-core";
 import * as compactionModule from "@veyyon/agent-core/compaction";
@@ -29,6 +30,7 @@ import { ModelRegistry } from "@veyyon/coding-agent/config/model-registry";
 import { Settings } from "@veyyon/coding-agent/config/settings";
 import { AgentSession } from "@veyyon/coding-agent/session/agent-session";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
+import { FileSessionStorage } from "@veyyon/kernel/session/session-storage";
 import { TempDir } from "@veyyon/utils";
 import { requireBundledModel } from "../../agent/test/helpers";
 import { CompactionRecovery } from "../src/session/runtime/compaction-recovery";
@@ -41,6 +43,7 @@ describe("a failed auto-compaction must roll its tail elisions back", () => {
 	let tempDir: TempDir;
 	let session: AgentSession;
 	let sessionManager: SessionManager;
+	let storage: FileSessionStorage;
 	let authStorage: AuthStorage;
 
 	beforeEach(async () => {
@@ -48,7 +51,8 @@ describe("a failed auto-compaction must roll its tail elisions back", () => {
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		authStorage.setRuntimeApiKey("anthropic", "test-key");
 		const modelRegistry = new ModelRegistry(authStorage);
-		sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
+		storage = new FileSessionStorage();
+		sessionManager = SessionManager.create(tempDir.path(), tempDir.path(), storage);
 
 		const bundled = requireBundledModel("anthropic", "claude-sonnet-4-5");
 		const model = { ...bundled, contextWindow: 200_000, maxTokens: 64_000 };
@@ -146,6 +150,94 @@ describe("a failed auto-compaction must roll its tail elisions back", () => {
 			{ summary: "Published summary" },
 		]);
 	});
+
+	for (const mode of ["manual", "auto"] as const) {
+		it(`keeps memory and disk aligned when a successful flushSync supersedes a cancelled ${mode} compaction rewrite`, async () => {
+			await sessionManager.flush();
+			const journal = sessionManager.getSessionFile()!;
+			vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+				summary: "Published summary",
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+			}));
+			const waiting = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			vi.spyOn(storage, "withJournalLock").mockImplementationOnce(async (_file, run, signal) => {
+				waiting.resolve();
+				await release.promise;
+				signal?.throwIfAborted();
+				return run();
+			});
+			const pass = mode === "manual" ? session.compact() : session.runIdleCompaction();
+			await waiting.promise;
+			// Append under the fence so flushSync takes the synchronous rewrite path.
+			sessionManager.appendCustomEntry("after-elision", {});
+			sessionManager.flushSync();
+			session.abortCompaction();
+			release.resolve();
+			await pass;
+			await sessionManager.flush();
+
+			const branchJson = JSON.stringify(sessionManager.getBranch());
+			const saved = await fsp.readFile(journal, "utf8");
+			expect(branchJson).not.toContain(HUGE);
+			expect(branchJson).toContain("output elided by compaction");
+			expect(saved).not.toContain(HUGE);
+			expect(saved).toContain("output elided by compaction");
+			expect(saved).toContain('"after-elision"');
+			expect(sessionManager.getBranch().filter(entry => entry.type === "compaction")).toMatchObject([
+				{ summary: "Published summary" },
+			]);
+			expect(saved).toContain('"summary":"Published summary"');
+		});
+
+		it(`rolls back tail elisions when a failed flushSync precedes a cancelled ${mode} compaction rewrite`, async () => {
+			await sessionManager.flush();
+			const journal = sessionManager.getSessionFile()!;
+			vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+				summary: "Unpublished summary",
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+			}));
+			const waiting = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			vi.spyOn(storage, "withJournalLock").mockImplementationOnce(async (_file, run, signal) => {
+				waiting.resolve();
+				await release.promise;
+				signal?.throwIfAborted();
+				return run();
+			});
+			vi.spyOn(storage, "writeTextSync").mockImplementationOnce(() => {
+				throw new Error("injected sync write failure");
+			});
+			const pass = mode === "manual" ? session.compact() : session.runIdleCompaction();
+			await waiting.promise;
+			sessionManager.appendCustomEntry("after-elision", {});
+			expect(() => sessionManager.flushSync()).toThrow("injected sync write failure");
+			session.abortCompaction();
+			release.resolve();
+			if (mode === "manual") {
+				await expect(pass).rejects.toThrow("Compaction cancelled");
+			} else {
+				await pass;
+			}
+
+			expectBranchIntact();
+			const savedBeforeFlush = await fsp.readFile(journal, "utf8");
+			expect(savedBeforeFlush).toContain(HUGE);
+			expect(savedBeforeFlush).not.toContain("output elided by compaction");
+			expect(savedBeforeFlush).not.toContain('"type":"compaction"');
+			expect(savedBeforeFlush).toContain('"after-elision"');
+
+			await sessionManager.flush();
+			expectBranchIntact();
+			const saved = await fsp.readFile(journal, "utf8");
+			expect(saved).toContain(HUGE);
+			expect(saved).not.toContain("output elided by compaction");
+			expect(saved).not.toContain('"type":"compaction"');
+			expect(saved).toContain('"after-elision"');
+		});
+	}
 
 	it("expires a stalled tail archive without publishing its late result", async () => {
 		const entered = Promise.withResolvers<void>();

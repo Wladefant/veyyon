@@ -286,48 +286,70 @@ describe("staged journal rewrite reads only new bytes", () => {
 		}
 	});
 
-	it("skips rollback when a superseding synchronous rewrite already published the edited epoch", async () => {
-		const dir = temp("fenced-superseding-sync-");
-		const storage = new FileSessionStorage();
-		const manager = SessionManager.create(dir, dir, storage);
-		try {
-			manager.appendCustomEntry("prefix", {});
-			const id = manager.appendCustomEntry("tail", { state: "original" });
-			await manager.ensureOnDisk();
-			const journal = manager.getSessionFile()!;
-			const entry = manager.getEntry(id)!;
-			if (entry.type !== "custom") throw new Error("expected custom entry");
-			entry.data = { state: "edited" };
-			let rolledBack = 0;
-			const rollback = () => {
-				rolledBack += 1;
-				entry.data = { state: "original" };
-			};
-			const controller = new AbortController();
-			const waiting = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
-			spyOn(storage, "withJournalLock").mockImplementationOnce(async (_file, run, signal) => {
-				waiting.resolve();
-				await release.promise;
-				signal?.throwIfAborted();
-				return run();
-			});
-			const pending = manager.rewriteEntries([entry], controller.signal, rollback);
-			await waiting.promise;
-			manager.appendCustomEntry("after-edit", {});
-			manager.flushSync();
-			controller.abort("cancelled after sync rewrite");
-			release.resolve();
-			await expect(pending).rejects.toBe("cancelled after sync rewrite");
-			expect(rolledBack).toBe(0);
-			expect(entry.data).toEqual({ state: "edited" });
-			const saved = await fsp.readFile(journal, "utf8");
-			expect(saved).toContain('"state":"edited"');
-			expect(saved).toContain('"after-edit"');
-		} finally {
-			await manager.close();
-		}
-	});
+	it.each(["succeeds", "fails"] as const)(
+		"keeps rollback and resolution aligned when a superseding synchronous rewrite %s",
+		async outcome => {
+			const dir = temp(`fenced-superseding-sync-${outcome}-`);
+			const storage = new FileSessionStorage();
+			const manager = SessionManager.create(dir, dir, storage);
+			try {
+				manager.appendCustomEntry("prefix", {});
+				const id = manager.appendCustomEntry("tail", { state: "original" });
+				await manager.ensureOnDisk();
+				const journal = manager.getSessionFile()!;
+				const entry = manager.getEntry(id)!;
+				if (entry.type !== "custom") throw new Error("expected custom entry");
+				entry.data = { state: "edited" };
+				let rolledBack = 0;
+				const rollback = () => {
+					rolledBack += 1;
+					entry.data = { state: "original" };
+				};
+				const controller = new AbortController();
+				const waiting = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				spyOn(storage, "withJournalLock").mockImplementationOnce(async (_file, run, signal) => {
+					waiting.resolve();
+					await release.promise;
+					signal?.throwIfAborted();
+					return run();
+				});
+				if (outcome === "fails") {
+					spyOn(storage, "writeTextSync").mockImplementationOnce(() => {
+						throw new Error("injected sync write failure");
+					});
+				}
+				const pending = manager.rewriteEntries([entry], controller.signal, rollback);
+				await waiting.promise;
+				manager.appendCustomEntry("after-edit", {});
+				if (outcome === "succeeds") {
+					manager.flushSync();
+				} else {
+					expect(() => manager.flushSync()).toThrow("injected sync write failure");
+				}
+				controller.abort("cancelled after sync rewrite");
+				release.resolve();
+				if (outcome === "succeeds") {
+					await pending;
+					expect(rolledBack).toBe(0);
+					expect(entry.data).toEqual({ state: "edited" });
+					const saved = await fsp.readFile(journal, "utf8");
+					expect(saved).toContain('"state":"edited"');
+					expect(saved).toContain('"after-edit"');
+				} else {
+					await expect(pending).rejects.toBe("cancelled after sync rewrite");
+					expect(rolledBack).toBe(1);
+					expect(entry.data).toEqual({ state: "original" });
+					const saved = await fsp.readFile(journal, "utf8");
+					expect(saved).toContain('"state":"original"');
+					expect(saved).not.toContain('"state":"edited"');
+					expect(saved).toContain('"after-edit"');
+				}
+			} finally {
+				await manager.close();
+			}
+		},
+	);
 
 	it.each(["whole", "tail"])("discards a cancelled %s stage and releases its lock", async kind => {
 		const dir = temp("staged-cancel-");

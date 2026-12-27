@@ -1666,17 +1666,17 @@ export class SessionManager {
 					}
 				};
 				const body = this.#fileBody();
-				this.#diskEpoch++;
-				this.#diskTail = Promise.resolve();
 				this.#closeWriterEventually();
-				this.#firstUpdatedEntry = Number.POSITIVE_INFINITY;
-				this.#atomicRewriteDirty = false;
-				this.#atomicRewritePassDirty = false;
 				this.#storage.writeTextSync(sessionFile, body, {
 					sourceSnapshot,
 					expectedDiskSize,
 					commitGuard: repairingFailedFork ? sourceUnchanged : undefined,
 				});
+				this.#diskEpoch++;
+				this.#diskTail = Promise.resolve();
+				this.#firstUpdatedEntry = Number.POSITIVE_INFINITY;
+				this.#atomicRewriteDirty = false;
+				this.#atomicRewritePassDirty = false;
 				this.#notePublishedFile();
 				// The file matches memory again, so the fault episode is over and a later one
 				// is a new thing to report.
@@ -1917,9 +1917,10 @@ export class SessionManager {
 			}
 			return await runRewrite();
 		} catch (error) {
+			const supersededBySyncPublish = this.#diskEpoch !== epoch && this.#sessionFile === sessionFile;
 			try {
 				// Restore edited entries before any queued ensureOnDisk can serialize them.
-				if (!publishedAny && this.#diskEpoch === epoch) rollback?.();
+				if (!publishedAny && !supersededBySyncPublish) rollback?.();
 				if (stagingSignal?.aborted && Object.is(error, stagingSignal.reason) && this.#diskEpoch === epoch) {
 					if (this.#atomicRewriteDirty) {
 						const drain = async () => {
@@ -1952,6 +1953,8 @@ export class SessionManager {
 			} finally {
 				if (this.#atomicRewriteFenceEpoch === epoch) this.#atomicRewriteFenceEpoch = null;
 			}
+			// A successful synchronous rewrite already published these edits on a newer epoch.
+			if (supersededBySyncPublish) return false;
 			throw error;
 		}
 	}
