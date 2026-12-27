@@ -2693,6 +2693,17 @@ class ToolBatch {
 	}
 
 	/**
+	 * The skip source that applies to `record`. Peer IRC interrupts only abort or skip `interruptible` calls, so a
+	 * non-interruptible call that is later unwound by run cancellation carries `"cancelled-run"`, not `"irc"`.
+	 */
+	#skipSourceFor(record: ToolCallRecord): SteeringInterruptSource | "irc" | "cancelled-run" | undefined {
+		if (this.#interruptSource === "irc" && !record.interruptible) {
+			return this.#signal?.aborted ? "cancelled-run" : undefined;
+		}
+		return this.#interruptSource ?? (this.#signal?.aborted ? "cancelled-run" : undefined);
+	}
+
+	/**
 	 * Answers every call that never produced a result, which was skipped before dispatch, and returns the batch's
 	 * results in the order they were emitted.
 	 *
@@ -2712,9 +2723,6 @@ class ToolBatch {
 	 */
 	answerUnresolved(): ToolResultMessage[] {
 		const unresolved = this.#records.filter(record => !record.toolResultMessage);
-		// A call released from the pause gate by the run's own cancel has no interrupt source: nothing is queued, so
-		// its placeholder states the cancel rather than a steering message that does not exist.
-		const source = this.#interruptSource ?? (this.#signal?.aborted ? "cancelled-run" : undefined);
 		const batchLedger =
 			unresolved.length > 0 && this.#records.length > 1
 				? buildToolBatchLedger("interrupted", this.#records.map(ledgerEntry))
@@ -2728,7 +2736,11 @@ class ToolBatch {
 				status: "skipped",
 			});
 			const ledger = index === 0 ? batchLedger : undefined;
-			this.#emitToolResult(record, createSkippedToolResult(source, record.entered, ledger), true);
+			this.#emitToolResult(
+				record,
+				createSkippedToolResult(this.#skipSourceFor(record), record.entered, ledger),
+				true,
+			);
 		}
 		return this.#emitted;
 	}
@@ -2784,7 +2796,7 @@ class ToolBatch {
 		record.skipped = true;
 		record.terminalStatus = "aborted";
 		recordSkippedTool(this.#telemetry, { toolCallId: toolCall.id, toolName: toolCall.name, status: "aborted" });
-		const source = this.#interruptSource ?? "cancelled-run";
+		const source = this.#skipSourceFor(record) ?? "cancelled-run";
 		this.#emitToolResult(record, createToolSignalAbortedResult(record.signal, source, record.entered), true);
 	}
 
@@ -2905,7 +2917,7 @@ class ToolBatch {
 	/** Answers `outcome` with the abort placeholder when the call's signal fired before `tool.execute()`; true when it did. */
 	#answeredAbort(record: ToolCallRecord, outcome: ToolCallOutcome): boolean {
 		if (!record.signal.aborted) return false;
-		const source = this.#interruptSource ?? "cancelled-run";
+		const source = this.#skipSourceFor(record) ?? "cancelled-run";
 		outcome.result = createToolSignalAbortedResult(record.signal, source, record.entered);
 		outcome.isError = true;
 		return true;
@@ -2993,7 +3005,7 @@ class ToolBatch {
 			// emitted while the batch is still running and the ledger is only assembled once every call has settled; a
 			// single-call batch never reaches it at all.
 			record.skipped = true;
-			const source = this.#interruptSource ?? "cancelled-run";
+			const source = this.#skipSourceFor(record) ?? "cancelled-run";
 			this.#emitToolResult(record, createSkippedToolResult(source, record.entered), true);
 		} else {
 			// No interrupt on this signal, or the tool finished before the interrupt landed (`completed`) — even if

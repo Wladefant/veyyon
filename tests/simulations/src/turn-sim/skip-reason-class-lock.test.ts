@@ -199,6 +199,9 @@ async function driveInterrupt(source: string): Promise<DriveResult> {
 		description: "must be skipped, not dispatched",
 		parameters: ANY_OBJECT,
 		concurrency: "exclusive",
+		// Peer IRC interrupts only skip interruptible calls (PR #1660); queued
+		// non-interruptible tools intentionally run to completion.
+		...(source === "irc" ? { interruptible: true } : {}),
 		execute: async () => {
 			secondToolRuns += 1;
 			return { content: [{ type: "text" as const, text: "second ok" }] };
