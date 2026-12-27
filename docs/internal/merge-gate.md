@@ -15,7 +15,7 @@ environment, including interpreter startup and module search paths. A compromise
 host, signing key, verifier or in-process extension is outside this boundary.
 
 1. Import `createMergeGateGrant` from `@veyyon/coding-agent/session/merge-gate`.
-   Give it the actual calling AgentSession, an operator-approved grant
+   Give it the actual calling AgentSession, a policy-approved grant
    `{root, landingOwnerId, repository, matchHeadCommit}`, and the signing key.
    The root is the owned live AgentSession. The owner is the exact registered
    caller ID, including for a main session. Use the reviewed full lowercase

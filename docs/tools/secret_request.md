@@ -1,6 +1,6 @@
 # secret_request
 
-> Requests, inspects, cancels, or privately consumes an operator-approved credential without exposing its value.
+> Requests, inspects, cancels, or privately consumes an approved credential without exposing its value.
 
 ## Source
 - Entry: `packages/coding-agent/src/tools/agent/secret-request.ts`
