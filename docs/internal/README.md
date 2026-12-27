@@ -147,6 +147,7 @@ to the document that owns it.
 | Doc | Covers |
 | --- | --- |
 | [auth-broker-gateway.md](auth-broker-gateway.md) | The auth-broker and auth-gateway services. |
+| [daily-improvement-telemetry.md](daily-improvement-telemetry.md) | Offline daily self-improvement turn and tool telemetry contract, adapters, privacy gates, and retention. |
 | [install-id.md](install-id.md) | The install-ID mechanism. |
 | [blob-artifact-architecture.md](blob-artifact-architecture.md) | Blob and artifact storage. |
 
@@ -172,4 +173,4 @@ Per-model tool-call wire-format notes live in [toolconv/](toolconv/) (Anthropic,
 
 Step-by-step runbooks for when something breaks live in [runbooks/](runbooks/).
 
-*Verified against `3d910fdab6f934d390339d03aa8b510644ca68c2` on 2026-09-20.*
+*Verified against `f879ca196afa53ec337be24cd0c31e9a3cf89a4a` on 2026-12-27.*

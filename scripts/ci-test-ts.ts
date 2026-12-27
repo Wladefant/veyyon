@@ -692,6 +692,7 @@ export const repoScriptTests = [
 	"scripts/ovh-test-shards.test.ts",
 	"scripts/windows-qualification.test.ts",
 	"scripts/ovh-tmp-run-cancellation.test.ts",
+	"scripts/daily-improvement-loop-runs-dry-by-default.test.ts",
 ];
 
 /**

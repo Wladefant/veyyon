@@ -244,6 +244,10 @@
       "types": "./src/debug/dap/*.ts",
       "import": "./src/debug/dap/*.ts"
     },
+    "./debug/daily-improvement/*": {
+      "types": "./src/debug/daily-improvement/*.ts",
+      "import": "./src/debug/daily-improvement/*.ts"
+    },
     "./discovery": {
       "types": "./src/discovery/index.ts",
       "import": "./src/discovery/index.ts"
