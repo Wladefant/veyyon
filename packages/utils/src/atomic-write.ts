@@ -27,7 +27,6 @@
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { isEnoent, isFsError, nonRegularKind } from "./fs-error";
 
 export interface AtomicWriteOptions {
@@ -383,6 +382,43 @@ const RENAME_RETRY_INITIAL_MS = 5;
 const RENAME_RETRY_MAX_MS = 100;
 
 /**
+ * Wait `ms` milliseconds using global `setTimeout` instead of `node:timers/promises`.
+ *
+ * This module sits on the first-frame and boot paths (`log-file.ts`, `first-frame-recorder.ts`,
+ * `launch-facts.ts`, `keybindings.ts`), while rename retry backoff runs only after a transient
+ * Windows sharing denial. Keeping `node:timers/promises` off this static graph keeps the first
+ * frame free of a cold timer runtime it never calls.
+ */
+function delayRetry(ms: number, signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) {
+		try {
+			signal.throwIfAborted();
+		} catch (error) {
+			return Promise.reject(error);
+		}
+		return Promise.reject(signal.reason);
+	}
+	const { promise, resolve, reject } = Promise.withResolvers<void>();
+	let timer: NodeJS.Timeout | undefined;
+	const onAbort = (): void => {
+		if (timer !== undefined) clearTimeout(timer);
+		try {
+			signal?.throwIfAborted();
+		} catch (error) {
+			reject(error);
+			return;
+		}
+		reject(signal?.reason);
+	};
+	timer = setTimeout(() => {
+		signal?.removeEventListener("abort", onAbort);
+		resolve();
+	}, ms);
+	signal?.addEventListener("abort", onAbort, { once: true });
+	return promise;
+}
+
+/**
  * Retry a transient Windows rename denial without displacing the destination.
  * A guarded publisher must recheck its guard inside each attempt.
  */
@@ -395,14 +431,7 @@ export async function retryWindowsRename<T>(attempt: () => T | Promise<T>, signa
 			if (!isRetryableWindowsRenameError(error)) throw error;
 			const remaining = deadline - Date.now();
 			if (remaining <= 0) throw error;
-			try {
-				await delay(Math.min(remaining, RENAME_RETRY_MAX_MS, RENAME_RETRY_INITIAL_MS * 2 ** failures), undefined, {
-					signal,
-				});
-			} catch (waitError) {
-				signal?.throwIfAborted();
-				throw waitError;
-			}
+			await delayRetry(Math.min(remaining, RENAME_RETRY_MAX_MS, RENAME_RETRY_INITIAL_MS * 2 ** failures), signal);
 		}
 	}
 }
