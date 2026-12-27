@@ -279,9 +279,12 @@ describe("every pipeline in .github runs with pipefail", () => {
 		expect(REAL_STEPS.length).toBeGreaterThan(100);
 		const piping = REAL_STEPS.filter(step => pipelines(step.script).length > 0);
 		expect(piping.map(step => `${step.file}::${step.job}::${step.name}`).sort()).toEqual([
-			"actions/bun-install::runs::Install bun when absent",
+			"actions/build-native::runs::Prepare unprivileged Linux build tools",
+			"actions/bun-install::runs::Install bun when absent or mismatched",
 			"actions/ensure-rust-toolchain::runs::(unnamed)",
 			"actions/setup-system-deps::runs::Install system deps (skip when already present)",
+			"actions/test-sandbox-image::runs::Export the guest image",
+			"actions/test-sandbox-image::runs::Load the guest image",
 			"checks.yml::secrets::Install gitleaks",
 			"ci.yml::native_artifact_lookup::Compute desktop source hash",
 			"ci.yml::native_artifact_lookup::Compute native source hash",
@@ -296,8 +299,17 @@ describe("every pipeline in .github runs with pipefail", () => {
 			"ci.yml::release_train_alert::File or clear the pinned release-train issue",
 			"docs.yml::book-staleness::Install mdbook",
 			"docs.yml::book-staleness::Verify handbook assets and search index",
+			"fast-release-assets.yml::upload-draft::Create checksum sidecars and verify complete asset set",
+			"fast-release-assets.yml::upload-draft::Upload assets to existing draft and verify manifest",
+			"fast-release-assets.yml::verify-windows::Verify Windows version and smoke startup",
+			"ovh-ci.yml::prepare::Detect changed paths",
+			"ovh-ci.yml::test::Run cargo tests",
+			"ovh-ci.yml::test::Run selected tests serially",
+			"ovh-ci.yml::typecheck::Run TypeScript check",
 			"site.yml::build_and_deploy::Install mdbook",
 			"upstream-sync.yml::check-and-open-sync-pr::Check upstream divergence and open draft PR",
+			"windows-qualification.yml::qualify::Admit controller and source before running checked-out code",
+			"windows-qualification.yml::qualify::Verify and stage Windows x64 pair",
 		]);
 	});
 
