@@ -31,9 +31,9 @@ Shell execution modes:
 1. **One-shot** via `executeShell(options, onChunk?)`.
 2. **Persistent session** via `new Shell(options?)` then `shell.run(...)` repeatedly.
 
-Both stream merged stdout/stderr text through a threadsafe callback and return `{ exitCode?, cancelled, timedOut, minimized? }`.
+Both stream merged stdout/stderr text through a threadsafe callback and return `{ exitCode?, signal?, cancelled, timedOut, outputIncomplete, captureIsDrainPrefix?, capturedOutput?, minimized?, workingDir? }`.
 
-`ShellOptions` supports `sessionEnv`, `snapshotPath`, and optional output `minimizer`. `ShellExecuteOptions` supports command-scoped `env`, session-level `sessionEnv`, `snapshotPath`, timeout/signal, and optional minimizer. `ShellRunOptions` supports command, cwd, command-scoped env, timeout, and signal.
+`ShellOptions` supports `sessionEnv`, `snapshotPath`, and optional output `minimizer`. `ShellExecuteOptions` supports command-scoped `env`, session-level `sessionEnv`, `snapshotPath`, timeout/signal, and optional minimizer. `ShellRunOptions` supports command, cwd, command-scoped env, timeout, signal, optional `cpuBudgetId`, and optional `watchdogId`.
 
 ### Session creation and environment model
 
@@ -72,7 +72,7 @@ One-shot shell (`executeShell`) always creates and drops a fresh session per cal
 - Stdout/stderr are routed into a shared pipe and read concurrently.
 - Reader decodes UTF-8 incrementally; invalid byte sequences emit `U+FFFD` replacement chunks.
 - The command runs with `ProcessGroupPolicy::NewProcessGroup`.
-- After the foreground command completes, the reader drains until EOF, 250ms of idle output, or 2s maximum; reader shutdown then gets a 250ms timeout.
+- After the foreground command completes, the reader drains until EOF, 250ms of idle output, or 2s maximum; reader shutdown then gets a 250ms timeout (and up to 1s for abort-join). When capture ends before EOF or a stalled callback drain stops early, `outputIncomplete` is set to `true` and any bounded fallback prefix is returned in `capturedOutput` (with `captureIsDrainPrefix` distinguishing a callback-drain fallback from a core capture).
 - On Unix, pipe reading uses `AsyncFd` non-blocking readiness. On Windows, pipe reading uses `PeekNamedPipe` readiness polling with cancellation-aware async wait and synchronous short reads of available bytes, bypassing Tokio's `spawn_blocking` pool to prevent starvation when blocking worker threads are occupied.
 - Windows readers also yield and check cancellation when bytes are ready, so continuous output cannot starve other tasks on a single-worker runtime.
 - Optional minimizer configuration can capture and rewrite output. When minimization occurs, the result includes `minimized` with filter name, replacement text, original text, and byte counts.
@@ -110,10 +110,12 @@ Common surfaced errors include:
 
 `new PtySession()` exposes:
 
-- `start(options, onChunk?) -> Promise<{ exitCode?, cancelled, timedOut }>`
+- `start(options, onChunk?) -> Promise<{ exitCode?, signal?, cancelled, timedOut }>`
+- `startArgv(options, onChunk?) -> Promise<{ exitCode?, signal?, cancelled, timedOut }>` (runs an executable and explicit `args` vector directly via `PtyArgvStartOptions`)
 - `write(data)`
 - `resize(cols, rows)`
 - `kill()`
+- getter `process -> Process | null` (stable process handle for the child spawned by the latest accepted run)
 
 `PtyStartOptions` supports `command`, optional `cwd`, optional `env`, `timeoutMs`, `signal`, `cols`, `rows`, and optional `shell`. The default shell is `sh`.
 
@@ -250,10 +252,12 @@ Layout behavior:
 | `shell.run(options, onChunk?)`    | `Shell::run`                            | Reuses session on keepalive control flow  |
 | `shell.abort()`                   | `Shell::abort`                          | Aborts active run for that shell instance |
 | `new PtySession()`                | `PtySession` class                      | Stateful PTY session                      |
-| `pty.start(options, onChunk?)`    | `PtySession::start`                     | Interactive PTY run                       |
+| `pty.start(options, onChunk?)`    | `PtySession::start`                     | Interactive PTY run (shell command)       |
+| `pty.startArgv(options, onChunk?)` | `PtySession::start_argv`               | Interactive PTY run (executable + argv)   |
 | `pty.write(data)`                 | `PtySession::write`                     | Raw stdin passthrough                     |
 | `pty.resize(cols, rows)`          | `PtySession::resize`                    | Clamped terminal dimensions               |
 | `pty.kill()`                      | `PtySession::kill`                      | Terminates active PTY child/targets       |
+| `pty.process`                     | `PtySession::process`                   | Stable `Process` handle for active child  |
 | `Process.fromPid(pid)`            | `Process::from_pid`                     | Stable process reference lookup           |
 | `Process.fromPath(path)`          | `Process::from_path`                    | Executable-path process lookup            |
 | `process.killTree(signal?)`       | `Process::kill_tree`                    | Children-first process tree termination   |
@@ -278,4 +282,4 @@ Layout behavior:
 - **PTY session**: `core` is always cleared after `start()` finishes, including failure paths.
 - **No explicit JS finalizer-driven kill contract** is exposed by wrappers; cleanup is primarily tied to run completion/cancellation paths. Callers should use `timeoutMs`, `AbortSignal`, `shell.abort()`, or `pty.kill()` for deterministic teardown.
 
-*Verified against `ad7ede4a` on 2026-07-28.*
+*Verified against `e2e6559fff58e4a7d05ac4e7cb7f92b42cdb8f50` on 2026-12-27.*

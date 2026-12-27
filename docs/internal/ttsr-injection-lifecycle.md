@@ -6,6 +6,7 @@ This document covers the current Time Traveling Stream Rules (TTSR) runtime path
 
 - [`../src/sdk.ts`](../../packages/coding-agent/src/sdk.ts)
 - [`../src/export/ttsr.ts`](../../packages/coding-agent/src/export/ttsr.ts)
+- [`../src/session/runtime/ttsr-runtime.ts`](../../packages/coding-agent/src/session/runtime/ttsr-runtime.ts)
 - [`../src/session/agent-session.ts`](../../packages/coding-agent/src/session/agent-session.ts)
 - [`kernel/src/session/session-manager.ts`](../../kernel/src/session/session-manager.ts)
 - [`../src/prompts/rules/ttsr-interrupt.md`](../../packages/coding-agent/src/prompts/rules/ttsr-interrupt.md)
@@ -61,7 +62,7 @@ AST conditions only evaluate on **edit/write tool-argument streams**, they need 
 
 ## 2. Streaming monitor lifecycle
 
-TTSR detection runs inside `AgentSession.#handleAgentEvent`.
+TTSR detection runs through `TtsrRuntime` (`packages/coding-agent/src/session/runtime/ttsr-runtime.ts`), invoked from `AgentSession`'s agent-event handling.
 
 ### Turn start
 
@@ -73,9 +74,9 @@ On `turn_start`, the stream buffer is reset:
 
 When assistant updates arrive and rules exist:
 
-- monitor `text_delta`, `thinking_delta`, and `toolcall_delta`
-- for tools exposing `matcherDigest` (edit/write), replace the scoped buffer with the reconstructed source snapshot and call `checkSnapshot(snapshot, matchContext)`; otherwise append the delta into a source/tool scoped manager buffer and call `checkDelta(delta, matchContext)` (synchronous regex matching either way)
-- for edit/write tool streams, when `hasAstRules()` is true, `await checkAstSnapshot(snapshot, matchContext)` (asynchronous AST matching)
+- monitor `text_delta`, `thinking_delta`, `toolcall_delta`, and `toolcall_end` (final AST pass on the completed tool call)
+- for tools exposing `matcherEntries` (per-file split) or `matcherDigest` (edit/write), run `checkSnapshot(snapshot, matchContext)` against the reconstructed source snapshot(s); otherwise append the delta into a source/tool scoped manager buffer and call `checkDelta(delta, matchContext)` (synchronous regex matching either way)
+- for edit/write tool streams, when `hasAstRules()` is true, queue an asynchronous AST pass via `#offerAstPass(...)` -> `checkAstSnapshot(snapshot, matchContext, { partial })` (at most one active pass plus one queued newest offer per tool-call stream key)
 
 `checkDelta()`/`checkSnapshot()` iterate registered rules and return all matching rules that pass scope, global path-glob, regex condition, and repeat policy checks. `checkAstSnapshot()` applies the same scope/path/repeat gates, then runs each candidate rule's `astCondition` patterns against the snapshot via the native `astMatch` engine. It is throttled per stream key: an identical consecutive snapshot (common when only non-source arguments change between deltas) is skipped without re-running the matcher. Both paths feed their matches through the same trigger-decision handler.
 
@@ -83,8 +84,8 @@ When assistant updates arrive and rules exist:
 
 When one or more rules match and at least one matched rule allows interruption:
 
-1. Matched rules are deduplicated into `#pendingTtsrInjections`.
-2. `#ttsrAbortPending = true` and a TTSR resume gate is created.
+1. Matched rules are deduplicated into `#pendingInjections`.
+2. `#abortPending = true` and a TTSR resume gate is created.
 3. `agent.abort()` is called immediately.
 4. `ttsr_triggered` event is emitted asynchronously (fire-and-forget).
 5. retry work is scheduled via the post-prompt task scheduler with a 50ms delay.
@@ -95,7 +96,7 @@ Abort is not blocked on extension callbacks.
 
 After the 50ms timeout:
 
-1. `#ttsrAbortPending = false`
+1. `#abortPending = false`
 2. read `ttsrManager.getSettings().contextMode`
 3. if `contextMode === "discard"`, drop the targeted partial assistant output with `agent.replaceMessages(...slice(0, targetAssistantIndex))`
 4. build injection content from pending rules using `ttsr-interrupt.md` template
@@ -122,7 +123,7 @@ Pending injections are cleared after content generation.
 
 Non-interrupting matches split by `matchContext.source`:
 
-- **`source === "tool"` (tool-source match).** The rule is bucketed into `#perToolTtsrInjections`, keyed by the matched tool call's `id`. There is **no** deferred follow-up turn and the stream is not aborted. When the tool actually produces a result, the `afterToolCall` hook prepends a rendered `ttsr-tool-reminder.md` block to `ctx.result.content` (a single `text` block inserted ahead of the tool's own content), and persists a `ttsr_injection` entry with the consumed rule names. The template payload is:
+- **`source === "tool"` (tool-source match).** The rule is bucketed into `#perToolInjections`, keyed by the matched tool call's `id`, and provisionally claimed in `TtsrManager`. There is **no** deferred follow-up turn and the stream is not aborted. When the tool produces a result, `TtsrRuntime.afterToolCall` awaits any in-flight AST pass for that tool call and renders each matched rule with `ttsr-tool-reminder.md` into `#pendingToolReminders` (recording `ran = !ctx.isError && !skipped`). At the next step boundary, `takePendingToolReminders()` drains `#pendingToolReminders` into a single model-only `display: false` `custom` (`customType: "ttsr-injection"`) aside message, and `message_end` persists the `ttsr_injection` entry via `onInjectionPersisted`. The template payload is:
 
   ```xml
   <system-reminder reason="rule_violation" rule="{{name}}" path="{{path}}">
@@ -131,21 +132,20 @@ Non-interrupting matches split by `matchContext.source`:
   </system-reminder>
   ```
 
-- **`source === "text"` / `"thinking"` (prose-source match).** Behavior is unchanged: the rule is queued in `#pendingTtsrInjections` and, after a successful non-error, non-aborted assistant message, `AgentSession` injects the hidden `ttsr-injection` custom message as a follow-up and schedules continuation.
+- **`source === "text"` / `"thinking"` (prose-source match).** Behavior is unchanged: the rule is queued in `#pendingInjections` and, after a successful non-error, non-aborted assistant message, `TtsrRuntime` enqueues the hidden `ttsr-injection` custom message as a follow-up and schedules continuation.
 
 Within a single matching batch, each rule is attached to exactly one sibling tool call, if multiple sibling tool calls would satisfy the same rule, deduplication picks one and the others are left untouched. Multiple distinct rules can still fold onto the same tool call.
 
 #### Implications for tool authors and transcript readers
 
-- The tool's own `toolResult` content is preserved verbatim; the reminder is **prepended** as an additional leading text block. Renderers that assume `content[0]` is the tool's primary output must scan past any block whose text begins with `<system-reminder reason="rule_violation"` (or filter on the wrapper tag) to find the real payload.
-- The reminder is in-band on the tool result, not a separate `custom_message`/`ttsr-injection` entry. Transcript readers looking for non-interrupting TTSR activity on tool-source rules MUST inspect tool results (and the persisted `ttsr_injection` entry list), not just synthetic injection entries.
-- A single tool result may carry reminders for several rules concatenated with a blank line between rendered templates.
+- Tool-scoped reminders are delivered as a `display: false` `custom` (`customType: "ttsr-injection"`) aside message via `takePendingToolReminders()` rather than injected into `ctx.result.content`, so tool results stay clean for user-facing renderers and error headlines are never displaced by `<system-reminder>` markup.
+- A single drained aside may carry reminders for several rules concatenated with a blank line between rendered templates, and persists their names through the same `ttsr_injection` entry path on `message_end`.
 - The reminder body is template-rendered before delivery, by the same `#renderRuleBody` owner the interrupting path uses. Both paths resolve `argot`, `argotUnloaded`, `cwd`, and `matchedPath`. `argot` is the feature flag; `argotUnloaded` is `argot.enabled && !argot.loaded`, which is the question a nudge to LOAD shorthand actually depends on (the template language has no `unless`, so an inverted condition is passed in already inverted). The tool path used to fold the RAW body in, so a rule with a `{{#if ... }}` gate reached the model as markup; `cwd-reroot` only ever takes this path, so that was the only body it ever delivered.
-- If the assistant message ends with `stopReason === "aborted"` or `"error"` before the matched tools run, the pending per-tool buckets are dropped by `#dropUndeliveredPerToolInjections`, which also calls `TtsrManager.releaseInjectedByNames` to give back the claim taken at bucket time. Those rules are **not** persisted as injected and remain eligible to re-trigger (subject to repeat policy). Clearing the bucket without releasing the claim leaves a rule marked as injected with nothing ever shown to the model, and under `repeatMode: "once"` that retires it for the session.
+- If the assistant message ends with `stopReason === "aborted"` or `"error"` (or an interrupting match fires on the same turn) before the reminders are delivered, `#dropUndeliveredPerToolInjections` clears both `#perToolInjections` and `#pendingToolReminders` and calls `TtsrManager.releaseInjectedByNames` to give back the provisional claims taken at bucket time. Those rules are **not** persisted as injected and remain eligible to re-trigger (subject to repeat policy). Clearing the bucket without releasing the claim leaves a rule marked as injected with nothing ever shown to the model, and under `repeatMode: "once"` that retires it for the session.
 
 ### Matches that render to nothing
 
-`#handleTtsrMatches` filters every match through `#deliverableTtsrMatches` before anything else happens. A rule whose body renders to the empty string is dropped there: before the claim is taken, before a bucket exists, and before `ttsr_triggered` is emitted.
+`#handleMatches` filters every match through `#deliverableMatches` before anything else happens. A rule whose body renders to the empty string is dropped there: before the claim is taken, before a bucket exists, and before `ttsr_triggered` is emitted.
 
 A body wrapped entirely in a `{{#if}}` gate renders to nothing whenever the gate is closed. `argot-load-nudge` is that shape, and delivering the empty result would spend tokens, interrupt the stream on the interrupting path, mark the rule as injected so it could not fire once the gate opened, and tell the model a rule was violated without naming a behaviour to change.
 
@@ -155,7 +155,7 @@ The drop is reported at debug when the body carries a `{{#if}}` (the gate workin
 
 `TtsrManager` tracks `#messageCount` and per-rule `lastInjectedAt`. `repeatMode` and `repeatGap` come from the `ttsr.*` settings (defaults `"once"` / `10`), and a rule may override either in its own frontmatter. Per-rule wins, in both directions.
 
-The global default is right for a rule stating a convention: saying it twice adds nothing. It is wrong for a NAVIGATIONAL rule, whose advice applies again to a different directory. Under the global default, `cwd-reroot` fired for the first foreign project a session touched and stayed silent for every later one, which reads as the rule not working. So `cwd-reroot` carries `repeatMode: after-gap` with `repeatGap: 8`.
+The global default is right for a rule stating a convention: saying it twice adds nothing. It is wrong for a NAVIGATIONAL rule, whose advice applies again to a different directory. Under the global default, `cwd-reroot` fired for the first foreign project a session touched and stayed silent for every later one, which reads as the rule not working. `cwd-reroot` therefore overrides it with `repeatMode: per-compact` and `warmupMatches: 3` (see below), while `repeatMode: after-gap` with a per-rule `repeatGap` remains available for rules that should re-arm after a fixed number of completed turns.
 
 ### `repeatMode: "once"`
 
@@ -239,7 +239,7 @@ In the current runtime path:
 
 - interrupted injections append a hidden `custom_message` with `customType: "ttsr-injection"` and append a `ttsr_injection` entry via `appendTtsrInjection(...)`
 - deferred non-interrupting prose-source injections are marked/persisted when their queued custom message reaches `message_end`
-- non-interrupting tool-source injections are marked at match time and persisted via `appendTtsrInjection(...)` from the `afterToolCall` hook when the matched tool's result is produced
+- non-interrupting tool-source injections are provisionally claimed at match time, rendered in `afterToolCall` into `#pendingToolReminders`, drained by `takePendingToolReminders()` into a hidden `custom` (`customType: "ttsr-injection"`) aside message, and persisted via `onInjectionPersisted` / `appendTtsrInjection(...)` when that message reaches `message_end`
 - `createAgentSession()` restores `existingSession.injectedTtsrRules` into `ttsrManager`
 
 Net effect: injected-rule suppression is persisted/restored across session reload/resume for the current branch path.
@@ -266,14 +266,14 @@ During the timer window, state can change (user interruption, mode actions, addi
 - Duplicate rule names at capability layer: lower-priority duplicates are shadowed before registration.
 - Duplicate names at manager layer: second registration is ignored.
 - `ttsr.disabledRules`: listed names are dropped before TTSR registration and are not surfaced through always-apply/rulebook buckets.
-- `ttsr.builtinRules: false`: embedded `builtin-defaults` rules are dropped before TTSR registration; user/project rules still load.
+- `ttsr.builtinRules: false`: embedded `builtin-defaults` rules are dropped before TTSR registration; user and plugin rules still load.
 - `globs` on a TTSR rule require the stream match context to include at least one matching file path.
 - `contextMode: "keep"`: partial violating output can remain in context before reminder retry.
-- `interruptMode: "never"`: prose-source matches queue a deferred hidden injection after a successful assistant message; tool-source matches fold an in-band `<system-reminder>` into the matched tool call's `toolResult` content via the `afterToolCall` hook (no mid-stream abort, no separate follow-up turn).
-- Tool-source non-interrupting buckets are cleared when the parent assistant message ends with `stopReason === "aborted"` or `"error"`, so rules whose target tool never produced a result remain eligible to re-trigger.
+- `interruptMode: "never"`: prose-source matches queue a deferred hidden injection after a successful assistant message; tool-source matches queue a rendered `<system-reminder>` in `afterToolCall` and drain it as a model-only `display: false` `ttsr-injection` aside at the next step boundary (no mid-stream abort, no separate follow-up turn, no mutation of `ctx.result.content`).
+- Tool-source non-interrupting buckets and undelivered `#pendingToolReminders` are cleared by `#dropUndeliveredPerToolInjections` when the parent assistant message ends with `stopReason === "aborted"` or `"error"`, releasing their provisional claims so those rules remain eligible to re-trigger.
 - Repeat-after-gap depends on turn count increments at `turn_end`; mid-turn chunks do not advance gap counters.
 - `repeatMode: per-compact` re-arms on a transcript replacement, and `repeatCompactions` (default 1) is how many of them the rule waits out first. Five paths reach `resetForCompaction()` and share its counter: compaction, history rewrite, rewind, shake, restore.
 - `warmupMatches` (default 1) keeps a rule silent until it has matched in that many distinct streams; a released claim restores the count, a delivered one starts it over.
 - An experimental rule (one shipping in `builtin-rules/experimental/`) is dropped before registration unless named in `ttsr.experimentalRules`, and naming it in `ttsr.disabledRules` as well keeps it off.
 
-*Verified against `946d75b873` on 2026-09-04.*
+*Verified against `e2e6559fff58e4a7d05ac4e7cb7f92b42cdb8f50` on 2026-12-27.*

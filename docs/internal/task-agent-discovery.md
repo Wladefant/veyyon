@@ -10,6 +10,8 @@ It covers runtime behavior as implemented today, including precedence, invalid-d
 - [`src/task/agents.ts`](../../packages/coding-agent/src/task/agents.ts)
 - [`src/task/types.ts`](../../packages/coding-agent/src/task/types.ts)
 - [`src/task/index.ts`](../../packages/coding-agent/src/task/index.ts)
+- [`src/task/spawn-scheduler.ts`](../../packages/coding-agent/src/task/spawn-scheduler.ts)
+- [`src/task/spawn-run.ts`](../../packages/coding-agent/src/task/spawn-run.ts)
 - [`src/task/commands.ts`](../../packages/coding-agent/src/task/commands.ts)
 - [`src/prompts/agents/deep.md`](../../packages/coding-agent/src/prompts/agents/deep.md)
 - [`src/prompts/tools/task.md`](../../packages/coding-agent/src/prompts/tools/task.md)
@@ -21,9 +23,9 @@ It covers runtime behavior as implemented today, including precedence, invalid-d
 
 ## Shared task worker pools
 
-When `task` or `qa-verifier` resolves a chain containing both a Flash entry (`google/gemini-3.8-flash` or `google-antigravity/gemini-3.8-flash`) and `openai-codex/gpt-6-luna`, Veyyon keeps each candidate in its configured position. The task tool uses its call ID and item index; eval `agent()` and vibe worker spawns use a per-session counter from `nextSpawnId`. No stored split state exists. A pool in a recorded 429 cooldown can exchange positions with its peer, so a new spawn avoids the known-down pool. If both pools are suppressed, the first healthy cheap candidate moves to the front; if every candidate is suppressed, the configured order remains. Once cooldown expires, the configured order is restored.
+When `deep` (including its retired alias `task`) or `qa-verifier` resolves a chain containing both a Flash entry (`google/gemini-3.8-flash` or `google-antigravity/gemini-3.8-flash`) and `openai-codex/gpt-6-luna`, Veyyon keeps each candidate in its configured position. The task tool uses its call ID and item index; eval `agent()` and vibe worker spawns use a per-session counter from `nextSpawnId`. No stored split state exists. A pool in a recorded 429 cooldown can exchange positions with its peer, so a new spawn avoids the known-down pool. If both pools are suppressed, the first healthy cheap candidate moves to the front; if every candidate is suppressed, the configured order remains. Once cooldown expires, the configured order is restored.
 
-Routine Flash/Luna chains never contain `claude-opus` or `gpt-6-astra` entries: they are removed when the chain is built, whether or not a pool is suppressed, so a double 429 during a child run cannot reach them. Other configured candidates keep their relative order except when cooldown makes a healthy candidate eligible ahead of a suppressed one. Other agent types and chains without both models keep their configured order. Surfaces that resolve without a spawn identity do not apply cooldown selection.
+Routine Flash/Luna chains never contain `claude-opus`, `gpt-6-astra`, or wildcard (`*`/`?`) entries (`EXPENSIVE_ROUTINE_TAIL`): they are removed when the chain is built, whether or not a pool is suppressed, so a double 429 during a child run cannot reach them. Other configured candidates keep their relative order except when cooldown makes a healthy candidate eligible ahead of a suppressed one. Other agent types and chains without both models keep their configured order. Surfaces that resolve without a spawn identity do not apply cooldown selection.
 
 An explicit spawn list installs a session-scoped fallback chain. Retries use that chain even when `retry.modelFallback` is off. The switch still controls inherited global chains. A quota failure records its cooldown even when the switch is off, so later spawns can avoid the exhausted model.
 
@@ -33,7 +35,7 @@ An explicit spawn list installs a session-scoped fallback chain. Retries use tha
 Task agents normalize into `AgentDefinition` (`src/task/types.ts`):
 
 - `name`, `description`, `systemPrompt` (required for a valid loaded agent)
-- optional `tools`, `spawns`, `model`, `thinkingLevel`, `output`, `blocking`, `autoloadSkills`, `readSummarize`
+- optional `tools`, `spawns`, `model`, `antigravityModel`, `thinkingLevel`, `output`, `blocking`, `autoloadSkills`, `contextVariant`, `skillList`, `readSummarize`
 - `source`: `"bundled" | "user" | "project"`
 - optional `filePath`
 
@@ -61,7 +63,6 @@ Loading path:
 
 1. `loadBundledAgents()` parses embedded markdown with `parseAgent(..., "bundled", "fatal")`
 2. results are cached in-memory (`bundledAgentsCache`)
-3. `clearBundledAgentsCache()` is test-only cache reset
 
 Because bundled parsing uses `level: "fatal"`, malformed bundled frontmatter throws and can fail discovery entirely.
 
@@ -119,17 +120,17 @@ Lookup is exact-name linear search:
 
 - `getAgent(agents, name)` => `agents.find(a => a.name === name)`
 
-In spawn execution (`TaskTool.#executeSync` → `#runSpawn`):
+In spawn execution (`TaskTool.execute` in `src/task/index.ts` → `SpawnScheduler` in `src/task/spawn-scheduler.ts` → `runSpawn` in `src/task/spawn-run.ts`):
 
-1. agents are rediscovered at execution time (`discoverAgents(this.session.cwd)`)
-2. requested `params.agent` is resolved through `getAgent`
-3. missing agent returns immediate tool response:
+1. `TaskTool.execute()` reloads changed config, rediscovers agents at execution time (`discoverAgents(this.session.cwd)`), and resolves every item through `resolveCallSpawns` / `resolveCallSpawn` (using `getAgent`)
+2. missing agent returns immediate tool response:
    - `Unknown agent "...". Available: ...`
    - no subprocess runs
+3. each scheduled spawn then enters `runSpawn()` (`src/task/spawn-run.ts`), which also calls `discoverAgents(session.cwd)` and validates the agent again in `prepareSpawn()`
 
 ### Description vs execution-time discovery
 
-`TaskTool.create()` builds the tool description from discovery results at initialization time. `#executeSync` rediscovers agents, so the runtime set can differ from what was listed in the earlier tool description if agent files changed mid-session. The async entry path still uses the initialization-time list to decide whether an agent is marked `blocking` before scheduling.
+`TaskTool.create()` caches discovery (`discoverAgentsForCreate`) for the tool's `description`, `parameters`, and `enabledAgentNames`. `TaskTool.execute()` rediscovers agents fresh on every call (inline and background alike, deciding per-item `blocking` from the freshly resolved spawns), and `runSpawn()` (`src/task/spawn-run.ts`) rediscovers again at spawn start, so the runtime set can differ from what was listed in the earlier tool description if agent files changed mid-session.
 
 ### What the model is actually told
 
@@ -144,18 +145,18 @@ Two related facts still hold and still bound how much the descriptions can do:
 - `deep` is the only agent enabled by default (`DEFAULT_ENABLED_BUNDLED_AGENT` in `src/config/settings-domains/agents.ts`, read by `agentEnabledByDefault`) and the default spawn target (`DEFAULT_SPAWN_AGENT`). An operator can turn it off with `agent.agents.deep.enabled: false`, but on a stock install it is where every unqualified spawn lands, so the descriptions are what keep work off it, not the enablement set.
 - The only pressure toward a narrower agent is advisory and rarely fires: `buildSpecializationAdvisory`, reached through `composeSpawnAdvisory` (`src/task/index.ts`), nudges only when one call resolves two or more items to `deep` or `sonic` (`GENERIC_SPAWN_AGENTS`), the spawner still holds spawn capacity, and at least one non-generic agent is enabled. A single spawn gets nothing.
 
-`sonic` owns `src/prompts/agents/sonic.md` and `deep` owns `src/prompts/agents/deep.md`. They are separate bodies, so a change to one no longer silently changes the other; `sonic` used to render the general-purpose body byte for byte and so told a contained worker it had "FULL access to all tools" and nothing about staying contained. `sonic` runs at `Effort.Medium` with a 100-request soft budget (`SOFT_REQUEST_BUDGET` in `src/task/executor.ts`, which `scout` also carries; every other agent gets 200), and `deep` inherits the parent's thinking level. Neither pins a model, so both resolve through `resolveAgentModel` to the session model unless the operator fills in an agent row.
+`sonic` owns `src/prompts/agents/sonic.md` and `deep` owns `src/prompts/agents/deep.md`. They are separate bodies, so a change to one no longer silently changes the other; `sonic` used to render the general-purpose body byte for byte and so told a contained worker it had "FULL access to all tools" and nothing about staying contained. `sonic` runs at `Effort.Medium` with a 100-request soft budget (`SOFT_REQUEST_BUDGET` in `src/task/executor.ts`, which `scout` also carries; every other agent gets 250), and `deep` inherits the parent's thinking level. Neither pins a model, so both resolve through `resolveAgentModel` to the session model unless the operator fills in an agent row.
 
 Any change here is measured against one question: does enabling or disabling this agent move where work lands, or only what the prompt says?
 
 ## Structured-output guardrails and schema precedence
 
-Runtime output schema precedence in `TaskTool.#runSpawn`:
+Runtime output schema precedence in `runSpawn` (`runPreparedSpawn` in `src/task/spawn-run.ts`):
 
 1. agent frontmatter `output`
 2. parent session `outputSchema`
 
-(`effectiveOutputSchema = effectiveAgent.output ?? this.session.outputSchema`, the task call itself never carries a schema; ad-hoc structured workflows go through the eval bridge's `agent(prompt, schema)`.)
+(`outputSchema: spawn.runAgent.output ?? session.outputSchema` — or `spawn.agent.output ?? session.outputSchema` for Antigravity spawns — the task call itself never carries a schema; ad-hoc structured workflows go through the eval bridge's `agent(prompt, schema)`.)
 
 The model-facing prompt (`src/prompts/tools/task.md`) no longer carries the old structured-output mismatch warning. What it does carry per agent is the `READ-ONLY` and `BLOCKING` markers and the description line; there is no separate warning about offloading reasoning, and the `explore` agent it once named no longer exists.
 
@@ -176,11 +177,11 @@ An agent can be discoverable but still unavailable to run because of execution g
 
 ### Per-agent profile settings
 
-`TaskTool.#executeSync` checks `agent.agents.<name>.enabled` after resolving the agent, through `isAgentEnabled` — one predicate, and the same one that decides what goes in the tool description, so the set the model is offered and the set it may spawn cannot diverge. A disabled agent is refused, and the refusal names the setting and lists the enabled agents. The one thing that also passes is a per-turn grant: a `/` command declares the agents its prompt names (`CustomCommand.spawnsAgents`), the session grants them for the turn that prompt starts, and `TaskTool` consults `session.agentGrantedThisTurn`. That is how `/review` spawns `reviewer` on a stock install where every other agent is disabled.
+`TaskTool.execute()` (`resolveCallSpawn` in `src/task/index.ts`) and `runSpawn()` (`prepareSpawn` / `disabledAgentRefusal` in `src/task/spawn-run.ts`) both check `agent.agents.<name>.enabled` after resolving the agent, through `isAgentEnabled` — one predicate, and the same one that decides what goes in the tool description, so the set the model is offered and the set it may spawn cannot diverge. A disabled agent is refused, and the refusal names the setting and lists the enabled agents. The one thing that also passes is a per-turn grant: a `/` command declares the agents its prompt names (`CustomCommand.spawnsAgents`), the session grants them for the turn that prompt starts, and both `TaskTool.execute()` and `runSpawn()` consult `session.agentGrantedThisTurn`. That is how `/review` spawns `reviewer` on a stock install where every other agent is disabled.
 
 ### Parent spawn policy
 
-`TaskTool.#executeSync` checks `session.getSessionSpawns()`:
+`TaskTool.execute()` checks `session.getSessionSpawns()` via `#enabledAgents` and `resolveCallSpawn` (`src/task/index.ts`):
 
 - `"*"` => allow any
 - `""` => deny all
@@ -206,12 +207,12 @@ So deeper levels cannot spawn further tasks even if the agent definition include
 
 ## Plan mode behavior
 
-When parent plan mode is enabled, `TaskTool.#runSpawn` builds an `effectiveAgent` before launching subprocesses:
+When parent plan mode is enabled, `runSpawn` (`prepareSpawn` → `planModeAgent` in `src/task/spawn-run.ts`) builds `runAgent` before launching subprocesses:
 
 - prepends the plan-mode agent system prompt
 - restricts tools to `read`, `search`, `lsp`, and `web_search`, plus `report_finding` when the agent's own tool list declares it (`PLAN_MODE_AGENT_TOOL_ALLOWLIST`)
 - clears child spawns
 
-The same `effectiveAgent` is used for subprocess launch, model/thinking overrides, and output-schema selection.
+The same `runAgent` is used for subprocess launch, model/thinking overrides, and output-schema selection.
 
-*Verified against `504c88b39f` on 2026-09-11.*
+*Verified against `5607d0afd8eb674fca777c60b92f4e62f816fc27` on 2026-12-27.*

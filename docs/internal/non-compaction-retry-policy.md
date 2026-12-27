@@ -1,6 +1,6 @@
 # Non-compaction auto-retry policy
 
-This document describes the standard API-error retry path of `AgentSession`. The session routes a settled stop; `RetryRuntime` holds the retry ladder, `RetryFallback` the model-fallback chains, and `StopRetries` the empty-stop and unexpected-stop retries.
+This document describes the standard API-error retry path of `AgentSession`. The session routes a settled stop; `RetryRuntime` holds the retry ladder and gate, `RetryClassifier` classifies failures and retry eligibility, `RetryRouting` coordinates credential parking, primary-outage pacing, and model-switch routing, `RetryFallback` owns model-fallback chains and primary restoration, `RetryRecoveryLedger` records pending/recovered retry journal entries, and `StopRetries` handles empty-stop and unexpected-stop retries.
 
 It explicitly excludes context-overflow recovery via auto-compaction. Overflow is handled by compaction logic and is documented separately in [`../handbook/src/architecture/compaction.md`](../handbook/src/architecture/compaction.md).
 
@@ -10,7 +10,10 @@ It explicitly excludes context-overflow recovery via auto-compaction. Overflow i
 - [`../src/session/runtime/stop-settlement.ts`](../../packages/coding-agent/src/session/runtime/stop-settlement.ts)
 - [`../src/session/runtime/provider-usage.ts`](../../packages/coding-agent/src/session/runtime/provider-usage.ts)
 - [`../src/session/runtime/retry-runtime.ts`](../../packages/coding-agent/src/session/runtime/retry-runtime.ts)
+- [`../src/session/runtime/retry-classification.ts`](../../packages/coding-agent/src/session/runtime/retry-classification.ts)
+- [`../src/session/runtime/retry-routing.ts`](../../packages/coding-agent/src/session/runtime/retry-routing.ts)
 - [`../src/session/runtime/retry-fallback.ts`](../../packages/coding-agent/src/session/runtime/retry-fallback.ts)
+- [`../src/session/runtime/retry-recovery-ledger.ts`](../../packages/coding-agent/src/session/runtime/retry-recovery-ledger.ts)
 - [`../src/session/runtime/stop-retries.ts`](../../packages/coding-agent/src/session/runtime/stop-retries.ts)
 - [`../src/session/failed-turn.ts`](../../packages/coding-agent/src/session/failed-turn.ts)
 - [`kernel/src/session/retry-policy.ts`](../../kernel/src/session/retry-policy.ts)
@@ -33,20 +36,22 @@ Retry and compaction are checked from the same `agent_end` maintenance path (`St
 3. With an active goal, `TurnContextCheck.check(...)` runs as a **pre-empt** before retry; a scheduled or blocked automatic continuation ends the turn there.
 4. `StopRetries.onUnexpectedStop(...)` handles a reply that stopped short of an action it announced.
 5. `RetryRuntime.recoverFailedTurn(...)` runs the failed-turn ladder:
-   1. `#isRetryableReasonlessAbort(...)` retries empty reason-less provider aborts (no model fallback).
+   1. `RetryClassifier.isRetryableReasonlessAbort(...)` retries empty reason-less provider aborts (no model fallback; consecutive generic abort retries are capped by `GENERIC_ABORT_MAX_RETRIES`, 2, in `retry-routing.ts`).
    2. A deliberate `aborted` stop settles the turn (no retry, no queued continuations).
-   3. `RetryFallback.fireworksFastEligible(...)` degrades a Fireworks Fast variant to its base model: even for hard errors the generic classifier rejects, and even with `retry.enabled === false`.
-   4. `#isRetryableError(...)` drives the standard retry engine.
-   5. Otherwise, `RetryFallback.hardErrorEligible(...)` gives a non-retryable hard error one fallback-chain consult (`hardErrorFallback: true`); if no model switch happens, the error surfaces instead of backoff-retrying the failing model.
-   6. `#continueAfterUnreplayableBatch(...)` continues a turn whose retry was refused only for replay safety (see [Unreplayable tool batches](#unreplayable-tool-batches)).
+   3. Hard route stops: `stopOnModelNotFound` on HTTP 404, or a run-pinned OAuth route failing with 401/403/404/429, settles immediately with failure without switching routes.
+   4. `RetryFallback.fireworksFastEligible(...)` degrades a Fireworks Fast variant to its base model: even for hard errors the generic classifier rejects, and even with `retry.enabled === false`.
+   5. Known-endpoint DNS failures (`RetryClassifier.isKnownEndpointDnsRecoveryCandidate(...)` via `isKnownEndpointDnsFailure` in `retry-classification.ts`) that are not deliberate aborts, refusals, context overflows, usage limits, or replay-unsafe route through `#handleRetryableError(msg, { knownEndpointDns: true })` so the active selector is retried before switching.
+   6. `RetryClassifier.isRetryableError(...)` drives the standard retry engine.
+   7. Otherwise, `RetryFallback.hardErrorEligible(...)` gives a non-retryable hard error one fallback-chain consult (`hardErrorFallback: true`); if no model switch happens, the error surfaces instead of backoff-retrying the failing model.
+   8. `#continueAfterUnreplayableBatch(...)` continues a turn whose retry was refused only for tool-batch replay safety (see [Unreplayable tool batches](#unreplayable-tool-batches)).
 6. A classifier refusal that nothing retried is removed from active context.
 7. If nothing retried, the bottom `TurnContextCheck.check(...)` runs (unless the active-goal pre-empt already did), followed by the settle-time continuations and `session_stop`.
 
-Context-overflow errors are hard-excluded from retry classification (`AIError.isContextOverflow(...)` short-circuits `RetryRuntime.#isRetryableError`), so overflow always falls through to compaction recovery. Overload/rate/server/network-style failures use this retry policy.
+Context-overflow errors are hard-excluded from retry classification (`AIError.isContextOverflow(...)` short-circuits `RetryClassifier.isRetryableError`), so overflow always falls through to compaction recovery. Overload/rate/server/network-style failures use this retry policy.
 
 ## Retry classification
 
-Classification is **typed**, not ad-hoc regex at the call site: `RetryRuntime.#classify(...)` calls `AIError.classifyMessage(...)` (`packages/ai/src/error/flags.ts`), which folds the message's existing `errorId`, HTTP status, and text patterns into a bit-flag error id (re-classified against the *active session model's* API when a test shim or adapter reported a different one) and logs the rules that fired at debug level. `#isRetryableError(...)` then requires all of:
+Classification is **typed**, not ad-hoc regex at the call site: `RetryClassifier.classify(...)` (`session/runtime/retry-classification.ts`) calls `AIError.classifyMessage(...)` (`packages/ai/src/error/flags.ts`), which folds the message's existing `errorId`, HTTP status, and text patterns into a bit-flag error id (re-classified against the *active session model's* API when a test shim or adapter reported a different one, upgrading bare 5xx without error text and unclassified structured 502 to `Transient`) and logs the rules that fired at debug level. `RetryClassifier.isRetryableError(...)` then requires all of:
 
 - assistant `stopReason === "error"`
 - message is **not** context overflow (`AIError.isContextOverflow` checks the `ContextOverflow` flag, token usage vs the context window, and overflow text patterns)
@@ -59,11 +64,11 @@ Classification is **typed**, not ad-hoc regex at the call site: `RetryRuntime.#c
 - retryable kinds: every family whose turn-stage recovery is `retry`: `Transient` (`transport`), `UsageLimit` and `ModelNotInPlan` (`quota`), `ProviderFinishError` and `StaleResponsesItem` (`stream`), `ThinkingLoop` (`thinking-loop`), and `MalformedFunctionCall` (`tool-call`). The `timeout` family recovers by switching models, so a `Timeout` failure retries only when a retryable flag such as `Transient` is also set.
 - vetoing kinds refuse a retry for the whole failure however the rest classified: `ContentBlocked` (`content`), `TransportRefused` (`refusal`), and `Abort` / `UserInterrupt` / `SilentAbort` (`interrupt`)
 - `MalformedFunctionCall` is replay-safe: it retries even when `replayUnsafe` is set
-- `replayUnsafe` kills retry for everything else. It is set by `hasReplayUnsafeToolOutput(message, context)` (`session/failed-turn.ts`). A tool call in a failed turn is not evidence that the tool ran: an `error` stop returns before `executeToolCalls` and pairs every retained call with a never-ran placeholder result. Two shapes are unsafe: a Cursor exec-channel block carrying `kCursorExecResolved`, which dispatched inside the provider stream, and a call answered in context by a result that is not a never-ran placeholder.
+- `replayUnsafe` kills retry for everything else. Standard retry checks `hasReplayUnsafeOutput(message, context)` (`session/failed-turn.ts`), which treats **non-whitespace streamed visible text** as well as replay-unsafe tool outputs (`hasReplayUnsafeToolOutput`) as unsafe to replay (thinking-only and whitespace-only partials remain replay-safe). A tool call in a failed turn is not evidence that the tool ran: an `error` stop returns before `executeToolCalls` and pairs every retained call with a never-ran placeholder result. Two tool shapes are unsafe: a Cursor exec-channel block carrying `kCursorExecResolved`, which dispatched inside the provider stream, and a call answered in context by a result that is not a never-ran placeholder.
 
 The `Transient` rules are the `transport` family in `packages/ai/src/error/domains/network.ts`: overload/rate-limit/429/5xx wording, named HTTP/2 codes, stream corruption, network/socket/timeout failures, and unexpected socket closes. `StaleResponsesItem` (`domains/turn.ts`, OpenAI Responses and Codex Responses APIs only) matches `Item with id '…' not found` / invalid/expired `previous_response`. A deterministic llama.cpp/Ollama tool-call JSON parse failure (`LLAMA_CPP_TOOL_CALL_PARSE_PATTERN` in `flags.ts`) strips `Transient` so it surfaces instead of looping.
 
-Beyond `#isRetryableError(...)`, a narrower trigger feeds the same retry engine: `#isRetryableReasonlessAbort(...)` routes a **content-less** stop that classifies as `Abort` with `stopReason: "aborted"`, or carries the generic abort sentinel (`"Request was aborted"`) with `stopReason` `"aborted"` or `"error"`, into `#handleRetryableError(message, { allowModelFallback: false })`. It never fires while a user abort, dispose, or streaming-edit-guard abort is in progress; those are deliberate and settle the turn.
+Beyond `RetryClassifier.isRetryableError(...)`, a narrower trigger feeds the same retry engine: `RetryClassifier.isRetryableReasonlessAbort(...)` routes a **content-less** stop that classifies as `Abort` with `stopReason: "aborted"`, or carries the generic abort sentinel (`"Request was aborted"`) with `stopReason` `"aborted"` or `"error"`, into `#handleRetryableError(message, { allowModelFallback: false })`. It never fires while a user abort, dispose, or streaming-edit-guard abort is in progress; those are deliberate and settle the turn. Similarly, `RetryClassifier.canRestartSocketResetDraft(...)` allows a non-agent turn that hit an unexpected socket close / `ECONNRESET` with only plain text/thinking (no tool calls) to retract its interrupted draft via `RetryRecoveryLedger` and restart without model fallback.
 
 ## Unreplayable tool batches
 
@@ -80,11 +85,12 @@ Beyond `#isRetryableError(...)`, a narrower trigger feeds the same retry engine:
 `RetryRuntime` state:
 
 - `#attempt: number` (`0` means idle)
+- `#genericAbortStreak: number` (consecutive generic-abort retries, capped by `GENERIC_ABORT_MAX_RETRIES`)
 - `#gate: Promise<void> | undefined` (the retry gate: tracks the in-progress retry lifecycle and backs `isRetrying`)
 - `#release: (() => void) | undefined` (resolves `#gate`)
 - `#abortController: AbortController | undefined` (cancels the backoff sleep)
 - `#batchContinues: number` (the unreplayable-batch continuation allowance spent this prompt)
-- `#pendingRecoveredErrors` (the failed turns a successful retry marks recovered in `auto_retry_end.recoveredErrors`)
+- `#recoveryLedger: RetryRecoveryLedger` (holds `#pending`, the failed turns a successful retry marks recovered in `auto_retry_end.recoveredErrors`)
 
 Flow (`#handleRetryableError`, which wraps `#attemptRetry`):
 
@@ -94,8 +100,8 @@ Flow (`#handleRetryableError`, which wraps `#attemptRetry`):
 4. Create the retry gate once (`#ensureGate()`, first attempt in a chain).
 5. Exceeding `maxRetries` does **not** fail immediately: the fallback chain below gets one last consult (credential rotation can spend the whole budget without the fallback branch ever running). Only if no model switch happens does it persist the error message, emit the final failure event, and stop. A successful last-resort switch resets the counter to `1`: the fallback model gets a fresh retry budget.
 6. Compute capped jittered local delay via `calculateRetryBackoffDelayMs` (`kernel/src/session/retry-policy.ts`): `min(baseDelayMs * 2^(attempt-1), RETRY_BACKOFF_MAX_DELAY_MS)`, with `RETRY_BACKOFF_MAX_DELAY_MS` = 8000 ms, reduced by up to `RETRY_BACKOFF_JITTER_RATIO` (25%). Stale OpenAI Responses replay errors skip the backoff entirely (delay `0`) after resetting the cached provider session.
-7. For a usage-limit error with retry budget left, `#parkUsageLimit` calls `parkUsageLimitedCredential(...)` (`provider-usage.ts`), which takes the retry hint from the message or, absent one, the rate-limit backoff for the parsed reason, and calls auth storage (`markUsageLimitReached(...)`); if credential switching succeeds, including spending a banked Codex reset via the opt-in auto-redeem, force delay to `0`. Otherwise the park wait is whichever comes first, the provider's retry-after/backoff hint or the earliest moment a temporarily blocked sibling credential frees up (`retryAtMs` + `SIBLING_UNBLOCK_BUFFER_MS`, 1s), and the delay becomes the longer of that wait and the backoff.
-8. If no credential switch occurred and `retry.modelFallback` is enabled, record a cooldown via `RetryFallback.noteCooldown` — globally on `ModelRegistry` for `UsageLimit` errors, and session-locally on `RetryFallback` for non-`UsageLimit` fallback errors so sibling sessions sharing the registry are unaffected — and try configured retry model fallback chains (`RetryFallback.tryChain`), forcing delay to `0` on model switch. Classifier refusals skip the cooldown, pin the fallback, and never use the exhausted-budget last resort; with no fallback applied, the chain ends without an `auto_retry_start`. `fireworksFastFallback` / `hardErrorFallback` entries that fail to switch also bail out here rather than backoff-retrying a model the generic classifier would not retry.
+7. For a usage-limit error with retry budget left, `RetryRouting.parkUsageLimit(...)` (`retry-routing.ts`) calls `parkUsageLimitedCredential(...)` (`provider-usage.ts`), which takes the retry hint from the message or, absent one, the rate-limit backoff for the parsed reason, and calls auth storage (`markUsageLimitReached(...)`); if credential switching succeeds, including spending a banked Codex reset via the opt-in auto-redeem, force delay to `0`. Otherwise the park wait is whichever comes first, the provider's retry-after/backoff hint or the earliest moment a temporarily blocked sibling credential frees up (`retryAtMs` + `SIBLING_UNBLOCK_BUFFER_MS`, 1s), and the delay becomes the longer of that wait and the backoff.
+8. If no credential switch occurred, `RetryRouting.switchModel(...)` handles outage pacing and fallback routing. When fallback chains are enabled, short primary transient/DNS outages are first held on the primary model within `PRIMARY_OUTAGE_WINDOW_MS` (60 s) unless a primary recovery probe is already in flight (`RetryFallback.probingPrimary`). Otherwise `RetryRouting.switchModel(...)` records a cooldown via `RetryFallback.noteCooldown` — globally on `ModelRegistry` for `UsageLimit` errors, and session-locally on `RetryFallback` for non-`UsageLimit` fallback errors so sibling sessions sharing the registry are unaffected — and tries configured retry model fallback chains (`RetryFallback.tryChain`, skipping candidates that preserve the active route and effort), forcing delay to `0` on model switch. On the initial switch off the primary (`!#activeFallback`), `RetryFallback.#applyCandidate` sets a minimum session-local cooldown of `PRIMARY_PROBE_DELAY_MS` (5 min) on the replaced primary (`Math.max(Date.now() + PRIMARY_PROBE_DELAY_MS, existing)`), skipped for `usageLimited` and `pinFallback` switches; once the primary's cooldown expires between retry sequences (under `retry.fallbackRevertPolicy === "cooldown-expiry"`), `RetryFallback.maybeRestorePrimary` restores the primary at a turn boundary as a probe. Classifier refusals skip the cooldown, pin the fallback, and never use the exhausted-budget last resort; with no fallback applied, the chain ends without an `auto_retry_start`. `fireworksFastFallback` / `hardErrorFallback` entries that fail to switch also bail out here rather than backoff-retrying a model the generic classifier would not retry.
    If a Codex WebSocket closes with code `1000`, `1006`, or `1012` before the turn finishes, try the same model once before model fallback. Retry only when replay is safe and the delay fits the retry policy. Do not record a model cooldown for that retry. If the delay cap prevents that retry, or if a later attempt fails, use the ordinary fallback path.
 9. A `ModelNotInPlan` failure that neither a sibling credential nor a fallback model absorbed persists the error message, emits final failure, and does not sleep: no wait changes what the plan serves. If the final delay exceeds `maxDelayMs` and no credential/model switch happened, the same failure path runs.
 10. Record the pending recovered-retry error (surfaced later in `auto_retry_end.recoveredErrors`) and emit `auto_retry_start` (includes the classified `errorId`).
@@ -272,4 +278,4 @@ A new retry chain can still start later on a future retryable error after counte
 - `RpcSessionState` currently exposes `autoCompactionEnabled` but not an `autoRetryEnabled` field; RPC callers must track their own toggle state or query settings through other APIs.
 - Model fallback changes append temporary `model_change` entries and may later restore the primary model when its global or session-local cooldown expires, depending on `retry.fallbackRevertPolicy`. Restoration runs only between retry sequences (`maybeRestoreFallbackPrimary` returns while `#attempt > 0`).
 
-*Verified against `8e0ac19579dfa9684b7596e9a104c957814b3f75` on 2026-10-27.*
+*Verified against `e2e6559fff58e4a7d05ac4e7cb7f92b42cdb8f50` on 2026-12-27.*

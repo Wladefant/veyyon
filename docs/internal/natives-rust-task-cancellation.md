@@ -24,7 +24,7 @@ This document describes how `natives/bridge/addon` schedules native work and how
 
 1. `task::blocking(tag, cancel_token, work)`
    - Wraps `napi::AsyncTask` / `Task`.
-   - `compute()` runs on libuv worker threads.
+   - `compute()` runs on libuv worker threads inside a `catch_unwind` FFI panic boundary (including panic-payload disposal) so Rust panics reject the JS promise as ``native task `<tag>` panicked: <message>`` instead of aborting across napi's `extern "C"` frame.
    - Returns a JS `Promise<T>` for exported functions.
    - Records a profiling sample through `profile_region(tag)`.
 
@@ -35,7 +35,7 @@ This document describes how `natives/bridge/addon` schedules native work and how
    - Records a profiling sample through `profile_region(tag)`.
 
 3. `CancelToken` / `AbortToken` / `AbortReason`
-   - `CancelToken::new(timeout_ms, signal)` combines an optional deadline and optional JS `AbortSignal` converted from `Unknown`.
+   - `CancelToken::new(timeout_ms, signal)` combines an optional deadline and optional JS `AbortSignal` converted from `Unknown`. It reads `signal.aborted` up front so an already-aborted `AbortSignal` aborts the token immediately instead of missing the `abort` event.
    - `CancelToken::heartbeat()` is cooperative cancellation for blocking loops.
    - `CancelToken::wait()` asynchronously waits for signal or timeout.
    - `CancelToken::emplace_abort_token()` lazily installs the shared abort flag (when the token has none) and returns an `AbortToken`; `CancelToken::new` uses it to bridge a JS `AbortSignal` to `AbortReason::Signal`.
@@ -216,4 +216,4 @@ Choose one model per API and document it explicitly.
 7. Validate no executor misuse:
    - no long sync work directly inside async futures without `spawn_blocking`/blocking task wrapper.
 
-*Verified against `d3e3db30` on 2026-07-23.*
+*Verified against `cac486715fd26cf7b598a20619571d4cb93adc55` on 2026-12-27.*

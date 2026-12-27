@@ -192,7 +192,7 @@ run `veyyon grievances push` for a one-time upload without changing that toggle.
 
 Users install with `curl -fsSL https://get.veyyon.dev | sh` (or the PowerShell
 installer on Windows). The scripts resolve the platform, read
-`github.com/santhreal/veyyon`'s **`releases/latest`**, download the matching asset,
+`github.com/Wladefant/veyyon`'s **`releases/latest`**, download the matching asset,
 and verify it before running it.
 
 ### Asset names
@@ -237,7 +237,7 @@ are required by the production deployment inside that same tagged run.
 | Name | Kind | Gates |
 | --- | --- | --- |
 | `CLOUDFLARE_API_TOKEN` | secret | Required by `site.yml`, `release_site` and `release_site_finalize` to deploy both `veyyon.dev` and `get.veyyon.dev` (Pages:Edit token; same value as `CF_PAGES_API_TOKEN` in `/credentials/.env`) |
-| `CLOUDFLARE_ACCOUNT_ID` | secret | Required by `release_site` and `release_site_finalize` to select the Cloudflare account |
+| `CLOUDFLARE_ACCOUNT_ID` | secret | Required by `site.yml`, `release_site`, and `release_site_finalize` to select the Cloudflare account |
 | `SITE_AUTODEPLOY` | repo var | Must not be `off` for a release; `off` deliberately fails both release site jobs |
 
 ## Rollback and hotfix
@@ -266,4 +266,4 @@ merge lands:
 4. `bun run site:deploy`.
 5. If `install.sh` or `install.ps1` changed, also run `bun run site:deploy:get`.
 
-*Verified against `9c904aa2db` on 2026-09-05.*
+*Verified against `e8092012db0ecd7c805b487c3069fdc39b583356` on 2026-12-27.*

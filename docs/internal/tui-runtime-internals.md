@@ -98,9 +98,9 @@ source.
 1. Enables raw mode and bracketed paste.
 2. Enables window focus reporting (DECSET 1004) and resets the focus state to `unknown`.
 3. Attaches resize handler and refreshes dimensions.
-4. Enables Windows VT input mode when running on win32.
+4. Enables Windows `ENABLE_VIRTUAL_TERMINAL_INPUT` (`#enableWindowsVTInput` via `kernel32.dll` `SetConsoleMode`) when running on win32 so the console delivers VT escape sequences instead of raw console events.
 5. Creates a `StdinBuffer` (50ms flush timeout) to split partial escape chunks into complete sequences.
-6. Queries Kitty keyboard protocol support (`CSI ? u` plus a DA1 sentinel), then enables protocol flags if supported; otherwise enables the modifyOtherKeys fallback after 150ms. A `start()` over a running terminal replaces the pending fallback timer.
+6. Queries Kitty keyboard protocol support (`CSI ? u` plus a DA1 sentinel), then enables protocol flags (`CSI > 1 u`, or `CSI > 7 u` when reported flags >= 3) if supported. When Kitty negotiation does not succeed (DA1 arrives first or the 150ms fallback timer expires), `#enableModifyOtherKeysFallback()` selects the fallback: when both ConPTY (`#conpty`) and a native Windows console (`#nativeWindowsConsole`) are active, it enables win32-input-mode (`CSI ? 9001 h`) and routes decoded key records through `Win32InputModeDecoder` into a paste-aware `StdinBuffer`; otherwise it enables xterm `modifyOtherKeys` (`CSI > 4 ; 2 m`) when `shouldEnableModifyOtherKeysFallback()` allows it for the current terminal. A late Kitty reply disables whichever fallback engaged so modes never stack, and a `start()` over a running terminal replaces the pending fallback timer. On exit, terminals that answered DA1 drain behind a DA1 fence instead of waiting the fixed 50ms quiet window, and late DA1 replies across stdin reads are swallowed.
 7. Queries OSC 11 background color and subscribes to Mode 2031 appearance notifications for dark/light theme detection.
 8. Queries OSC 99 notification capabilities.
 9. Probes the DEC private modes in `STARTUP_PRIVATE_MODE_PROBES` via DECRQM: 2026 (synchronized output), 2048 (in-band resize), 2031, 5522 (enhanced paste), and the xterm scroll-to-bottom modes 1010/1011. (Earlier builds also polled OSC 11 every 30s for terminals without Mode 2031, but each poll wiped the user's active text selection on several terminals, issue #3297, so mid-session theme tracking now relies on Mode 2031 push notifications only, with a scoped fallback on native Windows Terminal after DECRQM confirms 2031 unsupported.)
@@ -109,7 +109,7 @@ source.
 
 - Buffers fragmented escape sequences (CSI/OSC/DCS/APC/SS3).
 - Emits `data` only when a sequence is complete or timeout-flushed. An unambiguous partial (the head of an SGR mouse report) is held past the timeout for at most `PARTIAL_HOLD_MAX_MS` (150ms), and an expired held partial is delivered on its own when a fresh escape starts.
-- Detects bracketed paste and emits a `paste` event with raw pasted text.
+- Detects bracketed paste and emits a `paste` event with raw pasted text, while dispatching interleaved terminal reports during bracketed paste and enforcing paste/report size limits in UTF-8 bytes.
 
 This prevents partial escape chunks from being misinterpreted as normal keypresses.
 
@@ -281,4 +281,4 @@ Throttled/debounced paths:
 
 The runtime therefore mixes event-driven state transitions with bounded render cadence to keep interactivity responsive without repaint storms.
 
-*Verified against `980793ac4160be113a4855f3b052a629d16f4b62` on 2026-10-27.*
+*Verified against `e2e6559fff58e4a7d05ac4e7cb7f92b42cdb8f50` on 2026-12-27.*

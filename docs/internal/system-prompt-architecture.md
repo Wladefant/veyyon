@@ -3,18 +3,16 @@
 `buildSystemPrompt` returns an ordered list of strings, not one document:
 
 ```ts
-// packages/coding-agent/src/system-prompt.ts:1192
+// packages/coding-agent/src/system-prompt.ts:791-798
 return {
-	systemPrompt: reorderSections && !hasCustomPrompt
-		? applyPromptSectionOrderToParts(systemPrompt, sectionOrder)
-		: systemPrompt,
+	systemPrompt: assemblePromptBlocks(options, data, overrides, hasCustomPrompt),
 	// …
 };
 ```
 
 Each entry is a **block**. Block 0 is the assembled static template. Every entry after it is
 one runtime section. The split is a provider caching contract, and the comment that says so
-sits on the loop that builds the array (`system-prompt.ts:1176-1181`):
+sits on the loop that builds the array (`system-prompt.ts:1347-1352`):
 
 > Each runtime section is emitted as its own array entry, carrying the banner the registry
 > owns. Separate entries are a CACHING contract, not a structural tier: `rendered` is the
@@ -94,7 +92,7 @@ export type RuntimeSectionInput =
 a map keyed by the computed ids the registry derives:
 
 ```ts
-// system-prompt.ts:1162
+// system-prompt.ts:1333
 const computedText: Record<ComputedRuntimeSectionId, string | undefined> = {
 	project: projectPrompt,
 };
@@ -110,7 +108,7 @@ it, or passes nothing and the section does not appear. The registry declares the
 and the builder reads it *through* the registry rather than through a hand-written map:
 
 ```ts
-// system-prompt.ts:1173
+// system-prompt.ts:1344
 const runtimeText = (section: RuntimeSectionEntry): string | undefined =>
 	isOptionBackedSection(section) ? options[section.input.key] : computedText[section.id];
 ```
@@ -129,7 +127,7 @@ turns "is this a real option field" back into a question nothing answers.
 Four rules decide where text ends up, and they compose in this order.
 
 **1. Registry position is section order.** `RUNTIME_SECTIONS` is walked in array order
-(`system-prompt.ts:1183`), so a row's position in the array is its position in the prompt.
+(`system-prompt.ts:1354`), so a row's position in the array is its position in the prompt.
 There is no separate order list to keep in step.
 
 **2. A section cannot reach the model unregistered.** The loop only emits rows from
@@ -139,7 +137,7 @@ section.
 
 **3. Volatile last *inside* a section.** Section granularity is not the whole story: a section
 whose own tail changes often should put that tail at the end. `project-prompt.md` records the
-one case where this was got wrong, at lines 55-64:
+one case where this was got wrong, at lines 53-62:
 
 > Volatile-last, and it must stay that way. `<workstation>` carries `Model:` and `Terminal:`,
 > which change whenever the session switches model or runs under a different terminal. This
@@ -150,12 +148,12 @@ one case where this was got wrong, at lines 55-64:
 The measured cost recorded there is 3-5s of re-prefill on the Kimi path, with a tail past 25s.
 
 **4. `promptSectionOrder` permutes, but never across the block-0 boundary.** A harness model
-profile may carry `promptSectionOrder` (`src/harness/model-profile.ts:26`), and
+profile may carry `promptSectionOrder` (`src/registry/model-profile.ts:25`), and
 `applyPromptSectionOrderToParts` applies it to template and runtime sections from one list. It
 refuses one thing: a runtime section can never move ahead of block 0.
 
 ```ts
-// system-prompt-builder/prompt-sections.ts:206
+// system-prompt-builder/prompt-sections.ts:213
 const lastTemplateAt = order.findLastIndex(name => templateNames.has(name));
 const crossing = order.filter((name, index) => runtimeNames.has(name) && index < lastTemplateAt);
 ```
@@ -183,16 +181,16 @@ maps it a different way. Verified per provider:
 | `openai-codex-responses.ts` | block 0 becomes `instructions`; blocks 1..n become developer messages |
 | `google-shared.ts`, `google-gemini-cli.ts` | one `systemInstruction.parts[]` entry per block |
 | `ollama.ts` | one `developer` message per block |
-| `cursor.ts`, `gitlab-duo-workflow.ts` | all blocks joined into one string |
+| `cursor.ts`, `devin.ts`, `gitlab-duo-workflow/goal.ts` | all blocks joined into one string |
 
 So "separate blocks" does not mean "separate messages" everywhere. It means separate
 serialized parts, and on the two paths that place cache markers (Anthropic and Bedrock) it
 means separately markable parts. What every path shares is that block 0 is a prefix: it is
 serialized first, and nothing later can perturb its bytes.
 
-`normalizeSystemPrompts` (`packages/ai/src/utils.ts:10`) is the shared front door. It coerces
-to well-formed UTF-16 and drops blank entries, so an option-backed section that resolved to an
-empty string costs nothing on the wire.
+`normalizeSystemPrompts` (`packages/ai/src/utils.ts:11`) is the shared front door. It coerces
+to well-formed UTF-16, redacts sensitive credentials, and drops blank entries, so an
+option-backed section that resolved to an empty string costs nothing on the wire.
 
 For which markers land on which block, read [Prompt caching](prompt-caching.md).
 
@@ -249,7 +247,7 @@ veyyon prompt --cwd ./other-project
 ```
 
 The bare dump separates blocks with `# ---- system prompt block N ----`
-(`cli/prompt-cli.ts:253`) rather than concatenating them, because the boundary is the caching
+(`cli/prompt-cli.ts:382`) rather than concatenating them, because the boundary is the caching
 contract and hiding it would misrepresent what is sent.
 
 `--sections` reports a `block` column, which is exactly the array index this page is about:
@@ -264,7 +262,7 @@ A `template` row is always block 0. A `runtime` row is never block 0. If you eve
 otherwise, the boundary has been broken.
 
 Exit codes carry one fact: a **required** section that did not render exits 1
-(`cli/prompt-cli.ts:135`), and everything else exits 0, so `--sections` works as a script
+(`cli/prompt-cli.ts:184-195`), and everything else exits 0, so `--sections` works as a script
 check. `--json` reports the same in a `missing` array that is present even when empty.
 
 The handbook's [Execution-order prompts](../handbook/src/models/prompts.md#seeing-every-prompt)
@@ -278,12 +276,12 @@ benchmark instruments: they have no config key, no CLI flag, and no
 `BuildSystemPromptOptions` field, because a config-reachable prompt override could silently
 contaminate a production run and a contaminated eval reports a number that looks valid. Both
 fail closed when absent and `logger.warn` loudly when active
-(`system-prompt.ts:620-683`). A malformed payload throws rather than reverting to the
+(`system-prompt.ts:700-743`). A malformed payload throws rather than reverting to the
 production prompt.
 
 Neither combines with `--system-prompt`: a custom prompt has no banner sections to override,
 so asking for both is an error rather than a silent choice between them
-(`system-prompt.ts:1105-1115`). Statement overrides also refuse to combine with a whole-section
+(`system-prompt.ts:1226-1278`). Statement overrides also refuse to combine with a whole-section
 replacement for the same section, because the replacement would discard the statement arm.
 
 ## Known limitations
@@ -313,6 +311,6 @@ replacement for the same section, because the replacement would discard the stat
 | `veyyon prompt` | `src/cli/prompt-cli.ts`, `src/commands/prompt.ts` |
 | The project footer template | `src/prompts/session/project-prompt.md` |
 | The zero-prose outer scaffold | `src/prompts/session/system-prompt.md` |
-| Per-model section order | `src/harness/model-profile.ts` |
+| Per-model section order | `src/registry/model-profile.ts` |
 
-*Verified against `7256dd34` on 2026-08-12.*
+*Verified against `cac486715fd26cf7b598a20619571d4cb93adc55` on 2026-12-27.*

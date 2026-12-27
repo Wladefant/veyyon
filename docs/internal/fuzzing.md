@@ -442,4 +442,4 @@ one that ships.
 The suite is not part of `bun run check` and does not gate a commit. It is a campaign you run
 deliberately, usually for hours, usually on a machine with cores to spare.
 
-*Verified against `eeffc5978d` on 2026-09-04.*
+*Verified against `e8092012db0ecd7c805b487c3069fdc39b583356` on 2026-12-27.*

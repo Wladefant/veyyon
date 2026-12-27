@@ -114,7 +114,7 @@ one. If no boundary is available at all, the suite does not run. Read
 
 | Mode | Contents |
 | --- | --- |
-| `workspace` | Fast packages (hashline, wire, utils, catalog, ai, agent, argot, stats, tool-render, mode-swarm, mnemopi, simulations). Packages only: the script gates are their own bucket. |
+| `workspace` | Fast packages (hashline, wire, settings, model, kernel, hosts/gui, utils, catalog, ai, agent, argot, stats, tool-render, mode-swarm, mnemopi, simulations, web). Packages only: the script gates are their own bucket. |
 | `native` | natives/bridge/bindings, hosts/terminal/engine, evals, collab-web |
 | `coding-agent-singleton` | Settings / global-state suites (one process; do not chunk) |
 | `coding-agent-ui` | TUI/interactive suites (chunk size 5; ghostty GC ceiling) |
@@ -1276,4 +1276,4 @@ Wiring you can't exercise in-process (worker spawn, install flow) is covered by 
 runtime smoke probe (`veyyon --smoke-test`) and the install-test scripts, not by a
 source grep.
 
-*Verified against `262ce91243` on 2026-10-04.*
+*Verified against `e8092012db0ecd7c805b487c3069fdc39b583356` on 2026-12-27.*

@@ -163,7 +163,7 @@ Practical effect:
 
 - UI/tool return shows bounded output,
 - full sanitized output is preserved in artifact file and referenced as `artifact://<id>` when file-backed artifact mirroring succeeded,
-- the artifact file has no size cap by default (`ARTIFACT_DEFAULT_MAX_BYTES = 0`); a sink built with `artifactMaxBytes > 0` keeps a head window (`artifactHeadBytes`, 3 MiB by default) and a rolling tail on disk, separated by one `[ARTIFACT TRUNCATED: …]` line.
+- the artifact file defaults to a 16 MiB cap (`ARTIFACT_DEFAULT_MAX_BYTES = 16 * 1024 * 1024`, configured by `tools.artifactMaxBytes`, where `0` means unlimited); when capped (`artifactMaxBytes > 0`), the sink keeps a head window (`ARTIFACT_DEFAULT_HEAD_BYTES`, 3 MiB by default) and a rolling tail on disk, separated by one `[ARTIFACT TRUNCATED: …]` line.
 
 If file sink creation fails (I/O error, missing path, etc.), sink falls back to in-memory truncation only; full output is not persisted.
 
@@ -175,26 +175,28 @@ If file sink creation fails (I/O error, missing path, etc.), sink falls back to 
 
 ### `artifact://<id>`
 
-Handled by `ArtifactProtocolHandler` (`resolveArtifactFile`) over registered active session artifact directories:
+Handled by `ArtifactProtocolHandler` (`resolveArtifactFile`) over session artifact directories:
 
 - requires a numeric ID,
-- scans the calling session's artifacts directory first and returns a hit there without looking further,
-- otherwise searches each registered artifacts directory for filename prefix `<id>.`,
+- supports optional `?session=<executionSessionId>` (to target one explicit execution session's store) and `?view=metadata` (returns JSON availability and size metadata without reading artifact bytes),
+- when `?session=` is omitted and the caller supplies a pinned artifacts directory (`getArtifactsDir()`), scans only that calling session's own directory rather than falling back to other sessions; only a legacy caller without owner context scans all registered artifact directories for filename prefix `<id>.`,
 - returns raw text (`text/plain`) from the matched file; a path-only caller (search, bash URL expansion) receives the path and size without the bytes,
-- rejects full resolution of a file over 8 MiB (`MAX_INLINE_ARTIFACT_BYTES`) with an error that names line selectors (`artifact://<id>:1-3000`) and the file path.
+- rejects full resolution of a file over 8 MiB (`MAX_INLINE_ARTIFACT_BYTES`) with an error that names line selectors (`artifact://<id>:1-3000`, `artifact://<id>:raw:1-3000`) and the file path.
 
 Failure behavior:
 
 - if no artifact directories are registered: throws `No session - artifacts unavailable`,
+- if an explicit `?session=<id>` is not active or maps to multiple stores: throws `The source execution session is unavailable; resume its owner to read this artifact` or `The source execution session maps to multiple artifact stores`,
 - if registered directories exist but none are present on disk: throws `No artifacts directory found`,
 - if ID is not numeric: throws `artifact:// ID must be numeric, got: <id>`,
-- if the ID resolves in more than one registered directory: throws `Artifact <id> is ambiguous: …` with the candidate paths,
-- if the ID is not found: throws `Artifact <id> not found. Available: …` with the existing IDs, newest first.
+- if more than one file matches the selected owner set: throws `Artifact <id> is ambiguous: <N> files match the selected owner set. ...` directing the caller to `artifact://<id>?session=<execution-session-id>` without exposing candidate filesystem paths,
+- if the ID is not found: throws `Artifact <id> not found in the selected owner. Available: …` with the existing IDs, newest first.
 
 ### `agent://<id>`
 
 Handled by `AgentProtocolHandler` over `<artifactsDir>/<id>.md` in every registered active session artifact directory:
 
+- requires a single portable filename component (rejects path separators, `.`/`..`, Windows reserved device names including superscript digits, forbidden characters, or length over 240 with `Invalid agent output ID: expected one portable filename component`),
 - plain form returns markdown text,
 - `/path` or `?q=` forms perform JSON extraction and return `application/json`,
 - path and query extraction cannot be combined,
@@ -269,7 +271,8 @@ For an otherwise eligible branch with no retained local references, the existing
 | No registered artifact dirs (`agent://`)                    | Throws `No session - agent outputs unavailable`                      |
 | Registered artifact dirs missing on disk                    | Throws explicit `No artifacts directory found`                       |
 | Artifact ID not found                                       | Throws with available IDs listing, newest first                      |
-| Artifact ID or agent output ID in several registered dirs   | Throws an ambiguity error listing the candidate paths                |
+| Artifact ID matches several files in selected owner set     | Throws an ambiguity error naming `?session=<execution-session-id>` without listing candidate paths |
+| Agent output ID in several registered dirs                  | Throws `Ambiguous agent output: <id>` listing the candidate paths    |
 | Artifact over 8 MiB resolved in full                        | Throws; names line selectors and the file path                       |
 | OutputSink artifact writer init fails                       | Continues with bounded in-memory output only                         |
 | Non-persistent `saveArtifact`                               | Stores text in `SessionManager` memory map; not file-backed URL data |
@@ -296,4 +299,4 @@ The two systems intersect only indirectly: both reduce session JSONL bloat, but 
 - [`src/task/output-manager.ts`](../../packages/coding-agent/src/task/output-manager.ts): session-scoped agent output ID allocation for `agent://`.
 - [`src/task/executor.ts`](../../packages/coding-agent/src/task/executor.ts): agent output artifact writes (`<id>.md`) and session JSONL sidecars.
 
-*Verified against `3cf2367afbafa65b899cd5d34272e85ea6e27865` on 2026-10-29.*
+*Verified against `e8092012db0ecd7c805b487c3069fdc39b583356` on 2026-12-27.*

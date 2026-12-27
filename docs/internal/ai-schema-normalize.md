@@ -149,29 +149,36 @@ so callers MUST emit `strict: true` only when enforcement actually succeeded.
 `resolveProviderModels` in `packages/catalog/src/model-manager.ts` and
 `readModelCache`/`writeModelCache` in `packages/catalog/src/model-cache.ts`
 cooperate via a `static_fingerprint` column on the `model_cache` SQLite
-table (current cache schema version 8; a migration adds the column with
-default `''` to older tables).
+table (current cache schema version 15; `migrateCacheSchema` adds
+`static_fingerprint` and `content_fingerprint` with default `''` to older
+tables and drops rows whose `version <> CACHE_SCHEMA_VERSION`).
 
-- `fingerprintStatic(staticModels, dynamicModelsAuthoritative?)` hashes the
-  static catalog slice (`Bun.hash(JSON.stringify(models))` in base36,
-  prefixed by a merge-logic version tag, currently `merge-v3`, and an
-  `authoritative:` marker when dynamic models are authoritative) and
-  memoizes the result by tagging the array with a symbol property. Multiple
-  cold-start arms calling `resolveProviderModels` with the same
-  `staticModels` array pay the JSON+hash cost once.
+- `fingerprintStatic(staticModels)` hashes the static catalog slice
+  (`"empty"` for an empty list, otherwise `Bun.hash(JSON.stringify(models))`
+  in base36) and memoizes the result by tagging the array with a symbol
+  property. `resolveProviderModels` prepends a merge-policy prefix
+  `${MODEL_CACHE_FINGERPRINT_VERSION}:${policy}:${overlay}:` (currently
+  `merge-v5`, policy `authoritative` or `merged`, and models.dev overlay
+  `enrich` or `add`). Multiple cold-start arms calling
+  `resolveProviderModels` with the same `staticModels` array pay the
+  JSON+hash cost once.
 - On cache read, if the network fetch is being skipped, the cached row is
-  fresh + authoritative, and the cached `static_fingerprint` matches the
-  current one, `resolveProviderModels` returns the cached models verbatim
-, the cache already incorporates the same static state, so re-running
-  `mergeDynamicModels(static, cache)` would just rebuild the same objects.
-- `mergeModelSources` and `mergeDynamicModels` short-circuit on
-  empty-source inputs (the common shape after `(static, [])` or for
-  providers without a static catalog), avoiding Map churn entirely.
+  fresh and authoritative, and the cached `static_fingerprint` matches the
+  current one, `resolveProviderModels` bypasses `mergeDynamicModels` and
+  rebuilds directly from the cached specs via
+  `collapseBuiltModelVariants(passModelList(cache.models))` — the cache
+  already incorporates the same static state, so re-running the full static
+  + cache merge would just rebuild the same objects.
+- `mergeDynamicModels` short-circuits on empty-source inputs (the common
+  shape after `(base, [])` or for providers without a static catalog),
+  avoiding Map churn entirely.
 
-Cache rows written before the current schema version are dropped by the
-cache-version check; the column defaults to `''` for any row that survives
-a version upgrade so the fingerprint-equality check naturally fails closed
-and the full merge re-runs.
+Cache rows written before the current schema version are deleted by
+`migrateCacheSchema` (`DELETE FROM model_cache WHERE version <> ?`) and
+rejected by the `version !== CACHE_SCHEMA_VERSION` check on read; for
+current-version rows, the column's `DEFAULT ''` and `row.static_fingerprint ?? ""`
+fallback ensure an empty or missing fingerprint fails closed and re-runs
+the full merge.
 
 ## Related
 
@@ -184,4 +191,4 @@ and the full merge re-runs.
 - `packages/ai/src/utils/schema/CONSTRAINTS.md`: operational contract for
   every normalization rule.
 
-*Verified against `ad7ede4a` on 2026-07-28.*
+*Verified against `e2e6559fff58e4a7d05ac4e7cb7f92b42cdb8f50` on 2026-12-27.*
