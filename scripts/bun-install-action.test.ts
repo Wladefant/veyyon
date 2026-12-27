@@ -7,6 +7,7 @@ import * as path from "node:path";
 
 interface CompositeActionStep {
 	id?: string;
+	if?: string;
 	name?: string;
 	uses?: string;
 	with?: Record<string, string>;
@@ -18,6 +19,11 @@ interface CompositeAction {
 	runs: { steps: CompositeActionStep[] };
 }
 
+interface WorkflowDocument {
+	jobs?: Record<string, { steps?: CompositeActionStep[] }>;
+	runs?: { steps?: CompositeActionStep[] };
+}
+
 interface InstallStepResult {
 	exitCode: number;
 	pathOutput: string;
@@ -26,12 +32,21 @@ interface InstallStepResult {
 	toolCacheBinExists: boolean;
 	toolCacheBunxExists: boolean;
 	toolCacheBunxTarget: string;
+	toolCacheBunxExeExists: boolean;
 }
+
 interface DetectStepResult {
+	exitCode: number;
+	stdout: string;
+	stderr: string;
 	setup: boolean;
 	bunSource: string;
+	useActionsCache: boolean;
 	restoreCache: boolean;
 	localCacheWarm: boolean;
+	localCachePersistent: boolean;
+	cacheMode: string;
+	cachePruned: boolean;
 	lockHash: string;
 	installDir: string;
 	cacheHomeOutput: string;
@@ -44,11 +59,17 @@ interface DetectStepOptions {
 	packageManager?: string;
 	githubWorkspace?: string;
 	runnerOs?: "Linux" | "Windows";
+	runnerEnvironment?: string;
+	runnerName?: string;
 	home?: string;
 	runnerToolCache?: string;
+	cacheMode?: string;
+	maxKib?: string;
 	lockfileContent?: string | null;
 	warmTtlSeconds?: number;
+	localTtlSeconds?: number;
 	nowEpochSeconds?: number;
+	failingDu?: boolean;
 }
 
 interface DependenciesStepResult {
@@ -70,6 +91,13 @@ interface DependenciesStepOptions {
 	nowEpochSeconds?: number;
 	readOnlyWarmDir?: boolean;
 	unreadableWarmFile?: boolean;
+	cacheMode?: string;
+	cacheHit?: string;
+	cacheDir?: string;
+	localCachePersistent?: boolean;
+	runnerToolCache?: string;
+	runnerName?: string;
+	githubWorkspace?: string;
 }
 
 interface CodegenStepResult {
@@ -95,14 +123,7 @@ function pinnedBunVersion(): string {
 	return match[1];
 }
 
-async function runDetectStep(
-	installedVersion: string,
-	packageManagerOrOptions: string | DetectStepOptions = `bun@${pinnedBunVersion()}`,
-): Promise<DetectStepResult> {
-	const options: DetectStepOptions =
-		typeof packageManagerOrOptions === "string"
-			? { packageManager: packageManagerOrOptions }
-			: packageManagerOrOptions;
+async function runDetectStepRaw(installedVersion: string, options: DetectStepOptions = {}): Promise<DetectStepResult> {
 	const packageManager = options.packageManager ?? `bun@${pinnedBunVersion()}`;
 	const action = Bun.YAML.parse(fs.readFileSync(".github/actions/bun-install/action.yml", "utf8")) as CompositeAction;
 	const step = action.runs.steps.find(candidate => candidate.name === "Detect bun");
@@ -121,6 +142,11 @@ async function runDetectStep(
 	const bunPath = path.join(root, "bun");
 	fs.writeFileSync(bunPath, '#!/bin/sh\nprintf "%s\\n" "$FAKE_BUN_VERSION"\n');
 	fs.chmodSync(bunPath, 0o755);
+	if (options.failingDu) {
+		const duPath = path.join(root, "du");
+		fs.writeFileSync(duPath, "#!/bin/sh\nexit 1\n");
+		fs.chmodSync(duPath, 0o755);
+	}
 	if (options.runnerOs === "Windows") {
 		const cygpathPath = path.join(root, "cygpath");
 		fs.writeFileSync(
@@ -141,7 +167,11 @@ fi
 		...process.env,
 		PATH: `${root}:${process.env.PATH ?? ""}`,
 		RUNNER_TEMP: runnerTemp,
+		RUNNER_ENVIRONMENT: options.runnerEnvironment ?? "",
+		RUNNER_NAME: options.runnerName ?? "",
 		RUNNER_TOOL_CACHE: options.runnerToolCache ?? "",
+		CACHE_MODE: options.cacheMode ?? "",
+		BUN_LOCAL_CACHE_MAX_KIB: options.maxKib ?? "",
 		GITHUB_OUTPUT: outputPath,
 		GITHUB_ENV: envPath,
 		GITHUB_PATH: pathPath,
@@ -164,30 +194,39 @@ fi
 	else delete envVars.RUNNER_OS;
 	if (options.warmTtlSeconds !== undefined) envVars.VEYYON_BUN_WARM_TTL_S = String(options.warmTtlSeconds);
 	else delete envVars.VEYYON_BUN_WARM_TTL_S;
+	if (options.localTtlSeconds !== undefined) envVars.VEYYON_BUN_LOCAL_TTL_S = String(options.localTtlSeconds);
+	else delete envVars.VEYYON_BUN_LOCAL_TTL_S;
 	if (options.nowEpochSeconds !== undefined) envVars.VEYYON_BUN_NOW_EPOCH_S = String(options.nowEpochSeconds);
 	else delete envVars.VEYYON_BUN_NOW_EPOCH_S;
 
-	const proc = spawnSync("bash", ["-eo", "pipefail", "-c", step.run], {
+	const proc = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", step.run], {
 		cwd: root,
 		env: envVars,
 		encoding: "utf8",
 		timeout: 15_000,
 	});
-	if (proc.status !== 0) throw new Error(`bun detection failed: ${proc.stderr}`);
-	const output = fs.readFileSync(outputPath, "utf8");
+	const output = fs.existsSync(outputPath) ? fs.readFileSync(outputPath, "utf8") : "";
 	const env = fs.existsSync(envPath) ? fs.readFileSync(envPath, "utf8") : "";
 	const pathOutput = fs.existsSync(pathPath) ? fs.readFileSync(pathPath, "utf8") : "";
 	const installMatch = /^BUN_INSTALL=(.+)$/m.exec(env);
 	const cacheEnvMatch = /^BUN_INSTALL_CACHE_DIR=(.+)$/m.exec(env);
 	const cacheHomeMatch = /^cache_home=(.+)$/m.exec(output);
 	const cacheOutputMatch = /^cache_dir=(.+)$/m.exec(output);
+	const cacheModeMatch = /^cache_mode=(.+)$/m.exec(output);
 	const bunSourceMatch = /^bun_source=(.+)$/m.exec(output);
 	const lockHashMatch = /^lock_hash=(.*)$/m.exec(output);
 	return {
-		setup: /setup_bun=true/.test(output),
+		exitCode: proc.status ?? 1,
+		stdout: proc.stdout,
+		stderr: proc.stderr,
+		setup: /^setup_bun=true$/m.test(output),
 		bunSource: bunSourceMatch?.[1] ?? "",
-		restoreCache: /restore_cache=true/.test(output),
-		localCacheWarm: /local_cache_warm=true/.test(output),
+		useActionsCache: /^use_actions_cache=true$/m.test(output),
+		restoreCache: /^restore_cache=true$/m.test(output),
+		localCacheWarm: /^local_cache_warm=true$/m.test(output),
+		localCachePersistent: /^local_cache_persistent=true$/m.test(output),
+		cacheMode: cacheModeMatch?.[1] ?? "",
+		cachePruned: /^cache_pruned=true$/m.test(output),
 		lockHash: lockHashMatch?.[1] ?? "",
 		installDir: installMatch?.[1] ?? "",
 		cacheHomeOutput: cacheHomeMatch?.[1] ?? "",
@@ -197,10 +236,23 @@ fi
 	};
 }
 
+async function runDetectStep(
+	installedVersion: string,
+	packageManagerOrOptions: string | DetectStepOptions = `bun@${pinnedBunVersion()}`,
+): Promise<DetectStepResult> {
+	const options: DetectStepOptions =
+		typeof packageManagerOrOptions === "string"
+			? { packageManager: packageManagerOrOptions }
+			: packageManagerOrOptions;
+	const result = await runDetectStepRaw(installedVersion, options);
+	if (result.exitCode !== 0) throw new Error(`bun detection failed: ${result.stderr}`);
+	return result;
+}
+
 async function runInstallStep(
 	runnerOs: "Linux" | "Windows",
 	failuresBeforeSuccess = 0,
-	options: { runnerToolCache?: string; materializeBinary?: boolean } = {},
+	options: { runnerToolCache?: string; materializeBinary?: boolean; materializeWindowsExe?: boolean } = {},
 ): Promise<InstallStepResult> {
 	const action = Bun.YAML.parse(await Bun.file(".github/actions/bun-install/action.yml").text()) as CompositeAction;
 	const step = action.runs.steps.find(candidate => candidate.name === "Install bun when absent or mismatched");
@@ -210,12 +262,15 @@ async function runInstallStep(
 	tempRoots.push(root);
 	const outputPath = path.join(root, "github-path");
 	const countPath = path.join(root, "curl-count");
-	const bunInstallDir = options.materializeBinary ? path.join(root, "job-bun") : "/home/test-agent/.bun";
+	const bunInstallDir =
+		options.materializeBinary || options.materializeWindowsExe ? path.join(root, "job-bun") : "/home/test-agent/.bun";
 	const curlPath = path.join(root, "curl");
 	const pin = pinnedBunVersion();
-	const successScript = options.materializeBinary
-		? `#!/bin/sh\nmkdir -p "$BUN_INSTALL/bin"\ncat > "$BUN_INSTALL/bin/bun" <<'BIN'\n#!/bin/sh\nprintf '${pin}\\n'\nBIN\nchmod 0755 "$BUN_INSTALL/bin/bun"\nln -s "$BUN_INSTALL/bin/bun" "$BUN_INSTALL/bin/bunx"\nexit 0\n`
-		: "#!/bin/sh\nexit 0\n";
+	const successScript = options.materializeWindowsExe
+		? `#!/bin/sh\nmkdir -p "$BUN_INSTALL/bin"\ncat > "$BUN_INSTALL/bin/bun.exe" <<'BIN'\n#!/bin/sh\nprintf '${pin}\\n'\nBIN\nchmod 0755 "$BUN_INSTALL/bin/bun.exe"\ncp -p "$BUN_INSTALL/bin/bun.exe" "$BUN_INSTALL/bin/bun"\nexit 0\n`
+		: options.materializeBinary
+			? `#!/bin/sh\nmkdir -p "$BUN_INSTALL/bin"\ncat > "$BUN_INSTALL/bin/bun" <<'BIN'\n#!/bin/sh\nprintf '${pin}\\n'\nBIN\nchmod 0755 "$BUN_INSTALL/bin/bun"\nln -s "$BUN_INSTALL/bin/bun" "$BUN_INSTALL/bin/bunx"\nexit 0\n`
+			: "#!/bin/sh\nexit 0\n";
 	await Bun.write(
 		curlPath,
 		`#!/bin/sh
@@ -242,7 +297,7 @@ fi
 	const cygpathPath = path.join(root, "cygpath");
 	await Bun.write(
 		cygpathPath,
-		'#!/bin/sh\n[ "$*" = "-w /home/test-agent/.bun/bin" ] || exit 9\nprintf \'C:\\\\Users\\\\runner\\\\.bun\\\\bin\\n\'\n',
+		'#!/bin/sh\nif [ "$*" = "-w /home/test-agent/.bun/bin" ]; then\n  printf \'C:\\\\Users\\\\runner\\\\.bun\\\\bin\\n\'\n  exit 0\nfi\n[ "$1" = "-w" ] || exit 9\nprintf \'%s\\n\' "$2"\n',
 	);
 	fs.chmodSync(cygpathPath, 0o755);
 
@@ -274,8 +329,11 @@ fi
 		? path.join(options.runnerToolCache, "veyyon-bun", `bun-bun-v${pin}`, "bin")
 		: "";
 	const toolCacheBin = toolCacheBinDir ? path.join(toolCacheBinDir, "bun") : "";
+	const toolCacheBunExe = toolCacheBinDir ? path.join(toolCacheBinDir, "bun.exe") : "";
 	const toolCacheBunx = toolCacheBinDir ? path.join(toolCacheBinDir, "bunx") : "";
+	const toolCacheBunxExe = toolCacheBinDir ? path.join(toolCacheBinDir, "bunx.exe") : "";
 	const toolCacheBunxExists = toolCacheBunx !== "" && fs.existsSync(toolCacheBunx);
+	const toolCacheBunxExeExists = toolCacheBunxExe !== "" && fs.existsSync(toolCacheBunxExe);
 	let toolCacheBunxTarget = "";
 	if (toolCacheBunxExists && fs.lstatSync(toolCacheBunx).isSymbolicLink()) {
 		toolCacheBunxTarget = fs.readlinkSync(toolCacheBunx);
@@ -285,9 +343,12 @@ fi
 		pathOutput: pathOutput.trim(),
 		attempts: Number(attemptsText.trim()),
 		stderr,
-		toolCacheBinExists: toolCacheBin !== "" && fs.existsSync(toolCacheBin),
+		toolCacheBinExists:
+			(toolCacheBin !== "" && fs.existsSync(toolCacheBin)) ||
+			(toolCacheBunExe !== "" && fs.existsSync(toolCacheBunExe)),
 		toolCacheBunxExists,
 		toolCacheBunxTarget,
+		toolCacheBunxExeExists,
 	};
 }
 
@@ -298,7 +359,7 @@ interface DiagnosticStepResult {
 
 async function runDiagnosticStep(
 	config: string | null,
-	options?: { expectedCache?: string; cacheHit?: string },
+	options?: { expectedCache?: string; cacheHit?: string; cacheMode?: string },
 ): Promise<DiagnosticStepResult> {
 	const action = Bun.YAML.parse(fs.readFileSync(".github/actions/bun-install/action.yml", "utf8")) as CompositeAction;
 	const step = action.runs.steps.find(candidate => candidate.name === "Bun cache diagnostic");
@@ -328,6 +389,11 @@ fi
 		HOME: home,
 		REAL_BUN: process.execPath,
 		CACHE_HIT: options?.cacheHit ?? "false",
+		CACHE_MODE: options?.cacheMode ?? "actions",
+		USE_ACTIONS_CACHE: options?.cacheMode === "local" || options?.cacheMode === "none" ? "false" : "true",
+		RESTORE_CACHE: options?.cacheMode === "local" || options?.cacheMode === "none" ? "false" : "true",
+		LOCAL_CACHE_WARM: "false",
+		CACHE_PRUNED: "false",
 		GITHUB_OUTPUT: "",
 		RUNNER_NAME: "diagnostic-test",
 	};
@@ -356,7 +422,7 @@ function runDependenciesStep(
 	tempRoots.push(root);
 	const runnerTemp = path.join(root, "runner-temp");
 	const cacheHome = path.join(root, "cache-home");
-	const cacheDir = path.join(cacheHome, ".bun", "install", "cache");
+	const cacheDir = options.cacheDir ?? path.join(cacheHome, ".bun", "install", "cache");
 	const warmFile = path.join(cacheHome, ".bun", "install", ".veyyon-warm-locks");
 	const outputPath = path.join(root, "github-output");
 	fs.mkdirSync(runnerTemp, { recursive: true });
@@ -365,6 +431,7 @@ function runDependenciesStep(
 		fs.writeFileSync(path.join(cacheDir, "pkg-entry"), "cached");
 	}
 	if (options.initialWarmLocks) {
+		fs.mkdirSync(path.dirname(warmFile), { recursive: true });
 		fs.writeFileSync(warmFile, `${options.initialWarmLocks.join("\n")}\n`);
 	}
 	const logPath = path.join(root, "bun-args.log");
@@ -392,11 +459,18 @@ exit "\${code:-0}"
 		RUNNER_TEMP: runnerTemp,
 		CACHE_HOME: cacheHome,
 		BUN_INSTALL_CACHE_DIR: cacheDir,
+		CACHE_MODE: options.cacheMode ?? "actions",
+		CACHE_HIT: options.cacheHit ?? "false",
+		LOCAL_CACHE_PERSISTENT: options.localCachePersistent ? "true" : "false",
+		RUNNER_TOOL_CACHE: options.runnerToolCache ?? "",
+		RUNNER_NAME: options.runnerName ?? "",
 		GITHUB_OUTPUT: outputPath,
 		FAKE_BUN_COUNT: countPath,
 		FAKE_BUN_LOG: logPath,
 		FAKE_BUN_EXITS: exitCodes.join("\n"),
 	};
+	if (options.githubWorkspace !== undefined) envVars.GITHUB_WORKSPACE = options.githubWorkspace;
+	else delete envVars.GITHUB_WORKSPACE;
 	if (options.lockHash !== undefined) envVars.LOCK_HASH = options.lockHash;
 	else delete envVars.LOCK_HASH;
 	if (options.restoreCache !== undefined) envVars.RESTORE_CACHE = options.restoreCache ? "true" : "false";
@@ -410,11 +484,12 @@ exit "\${code:-0}"
 		fs.chmodSync(warmFile, 0o000);
 	}
 	if (options.readOnlyWarmDir || options.unreadableWarmFile) {
+		fs.mkdirSync(warmDir, { recursive: true });
 		fs.chmodSync(warmDir, 0o555);
 	}
 	let proc: SpawnSyncReturns<string>;
 	try {
-		proc = spawnSync("bash", ["-eo", "pipefail", "-c", step.run], {
+		proc = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", step.run], {
 			cwd: root,
 			env: envVars,
 			encoding: "utf8",
@@ -507,6 +582,7 @@ describe("bun-install composite action PATH serialization", () => {
 		expect(missing.exitCode).toBe(0);
 		expect(missing.stdout).toContain("bunfig.toml: missing");
 	});
+
 	it("installs when the runner bun does not match the root packageManager pin", async () => {
 		const result = await runDetectStep("1.4.0");
 		const expectedDirName = `bun-bun-v${pinnedBunVersion()}`;
@@ -539,6 +615,7 @@ describe("bun-install composite action PATH serialization", () => {
 		expect(path.basename(base.installDir)).toBe("bun-bun-v1.4.0");
 		expect(path.basename(head.installDir)).toBe(`bun-bun-v${pinnedBunVersion()}`);
 	});
+
 	/** A native Windows Bun child must receive a Win32 path, not Git Bash's MSYS spelling. */
 	it("writes a native Windows Bun directory to GITHUB_PATH", async () => {
 		const result = await runInstallStep("Windows");
@@ -735,6 +812,25 @@ describe("bun-install composite action PATH serialization", () => {
 		expect(fs.existsSync(path.join(binDir, "bunx"))).toBe(true);
 		expect(fs.readlinkSync(path.join(binDir, "bunx"))).toBe("bun");
 
+		// When bun.exe is present beside bun (simulating MSYS2/Git Bash), bun.exe must take
+		// precedence so the Windows bunx.exe repair branch is selected rather than a Unix symlink.
+		const winToolCache = fs.mkdtempSync(path.join(os.tmpdir(), "bun-tool-cache-win-"));
+		tempRoots.push(winToolCache);
+		const winBinDir = path.join(winToolCache, "veyyon-bun", `bun-bun-v${pin}`, "bin");
+		fs.mkdirSync(winBinDir, { recursive: true });
+		const cachedBunExe = path.join(winBinDir, "bun.exe");
+		const cachedBunShadow = path.join(winBinDir, "bun");
+		fs.writeFileSync(cachedBunExe, `#!/bin/sh\nprintf '${pin}\\n'\n`);
+		fs.writeFileSync(cachedBunShadow, `#!/bin/sh\nprintf '${pin}\\n'\n`);
+		fs.chmodSync(cachedBunExe, 0o755);
+		fs.chmodSync(cachedBunShadow, 0o755);
+
+		const winHit = await runDetectStep("1.4.4", { runnerToolCache: winToolCache });
+		expect(winHit.setup).toBe(false);
+		expect(winHit.bunSource).toBe("tool-cache");
+		expect(fs.existsSync(path.join(winBinDir, "bunx.exe"))).toBe(true);
+		expect(fs.existsSync(path.join(winBinDir, "bunx"))).toBe(false);
+
 		fs.writeFileSync(cachedBun, "#!/bin/sh\nprintf '1.4.0\\n'\n");
 		const mismatch = await runDetectStep("1.4.4", { runnerToolCache: toolCache });
 		expect(mismatch.setup).toBe(true);
@@ -750,6 +846,17 @@ describe("bun-install composite action PATH serialization", () => {
 		expect(result.toolCacheBunxExists).toBe(true);
 		// Relative symlink keeps tool-cache bunx valid after RUNNER_TEMP is wiped.
 		expect(result.toolCacheBunxTarget).toBe("bun");
+
+		// When bun.exe exists alongside bun, publish prefers bun.exe -> bunx.exe.
+		const winToolCache = fs.mkdtempSync(path.join(os.tmpdir(), "bun-tool-cache-publish-win-"));
+		tempRoots.push(winToolCache);
+		const winResult = await runInstallStep("Linux", 0, {
+			runnerToolCache: winToolCache,
+			materializeWindowsExe: true,
+		});
+		expect(winResult.exitCode).toBe(0);
+		expect(winResult.toolCacheBinExists).toBe(true);
+		expect(winResult.toolCacheBunxExeExists).toBe(true);
 	});
 
 	it("skips actions/cache restore only when the runner's isolated Bun store is warm for the current bun.lock", async () => {
@@ -891,7 +998,7 @@ describe("bun-install composite action PATH serialization", () => {
 		expect(legacy.localCacheWarm).toBe(false);
 	});
 
-	it("records a timestamped warm lock stamp on real restore success, evicts on retry, and stays best-effort under set -e", () => {
+	it("records a timestamped warm lock stamp newest-first on real restore success, evicts on retry, and stays best-effort under set -e", () => {
 		const lockHash = "a".repeat(64);
 		const otherHash = "b".repeat(64);
 		const oldTs = 1_700_000_000;
@@ -905,11 +1012,28 @@ describe("bun-install composite action PATH serialization", () => {
 		});
 		expect(direct.exitCode).toBe(0);
 		expect(direct.installMs).toMatch(/^\d+$/);
-		expect(direct.warmLocks).toEqual([`${otherHash} ${oldTs}`, `${lockHash} ${freshTs}`]);
+		expect(direct.warmLocks).toEqual([`${lockHash} ${freshTs}`, `${otherHash} ${oldTs}`]);
+
+		// Writing newest-first keeps alternating branches at the head and evicts only the oldest 17th entry.
+		const existingSixteen = Array.from({ length: 16 }, (_, idx) => {
+			const h = idx.toString(16).padStart(64, "0");
+			return `${h} ${oldTs - idx}`;
+		});
+		const ring = runDependenciesStep([0], {
+			lockHash,
+			initialWarmLocks: existingSixteen,
+			restoreCache: true,
+			nowEpochSeconds: freshTs,
+		});
+		expect(ring.exitCode).toBe(0);
+		expect(ring.warmLocks.length).toBe(16);
+		expect(ring.warmLocks[0]).toBe(`${lockHash} ${freshTs}`);
+		expect(ring.warmLocks[1]).toBe(existingSixteen[0]);
+		expect(ring.warmLocks).not.toContain(existingSixteen[15]);
 
 		const retried = runDependenciesStep([1, 0], {
 			lockHash,
-			initialWarmLocks: [`${otherHash} ${oldTs}`, `${lockHash} ${freshTs}`],
+			initialWarmLocks: [`${lockHash} ${freshTs}`, `${otherHash} ${oldTs}`],
 			restoreCache: true,
 			nowEpochSeconds: freshTs,
 		});
@@ -921,13 +1045,13 @@ describe("bun-install composite action PATH serialization", () => {
 
 		const timedOut = runDependenciesStep([143], {
 			lockHash,
-			initialWarmLocks: [`${otherHash} ${oldTs}`, `${lockHash} ${freshTs}`],
+			initialWarmLocks: [`${lockHash} ${freshTs}`, `${otherHash} ${oldTs}`],
 			restoreCache: false,
 		});
 		expect(timedOut.exitCode).toBe(143);
 		expect(timedOut.attempts).toBe(1);
 		expect(timedOut.installMs).toMatch(/^\d+$/);
-		expect(timedOut.warmLocks).toEqual([`${otherHash} ${oldTs}`, `${lockHash} ${freshTs}`]);
+		expect(timedOut.warmLocks).toEqual([`${lockHash} ${freshTs}`, `${otherHash} ${oldTs}`]);
 		expect(timedOut.stdout).toContain("retried=false");
 
 		// Best-effort stamp bookkeeping must never fail a successful install or abort before retry.
@@ -967,5 +1091,518 @@ describe("bun-install composite action PATH serialization", () => {
 			}
 		}
 		expect(duplicates).toEqual([]);
+	});
+});
+
+const posixIt = it.skipIf(process.platform === "win32");
+
+describe("bun-install OPT79 cache strategy and workflow contracts", () => {
+	posixIt("skips remote actions/cache on self-hosted runners and isolates per-runner local stores", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "bun-opt79-local-"));
+		tempRoots.push(root);
+		const sharedHome = path.join(root, "shared-home");
+		const toolCache = path.join(root, "tool-cache");
+		fs.mkdirSync(sharedHome, { recursive: true });
+		fs.mkdirSync(toolCache, { recursive: true });
+		const canonicalToolCache = fs.realpathSync(toolCache);
+		const pin = pinnedBunVersion();
+
+		const runnerOne = await runDetectStepRaw(pin, {
+			cacheMode: "auto",
+			runnerEnvironment: "self-hosted",
+			runnerName: "veyyon-ci-de1",
+			runnerToolCache: toolCache,
+			home: sharedHome,
+		});
+		const runnerTwo = await runDetectStepRaw(pin, {
+			cacheMode: "auto",
+			runnerEnvironment: "self-hosted",
+			runnerName: "veyyon-ci-de1-2",
+			runnerToolCache: toolCache,
+			home: sharedHome,
+		});
+
+		expect(runnerOne.exitCode).toBe(0);
+		expect(runnerOne.useActionsCache).toBe(false);
+		expect(runnerOne.restoreCache).toBe(false);
+		expect(runnerOne.localCachePersistent).toBe(true);
+		expect(runnerOne.cacheMode).toBe("local");
+		expect(runnerOne.cachePruned).toBe(false);
+		expect(runnerOne.cacheDirEnv).toBe(path.join(canonicalToolCache, "veyyon-bun-cache", "veyyon-ci-de1"));
+		expect(runnerOne.cacheDirOutput).toBe(runnerOne.cacheDirEnv);
+		expect(fs.existsSync(runnerOne.cacheDirEnv)).toBe(true);
+
+		expect(runnerTwo.exitCode).toBe(0);
+		expect(runnerTwo.useActionsCache).toBe(false);
+		expect(runnerTwo.restoreCache).toBe(false);
+		expect(runnerTwo.localCachePersistent).toBe(true);
+		expect(runnerTwo.cacheMode).toBe("local");
+		expect(runnerTwo.cacheDirEnv).toBe(path.join(canonicalToolCache, "veyyon-bun-cache", "veyyon-ci-de1-2"));
+		expect(runnerTwo.cacheDirEnv).not.toBe(runnerOne.cacheDirEnv);
+	});
+
+	posixIt(
+		"keeps workspace-isolated actions/cache enabled for ephemeral GitHub-hosted runners and explicit actions override",
+		async () => {
+			const root = fs.mkdtempSync(path.join(os.tmpdir(), "bun-opt79-actions-"));
+			tempRoots.push(root);
+			const home = path.join(root, "home");
+			const workspace = path.join(root, "work", "veyyon", "veyyon");
+			fs.mkdirSync(home, { recursive: true });
+			fs.mkdirSync(workspace, { recursive: true });
+			const expectedHome = fs.realpathSync(path.dirname(workspace));
+			const expectedDir = path.join(expectedHome, ".bun", "install", "cache");
+			const pin = pinnedBunVersion();
+
+			const hosted = await runDetectStepRaw(pin, {
+				cacheMode: "auto",
+				runnerEnvironment: "github-hosted",
+				runnerName: "GitHub Actions 42",
+				githubWorkspace: workspace,
+				home,
+			});
+			expect(hosted.exitCode).toBe(0);
+			expect(hosted.useActionsCache).toBe(true);
+			expect(hosted.restoreCache).toBe(true);
+			expect(hosted.cacheMode).toBe("actions");
+			expect(hosted.cacheHomeOutput).toBe(expectedHome);
+			expect(hosted.cacheDirOutput).toBe(expectedDir);
+			expect(hosted.cacheDirEnv).toBe(expectedDir);
+
+			const forced = await runDetectStepRaw(pin, {
+				cacheMode: "actions",
+				runnerEnvironment: "self-hosted",
+				runnerName: "veyyon-ci-iad2",
+				githubWorkspace: workspace,
+				home,
+			});
+			expect(forced.exitCode).toBe(0);
+			expect(forced.useActionsCache).toBe(true);
+			expect(forced.restoreCache).toBe(true);
+			expect(forced.cacheMode).toBe("actions");
+			expect(forced.cacheHomeOutput).toBe(expectedHome);
+			expect(forced.cacheDirOutput).toBe(expectedDir);
+			expect(forced.cacheDirEnv).toBe(expectedDir);
+		},
+	);
+
+	posixIt(
+		"supports clean cache-off runs via cache=none and falls back cleanly when RUNNER_TOOL_CACHE is unset",
+		async () => {
+			const pin = pinnedBunVersion();
+			const noneRun = await runDetectStepRaw(pin, {
+				cacheMode: "none",
+				runnerEnvironment: "self-hosted",
+				runnerName: "veyyon-ci-iad2",
+			});
+			expect(noneRun.exitCode).toBe(0);
+			expect(noneRun.useActionsCache).toBe(false);
+			expect(noneRun.restoreCache).toBe(false);
+			expect(noneRun.localCachePersistent).toBe(false);
+			expect(noneRun.cacheMode).toBe("none");
+			expect(path.basename(noneRun.cacheDirEnv)).toMatch(/^bun-cache-none\./);
+			expect(fs.existsSync(noneRun.cacheDirEnv)).toBe(true);
+
+			const noToolCache = await runDetectStepRaw(pin, {
+				cacheMode: "local",
+				runnerEnvironment: "self-hosted",
+				runnerName: "veyyon-ci-iad2",
+				runnerToolCache: "",
+			});
+			expect(noToolCache.exitCode).toBe(0);
+			expect(noToolCache.useActionsCache).toBe(false);
+			expect(noToolCache.restoreCache).toBe(false);
+			expect(noToolCache.localCachePersistent).toBe(false);
+			expect(noToolCache.cacheMode).toBe("local");
+			expect(path.basename(noToolCache.cacheDirEnv)).toMatch(/^bun-cache-local\./);
+			expect(fs.existsSync(noToolCache.cacheDirEnv)).toBe(true);
+		},
+	);
+
+	posixIt(
+		"prunes only an over-ceiling per-runner local store with base-10 arithmetic while preserving sibling runners",
+		async () => {
+			const root = fs.mkdtempSync(path.join(os.tmpdir(), "bun-opt79-prune-"));
+			tempRoots.push(root);
+			const toolCache = path.join(root, "tool-cache");
+			const ownDir = path.join(toolCache, "veyyon-bun-cache", "veyyon-ci-de1");
+			const siblingDir = path.join(toolCache, "veyyon-bun-cache", "veyyon-ci-de1-2");
+			fs.mkdirSync(ownDir, { recursive: true });
+			fs.mkdirSync(siblingDir, { recursive: true });
+			const ownSentinel = path.join(ownDir, "stale.bin");
+			const siblingSentinel = path.join(siblingDir, "keep.bin");
+			fs.writeFileSync(ownSentinel, Buffer.alloc(16 * 1024, 0x41));
+			fs.writeFileSync(siblingSentinel, "sibling-keep");
+			const pin = pinnedBunVersion();
+
+			// Leading-zero value "0999" must parse in base 10, never fail as invalid octal.
+			const kept = await runDetectStepRaw(pin, {
+				cacheMode: "local",
+				runnerEnvironment: "self-hosted",
+				runnerName: "veyyon-ci-de1",
+				runnerToolCache: toolCache,
+				maxKib: "0999",
+			});
+			expect(kept.exitCode).toBe(0);
+			expect(kept.cachePruned).toBe(false);
+			expect(fs.existsSync(ownSentinel)).toBe(true);
+			expect(fs.existsSync(siblingSentinel)).toBe(true);
+
+			// Leading-zero value "09" (9 KiB < 16 KiB) must parse as base 10 and trigger pruning.
+			const pruned = await runDetectStepRaw(pin, {
+				cacheMode: "local",
+				runnerEnvironment: "self-hosted",
+				runnerName: "veyyon-ci-de1",
+				runnerToolCache: toolCache,
+				maxKib: "09",
+			});
+			expect(pruned.exitCode).toBe(0);
+			expect(pruned.cachePruned).toBe(true);
+			expect(fs.existsSync(ownDir)).toBe(true);
+			expect(fs.existsSync(ownSentinel)).toBe(false);
+			expect(fs.existsSync(siblingSentinel)).toBe(true);
+		},
+	);
+
+	posixIt(
+		"recycles the persistent local store on 24h TTL expiry, future timestamps, or overflow stamps while preserving sibling runners",
+		async () => {
+			const root = fs.mkdtempSync(path.join(os.tmpdir(), "bun-opt79-local-ttl-"));
+			tempRoots.push(root);
+			const toolCache = path.join(root, "tool-cache");
+			const cacheParent = path.join(toolCache, "veyyon-bun-cache");
+			const ownDir = path.join(cacheParent, "veyyon-ci-de1");
+			const siblingDir = path.join(cacheParent, "veyyon-ci-de1-2");
+			fs.mkdirSync(ownDir, { recursive: true });
+			fs.mkdirSync(siblingDir, { recursive: true });
+			const createdAt = 1_700_000_000;
+			const stampFile = path.join(cacheParent, ".veyyon-ci-de1.created");
+			fs.writeFileSync(stampFile, `${createdAt}\n`);
+			const ownSentinel = path.join(ownDir, "old-pkg.tgz");
+			const siblingSentinel = path.join(siblingDir, "keep.tgz");
+			fs.writeFileSync(ownSentinel, "cached");
+			fs.writeFileSync(siblingSentinel, "sibling-keep");
+			const pin = pinnedBunVersion();
+
+			const stillFresh = await runDetectStepRaw(pin, {
+				cacheMode: "local",
+				runnerEnvironment: "self-hosted",
+				runnerName: "veyyon-ci-de1",
+				runnerToolCache: toolCache,
+				nowEpochSeconds: createdAt + 86_399,
+			});
+			expect(stillFresh.exitCode).toBe(0);
+			expect(stillFresh.cachePruned).toBe(false);
+			expect(fs.existsSync(ownSentinel)).toBe(true);
+
+			const expired = await runDetectStepRaw(pin, {
+				cacheMode: "local",
+				runnerEnvironment: "self-hosted",
+				runnerName: "veyyon-ci-de1",
+				runnerToolCache: toolCache,
+				nowEpochSeconds: createdAt + 86_400,
+			});
+			expect(expired.exitCode).toBe(0);
+			expect(expired.cachePruned).toBe(true);
+			expect(fs.existsSync(ownDir)).toBe(true);
+			expect(fs.existsSync(ownSentinel)).toBe(false);
+			expect(fs.existsSync(siblingSentinel)).toBe(true);
+			expect(fs.readFileSync(stampFile, "utf8").trim()).toBe(String(createdAt + 86_400));
+
+			// A future creation stamp (e.g. clock jump or tampered timestamp) must force a reset instead of disabling TTL.
+			for (const badStamp of [String(createdAt + 60), "4102444800", "99999999999999999999"]) {
+				fs.writeFileSync(ownSentinel, "stale-under-future-stamp");
+				fs.writeFileSync(stampFile, `${badStamp}\n`);
+				const reset = await runDetectStepRaw(pin, {
+					cacheMode: "local",
+					runnerEnvironment: "self-hosted",
+					runnerName: "veyyon-ci-de1",
+					runnerToolCache: toolCache,
+					nowEpochSeconds: createdAt,
+				});
+				expect(reset.exitCode).toBe(0);
+				expect(reset.cachePruned).toBe(true);
+				expect(fs.existsSync(ownDir)).toBe(true);
+				expect(fs.existsSync(ownSentinel)).toBe(false);
+				expect(fs.existsSync(siblingSentinel)).toBe(true);
+				expect(fs.readFileSync(stampFile, "utf8").trim()).toBe(String(createdAt));
+			}
+		},
+	);
+
+	posixIt(
+		"normalizes runner names with spaces in local mode while rejecting traversal, separators, and control chars",
+		async () => {
+			const root = fs.mkdtempSync(path.join(os.tmpdir(), "bun-opt79-spaces-"));
+			tempRoots.push(root);
+			const toolCache = path.join(root, "tool-cache");
+			fs.mkdirSync(toolCache, { recursive: true });
+			const canonicalToolCache = fs.realpathSync(toolCache);
+			const pin = pinnedBunVersion();
+
+			const spaced = await runDetectStepRaw(pin, {
+				cacheMode: "local",
+				runnerEnvironment: "github-hosted",
+				runnerName: "GitHub Actions 42",
+				runnerToolCache: toolCache,
+			});
+			expect(spaced.exitCode).toBe(0);
+			expect(spaced.localCachePersistent).toBe(true);
+			expect(spaced.cacheDirEnv).toBe(path.join(canonicalToolCache, "veyyon-bun-cache", "GitHub_Actions_42"));
+			expect(fs.existsSync(spaced.cacheDirEnv)).toBe(true);
+
+			for (const badName of [
+				"../escape",
+				"foo/bar",
+				"foo\\bar",
+				"foo..bar",
+				"foo\nbar",
+				"foo\tbar",
+				"trailing ",
+				" leading",
+			]) {
+				const rejected = await runDetectStepRaw(pin, {
+					cacheMode: "local",
+					runnerName: badName,
+					runnerToolCache: toolCache,
+				});
+				expect(rejected.exitCode).not.toBe(0);
+				expect(rejected.stderr).toContain("not a safe basename");
+			}
+		},
+	);
+
+	posixIt("recovers gracefully when du fails on the local store instead of bricking the runner", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "bun-opt79-du-fail-"));
+		tempRoots.push(root);
+		const toolCache = path.join(root, "tool-cache");
+		const ownDir = path.join(toolCache, "veyyon-bun-cache", "veyyon-ci-de1");
+		fs.mkdirSync(ownDir, { recursive: true });
+		const staleFile = path.join(ownDir, "broken.bin");
+		fs.writeFileSync(staleFile, "broken");
+		const pin = pinnedBunVersion();
+
+		const recovered = await runDetectStepRaw(pin, {
+			cacheMode: "local",
+			runnerEnvironment: "self-hosted",
+			runnerName: "veyyon-ci-de1",
+			runnerToolCache: toolCache,
+			failingDu: true,
+		});
+		expect(recovered.exitCode).toBe(0);
+		expect(recovered.cachePruned).toBe(true);
+		expect(recovered.stderr).toContain("bun local cache size check failed");
+		expect(fs.existsSync(ownDir)).toBe(true);
+		expect(fs.existsSync(staleFile)).toBe(false);
+	});
+
+	posixIt(
+		"rejects invalid cache mode, symlinked cache paths, symlinked stamps, and workspace containment",
+		async () => {
+			const root = fs.mkdtempSync(path.join(os.tmpdir(), "bun-opt79-guards-"));
+			tempRoots.push(root);
+			const toolCache = path.join(root, "tool-cache");
+			const outside = path.join(root, "outside");
+			fs.mkdirSync(toolCache, { recursive: true });
+			fs.mkdirSync(outside, { recursive: true });
+			const outsideSentinel = path.join(outside, "untouched");
+			fs.writeFileSync(outsideSentinel, "do-not-delete");
+			const pin = pinnedBunVersion();
+
+			const invalidMode = await runDetectStepRaw(pin, { cacheMode: "bogus" });
+			expect(invalidMode.exitCode).not.toBe(0);
+			expect(invalidMode.stderr).toContain("unsupported cache='bogus'");
+
+			const parentLink = path.join(toolCache, "veyyon-bun-cache");
+			fs.symlinkSync(outside, parentLink, "dir");
+			const symlinkParent = await runDetectStepRaw(pin, {
+				cacheMode: "local",
+				runnerName: "veyyon-ci-de1",
+				runnerToolCache: toolCache,
+				maxKib: "0",
+			});
+			expect(symlinkParent.exitCode).not.toBe(0);
+			expect(symlinkParent.stderr).toContain("must not be a symlink");
+			expect(fs.existsSync(outsideSentinel)).toBe(true);
+
+			fs.rmSync(parentLink);
+			fs.mkdirSync(parentLink);
+			fs.symlinkSync(outside, path.join(parentLink, "veyyon-ci-de1"), "dir");
+			const symlinkLeaf = await runDetectStepRaw(pin, {
+				cacheMode: "local",
+				runnerName: "veyyon-ci-de1",
+				runnerToolCache: toolCache,
+				maxKib: "0",
+			});
+			expect(symlinkLeaf.exitCode).not.toBe(0);
+			expect(symlinkLeaf.stderr).toContain("must not be a symlink");
+			expect(fs.existsSync(outsideSentinel)).toBe(true);
+
+			fs.rmSync(path.join(parentLink, "veyyon-ci-de1"));
+			fs.symlinkSync(outsideSentinel, path.join(parentLink, ".veyyon-ci-de1.created"));
+			const symlinkStamp = await runDetectStepRaw(pin, {
+				cacheMode: "local",
+				runnerName: "veyyon-ci-de1",
+				runnerToolCache: toolCache,
+			});
+			expect(symlinkStamp.exitCode).not.toBe(0);
+			expect(symlinkStamp.stderr).toContain("must not be a symlink");
+			expect(fs.existsSync(outsideSentinel)).toBe(true);
+
+			const insideWorkspace = await runDetectStepRaw(pin, {
+				cacheMode: "local",
+				runnerName: "veyyon-ci-de1",
+				runnerToolCache: root,
+				githubWorkspace: root,
+			});
+			expect(insideWorkspace.exitCode).not.toBe(0);
+			expect(insideWorkspace.stderr).toContain("outside GITHUB_WORKSPACE");
+		},
+	);
+
+	posixIt(
+		"keeps Bun's default fast backend in local mode, discards damaged persistent local store on retry success, and emits metrics",
+		() => {
+			const root = fs.mkdtempSync(path.join(os.tmpdir(), "bun-opt79-deps-local-"));
+			tempRoots.push(root);
+			const toolCache = path.join(root, "tool-cache");
+			const cacheParent = path.join(toolCache, "veyyon-bun-cache");
+			const localStore = path.join(cacheParent, "veyyon-ci-de1");
+			const siblingStore = path.join(cacheParent, "veyyon-ci-de1-2");
+			const stampFile = path.join(cacheParent, ".veyyon-ci-de1.created");
+			fs.mkdirSync(localStore, { recursive: true });
+			fs.mkdirSync(siblingStore, { recursive: true });
+			const siblingSentinel = path.join(siblingStore, "keep.tgz");
+			fs.writeFileSync(siblingSentinel, "sibling-keep");
+
+			// Cold local install uses default Bun backend (no --backend=copyfile slowdown).
+			const cold = runDependenciesStep([0], {
+				populateCache: false,
+				cacheMode: "local",
+				cacheDir: localStore,
+				localCachePersistent: true,
+				runnerToolCache: toolCache,
+				runnerName: "veyyon-ci-de1",
+			});
+			expect(cold.exitCode).toBe(0);
+			expect(cold.attempts).toBe(1);
+			expect(cold.argsPerAttempt).toEqual(["install --frozen-lockfile"]);
+			expect(cold.remainingRetryDirs).toEqual([]);
+			expect(cold.stdout).toMatch(
+				/BUN_INSTALL_METRICS status=0 elapsed_s=\d+ elapsed_ms=\d+ cache_mode=local cache_hit=false cache_state=cold retried=false cache_reset=false/,
+			);
+
+			// Warm local install uses default Bun backend and leaves store intact.
+			const damagedFile = path.join(localStore, "corrupt-tarball.tgz");
+			fs.writeFileSync(damagedFile, "corrupt-bytes");
+			fs.writeFileSync(stampFile, "1700000000\n");
+			const warm = runDependenciesStep([0], {
+				populateCache: false,
+				cacheMode: "local",
+				cacheDir: localStore,
+				localCachePersistent: true,
+				runnerToolCache: toolCache,
+				runnerName: "veyyon-ci-de1",
+			});
+			expect(warm.exitCode).toBe(0);
+			expect(warm.argsPerAttempt).toEqual(["install --frozen-lockfile"]);
+			expect(warm.stdout).toMatch(
+				/BUN_INSTALL_METRICS status=0 .* cache_mode=local .* cache_state=warm retried=false cache_reset=false/,
+			);
+			expect(fs.existsSync(damagedFile)).toBe(true);
+
+			// Clean-cache retry failure must NOT wipe the persistent store (could be registry outage or bad lockfile).
+			const failedRetry = runDependenciesStep([1, 23], {
+				populateCache: false,
+				cacheMode: "local",
+				cacheDir: localStore,
+				localCachePersistent: true,
+				runnerToolCache: toolCache,
+				runnerName: "veyyon-ci-de1",
+			});
+			expect(failedRetry.exitCode).toBe(23);
+			expect(failedRetry.attempts).toBe(2);
+			expect(failedRetry.stdout).toMatch(/BUN_INSTALL_METRICS status=23 .* retried=true cache_reset=false/);
+			expect(fs.existsSync(damagedFile)).toBe(true);
+
+			// Clean-cache retry success proves local store corruption and MUST safely discard the damaged store.
+			const recovered = runDependenciesStep([1, 0], {
+				populateCache: false,
+				cacheMode: "local",
+				cacheDir: localStore,
+				localCachePersistent: true,
+				runnerToolCache: toolCache,
+				runnerName: "veyyon-ci-de1",
+			});
+			expect(recovered.exitCode).toBe(0);
+			expect(recovered.attempts).toBe(2);
+			expect(recovered.remainingRetryDirs).toEqual([]);
+			expect(recovered.argsPerAttempt[0]).toBe("install --frozen-lockfile");
+			expect(recovered.argsPerAttempt[1]).toMatch(/^install --frozen-lockfile --cache-dir=.+bun-cache-retry\./);
+			expect(recovered.stdout).toContain("::notice title=bun local store reset::");
+			expect(recovered.stdout).toMatch(
+				/BUN_INSTALL_METRICS status=0 .* cache_state=warm retried=true cache_reset=true/,
+			);
+			expect(fs.existsSync(localStore)).toBe(true);
+			expect(fs.existsSync(damagedFile)).toBe(false);
+			expect(fs.existsSync(stampFile)).toBe(false);
+			expect(fs.existsSync(siblingSentinel)).toBe(true);
+
+			// Timeout in local mode must skip retry and never discard the persistent store.
+			const timeoutKeep = path.join(localStore, "healthy.tgz");
+			fs.writeFileSync(timeoutKeep, "healthy");
+			const timedOut = runDependenciesStep([124], {
+				populateCache: false,
+				cacheMode: "local",
+				cacheDir: localStore,
+				localCachePersistent: true,
+				runnerToolCache: toolCache,
+				runnerName: "veyyon-ci-de1",
+			});
+			expect(timedOut.exitCode).toBe(124);
+			expect(timedOut.attempts).toBe(1);
+			expect(timedOut.stdout).toMatch(/BUN_INSTALL_METRICS status=124 .* retried=false cache_reset=false/);
+			expect(fs.existsSync(timeoutKeep)).toBe(true);
+		},
+	);
+
+	it("gates actions/cache behind use_actions_cache and restore_cache and never caches node_modules in any workflow or action", () => {
+		const action = Bun.YAML.parse(
+			fs.readFileSync(".github/actions/bun-install/action.yml", "utf8"),
+		) as CompositeAction;
+		const cacheStep = action.runs.steps.find(step => step.id === "cache");
+		expect(cacheStep?.uses).toMatch(/^actions\/cache@[0-9a-f]{40}$/);
+		expect(cacheStep?.if).toBe(
+			"steps.env.outputs.use_actions_cache == 'true' && steps.env.outputs.restore_cache == 'true'",
+		);
+
+		const githubFiles: string[] = [];
+		const walk = (dir: string): void => {
+			for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+				const full = path.join(dir, entry.name);
+				if (entry.isDirectory()) walk(full);
+				else if (entry.name.endsWith(".yml") || entry.name.endsWith(".yaml")) githubFiles.push(full);
+			}
+		};
+		walk(path.join(".github", "workflows"));
+		walk(path.join(".github", "actions"));
+		expect(githubFiles.length).toBeGreaterThan(10);
+
+		const offenders: string[] = [];
+		for (const file of githubFiles.sort()) {
+			const doc = Bun.YAML.parse(fs.readFileSync(file, "utf8")) as WorkflowDocument;
+			const allSteps: CompositeActionStep[] = [
+				...(doc.runs?.steps ?? []),
+				...Object.values(doc.jobs ?? {}).flatMap(job => job.steps ?? []),
+			];
+			for (const step of allSteps) {
+				if (!/^actions\/cache(?:\/(?:restore|save))?@/.test(step.uses ?? "")) continue;
+				const cachePath = String(step.with?.path ?? "");
+				if (/\bnode_modules\b/.test(cachePath)) {
+					offenders.push(`${file} (${step.name ?? step.id ?? "unnamed"}): ${cachePath}`);
+				}
+			}
+		}
+		expect(offenders).toEqual([]);
 	});
 });

@@ -1,21 +1,33 @@
 name: "bun install (shared cache)"
 description: >
    Ensure the root packageManager-pinned bun version is on PATH, run
-   `bun install --frozen-lockfile` with the actions/cache-backed package store,
-   then materialize the gitignored source codegen so the tree is runnable.
-   A missing or mismatched runner bun is installed in a job-local directory.
+   `bun install --frozen-lockfile` using a bounded per-runner local package store
+   on self-hosted runners (avoiding costly remote actions/cache transfers) or
+   actions/cache on ephemeral GitHub-hosted runners, then materialize the
+   gitignored source codegen so the tree is runnable.
+   A missing or mismatched runner bun is installed in a job-local directory
+   (and cached in RUNNER_TOOL_CACHE when writable).
 
 inputs:
    shell:
       description: Shell used to run this action's command steps
       required: false
       default: bash
+   cache:
+      description: >
+         Package store cache strategy: `auto` (skip remote actions/cache on self-hosted
+         runners and use a bounded per-runner local store; use actions/cache on
+         ephemeral GitHub-hosted runners), `actions` (force actions/cache), `local`
+         (use the bounded per-runner local store without actions/cache), or `none`
+         (clean job-local store with no shared cache).
+      required: false
+      default: auto
 outputs:
    bun-source:
       description: Where the pinned Bun binary came from (path, tool-cache, or install)
       value: ${{ steps.env.outputs.bun_source }}
    cache-source:
-      description: How the Bun package store was satisfied (local-warm, actions-cache-hit, or actions-cache-miss)
+      description: How the Bun package store was satisfied (local-warm, local-cold, actions-cache-hit, actions-cache-miss, or none)
       value: ${{ steps.diag.outputs.cache_source }}
    action-start-ms:
       description: Epoch milliseconds when bun-install started
@@ -27,7 +39,7 @@ outputs:
       description: Elapsed milliseconds spent detecting or installing Bun
       value: ${{ steps.diag.outputs.bun_setup_ms }}
    cache-restore-ms:
-      description: Elapsed milliseconds spent restoring the actions/cache Bun store (0 when local-warm)
+      description: Elapsed milliseconds spent restoring the actions/cache Bun store (0 when skipped)
       value: ${{ steps.diag.outputs.cache_restore_ms }}
    install-ms:
       description: Elapsed milliseconds spent in bun install --frozen-lockfile
@@ -44,6 +56,11 @@ runs:
       - name: Detect bun
         id: env
         shell: ${{ inputs.shell }}
+        env:
+           CACHE_MODE: ${{ inputs.cache }}
+           RUNNER_ENVIRONMENT: ${{ runner.environment }}
+           RUNNER_NAME: ${{ runner.name }}
+           RUNNER_TOOL_CACHE: ${{ runner.tool_cache }}
         run: |
            now_ms() {
              raw="$(date +%s%3N 2>/dev/null || true)"
@@ -60,27 +77,310 @@ runs:
              exit 1
            fi
            pin="bun-v${version}"
-           # Isolate the Bun package store under the workspace parent (`../.bun/install/cache`)
-           # so co-located runners sharing one HOME (e.g. veyyon-ci-de1 and veyyon-ci-de1-2)
-           # do not race on concurrent actions/cache extraction and bun install.
-           # Scoping HOME/USERPROFILE on the actions/cache step to cache_home lets
-           # actions/cache keep the constant literal path `~/.bun/install/cache` (one shared
-           # cache version hash across every runner) while extracting `../.bun/install/cache`
-           # into each runner's own workspace parent.
-           workspace_dir="${GITHUB_WORKSPACE:-$PWD}"
-           if [ "${RUNNER_OS:-}" = "Windows" ]; then
-             workspace_dir="$(cygpath -u "${workspace_dir}")"
+
+           # OPT79: On persistent self-hosted runners (OVH), downloading and re-extracting
+           # a ~393 MiB actions/cache tarball costs 8-15s on every hit (and 24-45s on miss+save)
+           # while a frozen install from the runner's local store takes ~0.5-1.5s warm (2.2-3.4s cold).
+           # Skip remote actions/cache on self-hosted runners by default and isolate each
+           # runner's local store under RUNNER_TOOL_CACHE; on ephemeral GitHub-hosted runners
+           # (or explicit cache=actions), preserve workspace-parent actions/cache isolation
+           # and 24h warm-lock TTL tracking.
+           requested_cache="${CACHE_MODE:-auto}"
+           case "$requested_cache" in
+             auto)
+               if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ]; then
+                 effective_cache_mode="local"
+               else
+                 effective_cache_mode="actions"
+               fi
+               ;;
+             actions|local|none)
+               effective_cache_mode="$requested_cache"
+               ;;
+             *)
+               echo "::error title=invalid bun-install cache mode::unsupported cache='${requested_cache}' (expected auto, actions, local, or none)" >&2
+               exit 1
+               ;;
+           esac
+
+           lock_hash=""
+           if [ -f "bun.lock" ]; then
+             raw_hash=""
+             if command -v sha256sum >/dev/null 2>&1; then
+               raw_hash="$(sha256sum bun.lock 2>/dev/null || true)"
+             elif command -v shasum >/dev/null 2>&1; then
+               raw_hash="$(shasum -a 256 bun.lock 2>/dev/null || true)"
+             fi
+             lock_hash="${raw_hash%% *}"
+             case "$lock_hash" in
+               *[!0-9a-fA-F]*|"") lock_hash="" ;;
+               *) [ "${#lock_hash}" -eq 64 ] || lock_hash="" ;;
+             esac
            fi
-           cache_home_posix="$(cd "${workspace_dir}/.." && pwd -P)"
-           cache_dir_posix="${cache_home_posix%/}/.bun/install/cache"
-           cache_home="${cache_home_posix}"
-           cache_dir="${cache_dir_posix}"
-           if [ "${RUNNER_OS:-}" = "Windows" ]; then
-             cache_home="$(cygpath -w "${cache_home_posix}")"
-             cache_dir="$(cygpath -w "${cache_dir_posix}")"
-           fi
-           echo "cache_home=${cache_home}" >> "$GITHUB_OUTPUT"
-           echo "cache_dir=${cache_dir}" >> "$GITHUB_OUTPUT"
+           warm_ttl_s="${VEYYON_BUN_WARM_TTL_S:-86400}"
+           case "$warm_ttl_s" in
+             ""|*[!0-9]*) warm_ttl_s=86400 ;;
+           esac
+           local_ttl_s="${VEYYON_BUN_LOCAL_TTL_S:-$warm_ttl_s}"
+           case "$local_ttl_s" in
+             ""|*[!0-9]*) local_ttl_s="$warm_ttl_s" ;;
+           esac
+           now_epoch_s="${VEYYON_BUN_NOW_EPOCH_S:-$(date +%s)}"
+           case "$now_epoch_s" in
+             ""|*[!0-9]*) now_epoch_s="$(date +%s)" ;;
+           esac
+
+           use_actions_cache="false"
+           restore_cache="false"
+           local_cache_warm="false"
+           local_cache_persistent="false"
+           cache_pruned="false"
+           cache_home=""
+           cache_dir=""
+
+           case "$effective_cache_mode" in
+             actions)
+               use_actions_cache="true"
+               # Isolate the Bun package store under the workspace parent (`../.bun/install/cache`)
+               # so co-located runners sharing one HOME (e.g. veyyon-ci-de1 and veyyon-ci-de1-2)
+               # do not race on concurrent actions/cache extraction and bun install.
+               # Scoping HOME/USERPROFILE on the actions/cache step to cache_home lets
+               # actions/cache keep the constant literal path `~/.bun/install/cache` (one shared
+               # cache version hash across every runner) while extracting `../.bun/install/cache`
+               # into each runner's own workspace parent.
+               workspace_dir="${GITHUB_WORKSPACE:-$PWD}"
+               if [ "${RUNNER_OS:-}" = "Windows" ]; then
+                 workspace_dir="$(cygpath -u "${workspace_dir}")"
+               fi
+               cache_home_posix="$(cd "${workspace_dir}/.." && pwd -P)"
+               cache_dir_posix="${cache_home_posix%/}/.bun/install/cache"
+               cache_home="${cache_home_posix}"
+               cache_dir="${cache_dir_posix}"
+               if [ "${RUNNER_OS:-}" = "Windows" ]; then
+                 cache_home="$(cygpath -w "${cache_home_posix}")"
+                 cache_dir="$(cygpath -w "${cache_dir_posix}")"
+               fi
+
+               # Skip the ~393 MB actions/cache download/extract when this runner's own isolated
+               # store passed a frozen install for the exact bun.lock hash within the last 24h
+               # from its last real actions/cache restore.
+               warm_file="${cache_home_posix%/}/.bun/install/.veyyon-warm-locks"
+               warm_expired=false
+               warm_age=""
+               if [ -n "$lock_hash" ] && [ -d "$cache_dir_posix" ] && [ ! -L "$cache_dir_posix" ] && [ -f "$warm_file" ] && [ ! -L "$warm_file" ] && [ -r "$warm_file" ]; then
+                 if [ -n "$(ls -A "$cache_dir_posix" 2>/dev/null || true)" ]; then
+                   restored_at=""
+                   while IFS=' ' read -r entry_hash entry_ts _extra || [ -n "${entry_hash:-}" ]; do
+                     if [ "$entry_hash" = "$lock_hash" ]; then
+                       restored_at="${entry_ts:-}"
+                       break
+                     fi
+                   done < "$warm_file" 2>/dev/null || true
+                   case "$restored_at" in
+                     ""|*[!0-9]*) ;;
+                     *)
+                       if [ "${#restored_at}" -le 15 ]; then
+                         warm_age=$((10#$now_epoch_s - 10#$restored_at))
+                         if [ "$warm_age" -ge 0 ] && [ "$warm_age" -lt $((10#$warm_ttl_s)) ]; then
+                           local_cache_warm="true"
+                         elif [ "$warm_age" -ge $((10#$warm_ttl_s)) ]; then
+                           warm_expired=true
+                         fi
+                       fi
+                       ;;
+                   esac
+                 fi
+               fi
+               if [ "$local_cache_warm" = "true" ]; then
+                 restore_cache="false"
+                 echo "local bun store already warm for lockfile ${lock_hash} (age=${warm_age}s < ${warm_ttl_s}s); skipping actions/cache restore"
+               else
+                 restore_cache="true"
+                 if [ "$warm_expired" = "true" ]; then
+                   echo "local bun store warm stamp expired for lockfile ${lock_hash} (age=${warm_age}s >= ${warm_ttl_s}s); refreshing via actions/cache"
+                 fi
+               fi
+               ;;
+             none)
+               cache_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/bun-cache-none.XXXXXX")"
+               if [ "${RUNNER_OS:-}" = "Windows" ] && command -v cygpath >/dev/null 2>&1; then
+                 cache_dir="$(cygpath -w "${cache_dir}")"
+               fi
+               ;;
+             local)
+               # Allow standard runner names including spaces (e.g. "GitHub Actions 42") by
+               # normalizing spaces to underscores, while strictly rejecting path traversal,
+               # path separators, leading/trailing spaces, and control characters.
+               safe_runner_name=""
+               runner_name_re='^[A-Za-z0-9]([A-Za-z0-9 ._-]*[A-Za-z0-9._-])?$'
+               if [ -n "${RUNNER_NAME:-}" ]; then
+                 if ! [[ "$RUNNER_NAME" =~ $runner_name_re ]] || [[ "$RUNNER_NAME" == *..* ]]; then
+                   echo "::error title=unsafe bun local cache runner name::RUNNER_NAME='${RUNNER_NAME}' is not a safe basename" >&2
+                   exit 1
+                 fi
+                 safe_runner_name="${RUNNER_NAME// /_}"
+               fi
+               if [ -n "${RUNNER_TOOL_CACHE:-}" ] && [ -n "$safe_runner_name" ]; then
+                 case "$RUNNER_TOOL_CACHE" in
+                   /*|[A-Za-z]:[\\/]*) ;;
+                   *)
+                     echo "::error title=unsafe bun local cache root::RUNNER_TOOL_CACHE must be an absolute path" >&2
+                     exit 1
+                     ;;
+                 esac
+                 if [ -L "$RUNNER_TOOL_CACHE" ] || [ ! -d "$RUNNER_TOOL_CACHE" ] || [ ! -w "$RUNNER_TOOL_CACHE" ]; then
+                   echo "::error title=unsafe bun local cache root::RUNNER_TOOL_CACHE must be an existing writable non-symlink directory" >&2
+                   exit 1
+                 fi
+                 tool_cache_real="$(cd "$RUNNER_TOOL_CACHE" && pwd -P)"
+                 workspace_real=""
+                 if [ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "$GITHUB_WORKSPACE" ]; then
+                   workspace_real="$(cd "$GITHUB_WORKSPACE" && pwd -P)"
+                 fi
+                 runner_temp_real=""
+                 if [ -n "${RUNNER_TEMP:-}" ] && [ -d "$RUNNER_TEMP" ]; then
+                   runner_temp_real="$(cd "$RUNNER_TEMP" && pwd -P)"
+                 fi
+                 cache_parent="${tool_cache_real}/veyyon-bun-cache"
+                 cache_dir="${cache_parent}/${safe_runner_name}"
+                 stamp_file="${cache_parent}/.${safe_runner_name}.created"
+                 if [ -n "$workspace_real" ]; then
+                   case "${cache_dir}/" in
+                     "${workspace_real}/"*)
+                       echo "::error title=unsafe bun local cache path::local cache must sit outside GITHUB_WORKSPACE" >&2
+                       exit 1
+                       ;;
+                   esac
+                 fi
+                 if [ -n "$runner_temp_real" ]; then
+                   case "${cache_dir}/" in
+                     "${runner_temp_real}/"*)
+                       echo "::error title=unsafe bun local cache path::local cache must sit outside RUNNER_TEMP" >&2
+                       exit 1
+                       ;;
+                   esac
+                 fi
+                 if [ -L "$cache_parent" ]; then
+                   echo "::error title=unsafe bun local cache parent::${cache_parent} must not be a symlink" >&2
+                   exit 1
+                 elif [ -e "$cache_parent" ] && [ ! -d "$cache_parent" ]; then
+                   echo "::error title=unsafe bun local cache parent::${cache_parent} must be a directory" >&2
+                   exit 1
+                 fi
+                 mkdir -p -- "$cache_parent"
+                 if [ -L "$cache_parent" ] || [ ! -d "$cache_parent" ]; then
+                   echo "::error title=unsafe bun local cache parent::${cache_parent} must be a non-symlink directory" >&2
+                   exit 1
+                 fi
+                 if [ -L "$cache_dir" ]; then
+                   echo "::error title=unsafe bun local cache dir::${cache_dir} must not be a symlink" >&2
+                   exit 1
+                 elif [ -e "$cache_dir" ] && [ ! -d "$cache_dir" ]; then
+                   echo "::error title=unsafe bun local cache dir::${cache_dir} must be a directory" >&2
+                   exit 1
+                 fi
+                 if [ -L "$stamp_file" ]; then
+                   echo "::error title=unsafe bun local cache stamp::${stamp_file} must not be a symlink" >&2
+                   exit 1
+                 elif [ -e "$stamp_file" ] && [ ! -f "$stamp_file" ]; then
+                   echo "::error title=unsafe bun local cache stamp::${stamp_file} must be a regular file" >&2
+                   exit 1
+                 fi
+                 max_kib="${BUN_LOCAL_CACHE_MAX_KIB:-2097152}"
+                 if ! [[ "$max_kib" =~ ^[0-9]+$ ]]; then
+                   echo "::error title=invalid bun local cache ceiling::BUN_LOCAL_CACHE_MAX_KIB='${max_kib}' is not numeric" >&2
+                   exit 1
+                 fi
+                 write_local_stamp() {
+                   local target_stamp="$1" ts="$2" tmp_stamp=""
+                   [ ! -L "$target_stamp" ] || return 0
+                   tmp_stamp="$(mktemp "${cache_parent}/.${safe_runner_name}.created.XXXXXX" 2>/dev/null || true)"
+                   [ -n "$tmp_stamp" ] || return 0
+                   if printf '%s\n' "$ts" > "$tmp_stamp" 2>/dev/null; then
+                     mv -f "$tmp_stamp" "$target_stamp" 2>/dev/null || rm -f "$tmp_stamp" 2>/dev/null || true
+                   else
+                     rm -f "$tmp_stamp" 2>/dev/null || true
+                   fi
+                 }
+                 reset_local_cache_dir() {
+                   if [ "$(uname -s 2>/dev/null || true)" = "Linux" ]; then
+                     rm -rf --one-file-system --preserve-root=all -- "$cache_dir" 2>/dev/null || return 1
+                   else
+                     rm -rf -- "$cache_dir" 2>/dev/null || return 1
+                   fi
+                   mkdir -p -- "$cache_dir" 2>/dev/null || return 1
+                   [ -d "$cache_dir" ] && [ ! -L "$cache_dir" ]
+                 }
+                 if [ -d "$cache_dir" ]; then
+                   local_cache_persistent="true"
+                   needs_reset="false"
+                   reset_reason=""
+                   # Enforce a 24h store-age refresh ceiling anchored to store creation/reset
+                   # so silent corruption self-heals even without triggering an install error.
+                   if [ -f "$stamp_file" ]; then
+                     created_at=""
+                     if [ -r "$stamp_file" ]; then
+                       IFS= read -r created_at < "$stamp_file" 2>/dev/null || true
+                     fi
+                     if [[ "$created_at" =~ ^[0-9]{1,15}$ ]]; then
+                       store_age=$((10#$now_epoch_s - 10#$created_at))
+                       if [ "$store_age" -lt 0 ]; then
+                         needs_reset="true"
+                         reset_reason="future local store creation stamp (created_at=${created_at} > now=${now_epoch_s})"
+                       elif [ "$store_age" -ge $((10#$local_ttl_s)) ]; then
+                         needs_reset="true"
+                         reset_reason="local store TTL expired (age=${store_age}s >= ${local_ttl_s}s)"
+                       fi
+                     else
+                       needs_reset="true"
+                       reset_reason="invalid or unreadable local store creation stamp"
+                     fi
+                   else
+                     write_local_stamp "$stamp_file" "$now_epoch_s"
+                   fi
+                   if [ "$needs_reset" = "false" ]; then
+                     du_ok=true
+                     du_out="$(du -sk -- "$cache_dir" 2>/dev/null)" || du_ok=false
+                     cache_kib="${du_out%%[[:space:]]*}"
+                     if [ "$du_ok" != "true" ] || ! [[ "$cache_kib" =~ ^[0-9]+$ ]]; then
+                       echo "::warning title=bun local cache size check failed::cannot measure ${cache_dir}; resetting local store" >&2
+                       needs_reset="true"
+                       reset_reason="du measurement failed"
+                     elif (( 10#$cache_kib > 10#$max_kib )); then
+                       needs_reset="true"
+                       reset_reason="size ${cache_kib} KiB exceeded ceiling ${max_kib} KiB"
+                     fi
+                   fi
+                   if [ "$needs_reset" = "true" ]; then
+                     if reset_local_cache_dir; then
+                       cache_pruned="true"
+                       write_local_stamp "$stamp_file" "$now_epoch_s"
+                       echo "local bun store reset (${reset_reason}): ${cache_dir}"
+                     else
+                       echo "::warning title=bun local cache reset failed::could not reset ${cache_dir} (${reset_reason}); falling back to job-local cache" >&2
+                       cache_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/bun-cache-local.XXXXXX")"
+                       local_cache_persistent="false"
+                     fi
+                   fi
+                 else
+                   mkdir -p -- "$cache_dir"
+                   if [ -L "$cache_dir" ] || [ ! -d "$cache_dir" ]; then
+                     echo "::error title=unsafe bun local cache dir::${cache_dir} must be a non-symlink directory" >&2
+                     exit 1
+                   fi
+                   local_cache_persistent="true"
+                   write_local_stamp "$stamp_file" "$now_epoch_s"
+                 fi
+               else
+                 cache_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/bun-cache-local.XXXXXX")"
+                 local_cache_persistent="false"
+               fi
+               if [ "${RUNNER_OS:-}" = "Windows" ] && command -v cygpath >/dev/null 2>&1; then
+                 cache_dir="$(cygpath -w "${cache_dir}")"
+               fi
+               ;;
+           esac
+
            echo "BUN_INSTALL_CACHE_DIR=${cache_dir}" >> "$GITHUB_ENV"
            installed=""
            if command -v bun >/dev/null 2>&1; then
@@ -92,10 +392,12 @@ runs:
              tool_dir="${tool_parent}/bun-${pin}"
              if [ ! -L "$tool_parent" ] && [ -d "$tool_dir" ] && [ ! -L "$tool_dir" ]; then
                candidate=""
-               if [ -f "${tool_dir}/bin/bun" ] && [ -x "${tool_dir}/bin/bun" ] && [ ! -L "${tool_dir}/bin/bun" ]; then
-                 candidate="${tool_dir}/bin/bun"
-               elif [ -f "${tool_dir}/bin/bun.exe" ] && [ -x "${tool_dir}/bin/bun.exe" ] && [ ! -L "${tool_dir}/bin/bun.exe" ]; then
+               # Check bun.exe before bun because MSYS2/Git Bash treats `-f bin/bun` as
+               # matching `bin/bun.exe`, which would otherwise bypass the Windows bunx.exe branch.
+               if [ -f "${tool_dir}/bin/bun.exe" ] && [ -x "${tool_dir}/bin/bun.exe" ] && [ ! -L "${tool_dir}/bin/bun.exe" ]; then
                  candidate="${tool_dir}/bin/bun.exe"
+               elif [ -f "${tool_dir}/bin/bun" ] && [ -x "${tool_dir}/bin/bun" ] && [ ! -L "${tool_dir}/bin/bun" ]; then
+                 candidate="${tool_dir}/bin/bun"
                fi
                if [ -n "$candidate" ]; then
                  cached_version="$("$candidate" --version 2>/dev/null || true)"
@@ -121,12 +423,12 @@ runs:
              fi
            fi
            if [ "$installed" = "$version" ]; then
-             echo "setup_bun=false" >> "$GITHUB_OUTPUT"
-             echo "bun_source=path" >> "$GITHUB_OUTPUT"
+             setup_bun="false"
+             bun_source="path"
              echo "bun present at pinned version: $installed"
            elif [ -n "$tool_bun_bin" ]; then
-             echo "setup_bun=false" >> "$GITHUB_OUTPUT"
-             echo "bun_source=tool-cache" >> "$GITHUB_OUTPUT"
+             setup_bun="false"
+             bun_source="tool-cache"
              if [ "${RUNNER_OS:-}" = "Windows" ]; then
                cygpath -w "${tool_bun_bin}" >> "$GITHUB_PATH"
              else
@@ -135,8 +437,8 @@ runs:
              echo "bun present in tool cache at pinned version: $version (${tool_bun_bin})"
            else
              bun_install="${RUNNER_TEMP}/bun-${pin}"
-             echo "setup_bun=true" >> "$GITHUB_OUTPUT"
-             echo "bun_source=install" >> "$GITHUB_OUTPUT"
+             setup_bun="true"
+             bun_source="install"
              echo "BUN_INSTALL=${bun_install}" >> "$GITHUB_ENV"
              if [ "${RUNNER_OS:-}" = "Windows" ]; then
                cygpath -w "${bun_install}/bin" >> "$GITHUB_PATH"
@@ -145,74 +447,22 @@ runs:
              fi
              echo "bun ${installed:-missing}; installing pinned ${version} in job-local storage"
            fi
-           # Persistent self-hosted runners keep their isolated `../.bun/install/cache`
-           # directory on disk across jobs. Skip the ~393 MB actions/cache download/extract
-           # when this runner's own isolated store passed a frozen install for the exact
-           # bun.lock hash within the last 24h from its last real actions/cache restore.
-           # Keeping `.veyyon-warm-locks` under `cache_home` preserves per-runner isolation
-           # on hosts with co-located runners sharing HOME, and anchoring the TTL to the
-           # last real actions/cache restore ensures silent store corruption self-heals.
-           lock_hash=""
-           if [ -f "bun.lock" ]; then
-             raw_hash=""
-             if command -v sha256sum >/dev/null 2>&1; then
-               raw_hash="$(sha256sum bun.lock 2>/dev/null || true)"
-             elif command -v shasum >/dev/null 2>&1; then
-               raw_hash="$(shasum -a 256 bun.lock 2>/dev/null || true)"
-             fi
-             lock_hash="${raw_hash%% *}"
-             case "$lock_hash" in
-               *[!0-9a-fA-F]*|"") lock_hash="" ;;
-               *) [ "${#lock_hash}" -eq 64 ] || lock_hash="" ;;
-             esac
-           fi
-           warm_ttl_s="${VEYYON_BUN_WARM_TTL_S:-86400}"
-           case "$warm_ttl_s" in
-             ""|*[!0-9]*) warm_ttl_s=86400 ;;
-           esac
-           now_epoch_s="${VEYYON_BUN_NOW_EPOCH_S:-$(date +%s)}"
-           case "$now_epoch_s" in
-             ""|*[!0-9]*) now_epoch_s="$(date +%s)" ;;
-           esac
-           warm_file="${cache_home_posix%/}/.bun/install/.veyyon-warm-locks"
-           local_cache_warm=false
-           warm_expired=false
-           warm_age=""
-           if [ -n "$lock_hash" ] && [ -d "$cache_dir_posix" ] && [ ! -L "$cache_dir_posix" ] && [ -f "$warm_file" ] && [ ! -L "$warm_file" ] && [ -r "$warm_file" ]; then
-             if [ -n "$(ls -A "$cache_dir_posix" 2>/dev/null || true)" ]; then
-               restored_at=""
-               while IFS=' ' read -r entry_hash entry_ts _extra || [ -n "${entry_hash:-}" ]; do
-                 if [ "$entry_hash" = "$lock_hash" ]; then
-                   restored_at="${entry_ts:-}"
-                 fi
-               done < "$warm_file" 2>/dev/null || true
-               case "$restored_at" in
-                 ""|*[!0-9]*) ;;
-                 *)
-                   warm_age=$((now_epoch_s - restored_at))
-                   if [ "$warm_age" -ge 0 ] && [ "$warm_age" -lt "$warm_ttl_s" ]; then
-                     local_cache_warm=true
-                   elif [ "$warm_age" -ge "$warm_ttl_s" ]; then
-                     warm_expired=true
-                   fi
-                   ;;
-               esac
-             fi
-           fi
-           if [ "$local_cache_warm" = "true" ]; then
-             echo "restore_cache=false" >> "$GITHUB_OUTPUT"
-             echo "local_cache_warm=true" >> "$GITHUB_OUTPUT"
-             echo "local bun store already warm for lockfile ${lock_hash} (age=${warm_age}s < ${warm_ttl_s}s); skipping actions/cache restore"
-           else
-             echo "restore_cache=true" >> "$GITHUB_OUTPUT"
-             echo "local_cache_warm=false" >> "$GITHUB_OUTPUT"
-             if [ "$warm_expired" = "true" ]; then
-               echo "local bun store warm stamp expired for lockfile ${lock_hash} (age=${warm_age}s >= ${warm_ttl_s}s); refreshing via actions/cache"
-             fi
-           fi
-           echo "lock_hash=${lock_hash}" >> "$GITHUB_OUTPUT"
-           echo "action_start_ms=${action_start_ms}" >> "$GITHUB_OUTPUT"
-           echo "detect_end_ms=$(now_ms)" >> "$GITHUB_OUTPUT"
+           {
+             echo "cache_home=${cache_home}"
+             echo "cache_dir=${cache_dir}"
+             echo "use_actions_cache=${use_actions_cache}"
+             echo "restore_cache=${restore_cache}"
+             echo "local_cache_warm=${local_cache_warm}"
+             echo "local_cache_persistent=${local_cache_persistent}"
+             echo "cache_mode=${effective_cache_mode}"
+             echo "cache_pruned=${cache_pruned}"
+             echo "lock_hash=${lock_hash}"
+             echo "setup_bun=${setup_bun}"
+             echo "bun_source=${bun_source}"
+             echo "action_start_ms=${action_start_ms}"
+             echo "detect_end_ms=$(now_ms)"
+           } >> "$GITHUB_OUTPUT"
+
       - name: Install bun when absent or mismatched
         id: install_bun
         if: steps.env.outputs.setup_bun == 'true'
@@ -256,10 +506,11 @@ runs:
            # later shards on a runner with a drifted system Bun skip the download.
            if [ -n "${RUNNER_TOOL_CACHE:-}" ] && [ -d "${RUNNER_TOOL_CACHE}" ] && [ -w "${RUNNER_TOOL_CACHE}" ] && [ ! -L "${RUNNER_TOOL_CACHE}" ]; then
              installed_bin=""
-             if [ -f "${BUN_INSTALL}/bin/bun" ] && [ -x "${BUN_INSTALL}/bin/bun" ]; then
-               installed_bin="${BUN_INSTALL}/bin/bun"
-             elif [ -f "${BUN_INSTALL}/bin/bun.exe" ] && [ -x "${BUN_INSTALL}/bin/bun.exe" ]; then
+             # Check bun.exe before bun so MSYS2/Git Bash takes the Windows bunx.exe path.
+             if [ -f "${BUN_INSTALL}/bin/bun.exe" ] && [ -x "${BUN_INSTALL}/bin/bun.exe" ]; then
                installed_bin="${BUN_INSTALL}/bin/bun.exe"
+             elif [ -f "${BUN_INSTALL}/bin/bun" ] && [ -x "${BUN_INSTALL}/bin/bun" ]; then
+               installed_bin="${BUN_INSTALL}/bin/bun"
              fi
              if [ -n "$installed_bin" ]; then
                tool_parent="${RUNNER_TOOL_CACHE}/veyyon-bun"
@@ -309,7 +560,7 @@ runs:
 
       - name: Cache bun store
         id: cache
-        if: steps.env.outputs.restore_cache == 'true'
+        if: steps.env.outputs.use_actions_cache == 'true' && steps.env.outputs.restore_cache == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         env:
            HOME: ${{ steps.env.outputs.cache_home }}
@@ -333,6 +584,10 @@ runs:
         env:
            CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
            EXPECTED_CACHE: ${{ steps.env.outputs.cache_dir }}
+           CACHE_MODE: ${{ steps.env.outputs.cache_mode }}
+           CACHE_PRUNED: ${{ steps.env.outputs.cache_pruned }}
+           USE_ACTIONS_CACHE: ${{ steps.env.outputs.use_actions_cache }}
+           RESTORE_CACHE: ${{ steps.env.outputs.restore_cache }}
            LOCAL_CACHE_WARM: ${{ steps.env.outputs.local_cache_warm }}
            BUN_SOURCE: ${{ steps.env.outputs.bun_source }}
            ACTION_START_MS: ${{ steps.env.outputs.action_start_ms }}
@@ -355,48 +610,70 @@ runs:
                case "${CACHE_START_MS:-}" in
                  ""|*[!0-9]*) ;;
                  *)
-                   bun_setup_ms=$((CACHE_START_MS - ACTION_START_MS))
+                   bun_setup_ms=$((10#$CACHE_START_MS - 10#$ACTION_START_MS))
                    if [ "$bun_setup_ms" -lt 0 ]; then bun_setup_ms=0; fi
-                   if [ "${LOCAL_CACHE_WARM:-false}" != "true" ]; then
-                     cache_restore_ms=$((diag_start_ms - CACHE_START_MS))
+                   if [ "${USE_ACTIONS_CACHE:-true}" = "true" ] && [ "${RESTORE_CACHE:-true}" = "true" ] && [ "${LOCAL_CACHE_WARM:-false}" != "true" ]; then
+                     cache_restore_ms=$((10#$diag_start_ms - 10#$CACHE_START_MS))
                      if [ "$cache_restore_ms" -lt 0 ]; then cache_restore_ms=0; fi
                    fi
                    ;;
                esac
                ;;
            esac
-           if [ "${LOCAL_CACHE_WARM:-false}" = "true" ]; then
-             cache_source="local-warm"
-           elif [ "${CACHE_HIT:-false}" = "true" ]; then
-             cache_source="actions-cache-hit"
-           else
-             cache_source="actions-cache-miss"
+
+           # 1. Effective cache and environment inspection
+           effective_cache="$(bun pm cache 2>/dev/null || true)"
+           expected_cache="${EXPECTED_CACHE:-${BUN_INSTALL_CACHE_DIR:-${HOME}/.bun/install/cache}}"
+           expected_cache_posix="${expected_cache}"
+           if [ "${RUNNER_OS:-}" = "Windows" ] && command -v cygpath >/dev/null 2>&1; then
+             expected_cache_posix="$(cygpath -u "${expected_cache}" 2>/dev/null || printf '%s' "${expected_cache}")"
            fi
+           cache_populated=false
+           if [ -d "${expected_cache_posix}" ] && [ -n "$(ls -A "${expected_cache_posix}" 2>/dev/null || true)" ]; then
+             cache_populated=true
+           fi
+           case "${CACHE_MODE:-actions}" in
+             none)
+               cache_source="none"
+               ;;
+             local)
+               if [ "$cache_populated" = "true" ]; then
+                 cache_source="local-warm"
+               else
+                 cache_source="local-cold"
+               fi
+               ;;
+             *)
+               if [ "${LOCAL_CACHE_WARM:-false}" = "true" ]; then
+                 cache_source="local-warm"
+               elif [ "${CACHE_HIT:-false}" = "true" ]; then
+                 cache_source="actions-cache-hit"
+               else
+                 cache_source="actions-cache-miss"
+               fi
+               ;;
+           esac
            if [ -n "${GITHUB_OUTPUT:-}" ] && [ -d "$(dirname "${GITHUB_OUTPUT}")" ]; then
              echo "cache_source=${cache_source}" >> "$GITHUB_OUTPUT"
              echo "bun_setup_ms=${bun_setup_ms}" >> "$GITHUB_OUTPUT"
              echo "cache_restore_ms=${cache_restore_ms}" >> "$GITHUB_OUTPUT"
            fi
 
-           # 1. Effective cache and environment inspection
-           effective_cache="$(bun pm cache 2>/dev/null || true)"
            echo "bun pm cache: ${effective_cache:-<failed to query>}"
            echo "BUN_INSTALL=${BUN_INSTALL:-<unset>}"
            echo "BUN_INSTALL_CACHE_DIR=${BUN_INSTALL_CACHE_DIR:-<unset>}"
            echo "HOME=${HOME:-<unset>}"
            echo "RUNNER_NAME=${RUNNER_NAME:-<unset>}"
+           echo "cache_mode: ${CACHE_MODE:-actions}"
+           echo "use_actions_cache: ${USE_ACTIONS_CACHE:-true}"
            echo "cache-hit: ${CACHE_HIT:-false}"
+           echo "cache_pruned: ${CACHE_PRUNED:-false}"
            echo "cache-source: ${cache_source}"
            echo "bun-source: ${BUN_SOURCE:-unknown}"
-           expected_cache="${EXPECTED_CACHE:-${HOME}/.bun/install/cache}"
-           cache_populated=false
-           if [ -d "${expected_cache}" ] && [ -n "$(ls -A "${expected_cache}" 2>/dev/null || true)" ]; then
-             cache_populated=true
-           fi
            echo "expected cached path: ${expected_cache}"
            echo "cache-populated: ${cache_populated}"
 
-           echo "::notice title=Bun cache diagnostic::effective_cache=${effective_cache:-unknown}, expected_cache=${expected_cache}, cache_hit=${CACHE_HIT:-false}, cache_populated=${cache_populated}, cache_source=${cache_source}, bun_source=${BUN_SOURCE:-unknown}, bun_setup_ms=${bun_setup_ms}, cache_restore_ms=${cache_restore_ms}, runner=${RUNNER_NAME:-unknown}, BUN_INSTALL=${BUN_INSTALL:-unset}"
+           echo "::notice title=Bun cache diagnostic::effective_cache=${effective_cache:-unknown}, expected_cache=${expected_cache}, cache_mode=${CACHE_MODE:-actions}, use_actions_cache=${USE_ACTIONS_CACHE:-true}, cache_hit=${CACHE_HIT:-false}, cache_populated=${cache_populated}, cache_pruned=${CACHE_PRUNED:-false}, cache_source=${cache_source}, bun_source=${BUN_SOURCE:-unknown}, bun_setup_ms=${bun_setup_ms}, cache_restore_ms=${cache_restore_ms}, runner=${RUNNER_NAME:-unknown}, BUN_INSTALL=${BUN_INSTALL:-unset}"
 
            # 2. Read only the allowed [install.cache] scalar settings.
            for cfg in "bunfig.toml" "${HOME}/.bunfig.toml"; do
@@ -454,6 +731,11 @@ runs:
            LOCK_HASH: ${{ steps.env.outputs.lock_hash }}
            CACHE_HOME: ${{ steps.env.outputs.cache_home }}
            RESTORE_CACHE: ${{ steps.env.outputs.restore_cache }}
+           CACHE_MODE: ${{ steps.env.outputs.cache_mode }}
+           CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+           LOCAL_CACHE_PERSISTENT: ${{ steps.env.outputs.local_cache_persistent }}
+           RUNNER_NAME: ${{ runner.name }}
+           RUNNER_TOOL_CACHE: ${{ runner.tool_cache }}
         run: |
            now_ms() {
              raw="$(date +%s%3N 2>/dev/null || true)"
@@ -461,6 +743,19 @@ runs:
                *[!0-9]*|"") printf '%s000\n' "$(date +%s)" ;;
                *) printf '%s\n' "$raw" ;;
              esac
+           }
+           dir_kib() {
+             local target="$1" du_out kib
+             if [ -n "$target" ] && [ -d "$target" ]; then
+               du_out="$(du -sk -- "$target" 2>/dev/null || printf '0\n')"
+               kib="${du_out%%[[:space:]]*}"
+               case "$kib" in
+                 *[!0-9]*|"") printf '0\n' ;;
+                 *) printf '%s\n' "$kib" ;;
+               esac
+             else
+               printf '0\n'
+             fi
            }
            warm_parent_dir() {
              if [ -n "${CACHE_HOME:-}" ]; then
@@ -488,13 +783,13 @@ runs:
              fi
              warm_dir="$(warm_parent_dir 2>/dev/null || true)"
              [ -n "$warm_dir" ] || return 0
-             cache_dir="${BUN_INSTALL_CACHE_DIR:-${warm_dir}/cache}"
+             warm_cache_dir="${BUN_INSTALL_CACHE_DIR:-${warm_dir}/cache}"
              if [ "${RUNNER_OS:-}" = "Windows" ] && command -v cygpath >/dev/null 2>&1; then
-               cache_dir="$(cygpath -u "$cache_dir" 2>/dev/null || printf '%s' "$cache_dir")"
+               warm_cache_dir="$(cygpath -u "$warm_cache_dir" 2>/dev/null || printf '%s' "$warm_cache_dir")"
              fi
              warm_file="${warm_dir}/.veyyon-warm-locks"
-             [ -d "$cache_dir" ] && [ ! -L "$cache_dir" ] || return 0
-             [ -n "$(ls -A "$cache_dir" 2>/dev/null || true)" ] || return 0
+             [ -d "$warm_cache_dir" ] && [ ! -L "$warm_cache_dir" ] || return 0
+             [ -n "$(ls -A "$warm_cache_dir" 2>/dev/null || true)" ] || return 0
              [ ! -L "$warm_dir" ] && [ ! -L "$warm_file" ] || return 0
              mkdir -p "$warm_dir" 2>/dev/null || return 0
              tmp_warm="$(mktemp "${warm_dir}/.veyyon-warm-locks.XXXXXX" 2>/dev/null || true)"
@@ -506,6 +801,9 @@ runs:
              case "$restored_at" in
                ""|*[!0-9]*) rm -f "$tmp_warm" 2>/dev/null || true; return 0 ;;
              esac
+             # Write the newest entry first, then copy up to 15 others so alternating
+             # branches never evict each other from the warm-lock ring.
+             printf '%s %s\n' "$LOCK_HASH" "$restored_at" > "$tmp_warm" 2>/dev/null || { rm -f "$tmp_warm" 2>/dev/null || true; return 0; }
              if [ -f "$warm_file" ] && [ -r "$warm_file" ]; then
                kept=0
                while IFS=' ' read -r existing_hash existing_ts _extra || [ -n "${existing_hash:-}" ]; do
@@ -519,7 +817,6 @@ runs:
                  if [ "$kept" -ge 15 ]; then break; fi
                done < "$warm_file" 2>/dev/null || true
              fi
-             printf '%s %s\n' "$LOCK_HASH" "$restored_at" >> "$tmp_warm" 2>/dev/null || { rm -f "$tmp_warm" 2>/dev/null || true; return 0; }
              mv -f "$tmp_warm" "$warm_file" 2>/dev/null || rm -f "$tmp_warm" 2>/dev/null || true
            }
            evict_warm_lock() {
@@ -551,27 +848,102 @@ runs:
                rm -f "$tmp_warm" "$warm_file" 2>/dev/null || true
              fi
            }
+           discard_damaged_local_store() {
+             [ "${CACHE_MODE:-actions}" = "local" ] || return 0
+             [ "${LOCAL_CACHE_PERSISTENT:-false}" = "true" ] || return 0
+             [ -n "${RUNNER_TOOL_CACHE:-}" ] && [ -n "${RUNNER_NAME:-}" ] || return 0
+             local runner_name_re='^[A-Za-z0-9]([A-Za-z0-9 ._-]*[A-Za-z0-9._-])?$'
+             if ! [[ "$RUNNER_NAME" =~ $runner_name_re ]] || [[ "$RUNNER_NAME" == *..* ]]; then
+               return 0
+             fi
+             local safe_runner_name="${RUNNER_NAME// /_}"
+             case "$RUNNER_TOOL_CACHE" in
+               /*|[A-Za-z]:[\\/]*) ;;
+               *) return 0 ;;
+             esac
+             [ ! -L "$RUNNER_TOOL_CACHE" ] && [ -d "$RUNNER_TOOL_CACHE" ] && [ -w "$RUNNER_TOOL_CACHE" ] || return 0
+             local tool_cache_real cache_parent expected_dir stamp_file workspace_real="" runner_temp_real=""
+             tool_cache_real="$(cd "$RUNNER_TOOL_CACHE" && pwd -P 2>/dev/null || true)"
+             [ -n "$tool_cache_real" ] || return 0
+             cache_parent="${tool_cache_real}/veyyon-bun-cache"
+             expected_dir="${cache_parent}/${safe_runner_name}"
+             stamp_file="${cache_parent}/.${safe_runner_name}.created"
+             [ ! -L "$cache_parent" ] && [ -d "$cache_parent" ] || return 0
+             [ ! -L "$expected_dir" ] && [ -d "$expected_dir" ] || return 0
+             if [ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "$GITHUB_WORKSPACE" ]; then
+               workspace_real="$(cd "$GITHUB_WORKSPACE" && pwd -P 2>/dev/null || true)"
+               case "${expected_dir}/" in
+                 "${workspace_real}/"*) return 0 ;;
+               esac
+             fi
+             if [ -n "${RUNNER_TEMP:-}" ] && [ -d "$RUNNER_TEMP" ]; then
+               runner_temp_real="$(cd "$RUNNER_TEMP" && pwd -P 2>/dev/null || true)"
+               case "${expected_dir}/" in
+                 "${runner_temp_real}/"*) return 0 ;;
+               esac
+             fi
+             [ ! -L "$cache_dir_posix" ] && [ -d "$cache_dir_posix" ] || return 0
+             local cache_dir_real=""
+             cache_dir_real="$(cd "$cache_dir_posix" && pwd -P 2>/dev/null || true)"
+             [ "$cache_dir_real" = "$expected_dir" ] || return 0
+             if [ "$(uname -s 2>/dev/null || true)" = "Linux" ]; then
+               rm -rf --one-file-system --preserve-root=all -- "$expected_dir" 2>/dev/null || {
+                 echo "::warning title=bun local store reset failed::could not discard damaged local store at ${expected_dir}" >&2
+                 return 0
+               }
+             else
+               rm -rf -- "$expected_dir" 2>/dev/null || {
+                 echo "::warning title=bun local store reset failed::could not discard damaged local store at ${expected_dir}" >&2
+                 return 0
+               }
+             fi
+             mkdir -p -- "$expected_dir" 2>/dev/null || true
+             if [ -f "$stamp_file" ] && [ ! -L "$stamp_file" ]; then
+               rm -f -- "$stamp_file" 2>/dev/null || true
+             fi
+             local_store_reset="true"
+             echo "::notice title=bun local store reset::discarded damaged local Bun store at ${expected_dir} after clean-cache retry succeeded"
+           }
+
+           cache_dir_posix="${BUN_INSTALL_CACHE_DIR:-}"
+           if [ -n "$cache_dir_posix" ] && [ "${RUNNER_OS:-}" = "Windows" ] && command -v cygpath >/dev/null 2>&1; then
+             cache_dir_posix="$(cygpath -u "$cache_dir_posix" 2>/dev/null || printf '%s' "$cache_dir_posix")"
+           fi
+           cache_kib_before="$(dir_kib "$cache_dir_posix")"
+           cache_state="cold"
+           if [ -n "$cache_dir_posix" ] && [ -d "$cache_dir_posix" ]; then
+             if [ -n "$(ls -A -- "$cache_dir_posix" 2>/dev/null || true)" ]; then
+               cache_state="warm"
+             fi
+           fi
            start_date="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date 2>/dev/null || true)"
            deps_start_ms="$(now_ms)"
            install_completed=false
            retried=false
+           local_store_reset=false
            retry_cache=""
            cleanup_retry_cache() {
              if [ -n "$retry_cache" ] && [ -d "$retry_cache" ]; then
                rm -rf -- "$retry_cache" 2>/dev/null || true
              fi
            }
-           on_signal() {
-             status=$1
-             elapsed=$SECONDS
+           emit_timing() {
+             local status_code="$1" status_label="$2" elapsed_s="$3" deps_end_ms deps_ms cache_kib_after
              deps_end_ms="$(now_ms)"
-             deps_ms=$((deps_end_ms - deps_start_ms))
+             deps_ms=$((10#$deps_end_ms - 10#$deps_start_ms))
              if [ "$deps_ms" -lt 0 ]; then deps_ms=0; fi
              if [ -n "${GITHUB_OUTPUT:-}" ] && [ -d "$(dirname "${GITHUB_OUTPUT}")" ]; then
                echo "install_ms=${deps_ms}" >> "$GITHUB_OUTPUT" || true
              fi
+             cache_kib_after="$(dir_kib "$cache_dir_posix")"
+             echo "BUN_INSTALL_METRICS status=${status_code} elapsed_s=${elapsed_s} elapsed_ms=${deps_ms} cache_mode=${CACHE_MODE:-actions} cache_hit=${CACHE_HIT:-false} cache_state=${cache_state} retried=${retried} cache_reset=${local_store_reset} cache_kib_before=${cache_kib_before} cache_kib_after=${cache_kib_after}"
+             echo "::notice title=Bun install timing::status=${status_label} elapsed=${elapsed_s}s elapsed_ms=${deps_ms} cache_mode=${CACHE_MODE:-actions} cache_state=${cache_state} retried=${retried} cache_reset=${local_store_reset} cache_kib_before=${cache_kib_before} cache_kib_after=${cache_kib_after} (start=${start_date})"
+           }
+           on_signal() {
+             status=$1
+             elapsed=$SECONDS
              cleanup_retry_cache
-             echo "::notice title=Bun install timing::status=timeout/terminated (${status}) elapsed=${elapsed}s retried=${retried} (start=${start_date})"
+             emit_timing "$status" "timeout/terminated (${status})" "$elapsed"
              trap - HUP INT TERM EXIT
              exit "$status"
            }
@@ -581,38 +953,35 @@ runs:
            on_exit() {
              status=$?
              elapsed=$SECONDS
-             deps_end_ms="$(now_ms)"
-             deps_ms=$((deps_end_ms - deps_start_ms))
-             if [ "$deps_ms" -lt 0 ]; then deps_ms=0; fi
-             if [ -n "${GITHUB_OUTPUT:-}" ] && [ -d "$(dirname "${GITHUB_OUTPUT}")" ]; then
-               echo "install_ms=${deps_ms}" >> "$GITHUB_OUTPUT" || true
-             fi
              trap - HUP INT TERM EXIT
              cleanup_retry_cache
              if [ "$install_completed" != "true" ] && [ "$status" -eq 0 ]; then
                status=143
              fi
              if [ "$status" -eq 124 ] || [ "$status" -eq 129 ] || [ "$status" -eq 130 ] || [ "$status" -eq 137 ] || [ "$status" -eq 143 ]; then
-               echo "::notice title=Bun install timing::status=timeout/terminated (${status}) elapsed=${elapsed}s retried=${retried} (start=${start_date})"
+               emit_timing "$status" "timeout/terminated (${status})" "$elapsed"
              else
-               echo "::notice title=Bun install timing::status=${status} elapsed=${elapsed}s retried=${retried} (start=${start_date})"
+               emit_timing "$status" "${status}" "$elapsed"
              fi
              exit "$status"
            }
            trap on_exit EXIT
            SECONDS=0
 
-           # A restored bun store can still hand a job a corrupt or partially
-           # written tarball, so `bun install` aborts with `Fail extracting
-           # tarball for "<pkg>"`. That blob is content-hash-named, not
-           # derivable from the package name, so we can't evict just the bad
-           # entry — instead retry once against a fresh job-local cache dir,
-           # forcing a clean re-download without mutating the persistent runner
-           # store. Skip the retry when attempt 1 was timed out or terminated
-           # so a stalled install cannot burn the prepare budget twice.
+           # A restored or persistent bun store can still hand a job a corrupt or
+           # partially written tarball, so `bun install` aborts with `Fail extracting
+           # tarball for "<pkg>"`. That blob is content-hash-named, not derivable
+           # from the package name, so we can't evict just the bad entry — instead
+           # retry once against a fresh job-local cache dir. In local mode, if the
+           # clean retry succeeds, discard the damaged persistent store within
+           # containment guards so subsequent jobs never inherit the corrupted entry.
+           # Skip the retry when attempt 1 was timed out or terminated so a stalled
+           # install cannot burn the prepare budget twice.
            attempt1_status=0
            if bun install --frozen-lockfile; then
-             record_warm_lock || true
+             if [ "${CACHE_MODE:-actions}" = "actions" ]; then
+               record_warm_lock || true
+             fi
              install_completed=true
              exit 0
            else
@@ -622,12 +991,17 @@ runs:
              install_completed=true
              exit "$attempt1_status"
            fi
-           evict_warm_lock || true
+           if [ "${CACHE_MODE:-actions}" = "actions" ]; then
+             evict_warm_lock || true
+           fi
            retried=true
            echo "::warning title=bun install retry::bun store install failed (exit ${attempt1_status}); retrying with a clean job-local cache"
            retry_cache="$(mktemp -d "${RUNNER_TEMP:-/tmp}/bun-cache-retry.XXXXXX")"
            attempt2_status=0
            bun install --frozen-lockfile --cache-dir="$retry_cache" || attempt2_status=$?
+           if [ "$attempt2_status" -eq 0 ] && [ "${CACHE_MODE:-actions}" = "local" ]; then
+             discard_damaged_local_store || true
+           fi
            install_completed=true
            exit "$attempt2_status"
 
@@ -650,13 +1024,13 @@ runs:
              status=$?
              elapsed=$SECONDS
              end_ms="$(now_ms)"
-             codegen_ms=$((end_ms - codegen_start_ms))
+             codegen_ms=$((10#$end_ms - 10#$codegen_start_ms))
              if [ "$codegen_ms" -lt 0 ]; then codegen_ms=0; fi
              total_ms=0
              case "${ACTION_START_MS:-}" in
                ""|*[!0-9]*) ;;
                *)
-                 total_ms=$((end_ms - ACTION_START_MS))
+                 total_ms=$((10#$end_ms - 10#$ACTION_START_MS))
                  if [ "$total_ms" -lt 0 ]; then total_ms=0; fi
                  ;;
              esac
