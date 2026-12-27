@@ -3,7 +3,6 @@ import * as net from "node:net";
 import * as path from "node:path";
 import {
 	getConfigRootDir,
-	getWindowsAclTimeoutMs,
 	type OwnerOnlyReadOptions,
 	readOwnerOnlyFile,
 	withOwnerOnlyWindowsAclVerification,
@@ -93,7 +92,7 @@ export async function assertNotTerminalOwned(
 					const code = (error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.name : "unknown");
 					const detail = error instanceof Error ? error.message : String(error);
 					throw new Error(
-						`Cannot establish terminal writer ownership: ${record}; step=${step}; code=${code}; elapsed=${Math.round(performance.now() - started)}ms; ACL deadline=${getWindowsAclTimeoutMs()}ms per command; ${detail}`,
+						`Cannot establish terminal writer ownership: ${record}; step=${step}; code=${code}; elapsed=${Math.round(performance.now() - started)}ms; ${detail}`,
 						{ cause: error },
 					);
 				}
