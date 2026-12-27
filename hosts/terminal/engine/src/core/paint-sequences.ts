@@ -127,20 +127,17 @@ export function windowDiffSequence(
 		buffer += relativeMoveY(firstChanged - currentScreenRow);
 	}
 	buffer += "\r";
-	let fillTexts: string[] | null = null;
-	let fillSequence = "";
+	let fills: DeccaraPlan | null = null;
 	if (deccara) {
-		const slice: string[] = new Array(lastChanged - firstChanged + 1);
+		const slice = new Array<string>(lastChanged - firstChanged + 1);
 		for (let r = firstChanged; r <= lastChanged; r++) slice[r - firstChanged] = window[r] ?? "";
-		const plan = planDeccaraFills(slice, width, firstChanged);
-		fillTexts = plan.texts;
-		fillSequence = plan.sequence;
+		fills = planDeccaraFills(slice, width, firstChanged);
 	}
 	for (let r = firstChanged; r <= lastChanged; r++) {
 		if (r > firstChanged) buffer += "\n";
-		buffer += lineRewriteSequence(fillTexts ? fillTexts[r - firstChanged] : (window[r] ?? ""), width, r, budget);
+		buffer += lineRewriteSequence(fills ? fills.texts[r - firstChanged] : (window[r] ?? ""), width, r, budget);
 	}
-	return buffer + fillSequence;
+	return fills ? buffer + fills.sequence : buffer;
 }
 
 /**
@@ -204,11 +201,7 @@ export function sameAltPaint(
 	cursor: { row: number; col: number } | undefined,
 ): boolean {
 	if (previousRows.length !== rows.length) return false;
-	if (cursor === undefined || previousCursor === undefined) {
-		if (cursor !== previousCursor) return false;
-	} else if (previousCursor.row !== cursor.row || previousCursor.col !== cursor.col) {
-		return false;
-	}
+	if (previousCursor?.row !== cursor?.row || previousCursor?.col !== cursor?.col) return false;
 	for (let r = 0; r < rows.length; r++) {
 		if (rows[r] !== previousRows[r]) return false;
 	}
@@ -252,11 +245,9 @@ export interface FullPaintInput {
 	/** Erase native scrollback (ED3) rather than push the old screen into it and clear the viewport. */
 	readonly clearScrollback: boolean;
 	/**
-	 * Whether this paint may be bounded by {@link truncateLargeConptyFrame} on ConPTY hosts. True
-	 * for bulk transcript-replacement paints — first paint, /resume, handoff, and resize geometry
-	 * rebuilds — where a multi-megabyte synchronized frame stalls conhost (#2115). False for a
-	 * user-driven `resetDisplay()` (Ctrl+O expand, thinking/setting toggles, display reset), which
-	 * must replay the whole transcript so nothing is silently dropped from scrollback (#4863).
+	 * Whether ConPTY hosts may bound this paint via {@link truncateLargeConptyFrame}. True for bulk
+	 * transcript replacements (first paint, /resume, handoff, resize) that can stall conhost (#2115);
+	 * false for user-driven `resetDisplay()` so scrollback stays complete (#4863).
 	 */
 	readonly boundConptyPaint: boolean;
 	/** Image data transmits, written after the clear and before the first row. */
@@ -284,12 +275,8 @@ export interface FullPaintReplay {
  * Map a frame-space caret into paint space: committed-prefix rows keep their index, visible-window
  * rows land after the prefix, and a caret in neither region (hidden behind the overlay gap) hides.
  */
-function paintSpaceCursor(
-	cursorPos: { row: number; col: number } | null,
-	chunkTo: number,
-	windowTop: number,
-	height: number,
-): { row: number; col: number } | null {
+function paintSpaceCursor(input: FullPaintInput): { row: number; col: number } | null {
+	const { cursorPos, chunkTo, windowTop, height } = input;
 	if (cursorPos === null) return null;
 	if (cursorPos.row < chunkTo) return cursorPos;
 	if (cursorPos.row >= windowTop && cursorPos.row < windowTop + height) {
@@ -305,11 +292,9 @@ interface BoundedReplay {
 }
 
 /**
- * ConPTY hosts bound bulk transcript-replacement replays: merge prefix + window into one array so
- * truncateLargeConptyFrame can measure the payload and retain only the tail. Gated on
- * `boundConptyPaint` — a user-driven `resetDisplay()` sets it false and replays the whole transcript
- * untruncated so nothing is dropped from scrollback (#4863). Gated on the host check too —
- * everywhere else the merge would copy a pointer per committed row just to be returned unchanged.
+ * ConPTY hosts bound bulk replays by merging prefix + window for {@link truncateLargeConptyFrame}.
+ * Skipped when `boundConptyPaint` is false (#4863) or off ConPTY so non-ConPTY paints do not copy
+ * committed-row pointers only to return them unchanged.
  */
 function boundConptyReplay(input: FullPaintInput, cursorPos: { row: number; col: number } | null): BoundedReplay {
 	if (!input.boundConptyPaint || !isConPTYHosted()) return { lines: null, cursorPos };
@@ -324,13 +309,9 @@ function boundConptyReplay(input: FullPaintInput, cursorPos: { row: number; col:
 }
 
 /**
- * The clear a full paint writes after its lead. With `clearScrollback`, clear native history
- * without blanking the live viewport first: the replay rewrites every visible row from home,
- * including blanks, so terminals without DEC 2026 never expose an ED2-cleared frame. Otherwise,
- * best-effort, push the pre-paint screen into scrollback on terminals that implement kitty's ED 22
- * (copy-screen-to-scrollback-then-erase), and always follow with ED 2 so the viewport is cleared
- * regardless; on real kitty, ED 2 over the now-blank screen is a no-op and does not push a second
- * copy.
+ * Clear sequence written after `lead`. With `clearScrollback`, clears native history without ED 2
+ * because the replay overwrites every visible row from home (no blank flash without DEC 2026).
+ * Otherwise uses kitty's ED 22 when supported to push the screen to scrollback before ED 2.
  */
 function fullPaintClear(clearScrollback: boolean): string {
 	if (clearScrollback) return "\x1b[H\x1b[3J";
@@ -410,7 +391,7 @@ function replayTruncatedRows(
  */
 export function fullPaintReplay(input: FullPaintInput): FullPaintReplay {
 	const { frame, height, chunkTo, windowTop } = input;
-	const bounded = boundConptyReplay(input, paintSpaceCursor(input.cursorPos, chunkTo, windowTop, height));
+	const bounded = boundConptyReplay(input, paintSpaceCursor(input));
 	const paintLines = bounded.lines;
 	const paintLineCount = paintLines === null ? chunkTo + height : paintLines.length;
 	let buffer = input.lead + fullPaintClear(input.clearScrollback);
