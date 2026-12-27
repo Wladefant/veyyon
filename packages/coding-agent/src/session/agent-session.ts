@@ -84,6 +84,7 @@ import {
 	postmortem,
 	prompt,
 	Snowflake,
+	untilAborted,
 	withTimeout,
 } from "@veyyon/utils";
 import { contentText } from "@veyyon/utils/content-text";
@@ -766,6 +767,7 @@ export class AgentSession {
 	/** The per-family service tiers `/fast` and `tier.*` set, and the tier each request resolves to. */
 	readonly #tiers: ServiceTiers;
 	#isDisposed = false;
+	readonly #disposeAbortController = new AbortController();
 	#wakeAbortController = new AbortController();
 	#turnsFencedForCancellation = false;
 	/** Subscribers, the extension forwarding every session event passes through, and the held `agent_end`. */
@@ -2815,6 +2817,17 @@ export class AgentSession {
 				await this.#onToolExecutionEnd(event);
 				return;
 			case "agent_end": {
+				// Drain queued message_end writes so assistant toolCall turns and toolResult entries
+				// are on the session branch before agent_end settles or prompt() returns.
+				// Abort the wait once dispose() begins so #continuations.cancel() cannot deadlock
+				// behind a never-resolving message_end hook; dispose() runs its own bounded drain.
+				try {
+					await untilAborted(this.#disposeAbortController.signal, () => this.#persistence.drain());
+				} catch (error) {
+					if (this.#disposeAbortController.signal.aborted) return;
+					throw error;
+				}
+				if (this.#disposeAbortController.signal.aborted) return;
 				await this.#events.send(expandAgentEndEvent(this, event));
 				const settledMessages = this.agent.state.messages;
 				await this.#goalRuntime.onAgentEnd();
@@ -2859,13 +2872,27 @@ export class AgentSession {
 		} else if (message.role === "toolResult") {
 			this.#applyToolResultState(message);
 		}
+		let eventRejected = false;
+		let eventError: unknown;
 		try {
 			await this.#events.send(displayEvent);
 		} catch (error) {
-			persistence?.release();
-			throw error;
+			eventRejected = true;
+			eventError = error;
 		}
-		await this.#persistence.persistMessageEnd(message, persistence, interruptedThinkingMessage);
+		try {
+			await this.#persistence.persistMessageEnd(message, persistence, interruptedThinkingMessage);
+		} catch (persistError) {
+			persistence?.release();
+			if (eventRejected) {
+				throw new AggregateError(
+					[eventError, persistError],
+					"message_end event delivery and session persistence both failed",
+				);
+			}
+			throw persistError;
+		}
+		if (eventRejected) throw eventError;
 		if (message.role === "assistant") {
 			await this.#onAssistantMessageEnd(message);
 		} else if (message.role === "toolResult") {
@@ -3250,6 +3277,7 @@ export class AgentSession {
 	 */
 	beginDispose(): void {
 		this.#isDisposed = true;
+		this.#disposeAbortController.abort();
 		this.#wakeAbortController.abort();
 		this.#irc.flushPending();
 		this.yieldQueue.clear();
@@ -3281,7 +3309,13 @@ export class AgentSession {
 		this.#clearLifecycleMarkers();
 		this.#cancelExitCleanup?.();
 		this.#cancelExitCleanup = undefined;
-		const exitRecordFlushed = this.#exitRecord.close(options.reason ?? "dispose");
+		const exitReason = options.reason ?? "dispose";
+		// Start the exit flush immediately when no message_end persistence write is in flight so
+		// signal-teardown drains stay armed without waiting on shutdown hooks; defer it when
+		// message_end writes are still draining so toolCall and toolResult entries land first.
+		let exitRecordFlushed: Promise<void> | undefined = this.#persistence.hasPending()
+			? undefined
+			: this.#exitRecord.close(exitReason);
 		try {
 			if (this.#config.extensionRunner?.hasHandlers("session_shutdown")) {
 				await this.#config.extensionRunner.emit({ type: "session_shutdown" });
@@ -3316,6 +3350,21 @@ export class AgentSession {
 				error: errorMessage(error),
 			});
 		}
+		if (this.#persistence.hasPending()) {
+			try {
+				await withTimeout(
+					this.#persistence.drain(),
+					loopSettleMs,
+					"Pending session message writes did not settle before dispose",
+				);
+			} catch (error) {
+				logger.warn("Disposing while pending session message writes are still in flight", {
+					timeoutMs: loopSettleMs,
+					error: errorMessage(error),
+				});
+			}
+		}
+		exitRecordFlushed ??= this.#exitRecord.close(exitReason);
 		await this.#release.releaseWork();
 		this.#inFlight.releasePowerAssertion();
 		// Clean up an empty session created by this session's /move so it doesn't accumulate.

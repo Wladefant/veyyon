@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- Discover top-level `orphan-task-*.jsonl` transcripts during stats sync, classify both `orphan-task-*` subagent transcript layouts as `subagent`, and reclassify previously indexed `orphan-task-*` rows on database open ([Refs #1187](https://github.com/Wladefant/veyyon/issues/1187)).
 - The stats server rejects malformed paths and blocks requests for files outside the dashboard directory ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Stats ignore non-finite token counts and rebuild missing or non-finite totals from the remaining counts ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Stats link user messages to the replying model and provider across intervening session changes ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).

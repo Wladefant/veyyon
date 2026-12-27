@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- Drain pending `message_end` session persistence writes before `agent_end` settles and before `dispose()` closes the exit record and session file, and persist finished messages even when `message_end` event delivery rejects ([Refs #1187](https://github.com/Wladefant/veyyon/issues/1187)).
 - `veyyon stats --summary` now uses the bounded 24-hour summary sync path without counting all historical messages or scanning older rows for catalog cost repair ([Refs #1338](https://github.com/Wladefant/veyyon/issues/1338)).
 - Give delegated tasks GitHub App commands that return comment IDs, review states and matching PRs without printing response bodies ([Refs #1082](https://github.com/Wladefant/veyyon/issues/1082)).
 - Acknowledge cancellation for stall-aborted child lanes once abort cleanup settles (or before session activation) so `successorOf` receives a valid v3 checkpoint while still failing closed when abort cleanup remains unsettled ([Refs #1329](https://github.com/Wladefant/veyyon/issues/1329)).
