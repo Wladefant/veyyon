@@ -208,7 +208,7 @@ describe("supervised processes are driven through the daemon", () => {
 			endpoint: "tcp:127.0.0.1:0",
 			cwd: tempDir,
 		});
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 
 		await client.nextFrame();
 		await client.nextFrame();

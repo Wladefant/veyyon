@@ -1,9 +1,13 @@
 import { describe, expect, it } from "bun:test";
 import {
+	bashCredentialTargets,
 	findBroadProcessStopDenial,
 	findCriticalBashRisk,
+	findFlaggedBashPattern,
 	findRecursiveLaunchDeleteDenial,
 	findRecursiveShellDeleteDenial,
+	hostReachableCommand,
+	isHomedirUnsafePackageCommand,
 	isShellLaunch,
 } from "../src/tools/shell/bash-guard";
 
@@ -370,7 +374,30 @@ describe("recursive delete indirection", () => {
 		"cat <<EO\\\nF\n$(rm -rf ./victim)\nEOF",
 		"{ echo \"echo '\"; cat <<'EOF'; } | bash\ndon't; rm -rf ./victim\nEOF",
 		"{ echo \"echo '\"; cat <<'EOF'; } | bash\ndon't\nrm -rf ./victim\nEOF",
-		"git commit -m \"$(cat <<'EOF'\nFix ` token\nEOF\n)\"",
+		"if((1<<x)); then :; fi\necho '\nx\n'; rm -rf target",
+		"for((i=0;i<(1<<x);i++)); do :; done\necho '\nx\n'; rm -rf target",
+		"while((0<<x)); do :; done\necho '\nx\n'; rm -rf target",
+		"a[1<<x]=1\necho '\nx]=1\n'; rm -rf target",
+		"a=([1<<x]=1)\necho '\nx]=1\n'; rm -rf target",
+		"[[ a =~ (<<x) ]]\necho '\nx)\n'; rm -rf target",
+		"[[ a =~ (<<x) ]]\necho '\nx\n'; rm -rf target",
+		"cat <<'A'\ndon't\nA\na[1<<x]=1\necho '\nx]=1\n'; rm -rf target",
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion under test
+		"x=$((echo ${x:-)}; rm -rf target; echo ${y:-(}))",
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion under test
+		"((echo ${x:-)}; rm -rf target; echo ${y:-(}))",
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion under test
+		'x=$((echo "${x:-)}"; rm -rf target; echo "${y:-(}"))',
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion under test
+		'x=$((echo ${x:-")"}; rm -rf target; echo ${y:-"("}))',
+		": # ((\nrm -rf target\n: ))",
+		": # $[\nrm -rf target\n: ]",
+		"cat <<'EOF'\nrm -rf victim\nEOF",
+		"cat <<'EOF'\n```sh\nrm -rf victim\n```\nEOF",
+		"cat <<'EOF'\n```sh\necho hi\n```\nrm -rf victim\nEOF",
+		"cat <<'EOF'\nFix ` token\nrm -rf victim\nEOF",
+		"cat <<'EOF'\n$HOME\nrm -rf victim\nEOF",
+		"cat <<'EOF'\n$( $( $( $( $( ; rm -rf victim\nEOF",
 	])("refuses %s before shell dispatch", command => {
 		expect(findRecursiveShellDeleteDenial(command, {})).toBeDefined();
 	});
@@ -417,6 +444,17 @@ describe("recursive delete indirection", () => {
 		'git commit -m "$(cat <<\'EOF\'\nSay "hello\nEOF\n)"',
 		"git commit -m \"$(cat <<'EOF'\nOpen (\nEOF\n)\"",
 		"git commit -m \"$(cat <<'EOF'\nFix `foo` token\nEOF\n)\"",
+		"git commit -m \"$(cat <<'EOF'\nFix ` token\nEOF\n)\"",
+		"cat <<'EOF' > notes.md\n```sh\necho hi\n```\nEOF",
+		"gh pr create --body \"$(cat <<'EOF'\n```sh\necho hi\n```\nEOF\n)\"",
+		"gh pr create --body \"$(cat <<'EOF'\nHere is `$HOME` and $(foo)\nEOF\n)\"",
+		"git commit -m \"$(cat <<'EOF'\nUse $((1+1)) and $[1+1] and $(foo) and `$HOME`\nEOF\n)\"",
+		"git commit -m \"$(cat <<'EOF'\nUse $( and $(( and $[ and ` in prose\nEOF\n)\"",
+		"cat <<'EOF'\n`$HOME`\nEOF",
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion under test
+		"echo $(( ${a:-1} + 2 ))",
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion under test
+		"echo $(( ${arr[0]} + 1 ))",
 		"git commit -m \"$(cat <<-'EOF'\n\tfix: don't crash\n\tEOF\n)\"",
 		"x=$(cat <<EOF\ndon't\nEOF\n)",
 		"echo $[ 1<<2 ]",
@@ -530,6 +568,19 @@ describe("heredoc and arithmetic lexer parity across guards", () => {
 		"cat <<'EOF'\ndon't; rm -rf /\nEOF",
 		"cat <<EOF\ndon't\nEO\\\nF\nrm -rf /\nEOF",
 		'echo "$(cat <<\'EOF\'\n"\nEOF\n)"; rm -rf /',
+		"if((1<<x)); then :; fi\necho '\nx\n'; rm -rf /",
+		"for((i=0;i<(1<<x);i++)); do :; done\necho '\nx\n'; rm -rf /",
+		"while((0<<x)); do :; done\necho '\nx\n'; rm -rf /",
+		"a[1<<x]=1\necho '\nx]=1\n'; rm -rf /",
+		"a=([1<<x]=1)\necho '\nx]=1\n'; rm -rf /",
+		"[[ a =~ (<<x) ]]\necho '\nx)\n'; rm -rf /",
+		"[[ a =~ (<<x) ]]\necho '\nx\n'; rm -rf /",
+		"cat <<'A'\ndon't\nA\na[1<<x]=1\necho '\nx]=1\n'; rm -rf /",
+		": # ((\nchmod -R 777 /\n: ))",
+		": # $[\nchmod -R 777 /\n: ]",
+		": # $((\nchmod -R 777 /\n: ))",
+		": # ((\nrm -rf /\n: ))",
+		": # $[\nrm -rf /\n: ]",
 	])("flags critical risk in %s", command => {
 		const risk = findCriticalBashRisk(command, "/home/tester", [], {});
 		expect(risk).toBeDefined();
@@ -541,7 +592,65 @@ describe("heredoc and arithmetic lexer parity across guards", () => {
 		"cat <<'EOF'\u00A0\nEOF\u00A0\npkill node\nEOF",
 		"cat - \r# <<'EOF' | bash\npkill node\nEOF",
 		"cat <<'EOF'\npkill node\nEOF",
+		"if((1<<x)); then :; fi\necho '\nx\n'; pkill node",
+		"a[1<<x]=1\necho '\nx]=1\n'; pkill node",
+		": # ((\npkill node\n: ))",
+		": # $[\npkill node\n: ]",
 	])("blocks broad process stop in %s", command => {
 		expect(findBroadProcessStopDenial(command, {}, "/home/tester")).toBeDefined();
+	});
+
+	it.each([
+		": # ((\nnpm install express\n: ))",
+		": # $[\nnpm install express\n: ]",
+		"a[1<<x]=1\necho '\nx]=1\n'; npm install express",
+	])("flags homedir package-manager command in %s", command => {
+		expect(isHomedirUnsafePackageCommand(command)).toBe(true);
+	});
+
+	it("keeps flagged pattern and credential checks active across # comment openers", () => {
+		const chmodComment = ": # ((\nchmod -R 777 /\n: ))";
+		const chmodBracket = ": # $[\nchmod -R 777 /\n: ]";
+		expect(findFlaggedBashPattern(hostReachableCommand(chmodComment, "/home/tester", {}))?.severity).toBe("destroys");
+		expect(findFlaggedBashPattern(hostReachableCommand(chmodBracket, "/home/tester", {}))?.severity).toBe("destroys");
+		expect(
+			findFlaggedBashPattern(
+				hostReachableCommand("docker run --rm alpine echo ok # ((\nchmod -R 777 /\n: ))", "/home/tester", {}),
+			)?.severity,
+		).toBe("destroys");
+		expect(bashCredentialTargets(": # ((\ncat ~/.ssh/id_rsa\n: ))", { HOME: "/home/tester" })).toContain(
+			"/home/tester/.ssh/id_rsa",
+		);
+	});
+});
+
+describe("linear-time arithmetic and nested delimiter scanning", () => {
+	it("scans deeply nested unclosed $(( and $[ without exponential blowup", () => {
+		const unclosedArith = `echo ${"$(( ".repeat(50)}`;
+		const unclosedArithWithDelete = `echo ${"$(( ".repeat(50)}; rm -rf target`;
+		const unclosedLegacy = `echo ${"$[ ".repeat(50)}`;
+
+		const start = performance.now();
+		expect(findRecursiveShellDeleteDenial(unclosedArith, {})).toBeDefined();
+		expect(findRecursiveShellDeleteDenial(unclosedArithWithDelete, {})).toBeDefined();
+		expect(findRecursiveShellDeleteDenial(unclosedLegacy, {})).toBeDefined();
+		expect(findCriticalBashRisk(unclosedArith, "/home/tester", [], {})).toBeUndefined();
+		const elapsedMs = performance.now() - start;
+		expect(elapsedMs).toBeLessThan(200);
+	});
+
+	it("scans balanced 60-deep $(( ... )) and $(( ... ) ) in linear time while denying embedded deletes", () => {
+		const balancedHarmless = `echo ${"$(( ".repeat(60)}1${" ))".repeat(60)}`;
+		const balancedWithDelete = `echo ${"$(( ".repeat(60)}$(rm -rf target)${" ))".repeat(60)}`;
+		const balancedSubshell = `echo ${"$(( ".repeat(60)}echo x${" ) )".repeat(60)}`;
+		const balancedSubshellDelete = `echo ${"$(( ".repeat(60)}rm -rf target${" ) )".repeat(60)}`;
+
+		const start = performance.now();
+		expect(findRecursiveShellDeleteDenial(balancedHarmless, {})).toBeUndefined();
+		expect(findRecursiveShellDeleteDenial(balancedWithDelete, {})).toBeDefined();
+		expect(findRecursiveShellDeleteDenial(balancedSubshell, {})).toBeDefined();
+		expect(findRecursiveShellDeleteDenial(balancedSubshellDelete, {})).toBeDefined();
+		const elapsedMs = performance.now() - start;
+		expect(elapsedMs).toBeLessThan(200);
 	});
 });

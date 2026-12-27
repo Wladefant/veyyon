@@ -506,6 +506,49 @@ export interface CommandSpan {
 interface CommandSpanState {
 	unclosed?: boolean;
 	unclosedQuoteIndex?: number;
+	sawHeredoc?: boolean;
+	quotedHeredocBodies?: string[];
+	continuePastUnclosed?: boolean;
+}
+
+interface ArithmeticDoubleParenResult {
+	readonly end: number;
+	readonly innerStart: number;
+	readonly innerEnd: number;
+	readonly substitutions: readonly string[];
+	readonly unclosed: boolean;
+}
+
+interface LegacyArithmeticResult {
+	readonly end: number;
+	readonly substitutions: readonly string[];
+	readonly unclosed: boolean;
+}
+
+interface ScanCache {
+	readonly arith: Map<number, ArithmeticDoubleParenResult | null>;
+	readonly legacyArithPlain: Map<number, LegacyArithmeticResult>;
+	readonly legacyArithQuoted: Map<number, LegacyArithmeticResult>;
+	readonly cmdSub: Map<number, number>;
+	readonly lastCloseParen: number;
+	readonly lastCloseBracket: number;
+	sawHeredoc: boolean;
+	depthExceeded: boolean;
+}
+
+const MAX_ARITH_SCAN_DEPTH = 128;
+
+function createScanCache(line: string): ScanCache {
+	return {
+		arith: new Map(),
+		legacyArithPlain: new Map(),
+		legacyArithQuoted: new Map(),
+		cmdSub: new Map(),
+		lastCloseParen: line.lastIndexOf(")"),
+		lastCloseBracket: line.lastIndexOf("]"),
+		sawHeredoc: false,
+		depthExceeded: false,
+	};
 }
 
 interface PendingHeredoc {
@@ -667,7 +710,45 @@ function legacyArithmeticEnd(
 	inDoubleQuote = false,
 	substitutions?: string[],
 	state?: CommandSpanState,
+	heredocs = true,
+	cache: ScanCache = createScanCache(line),
+	arithDepth = 0,
 ): number {
+	const bucket = inDoubleQuote ? cache.legacyArithQuoted : cache.legacyArithPlain;
+	const cached = bucket.get(openBracket);
+	if (cached !== undefined) {
+		if (substitutions !== undefined && cached.substitutions.length > 0) {
+			substitutions.push(...cached.substitutions);
+		}
+		if (state && cached.unclosed) state.unclosed = true;
+		return cached.end;
+	}
+	if (cache.depthExceeded) {
+		if (state) state.unclosed = true;
+		return -1;
+	}
+	if (openBracket >= cache.lastCloseBracket) {
+		if (state) state.unclosed = true;
+		bucket.set(openBracket, { end: -1, substitutions: [], unclosed: true });
+		return -1;
+	}
+	if (arithDepth >= MAX_ARITH_SCAN_DEPTH) {
+		cache.depthExceeded = true;
+		if (state) state.unclosed = true;
+		bucket.set(openBracket, { end: -1, substitutions: [], unclosed: true });
+		return -1;
+	}
+	const localSubs: string[] = [];
+	const localState: CommandSpanState = {};
+	const finish = (end: number): number => {
+		const unclosed = localState.unclosed === true || cache.depthExceeded;
+		bucket.set(openBracket, { end, substitutions: localSubs, unclosed });
+		if (substitutions !== undefined && localSubs.length > 0) {
+			substitutions.push(...localSubs);
+		}
+		if (state && unclosed) state.unclosed = true;
+		return end;
+	};
 	let depth = 1;
 	let braceDepth = 0;
 	let quote: '"' | "'" | undefined;
@@ -687,8 +768,8 @@ function legacyArithmeticEnd(
 			if (!inDoubleQuote && !quote && nextChar === "'") {
 				const found = ansiCQuoteEnd(line, afterDollar + 1);
 				if (found === -1) {
-					if (state) state.unclosed = true;
-					return -1;
+					localState.unclosed = true;
+					return finish(-1);
 				}
 				pos = found - 1;
 				continue;
@@ -696,25 +777,42 @@ function legacyArithmeticEnd(
 			if (nextChar === "(") {
 				const afterOpen = skipPosixLineContinuations(line, afterDollar + 1);
 				if (line[afterOpen] === "(") {
-					const arith = arithmeticDoubleParenEnd(line, afterDollar, substitutions, state);
+					const arith = arithmeticDoubleParenEnd(
+						line,
+						afterDollar,
+						localSubs,
+						localState,
+						heredocs,
+						cache,
+						arithDepth + 1,
+					);
 					if (arith !== undefined) {
 						pos = arith.end - 1;
 						continue;
 					}
 				}
-				const found = commandSubstitutionEnd(line, afterDollar, "posix");
+				const found = commandSubstitutionEnd(line, afterDollar, "posix", heredocs, cache, arithDepth + 1);
 				if (found === -1) {
-					if (state) state.unclosed = true;
-					if (substitutions !== undefined) substitutions.push(line.slice(afterDollar + 1));
-					return -1;
+					localState.unclosed = true;
+					localSubs.push(line.slice(afterDollar + 1));
+					return finish(-1);
 				}
-				if (substitutions !== undefined) substitutions.push(line.slice(afterDollar + 1, found - 1));
+				localSubs.push(line.slice(afterDollar + 1, found - 1));
 				pos = found - 1;
 				continue;
 			}
 			if (nextChar === "[") {
-				const found = legacyArithmeticEnd(line, afterDollar, inDoubleQuote || quote === '"', substitutions, state);
-				if (found === -1) return -1;
+				const found = legacyArithmeticEnd(
+					line,
+					afterDollar,
+					inDoubleQuote || quote === '"',
+					localSubs,
+					localState,
+					heredocs,
+					cache,
+					arithDepth + 1,
+				);
+				if (found === -1) return finish(-1);
 				pos = found - 1;
 				continue;
 			}
@@ -727,15 +825,11 @@ function legacyArithmeticEnd(
 		if (ch === "`") {
 			const end = backtickEnd(line, pos + 1);
 			if (end === -1) {
-				if (state) state.unclosed = true;
-				if (substitutions !== undefined) {
-					substitutions.push(line.slice(pos + 1).replace(/\\([$\\`])/g, "$1"));
-				}
-				return -1;
+				localState.unclosed = true;
+				localSubs.push(line.slice(pos + 1).replace(/\\([$\\`])/g, "$1"));
+				return finish(-1);
 			}
-			if (substitutions !== undefined) {
-				substitutions.push(line.slice(pos + 1, end).replace(/\\([$\\`])/g, "$1"));
-			}
+			localSubs.push(line.slice(pos + 1, end).replace(/\\([$\\`])/g, "$1"));
 			pos = end;
 			continue;
 		}
@@ -745,8 +839,8 @@ function legacyArithmeticEnd(
 		}
 		if (ch === '"') {
 			if (inDoubleQuote) {
-				if (state) state.unclosed = true;
-				return -1;
+				localState.unclosed = true;
+				return finish(-1);
 			}
 			quote = '"';
 			continue;
@@ -765,11 +859,11 @@ function legacyArithmeticEnd(
 		}
 		if (ch === "]") {
 			depth -= 1;
-			if (depth === 0) return pos + 1;
+			if (depth === 0) return finish(pos + 1);
 		}
 	}
-	if (state) state.unclosed = true;
-	return -1;
+	localState.unclosed = true;
+	return finish(-1);
 }
 
 function arithmeticDoubleParenEnd(
@@ -777,17 +871,52 @@ function arithmeticDoubleParenEnd(
 	firstOpen: number,
 	substitutions?: string[],
 	state?: CommandSpanState,
+	heredocs = true,
+	cache: ScanCache = createScanCache(line),
+	arithDepth = 0,
 ): { end: number; innerStart: number; innerEnd: number } | undefined {
+	const cached = cache.arith.get(firstOpen);
+	if (cached !== undefined) {
+		if (cached === null) return undefined;
+		if (substitutions !== undefined && cached.substitutions.length > 0) {
+			substitutions.push(...cached.substitutions);
+		}
+		if (state && cached.unclosed) state.unclosed = true;
+		return { end: cached.end, innerStart: cached.innerStart, innerEnd: cached.innerEnd };
+	}
+	if (cache.depthExceeded) {
+		if (state) state.unclosed = true;
+		return undefined;
+	}
 	const secondOpen = skipPosixLineContinuations(line, firstOpen + 1);
 	if (line[secondOpen] !== "(") return undefined;
-	const localSubs: string[] | undefined = substitutions !== undefined ? [] : undefined;
-	const localState: CommandSpanState | undefined = state ? {} : undefined;
+	if (secondOpen >= cache.lastCloseParen) {
+		cache.arith.set(firstOpen, null);
+		return undefined;
+	}
+	if (arithDepth >= MAX_ARITH_SCAN_DEPTH) {
+		cache.depthExceeded = true;
+		if (state) state.unclosed = true;
+		cache.arith.set(firstOpen, null);
+		return undefined;
+	}
+	const fail = (): undefined => {
+		cache.arith.set(firstOpen, null);
+		return undefined;
+	};
+	const localSubs: string[] = [];
+	const localState: CommandSpanState = {};
 	let parenDepth = 0;
-	let braceDepth = 0;
+	const braceQuotes: ('"' | "'" | undefined)[] = [];
 	let quote: '"' | "'" | undefined;
 	for (let pos = secondOpen + 1; pos < line.length; pos += 1) {
 		const ch = line[pos]!;
 		if (quote !== "'" && ch === "\\" && pos + 1 < line.length) {
+			// Parentheses inside `${...}` can make bash fall back from `$((...))`
+			// to command substitution, so fail closed and let command-sub parsing read it.
+			if (braceQuotes.length > 0 && (line[pos + 1] === "(" || line[pos + 1] === ")")) {
+				return fail();
+			}
 			pos += 1;
 			continue;
 		}
@@ -800,45 +929,66 @@ function arithmeticDoubleParenEnd(
 			}
 			if (!quote && nextChar === "'") {
 				const found = ansiCQuoteEnd(line, afterDollar + 1);
-				if (found === -1) return undefined;
+				if (found === -1) return fail();
 				pos = found - 1;
 				continue;
 			}
 			if (nextChar === "(") {
 				const afterInnerOpen = skipPosixLineContinuations(line, afterDollar + 1);
 				if (line[afterInnerOpen] === "(") {
-					const innerArith = arithmeticDoubleParenEnd(line, afterDollar, localSubs, localState);
+					const innerArith = arithmeticDoubleParenEnd(
+						line,
+						afterDollar,
+						localSubs,
+						localState,
+						heredocs,
+						cache,
+						arithDepth + 1,
+					);
 					if (innerArith !== undefined) {
 						pos = innerArith.end - 1;
 						continue;
 					}
 				}
-				const found = commandSubstitutionEnd(line, afterDollar, "posix");
-				if (found === -1) return undefined;
-				if (localSubs !== undefined) localSubs.push(line.slice(afterDollar + 1, found - 1));
+				const found = commandSubstitutionEnd(line, afterDollar, "posix", heredocs, cache, arithDepth + 1);
+				if (found === -1) return fail();
+				localSubs.push(line.slice(afterDollar + 1, found - 1));
 				pos = found - 1;
 				continue;
 			}
 			if (nextChar === "[") {
-				const found = legacyArithmeticEnd(line, afterDollar, quote === '"', localSubs, localState);
-				if (found === -1) return undefined;
+				const found = legacyArithmeticEnd(
+					line,
+					afterDollar,
+					quote === '"',
+					localSubs,
+					localState,
+					heredocs,
+					cache,
+					arithDepth + 1,
+				);
+				if (found === -1) return fail();
 				pos = found - 1;
 				continue;
 			}
-			if (!quote && nextChar === "{") {
-				braceDepth += 1;
+			if (quote !== "'" && nextChar === "{") {
+				braceQuotes.push(quote);
+				quote = undefined;
 				pos = afterDollar;
 				continue;
 			}
 		}
 		if (ch === "`") {
 			const end = backtickEnd(line, pos + 1);
-			if (end === -1) return undefined;
-			if (localSubs !== undefined) {
-				localSubs.push(line.slice(pos + 1, end).replace(/\\([$\\`])/g, "$1"));
-			}
+			if (end === -1) return fail();
+			localSubs.push(line.slice(pos + 1, end).replace(/\\([$\\`])/g, "$1"));
 			pos = end;
 			continue;
+		}
+		// Inside `${...}`, any parenthesis can make bash abandon arithmetic
+		// disambiguation and execute a command substitution instead.
+		if (braceQuotes.length > 0 && (ch === "(" || ch === ")")) {
+			return fail();
 		}
 		if (quote) {
 			if (ch === quote) quote = undefined;
@@ -848,8 +998,8 @@ function arithmeticDoubleParenEnd(
 			quote = ch;
 			continue;
 		}
-		if (braceDepth > 0) {
-			if (ch === "}") braceDepth -= 1;
+		if (braceQuotes.length > 0) {
+			if (ch === "}") quote = braceQuotes.pop();
 			continue;
 		}
 		if (ch === "(") {
@@ -862,15 +1012,23 @@ function arithmeticDoubleParenEnd(
 				continue;
 			}
 			const secondClose = skipPosixLineContinuations(line, pos + 1);
-			if (line[secondClose] !== ")") return undefined;
-			if (substitutions !== undefined && localSubs !== undefined) {
+			if (line[secondClose] !== ")") return fail();
+			const result: ArithmeticDoubleParenResult = {
+				end: secondClose + 1,
+				innerStart: secondOpen + 1,
+				innerEnd: pos,
+				substitutions: localSubs,
+				unclosed: localState.unclosed === true,
+			};
+			if (!cache.depthExceeded) cache.arith.set(firstOpen, result);
+			if (substitutions !== undefined && localSubs.length > 0) {
 				substitutions.push(...localSubs);
 			}
-			if (state && localState?.unclosed) state.unclosed = true;
-			return { end: secondClose + 1, innerStart: secondOpen + 1, innerEnd: pos };
+			if (state && result.unclosed) state.unclosed = true;
+			return { end: result.end, innerStart: result.innerStart, innerEnd: result.innerEnd };
 		}
 	}
-	return undefined;
+	return fail();
 }
 
 function parseHeredocOpener(
@@ -1020,6 +1178,7 @@ function consumeHeredocsStrict(
 }
 
 function extractUnquotedHeredocSubstitutions(body: string, substitutions?: string[], state?: CommandSpanState): void {
+	const cache = createScanCache(body);
 	for (let i = 0; i < body.length; i += 1) {
 		const ch = body[i]!;
 		if (ch === "\\" && i + 1 < body.length) {
@@ -1039,13 +1198,13 @@ function extractUnquotedHeredocSubstitutions(body: string, substitutions?: strin
 			if (next === "(") {
 				const afterOpen = skipPosixLineContinuations(body, afterDollar + 1);
 				if (body[afterOpen] === "(") {
-					const arith = arithmeticDoubleParenEnd(body, afterDollar, substitutions, state);
+					const arith = arithmeticDoubleParenEnd(body, afterDollar, substitutions, state, true, cache);
 					if (arith !== undefined) {
 						i = arith.end - 1;
 						continue;
 					}
 				}
-				const found = commandSubstitutionEnd(body, afterDollar, "posix");
+				const found = commandSubstitutionEnd(body, afterDollar, "posix", true, cache);
 				if (found === -1 && state) state.unclosed = true;
 				const stop = found === -1 ? body.length : found;
 				if (substitutions !== undefined) {
@@ -1055,7 +1214,7 @@ function extractUnquotedHeredocSubstitutions(body: string, substitutions?: strin
 				continue;
 			}
 			if (next === "[") {
-				const found = legacyArithmeticEnd(body, afterDollar, false, substitutions, state);
+				const found = legacyArithmeticEnd(body, afterDollar, false, substitutions, state, true, cache);
 				if (found !== -1) {
 					i = found - 1;
 					continue;
@@ -1072,6 +1231,7 @@ function extractUnquotedHeredocSubstitutions(body: string, substitutions?: strin
 			i = stop - 1;
 		}
 	}
+	if (state && cache.depthExceeded) state.unclosed = true;
 }
 
 /**
@@ -1086,12 +1246,15 @@ export function splitCommandSpans(
 	syntax: ShellSyntax = "posix",
 	substitutions?: string[],
 	state?: CommandSpanState,
+	heredocs = true,
 ): CommandSpan[] {
+	const cache = createScanCache(line);
 	const spans: CommandSpan[] = [];
 	let current = "";
 	let start = 0;
 	let quote: '"' | "'" | undefined;
 	let quoteStart = -1;
+	let inComment = false;
 	let wordStart = true;
 	let braceDepth = 0;
 	let prevUnescapedRedirect = false;
@@ -1116,6 +1279,10 @@ export function splitCommandSpans(
 				const consumed = consumeHeredocBody(line, bodyPos, heredoc, crlfOpener);
 				bodyPos = consumed.nextPos;
 				const body = line.slice(consumed.bodyStart, consumed.bodyEnd);
+				if (heredoc.quoted && state?.quotedHeredocBodies !== undefined) {
+					state.quotedHeredocBodies.push(body);
+					continue;
+				}
 				if (!heredoc.quoted && substitutions !== undefined) {
 					extractUnquotedHeredocSubstitutions(body, substitutions, state);
 				}
@@ -1132,6 +1299,7 @@ export function splitCommandSpans(
 						syntax,
 						substitutions,
 						nestedState,
+						heredocs,
 					);
 					if (state && nestedState.unclosed) state.unclosed = true;
 					for (const nested of nestedSpans) {
@@ -1153,6 +1321,15 @@ export function splitCommandSpans(
 	};
 	for (let index = 0; index < line.length; index += 1) {
 		const character = line[index]!;
+		if (inComment) {
+			if (character === "\n") {
+				inComment = false;
+				index = finishLine(index);
+				continue;
+			}
+			current += character;
+			continue;
+		}
 		if (isShellEscape(character, quote, syntax) && index + 1 < line.length) {
 			if (syntax === "posix" && character === "\\" && line[index + 1] === "\n") {
 				index += 1;
@@ -1196,7 +1373,7 @@ export function splitCommandSpans(
 				if (syntax === "posix") {
 					const afterOpen = skipPosixLineContinuations(line, afterDollar + 1);
 					if (line[afterOpen] === "(") {
-						const arith = arithmeticDoubleParenEnd(line, afterDollar, substitutions, state);
+						const arith = arithmeticDoubleParenEnd(line, afterDollar, substitutions, state, heredocs, cache);
 						if (arith !== undefined) {
 							current += `$${line.slice(afterDollar, arith.end)}`;
 							index = arith.end - 1;
@@ -1204,8 +1381,19 @@ export function splitCommandSpans(
 						}
 					}
 				}
-				const found = commandSubstitutionEnd(line, afterDollar, syntax);
-				if (found === -1 && state) state.unclosed = true;
+				const found = commandSubstitutionEnd(line, afterDollar, syntax, heredocs, cache);
+				if (found === -1) {
+					if (state) state.unclosed = true;
+					if (state?.continuePastUnclosed) {
+						push(index);
+						start = afterDollar + 1;
+						wordStart = true;
+						prevUnescapedRedirect = false;
+						prevUnescapedGt = false;
+						index = afterDollar;
+						continue;
+					}
+				}
 				const stop = found === -1 ? line.length : found;
 				substitutions?.push(line.slice(afterDollar + 1, found === -1 ? stop : stop - 1));
 				current += `$${line.slice(afterDollar, stop)}`;
@@ -1216,13 +1404,22 @@ export function splitCommandSpans(
 				wordStart = false;
 				prevUnescapedRedirect = false;
 				prevUnescapedGt = false;
-				const found = legacyArithmeticEnd(line, afterDollar, quote === '"', substitutions, state);
+				const found = legacyArithmeticEnd(line, afterDollar, quote === '"', substitutions, state, heredocs, cache);
 				if (found !== -1) {
 					current += `$${line.slice(afterDollar, found)}`;
 					index = found - 1;
 					continue;
 				}
 				if (state) state.unclosed = true;
+				if (state?.continuePastUnclosed) {
+					push(index);
+					start = afterDollar + 1;
+					wordStart = true;
+					prevUnescapedRedirect = false;
+					prevUnescapedGt = false;
+					index = afterDollar;
+					continue;
+				}
 				current += "$[";
 				index = afterDollar;
 				continue;
@@ -1242,7 +1439,17 @@ export function splitCommandSpans(
 			prevUnescapedRedirect = false;
 			prevUnescapedGt = false;
 			const end = backtickEnd(line, index + 1);
-			if (end === -1 && state) state.unclosed = true;
+			if (end === -1) {
+				if (state) state.unclosed = true;
+				if (state?.continuePastUnclosed) {
+					push(index);
+					start = index + 1;
+					wordStart = true;
+					prevUnescapedRedirect = false;
+					prevUnescapedGt = false;
+					continue;
+				}
+			}
 			const stop = end === -1 ? line.length : end + 1;
 			substitutions?.push(line.slice(index + 1, end === -1 ? line.length : end).replace(/\\([$\\`])/g, "$1"));
 			current += line.slice(index, stop);
@@ -1267,6 +1474,22 @@ export function splitCommandSpans(
 			current += "}";
 			continue;
 		}
+		if (braceDepth === 0 && character === "#" && wordStart) {
+			if (ignoreComments) {
+				const newline = line.indexOf("\n", index);
+				if (newline === -1) break;
+				index = finishLine(newline);
+				continue;
+			}
+			if (syntax === "posix") {
+				inComment = true;
+				wordStart = false;
+				prevUnescapedRedirect = false;
+				prevUnescapedGt = false;
+				current += character;
+				continue;
+			}
+		}
 		if (character === '"' || (syntax !== "cmd" && character === "'")) {
 			wordStart = false;
 			prevUnescapedRedirect = false;
@@ -1276,10 +1499,15 @@ export function splitCommandSpans(
 			current += character;
 			continue;
 		}
-		if (syntax === "posix" && braceDepth === 0 && character === "(" && wordStart) {
+		if (
+			syntax === "posix" &&
+			braceDepth === 0 &&
+			character === "(" &&
+			(wordStart || /^(?:if|elif|while|until|for)$/.test(current.trim()))
+		) {
 			const afterOpen = skipPosixLineContinuations(line, index + 1);
 			if (line[afterOpen] === "(") {
-				const arith = arithmeticDoubleParenEnd(line, index, substitutions, state);
+				const arith = arithmeticDoubleParenEnd(line, index, substitutions, state, heredocs, cache);
 				if (arith !== undefined) {
 					push(index);
 					const innerText = line.slice(arith.innerStart, arith.innerEnd).trim();
@@ -1318,7 +1546,7 @@ export function splitCommandSpans(
 				continue;
 			}
 		}
-		if (syntax === "posix" && braceDepth === 0 && character === "<") {
+		if (syntax === "posix" && heredocs && braceDepth === 0 && character === "<") {
 			const afterLt1 = skipPosixLineContinuations(line, index + 1);
 			if (line[afterLt1] === "<") {
 				const afterLt2 = skipPosixLineContinuations(line, afterLt1 + 1);
@@ -1332,6 +1560,7 @@ export function splitCommandSpans(
 				}
 				const opener = parseHeredocOpener(line, index);
 				if (opener) {
+					cache.sawHeredoc = true;
 					pendingHeredocs.push({
 						delimiter: opener.delimiter,
 						stripTabs: opener.stripTabs,
@@ -1345,12 +1574,6 @@ export function splitCommandSpans(
 					continue;
 				}
 			}
-		}
-		if (ignoreComments && braceDepth === 0 && character === "#" && wordStart) {
-			const newline = line.indexOf("\n", index);
-			if (newline === -1) break;
-			index = finishLine(newline);
-			continue;
 		}
 		if (character === "\n") {
 			index = finishLine(index);
@@ -1376,11 +1599,18 @@ export function splitCommandSpans(
 	if (quote !== undefined && quoteStart !== -1 && state) {
 		state.unclosedQuoteIndex = quoteStart;
 	}
+	if (state && (cache.sawHeredoc || pendingHeredocs.length > 0)) {
+		state.sawHeredoc = true;
+	}
+	if (state && cache.depthExceeded) {
+		state.unclosed = true;
+	}
 	return spans;
 }
 
 interface SubstitutionFrame {
 	readonly kind: "cmdsub" | "subshell" | "brace" | "case";
+	readonly openIndex?: number;
 	quote?: '"' | "'";
 	readonly inDoubleQuote?: boolean;
 	cmdPos: boolean;
@@ -1408,16 +1638,42 @@ function activeSubstitutionHeredocs(
  * The index just past the `)` that closes the `(` at `open`, counting nesting so
  * `$(dirname $(pwd))` is one word, or `-1` when the substitution is unclosed.
  */
-function commandSubstitutionEnd(line: string, open: number, syntax: ShellSyntax): number {
+function commandSubstitutionEnd(
+	line: string,
+	open: number,
+	syntax: ShellSyntax,
+	heredocs = true,
+	cache: ScanCache = createScanCache(line),
+	arithDepth = 0,
+): number {
+	const cachedEnd = cache.cmdSub.get(open);
+	if (cachedEnd !== undefined) return cachedEnd;
+	if (open >= cache.lastCloseParen) {
+		cache.cmdSub.set(open, -1);
+		return -1;
+	}
 	if (syntax === "posix") {
 		const afterOpen = skipPosixLineContinuations(line, open + 1);
 		if (line[afterOpen] === "(") {
-			const arith = arithmeticDoubleParenEnd(line, open);
-			if (arith !== undefined) return arith.end;
+			const arith = arithmeticDoubleParenEnd(line, open, undefined, undefined, heredocs, cache, arithDepth);
+			if (arith !== undefined) {
+				cache.cmdSub.set(open, arith.end);
+				return arith.end;
+			}
 		}
 	}
 	// Each nested substitution or `${...}` expansion starts a fresh quoting context.
-	const stack: SubstitutionFrame[] = [{ kind: "cmdsub", cmdPos: true, wordStart: true, pendingHeredocs: [] }];
+	const stack: SubstitutionFrame[] = [
+		{ kind: "cmdsub", openIndex: open, cmdPos: true, wordStart: true, pendingHeredocs: [] },
+	];
+	const failClosed = (): -1 => {
+		for (const item of stack) {
+			if (item.kind === "cmdsub" && item.openIndex !== undefined) {
+				cache.cmdSub.set(item.openIndex, -1);
+			}
+		}
+		return -1;
+	};
 	const markCaseToken = (frame: SubstitutionFrame): void => {
 		if (frame.kind === "case" && (frame.casePhase === "word" || frame.casePhase === "pattern")) {
 			frame.caseStarted = true;
@@ -1425,11 +1681,11 @@ function commandSubstitutionEnd(line: string, open: number, syntax: ShellSyntax)
 	};
 	const consumeSubNewline = (newlineIndex: number, frame: SubstitutionFrame): number | undefined => {
 		let nextIndex = newlineIndex;
-		const heredocs = activeSubstitutionHeredocs(stack);
-		if (heredocs.length > 0) {
+		const activeHeredocs = activeSubstitutionHeredocs(stack);
+		if (activeHeredocs.length > 0) {
 			const crlfOpener = newlineIndex > 0 && line[newlineIndex - 1] === "\r";
-			const consumed = consumeHeredocsStrict(line, newlineIndex + 1, heredocs, crlfOpener);
-			heredocs.length = 0;
+			const consumed = consumeHeredocsStrict(line, newlineIndex + 1, activeHeredocs, crlfOpener);
+			activeHeredocs.length = 0;
 			if (!consumed.terminated) return undefined;
 			nextIndex = consumed.end - 1;
 		}
@@ -1490,7 +1746,7 @@ function commandSubstitutionEnd(line: string, open: number, syntax: ShellSyntax)
 				nextChar === "'"
 			) {
 				const end = ansiCQuoteEnd(line, afterDollar + 1);
-				if (end < 0) return -1;
+				if (end < 0) return failClosed();
 				if (frame.kind !== "brace") {
 					markCaseToken(frame);
 					frame.wordStart = false;
@@ -1507,23 +1763,47 @@ function commandSubstitutionEnd(line: string, open: number, syntax: ShellSyntax)
 					frame.cmdPos = false;
 					frame.prefixMod = undefined;
 				}
+				const cachedInner = cache.cmdSub.get(afterDollar);
+				if (cachedInner !== undefined) {
+					if (cachedInner < 0) return failClosed();
+					index = cachedInner - 1;
+					continue;
+				}
 				if (syntax === "posix") {
 					const afterInnerOpen = skipPosixLineContinuations(line, afterDollar + 1);
 					if (line[afterInnerOpen] === "(") {
-						const arith = arithmeticDoubleParenEnd(line, afterDollar);
+						const arith = arithmeticDoubleParenEnd(
+							line,
+							afterDollar,
+							undefined,
+							undefined,
+							heredocs,
+							cache,
+							arithDepth,
+						);
 						if (arith !== undefined) {
+							cache.cmdSub.set(afterDollar, arith.end);
 							index = arith.end - 1;
 							continue;
 						}
 					}
 				}
-				stack.push({ kind: "cmdsub", cmdPos: true, wordStart: true, pendingHeredocs: [] });
+				stack.push({ kind: "cmdsub", openIndex: afterDollar, cmdPos: true, wordStart: true, pendingHeredocs: [] });
 				index = afterDollar;
 				continue;
 			}
 			if (syntax === "posix" && frame.quote !== "'" && nextChar === "[") {
-				const end = legacyArithmeticEnd(line, afterDollar, frame.quote === '"');
-				if (end < 0) return -1;
+				const end = legacyArithmeticEnd(
+					line,
+					afterDollar,
+					frame.quote === '"',
+					undefined,
+					undefined,
+					heredocs,
+					cache,
+					arithDepth,
+				);
+				if (end < 0) return failClosed();
 				if (!frame.quote && frame.kind !== "brace") {
 					markCaseToken(frame);
 					frame.wordStart = false;
@@ -1552,7 +1832,7 @@ function commandSubstitutionEnd(line: string, open: number, syntax: ShellSyntax)
 		}
 		if (frame.quote !== "'" && syntax === "posix" && ch === "`") {
 			const end = backtickEnd(line, index + 1);
-			if (end < 0) return -1;
+			if (end < 0) return failClosed();
 			if (!frame.quote && frame.kind !== "brace") {
 				markCaseToken(frame);
 				frame.wordStart = false;
@@ -1576,13 +1856,13 @@ function commandSubstitutionEnd(line: string, open: number, syntax: ShellSyntax)
 		}
 		if (ch === "#" && frame.wordStart) {
 			const newline = line.indexOf("\n", index);
-			if (newline < 0) return -1;
+			if (newline < 0) return failClosed();
 			const nextIndex = consumeSubNewline(newline, frame);
-			if (nextIndex === undefined) return -1;
+			if (nextIndex === undefined) return failClosed();
 			index = nextIndex;
 			continue;
 		}
-		if (syntax === "posix" && ch === "<") {
+		if (syntax === "posix" && heredocs && ch === "<") {
 			const afterLt1 = skipPosixLineContinuations(line, index + 1);
 			if (line[afterLt1] === "<") {
 				const afterLt2 = skipPosixLineContinuations(line, afterLt1 + 1);
@@ -1595,6 +1875,7 @@ function commandSubstitutionEnd(line: string, open: number, syntax: ShellSyntax)
 				}
 				const opener = parseHeredocOpener(line, index);
 				if (opener) {
+					cache.sawHeredoc = true;
 					activeSubstitutionHeredocs(stack).push({
 						delimiter: opener.delimiter,
 						stripTabs: opener.stripTabs,
@@ -1621,7 +1902,7 @@ function commandSubstitutionEnd(line: string, open: number, syntax: ShellSyntax)
 		}
 		if (ch === "\n") {
 			const nextIndex = consumeSubNewline(index, frame);
-			if (nextIndex === undefined) return -1;
+			if (nextIndex === undefined) return failClosed();
 			index = nextIndex;
 			continue;
 		}
@@ -1646,7 +1927,7 @@ function commandSubstitutionEnd(line: string, open: number, syntax: ShellSyntax)
 			if (syntax === "posix" && frame.wordStart && (frame.kind !== "case" || frame.casePhase === "body")) {
 				const afterOpen = skipPosixLineContinuations(line, index + 1);
 				if (line[afterOpen] === "(") {
-					const arith = arithmeticDoubleParenEnd(line, index);
+					const arith = arithmeticDoubleParenEnd(line, index, undefined, undefined, heredocs, cache, arithDepth);
 					if (arith !== undefined) {
 						frame.wordStart = false;
 						frame.cmdPos = false;
@@ -1664,7 +1945,7 @@ function commandSubstitutionEnd(line: string, open: number, syntax: ShellSyntax)
 		}
 		if (ch === ")") {
 			if (frame.kind === "case") {
-				if (frame.casePhase !== "pattern" || !frame.caseStarted) return -1;
+				if (frame.casePhase !== "pattern" || !frame.caseStarted) return failClosed();
 				if ((frame.caseExtglob ?? 0) > 0) {
 					frame.caseExtglob = (frame.caseExtglob ?? 0) - 1;
 					frame.wordStart = true;
@@ -1678,7 +1959,10 @@ function commandSubstitutionEnd(line: string, open: number, syntax: ShellSyntax)
 				frame.prefixMod = undefined;
 				continue;
 			}
-			stack.pop();
+			const popped = stack.pop()!;
+			if (popped.kind === "cmdsub" && popped.openIndex !== undefined) {
+				cache.cmdSub.set(popped.openIndex, index + 1);
+			}
 			if (!stack.length) return index + 1;
 			const parent = stack.at(-1)!;
 			if (parent.kind !== "brace" && !parent.quote) parent.wordStart = true;
@@ -1690,7 +1974,7 @@ function commandSubstitutionEnd(line: string, open: number, syntax: ShellSyntax)
 					frame.wordStart = true;
 					continue;
 				}
-				return -1;
+				return failClosed();
 			}
 			if (frame.kind === "case" && frame.casePhase === "body" && ch === ";") {
 				if (line[index + 1] === ";") {
@@ -1750,7 +2034,7 @@ function commandSubstitutionEnd(line: string, open: number, syntax: ShellSyntax)
 						index = end - 1;
 						continue;
 					}
-					return -1;
+					return failClosed();
 				}
 				if (frame.kind === "case" && frame.casePhase === "pattern") {
 					if (!frame.caseStarted && word === "esac" && wordBoundary) {
@@ -1880,7 +2164,7 @@ function commandSubstitutionEnd(line: string, open: number, syntax: ShellSyntax)
 		frame.cmdPos = false;
 		frame.prefixMod = undefined;
 	}
-	return -1;
+	return failClosed();
 }
 
 /**
@@ -1889,8 +2173,14 @@ function commandSubstitutionEnd(line: string, open: number, syntax: ShellSyntax)
  * the line, which is what the shell would report as an error and what the guard
  * should treat as one unresolvable word rather than as a split.
  */
-function endOfCommandSubstitution(line: string, open: number, syntax: ShellSyntax): number {
-	const end = commandSubstitutionEnd(line, open, syntax);
+function endOfCommandSubstitution(
+	line: string,
+	open: number,
+	syntax: ShellSyntax,
+	heredocs = true,
+	cache: ScanCache = createScanCache(line),
+): number {
+	const end = commandSubstitutionEnd(line, open, syntax, heredocs, cache);
 	return end === -1 ? line.length : end;
 }
 
@@ -1920,6 +2210,7 @@ interface ParsedShellWord extends CommandWord {
 }
 
 function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): ParsedShellWord[] {
+	const cache = createScanCache(segment);
 	const words: ParsedShellWord[] = [];
 	let current = "";
 	let literal = false;
@@ -1964,7 +2255,7 @@ function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): Pars
 				const afterDollar = syntax === "posix" ? skipPosixLineContinuations(segment, index + 1) : index + 1;
 				if (segment[afterDollar] === "(") {
 					if (current.length === 0) quotedStart = true;
-					const stop = endOfCommandSubstitution(segment, afterDollar, syntax);
+					const stop = endOfCommandSubstitution(segment, afterDollar, syntax, true, cache);
 					literal = false;
 					hasLiveExpansion = true;
 					hasCommandSubstitution = true;
@@ -1974,7 +2265,7 @@ function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): Pars
 					continue;
 				}
 				if (syntax === "posix" && segment[afterDollar] === "[") {
-					const found = legacyArithmeticEnd(segment, afterDollar, true);
+					const found = legacyArithmeticEnd(segment, afterDollar, true, undefined, undefined, true, cache);
 					if (found !== -1) {
 						if (current.length === 0) quotedStart = true;
 						literal = false;
@@ -2047,7 +2338,7 @@ function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): Pars
 				continue;
 			}
 			if (nextChar === "(") {
-				const stop = endOfCommandSubstitution(segment, afterDollar, syntax);
+				const stop = endOfCommandSubstitution(segment, afterDollar, syntax, true, cache);
 				literal = false;
 				hasLiveExpansion = true;
 				hasCommandSubstitution = true;
@@ -2058,7 +2349,7 @@ function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): Pars
 				continue;
 			}
 			if (syntax === "posix" && nextChar === "[") {
-				const found = legacyArithmeticEnd(segment, afterDollar, false);
+				const found = legacyArithmeticEnd(segment, afterDollar, false, undefined, undefined, true, cache);
 				if (found !== -1) {
 					literal = false;
 					hasLiveExpansion = true;
@@ -2952,9 +3243,10 @@ function testRunner(words: readonly ExpandedWord[], index: number): string | und
  * installed helper's explicit CLI form; it is not an admission receipt or a
  * sandbox for aliases, scripts, interpreters, or other tools.
  */
-export function findBuildSlotDenial(
-	command: string,
-	helperPath: string,
+function findBuildSlotDenialInSpans(
+	spans: readonly CommandSpan[],
+	canonical: string,
+	home: string,
 	env: NodeJS.ProcessEnv,
 	callEnv: Readonly<Record<string, string>> | undefined,
 ): string | undefined {
@@ -2962,9 +3254,7 @@ export function findBuildSlotDenial(
 		const path = value.replaceAll("\\", "/");
 		return process.platform === "win32" ? path.toLowerCase() : path;
 	};
-	const canonical = comparePath(helperPath);
-	const home = resolveGuardHome(env);
-	for (const { text } of splitCommandSpans(command, true)) {
+	for (const { text } of spans) {
 		const words = splitWords(text).map(word => expandWord(word, home, env));
 		let index = 0;
 		while (index < words.length) {
@@ -3000,18 +3290,52 @@ export function findBuildSlotDenial(
 	return undefined;
 }
 
+function splitFlatCommandSpansWithTails(command: string, ignoreComments: boolean): CommandSpan[] {
+	const all: CommandSpan[] = [];
+	let offset = 0;
+	while (offset <= command.length) {
+		const slice = offset === 0 ? command : command.slice(offset);
+		const sliceState: CommandSpanState = {};
+		const spans = splitCommandSpans(slice, ignoreComments, "posix", undefined, sliceState, false);
+		for (const span of spans) {
+			all.push({ text: span.text, start: offset + span.start, end: offset + span.end });
+		}
+		if (sliceState.unclosedQuoteIndex === undefined) break;
+		offset += sliceState.unclosedQuoteIndex + 1;
+	}
+	return all;
+}
+
+export function findBuildSlotDenial(
+	command: string,
+	helperPath: string,
+	env: NodeJS.ProcessEnv,
+	callEnv: Readonly<Record<string, string>> | undefined,
+): string | undefined {
+	const canonicalPath = helperPath.replaceAll("\\", "/");
+	const canonical = process.platform === "win32" ? canonicalPath.toLowerCase() : canonicalPath;
+	const home = resolveGuardHome(env);
+	const state: CommandSpanState = {};
+	const primary = findBuildSlotDenialInSpans(
+		splitCommandSpans(command, true, "posix", undefined, state, true),
+		canonical,
+		home,
+		env,
+		callEnv,
+	);
+	if (primary || !state.sawHeredoc) return primary;
+	return findBuildSlotDenialInSpans(splitFlatCommandSpansWithTails(command, true), canonical, home, env, callEnv);
+}
+
 const PROCESS_STOP_DENIAL = "Stopping processes by name or pattern is blocked. Use a verified process ID (PID).";
 
-/** A host guard for common process-stop commands, not a sandbox for external scripts. */
-export function findBroadProcessStopDenial(
-	command: string,
-	env: NodeJS.ProcessEnv = process.env,
-	home: string = resolveGuardHome(),
-	depth = 0,
+function findBroadProcessStopInSpans(
+	spans: readonly CommandSpan[],
+	env: NodeJS.ProcessEnv,
+	home: string,
+	depth: number,
 ): string | undefined {
-	if (depth > MAX_INTERPRETED_SHELL_DEPTH) return undefined;
-	if (command === "") return undefined;
-	for (const { text } of splitCommandSpans(command, true)) {
+	for (const { text } of spans) {
 		const words = splitWords(text).map(word => expandWord(word, home, env));
 		if (isHostIsolatedContainerRun(words)) continue;
 		let index = 0;
@@ -3047,6 +3371,26 @@ export function findBroadProcessStopDenial(
 		if (inner) return inner;
 	}
 	return undefined;
+}
+
+/** A host guard for common process-stop commands, not a sandbox for external scripts. */
+export function findBroadProcessStopDenial(
+	command: string,
+	env: NodeJS.ProcessEnv = process.env,
+	home: string = resolveGuardHome(),
+	depth = 0,
+): string | undefined {
+	if (depth > MAX_INTERPRETED_SHELL_DEPTH) return undefined;
+	if (command === "") return undefined;
+	const state: CommandSpanState = {};
+	const primary = findBroadProcessStopInSpans(
+		splitCommandSpans(command, true, "posix", undefined, state, true),
+		env,
+		home,
+		depth,
+	);
+	if (primary || !state.sawHeredoc) return primary;
+	return findBroadProcessStopInSpans(splitFlatCommandSpansWithTails(command, true), env, home, depth);
 }
 
 function processCommandName(word: string): string {
@@ -3102,7 +3446,12 @@ function isEncodedCommand({ text }: CommandWord): boolean {
 	return flag === "ec" || "encodedcommand".startsWith(flag);
 }
 
-function findActionDenial(args: readonly CommandWord[], env: NodeJS.ProcessEnv, depth: number): string | undefined {
+function findActionDenial(
+	args: readonly CommandWord[],
+	env: NodeJS.ProcessEnv,
+	depth: number,
+	ignoreOpaque = false,
+): string | undefined {
 	for (let i = 0; i < args.length; i++) {
 		const arg = args[i]!.text;
 		// A pattern can itself be named "-delete".
@@ -3114,7 +3463,17 @@ function findActionDenial(args: readonly CommandWord[], env: NodeJS.ProcessEnv, 
 		if (arg === "-exec" || arg === "-execdir" || arg === "-ok" || arg === "-okdir") {
 			const start = i + 1;
 			while (i < args.length && args[i]!.text !== ";" && args[i]!.text !== "+") i++;
-			const denial = recursiveDeleteInArgv(args.slice(start, i), env, "posix", depth + 1, true);
+			const denial = recursiveDeleteInArgv(
+				args.slice(start, i),
+				env,
+				"posix",
+				depth + 1,
+				true,
+				undefined,
+				false,
+				undefined,
+				ignoreOpaque,
+			);
 			if (denial) return denial;
 		}
 	}
@@ -3964,23 +4323,51 @@ function inspectScriptWord(
 	carried?: ReadonlyMap<string, CarriedVarEntry>,
 	inEval = false,
 	childCarried?: ReadonlyMap<string, CarriedVarEntry>,
+	ignoreOpaque = false,
 ): string | undefined {
-	if (scriptWord.hasCommandSubstitution) return OPAQUE_SHELL_DENIAL;
+	if (scriptWord.hasCommandSubstitution) return ignoreOpaque ? undefined : OPAQUE_SHELL_DENIAL;
 	const innerCarried = childCarried ?? carried;
 	if (syntax === "posix" && !scriptWord.literal) {
 		const expanded = expandCarriedScriptText(scriptWord.text, env, carried);
-		if (expanded.opaque) return OPAQUE_SHELL_DENIAL;
+		if (expanded.opaque) return ignoreOpaque ? undefined : OPAQUE_SHELL_DENIAL;
 		for (const val of expanded.values) {
-			const valueDenial = recursiveDeleteInText(val, env, syntax, depth + 1, findAction, undefined, false);
+			const valueDenial = recursiveDeleteInText(
+				val,
+				env,
+				syntax,
+				depth + 1,
+				findAction,
+				undefined,
+				false,
+				ignoreOpaque,
+			);
 			if (valueDenial === RECURSIVE_DELETE_DENIAL) return valueDenial;
 		}
 		for (const text of expanded.texts) {
-			const denial = recursiveDeleteInText(text, env, syntax, depth + 1, findAction, innerCarried, inEval);
+			const denial = recursiveDeleteInText(
+				text,
+				env,
+				syntax,
+				depth + 1,
+				findAction,
+				innerCarried,
+				inEval,
+				ignoreOpaque,
+			);
 			if (denial) return denial;
 		}
 		return undefined;
 	}
-	return recursiveDeleteInText(scriptWord.text, env, syntax, depth + 1, findAction, innerCarried, inEval);
+	return recursiveDeleteInText(
+		scriptWord.text,
+		env,
+		syntax,
+		depth + 1,
+		findAction,
+		innerCarried,
+		inEval,
+		ignoreOpaque,
+	);
 }
 
 function recursiveDeleteInArgv(
@@ -3992,13 +4379,14 @@ function recursiveDeleteInArgv(
 	carried?: ReadonlyMap<string, CarriedVarEntry>,
 	inEval = false,
 	childCarried?: ReadonlyMap<string, CarriedVarEntry>,
+	ignoreOpaque = false,
 ): string | undefined {
-	if (depth > MAX_INTERPRETED_SHELL_DEPTH) return OPAQUE_SHELL_DENIAL;
+	if (depth > MAX_INTERPRETED_SHELL_DEPTH) return ignoreOpaque ? undefined : OPAQUE_SHELL_DENIAL;
 	const unwrapped = unwrapCommandWords(words, syntax);
-	if (!unwrapped) return OPAQUE_SHELL_DENIAL;
+	if (!unwrapped) return ignoreOpaque ? undefined : OPAQUE_SHELL_DENIAL;
 	const command = unwrapped.words;
 	if (unwrapped.shellTail && command.length > 0 && command.some(word => /[\s;&|\n$`]/.test(word.text))) {
-		if (command.some(word => word.hasCommandSubstitution)) return OPAQUE_SHELL_DENIAL;
+		if (command.some(word => word.hasCommandSubstitution)) return ignoreOpaque ? undefined : OPAQUE_SHELL_DENIAL;
 		const tailScript = command.map(word => word.text).join(" ");
 		const denial = recursiveDeleteInText(
 			tailScript,
@@ -4008,6 +4396,7 @@ function recursiveDeleteInArgv(
 			findAction,
 			childCarried ?? carried,
 			inEval,
+			ignoreOpaque,
 		);
 		if (denial) return denial;
 	}
@@ -4022,7 +4411,9 @@ function recursiveDeleteInArgv(
 		headWord !== undefined &&
 		!headWord.literal &&
 		(executable.includes("$(") || executable.includes("`"));
-	if (hasSubInExecutable) return OPAQUE_SHELL_DENIAL;
+	if (hasSubInExecutable) {
+		if (!ignoreOpaque || findAction || hasRecursiveDeleteArgs(args, syntax)) return OPAQUE_SHELL_DENIAL;
+	}
 	const dynamicExecutable =
 		(syntax === "cmd" && /%[^%]+%|![^!]+!/.test(executable)) ||
 		(/^[$`]/.test(executable) && args[0]?.text !== "=") ||
@@ -4030,9 +4421,19 @@ function recursiveDeleteInArgv(
 	if (dynamicExecutable) {
 		if (findAction || hasRecursiveDeleteArgs(args, syntax)) return OPAQUE_SHELL_DENIAL;
 		const dynamicScripts = extractDynamicScriptArgs(args, syntax);
-		if (dynamicScripts.opaque) return OPAQUE_SHELL_DENIAL;
+		if (dynamicScripts.opaque && !ignoreOpaque) return OPAQUE_SHELL_DENIAL;
 		for (const item of dynamicScripts.scripts) {
-			const denial = inspectScriptWord(item.word, env, item.syntax, depth, findAction, carried, false, childCarried);
+			const denial = inspectScriptWord(
+				item.word,
+				env,
+				item.syntax,
+				depth,
+				findAction,
+				carried,
+				false,
+				childCarried,
+				ignoreOpaque,
+			);
 			if (denial) return denial;
 		}
 		if (syntax === "posix" && headWord && carried) {
@@ -4040,7 +4441,9 @@ function recursiveDeleteInArgv(
 			if (varName !== undefined) {
 				const entry = carried.get(varName);
 				if (entry) {
-					if (entry.opaque && (inEval || args.length === 0 || !headWord.quotedStart)) return OPAQUE_SHELL_DENIAL;
+					if (entry.opaque && !ignoreOpaque && (inEval || args.length === 0 || !headWord.quotedStart)) {
+						return OPAQUE_SHELL_DENIAL;
+					}
 					for (const val of entry.values) {
 						if (!headWord.quotedStart) {
 							const expandedWords = [...splitCommandWords(val, "posix"), ...args];
@@ -4053,6 +4456,7 @@ function recursiveDeleteInArgv(
 								carried,
 								inEval,
 								childCarried,
+								ignoreOpaque,
 							);
 							if (denial) return denial;
 						} else {
@@ -4065,6 +4469,7 @@ function recursiveDeleteInArgv(
 								carried,
 								inEval,
 								childCarried,
+								ignoreOpaque,
 							);
 							if (denial) return denial;
 							if (args.length === 0) {
@@ -4076,6 +4481,7 @@ function recursiveDeleteInArgv(
 									findAction,
 									carried,
 									inEval,
+									ignoreOpaque,
 								);
 								if (textDenial) return textDenial;
 							}
@@ -4085,11 +4491,13 @@ function recursiveDeleteInArgv(
 				}
 			}
 		}
-		if (syntax === "posix" && (inEval || args.length === 0)) return OPAQUE_SHELL_DENIAL;
+		if (syntax === "posix" && (inEval || args.length === 0)) {
+			return ignoreOpaque ? undefined : OPAQUE_SHELL_DENIAL;
+		}
 	}
 	if (findAction && (RECURSIVE_DELETE_COMMANDS.has(name) || Object.hasOwn(POWERSHELL_REMOVE, name)))
 		return RECURSIVE_DELETE_DENIAL;
-	if (name === "find") return findActionDenial(args, env, depth);
+	if (name === "find") return findActionDenial(args, env, depth, ignoreOpaque);
 	const nativeRm = name === "rm" && /\.exe$/i.test(executable);
 	if (isDirectRecursiveDelete(name, args, nativeRm ? "posix" : syntax)) return RECURSIVE_DELETE_DENIAL;
 	if (syntax === "posix" && name === "rm" && carried) {
@@ -4099,7 +4507,7 @@ function recursiveDeleteInArgv(
 			if (varName === undefined) continue;
 			const entry = carried.get(varName);
 			if (!entry) continue;
-			if (entry.opaque && arg.unquotedExpansion) return OPAQUE_SHELL_DENIAL;
+			if (entry.opaque && arg.unquotedExpansion && !ignoreOpaque) return OPAQUE_SHELL_DENIAL;
 			for (const val of entry.values) {
 				const extraArgs = arg.unquotedExpansion
 					? splitCommandWords(val, "posix")
@@ -4108,11 +4516,23 @@ function recursiveDeleteInArgv(
 			}
 		}
 	}
-	if (syntax === "powershell" && (name === "iex" || name === "invoke-expression")) return OPAQUE_SHELL_DENIAL;
+	if (syntax === "powershell" && (name === "iex" || name === "invoke-expression")) {
+		return ignoreOpaque ? undefined : OPAQUE_SHELL_DENIAL;
+	}
 	if (name === "su") {
 		const parsedSu = parseSuInvocation(args);
 		for (const script of parsedSu.scripts) {
-			const denial = inspectScriptWord(script, env, "posix", depth, findAction, carried, false, childCarried);
+			const denial = inspectScriptWord(
+				script,
+				env,
+				"posix",
+				depth,
+				findAction,
+				carried,
+				false,
+				childCarried,
+				ignoreOpaque,
+			);
 			if (denial) return denial;
 		}
 		if (parsedSu.tailArgs.length > 0) {
@@ -4126,10 +4546,11 @@ function recursiveDeleteInArgv(
 				carried,
 				false,
 				childCarried,
+				ignoreOpaque,
 			);
 			if (tailDenial) return tailDenial;
 			const extraScripts = extractDynamicScriptArgs(parsedSu.tailArgs, "posix");
-			if (extraScripts.opaque) return OPAQUE_SHELL_DENIAL;
+			if (extraScripts.opaque && !ignoreOpaque) return OPAQUE_SHELL_DENIAL;
 			for (const item of extraScripts.scripts) {
 				const denial = inspectScriptWord(
 					item.word,
@@ -4140,6 +4561,7 @@ function recursiveDeleteInArgv(
 					carried,
 					false,
 					childCarried,
+					ignoreOpaque,
 				);
 				if (denial) return denial;
 			}
@@ -4148,14 +4570,34 @@ function recursiveDeleteInArgv(
 	}
 	if (name === "fish") {
 		for (const script of extractFishScripts(args)) {
-			const denial = inspectScriptWord(script, env, "posix", depth, findAction, carried, false, childCarried);
+			const denial = inspectScriptWord(
+				script,
+				env,
+				"posix",
+				depth,
+				findAction,
+				carried,
+				false,
+				childCarried,
+				ignoreOpaque,
+			);
 			if (denial) return denial;
 		}
 		return undefined;
 	}
 	if (name === "nu") {
 		for (const script of extractNuScripts(args)) {
-			const denial = inspectScriptWord(script, env, "posix", depth, findAction, carried, false, childCarried);
+			const denial = inspectScriptWord(
+				script,
+				env,
+				"posix",
+				depth,
+				findAction,
+				carried,
+				false,
+				childCarried,
+				ignoreOpaque,
+			);
 			if (denial) return denial;
 		}
 		return undefined;
@@ -4184,7 +4626,7 @@ function recursiveDeleteInArgv(
 	} else if (innerSyntax === "powershell") {
 		for (let i = 0; i < args.length; i++) {
 			const arg = args[i]!;
-			if (isEncodedCommand(arg)) return OPAQUE_SHELL_DENIAL;
+			if (isEncodedCommand(arg)) return ignoreOpaque ? undefined : OPAQUE_SHELL_DENIAL;
 			if (POWERSHELL_SCRIPT_FLAG.test(arg.text)) {
 				const tailWords = args.slice(i + 1);
 				scriptWord = {
@@ -4213,14 +4655,24 @@ function recursiveDeleteInArgv(
 		if (name === "eval" && args.length - first === 1) {
 			const subBody = wholeCommandSubstitutionBody(args[first]!.text);
 			if (subBody !== undefined) {
-				const innerDenial = recursiveDeleteInText(subBody, env, "posix", depth + 1, findAction, undefined, false);
+				const innerDenial = recursiveDeleteInText(
+					subBody,
+					env,
+					"posix",
+					depth + 1,
+					findAction,
+					undefined,
+					false,
+					ignoreOpaque,
+				);
 				if (innerDenial) return innerDenial;
-				return isSafeEvalSubstitutionProducer(subBody, env) ? undefined : OPAQUE_SHELL_DENIAL;
+				if (isSafeEvalSubstitutionProducer(subBody, env)) return undefined;
+				return ignoreOpaque ? undefined : OPAQUE_SHELL_DENIAL;
 			}
 		}
 		if (name === "eval") {
 			const evalArgs = args.slice(first);
-			if (evalArgs.some(arg => arg.hasCommandSubstitution)) return OPAQUE_SHELL_DENIAL;
+			if (evalArgs.some(arg => arg.hasCommandSubstitution)) return ignoreOpaque ? undefined : OPAQUE_SHELL_DENIAL;
 			scriptWord =
 				evalArgs.length === 1
 					? evalArgs[0]
@@ -4244,7 +4696,17 @@ function recursiveDeleteInArgv(
 		scriptWord = args[first];
 	}
 	if (!scriptWord?.text) return undefined;
-	return inspectScriptWord(scriptWord, env, innerSyntax, depth, findAction, carried, name === "eval", childCarried);
+	return inspectScriptWord(
+		scriptWord,
+		env,
+		innerSyntax,
+		depth,
+		findAction,
+		carried,
+		name === "eval",
+		childCarried,
+		ignoreOpaque,
+	);
 }
 
 function recordCarriedValue(carried: Map<string, CarriedVarEntry>, name: string, value: string | undefined): void {
@@ -4257,6 +4719,36 @@ function recordCarriedValue(carried: Map<string, CarriedVarEntry>, name: string,
 	else entry.values.add(value);
 }
 
+function recursiveDeleteInQuotedHeredocBody(
+	body: string,
+	env: NodeJS.ProcessEnv,
+	syntax: ShellSyntax,
+	depth: number,
+	findAction: boolean,
+): string | undefined {
+	let bodyOffset = 0;
+	while (bodyOffset <= body.length) {
+		const slice = bodyOffset === 0 ? body : body.slice(bodyOffset);
+		const sliceState: CommandSpanState = {};
+		const denial = recursiveDeleteInText(
+			slice,
+			env,
+			syntax,
+			depth,
+			findAction,
+			undefined,
+			false,
+			true,
+			true,
+			sliceState,
+		);
+		if (denial) return denial;
+		if (sliceState.unclosedQuoteIndex === undefined) break;
+		bodyOffset += sliceState.unclosedQuoteIndex + 1;
+	}
+	return undefined;
+}
+
 function recursiveDeleteInText(
 	command: string,
 	env: NodeJS.ProcessEnv,
@@ -4265,15 +4757,39 @@ function recursiveDeleteInText(
 	findAction = false,
 	initialCarried?: ReadonlyMap<string, CarriedVarEntry>,
 	inEval = false,
+	ignoreOpaque = false,
+	heredocs = true,
+	outSpanState?: CommandSpanState,
 ): string | undefined {
-	if (depth > MAX_INTERPRETED_SHELL_DEPTH) return OPAQUE_SHELL_DENIAL;
+	if (depth > MAX_INTERPRETED_SHELL_DEPTH) return ignoreOpaque ? undefined : OPAQUE_SHELL_DENIAL;
 	const home = syntax === "posix" ? resolveGuardHome(env) : "";
 	const substitutions: string[] = [];
-	const spanState: CommandSpanState = {};
-	const spans = splitCommandSpans(command, syntax !== "cmd", syntax, substitutions, spanState);
-	if (spanState.unclosed) return OPAQUE_SHELL_DENIAL;
+	const quotedHeredocBodies: string[] = [];
+	const spanState: CommandSpanState = {
+		quotedHeredocBodies,
+		...(ignoreOpaque ? { continuePastUnclosed: true } : {}),
+	};
+	const spans = splitCommandSpans(command, syntax !== "cmd", syntax, substitutions, spanState, heredocs);
+	if (outSpanState && spanState.unclosedQuoteIndex !== undefined) {
+		outSpanState.unclosedQuoteIndex = spanState.unclosedQuoteIndex;
+	}
+	if (spanState.unclosed && !ignoreOpaque) return OPAQUE_SHELL_DENIAL;
 	for (const sub of substitutions) {
-		const denial = recursiveDeleteInText(sub, env, syntax, depth + 1, findAction, undefined, false);
+		const denial = recursiveDeleteInText(
+			sub,
+			env,
+			syntax,
+			depth + 1,
+			findAction,
+			undefined,
+			false,
+			ignoreOpaque,
+			heredocs,
+		);
+		if (denial) return denial;
+	}
+	for (const body of quotedHeredocBodies) {
+		const denial = recursiveDeleteInQuotedHeredocBody(body, env, syntax, depth, findAction);
 		if (denial) return denial;
 	}
 	const carried = new Map<string, CarriedVarEntry>();
@@ -4288,6 +4804,7 @@ function recursiveDeleteInText(
 		stagedCarried.length = 0;
 		// The splitter separates a parenthesized call target from its arguments.
 		if (
+			!ignoreOpaque &&
 			syntax === "powershell" &&
 			command[start - 1] === "(" &&
 			/(?:^|[\s;|])[&.]\s*$/.test(command.slice(0, start - 1))
@@ -4375,8 +4892,37 @@ function recursiveDeleteInText(
 			syntax === "posix" ? carried : undefined,
 			inEval,
 			syntax === "posix" ? childCarried : undefined,
+			ignoreOpaque,
 		);
 		if (denial) return denial;
+	}
+	// A false heredoc opener (e.g. bitwise `<<` inside `if((1<<x))`, `a[1<<x]=1`,
+	// or `[[ a =~ (<<x) ]]`) can jump across quotes and hide a subsequent delete.
+	// Always also inspect the flat no-heredoc-jump reading whenever any `<<`
+	// opener was parsed (including tails after an unclosed quote, e.g. when an
+	// earlier real heredoc contains an apostrophe) so a false heredoc can never
+	// hide a recursive delete.
+	if (heredocs && syntax === "posix" && spanState.sawHeredoc) {
+		let flatOffset = 0;
+		while (flatOffset <= command.length) {
+			const slice = flatOffset === 0 ? command : command.slice(flatOffset);
+			const flatState: CommandSpanState = {};
+			const flatDenial = recursiveDeleteInText(
+				slice,
+				env,
+				syntax,
+				depth,
+				findAction,
+				flatOffset === 0 ? initialCarried : undefined,
+				inEval,
+				true,
+				false,
+				flatState,
+			);
+			if (flatDenial) return flatDenial;
+			if (flatState.unclosedQuoteIndex === undefined) break;
+			flatOffset += flatState.unclosedQuoteIndex + 1;
+		}
 	}
 	return undefined;
 }
@@ -4445,24 +4991,13 @@ function isBroadProcessStop(name: string, words: readonly ExpandedWord[], start:
  * another: `bash({command:"rm -rf $LANG", env:{LANG:"/"}})` was allowed and ran
  * `rm -rf /`.
  */
-export function findCriticalBashRisk(
-	command: string,
-	home: string = resolveGuardHome(),
-	extraProtectedPaths: readonly string[] = [],
-	env: NodeJS.ProcessEnv = process.env,
-	/**
-	 * Directory a relative delete target resolves against: the call's own `cwd`
-	 * argument when it has one, else the session's. Empty leaves relative targets
-	 * unjudged, which is the old behaviour.
-	 */
-	cwd = "",
-	/**
-	 * How many `sh -c` / `eval` strings deep this scan already is. A script
-	 * argument is shell text and has to be judged as shell text, so the scan
-	 * re-enters itself; the bound stops a self-referential command line from
-	 * spinning and is far above any real nesting.
-	 */
-	depth = 0,
+function findCriticalBashRiskInSpans(
+	spans: readonly CommandSpan[],
+	home: string,
+	extraProtectedPaths: readonly string[],
+	env: NodeJS.ProcessEnv,
+	cwd: string,
+	depth: number,
 ): CriticalBashRisk | undefined {
 	// Names this command line assigned from a `mktemp` substitution, carried
 	// across segments as provenance with no value attached. See isMktempCreation.
@@ -4474,7 +5009,7 @@ export function findCriticalBashRisk(
 	// either. See carriedValue for what makes a value resolvable.
 	const carried = new Map<string, string | undefined>();
 	const stagedValues = new Map<string, string | undefined>();
-	for (const segment of splitCommandSegments(command)) {
+	for (const { text: segment } of spans) {
 		for (const entry of staged) {
 			if (entry.created) selfCreatedTemp.add(entry.name);
 			else selfCreatedTemp.delete(entry.name);
@@ -4611,6 +5146,44 @@ export function findCriticalBashRisk(
 		}
 	}
 	return undefined;
+}
+
+export function findCriticalBashRisk(
+	command: string,
+	home: string = resolveGuardHome(),
+	extraProtectedPaths: readonly string[] = [],
+	env: NodeJS.ProcessEnv = process.env,
+	/**
+	 * Directory a relative delete target resolves against: the call's own `cwd`
+	 * argument when it has one, else the session's. Empty leaves relative targets
+	 * unjudged, which is the old behaviour.
+	 */
+	cwd = "",
+	/**
+	 * How many `sh -c` / `eval` strings deep this scan already is. A script
+	 * argument is shell text and has to be judged as shell text, so the scan
+	 * re-enters itself; the bound stops a self-referential command line from
+	 * spinning and is far above any real nesting.
+	 */
+	depth = 0,
+): CriticalBashRisk | undefined {
+	const state: CommandSpanState = {};
+	const spans = splitCommandSpans(command, false, "posix", undefined, state, true);
+	const primary = findCriticalBashRiskInSpans(spans, home, extraProtectedPaths, env, cwd, depth);
+	if (primary?.severity === "destroys" || !state.sawHeredoc) return primary;
+	let fallback: CriticalBashRisk | undefined = primary;
+	let flatOffset = 0;
+	while (flatOffset <= command.length) {
+		const slice = flatOffset === 0 ? command : command.slice(flatOffset);
+		const flatState: CommandSpanState = {};
+		const flatSpans = splitCommandSpans(slice, false, "posix", undefined, flatState, false);
+		const flat = findCriticalBashRiskInSpans(flatSpans, home, extraProtectedPaths, env, cwd, depth);
+		if (flat?.severity === "destroys") return flat;
+		fallback ??= flat;
+		if (flatState.unclosedQuoteIndex === undefined) break;
+		flatOffset += flatState.unclosedQuoteIndex + 1;
+	}
+	return fallback;
 }
 
 /**
@@ -4878,16 +5451,23 @@ export function bashCredentialTargets(command: string, env: NodeJS.ProcessEnv = 
 	const normalizedHome = normalizeAbsolutePath(home);
 	const directories = SECRET_HOME_DIRECTORIES.map(secret => `${normalizedHome}/${secret}`);
 	const found = new Set<string>();
-	for (const segment of splitCommandSegments(command)) {
-		for (const word of splitWords(segment)) {
-			const expanded = expandWord(word, home, env);
-			// An unknown expansion is not reported here. This surface adds a
-			// PROMPT, and the destructive shapes an unknown expansion can hide are
-			// already caught by `findCriticalBashRisk`, which fails closed on them.
-			if (expanded.unknown || !expanded.text.startsWith("/")) continue;
-			const normalized = normalizeAbsolutePath(expanded.text);
-			if (directories.some(directory => isAtOrUnder(normalized, directory))) found.add(normalized);
+	const collect = (spans: readonly CommandSpan[]): void => {
+		for (const { text: segment } of spans) {
+			for (const word of splitWords(segment)) {
+				const expanded = expandWord(word, home, env);
+				// An unknown expansion is not reported here. This surface adds a
+				// PROMPT, and the destructive shapes an unknown expansion can hide are
+				// already caught by `findCriticalBashRisk`, which fails closed on them.
+				if (expanded.unknown || !expanded.text.startsWith("/")) continue;
+				const normalized = normalizeAbsolutePath(expanded.text);
+				if (directories.some(directory => isAtOrUnder(normalized, directory))) found.add(normalized);
+			}
 		}
+	};
+	const state: CommandSpanState = {};
+	collect(splitCommandSpans(command, false, "posix", undefined, state, true));
+	if (state.sawHeredoc) {
+		collect(splitFlatCommandSpansWithTails(command, false));
 	}
 	return Array.from(found);
 }
@@ -4925,20 +5505,28 @@ const INSTALL_SUBCOMMANDS = new Set([
  * artifacts in the working directory. Does not flag read-only subcommands
  * like `npm ls` or `bun run`.
  */
-export function isHomedirUnsafePackageCommand(command: string): boolean {
-	const segments = splitCommandSegments(command);
-	for (const seg of segments) {
+function hasHomedirUnsafePackageInSpans(spans: readonly CommandSpan[]): boolean {
+	for (const { text: seg } of spans) {
 		const words = splitWords(seg).filter(w => w.text.length > 0);
 		if (words.length === 0) continue;
-		const cmd = words[0].text.replace(/^.*[/\\]/, ""); // basename
+		const cmd = words[0]!.text.replace(/^.*[/\\]/, ""); // basename
 		if (!HOMEDIR_GUARDED_COMMANDS.has(cmd)) continue;
 		// bare command without a subcommand — harmless
 		if (words.length === 1) continue;
-		const sub = words[1].text;
+		const sub = words[1]!.text;
 		if (sub.startsWith("-")) continue; // flags like `npm --version`
 		if (INSTALL_SUBCOMMANDS.has(sub)) return true;
 		// `npx` / `bunx` / `pnpx` always install transient packages
 		if (cmd === "npx" || cmd === "bunx" || cmd === "pnpx") return true;
 	}
 	return false;
+}
+
+export function isHomedirUnsafePackageCommand(command: string): boolean {
+	const state: CommandSpanState = {};
+	if (hasHomedirUnsafePackageInSpans(splitCommandSpans(command, false, "posix", undefined, state, true))) {
+		return true;
+	}
+	if (!state.sawHeredoc) return false;
+	return hasHomedirUnsafePackageInSpans(splitFlatCommandSpansWithTails(command, false));
 }
