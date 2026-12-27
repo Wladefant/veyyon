@@ -16,6 +16,7 @@
 
 ### Changed
 
+- Wait between async file-lock retries in `@veyyon/utils/file-lock` through `scheduler.wait` from `node:timers/promises` (matching the shared retry timer convention, with no user-facing effect) ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Compute Windows rename retry delays in `@veyyon/utils/atomic-write` through `exponentialBackoffDelay` (loaded lazily on the first retry to keep `@veyyon/utils/backoff` off the boot and launch-card static graphs) ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Avoid importing `node:timers/promises` at module load in `@veyyon/utils/atomic-write` by using global `setTimeout` for Windows rename retry backoff, keeping the first-frame import graph free of cold timer runtimes ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Fold the private Win32 native ACL helper (`windows-acl-native`) into `windows-acl` to keep the `@veyyon/utils` barrel narrow ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).

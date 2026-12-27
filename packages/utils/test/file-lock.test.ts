@@ -4,7 +4,7 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import { setTimeout as delay, scheduler } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import {
 	__internalsForTesting,
@@ -627,6 +627,41 @@ describe("acquireFileLock lease handle (F5)", () => {
 		);
 		await handle.release();
 	});
+
+	test("cancels an in-flight async retry wait when options.signal aborts", async () => {
+		const root = await mkRoot();
+		const target = path.join(root, "abort-during-retry.json");
+		const lockPath = getLockPath(target);
+		const lease = await tryAcquireLock(lockPath);
+		if (lease === null) throw new Error("lock acquisition unexpectedly failed");
+		const controller = new AbortController();
+		const reason = new Error("cancelled-lock-retry");
+		let bodyRuns = 0;
+		const realWait = scheduler.wait.bind(scheduler);
+		const wait = spyOn(scheduler, "wait").mockImplementation((ms, options) => {
+			const waiting = realWait(ms, options);
+			queueMicrotask(() => controller.abort(reason));
+			return waiting;
+		});
+		try {
+			const started = performance.now();
+			await expect(
+				withFileLock(
+					target,
+					async () => {
+						bodyRuns += 1;
+					},
+					{ retries: 5, retryDelayMs: 5_000, signal: controller.signal },
+				),
+			).rejects.toBe(reason);
+			expect(performance.now() - started).toBeLessThan(2_000);
+			expect(bodyRuns).toBe(0);
+			expect((await readLockInfo(lockPath))?.token).toBe(lease.token);
+		} finally {
+			wait.mockRestore();
+			await releaseLock(lockPath, lease);
+		}
+	});
 });
 
 // Public acquisition calls must treat platform contention codes as bounded retries
@@ -653,7 +688,7 @@ describe("file-lock candidate publication errors", () => {
 				throw error;
 			});
 			const delays: number[] = [];
-			const sleep = spyOn(Bun, "sleep").mockImplementation(async ms => {
+			const sleep = spyOn(scheduler, "wait").mockImplementation(async ms => {
 				delays.push(Number(ms));
 			});
 			try {
