@@ -4,6 +4,7 @@
 
 ### Added
 
+- Add reproducible provider-bound advertised-schema baseline and tiktoken (`o200k_base`/`cl100k_base`) token-delta benchmark for the fixed built-in tool set ([Refs #697](https://github.com/Wladefant/veyyon/issues/697)).
 - Add signed, process-bound SDK tickets for merge helpers to verify the registered landing owner, session lineage, repository and exact head ([Refs #1165](https://github.com/Wladefant/veyyon/issues/1165)).
 - Accept and validate `compat.base64SkipThoughtSignature` in models config schema for Google Gemini gateways ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 8a4a370cfc80).
 - Add transport-bound per-lane CDP authentication, single-use generation-bound close approval grants, live `chrome.tabs.query`/`onAttached`/`onDetached`/`onUpdated`/`onReplaced` RPC inventory and window-preserving lane-exit cleanup, and origin-only URL plus full title redaction to the browser extension relay ([Refs #538](https://github.com/Wladefant/veyyon/issues/538)).
