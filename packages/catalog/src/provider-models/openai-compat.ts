@@ -962,7 +962,7 @@ export const STEPFUN_STATIC_MODELS: readonly ModelSpec<"openai-completions">[] =
 		provider: "stepfun",
 		baseUrl: STEPFUN_BASE_URL,
 		reasoning: true,
-		input: ["text", "image"],
+		input: ["text", "image", "video"],
 		cost: { input: 1, output: 2.7, cacheRead: 0.05, cacheWrite: 0 },
 		contextWindow: 1000000,
 		maxTokens: 1000000,

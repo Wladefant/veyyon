@@ -242,8 +242,8 @@ describe("collapseEffortVariants", () => {
 	// Antigravity serves Gemini 4 Argon as three per-tier deployments, `gemini-4-argon-{low,medium,high}`,
 	// and no bare `gemini-4-argon`. A family keyed on the bare id matched nothing the endpoint listed, so
 	// the three tiers surfaced as raw rows or, under an old client version, not at all. Google rejects
-	// MINIMAL for Argon, so the ladder is low, medium and high.
-	it("collapses the per-tier gemini-4-argon deployments onto one effort-routed row on both CCA tables", () => {
+	// `thinkingBudget` and `MINIMAL` for Argon, so the row uses `google-level` with a low/medium/high ladder.
+	it("collapses the per-tier gemini-4-argon deployments onto one level-routed row on both CCA tables", () => {
 		const tiers = ["gemini-4-argon-low", "gemini-4-argon-medium", "gemini-4-argon-high"];
 		for (const table of [ANTIGRAVITY_VARIANT_COLLAPSE_TABLE, GEMINI_CLI_VARIANT_COLLAPSE_TABLE]) {
 			const out = collapseEffortVariants(
@@ -254,8 +254,9 @@ describe("collapseEffortVariants", () => {
 			const argon = out[0];
 			expect(argon?.id).toBe("gemini-4-argon");
 			expect(argon?.name).toBe("Gemini 4 Argon");
-			expect(argon?.thinking?.mode).toBe("effort");
+			expect(argon?.thinking?.mode).toBe("google-level");
 			expect(argon?.thinking?.efforts).toEqual([Effort.Low, Effort.Medium, Effort.High]);
+			expect(argon?.thinking?.defaultLevel).toBe(Effort.Medium);
 			for (const tier of tiers) expect(resolveVariantAlias("google-antigravity", tier)).toBe("gemini-4-argon");
 
 			const model = buildModel(argon as ModelSpec<"google-gemini-cli">);
