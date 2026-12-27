@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- Construct synthetic tool results in `SessionManager.forkFrom` (`repairInterruptedTail`) via a typed `SyntheticToolResultDetails` helper with fork-specific text instead of reusing the agent loop's reserved abort headline ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Canonicalize Windows drive-letter casing and strip `\\?\` extended-length prefixes in `SessionManager` cwd resolution (`#cwd`, `setCwd`, `moveTo`, header adoption, `createEmptySessionFile`, and `continueRecent`), and match encoded session directory names case-insensitively on Windows in `session-paths.ts` (`resolveManagedSessionRoot` and legacy session dir migration) so `moveTo` keeps lowercase-drive sessions inside custom `agentDir` roots ([Refs #1041](https://github.com/Wladefant/veyyon/issues/1041)).
 - Verify a full-prefix published body version proof before appending, syncing, rewriting, or relocating a session journal on the same inode so in-place truncation or body alteration fails closed with `SessionJournalIntegrityError` instead of appending to or overwriting peer-modified history ([Refs #774](https://github.com/Wladefant/veyyon/issues/774)).
 - Terminal ownership failure diagnostics omit the obsolete shell ACL command deadline when verification runs natively ([Refs #932](https://github.com/Wladefant/veyyon/issues/932)).

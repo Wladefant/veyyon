@@ -1,10 +1,13 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { toolResultNeverRan } from "@veyyon/agent-core/tool-result-never-ran";
 import { emptyUsage } from "@veyyon/catalog/models";
 import { TempDir } from "@veyyon/utils";
 import { loadEntriesFromFile } from "../src/session/session-loader";
 import { SessionManager } from "../src/session/session-manager";
+
+const FORK_INTERRUPTED_TEXT = "Session forked before this tool call completed; no result is available in this fork.";
 
 function liveSession() {
 	const source = SessionManager.inMemory("/repo");
@@ -59,7 +62,7 @@ function aborted(id: string, name: string) {
 			toolCallId: id,
 			toolName: name,
 			isError: true,
-			content: [{ type: "text", text: "Tool execution was aborted." }],
+			content: [{ type: "text", text: FORK_INTERRUPTED_TEXT }],
 			details: { __synthetic: true, source: "assistant_stop_aborted", executed: false },
 		},
 	};
@@ -115,5 +118,125 @@ describe("SessionManager.forkFrom interrupted tail", () => {
 			source.getBranch().filter(entry => entry.type === "message"),
 		);
 		expect(await fork(SessionManager.inMemory("/repo"), { repairInterruptedTail: true })).toEqual([]);
+	});
+
+	it("classifies repaired fork placeholders structurally across reload and context rebuild", async () => {
+		const source = liveSession();
+		using dir = TempDir.createSync("fork-tail-structural-");
+		const file = path.join(dir.path(), "source.jsonl");
+		const entries = [source.getHeader(), ...source.getEntries()];
+		await fs.writeFile(file, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+
+		const copy = await SessionManager.forkFrom(file, dir.path(), dir.path(), undefined, {
+			suppressBreadcrumb: true,
+			repairInterruptedTail: true,
+		});
+		let reloaded: SessionManager | undefined;
+		try {
+			reloaded = await SessionManager.open(copy.getSessionFile()!, dir.path(), undefined, {
+				suppressBreadcrumb: true,
+			});
+			const context = reloaded.buildSessionContext();
+			expect(context.messages).toHaveLength(3);
+
+			const repaired = context.messages.slice(1);
+			for (const msg of repaired) {
+				expect(msg.role).toBe("toolResult");
+				if (msg.role !== "toolResult") continue;
+				expect(toolResultNeverRan(msg.details)).toBe(true);
+				expect(msg.details).toEqual({ __synthetic: true, source: "assistant_stop_aborted", executed: false });
+				expect(msg.content).toEqual([{ type: "text", text: FORK_INTERRUPTED_TEXT }]);
+			}
+		} finally {
+			await reloaded?.close();
+			await copy.close();
+		}
+	});
+
+	it("preserves legacy aborted and skipped tool results on fork and classifies orphans structurally on load", async () => {
+		const source = liveSession();
+		source.appendMessage({
+			role: "toolResult",
+			toolCallId: "a",
+			toolName: "read",
+			content: [{ type: "text", text: "Tool execution was aborted." }],
+			details: { __synthetic: true, source: "assistant_stop_aborted", executed: false },
+			isError: true,
+			timestamp: 2,
+		});
+
+		const branch = await fork(source, { repairInterruptedTail: true });
+		expect(branch).toHaveLength(3);
+		expect(branch[1]).toMatchObject({
+			message: {
+				role: "toolResult",
+				toolCallId: "a",
+				toolName: "read",
+				isError: true,
+				content: [{ type: "text", text: "Tool execution was aborted." }],
+				details: { __synthetic: true, source: "assistant_stop_aborted", executed: false },
+			},
+		});
+		expect(branch[2]).toMatchObject(aborted("b", "list"));
+		for (const entry of branch.slice(1)) {
+			if (entry.type === "message" && entry.message.role === "toolResult") {
+				expect(toolResultNeverRan(entry.message.details)).toBe(true);
+			}
+		}
+
+		// Structural orphan handling in buildSessionContext(): never-ran placeholders
+		// (both synthetic fork/aborted and non-entered skipped) are stripped regardless of text,
+		// while an entered-skipped call or a real result is retained even if its text mentions abort.
+		const orphanSession = SessionManager.inMemory("/repo");
+		orphanSession.appendMessage({ role: "user", content: "continue", timestamp: 1 });
+		orphanSession.appendMessage({
+			role: "toolResult",
+			toolCallId: "orphan-fork-synthetic",
+			toolName: "read",
+			content: [{ type: "text", text: FORK_INTERRUPTED_TEXT }],
+			details: { __synthetic: true, source: "assistant_stop_aborted", executed: false },
+			isError: true,
+			timestamp: 2,
+		});
+		orphanSession.appendMessage({
+			role: "toolResult",
+			toolCallId: "orphan-legacy-synthetic",
+			toolName: "read",
+			content: [{ type: "text", text: "Tool execution was aborted." }],
+			details: { __synthetic: true, source: "assistant_stop_aborted", executed: false },
+			isError: true,
+			timestamp: 3,
+		});
+		orphanSession.appendMessage({
+			role: "toolResult",
+			toolCallId: "orphan-skipped-unentered",
+			toolName: "list",
+			content: [{ type: "text", text: "Skipped due to pending steering message." }],
+			details: { __skipped: true, source: "steering", entered: false },
+			isError: true,
+			timestamp: 4,
+		});
+		orphanSession.appendMessage({
+			role: "toolResult",
+			toolCallId: "orphan-skipped-entered",
+			toolName: "bash",
+			content: [{ type: "text", text: "partial side effect before abort" }],
+			details: { __skipped: true, source: "cancelled-run", entered: true },
+			isError: true,
+			timestamp: 5,
+		});
+		orphanSession.appendMessage({
+			role: "toolResult",
+			toolCallId: "orphan-real-error",
+			toolName: "bash",
+			content: [{ type: "text", text: "Tool execution was aborted." }],
+			details: { exitCode: 1 },
+			isError: true,
+			timestamp: 6,
+		});
+
+		const rebuilt = orphanSession.buildSessionContext().messages;
+		const retainedIds = rebuilt.filter(msg => msg.role === "toolResult").map(msg => msg.toolCallId);
+		expect(retainedIds).toEqual(["orphan-skipped-entered", "orphan-real-error"]);
 	});
 });
