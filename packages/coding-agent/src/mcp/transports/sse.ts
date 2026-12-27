@@ -1,12 +1,12 @@
 import { isAbortError, logger, readSseEvents, Snowflake } from "@veyyon/utils";
+import { isRecord } from "@veyyon/utils/type-guards";
+import { FrameDiagnostics, isUnattributableError, rejectAllPending } from "../incoming-message";
+import { JSON_RPC_POST_HEADERS, redactUrlForLog } from "../json-rpc";
 import { createMCPTimeout, getNeverAbortSignal, type MCPTimeoutOperation, resolveMCPTimeoutMs } from "../timeout";
-import { describeJsonRpcError, isUnattributableError, rejectAllPending } from "../incoming-message";
-import { JSON_RPC_POST_HEADERS } from "../json-rpc";
 import type {
 	JsonRpcMessage,
 	JsonRpcNotification,
 	JsonRpcRequest,
-	JsonRpcResponse,
 	MCPRequestOptions,
 	MCPSseServerConfig,
 	MCPTransport,
@@ -28,6 +28,20 @@ interface PendingLegacySseRequest {
 	reject: (reason?: unknown) => void;
 	operation: MCPTimeoutOperation;
 	abortHandler?: () => void;
+}
+
+function isValidLegacySseResponseEnvelope(envelope: Record<string, unknown>): boolean {
+	if (envelope.jsonrpc !== "2.0") return false;
+	const hasResult = Object.hasOwn(envelope, "result");
+	const hasError = Object.hasOwn(envelope, "error");
+	if (hasResult === hasError) return false;
+	if (!hasError) return true;
+	return (
+		isRecord(envelope.error) &&
+		typeof envelope.error.code === "number" &&
+		Number.isSafeInteger(envelope.error.code) &&
+		typeof envelope.error.message === "string"
+	);
 }
 
 /** Legacy MCP HTTP+SSE transport from protocol revision 2024-11-05. */
@@ -55,7 +69,6 @@ export class LegacySseTransport implements MCPTransport {
 			this.#config = { ...this.#config, headers };
 		},
 	};
-
 
 	constructor(config: MCPSseServerConfig) {
 		this.#config = config;
@@ -172,7 +185,7 @@ export class LegacySseTransport implements MCPTransport {
 			if (!endpointReceived) {
 				endpointReady.reject(error);
 			} else if (error instanceof Error && !isAbortError(error)) {
-				logger.debug("Legacy SSE stream error", { url: this.#config.url, error: error.message });
+				logger.debug("Legacy SSE stream error", { url: redactUrlForLog(this.#config.url), error: error.message });
 				this.onError?.(error);
 				this.#rejectPending(error);
 			}
@@ -185,12 +198,16 @@ export class LegacySseTransport implements MCPTransport {
 	}
 
 	#dispatchMessage(payload: unknown): void {
-		if (Array.isArray(payload)) {
-			for (const member of payload) this.#dispatchMessage(member);
-			return;
+		const diagnostics = new FrameDiagnostics(redactUrlForLog(this.#config.url));
+		const members = Array.isArray(payload) ? payload : [payload];
+		for (const member of members) {
+			this.#dispatchMessageMember(member, diagnostics);
 		}
-		if (payload === null || typeof payload !== "object") {
-			logger.warn("Ignored invalid MCP legacy SSE message");
+	}
+
+	#dispatchMessageMember(payload: unknown, diagnostics: FrameDiagnostics): void {
+		if (Array.isArray(payload) || payload === null || typeof payload !== "object") {
+			diagnostics.ignore("type");
 			return;
 		}
 		const message = payload as JsonRpcMessage;
@@ -201,9 +218,10 @@ export class LegacySseTransport implements MCPTransport {
 				typeof message.method !== "string" ||
 				(params !== undefined && (params === null || typeof params !== "object" || Array.isArray(params))) ||
 				("id" in message && typeof message.id !== "string" && typeof message.id !== "number") ||
-				"result" in message || "error" in message
+				"result" in message ||
+				"error" in message
 			) {
-				logger.warn("Ignored invalid MCP legacy SSE method envelope");
+				diagnostics.ignore("envelope");
 				return;
 			}
 		}
@@ -213,25 +231,20 @@ export class LegacySseTransport implements MCPTransport {
 		// that the server had not answered. The connection cannot parse what we send, so every
 		// request on it is dead.
 		if (isUnattributableError(message)) {
-			const error = message.error as { code: number; message: string };
+			const error = message.error;
 			const failed = rejectAllPending(this.#pending, error, request => {
 				request.operation.clear();
 				if (request.abortHandler) request.operation.signal?.removeEventListener("abort", request.abortHandler);
 			});
-			logger.warn("MCP server reported an error it could not attribute to a request", {
-				server: this.#config.url,
-				code: typeof error.code === "number" && Number.isSafeInteger(error.code) ? error.code : null,
-				failedRequests: failed,
-			});
-			this.onError?.(new Error(describeJsonRpcError(error)));
+			const reported = diagnostics.unattributable(error, failed);
+			if (reported) this.onError?.(reported);
 			return;
 		}
 		const envelope = payload as Record<string, unknown>;
 		if (
 			!("method" in envelope) &&
 			"id" in envelope &&
-			(envelope.id === null || typeof envelope.id === "string" || typeof envelope.id === "number") &&
-			envelope.id !== null
+			(typeof envelope.id === "string" || typeof envelope.id === "number")
 		) {
 			const responseId = envelope.id;
 			const pending = this.#pending.get(responseId);
@@ -239,32 +252,22 @@ export class LegacySseTransport implements MCPTransport {
 				this.#pending.delete(responseId);
 				pending.operation.clear();
 				if (pending.abortHandler) pending.operation.signal?.removeEventListener("abort", pending.abortHandler);
-				if (
-					envelope.jsonrpc !== "2.0" ||
-					("result" in envelope) === ("error" in envelope) ||
-					("error" in envelope && (
-						envelope.error === null || typeof envelope.error !== "object" ||
-						Array.isArray(envelope.error) ||
-						!("code" in envelope.error) || typeof envelope.error.code !== "number" ||
-						!Number.isSafeInteger(envelope.error.code) ||
-						!("message" in envelope.error) || typeof envelope.error.message !== "string"
-					))
-				) {
+				if (!isValidLegacySseResponseEnvelope(envelope)) {
 					pending.reject(new Error("MCP legacy SSE server returned an invalid JSON-RPC response envelope"));
 					return;
 				}
 				if ("error" in envelope) {
 					const error = envelope.error;
-					if (error === null || typeof error !== "object" || Array.isArray(error) || !("code" in error) || !("message" in error)) {
-						pending.reject(new Error("MCP legacy SSE server returned an invalid JSON-RPC response envelope"));
-						return;
-					}
 					pending.reject(new Error(`MCP error ${error.code}: ${error.message}`));
 				} else {
 					pending.resolve(envelope.result);
 				}
 				return;
 			}
+			if (!isValidLegacySseResponseEnvelope(envelope)) {
+				diagnostics.ignore("envelope");
+			}
+			return;
 		}
 		if ("method" in message && "id" in message && message.id != null) {
 			void answerServerRequest(this.onRequest, message as JsonRpcRequest).then(body =>
@@ -274,7 +277,9 @@ export class LegacySseTransport implements MCPTransport {
 		}
 		if ("method" in message && !("id" in message)) {
 			this.onNotification?.(message.method, message.params);
+			return;
 		}
+		diagnostics.ignore("envelope");
 	}
 
 	async request<T = unknown>(
@@ -370,12 +375,7 @@ export class LegacySseTransport implements MCPTransport {
 	async #sendServerResponse(body: ServerRequestResponse): Promise<void> {
 		const endpointUrl = this.#endpointUrl;
 		if (!this.#connected || !endpointUrl) return;
-		await deliverServerResponse(
-			this.#postTarget,
-			endpointUrl,
-			body,
-			resolveMCPTimeoutMs(this.#config.timeout),
-		);
+		await deliverServerResponse(this.#postTarget, endpointUrl, body, resolveMCPTimeoutMs(this.#config.timeout));
 	}
 
 	#release(pending: PendingLegacySseRequest): void {

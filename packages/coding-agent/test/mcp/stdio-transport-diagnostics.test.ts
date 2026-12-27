@@ -26,6 +26,7 @@
  * defect lives in how the transport consumes a real server's output.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { setTimeout } from "node:timers/promises";
 import { StdioTransport } from "@veyyon/coding-agent/mcp/transports/stdio";
 import { logger } from "@veyyon/utils";
 
@@ -35,7 +36,14 @@ function serverRunning(script: string): StdioTransport {
 }
 
 /** Give the transport's read loops a moment to consume what the child wrote. */
-const settle = (): Promise<void> => Bun.sleep(300);
+const settle = (): Promise<void> => setTimeout(300);
+
+const DEADLINE_MS = 3_000;
+
+async function until(condition: () => boolean): Promise<void> {
+	const deadline = Date.now() + DEADLINE_MS;
+	while (!condition() && Date.now() < deadline) await setTimeout(10);
+}
 
 describe("StdioTransport surfaces what an MCP server tells it", () => {
 	let warnings: Array<{ message: string; fields: Record<string, unknown> }>;
@@ -70,7 +78,7 @@ describe("StdioTransport surfaces what an MCP server tells it", () => {
 		// THE second regression. The text was already being decoded, so the only
 		// thing missing was letting anyone see it.
 		await connected('process.stderr.write("db connection refused\\n"); await Bun.sleep(2000);');
-		await settle();
+		await until(() => debugs.some(d => d.message === "MCP server stderr"));
 
 		const stderr = debugs.filter(d => d.message === "MCP server stderr");
 		expect(stderr.length).toBeGreaterThan(0);
@@ -79,7 +87,7 @@ describe("StdioTransport surfaces what an MCP server tells it", () => {
 
 	it("names which server the stderr came from, since a config can have several", async () => {
 		await connected('process.stderr.write("hello\\n"); await Bun.sleep(2000);');
-		await settle();
+		await until(() => debugs.some(d => d.message === "MCP server stderr"));
 
 		const stderr = debugs.find(d => d.message === "MCP server stderr");
 		expect(stderr?.fields.server).toBe(process.execPath);
@@ -104,21 +112,22 @@ describe("StdioTransport surfaces what an MCP server tells it", () => {
 
 	it("reports a message it could not handle instead of silently skipping it", async () => {
 		// THE first regression. A JSON line that parses but is no JSON-RPC message
-		// is what `catch {}` swallowed; the transport must keep running AND say so.
-		// A bare JSON string is valid JSON and parses fine, and no route can act on
-		// it. That is the realistic shape of the "malformed line" the old catch
-		// swallowed.
+		// is what `catch {}` swallowed; the transport must keep running AND say so
+		// with a static classification while withholding the raw frame bytes so
+		// private tool or user output never leaks into rotating logs.
 		await connected('process.stdout.write(JSON.stringify("not an object")+"\\n"); await Bun.sleep(2000);');
-		await settle();
+		await until(() => warnings.some(w => w.message === "Ignored an unreadable message from an MCP server"));
 
 		const skipped = warnings.filter(w => w.message === "Ignored an unreadable message from an MCP server");
 		expect(skipped).toHaveLength(1);
 		expect(skipped[0]?.fields.server).toBe(process.execPath);
-		expect(String(skipped[0]?.fields.line)).toContain("not an object");
+		expect(skipped[0]?.fields.failureType).toBe("type");
+		expect(skipped[0]?.fields.line).toBeUndefined();
+		expect(skipped[0]?.fields.error).toBeUndefined();
+		expect(JSON.stringify(skipped[0])).not.toContain("not an object");
 		// The report has to connect the skipped line to the symptom the operator
 		// actually sees, which is a tool call that never returns.
 		expect(String(skipped[0]?.fields.fix)).toContain("hangs");
-		expect(String(skipped[0]?.fields.error)).not.toBe("");
 	});
 
 	it("keeps reading after a line it could not handle, rather than killing the connection", async () => {
@@ -128,7 +137,9 @@ describe("StdioTransport surfaces what an MCP server tells it", () => {
 			'process.stdout.write(JSON.stringify("not an object")+"\\n");' +
 				'await Bun.sleep(50); process.stderr.write("still alive\\n"); await Bun.sleep(2000);',
 		);
-		await settle();
+		await until(() =>
+			debugs.some(d => d.message === "MCP server stderr" && String(d.fields.text).includes("still alive")),
+		);
 
 		const stderr = debugs.filter(d => d.message === "MCP server stderr");
 		expect(stderr.some(d => String(d.fields.text).includes("still alive"))).toBe(true);
@@ -144,16 +155,19 @@ describe("StdioTransport surfaces what an MCP server tells it", () => {
 		expect(debugs.filter(d => d.message === "MCP server stderr")).toEqual([]);
 	});
 
-	it("truncates a huge line in the report rather than logging the whole thing", async () => {
-		// The report exists to identify WHICH message was lost, not to reproduce
-		// it. A server can emit an arbitrarily large line, and a log entry that
-		// large is its own problem.
+	it("keeps huge unreadable lines out of the report rather than logging the payload", async () => {
+		// A server can emit an arbitrarily large malformed line. Withholding raw
+		// frame bytes keeps both private data and huge payloads out of logs.
 		const huge = "x".repeat(20_000);
 		await connected(`process.stdout.write(JSON.stringify("${huge}")+"\\n"); await Bun.sleep(2000);`);
-		await settle();
+		await until(() => warnings.some(w => w.message === "Ignored an unreadable message from an MCP server"));
 
 		const skipped = warnings.filter(w => w.message === "Ignored an unreadable message from an MCP server");
 		expect(skipped).toHaveLength(1);
-		expect(String(skipped[0]?.fields.line).length).toBeLessThanOrEqual(501);
+		expect(skipped[0]?.fields.failureType).toBe("type");
+		expect(skipped[0]?.fields.line).toBeUndefined();
+		expect(skipped[0]?.fields.error).toBeUndefined();
+		expect(JSON.stringify(skipped[0]).length).toBeLessThanOrEqual(501);
+		expect(JSON.stringify(skipped[0])).not.toContain("x".repeat(32));
 	});
 });

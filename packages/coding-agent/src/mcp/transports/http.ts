@@ -6,8 +6,15 @@
  */
 import { isAbortError, logger, readSseEvents, readSseJson, Snowflake, untilAborted } from "@veyyon/utils";
 import { isRecord } from "@veyyon/utils/type-guards";
-import { describeJsonRpcError } from "../incoming-message";
-import { JSON_RPC_POST_HEADERS } from "../json-rpc";
+import {
+	describeJsonRpcError,
+	FrameDiagnostics,
+	type IgnoredMessageFailureType,
+	isUnattributableError,
+	reportIgnoredMessage,
+	reportUnattributableError,
+} from "../incoming-message";
+import { JSON_RPC_POST_HEADERS, redactUrlForLog } from "../json-rpc";
 import {
 	createMCPTimeout,
 	getNeverAbortSignal,
@@ -197,7 +204,11 @@ function isStreamMessage(value: unknown): value is JsonRpcMessage {
 	if ("error" in value) {
 		return isRecord(value.error) && Number.isSafeInteger(value.error.code) && typeof value.error.message === "string";
 	}
-	return "result" in value;
+	return value.id !== null && "result" in value;
+}
+
+function classifyInvalidFrame(value: unknown): IgnoredMessageFailureType {
+	return Array.isArray(value) || !isRecord(value) ? "type" : "envelope";
 }
 /**
  * HTTP transport for MCP servers.
@@ -363,7 +374,7 @@ export class HttpTransport implements MCPTransport {
 				// JSON.parse SyntaxError. Never send them to logs or onError.
 				const diagnostic =
 					error instanceof SyntaxError ? new Error("MCP HTTP SSE stream received malformed JSON") : error;
-				logger.debug("HTTP SSE stream error", { url: this.config.url, error: diagnostic.message });
+				logger.debug("HTTP SSE stream error", { url: redactUrlForLog(this.config.url), error: diagnostic.message });
 				this.onError?.(diagnostic);
 			}
 		}
@@ -382,14 +393,19 @@ export class HttpTransport implements MCPTransport {
 			}
 			return;
 		}
-		let invalidMember = false;
+		const diagnostics = new FrameDiagnostics(redactUrlForLog(this.config.url));
 		let requestCapacityExceeded = false;
 		for (const member of members) {
 			if (!this.#connected) return;
 			// JSON-RPC batches are flat; nested arrays and malformed envelopes
 			// must never reach callbacks or recurse into untrusted structures.
 			if (Array.isArray(member) || !isStreamMessage(member)) {
-				invalidMember = true;
+				diagnostics.ignore(classifyInvalidFrame(member));
+				continue;
+			}
+			if (isUnattributableError(member)) {
+				const reported = diagnostics.unattributable(member.error, 0);
+				if (reported) this.onError?.(reported);
 				continue;
 			}
 			// Server-to-client request: has both method and id.
@@ -421,7 +437,6 @@ export class HttpTransport implements MCPTransport {
 		}
 		// At most one static warning of each kind per SSE frame, regardless of
 		// how many invalid or over-capacity members the peer supplied.
-		if (invalidMember) logger.warn("Skipping invalid MCP HTTP SSE batch member");
 		if (requestCapacityExceeded) logger.warn("MCP HTTP SSE server request capacity exceeded");
 	}
 
@@ -479,7 +494,11 @@ export class HttpTransport implements MCPTransport {
 					const raw: unknown = await untilAborted(signal, () => response.json());
 					// A matching id alone does not establish a valid JSON-RPC 2.0
 					// acknowledgement; reject malformed envelopes before accepting.
+					if (isStreamMessage(raw) && !("method" in raw) && isUnattributableError(raw)) {
+						throw reportUnattributableError(redactUrlForLog(this.config.url), raw.error, 1);
+					}
 					if (!isStreamMessage(raw) || "method" in raw || raw.id !== id) {
+						reportIgnoredMessage(redactUrlForLog(this.config.url), classifyInvalidFrame(raw));
 						throw new Error("MCP event stream response has invalid JSON-RPC protocol or request identity");
 					}
 					const frame = raw as JsonRpcResponse;
@@ -508,14 +527,21 @@ export class HttpTransport implements MCPTransport {
 					try {
 						raw = JSON.parse(frame.data);
 					} catch {
-						logger.warn("Skipping invalid JSON in MCP event stream", { url: this.config.url });
+						reportIgnoredMessage(redactUrlForLog(this.config.url), "syntax");
 						continue;
 					}
 					const messages = Array.isArray(raw) ? raw : [raw];
+					if (messages.length > MAX_HTTP_SSE_BATCH_MEMBERS) {
+						throw new Error("MCP HTTP SSE batch exceeds the 256-member limit");
+					}
+					const diagnostics = new FrameDiagnostics(redactUrlForLog(this.config.url));
 					for (const value of messages) {
 						if (!isStreamMessage(value)) {
-							logger.warn("Skipping invalid MCP event stream message", { url: this.config.url });
+							diagnostics.ignore(classifyInvalidFrame(value));
 							continue;
+						}
+						if (isUnattributableError(value)) {
+							throw reportUnattributableError(diagnostics.server, value.error, 1);
 						}
 						const message = value;
 						if (!("method" in message) && message.id === id && ("result" in message || "error" in message)) {
@@ -600,6 +626,9 @@ export class HttpTransport implements MCPTransport {
 				return await this.#parseSSEResponse<T>(response, id, method, operation, timeout);
 			}
 			const raw: unknown = await untilAborted(operation.signal, () => response.json());
+			if (isStreamMessage(raw) && !("method" in raw) && isUnattributableError(raw)) {
+				throw reportUnattributableError(redactUrlForLog(this.config.url), raw.error, 1);
+			}
 			if (!isStreamMessage(raw) || "method" in raw || raw.id !== id) {
 				throw new Error("MCP HTTP server returned an invalid JSON-RPC response envelope");
 			}
@@ -637,8 +666,23 @@ export class HttpTransport implements MCPTransport {
 		// controller", so we must not exit the loop early.
 		const drain = async (): Promise<void> => {
 			try {
-				for await (const raw of readSseJson<JsonRpcMessage | JsonRpcMessage[]>(response.body!, signal)) {
+				for await (const raw of readSseJson<unknown>(response.body!, signal)) {
 					const messages = Array.isArray(raw) ? raw : [raw];
+					if (messages.length > MAX_HTTP_SSE_BATCH_MEMBERS) {
+						const error = new Error("MCP HTTP SSE batch exceeds the 256-member limit");
+						if (!captured) {
+							captured = true;
+							operation.clear();
+							reject(error);
+						}
+						try {
+							this.onError?.(error);
+						} finally {
+							await this.close();
+						}
+						return;
+					}
+					const diagnostics = new FrameDiagnostics(redactUrlForLog(this.config.url));
 					for (const message of messages) {
 						// Server-to-client requests can have their own ids. Only a
 						// matching response-shaped frame claims this tool's result.
@@ -656,7 +700,7 @@ export class HttpTransport implements MCPTransport {
 								continue;
 							}
 							if ("error" in message && message.error !== undefined) {
-								reject(new Error(`MCP error ${message.error.code}: ${message.error.message}`));
+								reject(new Error(describeJsonRpcError(message.error)));
 							} else {
 								try {
 									this.#acceptInitializationSessionHeader(response, method);
@@ -667,8 +711,20 @@ export class HttpTransport implements MCPTransport {
 							}
 							continue;
 						}
-						if (!isStreamMessage(message)) {
-							logger.warn("Skipping invalid MCP HTTP SSE stream frame");
+						if (Array.isArray(message) || !isStreamMessage(message)) {
+							diagnostics.ignore(classifyInvalidFrame(message));
+							continue;
+						}
+						if (isUnattributableError(message)) {
+							const reported = diagnostics.unattributable(message.error, captured ? 0 : 1);
+							if (!reported) continue;
+							if (captured) {
+								this.onError?.(reported);
+							} else {
+								captured = true;
+								operation.clear();
+								reject(reported);
+							}
 							continue;
 						}
 						if (!this.#connected) continue;

@@ -3,23 +3,30 @@
  *
  * WHY THIS SUITE EXISTS. The stdio, Streamable HTTP and legacy SSE transports each classified a
  * server's messages with their own copy of the same branches, and the copies drifted:
- * - a method with a null id reached `onNotification` over stdio and was dropped over HTTP and SSE;
+ * - a method with a null id violates JSON-RPC 2.0 / MCP (requests carry a string or number id;
+ *   notifications omit id) and must be rejected on every transport rather than routed as a
+ *   notification or server request;
  * - an error naming no request (`"id": null`, a parse error) failed the in-flight request over
  *   stdio and SSE, and over Streamable HTTP was dropped, so the request waited for its stream to
  *   end and reported that the server never answered;
- * - a frame that is not a JSON-RPC message was logged over stdio, dropped in silence over SSE, and
- *   over Streamable HTTP threw inside the stream reader and failed the request it rode on.
+ * - a frame that is not a JSON-RPC message was logged over stdio (and non-JSON-RPC objects were
+ *   dropped silently over stdio and SSE), while Streamable HTTP used a separate warning string
+ *   without server or classification fields. All three must log the same redacted warning without
+ *   echoing raw frame bytes or peer error text.
  *
  * WHAT CLASS THIS CLOSES. Every kind of message the router distinguishes, on every transport, driven
  * through the real transport against a real server: a subprocess for stdio and a local HTTP server
  * for the other two. The transport table is keyed by the config's `type` union, so a new transport
  * type fails the type check until it has a harness here.
  *
- * WHAT IT DOES NOT CATCH. Messages on the Streamable HTTP GET stream are covered only for an error
- * naming no request; the other kinds share that stream's routes with the response stream driven
+ * WHAT IT DOES NOT CATCH. Messages on the Streamable HTTP GET stream are covered for a mixed batch
+ * of unreadable frames and errors naming no request; the other kinds share that stream's routes with the response stream driven
  * here. A response whose id names no in-flight request is not driven.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { setTimeout } from "node:timers/promises";
 import { HttpTransport } from "@veyyon/coding-agent/mcp/transports/http";
 import { LegacySseTransport } from "@veyyon/coding-agent/mcp/transports/sse";
 import { StdioTransport } from "@veyyon/coding-agent/mcp/transports/stdio";
@@ -28,6 +35,7 @@ import { logger } from "@veyyon/utils";
 
 /** Bounds every wait, so a message that never arrives fails the test instead of hanging it. */
 const DEADLINE_MS = 3_000;
+const query = "?api_key=secret-token-123";
 const encoder = new TextEncoder();
 
 /** The placeholder a server replaces with the id of the `probe` request that carried the frames. */
@@ -37,6 +45,7 @@ const NOTE = { jsonrpc: "2.0", method: "test/note", params: { n: 1 } };
 const ASK = { jsonrpc: "2.0", id: "server-ask-1", method: "test/ask", params: { q: 1 } };
 const PARSE_ERROR = { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } };
 const IGNORED = "Ignored an unreadable message from an MCP server";
+const UNATTRIBUTABLE = "MCP server reported an error it could not attribute to a request";
 
 /** One connected transport and what its server and its owner observed. */
 interface Wire {
@@ -112,7 +121,7 @@ async function overStreamableHttp(): Promise<Wire> {
 		},
 	});
 	const url = `http://127.0.0.1:${server.port}/mcp`;
-	const transport = new HttpTransport({ type: "http", url, timeout: DEADLINE_MS });
+	const transport = new HttpTransport({ type: "http", url: url + query, timeout: DEADLINE_MS });
 	opened.push(async () => {
 		await transport.close();
 		server.stop(true);
@@ -151,7 +160,7 @@ async function overLegacySse(): Promise<Wire> {
 		},
 	});
 	const url = `http://127.0.0.1:${server.port}/mcp/sse`;
-	const transport = new LegacySseTransport({ type: "sse", url, timeout: DEADLINE_MS });
+	const transport = new LegacySseTransport({ type: "sse", url: url + query, timeout: DEADLINE_MS });
 	opened.push(async () => {
 		await transport.close();
 		server.stop(true);
@@ -171,7 +180,7 @@ const HARNESSES: Record<NonNullable<MCPServerConfig["type"]>, Harness> = {
 
 async function until(condition: () => boolean): Promise<void> {
 	const deadline = Date.now() + DEADLINE_MS;
-	while (!condition() && Date.now() < deadline) await Bun.sleep(5);
+	while (!condition() && Date.now() < deadline) await setTimeout(5);
 }
 
 let warnings: Array<{ message: string; fields: Record<string, unknown> }>;
@@ -197,10 +206,22 @@ describe.each(Object.entries(HARNESSES))("a server message over %s", (_type, ope
 		expect(wire.notifications).toEqual([["test/note", { n: 1 }]]);
 	});
 
-	it("delivers a method with a null id as a notification", async () => {
+	it("rejects a method with a null id without delivering it as a notification or server request", async () => {
 		const wire = await open();
+		const requests: Array<[string, unknown]> = [];
+		wire.transport.onRequest = async (method, params) => {
+			requests.push([method, params]);
+			return { ok: true };
+		};
 		expect(await probe(wire, [{ ...NOTE, id: null }, DONE])).toEqual({ done: true });
-		expect(wire.notifications).toEqual([["test/note", { n: 1 }]]);
+		expect(wire.notifications).toEqual([]);
+		expect(requests).toEqual([]);
+		expect(wire.answers).toEqual([]);
+		const ignored = warnings.filter(warning => warning.message === IGNORED);
+		expect(ignored.map(({ fields }) => [fields.server, fields.failureType])).toEqual([[wire.server, "envelope"]]);
+		expect(ignored[0]?.fields.line).toBeUndefined();
+		expect(ignored[0]?.fields.error).toBeUndefined();
+		expect(JSON.stringify(ignored[0])).not.toContain("test/note");
 	});
 
 	it("answers a server request back to the server", async () => {
@@ -213,6 +234,15 @@ describe.each(Object.entries(HARNESSES))("a server message over %s", (_type, ope
 		]);
 	});
 
+	it("bounds batch warnings and keeps URL queries out of log fields", async () => {
+		const wire = await open();
+		const batch = [...Array(128).fill({}), ...Array(128).fill(PARSE_ERROR)];
+		await expect(probe(wire, [batch])).rejects.toThrow("MCP error -32700: Parse error");
+		expect(warnings.filter(w => w.message === IGNORED).map(w => w.fields.server)).toEqual([wire.server]);
+		expect(warnings.filter(w => w.message === UNATTRIBUTABLE).map(w => w.fields.server)).toEqual([wire.server]);
+		expect(JSON.stringify(warnings)).not.toContain("secret-token-123");
+	});
+
 	it("routes every member of a batch", async () => {
 		const wire = await open();
 		expect(await probe(wire, [[NOTE, DONE]])).toEqual({ done: true });
@@ -222,41 +252,100 @@ describe.each(Object.entries(HARNESSES))("a server message over %s", (_type, ope
 	it("fails the in-flight request with the code and message of an error naming no request", async () => {
 		const wire = await open();
 		await expect(probe(wire, [PARSE_ERROR])).rejects.toThrow("MCP error -32700: Parse error");
+		const reported = warnings.filter(warning => warning.message === UNATTRIBUTABLE);
+		expect(reported).toHaveLength(1);
+		expect(reported[0]?.fields).toEqual({
+			server: wire.server,
+			code: -32700,
+			failedRequests: 1,
+		});
+		expect(JSON.stringify(reported[0])).not.toContain("Parse error");
 	});
 
-	it("logs a frame that is not a JSON-RPC message, naming the server, and reads on", async () => {
+	it("logs a frame that is not a JSON-RPC message without leaking its payload, naming the server, and reads on", async () => {
 		const wire = await open();
-		expect(await probe(wire, [42, { jsonrpc: "2.0" }, DONE])).toEqual({ done: true });
+		const scalarSecret = "PRIVATE_UNREADABLE_SCALAR_PAYLOAD";
+		const objectSecret = "PRIVATE_UNREADABLE_OBJECT_PAYLOAD";
+		expect(await probe(wire, [scalarSecret, { jsonrpc: "2.0", secret: objectSecret }, DONE])).toEqual({
+			done: true,
+		});
 		const ignored = warnings.filter(warning => warning.message === IGNORED);
-		expect(ignored.map(({ fields }) => [fields.server, fields.line, fields.error])).toEqual([
-			[wire.server, "42", "not a JSON-RPC request, response or notification"],
-			[wire.server, '{"jsonrpc":"2.0"}', "not a JSON-RPC request, response or notification"],
+		expect(ignored.map(({ fields }) => [fields.server, fields.failureType])).toEqual([
+			[wire.server, "type"],
+			[wire.server, "envelope"],
 		]);
+		for (const entry of ignored) {
+			expect(entry.fields.line).toBeUndefined();
+			expect(entry.fields.error).toBeUndefined();
+			expect(String(entry.fields.fix)).toContain("hangs");
+			expect(JSON.stringify(entry)).not.toContain(scalarSecret);
+			expect(JSON.stringify(entry)).not.toContain(objectSecret);
+		}
 	});
 });
 
-describe("the Streamable HTTP GET stream", () => {
-	it("reports an error naming no request to onError", async () => {
-		const server = Bun.serve({
-			port: 0,
-			fetch(req) {
-				if (req.method !== "GET") return new Response(null, { status: 202 });
-				return new Response(`data: ${JSON.stringify(PARSE_ERROR)}\n\n`, {
-					headers: { "Content-Type": "text/event-stream" },
-				});
-			},
-		});
-		const url = `http://127.0.0.1:${server.port}/mcp`;
-		const transport = new HttpTransport({ type: "http", url, timeout: DEADLINE_MS });
-		opened.push(async () => {
-			await transport.close();
-			server.stop(true);
-		});
-		const errors: string[] = [];
-		transport.onError = error => void errors.push(error.message);
-		await transport.connect();
-		await transport.startSSEListener();
-		await until(() => errors.length > 0);
-		expect(errors).toEqual(["MCP error -32700: Parse error"]);
+async function responseTransport(contentType: string, body: string): Promise<HttpTransport> {
+	const server = createServer((req, res) => {
+		req.resume();
+		res.writeHead(200, { "Content-Type": contentType });
+		res.end(body);
 	});
+	server.listen(0, "127.0.0.1");
+	await once(server, "listening");
+	const address = server.address();
+	if (!address || typeof address === "string") throw new Error("Missing test server address");
+	const url = `http://127.0.0.1:${address.port}/mcp`;
+	const transport = new HttpTransport({ type: "http", url: url + query, timeout: DEADLINE_MS });
+	opened.push(async () => {
+		await transport.close();
+		server.close();
+		server.closeAllConnections();
+	});
+	await transport.connect();
+	return transport;
+}
+
+it("bounds GET SSE warnings per category and strips the URL query", async () => {
+	const batch = [{}, {}, ...Array(254).fill(PARSE_ERROR)];
+	const transport = await responseTransport("text/event-stream", `data: ${JSON.stringify(batch)}\n\n`);
+	const errors: string[] = [];
+	transport.onError = error => void errors.push(error.message);
+	await transport.startSSEListener();
+	await until(() => errors.length > 0);
+	expect(errors).toEqual(["MCP error -32700: Parse error"]);
+	expect(warnings.filter(w => w.message === IGNORED)).toHaveLength(1);
+	expect(warnings.filter(w => w.message === UNATTRIBUTABLE).map(w => w.fields)).toEqual([
+		{ server: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/), code: -32700, failedRequests: 0 },
+	]);
+	expect(JSON.stringify(warnings)).not.toContain("Parse error");
+	expect(JSON.stringify(warnings)).not.toContain("secret-token-123");
+});
+
+it("rejects a POST SSE batch above 256 members before routing any member", async () => {
+	const wire = await overStreamableHttp();
+	const frames = [[NOTE, DONE, ...Array(255).fill({})]];
+	await expect(wire.transport.request("probe", { frames })).rejects.toThrow("256-member limit");
+	expect(wire.notifications).toEqual([]);
+});
+
+it("rejects an unattributable POST JSON response", async () => {
+	const transport = await responseTransport("application/json", JSON.stringify(PARSE_ERROR));
+	await expect(transport.request("probe", {})).rejects.toThrow("MCP error -32700: Parse error");
+	expect(warnings.filter(w => w.message === UNATTRIBUTABLE).map(w => w.fields.failedRequests)).toEqual([1]);
+	expect(JSON.stringify(warnings)).not.toContain("Parse error");
+	expect(JSON.stringify(warnings)).not.toContain("secret-token-123");
+});
+
+it.each(["application/json", "text/event-stream"])("rejects streamRequest parse errors over %s", async contentType => {
+	const json = JSON.stringify(PARSE_ERROR);
+	const sse = contentType === "text/event-stream";
+	const transport = await responseTransport(contentType, sse ? `data: bad\n\ndata: [{},{},${json}]\n\n` : json);
+	const stream = transport.streamRequest("probe", {}, () => {});
+	await expect(stream.done).rejects.toThrow("MCP error -32700: Parse error");
+	expect(warnings.filter(w => w.message === UNATTRIBUTABLE).map(w => w.fields.failedRequests)).toEqual([1]);
+	expect(warnings.filter(w => w.message === IGNORED).map(w => w.fields.failureType)).toEqual(
+		sse ? ["syntax", "envelope"] : [],
+	);
+	expect(JSON.stringify(warnings)).not.toContain("secret-token-123");
+	expect(JSON.stringify(warnings)).not.toContain("Parse error");
 });

@@ -21,7 +21,7 @@ import { RingBuffer } from "@veyyon/utils/ring";
 import type { Subprocess } from "bun";
 import { hostHasInheritableConsole } from "../../eval/py/spawn-options";
 import { buildMcpChildEnv } from "../child-environment";
-import { describeJsonRpcError, isUnattributableError, rejectAllPending } from "../incoming-message";
+import { FrameDiagnostics, isUnattributableError, rejectAllPending, reportIgnoredMessage } from "../incoming-message";
 import { isMCPTimeoutEnabled, resolveMCPTimeoutMs } from "../timeout";
 import type {
 	JsonRpcMessage,
@@ -620,11 +620,7 @@ export class StdioTransport implements MCPTransport {
 					// static classification and actionable next step, never payload.
 					const failureType =
 						error instanceof SyntaxError ? "syntax" : error instanceof TypeError ? "type" : "handler";
-					logger.warn("Ignored an unreadable message from an MCP server", {
-						server: this.config.command,
-						failureType,
-						fix: "If a tool call from this server hangs, this is likely why. Check the server's own logs.",
-					});
+					reportIgnoredMessage(this.config.command, failureType);
 				}
 			}
 		} catch (error) {
@@ -680,16 +676,16 @@ export class StdioTransport implements MCPTransport {
 	}
 
 	#handleMessage(payload: unknown): void {
-		if (Array.isArray(payload)) {
-			for (const member of payload) this.#handleMessage(member);
-			return;
+		const diagnostics = new FrameDiagnostics(this.config.command);
+		const members = Array.isArray(payload) ? payload : [payload];
+		for (const member of members) {
+			this.#handleMessageMember(member, diagnostics);
 		}
-		if (payload === null || typeof payload !== "object") {
-			logger.warn("Ignored an unreadable message from an MCP server", {
-				server: this.config.command,
-				failureType: "type",
-				fix: "If a tool call from this server hangs, this is likely why. Check the server's own logs.",
-			});
+	}
+
+	#handleMessageMember(payload: unknown, diagnostics: FrameDiagnostics): void {
+		if (Array.isArray(payload) || payload === null || typeof payload !== "object") {
+			diagnostics.ignore("type");
 			return;
 		}
 		const message = payload as JsonRpcMessage;
@@ -726,7 +722,7 @@ export class StdioTransport implements MCPTransport {
 				"result" in message ||
 				"error" in message
 			) {
-				logger.warn("Ignored invalid MCP stdio peer method envelope");
+				diagnostics.ignore("envelope");
 				return;
 			}
 		}
@@ -736,17 +732,10 @@ export class StdioTransport implements MCPTransport {
 		// each caller waited out its timeout and reported that the server had not answered. The
 		// connection cannot parse what we send, so every request on it is dead.
 		if (isUnattributableError(message)) {
-			const error = message.error as { code: number; message: string };
+			const error = message.error;
 			const failed = rejectAllPending(this.#pendingRequests, error);
-			// An unattributable parse/invalid-envelope error can echo private
-			// request bytes in the peer's message. Persist only a validated code
-			// and the number of requests failed, never peer-controlled text.
-			logger.warn("MCP server reported an error it could not attribute to a request", {
-				server: this.config.command,
-				code: typeof error.code === "number" && Number.isSafeInteger(error.code) ? error.code : null,
-				failedRequests: failed,
-			});
-			this.onError?.(new Error(describeJsonRpcError(error)));
+			const reported = diagnostics.unattributable(error, failed);
+			if (reported) this.onError?.(reported);
 			return;
 		}
 
@@ -758,8 +747,8 @@ export class StdioTransport implements MCPTransport {
 			return;
 		}
 
-		// Response to our request: has id
-		if ("id" in message && message.id != null) {
+		// Response to our request: has string or number id
+		if ("id" in message && (typeof message.id === "string" || typeof message.id === "number")) {
 			const response = message as JsonRpcResponse;
 			const responseId = response.id as string | number;
 			const pending = this.#pendingRequests.get(responseId);
@@ -794,11 +783,13 @@ export class StdioTransport implements MCPTransport {
 				}
 				return;
 			}
+			if (!isValidCorrelatedStdioResponse(message)) {
+				diagnostics.ignore("envelope");
+			}
 			return;
 		}
 
 		// Notification: has method but no id
-
 		if ("method" in message) {
 			if (message.params && typeof message.params === "object" && "_meta" in message.params) {
 				const meta = message.params._meta;
@@ -815,7 +806,10 @@ export class StdioTransport implements MCPTransport {
 			}
 			const notification = message as { method: string; params?: unknown };
 			this.onNotification?.(notification.method, notification.params);
+			return;
 		}
+
+		diagnostics.ignore("envelope");
 	}
 
 	streamRequest(

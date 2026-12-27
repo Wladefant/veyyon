@@ -395,8 +395,8 @@ describe("MCP persistent HTTP SSE frame validation", () => {
 		} finally {
 			warnSpy.mockRestore();
 		}
-		expect(warnings.filter(message => message === "Skipping invalid MCP HTTP SSE batch member")).toEqual([
-			"Skipping invalid MCP HTTP SSE batch member",
+		expect(warnings.filter(message => message === "Ignored an unreadable message from an MCP server")).toEqual([
+			"Ignored an unreadable message from an MCP server",
 		]);
 	}, 15_000);
 
@@ -518,7 +518,9 @@ describe("MCP persistent HTTP SSE frame validation", () => {
 		} finally {
 			warnSpy.mockRestore();
 		}
-		expect(warnings.filter(entry => entry.message === "Skipping invalid MCP HTTP SSE batch member")).toHaveLength(5);
+		expect(
+			warnings.filter(entry => entry.message === "Ignored an unreadable message from an MCP server"),
+		).toHaveLength(5);
 		for (const entry of warnings) {
 			for (const secret of ["leak-", "mixed-req-", "mixed-notif-", "batch-mixed-"]) {
 				expect(entry.message).not.toContain(secret);
@@ -579,6 +581,6 @@ describe("MCP persistent HTTP SSE frame validation", () => {
 		} finally {
 			warnSpy.mockRestore();
 		}
-		expect(warnings).toContain("Skipping invalid MCP HTTP SSE stream frame");
+		expect(warnings).toContain("Ignored an unreadable message from an MCP server");
 	}, 15_000);
 });
