@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, SessionEntry } from "@veyyon/coding-agent";
-import { approveRecord, assertSameAccess, createDraft, type TeamContextProvider } from "./team-context";
+import {
+	approveRecord,
+	assertSameAccess,
+	type ContextAccess,
+	createDraft,
+	type TeamContextProvider,
+} from "./team-context";
 import { createSageOxProvider, type SageOxWindowsConfig } from "./team-context-sageox";
 
 const MAX_DRAFT_BYTES = 256 * 1024;
@@ -34,7 +40,7 @@ function visibleTranscript(entries: SessionEntry[]): string {
 export default function sageox(
 	pi: ExtensionAPI,
 	teamID = process.env.VEYYON_SAGEOX_TEAM_ID,
-	windows: SageOxWindowsConfig | undefined = undefined,
+	windows: SageOxWindowsConfig | null | undefined = undefined,
 	provider: TeamContextProvider = createSageOxProvider(pi, teamID, windows),
 ) {
 	const { z } = pi.zod;
@@ -113,10 +119,16 @@ export default function sageox(
 			return { content: [{ type: "text", text: JSON.stringify(result) }], details: { count: result.length } };
 		},
 	});
-	async function confirmedAccess(ctx: ExtensionCommandContext, message: string, privacy: "team" | "repository") {
+	async function confirmedAccess(
+		ctx: ExtensionCommandContext,
+		message: string,
+		privacy: "team" | "repository",
+		expected?: ContextAccess,
+	) {
 		const id = ctx.sessionManager.getSessionId();
 		const leaf = ctx.sessionManager.getLeafId();
 		const access = await provider.resolve(ctx.cwd);
+		if (expected) assertSameAccess(expected, access);
 		if (!access.actor) throw new Error("Sign in to SageOx as an individual coworker before publishing.");
 		if (!(await ctx.ui.confirm(`Share to ${access.scope.team} / ${access.scope.repository}?`, message)))
 			return undefined;
@@ -179,9 +191,9 @@ export default function sageox(
 				ctx,
 				`Publish ${Buffer.byteLength(body)} bytes as "${title}" to the entire team?`,
 				"team",
+				access,
 			);
 			if (!decision) return;
-			assertSameAccess(access, decision.access);
 			const revision = digest;
 			const draft = createDraft({
 				kind: "conversation",
