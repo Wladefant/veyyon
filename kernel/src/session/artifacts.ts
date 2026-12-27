@@ -536,8 +536,10 @@ export function mergeArtifactStoreMetadata(sourceDir: string, targetDir: string)
 	});
 }
 
-function removeVerifiedGateDirSync(gateDir: string, label: string): void {
+function removeVerifiedGateDirSync(gateDir: string, label: string, restoreNextId?: number): void {
 	const entries = fsSync.readdirSync(gateDir);
+	let hasRecord = false;
+	const strayTemps: string[] = [];
 	for (const entry of entries) {
 		if (entry !== SEQUENCE_RECORD_FILE && !RECORD_TEMP_PATTERN.test(entry)) {
 			throw new ArtifactStoreCompatibilityError(`Unexpected entry ${entry} inside ${label}`);
@@ -547,17 +549,41 @@ function removeVerifiedGateDirSync(gateDir: string, label: string): void {
 		if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) {
 			throw new ArtifactStoreCompatibilityError(`Refusing to remove unsafe entry ${entry} in ${label}`);
 		}
+		if (entry === SEQUENCE_RECORD_FILE) {
+			hasRecord = true;
+		} else {
+			strayTemps.push(entry);
+		}
 	}
-	for (const entry of entries) {
+	for (const entry of strayTemps) {
 		unlinkIfPresentWithRetrySync(path.join(gateDir, entry));
 	}
-	retryWindowsRenameSync(() => {
-		try {
-			fsSync.rmdirSync(gateDir);
-		} catch (error) {
-			if (!isEnoent(error)) throw error;
+	const recordPath = path.join(gateDir, SEQUENCE_RECORD_FILE);
+	try {
+		if (hasRecord) {
+			unlinkIfPresentWithRetrySync(recordPath);
 		}
-	});
+		retryWindowsRenameSync(() => {
+			try {
+				fsSync.rmdirSync(gateDir);
+			} catch (error) {
+				if (!isEnoent(error)) throw error;
+			}
+		});
+	} catch (error) {
+		if (
+			restoreNextId !== undefined &&
+			fsSync.lstatSync(gateDir, { throwIfNoEntry: false })?.isDirectory() &&
+			!fsSync.lstatSync(recordPath, { throwIfNoEntry: false })
+		) {
+			try {
+				writeGatedRecordSync(gateDir, restoreNextId);
+			} catch {
+				// Best-effort restore so the original removal error propagates.
+			}
+		}
+		throw error;
+	}
 }
 
 /**
@@ -575,7 +601,7 @@ export function removeArtifactStoreSequenceMetadata(dir: string): RemovedArtifac
 
 		if (sequenceState.kind === "gated-dir") {
 			snapshot = { kind: "gated-dir", nextId: sequenceState.record.nextId };
-			removeVerifiedGateDirSync(sequencePath, SEQUENCE_FILE);
+			removeVerifiedGateDirSync(sequencePath, SEQUENCE_FILE, snapshot.nextId);
 		} else {
 			if (sequenceState.kind === "legacy-file") {
 				snapshot = { kind: "legacy-file", nextId: sequenceState.nextId };
@@ -586,7 +612,7 @@ export function removeArtifactStoreSequenceMetadata(dir: string): RemovedArtifac
 					kind: "gated-dir",
 					nextId: Math.max(sequenceState.kind === "legacy-file" ? sequenceState.nextId : 0, stageState.nextId),
 				};
-				removeVerifiedGateDirSync(upgradeDir, SEQUENCE_UPGRADE_DIR);
+				removeVerifiedGateDirSync(upgradeDir, SEQUENCE_UPGRADE_DIR, snapshot.nextId);
 			}
 		}
 

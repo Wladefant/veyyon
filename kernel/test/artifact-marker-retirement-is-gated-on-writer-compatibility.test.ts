@@ -13,6 +13,7 @@ import {
 	ArtifactManager,
 	type ArtifactMarkerRetirementReport,
 	ArtifactStoreCompatibilityError,
+	removeArtifactStoreSequenceMetadata,
 	retireLegacyArtifactMarkers,
 	upgradeArtifactStore,
 	writeArtifactAtomically,
@@ -730,5 +731,37 @@ describe("artifact marker retirement is gated on writer compatibility", () => {
 		if (content !== null) {
 			expect(await fs.readFile(path.join(gateDir, "record.json"), "utf8")).toBe(content);
 		}
+	});
+
+	it("restores record.json when removing a v2 write gate directory fails after unlinking the record", async () => {
+		const dir = await freshDir();
+		upgradeArtifactStore(dir);
+		const manager = new ArtifactManager(dir);
+		expect(manager.allocateId()).toBe(0);
+		expect(manager.allocateId()).toBe(1);
+		expect(await readRecord(dir)).toEqual({ version: 2, nextId: 2 });
+
+		const gateDir = path.join(dir, SEQUENCE_FILE);
+		const realRmdirSync = fsSync.rmdirSync.bind(fsSync);
+		let recordMissingAtRmdir = false;
+		const rmdirSpy = vi.spyOn(fsSync, "rmdirSync").mockImplementation(target => {
+			if (path.resolve(String(target)) === path.resolve(gateDir)) {
+				recordMissingAtRmdir = !fsSync.existsSync(path.join(gateDir, "record.json"));
+				const err = new Error("simulated gate rmdir failure") as NodeJS.ErrnoException;
+				err.code = "EIO";
+				throw err;
+			}
+			realRmdirSync(target);
+		});
+		try {
+			expect(() => removeArtifactStoreSequenceMetadata(dir)).toThrow("simulated gate rmdir failure");
+		} finally {
+			rmdirSpy.mockRestore();
+		}
+
+		expect(recordMissingAtRmdir).toBe(true);
+		expect(await readRecord(dir)).toEqual({ version: 2, nextId: 2 });
+		expect(new ArtifactManager(dir).allocateId()).toBe(2);
+		expect(await readRecord(dir)).toEqual({ version: 2, nextId: 3 });
 	});
 });

@@ -40,7 +40,7 @@ import { AgentSession } from "@veyyon/coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@veyyon/coding-agent/session/agent-session-types";
 import { convertToLlm } from "@veyyon/coding-agent/session/messages";
 import { EventBus } from "@veyyon/coding-agent/utils/event-bus";
-import { ArtifactManager, upgradeArtifactStore } from "@veyyon/kernel/session/artifacts";
+import { upgradeArtifactStore } from "@veyyon/kernel/session/artifacts";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { TempDir } from "@veyyon/utils";
 import { requireBundledModel } from "../../../agent/test/helpers";
@@ -259,7 +259,7 @@ describe("/fork", () => {
 		expect(fs.existsSync(parentArtifactPath!)).toBe(true);
 	});
 
-	it("does not overwrite an already-advanced fork v2 artifact record with an older parent copy", async () => {
+	it("preserves an upgraded v2 artifact write gate across /fork without creating new per-ID markers", async () => {
 		const { session, sessionManager } = persistedSession();
 		await writeTurn(sessionManager);
 		const parentArtifactId = await sessionManager.saveArtifact("parent output", "bash");
@@ -267,32 +267,32 @@ describe("/fork", () => {
 		const parentArtifactDir = sessionManager.getArtifactsDir()!;
 		expect(upgradeArtifactStore(parentArtifactDir)).toEqual({ version: 2, nextId: 1, alreadyUpgraded: false });
 
-		const realFork = sessionManager.fork.bind(sessionManager);
-		vi.spyOn(sessionManager, "fork").mockImplementation(async () => {
-			const result = await realFork();
-			if (result) {
-				// Simulate the fork store advancing its v2 sequence record before SessionSwitch finishes copying.
-				const forkArtifacts = new ArtifactManager(result.newSessionFile.slice(0, -6));
-				expect(forkArtifacts.allocateId()).toBe(1);
-				expect(forkArtifacts.allocateId()).toBe(2);
-				expect(forkArtifacts.allocateId()).toBe(3);
-			}
-			return result;
-		});
-
 		expect(await session.fork()).toBe(true);
 
 		const forkArtifactDir = sessionManager.getArtifactsDir()!;
+		expect(forkArtifactDir).not.toBe(parentArtifactDir);
 		expect(fs.lstatSync(path.join(forkArtifactDir, ".artifact-sequence")).isDirectory()).toBe(true);
 		expect(
 			JSON.parse(fs.readFileSync(path.join(forkArtifactDir, ".artifact-sequence", "record.json"), "utf8")),
 		).toEqual({
 			version: 2,
-			nextId: 4,
+			nextId: 1,
 		});
 		const nextId = await sessionManager.saveArtifact("post-fork output", "bash");
-		expect(nextId).toBe("4");
-		expect(fs.existsSync(path.join(forkArtifactDir, ".artifact-id-4"))).toBe(false);
+		expect(nextId).toBe("1");
+		expect(fs.existsSync(path.join(forkArtifactDir, ".artifact-id-1"))).toBe(false);
+		expect(
+			JSON.parse(fs.readFileSync(path.join(forkArtifactDir, ".artifact-sequence", "record.json"), "utf8")),
+		).toEqual({
+			version: 2,
+			nextId: 2,
+		});
+		expect(
+			JSON.parse(fs.readFileSync(path.join(parentArtifactDir, ".artifact-sequence", "record.json"), "utf8")),
+		).toEqual({
+			version: 2,
+			nextId: 1,
+		});
 	});
 
 	it("routes on the parent's prompt cache key, which a later /new drops", async () => {

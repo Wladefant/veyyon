@@ -13,7 +13,6 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Agent, AgentMessage, AgentState, ThinkingLevel } from "@veyyon/agent-core";
 import type { Model, ServiceTierByFamily } from "@veyyon/ai";
-import { isArtifactSequenceMetadataEntry, mergeArtifactStoreMetadata } from "@veyyon/kernel/session/artifacts";
 import { createInterruptedTurnAbortMessage } from "@veyyon/kernel/session/exit-diagnostics";
 import { getRestorableSessionModels, type SessionContext } from "@veyyon/kernel/session/session-context";
 import type { NewSessionOptions } from "@veyyon/kernel/session/session-entries";
@@ -311,38 +310,18 @@ export class SessionSwitch {
 
 		const oldArtifactDir = forkResult.oldSessionFile.slice(0, -6);
 		const newArtifactDir = forkResult.newSessionFile.slice(0, -6);
-		if (path.resolve(oldArtifactDir) !== path.resolve(newArtifactDir)) {
-			try {
-				const oldDirStat = await fs.promises.lstat(oldArtifactDir);
-				if (oldDirStat.isDirectory()) {
-					const resolvedOldDir = path.resolve(oldArtifactDir);
-					await fs.promises.cp(oldArtifactDir, newArtifactDir, {
-						recursive: true,
-						force: false,
-						filter: source => {
-							const relative = path.relative(resolvedOldDir, path.resolve(source));
-							if (
-								relative.length > 0 &&
-								!relative.includes(path.sep) &&
-								!relative.includes("/") &&
-								!relative.includes("\\")
-							) {
-								return !isArtifactSequenceMetadataEntry(relative);
-							}
-							return true;
-						},
-					});
-					await fs.promises.mkdir(newArtifactDir, { recursive: true });
-					mergeArtifactStoreMetadata(oldArtifactDir, newArtifactDir);
-				}
-			} catch (err) {
-				if (!isEnoent(err)) {
-					logger.warn("Failed to copy artifacts during fork", {
-						oldArtifactDir,
-						newArtifactDir,
-						error: errorMessage(err),
-					});
-				}
+		try {
+			const oldDirStat = await fs.promises.stat(oldArtifactDir);
+			if (oldDirStat.isDirectory()) {
+				await fs.promises.cp(oldArtifactDir, newArtifactDir, { recursive: true });
+			}
+		} catch (err) {
+			if (!isEnoent(err)) {
+				logger.warn("Failed to copy artifacts during fork", {
+					oldArtifactDir,
+					newArtifactDir,
+					error: errorMessage(err),
+				});
 			}
 		}
 

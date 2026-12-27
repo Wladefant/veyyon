@@ -15,7 +15,7 @@
 
 ### Fixed
 
-- Exclude `.artifact-sequence` and `.artifact-sequence.*` metadata directories from `history://` transcript scans and preserve artifact write gates and sequence floors during interactive fork artifact copying ([Refs #1384](https://github.com/Wladefant/veyyon/issues/1384)).
+- Exclude `.artifact-sequence` and `.artifact-sequence.*` metadata directories from `history://` transcript scans ([Refs #1384](https://github.com/Wladefant/veyyon/issues/1384)).
 - Drain pending `message_end` session persistence writes before `agent_end` settles and before `dispose()` closes the exit record and session file, and persist finished messages even when `message_end` event delivery rejects ([Refs #1187](https://github.com/Wladefant/veyyon/issues/1187)).
 - `veyyon stats --summary` now uses the bounded 24-hour summary sync path without counting all historical messages or scanning older rows for catalog cost repair ([Refs #1338](https://github.com/Wladefant/veyyon/issues/1338)).
 - Give delegated tasks GitHub App commands that return comment IDs, review states and matching PRs without printing response bodies ([Refs #1082](https://github.com/Wladefant/veyyon/issues/1082)).
