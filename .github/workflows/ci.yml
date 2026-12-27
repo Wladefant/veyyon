@@ -397,7 +397,7 @@ jobs:
               save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
               cache-workspace-crates: true
          - name: Install cargo-nextest
-           uses: taiki-e/install-action@7572810d7dd469b651bb7793945692cf78da5dd7 # v2.85.0
+           uses: taiki-e/install-action@82cd3e7658a6f96c86c0234aeeda1748937cb0a1 # v2.85.13
            with:
               tool: nextest
          - uses: ./.github/actions/setup-system-deps

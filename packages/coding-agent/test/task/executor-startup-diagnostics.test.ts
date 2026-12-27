@@ -9,7 +9,12 @@ import { runSubprocess } from "@veyyon/coding-agent/task/executor";
 import { PHASE_WATCHDOG_LIMITS_MS } from "@veyyon/coding-agent/task/run-monitor";
 import type { AgentDefinition } from "@veyyon/coding-agent/task/types";
 import { logger } from "@veyyon/utils";
-import { createMockSession, createSessionResult, yieldSuccessEvent } from "../helpers/agent-session";
+import {
+	createMockSession,
+	createMockSessionHandle,
+	createSessionResult,
+	yieldSuccessEvent,
+} from "../helpers/agent-session";
 import { useIsolatedAgentDir } from "../helpers/isolated-agent-dir";
 
 useIsolatedAgentDir();
@@ -99,29 +104,23 @@ describe("runSubprocess startup diagnostics", () => {
 
 	it("reports the concrete setup phase when the session-initializing watchdog expires during launch-grant persistence", async () => {
 		vi.useFakeTimers();
-		let markGrantStarted!: () => void;
-		const grantStarted = new Promise<void>(resolve => {
-			markGrantStarted = resolve;
-		});
-		let releaseGrant!: () => void;
-		const grantGate = new Promise<void>(resolve => {
-			releaseGrant = resolve;
-		});
+		const grantStarted = Promise.withResolvers<void>();
+		const grantGate = Promise.withResolvers<void>();
 
 		const run = runSubprocess({
 			...baseOptions,
 			id: "agent-stall-launch-grant",
 			settings: Settings.isolated({ "agent.maxRuntimeMs": 0 }),
 			beforeChildStart: async () => {
-				markGrantStarted();
-				await grantGate;
+				grantStarted.resolve();
+				await grantGate.promise;
 			},
 		});
 
-		await grantStarted;
+		await grantStarted.promise;
 		await advanceTimersAndFlush(PHASE_WATCHDOG_LIMITS_MS["session-initializing"] - 1);
 		await advanceTimersAndFlush(1);
-		releaseGrant();
+		grantGate.resolve();
 
 		const result = await run;
 		expect(result.terminalOutcome).toBe("stalled");
@@ -133,20 +132,13 @@ describe("runSubprocess startup diagnostics", () => {
 
 	it("reports create-session and still disposes a late-resolving session when the watchdog expires", async () => {
 		vi.useFakeTimers();
-		let markCreateStarted!: () => void;
-		const createStarted = new Promise<void>(resolve => {
-			markCreateStarted = resolve;
-		});
-		let releaseCreate!: () => void;
-		const createGate = new Promise<void>(resolve => {
-			releaseCreate = resolve;
-		});
-		const session = createMockSession(() => {});
-		const disposeSpy = vi.spyOn(session, "dispose");
+		const createStarted = Promise.withResolvers<void>();
+		const createGate = Promise.withResolvers<void>();
+		const handle = createMockSessionHandle(() => {});
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () => {
-			markCreateStarted();
-			await createGate;
-			return createSessionResult(session);
+			createStarted.resolve();
+			await createGate.promise;
+			return createSessionResult(handle.session);
 		});
 
 		const run = runSubprocess({
@@ -155,7 +147,7 @@ describe("runSubprocess startup diagnostics", () => {
 			settings: Settings.isolated({ "agent.maxRuntimeMs": 0 }),
 		});
 
-		await createStarted;
+		await createStarted.promise;
 		await advanceTimersAndFlush(PHASE_WATCHDOG_LIMITS_MS["session-initializing"]);
 		const result = await run;
 		expect(result.terminalOutcome).toBe("stalled");
@@ -164,9 +156,9 @@ describe("runSubprocess startup diagnostics", () => {
 		expect(result.abortReason).toContain("stalled");
 		expect(result.abortReason).toContain("create-session");
 
-		releaseCreate();
+		createGate.resolve();
 		for (let i = 0; i < 10; i++) await Promise.resolve();
-		expect(disposeSpy).toHaveBeenCalledTimes(1);
+		expect(handle.disposeCalls()).toBe(1);
 	});
 
 	it("reports an autoload watchdog stall before a pending skill read finishes", async () => {
@@ -184,11 +176,16 @@ describe("runSubprocess startup diagnostics", () => {
 			readStarted.resolve();
 			return read.promise;
 		});
-		const session = createMockSession(({ emit }) => {
+		const handle = createMockSessionHandle(({ emit }) => {
 			emit(yieldSuccessEvent({ ok: true }, "unexpected-prompt"));
 		});
-		const promptSpy = vi.spyOn(session, "prompt");
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
+		const customMessages: unknown[] = [];
+		const originalSendCustomMessage = handle.session.sendCustomMessage.bind(handle.session);
+		handle.session.sendCustomMessage = async (message, options) => {
+			customMessages.push(message);
+			return originalSendCustomMessage(message, options);
+		};
+		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(handle.session));
 
 		const run = runSubprocess({
 			...baseOptions,
@@ -206,20 +203,14 @@ describe("runSubprocess startup diagnostics", () => {
 
 		expect(stalled?.terminalOutcome).toBe("stalled");
 		expect(stalled?.abortReason).toContain("autoload-skills");
-		expect(session.sendCustomMessage).not.toHaveBeenCalled();
-		expect(promptSpy).not.toHaveBeenCalled();
+		expect(customMessages).toEqual([]);
+		expect(handle.prompts).toEqual([]);
 	});
 
 	it("keeps explicit upstream cancellation during setup classified as cancelled", async () => {
 		const controller = new AbortController();
-		let markGrantStarted!: () => void;
-		const grantStarted = new Promise<void>(resolve => {
-			markGrantStarted = resolve;
-		});
-		let releaseGrant!: () => void;
-		const grantGate = new Promise<void>(resolve => {
-			releaseGrant = resolve;
-		});
+		const grantStarted = Promise.withResolvers<void>();
+		const grantGate = Promise.withResolvers<void>();
 
 		const run = runSubprocess({
 			...baseOptions,
@@ -227,15 +218,15 @@ describe("runSubprocess startup diagnostics", () => {
 			settings: Settings.isolated({ "agent.maxRuntimeMs": 0 }),
 			signal: controller.signal,
 			beforeChildStart: async () => {
-				markGrantStarted();
-				await grantGate;
+				grantStarted.resolve();
+				await grantGate.promise;
 			},
 		});
 
-		await grantStarted;
+		await grantStarted.promise;
 		controller.abort("operator stopped");
 		const result = await run;
-		releaseGrant();
+		grantGate.resolve();
 
 		expect(result.terminalOutcome).toBe("cancelled");
 		expect(result.aborted).toBe(true);

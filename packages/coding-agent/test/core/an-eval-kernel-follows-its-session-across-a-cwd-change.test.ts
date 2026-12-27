@@ -35,6 +35,7 @@ import * as pythonExecutor from "@veyyon/coding-agent/eval/py/executor";
 import * as pythonKernel from "@veyyon/coding-agent/eval/py/kernel";
 import * as rubyExecutor from "@veyyon/coding-agent/eval/rb/executor";
 import * as rubyKernel from "@veyyon/coding-agent/eval/rb/kernel";
+import { agentEvalSessionKey, defaultEvalSessionId } from "@veyyon/coding-agent/eval/session-id";
 import { createAgentSession } from "@veyyon/coding-agent/sdk";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { getProjectDir, setProjectDir, TempDir } from "@veyyon/utils";
@@ -202,6 +203,23 @@ describe("a Python project venv", () => {
 
 describe("the eval session id of an agent session", () => {
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+
+	it("derives a cwd-independent session id when a session file exists and isolates keys by agent", () => {
+		const sessionFile = "/tmp/sessions/main.jsonl";
+		expect(defaultEvalSessionId({ cwd: "/tmp/first", getSessionFile: () => sessionFile })).toBe(
+			`session:${sessionFile}`,
+		);
+		expect(defaultEvalSessionId({ cwd: "/tmp/second", getSessionFile: () => sessionFile })).toBe(
+			`session:${sessionFile}`,
+		);
+		expect(defaultEvalSessionId({ cwd: "/tmp/first", getSessionFile: () => null })).toBe("cwd:/tmp/first");
+		expect(defaultEvalSessionId({ cwd: "/tmp/second", getSessionFile: () => "" })).toBe("cwd:/tmp/second");
+
+		const shared = `session:${sessionFile}`;
+		expect(agentEvalSessionKey(shared)).toBe(agentEvalSessionKey(shared, undefined));
+		expect(agentEvalSessionKey(shared, "child-a")).not.toBe(agentEvalSessionKey(shared, "child-b"));
+		expect(agentEvalSessionKey(shared, "null")).not.toBe(agentEvalSessionKey(shared));
+	});
 
 	async function sessionIn(cwd: string, sessionManager: SessionManager, agentDir: string) {
 		fs.mkdirSync(agentDir, { recursive: true });

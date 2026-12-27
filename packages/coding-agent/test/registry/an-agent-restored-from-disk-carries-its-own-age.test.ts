@@ -208,8 +208,11 @@ describe("the prune budget reaches an agent restored from disk", () => {
 			await transcript.close();
 		}
 		const id = path.basename(file, ".jsonl");
-		const revive = vi.fn(async () => undefined);
-		lifecycle.setPersistedAgentReviverFactory(revive, 0);
+		const revivedIds: string[] = [];
+		lifecycle.setPersistedAgentReviverFactory(async ref => {
+			revivedIds.push(ref.id);
+			return undefined;
+		}, 0);
 		await registerPersistedAgents(registry, path.join(root, "main.jsonl"), "session-a");
 		const child = registry.get(id);
 		expect(child?.status).toBe("parked");
@@ -217,13 +220,13 @@ describe("the prune budget reaches an agent restored from disk", () => {
 		await lifecycle.prune(id);
 
 		expect(registry.get(id)).toBeUndefined();
-		expect(revive).not.toHaveBeenCalled();
+		expect(revivedIds).toEqual([]);
 
 		await registerPersistedAgents(registry, path.join(root, "main.jsonl"), "session-a");
 		expect(registry.get(id)?.status).toBe("parked");
 		await lifecycle.prune(id);
 		expect(registry.get(id)).toBeUndefined();
-		expect(revive).not.toHaveBeenCalled();
+		expect(revivedIds).toEqual([]);
 
 		const reopened = await SessionManager.open(file, undefined, undefined, { suppressBreadcrumb: true });
 		try {

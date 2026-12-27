@@ -167,6 +167,27 @@ class LateAppendOnWriteTextAtomicStorage extends FileSessionStorage {
 	}
 }
 
+class RecordingPublishStorage extends FileSessionStorage {
+	readonly publishes: Array<"tail" | "full"> = [];
+
+	override writeTextAtomic(fpath: string, body: SessionFileBody, options?: WriteTextAtomicOptions): Promise<void> {
+		this.publishes.push("full");
+		return super.writeTextAtomic(fpath, body, options);
+	}
+
+	override rewriteTailAtomic(
+		fpath: string,
+		headBytes: number,
+		keepBytes: number,
+		head: string,
+		tail: SessionFileBody,
+		options?: WriteTextAtomicOptions,
+	): Promise<void> {
+		this.publishes.push("tail");
+		return super.rewriteTailAtomic(fpath, headBytes, keepBytes, head, tail, options);
+	}
+}
+
 describe("staged journal rewrite reads only new bytes", () => {
 	it("cancels a queued stage without waiting for the lock holder", async () => {
 		const journal = path.join(temp("queued-stage-"), "session.jsonl");
@@ -912,7 +933,7 @@ describe("staged journal rewrite reads only new bytes", () => {
 	for (const kind of ["invalid UTF-8", "small-file BOM", "streamed BOM", "valid replacement character"] as const) {
 		it(`checks physical receipt duplicates with ${kind}`, async () => {
 			const dir = temp("rewrite-receipt-encoding-");
-			const storage = new FileSessionStorage();
+			const storage = new RecordingPublishStorage();
 			const manager = SessionManager.create(dir, path.join(dir, "sessions", "project"), storage);
 			let reopened: SessionManager | undefined;
 			try {
@@ -932,16 +953,14 @@ describe("staged journal rewrite reads only new bytes", () => {
 				const original = rows.join("\n");
 				await fsp.writeFile(journal, original, "latin1");
 				reopened = await SessionManager.open(journal, dir, storage);
-				const fullWrite = spyOn(storage, "writeTextAtomic");
-				const tailWrite = spyOn(storage, "rewriteTailAtomic");
+				storage.publishes.length = 0;
+				const movedCwd = path.resolve(path.join(dir, "moved"));
 				for (const publish of ["tail", "full"] as const) {
 					const write =
-						publish === "tail"
-							? reopened.setCwd(path.join(dir, "moved"), { validate: false })
-							: reopened.rewriteEntries();
+						publish === "tail" ? reopened.setCwd(movedCwd, { validate: false }) : reopened.rewriteEntries();
 					if (identical) {
 						await write;
-						expect(publish === "tail" ? tailWrite : fullWrite).toHaveBeenCalledTimes(1);
+						expect(storage.publishes).toEqual(publish === "tail" ? ["tail"] : ["tail", "full"]);
 					} else {
 						await expect(write).rejects.toThrow(invalidReceiptRewrite);
 						expect(await fsp.readFile(journal, "latin1")).toBe(original);
@@ -952,8 +971,12 @@ describe("staged journal rewrite reads only new bytes", () => {
 					expect(receiptRows).toEqual([line, repeated]);
 					const saved = await SessionManager.open(journal);
 					try {
-						if (identical) expect(saved.getSubagentLaunchGrants()).toEqual([receipt]);
-						else expect(() => saved.getSubagentLaunchGrants()).toThrow("Subagent launch grants are unverified");
+						if (identical) {
+							expect(saved.getCwd()).toBe(movedCwd);
+							expect(saved.getSubagentLaunchGrants()).toEqual([receipt]);
+						} else {
+							expect(() => saved.getSubagentLaunchGrants()).toThrow("Subagent launch grants are unverified");
+						}
 					} finally {
 						await saved.close();
 					}
