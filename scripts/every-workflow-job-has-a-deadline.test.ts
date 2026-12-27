@@ -55,6 +55,26 @@ function workflowJobs(): WorkflowJob[] {
 	return jobs;
 }
 
+/**
+ * Extract every concrete minute count a job's `timeout-minutes` can evaluate to.
+ *
+ * Accepts either a finite numeric literal or a single GitHub Actions ternary
+ * expression whose two outcomes are explicit integer literals
+ * (`${{ <cond> && <int> || <int> }}`, with no `|` inside `<cond>` so the
+ * expression cannot short-circuit to a non-numeric value). Any other string —
+ * missing fallback, variable reference, or unparseable expression — returns
+ * `undefined` and fails closed as an undeclared deadline.
+ */
+function declaredDeadlineMinutes(timeout: unknown): number[] | undefined {
+	if (typeof timeout === "number" && Number.isFinite(timeout)) return [timeout];
+	if (typeof timeout !== "string") return undefined;
+	const match = /^\$\{\{\s*([^|]+?)\s*&&\s*(\d+)\s*\|\|\s*(\d+)\s*\}\}$/.exec(timeout.trim());
+	if (!match) return undefined;
+	const condition = match[1]?.trim() ?? "";
+	if (condition.length === 0 || condition.includes("{{") || condition.includes("}}")) return undefined;
+	return [Number(match[2]), Number(match[3])];
+}
+
 describe("every workflow job has a deadline", () => {
 	it("finds the workflows it claims to read", () => {
 		const jobs = workflowJobs();
@@ -66,7 +86,7 @@ describe("every workflow job has a deadline", () => {
 
 	it("declares timeout-minutes on every job, so none inherits the six-hour default", () => {
 		const withoutDeadline = workflowJobs()
-			.filter(entry => typeof entry.timeout !== "number")
+			.filter(entry => declaredDeadlineMinutes(entry.timeout) === undefined)
 			.map(entry => `${entry.workflow}: ${entry.job}`);
 
 		expect(
@@ -79,9 +99,48 @@ describe("every workflow job has a deadline", () => {
 
 	it("keeps every deadline inside a bound a stuck job cannot hide behind", () => {
 		const outOfRange = workflowJobs()
-			.filter(entry => typeof entry.timeout === "number" && (entry.timeout < 1 || entry.timeout > MAX_MINUTES))
+			.filter(entry => declaredDeadlineMinutes(entry.timeout)?.some(minutes => minutes < 1 || minutes > MAX_MINUTES))
 			.map(entry => `${entry.workflow}: ${entry.job} -> ${String(entry.timeout)}`);
 
 		expect(outOfRange, `a deadline must be between 1 and ${MAX_MINUTES} minutes`).toEqual([]);
+	});
+
+	describe("declaredDeadlineMinutes", () => {
+		it("accepts finite numbers and bounded two-branch GitHub Actions expressions", () => {
+			expect(declaredDeadlineMinutes(15)).toEqual([15]);
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub Actions expression fixture
+			expect(declaredDeadlineMinutes("${{ github.event_name == 'pull_request' && 10 || 15 }}")).toEqual([10, 15]);
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub Actions expression fixture
+			expect(declaredDeadlineMinutes("${{ github.event_name == 'pull_request' && 5 || 15 }}")).toEqual([5, 15]);
+		});
+
+		it("fails closed on missing, non-finite, unguarded, or variable-backed deadlines", () => {
+			expect(declaredDeadlineMinutes(undefined)).toBeUndefined();
+			expect(declaredDeadlineMinutes(Number.NaN)).toBeUndefined();
+			expect(declaredDeadlineMinutes(Number.POSITIVE_INFINITY)).toBeUndefined();
+			expect(declaredDeadlineMinutes("15")).toBeUndefined();
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub Actions expression fixture
+			expect(declaredDeadlineMinutes("${{ inputs.timeout }}")).toBeUndefined();
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub Actions expression fixture
+			expect(declaredDeadlineMinutes("${{ github.event_name == 'pull_request' && 10 }}")).toBeUndefined();
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub Actions expression fixture
+			expect(declaredDeadlineMinutes("${{ inputs.timeout || 15 }}")).toBeUndefined();
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub Actions expression fixture
+			expect(declaredDeadlineMinutes("${{ a || b && 10 || 15 }}")).toBeUndefined();
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub Actions expression fixture
+			expect(declaredDeadlineMinutes("${{ a && 10 }} ${{ b || 15 }}")).toBeUndefined();
+		});
+
+		it("surfaces every branch of a conditional expression to the range check", () => {
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub Actions expression fixture
+			const overLimit = declaredDeadlineMinutes("${{ github.event_name == 'pull_request' && 5 || 360 }}");
+			expect(overLimit).toEqual([5, 360]);
+			expect(overLimit?.some(minutes => minutes < 1 || minutes > MAX_MINUTES)).toBe(true);
+
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub Actions expression fixture
+			const zeroBranch = declaredDeadlineMinutes("${{ github.event_name == 'pull_request' && 0 || 15 }}");
+			expect(zeroBranch).toEqual([0, 15]);
+			expect(zeroBranch?.some(minutes => minutes < 1 || minutes > MAX_MINUTES)).toBe(true);
+		});
 	});
 });

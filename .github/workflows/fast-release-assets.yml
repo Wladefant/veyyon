@@ -32,6 +32,7 @@ jobs:
           - { id: darwin-arm64, os: macos-15, platform: darwin, arch: arm64, variant: "", target: "", glibc: "" }
           - { id: win32-x64, os: [self-hosted, Linux, X64, veyyon], platform: win32, arch: x64, variant: baseline, target: x86_64-pc-windows-msvc, glibc: "" }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -78,6 +79,7 @@ jobs:
           - { id: darwin-arm64, os: macos-15, native: 'veyyon-natives-darwin-arm64-h*' }
           - { id: win32-x64, os: [self-hosted, Linux, X64, veyyon], native: 'veyyon-natives-win32-x64-baseline-h*' }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -115,6 +117,7 @@ jobs:
     name: Verify Windows binary startup
     needs: binary
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -137,6 +140,7 @@ jobs:
     name: Upload complete asset set to existing draft
     needs: [native, binary, verify-windows]
     runs-on: [self-hosted, Linux, X64, veyyon]
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
