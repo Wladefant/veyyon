@@ -45,6 +45,7 @@ import { CHANNEL_SPLIT_FLAGS } from "../../measurements/channel-split";
 import { CONTEXT_ENCODE_FLAGS } from "../../measurements/context-encode-ceiling";
 import { ONLINE_CODEC_FLAGS } from "../../measurements/online-codec-ceiling";
 import { PREFIX_COMPOSITION_FLAGS } from "../../measurements/prefix-composition";
+import { PROVIDER_BOUND_TOOL_CONTEXT_FLAGS } from "../../measurements/provider-bound-tool-context";
 import { RETYPE_LIKELIHOOD_FLAGS } from "../../measurements/retype-likelihood";
 import { EDIT_ADAPTER_FLAGS } from "../../suites/typescript-edit/cli";
 import { GENERATE_FLAGS } from "../../suites/typescript-edit/generate";
@@ -68,6 +69,7 @@ const GRAMMARS: Readonly<Record<string, FlagGrammar>> = {
 	"context-encode ceiling": CONTEXT_ENCODE_FLAGS,
 	"online-codec ceiling": ONLINE_CODEC_FLAGS,
 	"prefix composition": PREFIX_COMPOSITION_FLAGS,
+	"provider-bound tool context": PROVIDER_BOUND_TOOL_CONTEXT_FLAGS,
 	"channel split": CHANNEL_SPLIT_FLAGS,
 	"retype likelihood": RETYPE_LIKELIHOOD_FLAGS,
 	"browser-fill bench": BROWSER_FILL_BENCH_FLAGS,
@@ -97,6 +99,7 @@ const COUNT_FLAGS: Readonly<Record<string, readonly string[]>> = {
 	"context-encode ceiling": [],
 	"online-codec ceiling": [],
 	"prefix composition": [],
+	"provider-bound tool context": [],
 	"channel split": [],
 	"retype likelihood": [],
 	"browser-fill bench": ["rounds"],
@@ -142,6 +145,19 @@ const DECLARED_FLAGS: Readonly<Record<string, readonly string[]>> = {
 	"context-encode ceiling": ["help", "holdout"],
 	"online-codec ceiling": ["help"],
 	"prefix composition": ["help"],
+	"provider-bound tool context": [
+		"commit",
+		"edit-mode",
+		"encoding",
+		"help",
+		"include-payload",
+		"json",
+		"matrix",
+		"model",
+		"out",
+		"roster",
+		"task-mode",
+	],
 	"channel split": ["help", "json", "sessions"],
 	"retype likelihood": ["help", "json", "repo", "sessions"],
 	"browser-fill bench": ["help", "json", "label", "rounds"],

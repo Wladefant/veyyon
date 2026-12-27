@@ -7,6 +7,7 @@ All notable changes to `@veyyon/evals` will be documented in this file.
 ### Added
 
 - `engine/corpus/tool-failure-corpus.ts` validates committed version-1 tool-failure cases against strict schema keys, sanitization guardrails, and content-fingerprint uniqueness, checks `tool-failure-collection.json` consistency, computes deterministic canonical SHA-256 corpus hashes, and enforces the 100-case whole-family 20/20/60 freeze gate (Refs #695).
+- `engine/context/provider-bound-tool-context.ts` and `measurements/provider-bound-tool-context.ts` capture exact serialized provider-bound request payloads (including Anthropic, OpenAI Responses, Codex Responses Lite `additional_tools`, OpenAI Completions, and Gemini inlined tool inventories) inside an offline isolated worker across task flat/batch mode, agent roster changes, edit modes, and MCP state, reporting characters, UTF-8 bytes, and named `@veyyon/natives` tokenizer counts per tool with disjoint system-text, description, schema, inlined-inventory, model-list, and returned-data totals while gating failure-backed description selection on the frozen 100-case `#695` corpus (Refs #696).
 
 ## [1.6.0] - 2026-10-28
 
