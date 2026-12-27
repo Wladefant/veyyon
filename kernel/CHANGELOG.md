@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Terminal ownership failure diagnostics omit the obsolete shell ACL command deadline when verification runs natively ([Refs #932](https://github.com/Wladefant/veyyon/issues/932)).
 - Honour cancellation while staging a session rewrite and keep the original journal available for subsequent appends ([Refs #1225](https://github.com/Wladefant/veyyon/issues/1225)).
 - Gate artifact marker retirement behind an explicit per-store v2 `.artifact-sequence/` directory write gate and durable reservation record, preserving legacy `.artifact-id-*` markers on ungated stores, stopping per-ID marker creation on upgraded stores, merging sequence metadata safely across session moves, and providing lock-safe dry-run-by-default legacy marker retirement ([Refs #1384](https://github.com/Wladefant/veyyon/issues/1384)).
 - Git plugin URLs preserve fragment refs on custom hosts, accept trailing slashes on GitLab, and reject empty project names ending in `.git` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
