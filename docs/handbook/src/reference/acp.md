@@ -165,6 +165,7 @@ A fork of a loaded session uses that session's own transcript.
 
 `session/load` replays the conversation in order, including messages before compaction.
 It sends custom messages only when the session records them with `display: true`.
+Replayed assistant turns use the session's display copy, expanding Argot handles and restoring display-permitted secret placeholders while keeping withheld credentials redacted.
 It sends the latest saved checklist as one `plan` update, not one update per past todo tool call.
 `session/resume` and `session/fork` also send the saved checklist, when present.
 

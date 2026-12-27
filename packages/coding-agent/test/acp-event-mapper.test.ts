@@ -13,6 +13,7 @@ const arkSessionNotification = type({
 	},
 });
 
+import type { AgentMessage } from "@veyyon/agent-core";
 import type { Model } from "@veyyon/ai";
 import { buildModel } from "@veyyon/catalog/build";
 import { emptyUsage } from "@veyyon/catalog/models";
@@ -103,6 +104,10 @@ class ReplayTestSession {
 
 	async refreshExternalTurn(): Promise<readonly string[]> {
 		return await this.sessionManager.refreshExternalTurn();
+	}
+
+	createDisplayMessageTransform(): (message: AgentMessage) => AgentMessage {
+		return message => message;
 	}
 }
 

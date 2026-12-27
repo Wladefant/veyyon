@@ -13,12 +13,13 @@
  * - **A tool call's intent** ({@link DisplayCopy.toolIntent}), which travels outside the arguments.
  * - **A streamed delta** ({@link DisplayCopy.streamUpdate}), decoded between
  *   {@link DisplayCopy.startStream} and {@link DisplayCopy.endStream}.
- * - **A rebuilt transcript** ({@link DisplayCopy.sessionContext}, {@link DisplayCopy.transcriptContext})
- *   and entries a viewer parsed off disk ({@link DisplayCopy.expandEntries}).
+ * - **A rebuilt transcript** ({@link DisplayCopy.sessionContext}, {@link DisplayCopy.transcriptContext}),
+ *   a streaming replay pass ({@link DisplayCopy.messageTransform}), and entries a viewer parsed off
+ *   disk ({@link DisplayCopy.expandEntries}).
  *
  * Every method is on a display or render path: each degrades per string and never throws.
  */
-import type { AgentEvent } from "@veyyon/agent-core";
+import type { AgentEvent, AgentMessage } from "@veyyon/agent-core";
 import type { SessionMessageEntry } from "@veyyon/agent-core/compaction";
 import type { AssistantMessage } from "@veyyon/ai";
 import type { BuildSessionContextOptions, SessionContext } from "@veyyon/kernel/session/session-context";
@@ -26,11 +27,12 @@ import type { SessionManager } from "@veyyon/kernel/session/session-manager";
 import type { ArgotSession } from "argot";
 import {
 	ArgotStreamDisplayDecoder,
+	expandAgentMessage,
 	expandAssistantContent,
 	expandSessionContext,
 	expandSessionMessageEntries,
 } from "../../argot-wire";
-import { mapAssistantContentStrings } from "../../secrets/obfuscator";
+import { mapAgentMessage, mapAssistantContentStrings } from "../../secrets/obfuscator";
 import type { SessionSecrets } from "./session-secrets";
 
 type MessageUpdateEvent = Extract<AgentEvent, { type: "message_update" }>;
@@ -151,6 +153,26 @@ export class DisplayCopy {
 				}),
 			),
 		);
+	}
+
+	/**
+	 * Per-message display transform for one streaming replay pass: secret-display restoration first,
+	 * then Argot expansion, with vault freshness resolved at most once for the pass. Identity when
+	 * neither transform can apply.
+	 *
+	 * Display only: never feed the result to `agent.replaceMessages` or a provider.
+	 */
+	messageTransform(): (message: AgentMessage) => AgentMessage {
+		const expandSecret = this.#host.secrets.displayExpander();
+		const argot = this.#host.argot;
+		if (expandSecret === undefined && argot === undefined) return message => message;
+		return (message: AgentMessage): AgentMessage => {
+			let out = expandSecret === undefined ? message : mapAgentMessage(message, expandSecret);
+			if (argot?.loaded) {
+				out = expandAgentMessage(argot, out);
+			}
+			return out;
+		};
 	}
 
 	/** Argot handles expanded across transcript entries a viewer parsed off disk. */

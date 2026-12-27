@@ -1865,7 +1865,16 @@ export function mapAgentMessageStrings(
 	return mapPreservingIdentity(messages, message => mapAgentMessage(message, fn, options));
 }
 
-function mapAgentMessage(message: AgentMessage, fn: (s: string) => string, options?: ContentWalkOptions): AgentMessage {
+/**
+ * Map every model-authored string in one persisted message through `fn`,
+ * returning the same reference when nothing changed. Shared by transcript
+ * walks and per-message streaming display replay.
+ */
+export function mapAgentMessage(
+	message: AgentMessage,
+	fn: (s: string) => string,
+	options?: ContentWalkOptions,
+): AgentMessage {
 	switch (message.role) {
 		case "assistant": {
 			const content = mapAssistantContentStrings(message.content, fn, options);

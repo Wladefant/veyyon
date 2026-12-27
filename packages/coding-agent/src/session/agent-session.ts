@@ -6289,17 +6289,24 @@ export class AgentSession {
 	}
 
 	/**
+	 * Per-message display transform for one streaming replay pass; see
+	 * {@link DisplayCopy.messageTransform}.
+	 */
+	createDisplayMessageTransform(): (message: AgentMessage) => AgentMessage {
+		return this.#display.messageTransform();
+	}
+
+	/**
 	 * The messages a client shows for one persisted entry, through the same
 	 * secret-withholding and argot-expansion path as {@link buildDisplaySessionContext}.
 	 * A custom message the transcript marks as hidden yields nothing.
 	 */
 	buildDisplayMessagesForEntry(entry: SessionEntry): AgentMessage[] {
-		const context = this.#expandArgot(
-			this.#secrets.deobfuscateSessionContextForDisplay(
-				this.sessionManager.buildEntryContext(entry, { activeProvider: this.model?.provider }),
-			),
-		);
-		return context.messages.filter(message => message.role !== "custom" || message.display);
+		const toDisplay = this.#display.messageTransform();
+		return this.sessionManager
+			.buildEntryContext(entry, { activeProvider: this.model?.provider })
+			.messages.filter(message => message.role !== "custom" || message.display === true)
+			.map(toDisplay);
 	}
 
 	/**

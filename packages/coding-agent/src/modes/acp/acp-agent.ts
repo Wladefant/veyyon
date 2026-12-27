@@ -1958,6 +1958,7 @@ export class AcpAgent implements Agent {
 		const manager = record.session.sessionManager;
 		const cwd = manager.getCwd();
 		const branch = manager.getBranch();
+		const toDisplayMessage = record.session.createDisplayMessageTransform();
 		const replayedToolCallIds = new Set<string>();
 		const replayedToolCallArgs = new Map<string, unknown>();
 		const representedPendingIds: string[] = [];
@@ -1967,7 +1968,7 @@ export class AcpAgent implements Agent {
 			}
 			for (const notification of this.#messageToReplayNotifications(
 				record.session.sessionId,
-				message as ReplayableMessage,
+				toDisplayMessage(message) as ReplayableMessage,
 				cwd,
 				replayedToolCallIds,
 				replayedToolCallArgs,
