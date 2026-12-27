@@ -13,6 +13,10 @@
 - Run the official Antigravity CLI with a pinned native profile. Veyyon checks for a fresh account receipt and confirms the model before sending a prompt ([Refs #1421](https://github.com/Wladefant/veyyon/issues/1421)).
 - Opt in to Antigravity task roles that pin one native profile and model and return a background job result ([Refs #1421](https://github.com/Wladefant/veyyon/issues/1421)).
 
+### Changed
+
+- Select browser `:has-text()` innermost matches in reverse tree order with ancestor marking and cached `<head>` membership instead of pairwise containment scans ([Refs #1441](https://github.com/Wladefant/veyyon/issues/1441)).
+
 ### Fixed
 
 - Default `GuiHostServer` and `parseEndpoint` to `tcp:127.0.0.1:0` on Windows (`win32`) when no endpoint scheme is provided, with per-start challenge-response 256-bit HMAC-SHA256 mutual TCP authentication and owner-only `gui-host.endpoint` publication ([Refs #1724](https://github.com/Wladefant/veyyon/issues/1724)).

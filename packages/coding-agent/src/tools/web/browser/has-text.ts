@@ -29,31 +29,59 @@ export const hasTextQueryHandler: CustomQueryHandler = {
 			readonly nodeType: number;
 			readonly nodeName: string;
 			readonly nodeValue: string | null;
+			readonly parentNode: TextNode | null;
 			readonly childNodes: ArrayLike<TextNode>;
 			readonly shadowRoot?: TextNode | null;
 			readonly type?: string;
 			readonly value?: string;
-			readonly ownerDocument: { readonly head: { contains(other: TextNode): boolean } | null } | null;
-			contains(other: TextNode): boolean;
+			readonly ownerDocument: { readonly head: TextNode | null } | null;
+			contains?(other: TextNode): boolean;
 		}
 		const query = JSON.parse(payload) as { css: string; text: string };
 		const fold = (value: string): string => value.replace(/\s+/g, " ").trim().toLowerCase();
 		const wanted = fold(query.text);
+		const scope = root as unknown as TextNode & { querySelectorAll(css: string): ArrayLike<TextNode> };
+		const candidates = scope.querySelectorAll(query.css);
+		const count = candidates.length;
+		const first = candidates[0];
+		if (count === 0 || !first) return [] as unknown as Iterable<typeof root>;
+		const head = first.ownerDocument?.head ?? null;
+		const allInHead = head !== null && typeof head.contains === "function" && head.contains(scope);
+		if (allInHead && wanted.length > 0) return [] as unknown as Iterable<typeof root>;
+		let headNodes: Set<TextNode> | null = null;
+		if (!allInHead && head !== null && (typeof scope.contains !== "function" || scope.contains(head))) {
+			headNodes = new Set<TextNode>();
+			const stack: TextNode[] = [head];
+			while (stack.length > 0) {
+				const current = stack.pop();
+				if (!current) break;
+				headNodes.add(current);
+				const children = current.childNodes;
+				for (let i = 0; i < children.length; i++) {
+					const child = children[i];
+					if (child && child.nodeType === 1) stack.push(child);
+				}
+			}
+		}
 		const texts = new Map<TextNode, string>();
 		const textOf = (node: TextNode): string => {
 			const known = texts.get(node);
 			if (known !== undefined) return known;
 			let text = "";
 			const skipped =
+				allInHead ||
 				node.nodeName === "SCRIPT" ||
 				node.nodeName === "NOSCRIPT" ||
 				node.nodeName === "STYLE" ||
-				node.ownerDocument?.head?.contains(node) === true;
+				headNodes?.has(node) === true;
 			if (!skipped) {
 				if (node.nodeName === "INPUT" && (node.type === "submit" || node.type === "button")) {
 					text = node.value ?? "";
 				} else {
-					for (const child of Array.from(node.childNodes)) {
+					const children = node.childNodes;
+					for (let i = 0; i < children.length; i++) {
+						const child = children[i];
+						if (!child) continue;
 						// A text node is 3 and a CDATA section 4; a comment or processing instruction holds no text.
 						if (child.nodeType === 3 || child.nodeType === 4) text += child.nodeValue ?? "";
 						else if (child.nodeType === 1) text += textOf(child);
@@ -64,11 +92,39 @@ export const hasTextQueryHandler: CustomQueryHandler = {
 			texts.set(node, text);
 			return text;
 		};
-		const scope = root as unknown as { querySelectorAll(css: string): ArrayLike<TextNode> };
-		const matches = Array.from(scope.querySelectorAll(query.css)).filter(element =>
-			fold(textOf(element)).includes(wanted),
-		);
-		const innermost = matches.filter(element => !matches.some(other => other !== element && element.contains(other)));
+		const hasMatchedDescendant = new Set<TextNode>();
+		const matchedReversed: TextNode[] = [];
+		let lastRaw: string | undefined;
+		let lastMatched = false;
+		// Tree-order traversal places descendants after ancestors; walking in reverse marks
+		// every ancestor of a match up front so ancestors skip both text folding and pairwise contains().
+		for (let i = count - 1; i >= 0; i--) {
+			const element = candidates[i];
+			if (!element || hasMatchedDescendant.has(element)) continue;
+			const raw = textOf(element);
+			let matched: boolean;
+			if (raw.length === 0) {
+				matched = wanted.length === 0;
+			} else if (raw === lastRaw) {
+				matched = lastMatched;
+			} else {
+				matched = fold(raw).includes(wanted);
+				lastRaw = raw;
+				lastMatched = matched;
+			}
+			if (!matched) continue;
+			matchedReversed.push(element);
+			let parent = element.parentNode;
+			while (parent && !hasMatchedDescendant.has(parent)) {
+				hasMatchedDescendant.add(parent);
+				parent = parent.parentNode;
+			}
+		}
+		const innermost: TextNode[] = [];
+		for (let i = matchedReversed.length - 1; i >= 0; i--) {
+			const element = matchedReversed[i];
+			if (element && !hasMatchedDescendant.has(element)) innermost.push(element);
+		}
 		return innermost as unknown as Iterable<typeof root>;
 	},
 };
