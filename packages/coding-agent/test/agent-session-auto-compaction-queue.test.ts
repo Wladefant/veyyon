@@ -746,7 +746,10 @@ describe("AgentSession auto-compaction queue resume", () => {
 	});
 
 	it("forwards todo reminder lifecycle signals to extensions", async () => {
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+		let signalsAtContinue: string[] | undefined;
+		const continueSpy = vi.spyOn(session.agent, "continue").mockImplementation(async () => {
+			signalsAtContinue = [...getRuntimeSignals()];
+		});
 
 		session.setTodoPhases([
 			{
@@ -776,10 +779,10 @@ describe("AgentSession auto-compaction queue resume", () => {
 		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
 
 		await withTimeout(reminderDone, 1000, "Todo reminder timed out");
-		await Promise.resolve();
-
 		expect(getRuntimeSignals()).toContain("todo:1/3");
-		expect(continueSpy).toHaveBeenCalledTimes(1);
+
 		await session.waitForIdle();
+		expect(signalsAtContinue).toContain("todo:1/3");
+		expect(continueSpy).toHaveBeenCalledTimes(1);
 	});
 });
