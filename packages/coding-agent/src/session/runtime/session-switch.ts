@@ -16,8 +16,13 @@ import type { Model, ServiceTierByFamily } from "@veyyon/ai";
 import { createInterruptedTurnAbortMessage } from "@veyyon/kernel/session/exit-diagnostics";
 import { getRestorableSessionModels, type SessionContext } from "@veyyon/kernel/session/session-context";
 import type { NewSessionOptions } from "@veyyon/kernel/session/session-entries";
+import type { SessionLeaseHandle } from "@veyyon/kernel/session/session-lease";
 import { foreignSessionFileProfile } from "@veyyon/kernel/session/session-listing";
-import type { SessionManager, SessionManagerStateSnapshot } from "@veyyon/kernel/session/session-manager";
+import type {
+	SessionManager,
+	SessionManagerStateSnapshot,
+	SessionWriterLeaseTransaction,
+} from "@veyyon/kernel/session/session-manager";
 import { errorMessage, getActiveProfileOrDefault, isEnoent, logger } from "@veyyon/utils";
 import type { ModelRegistry } from "../../config/model-registry";
 import type { Settings } from "../../config/settings";
@@ -112,6 +117,13 @@ function firstListed(
 	return { index: -1, model: undefined };
 }
 
+/** Optional reason, predecessor attribution, and pre-acquired lease for {@link SessionSwitch.switchTo}. */
+export interface SwitchSessionOptions {
+	readonly reason?: "resume" | "fork";
+	readonly previousSessionFile?: string;
+	readonly preAcquiredLease?: SessionLeaseHandle;
+}
+
 /**
  * The runtime a session switch puts back when loading the target transcript fails. Message arrays
  * hold the original objects: the switch replaces them wholesale, and extension metadata that is
@@ -171,12 +183,14 @@ export class SessionSwitch {
 	 * preserved and continue receiving events.
 	 * @returns true if the switch completed, false if a `session_before_switch` hook cancelled it
 	 */
-	switchTo(sessionPath: string): Promise<boolean> {
-		return this.#host.scope.run(() => this.#switch(sessionPath));
+	switchTo(sessionPath: string, options?: SwitchSessionOptions): Promise<boolean> {
+		return this.#host.scope.run(() => this.#switch(sessionPath, options));
 	}
 
-	async #switch(sessionPath: string): Promise<boolean> {
+	async #switch(sessionPath: string, options?: SwitchSessionOptions): Promise<boolean> {
+		const reason = options?.reason ?? "resume";
 		const previousSessionFile = this.#session.sessionManager.getSessionFile();
+		const reportedPreviousSessionFile = options?.previousSessionFile ?? previousSessionFile;
 		const switchingToDifferentSession = previousSessionFile
 			? path.resolve(previousSessionFile) !== path.resolve(sessionPath)
 			: true;
@@ -190,11 +204,11 @@ export class SessionSwitch {
 		}
 		const extensionRunner = this.#host.extensionRunner();
 		if (extensionRunner?.hasHandlers("session_before_switch")) {
-			const result = (await extensionRunner.emit({
-				type: "session_before_switch",
-				reason: "resume",
-				targetSessionFile: sessionPath,
-			})) as SessionBeforeSwitchResult | undefined;
+			const beforeSwitchEvent =
+				reason === "fork"
+					? ({ type: "session_before_switch", reason: "fork" } as const)
+					: ({ type: "session_before_switch", reason: "resume", targetSessionFile: sessionPath } as const);
+			const result = (await extensionRunner.emit(beforeSwitchEvent)) as SessionBeforeSwitchResult | undefined;
 
 			if (result?.cancel) {
 				return false;
@@ -202,7 +216,14 @@ export class SessionSwitch {
 		}
 
 		await this.#host.whileDisconnectedFromAgent(() =>
-			this.#adoptSessionTranscript(sessionPath, previousSessionFile, switchingToDifferentSession),
+			this.#adoptSessionTranscript(
+				sessionPath,
+				previousSessionFile,
+				reportedPreviousSessionFile,
+				reason,
+				switchingToDifferentSession,
+				options?.preAcquiredLease,
+			),
 		);
 		try {
 			await this.#host.reconcileAfterSwitch();
@@ -354,7 +375,10 @@ export class SessionSwitch {
 	async #adoptSessionTranscript(
 		sessionPath: string,
 		previousSessionFile: string | undefined,
+		reportedPreviousSessionFile: string | undefined,
+		reason: "resume" | "fork",
 		switchingToDifferentSession: boolean,
+		preAcquiredLease?: SessionLeaseHandle,
 	): Promise<void> {
 		await this.#session.abort({ goalReason: "internal" });
 
@@ -365,19 +389,31 @@ export class SessionSwitch {
 		this.#session.agent.clearAllQueues();
 		this.#host.clearNextTurnMessages();
 
+		const leaseTx = this.#session.sessionManager.beginWriterLeaseTransaction();
+		let committed = false;
 		try {
-			await this.#enterTargetTranscript(sessionPath, rollback);
+			await this.#enterTargetTranscript(sessionPath, rollback, preAcquiredLease);
 			await this.#loadTargetTranscript(
 				sessionPath,
-				previousSessionFile,
+				reportedPreviousSessionFile,
+				reason,
 				switchingToDifferentSession,
 				rollback.sessionContext,
 			);
+			committed = true;
 		} catch (error) {
-			await this.#rollBackTranscriptAdoption(error, rollback, {
-				previousSessionFile,
-				targetSessionFile: sessionPath,
-			});
+			await this.#rollBackTranscriptAdoption(
+				error,
+				rollback,
+				{
+					previousSessionFile,
+					targetSessionFile: sessionPath,
+				},
+				leaseTx,
+			);
+		}
+		if (committed) {
+			await leaseTx.commit();
 		}
 	}
 
@@ -412,9 +448,13 @@ export class SessionSwitch {
 	}
 
 	/** Points the session manager at `sessionPath` and moves the cwd-scoped runtime to its directory. */
-	async #enterTargetTranscript(sessionPath: string, rollback: TranscriptRollback): Promise<void> {
+	async #enterTargetTranscript(
+		sessionPath: string,
+		rollback: TranscriptRollback,
+		preAcquiredLease?: SessionLeaseHandle,
+	): Promise<void> {
 		const sessionManager = this.#session.sessionManager;
-		await sessionManager.setSessionFile(sessionPath);
+		await sessionManager.setSessionFile(sessionPath, preAcquiredLease ? { preAcquiredLease } : undefined);
 		await this.#adoptRecordedTranscriptCwd();
 		const targetCwd = sessionManager.getCwd();
 		if (path.resolve(targetCwd) === path.resolve(rollback.sessionState.cwd)) return;
@@ -449,6 +489,7 @@ export class SessionSwitch {
 	async #loadTargetTranscript(
 		sessionPath: string,
 		previousSessionFile: string | undefined,
+		reason: "resume" | "fork",
 		switchingToDifferentSession: boolean,
 		previousSessionContext: SessionContext | undefined,
 	): Promise<void> {
@@ -472,7 +513,7 @@ export class SessionSwitch {
 
 		const extensionRunner = host.extensionRunner();
 		if (extensionRunner) {
-			await extensionRunner.emit({ type: "session_switch", reason: "resume", previousSessionFile });
+			await extensionRunner.emit({ type: "session_switch", reason, previousSessionFile });
 		}
 
 		this.#session.agent.replaceMessages(sessionContext.messages);
@@ -597,10 +638,30 @@ export class SessionSwitch {
 		error: unknown,
 		rollback: TranscriptRollback,
 		logFields: SessionSwitchLogFields,
+		leaseTx: SessionWriterLeaseTransaction,
 	): Promise<never> {
 		const { agent, sessionManager } = this.#session;
 		const host = this.#host;
-		sessionManager.restoreState(rollback.sessionState);
+		let restoreSessionError: unknown;
+		try {
+			sessionManager.restoreState(rollback.sessionState);
+		} catch (restoreError) {
+			logger.warn("Failed to restore session manager state after failed session switch", {
+				...logFields,
+				error: errorMessage(restoreError),
+			});
+			restoreSessionError = restoreError;
+		}
+		let rollbackLeaseError: unknown;
+		try {
+			await leaseTx.rollback();
+		} catch (leaseError) {
+			logger.warn("Failed to release aborted session lease after failed session switch", {
+				...logFields,
+				error: errorMessage(leaseError),
+			});
+			rollbackLeaseError = leaseError;
+		}
 		host.wire.restoreRoots(rollback.wirePathRoots);
 		const restoreScopeError = rollback.scopeTransitionAttempted
 			? await this.#restoreScopeAfterFailedSwitch(rollback.sessionState.cwd, logFields)
@@ -622,9 +683,11 @@ export class SessionSwitch {
 		host.thinking.restore(rollback.thinking);
 		host.todo.syncFromBranch();
 		host.resetAllAdvisorRuntimes();
-		if (restoreScopeError || restoreMcpError) {
+		if (restoreSessionError || rollbackLeaseError || restoreScopeError || restoreMcpError) {
 			throw new AggregateError(
-				[error, restoreScopeError, restoreMcpError].filter(candidate => candidate !== undefined),
+				[error, restoreSessionError, rollbackLeaseError, restoreScopeError, restoreMcpError].filter(
+					candidate => candidate !== undefined,
+				),
 				"Failed to switch sessions and fully restore the previous runtime.",
 			);
 		}

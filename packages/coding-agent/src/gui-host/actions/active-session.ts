@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import type * as net from "node:net";
 import * as path from "node:path";
+import { acquireSessionLease, resolveSessionLeaseKey } from "@veyyon/kernel/session/session-lease";
 import { listSessions, listSessionsReadOnly } from "@veyyon/kernel/session/session-listing";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { computeDefaultSessionDir } from "@veyyon/kernel/session/session-paths";
@@ -68,6 +69,17 @@ function rescopeWorkspace(ctx: ActionContext, previousCwd: string, manager: Sess
 
 export function isActive(sm: SessionManager | undefined, session: string): sm is SessionManager {
 	return sm !== undefined && (sm.getSessionId() === session || sm.getSessionFile() === session);
+}
+
+async function isSameSessionPath(sm: SessionManager | undefined, sessionPath: string): Promise<boolean> {
+	const currentPath = sm?.getSessionFile();
+	if (!currentPath) return false;
+	if (path.resolve(currentPath) === path.resolve(sessionPath)) return true;
+	const [currentKey, targetKey] = await Promise.all([
+		resolveSessionLeaseKey(currentPath),
+		resolveSessionLeaseKey(sessionPath),
+	]);
+	return currentKey !== undefined && currentKey === targetKey;
 }
 
 /**
@@ -325,31 +337,63 @@ export async function activateSession(ctx: ActionContext, session: string): Prom
 		replySessionNotFound(ctx, session);
 		return undefined;
 	}
+	const currentManager = activeManager(ctx);
+	if (currentManager && (await isSameSessionPath(currentManager, sessionPath))) {
+		return currentManager;
+	}
 
 	const agent = ctx.clientState.agentSession;
 	if (agent) {
-		// The turn ends before the file under it is replaced, and only once the
-		// session is known to exist: a switch to a session that is not there
-		// leaves the turn running.
-		await settleRunningTurn(ctx.clientState);
-		ctx.clientState.presentationLedger?.clear();
-		if (!(await agent.switchSession(sessionPath))) {
-			ctx.reply.failure({
-				scope: "Session",
-				code: "SWITCH_CANCELLED",
-				message: "An extension cancelled the session switch",
-				retryable: true,
-			});
-			return undefined;
+		// Verify terminal ownership and acquire the target session's exclusive lease
+		// BEFORE stopping the running turn or clearing ledger state, so a refused open
+		// leaves the active session and its running turn undamaged.
+		await assertNotTerminalOwned(sessionPath);
+		const targetLease = await acquireSessionLease(sessionPath);
+		let leaseAdopted = false;
+		try {
+			if (ctx.clientState.closed) {
+				throw new Error("The GUI client disconnected");
+			}
+			await settleRunningTurn(ctx.clientState);
+			ctx.clientState.presentationLedger?.clear();
+			agent.sessionManager.enableWriterLease();
+			if (!(await agent.switchSession(sessionPath, { preAcquiredLease: targetLease }))) {
+				ctx.reply.failure({
+					scope: "Session",
+					code: "SWITCH_CANCELLED",
+					message: "An extension cancelled the session switch",
+					retryable: true,
+				});
+				return undefined;
+			}
+			leaseAdopted = true;
+			rescopeWorkspace(ctx, previousCwd, agent.sessionManager);
+			return agent.sessionManager;
+		} finally {
+			if (!leaseAdopted && !targetLease.isReleased) {
+				await targetLease.release().catch(() => undefined);
+			}
 		}
-		rescopeWorkspace(ctx, previousCwd, agent.sessionManager);
-		return agent.sessionManager;
 	}
 
-	ctx.clientState.presentationLedger?.clear();
-	await disposeTurnSession(ctx.clientState);
-	const sm = await SessionManager.open(sessionPath, undefined, undefined, { suppressBreadcrumb: true });
-	wireSessionManager(ctx, sm);
-	rescopeWorkspace(ctx, previousCwd, sm);
-	return sm;
+	// Acquire the target session (and its writer lease) BEFORE disposing the current
+	// session manager so a refused open leaves the client on its active session.
+	const sm = await SessionManager.open(sessionPath, undefined, undefined, {
+		suppressBreadcrumb: true,
+		writerLease: true,
+	});
+	try {
+		if (ctx.clientState.closed) {
+			await sm.close();
+			return undefined;
+		}
+		ctx.clientState.presentationLedger?.clear();
+		await disposeTurnSession(ctx.clientState);
+		wireSessionManager(ctx, sm);
+		rescopeWorkspace(ctx, previousCwd, sm);
+		return sm;
+	} catch (error) {
+		await sm.close().catch(() => undefined);
+		throw error;
+	}
 }

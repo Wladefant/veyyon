@@ -1,4 +1,5 @@
 import type { SessionEntry } from "@veyyon/kernel/session/session-entries";
+import { withSessionLease } from "@veyyon/kernel/session/session-lease";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { disposeTurnSession, getOrCreateAgentSession, settleRunningTurn } from "../turns";
 import {
@@ -74,7 +75,7 @@ const handleCreateSession: ActionHandler<CreateSessionPayload | undefined> = asy
 			sm = agent.sessionManager;
 		} else {
 			await disposeTurnSession(ctx.clientState);
-			sm = SessionManager.create(workspace, sessionDirFor(workspace, ctx.agentDir), storage);
+			sm = SessionManager.create(workspace, sessionDirFor(workspace, ctx.agentDir), storage, { writerLease: true });
 			wireSessionManager(ctx, sm);
 		}
 		if (payload?.title) await sm.setSessionName(payload.title, "user");
@@ -118,8 +119,15 @@ const handleRenameSession: ActionHandler<RenameSessionPayload | undefined> = asy
 				notFound(ctx, payload.session);
 				return;
 			}
-			const sm = await SessionManager.open(sessionPath, undefined, undefined, { suppressBreadcrumb: true });
-			await sm.setSessionName(title, "user");
+			const sm = await SessionManager.open(sessionPath, undefined, undefined, {
+				suppressBreadcrumb: true,
+				writerLease: true,
+			});
+			try {
+				await sm.setSessionName(title, "user");
+			} finally {
+				await sm.close();
+			}
 		}
 		await emitSessionList(ctx);
 		ctx.reply.success();
@@ -148,7 +156,7 @@ const handleDeleteSession: ActionHandler<SessionRef | undefined> = async (ctx, p
 			await disposeTurnSession(ctx.clientState);
 			ctx.clientState.sessionManager = undefined;
 		}
-		await storage.deleteSessionWithArtifacts(sessionPath);
+		await withSessionLease(sessionPath, () => storage.deleteSessionWithArtifacts(sessionPath));
 		await emitSessionList(ctx);
 		ctx.reply.success();
 	} catch (error) {

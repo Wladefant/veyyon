@@ -280,7 +280,7 @@ import { SessionRelease } from "./runtime/session-release";
 import { SessionScope } from "./runtime/session-scope";
 import { type SecretsRefreshOptions, SessionSecrets } from "./runtime/session-secrets";
 import { SessionStopHook } from "./runtime/session-stop-hook";
-import { SessionSwitch } from "./runtime/session-switch";
+import { SessionSwitch, type SwitchSessionOptions } from "./runtime/session-switch";
 import { StopRetries } from "./runtime/stop-retries";
 import { StopSettlement } from "./runtime/stop-settlement";
 import { StreamingEditGuard } from "./runtime/streaming-edit-guard";
@@ -6306,8 +6306,8 @@ export class AgentSession {
 	 * Switch to a different session file; see {@link SessionSwitch.switchTo}.
 	 * @returns true if switch completed, false if cancelled by hook
 	 */
-	switchSession(sessionPath: string): Promise<boolean> {
-		return this.#sessionSwitch.switchTo(sessionPath);
+	switchSession(sessionPath: string, options?: SwitchSessionOptions): Promise<boolean> {
+		return this.#sessionSwitch.switchTo(sessionPath, options);
 	}
 
 	/**

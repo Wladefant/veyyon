@@ -1,10 +1,20 @@
 import { HistoryStorage } from "@veyyon/kernel/session/history-storage";
+import { withSessionLease } from "@veyyon/kernel/session/session-lease";
 import type { SessionInfo } from "@veyyon/kernel/session/session-listing";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { FileSessionStorage } from "@veyyon/kernel/session/session-storage";
 import { ProcessTerminal, TUI } from "@veyyon/tui";
 import { logger } from "@veyyon/utils";
 import { SessionSelectorComponent } from "../modes/terminal/components/selectors/session-selector";
+
+/** Delete a session from the standalone CLI picker while respecting the cross-host writer lease. */
+export async function deletePickedSession(
+	sessionPath: string,
+	storage: FileSessionStorage = new FileSessionStorage(),
+): Promise<boolean> {
+	await withSessionLease(sessionPath, () => storage.deleteSessionWithArtifacts(sessionPath));
+	return true;
+}
 
 /**
  * Show the TUI session selector and return the selected session, or null if
@@ -60,8 +70,7 @@ export async function selectSession(
 			{
 				onDelete: async (session: SessionInfo) => {
 					// Delete handler - SessionList will show confirmation internally
-					await storage.deleteSessionWithArtifacts(session.path);
-					return true;
+					return await deletePickedSession(session.path, storage);
 				},
 				historyMatcher,
 				loadAllSessions: () => SessionManager.listAll(storage),

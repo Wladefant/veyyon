@@ -15,6 +15,7 @@ import type { Model } from "@veyyon/ai";
 import type { AuthStorage } from "@veyyon/ai/auth-storage";
 import { describePendingToolCalls } from "@veyyon/kernel/session/exit-diagnostics";
 import { formatNotice, OperatorNotices, stderrNoticeSink } from "@veyyon/kernel/session/operator-notices";
+import { SessionLeaseError } from "@veyyon/kernel/session/session-lease";
 import {
 	foreignSessionFileProfile,
 	listSessionsReadOnly,
@@ -509,7 +510,7 @@ export interface AcpSessionFactoryOptions {
 export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSessionFactory {
 	return async cwd => {
 		const nextSettings = await args.settings.cloneForCwd(cwd);
-		const nextSessionManager = SessionManager.create(cwd, args.sessionDir);
+		const nextSessionManager = SessionManager.create(cwd, args.sessionDir, undefined, { writerLease: true });
 		const agentId = `acp:${nextSessionManager.getSessionId()}`;
 		// `baseOptions.titleSystemPrompt` is resolved from the launch cwd; an ACP
 		// host can open `session/new` for any client-supplied workspace, so
@@ -518,18 +519,24 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 		// policy (PR #3736 follow-up).
 		const titleSystemPromptSource = discoverTitleSystemPromptFile(cwd);
 		const titleSystemPrompt = await resolvePromptInput(titleSystemPromptSource, "title system prompt");
-		const { session: nextSession } = await args.createSession({
-			...args.baseOptions,
-			cwd,
-			sessionManager: nextSessionManager,
-			settings: nextSettings,
-			authStorage: args.authStorage,
-			modelRegistry: args.modelRegistry,
-			agentId,
-			hasUI: false,
-			enableMCP: false,
-			titleSystemPrompt,
-		});
+		let nextSession: AgentSession;
+		try {
+			({ session: nextSession } = await args.createSession({
+				...args.baseOptions,
+				cwd,
+				sessionManager: nextSessionManager,
+				settings: nextSettings,
+				authStorage: args.authStorage,
+				modelRegistry: args.modelRegistry,
+				agentId,
+				hasUI: false,
+				enableMCP: false,
+				titleSystemPrompt,
+			}));
+		} catch (error) {
+			await nextSessionManager.close().catch(() => undefined);
+			throw error;
+		}
 		if (args.parsedArgs.apiKey && !args.baseOptions.model && nextSession.model) {
 			args.authStorage.setRuntimeApiKey(nextSession.model.provider, args.parsedArgs.apiKey);
 		}
@@ -893,8 +900,16 @@ async function moveMissingCwdSessionIfNeeded(
 	// to the launch cwd, which would make the `moveTo` below a no-op whenever the
 	// move target equals the current project dir. moveTo never chdirs, so the
 	// stale cwd is only a relocation source, not a directory we enter.
-	const manager = await SessionManager.open(session.path, sessionDir, undefined, { initialCwd: sourceCwd });
-	await manager.moveTo(cwd, sessionDir);
+	const manager = await SessionManager.open(session.path, sessionDir, undefined, {
+		initialCwd: sourceCwd,
+		writerLease: true,
+	});
+	try {
+		await manager.moveTo(cwd, sessionDir);
+	} catch (error) {
+		await manager.close();
+		throw error;
+	}
 	return { status: "moved", manager };
 }
 
@@ -918,10 +933,10 @@ async function forkSessionArgument(parsed: Args, forkSource: string, cwd: string
 		throw new SessionResolutionError("--fork requires session persistence");
 	}
 	if (namesSessionFile(forkSource)) {
-		return await SessionManager.forkFrom(forkSource, cwd, parsed.sessionDir);
+		return await SessionManager.forkFrom(forkSource, cwd, parsed.sessionDir, undefined, { writerLease: true });
 	}
 	const match = await findSessionOrThrow(forkSource, cwd, parsed.sessionDir);
-	return await SessionManager.forkFrom(match.session.path, cwd, parsed.sessionDir);
+	return await SessionManager.forkFrom(match.session.path, cwd, parsed.sessionDir, undefined, { writerLease: true });
 }
 
 /**
@@ -940,7 +955,9 @@ async function forkFromOtherProfile(
 	cwd: string,
 ): Promise<SessionManager> {
 	const forkCwd = source.cwd && fsSync.existsSync(source.cwd) ? source.cwd : cwd;
-	const manager = await SessionManager.forkFrom(source.path, forkCwd, parsed.sessionDir);
+	const manager = await SessionManager.forkFrom(source.path, forkCwd, parsed.sessionDir, undefined, {
+		writerLease: true,
+	});
 	await releaseLaunchCard();
 	process.stderr.write(
 		`${chalk.dim(
@@ -971,7 +988,7 @@ async function resumeSessionArgument(
 				cwd,
 			);
 		}
-		return await SessionManager.open(sessionArg, parsed.sessionDir);
+		return await SessionManager.open(sessionArg, parsed.sessionDir, undefined, { writerLease: true });
 	}
 	const match = await findSessionOrThrow(sessionArg, cwd, parsed.sessionDir);
 	if (match.scope === "profile") {
@@ -993,7 +1010,7 @@ async function resumeSessionArgument(
 	if (moveResult.status === "declined") {
 		return undefined;
 	}
-	return await SessionManager.open(match.session.path, parsed.sessionDir);
+	return await SessionManager.open(match.session.path, parsed.sessionDir, undefined, { writerLease: true });
 }
 
 /**
@@ -1012,7 +1029,22 @@ async function autoResumeSession(
 		// Default case (new session) returns undefined, SDK will create one
 		return undefined;
 	}
-	const manager = await SessionManager.continueRecent(cwd, parsed.sessionDir);
+	let manager: SessionManager;
+	try {
+		manager = await SessionManager.continueRecent(cwd, parsed.sessionDir, undefined, { writerLease: true });
+	} catch (error) {
+		if (error instanceof SessionLeaseError) {
+			// Implicit auto-resume must not crash a second terminal opened in the same
+			// project while another host holds the recent session's lease; start a fresh
+			// session instead. Explicit `--continue` / `--resume` still fail loudly.
+			logger.debug("Skipping auto-resume because the most recent session is held by another active writer", {
+				sessionFile: error.sessionFile,
+				ownerPid: error.ownerPid,
+			});
+			return undefined;
+		}
+		throw error;
+	}
 	if (manager.getEntries().length > 0) {
 		parsed.continue = true;
 	}
@@ -1037,12 +1069,12 @@ export async function createSessionManager(
 		return await resumeSessionArgument(parsed, parsed.resume, cwd, askToMoveSession);
 	}
 	if (parsed.continue) {
-		return await SessionManager.continueRecent(cwd, parsed.sessionDir);
+		return await SessionManager.continueRecent(cwd, parsed.sessionDir, undefined, { writerLease: true });
 	}
 	// --resume without value is handled separately (needs picker UI)
 	// If --session-dir provided without --continue/--resume, create new session there
 	if (parsed.sessionDir) {
-		return SessionManager.create(cwd, parsed.sessionDir);
+		return SessionManager.create(cwd, parsed.sessionDir, undefined, { writerLease: true });
 	}
 	return await autoResumeSession(parsed, cwd, activeSettings);
 }
@@ -1907,7 +1939,7 @@ async function pickResumedSession(launch: RootLaunch, cwd: string): Promise<Sess
 		stopStartupWatchdog();
 		process.exit(EXIT_OK);
 	}
-	return await SessionManager.open(selected.path);
+	return await SessionManager.open(selected.path, undefined, undefined, { writerLease: true });
 }
 
 /**
@@ -2250,7 +2282,7 @@ function nextSessionFactory(
 ): NextSessionFactory {
 	return async () => {
 		const activeCwd = getProjectDir();
-		const nextSessionManager = SessionManager.create(activeCwd, sessionDir);
+		const nextSessionManager = SessionManager.create(activeCwd, sessionDir, undefined, { writerLease: true });
 		return await createSession({
 			...sessionOptions,
 			cwd: activeCwd,
@@ -2406,6 +2438,7 @@ async function runSessionLaunch(
 	cwd: string,
 	sessionOptions: CreateAgentSessionOptions,
 	createSession: LaunchSessionCreator,
+	onHandoff: () => void,
 ): Promise<void> {
 	const { eventBus, preloadedExtensions, initialArgs } = await loadLaunchExtensions(launch, cwd, sessionOptions);
 	const prompt = await buildLaunchPrompt(launch, initialArgs);
@@ -2427,6 +2460,7 @@ async function runSessionLaunch(
 	const isRpc = mode === "rpc" || mode === "rpc-ui";
 	const created = await createSession({ ...sessionOptions, ...shared }, isRpc);
 	const { session } = created;
+	session.sessionManager.enableWriterLease();
 	// Publish the in-process native capability before interactive commands can
 	// activate an external adapter. This starts no poller or socket; an
 	// authorized extension can bind actor/chat credentials to this session.
@@ -2450,6 +2484,7 @@ async function runSessionLaunch(
 	reportModelAvailability(launch, created);
 
 	const started: StartedLaunch = { created, eventBus, initialArgs, prompt, createNextSession };
+	onHandoff();
 	if (isRpc) {
 		await runRpcLaunch(launch, mode, started);
 	} else if (launch.isInteractive) {
@@ -2531,27 +2566,40 @@ async function runRootCommandInner(parsed: Args, rawArgs: string[], deps: RunRoo
 	// id from UUID-shaped values owned by later extension flags.
 	normalizeContinueSessionArgs(parsedArgs, rawArgs);
 	let sessionManager = await openLaunchSessionManager(parsedArgs, cwd, settings);
-	if (opensSessionPicker(parsedArgs)) {
-		sessionManager = await pickResumedSession(launch, cwd);
-	}
-	if (sessionManager && isResumingLaunch(parsedArgs)) {
-		cwd = await enterResumedSessionProject(launch, sessionManager, cwd, pluginPreloadPromise);
-	}
-	warnPendingToolCalls(launch, sessionManager);
+	let handoffCompleted = false;
+	try {
+		if (opensSessionPicker(parsedArgs)) {
+			sessionManager = await pickResumedSession(launch, cwd);
+		}
+		if (sessionManager && isResumingLaunch(parsedArgs)) {
+			cwd = await enterResumedSessionProject(launch, sessionManager, cwd, pluginPreloadPromise);
+		}
+		warnPendingToolCalls(launch, sessionManager);
 
-	await pluginPreloadPromise;
-	if (deps === DEFAULT_RUN_ROOT_DEPENDENCIES) {
-		await logger.time("registerDaemonProjectPresence", registerDaemonProjectPresence, cwd);
-	}
+		await pluginPreloadPromise;
+		if (deps === DEFAULT_RUN_ROOT_DEPENDENCIES) {
+			await logger.time("registerDaemonProjectPresence", registerDaemonProjectPresence, cwd);
+		}
 
-	const sessionOptions = await buildLaunchSessionOptions(launch, sessionManager);
-	const createSession = launchSessionCreator(launch);
-	const { mode } = launchMode;
-	if (mode === "acp") {
-		await runAcpLaunch(launch, sessionOptions, createSession);
-		return;
+		const sessionOptions = await buildLaunchSessionOptions(launch, sessionManager);
+		const createSession = launchSessionCreator(launch);
+		const { mode } = launchMode;
+		if (mode === "acp") {
+			if (sessionManager) {
+				await sessionManager.close().catch(() => undefined);
+				sessionManager = undefined;
+			}
+			await runAcpLaunch(launch, sessionOptions, createSession);
+			return;
+		}
+		await runSessionLaunch(launch, mode, cwd, sessionOptions, createSession, () => {
+			handoffCompleted = true;
+		});
+	} finally {
+		if (!handoffCompleted && sessionManager) {
+			await sessionManager.close().catch(() => undefined);
+		}
 	}
-	await runSessionLaunch(launch, mode, cwd, sessionOptions, createSession);
 }
 
 export async function main(args: string[]): Promise<void> {
