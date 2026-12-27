@@ -25,7 +25,18 @@ const WORKFLOW_PATH = ".github/workflows/ci.yml";
 const LOOKUP_JOB = "native_artifact_lookup";
 const COMPUTE_STEP = "Compute native source hash";
 const FIND_STEP = "Find prior main build with matching native artifacts";
+const DESKTOP_COMPUTE_STEP = "Compute desktop source hash";
+const DESKTOP_FIND_STEP = "Find prior main build with matching desktop test receipt";
+const DESKTOP_JOB = "desktop_rust_tests";
 const REPO_SLUG = "santhreal/veyyon";
+
+/** Every path the desktop compute step hashes, as it names them. */
+const DESKTOP_HASHED_FILES = [
+	"crates/veyyon-desktop/src/main.rs",
+	"Cargo.toml",
+	"Cargo.lock",
+	"rust-toolchain.toml",
+];
 
 /** Every path the compute step hashes, as it names them. */
 const HASHED_FILES = [
@@ -45,8 +56,14 @@ interface WorkflowStep {
 	run?: string;
 }
 
+interface WorkflowJob {
+	if?: string;
+	needs?: string[];
+	steps: WorkflowStep[];
+}
+
 interface Workflow {
-	jobs: Record<string, { steps: WorkflowStep[] }>;
+	jobs: Record<string, WorkflowJob>;
 }
 
 interface LookupResult {
@@ -83,7 +100,8 @@ async function stepScript(name: string): Promise<string> {
 function expand(script: string, hash: string): string {
 	return script
 		.replace(/\$\{\{\s*github\.repository\s*\}\}/g, REPO_SLUG)
-		.replace(/\$\{\{\s*steps\.compute\.outputs\.source-hash\s*\}\}/g, hash);
+		.replace(/\$\{\{\s*steps\.compute\.outputs\.source-hash\s*\}\}/g, hash)
+		.replace(/\$\{\{\s*steps\.compute_desktop\.outputs\.desktop-source-hash\s*\}\}/g, hash);
 }
 
 function githubOutputs(text: string): Record<string, string> {
@@ -321,5 +339,168 @@ describe("the lookup finds an addon build that exists", () => {
 
 		expect(queried.some(url => url.includes("/runs/1001/"))).toBe(true);
 		expect(queried.some(url => url.includes("/runs/1000/"))).toBe(false);
+	});
+});
+
+async function computeDesktopHash(edit?: (root: string) => void): Promise<string> {
+	const root = tempRoot("desktop-source-hash-");
+	for (const relative of DESKTOP_HASHED_FILES) {
+		const target = path.join(root, relative);
+		fs.mkdirSync(path.dirname(target), { recursive: true });
+		fs.writeFileSync(target, `${relative}\n`);
+	}
+	fs.mkdirSync(path.join(root, "natives/bridge/addon/src"), { recursive: true });
+	fs.writeFileSync(path.join(root, "natives/bridge/addon/src/lib.rs"), "lib\n");
+	fs.mkdirSync(path.join(root, "packages/coding-agent/src"), { recursive: true });
+	fs.writeFileSync(path.join(root, "packages/coding-agent/src/cli.ts"), "cli\n");
+	edit?.(root);
+
+	const outputPath = path.join(root, "github-output");
+	fs.writeFileSync(outputPath, "");
+	const proc = Bun.spawn(["bash", "-c", await stepScript(DESKTOP_COMPUTE_STEP)], {
+		cwd: root,
+		env: { ...process.env, GITHUB_OUTPUT: outputPath },
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const exitCode = await proc.exited;
+	expect(exitCode).toBe(0);
+	return githubOutputs(await fs.promises.readFile(outputPath, "utf8"))["desktop-source-hash"] ?? "";
+}
+
+async function runDesktopLookup(options: {
+	hash: string;
+	candidates: number[];
+	artifacts: Record<number, string[]>;
+}): Promise<{ exitCode: number; stdout: string; calls: string[][]; desktopTestsRunId: string }> {
+	const root = tempRoot("desktop-tests-lookup-");
+	const logPath = path.join(root, "gh-calls");
+	const outputPath = path.join(root, "github-output");
+	const artifactDir = path.join(root, "artifacts");
+	fs.mkdirSync(artifactDir);
+	fs.writeFileSync(outputPath, "");
+	fs.writeFileSync(path.join(root, "runs"), `${options.candidates.join("\n")}\n`);
+	for (const [id, names] of Object.entries(options.artifacts)) {
+		fs.writeFileSync(path.join(artifactDir, id), names.length > 0 ? `${names.join("\n")}\n` : "");
+	}
+
+	fs.writeFileSync(
+		path.join(root, "gh"),
+		`#!/bin/sh
+{ for arg in "$@"; do printf '[%s]' "$arg"; done; printf '\\n'; } >> "$FAKE_GH_LOG"
+case "$1" in
+  run) cat "$FAKE_GH_RUNS" ;;
+  api)
+    id=$(printf '%s' "$2" | sed -n 's|.*/runs/\\([0-9][0-9]*\\)/artifacts.*|\\1|p')
+    file="$FAKE_GH_ARTIFACTS/$id"
+    [ -f "$file" ] || exit 0
+    case "$*" in
+      *"expired == false"*) grep -v '!expired$' "$file" || true ;;
+      *) sed 's/!expired$//' "$file" ;;
+    esac
+    ;;
+esac
+exit 0
+`,
+		{ mode: 0o755 },
+	);
+
+	const proc = Bun.spawn(["bash", "-c", expand(await stepScript(DESKTOP_FIND_STEP), options.hash)], {
+		env: {
+			...process.env,
+			PATH: `${root}:${process.env.PATH ?? ""}`,
+			GITHUB_OUTPUT: outputPath,
+			FAKE_GH_LOG: logPath,
+			FAKE_GH_RUNS: path.join(root, "runs"),
+			FAKE_GH_ARTIFACTS: artifactDir,
+		},
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const [exitCode, stdout] = await Promise.all([proc.exited, new Response(proc.stdout).text()]);
+	const calls = (await fs.promises.readFile(logPath, "utf8").catch(() => ""))
+		.split("\n")
+		.filter(line => line.length > 0)
+		.map(line => [...line.matchAll(/\[([^\]]*)\]/g)].map(match => match[1] ?? ""));
+	const outputs = githubOutputs(await fs.promises.readFile(outputPath, "utf8"));
+	return {
+		exitCode,
+		stdout,
+		calls,
+		desktopTestsRunId: outputs["desktop-tests-run-id"] ?? "",
+	};
+}
+
+describe("desktop and GPUI Rust test trigger", () => {
+	it("computes a separate desktop source hash over crates/ without touching the native addon key", async () => {
+		const nativeBase = await computeHash();
+		const nativeWithCrateEdit = await computeHash(root => {
+			fs.mkdirSync(path.join(root, "crates/veyyon-desktop/src"), { recursive: true });
+			fs.writeFileSync(path.join(root, "crates/veyyon-desktop/src/main.rs"), "edited\n");
+		});
+		expect(nativeWithCrateEdit).toBe(nativeBase);
+
+		const desktopBase = await computeDesktopHash();
+		expect(desktopBase).toMatch(/^[0-9a-f]{16}$/);
+		for (const relative of DESKTOP_HASHED_FILES) {
+			const changed = await computeDesktopHash(root => fs.writeFileSync(path.join(root, relative), "changed\n"));
+			expect(changed, `${relative} must move desktop-source-hash`).not.toBe(desktopBase);
+		}
+		const added = await computeDesktopHash(root => {
+			fs.mkdirSync(path.join(root, "crates/veyyon-gpui/src"), { recursive: true });
+			fs.writeFileSync(path.join(root, "crates/veyyon-gpui/src/new.rs"), "new\n");
+		});
+		expect(added).not.toBe(desktopBase);
+		const unrelated = await computeDesktopHash(root =>
+			fs.writeFileSync(path.join(root, "packages/coding-agent/src/cli.ts"), "edited\n"),
+		);
+		expect(unrelated).toBe(desktopBase);
+	});
+
+	it("looks up unexpired desktop test receipts without filtering candidate runs by conclusion", async () => {
+		const hash = "abcdef0123456789";
+		const hit = await runDesktopLookup({
+			hash,
+			candidates: [2002, 2001],
+			artifacts: {
+				2002: [`veyyon-desktop-tests-h${hash}!expired`],
+				2001: [`veyyon-desktop-tests-h${hash}`],
+			},
+		});
+		expect(hit.exitCode).toBe(0);
+		expect(hit.desktopTestsRunId).toBe("2001");
+		const listCall = hit.calls.find(call => call[0] === "run" && call[1] === "list");
+		expect(listCall?.some(argument => argument.startsWith("--status"))).toBe(false);
+		expect(listCall).toContain("--branch=main");
+		expect(listCall).toContain("--event=push");
+
+		const miss = await runDesktopLookup({
+			hash,
+			candidates: [2003],
+			artifacts: { 2003: [`veyyon-desktop-tests-h0000000000000000`] },
+		});
+		expect(miss.desktopTestsRunId).toBe("");
+		expect(miss.stdout).toContain("desktop_rust_tests will run");
+	});
+
+	it("runs desktop_rust_tests on every crate under crates/ when native_linux_x64 is skipped and no receipt exists", async () => {
+		const workflow = Bun.YAML.parse(await fs.promises.readFile(WORKFLOW_PATH, "utf8")) as Workflow;
+		const job = workflow.jobs[DESKTOP_JOB];
+		expect(job).toBeDefined();
+		expect(job?.needs).toEqual(["release_metadata", "native_artifact_lookup"]);
+		expect(job?.if).toContain("needs.release_metadata.outputs.is-release != 'true'");
+		expect(job?.if).toContain("needs.native_artifact_lookup.outputs.linux-x64-run-id != ''");
+		expect(job?.if).toContain("needs.native_artifact_lookup.outputs.desktop-tests-run-id == ''");
+
+		const testScript = job?.steps.find(step => step.name === "Test desktop and GPUI crates")?.run ?? "";
+		const cratesOnDisk = fs
+			.readdirSync("crates", { withFileTypes: true })
+			.filter(entry => entry.isDirectory() && fs.existsSync(path.join("crates", entry.name, "Cargo.toml")))
+			.map(entry => entry.name)
+			.sort();
+		expect(cratesOnDisk.length).toBeGreaterThan(0);
+		for (const crate of cratesOnDisk) {
+			expect(testScript, `desktop_rust_tests must run ${crate}`).toContain(`-p ${crate}`);
+		}
 	});
 });
