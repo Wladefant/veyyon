@@ -37,7 +37,7 @@ import { dirname, join, relative, resolve } from "node:path";
 // JSON-with-comments parser, and a tsconfig is JSON with comments.
 import { Glob, JSONC } from "bun";
 
-import { runCheckTs } from "./check-ts";
+import { listWorkspaceCheckTypeDirs, runCheckTs } from "./check-ts";
 import { runnerSources } from "./runner-references";
 import { existingOnly, REPO_ROOT, type WorkspacePackage, workspacePackages } from "./workspace-layout";
 
@@ -89,13 +89,31 @@ describe("the workspace typecheck covers every package", () => {
 	 * to check one package, or to run nothing, would leave every assertion above
 	 * true while the gate stopped covering the tree.
 	 */
-	it("keeps check:ts fanning out across the workspaces", () => {
+	it("keeps check:ts fanning out across the workspaces", async () => {
 		const root = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8"));
 		const checkTs: string = root.scripts["check:ts"];
-		const target =
-			checkTs === "bun scripts/check-ts.ts" ? readFileSync(join(REPO_ROOT, "scripts/check-ts.ts"), "utf8") : checkTs;
-		expect(target).toContain("--workspaces");
-		expect(target).toContain("check:types");
+		if (checkTs === "bun scripts/check-ts.ts") {
+			const expectedDirs = workspacePackages()
+				.filter(
+					pkg => typeof pkg.scripts["check:types"] === "string" && pkg.scripts["check:types"].trim().length > 0,
+				)
+				.map(pkg => pkg.dir)
+				.sort();
+			expect(listWorkspaceCheckTypeDirs(REPO_ROOT)).toEqual(expectedDirs);
+
+			const commands: string[][] = [];
+			await runCheckTs(async command => {
+				commands.push(command);
+				return 0;
+			});
+			expect(commands).toEqual([
+				["bun", "run", "check:types"],
+				...expectedDirs.map(dir => ["bun", "run", "--cwd", dir, "check:types"]),
+			]);
+		} else {
+			expect(checkTs).toContain("--workspaces");
+			expect(checkTs).toContain("check:types");
+		}
 	});
 });
 

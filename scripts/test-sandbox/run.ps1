@@ -8,6 +8,30 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+# Lower runner priority so robocopy staging and guest processes inherit BelowNormal
+# and cannot starve the host desktop or agent session.
+try {
+    [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = [System.Diagnostics.ProcessPriorityClass]::BelowNormal
+} catch {
+    # Best-effort priority lowering; never fail the sandbox if the host restricts priority changes.
+}
+
+$robocopyMt = 2
+if ($env:VEYYON_TEST_SANDBOX_ROBOCOPY_MT) {
+    $parsedMt = 0
+    if ([int]::TryParse($env:VEYYON_TEST_SANDBOX_ROBOCOPY_MT, [ref]$parsedMt)) {
+        $robocopyMt = [Math]::Max(1, [Math]::Min(4, $parsedMt))
+    }
+}
+
+$maxConcurrent = 2
+if ($env:VEYYON_TEST_SANDBOX_MAX_CONCURRENT) {
+    $parsedMax = 0
+    if ([int]::TryParse($env:VEYYON_TEST_SANDBOX_MAX_CONCURRENT, [ref]$parsedMax)) {
+        $maxConcurrent = [Math]::Max(1, [Math]::Min(4, $parsedMax))
+    }
+}
+
 function Log-Message([string]$msg) {
     [Console]::Error.WriteLine("[test-sandbox-windows] $msg")
 }
@@ -262,8 +286,13 @@ $exitCode = 1
 $cleanupFailed = $false
 $secondaryScratch = $null
 $secondaryScratchHandle = $null
+$runSem = New-Object System.Threading.Semaphore($maxConcurrent, $maxConcurrent, "Local\VeyyonTestSandboxRunSem")
+$runSemAcquired = $false
 
 try {
+    # 0. Cap concurrent sandbox executions across processes
+    $runSemAcquired = $runSem.WaitOne()
+
     # 1. Create AppContainer Profile
     $sidStr = [AppContainerLauncher]::CreateProfile($profileName, [ref]$pSid)
     $profileCreated = $true
@@ -309,117 +338,135 @@ try {
     New-Item -ItemType Directory -Path $guestLocalAppData -Force | Out-Null
     New-Item -ItemType Directory -Path $guestTmp -Force | Out-Null
     # 5. Stage execution environment and workspace source trees into disposable scratch
+    # Serialize staging across processes so at most one sandbox runs robocopy + alias setup at a time.
     $stageRepo = Join-Path $sessionScratch "repo"
     New-Item -ItemType Directory -Path $stageRepo -Force | Out-Null
-    # Stage explicit allowlist of root runtime/build configuration files (never stage .env, .npmrc, etc.)
-    $allowedRootFiles = @(
-        "package.json",
-        "bunfig.toml",
-        "bun.lock",
-        "bun.lockb",
-        "tsconfig.json",
-        "tsconfig.base.json",
-        "biome.json",
-        "biome.jsonc",
-        "Cargo.toml",
-        "Cargo.lock",
-        "THIRD_PARTY_LICENSES.txt"
-    )
-    foreach ($fileName in $allowedRootFiles) {
-        $srcFile = Join-Path $RepoRoot $fileName
-        if (Test-Path -LiteralPath $srcFile) {
-            $item = Get-Item -LiteralPath $srcFile -Force
-            if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-                Die "Root config file is a junction/reparse point: $srcFile"
-            }
-            if (-not $item.PSIsContainer) {
-                Copy-Item -LiteralPath $srcFile -Destination (Join-Path $stageRepo $fileName) -Force
+    $stageMutex = New-Object System.Threading.Mutex($false, "Local\VeyyonTestSandboxStageMutex")
+    $stageMutexAcquired = $false
+    try {
+        try {
+            $stageMutexAcquired = $stageMutex.WaitOne()
+        } catch [System.Threading.AbandonedMutexException] {
+            # Previous holder exited abruptly; ownership has been transferred to this thread.
+            $stageMutexAcquired = $true
+        }
+
+        # Stage explicit allowlist of root runtime/build configuration files (never stage .env, .npmrc, etc.)
+        $allowedRootFiles = @(
+            "package.json",
+            "bunfig.toml",
+            "bun.lock",
+            "bun.lockb",
+            "tsconfig.json",
+            "tsconfig.base.json",
+            "biome.json",
+            "biome.jsonc",
+            "Cargo.toml",
+            "Cargo.lock",
+            "THIRD_PARTY_LICENSES.txt"
+        )
+        foreach ($fileName in $allowedRootFiles) {
+            $srcFile = Join-Path $RepoRoot $fileName
+            if (Test-Path -LiteralPath $srcFile) {
+                $item = Get-Item -LiteralPath $srcFile -Force
+                if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                    Die "Root config file is a junction/reparse point: $srcFile"
+                }
+                if (-not $item.PSIsContainer) {
+                    Copy-Item -LiteralPath $srcFile -Destination (Join-Path $stageRepo $fileName) -Force
+                }
             }
         }
-    }
 
-    # Do not copy local environment or package-manager config from nested trees.
-    $excludeLocalConfig = @("/XF", ".env", ".env.*", ".npmrc")
+        # Do not copy local environment or package-manager config from nested trees.
+        $excludeLocalConfig = @("/XF", ".env", ".env.*", ".npmrc")
 
-    # Robocopy workspace trees (rejecting any source reparse points and passing /XJ)
-    $workspaceDirs = @("packages", "plugins", "contracts", "kernel", "hosts", "clients", "tests", "apps", "scripts", "natives", "types")
-    foreach ($d in $workspaceDirs) {
-        $srcDir = Join-Path $RepoRoot $d
-        if (Test-Path -LiteralPath $srcDir) {
-            Assert-NoSourceReparsePoints $srcDir
-            $dstDir = Join-Path $stageRepo $d
-            & robocopy $srcDir $dstDir /E /XJ /MT:32 /R:0 /W:0 /NFL /NDL /NJH /NJS /NC /NS /NP @excludeLocalConfig | Out-Null
+        # Robocopy workspace trees (rejecting any source reparse points and passing /XJ)
+        $workspaceDirs = @("packages", "plugins", "contracts", "kernel", "hosts", "clients", "tests", "apps", "scripts", "natives", "types")
+        foreach ($d in $workspaceDirs) {
+            $srcDir = Join-Path $RepoRoot $d
+            if (Test-Path -LiteralPath $srcDir) {
+                Assert-NoSourceReparsePoints $srcDir
+                $dstDir = Join-Path $stageRepo $d
+                & robocopy $srcDir $dstDir /E /XJ /MT:$robocopyMt /R:0 /W:0 /NFL /NDL /NJH /NJS /NC /NS /NP @excludeLocalConfig | Out-Null
+                if ($LASTEXITCODE -ge 8) {
+                    Die "robocopy failed for $d with exit code $LASTEXITCODE"
+                }
+            }
+        }
+
+        # Stage root node_modules (excluding workspace links in @veyyon and .cache)
+        $srcNm = Join-Path $RepoRoot "node_modules"
+        $dstNm = Join-Path $stageRepo "node_modules"
+        if (Test-Path -LiteralPath $srcNm) {
+            $dependencyRoot = Get-Item -LiteralPath $srcNm -Force
+            if (-not $dependencyRoot.PSIsContainer -or ($dependencyRoot.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+                Die "Dependency source is not an ordinary directory: $srcNm"
+            }
+            if (-not (Test-Path $dstNm)) {
+                New-Item -ItemType Directory -Path $dstNm -Force | Out-Null
+            }
+            & robocopy $srcNm $dstNm /E /XJ /MT:$robocopyMt /R:0 /W:0 /NFL /NDL /NJH /NJS /NC /NS /NP /XD "@veyyon" ".cache" @excludeLocalConfig | Out-Null
             if ($LASTEXITCODE -ge 8) {
-                Die "robocopy failed for $d with exit code $LASTEXITCODE"
+                Die "robocopy failed for node_modules with exit code $LASTEXITCODE"
             }
         }
-    }
 
-    # Stage root node_modules (excluding workspace links in @veyyon and .cache)
-    $srcNm = Join-Path $RepoRoot "node_modules"
-    $dstNm = Join-Path $stageRepo "node_modules"
-    if (Test-Path -LiteralPath $srcNm) {
-        $dependencyRoot = Get-Item -LiteralPath $srcNm -Force
-        if (-not $dependencyRoot.PSIsContainer -or ($dependencyRoot.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
-            Die "Dependency source is not an ordinary directory: $srcNm"
-        }
-        if (-not (Test-Path $dstNm)) {
-            New-Item -ItemType Directory -Path $dstNm -Force | Out-Null
-        }
-        & robocopy $srcNm $dstNm /E /XJ /MT:32 /R:0 /W:0 /NFL /NDL /NJH /NJS /NC /NS /NP /XD "@veyyon" ".cache" @excludeLocalConfig | Out-Null
-        if ($LASTEXITCODE -ge 8) {
-            Die "robocopy failed for node_modules with exit code $LASTEXITCODE"
-        }
-    }
-
-    # Rebuild workspace aliases from staged package manifests rather than host shared-store target paths
-    $stagedRootPkgPath = Join-Path $stageRepo "package.json"
-    if ((Test-Path -LiteralPath $dstNm) -and (Test-Path -LiteralPath $stagedRootPkgPath)) {
-        $stagedRootPkg = Get-Content -LiteralPath $stagedRootPkgPath -Raw | ConvertFrom-Json
-        $wsPatterns = @()
-        if ($stagedRootPkg.workspaces) {
-            if ($stagedRootPkg.workspaces -is [System.Array]) {
-                $wsPatterns = $stagedRootPkg.workspaces
-            } elseif ($stagedRootPkg.workspaces.packages) {
-                $wsPatterns = $stagedRootPkg.workspaces.packages
-            }
-        }
-        $seenAliases = @{}
-        foreach ($pat in $wsPatterns) {
-            foreach ($wsDir in (Expand-WorkspacePattern $stageRepo ([string]$pat))) {
-                $wsPkgPath = Join-Path $wsDir "package.json"
-                if (-not (Test-Path -LiteralPath $wsPkgPath)) { continue }
-                $wsPkg = Get-Content -LiteralPath $wsPkgPath -Raw | ConvertFrom-Json
-                $pkgName = [string]$wsPkg.name
-                if (-not $pkgName -or $seenAliases.ContainsKey($pkgName)) { continue }
-                $seenAliases[$pkgName] = $true
-
-                if ($pkgName.StartsWith("@") -and $pkgName.Contains("/")) {
-                    $parts = $pkgName.Split("/", 2)
-                    $scopeDir = Join-Path $dstNm $parts[0]
-                    if (-not (Test-Path -LiteralPath $scopeDir)) {
-                        New-Item -ItemType Directory -Path $scopeDir -Force | Out-Null
-                    }
-                    $linkPath = Join-Path $scopeDir $parts[1]
-                } else {
-                    $linkPath = Join-Path $dstNm $pkgName
+        # Rebuild workspace aliases from staged package manifests rather than host shared-store target paths
+        $stagedRootPkgPath = Join-Path $stageRepo "package.json"
+        if ((Test-Path -LiteralPath $dstNm) -and (Test-Path -LiteralPath $stagedRootPkgPath)) {
+            $stagedRootPkg = Get-Content -LiteralPath $stagedRootPkgPath -Raw | ConvertFrom-Json
+            $wsPatterns = @()
+            if ($stagedRootPkg.workspaces) {
+                if ($stagedRootPkg.workspaces -is [System.Array]) {
+                    $wsPatterns = $stagedRootPkg.workspaces
+                } elseif ($stagedRootPkg.workspaces.packages) {
+                    $wsPatterns = $stagedRootPkg.workspaces.packages
                 }
+            }
+            $seenAliases = @{}
+            foreach ($pat in $wsPatterns) {
+                foreach ($wsDir in (Expand-WorkspacePattern $stageRepo ([string]$pat))) {
+                    $wsPkgPath = Join-Path $wsDir "package.json"
+                    if (-not (Test-Path -LiteralPath $wsPkgPath)) { continue }
+                    $wsPkg = Get-Content -LiteralPath $wsPkgPath -Raw | ConvertFrom-Json
+                    $pkgName = [string]$wsPkg.name
+                    if (-not $pkgName -or $seenAliases.ContainsKey($pkgName)) { continue }
+                    $seenAliases[$pkgName] = $true
 
-                if (Test-Path -LiteralPath $linkPath) {
-                    $existingItem = Get-Item -LiteralPath $linkPath -Force
-                    if ($existingItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-                        [System.IO.Directory]::Delete($linkPath)
+                    if ($pkgName.StartsWith("@") -and $pkgName.Contains("/")) {
+                        $parts = $pkgName.Split("/", 2)
+                        $scopeDir = Join-Path $dstNm $parts[0]
+                        if (-not (Test-Path -LiteralPath $scopeDir)) {
+                            New-Item -ItemType Directory -Path $scopeDir -Force | Out-Null
+                        }
+                        $linkPath = Join-Path $scopeDir $parts[1]
                     } else {
-                        Remove-Item -LiteralPath $linkPath -Recurse -Force
+                        $linkPath = Join-Path $dstNm $pkgName
                     }
-                }
 
-                cmd.exe /c "mklink /J ""$linkPath"" ""$wsDir""" | Out-Null
-                if ($LASTEXITCODE -ne 0) {
-                    Die "mklink /J failed for workspace alias $pkgName -> $wsDir with exit code $LASTEXITCODE"
+                    if (Test-Path -LiteralPath $linkPath) {
+                        $existingItem = Get-Item -LiteralPath $linkPath -Force
+                        if ($existingItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                            [System.IO.Directory]::Delete($linkPath)
+                        } else {
+                            Remove-Item -LiteralPath $linkPath -Recurse -Force
+                        }
+                    }
+
+                    cmd.exe /c "mklink /J ""$linkPath"" ""$wsDir""" | Out-Null
+                    if ($LASTEXITCODE -ne 0) {
+                        Die "mklink /J failed for workspace alias $pkgName -> $wsDir with exit code $LASTEXITCODE"
+                    }
                 }
             }
         }
+    } finally {
+        if ($stageMutexAcquired) {
+            try { $stageMutex.ReleaseMutex() } catch {}
+            $stageMutexAcquired = $false
+        }
+        $stageMutex.Dispose()
     }
 
     # 6. Create a host-home sentinel file to prove denial
@@ -542,6 +589,10 @@ process.env.VEYYON_TEST_HOST_SENTINEL = sentinelPath;
 const [exe, ...cmdArgs] = config.args;
 // On Windows, child processes must inherit clean environment with redirected home
 const childEnv = Object.assign({}, process.env);
+if (!childEnv.UV_THREADPOOL_SIZE) childEnv.UV_THREADPOOL_SIZE = '2';
+if (!childEnv.GOMAXPROCS) childEnv.GOMAXPROCS = '2';
+if (!childEnv.GOMEMLIMIT) childEnv.GOMEMLIMIT = '1500MiB';
+if (!childEnv.NODE_OPTIONS) childEnv.NODE_OPTIONS = '--max-old-space-size=1536';
 
 const child = child_process.spawn(exe, cmdArgs, {
   cwd: config.repoRoot,
@@ -580,6 +631,10 @@ child.on('error', (err) => {
     $cleanEnv["LOCALAPPDATA"] = $guestLocalAppData
     $cleanEnv["TMP"] = $guestTmp
     $cleanEnv["TEMP"] = $guestTmp
+    $cleanEnv["UV_THREADPOOL_SIZE"] = if ($env:UV_THREADPOOL_SIZE) { $env:UV_THREADPOOL_SIZE } else { "2" }
+    $cleanEnv["GOMAXPROCS"] = if ($env:GOMAXPROCS) { $env:GOMAXPROCS } else { "2" }
+    $cleanEnv["GOMEMLIMIT"] = if ($env:GOMEMLIMIT) { $env:GOMEMLIMIT } else { "1500MiB" }
+    $cleanEnv["NODE_OPTIONS"] = if ($env:NODE_OPTIONS) { $env:NODE_OPTIONS } else { "--max-old-space-size=1536" }
     if ($secondaryScratch) {
         $cleanEnv["VEYYON_TEST_SECONDARY_TEMP"] = $secondaryScratch
         $cleanEnv["VEYYON_TEST_PACKAGE_SID"] = $sidStr
@@ -641,6 +696,13 @@ child.on('error', (err) => {
             Log-Message "cleanup error: failed to remove session scratch '$sessionScratch': $($_.Exception.Message)"
             $cleanupFailed = $true
         }
+    }
+    if ($runSemAcquired -and $null -ne $runSem) {
+        try { [void]$runSem.Release() } catch {}
+        $runSemAcquired = $false
+    }
+    if ($null -ne $runSem) {
+        try { $runSem.Dispose() } catch {}
     }
 }
 
