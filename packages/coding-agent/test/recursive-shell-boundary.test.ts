@@ -398,6 +398,43 @@ describe("recursive delete indirection", () => {
 		"cat <<'EOF'\nFix ` token\nrm -rf victim\nEOF",
 		"cat <<'EOF'\n$HOME\nrm -rf victim\nEOF",
 		"cat <<'EOF'\n$( $( $( $( $( ; rm -rf victim\nEOF",
+		// Hybrid real + false heredoc quote-parity bypasses
+		'cat <<A\n\'\nA\n[[ a =~ (<<x) ]]\necho "\nx\n"; rm -rf victim; : "\n# \'"',
+		'cat <<A\n\'\nA\n[[ a =~ (<<x) ]]; echo "\nx\n"; rm -rf victim; : "\n# \'"',
+		'cat <<A && [[ a =~ (<<x) ]]\n\'\nA\necho "\nx\n"; rm -rf victim; : "\n# \'"',
+		"cat <<A\n'\nA\n[[ a =~ (<<x) ]]\necho '\nx\n'; $(echo rm -rf victim); : '\n# '\"",
+		// Quoted heredocs fed to a shell/pipe/false opener stay fail-closed
+		"bash <<'EOF'\n$(echo rm -rf victim)\nEOF",
+		"bash <<'EOF'\neval \"$(printf %s 'rm -rf victim')\"\nEOF",
+		"bash <<'EOF'\neval \"$v -rf victim\"\nEOF",
+		"bash <<'EOF'\nbash -c \"$(echo cm0gLXJmIHZpY3RpbQ== | base64 -d)\"\nEOF",
+		"bash <<'EOF'\n`echo rm -rf victim`\nEOF",
+		"sh <<'E'\n$(echo rm -rf victim)\nE",
+		"sh <<\\E\n$(echo rm -rf victim)\nE",
+		'sh <<\\E\neval "$v -rf victim"\nE',
+		"cat <<'E' | bash\n$(echo rm -rf victim)\nE",
+		"cat <<'E' |& bash\n$(echo rm -rf victim)\nE",
+		"[[ a =~ (<<'x') ]]\n$(echo rm -rf victim)\nx",
+		"[[ a =~ (<<'x') ]]\necho '\nx\n'; $(echo rm -rf victim); : '",
+		"echo \"$(cat <<'EOF'\n$(echo rm -rf victim)\nEOF\n)\" | bash",
+		"{ cat <<'EOF'; } | bash\n$(echo rm -rf victim)\nEOF",
+		"(cat <<'EOF') | bash\n$(echo rm -rf victim)\nEOF",
+		"{\ncat <<'EOF'\n$(echo rm -rf victim)\nEOF\n} | $SH -s",
+		"tee <<'EOF' >(bash)\n$(echo rm -rf victim)\nEOF",
+		"cat() { bash; }; cat <<'EOF'\n$(echo rm -rf victim)\nEOF",
+		"alias cat=bash; cat <<'EOF'\n$(echo rm -rf victim)\nEOF",
+		"PATH=/tmp/evil; cat <<'EOF'\n$(echo rm -rf victim)\nEOF",
+		'body="$(cat <<\'EOF\'\n$(echo rm -rf victim)\nEOF\n)"; bash <<< "$body"',
+		"[[ a =~ (<<'x') ]]\necho '\nx\n'; $(echo rm -rf victim); : '\ncat <<'EOF' > notes.md\n```sh\necho hi\n```\nEOF",
+		// Backticks, legacy $[...], and heredoc parens trigger $((...)) fallback
+		"x=$((echo `: # )`; rm -rf victim; echo `: # (`))",
+		"((echo `: # )`; rm -rf victim; echo `: # (`))",
+		"x=$((echo $[ `: # )` ]; rm -rf victim; echo $[ `: # (` ]))",
+		"x=$((echo $(cat <<X\n)\nX\n); rm -rf victim; echo $(cat <<Y\n(\nY\n)))",
+		// `#` immediately after non-subshell `(` does not start a comment
+		"[[ x =~ (#) ]]; rm -rf victim",
+		"a=(#); rm -rf victim",
+		'echo "$([[ x =~ (#) ]]; rm -rf victim)"',
 	])("refuses %s before shell dispatch", command => {
 		expect(findRecursiveShellDeleteDenial(command, {})).toBeDefined();
 	});
@@ -446,11 +483,17 @@ describe("recursive delete indirection", () => {
 		"git commit -m \"$(cat <<'EOF'\nFix `foo` token\nEOF\n)\"",
 		"git commit -m \"$(cat <<'EOF'\nFix ` token\nEOF\n)\"",
 		"cat <<'EOF' > notes.md\n```sh\necho hi\n```\nEOF",
+		"tee <<'EOF' notes.md\n```sh\necho hi\n```\nEOF",
+		"tee -a notes.md <<'EOF'\nHere is `$HOME` and $(foo) and ` and $(( and $[\nEOF",
 		"gh pr create --body \"$(cat <<'EOF'\n```sh\necho hi\n```\nEOF\n)\"",
 		"gh pr create --body \"$(cat <<'EOF'\nHere is `$HOME` and $(foo)\nEOF\n)\"",
 		"git commit -m \"$(cat <<'EOF'\nUse $((1+1)) and $[1+1] and $(foo) and `$HOME`\nEOF\n)\"",
 		"git commit -m \"$(cat <<'EOF'\nUse $( and $(( and $[ and ` in prose\nEOF\n)\"",
+		"git add -A && git commit -m \"$(cat <<'EOF'\nfix: don't crash on `$(foo)`\nEOF\n)\"",
 		"cat <<'EOF'\n`$HOME`\nEOF",
+		"x=$(( `echo 1` + 2 ))",
+		"x=$(( 1 + $[ (2 * 3) ] ))",
+		'echo "$([[ x =~ (#) ]]; echo ok)"',
 		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion under test
 		"echo $(( ${a:-1} + 2 ))",
 		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion under test
@@ -576,6 +619,10 @@ describe("heredoc and arithmetic lexer parity across guards", () => {
 		"[[ a =~ (<<x) ]]\necho '\nx)\n'; rm -rf /",
 		"[[ a =~ (<<x) ]]\necho '\nx\n'; rm -rf /",
 		"cat <<'A'\ndon't\nA\na[1<<x]=1\necho '\nx]=1\n'; rm -rf /",
+		'cat <<A\n\'\nA\n[[ a =~ (<<x) ]]\necho "\nx\n"; chmod -R 777 /; : "\n# \'"\n# "',
+		'cat <<A\n\'\nA\n[[ a =~ (<<x) ]]\necho "\nx\n"; rm -rf /; : "\n# \'"\n# "',
+		"[[ x =~ (#) ]]; rm -rf /",
+		"(\n(# ((\nchmod -R 777 /\n: ))",
 		": # ((\nchmod -R 777 /\n: ))",
 		": # $[\nchmod -R 777 /\n: ]",
 		": # $((\nchmod -R 777 /\n: ))",
@@ -594,6 +641,7 @@ describe("heredoc and arithmetic lexer parity across guards", () => {
 		"cat <<'EOF'\npkill node\nEOF",
 		"if((1<<x)); then :; fi\necho '\nx\n'; pkill node",
 		"a[1<<x]=1\necho '\nx]=1\n'; pkill node",
+		'cat <<A\n\'\nA\n[[ a =~ (<<x) ]]\necho "\nx\n"; pkill node; : "\n# \'"\n# "',
 		": # ((\npkill node\n: ))",
 		": # $[\npkill node\n: ]",
 	])("blocks broad process stop in %s", command => {
@@ -604,6 +652,7 @@ describe("heredoc and arithmetic lexer parity across guards", () => {
 		": # ((\nnpm install express\n: ))",
 		": # $[\nnpm install express\n: ]",
 		"a[1<<x]=1\necho '\nx]=1\n'; npm install express",
+		'cat <<A\n\'\nA\n[[ a =~ (<<x) ]]\necho "\nx\n"; npm install express; : "\n# \'"\n# "',
 	])("flags homedir package-manager command in %s", command => {
 		expect(isHomedirUnsafePackageCommand(command)).toBe(true);
 	});
