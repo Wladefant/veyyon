@@ -215,11 +215,12 @@ describe("a session records pending tool calls before settling or disposing", ()
 
 	it("still persists toolCall and toolResult messages when message_end event delivery rejects", async () => {
 		const { agent, session, sessionManager, extensionRunner } = await createSessionWithMessageEndHook(() => {});
-		vi.spyOn(extensionRunner, "emit").mockImplementation(async event => {
+		const emit = extensionRunner.emit.bind(extensionRunner);
+		vi.spyOn(extensionRunner, "emit").mockImplementation((event, signal) => {
 			if (event.type === "message_end") {
-				throw new Error("extension event delivery failure");
+				return Promise.reject(new Error("extension event delivery failure"));
 			}
-			return undefined;
+			return emit(event, signal);
 		});
 
 		const assistant = makeToolCallAssistant("call-reject-1", 3_000);
@@ -274,11 +275,12 @@ describe("a session records pending tool calls before settling or disposing", ()
 
 	it("preserves undefined event-delivery rejections and combines dual event/persistence failures", async () => {
 		const { agentListener, sessionManager, extensionRunner } = await createSessionWithMessageEndHook(() => {});
-		vi.spyOn(extensionRunner, "emit").mockImplementation(event => {
+		const emit = extensionRunner.emit.bind(extensionRunner);
+		vi.spyOn(extensionRunner, "emit").mockImplementation((event, signal) => {
 			if (event.type === "message_end") {
 				return Promise.reject(undefined);
 			}
-			return Promise.resolve(undefined);
+			return emit(event, signal);
 		});
 
 		const assistant = makeToolCallAssistant("call-undef-reject-1", 6_000);
@@ -299,11 +301,11 @@ describe("a session records pending tool calls before settling or disposing", ()
 
 		const eventFailure = new Error("event delivery failed");
 		const persistFailure = new Error("session write failed");
-		vi.spyOn(extensionRunner, "emit").mockImplementation(event => {
+		vi.spyOn(extensionRunner, "emit").mockImplementation((event, signal) => {
 			if (event.type === "message_end") {
 				return Promise.reject(eventFailure);
 			}
-			return Promise.resolve(undefined);
+			return emit(event, signal);
 		});
 		vi.spyOn(sessionManager, "appendMessage").mockImplementation(() => {
 			throw persistFailure;
