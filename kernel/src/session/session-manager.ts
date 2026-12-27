@@ -606,6 +606,8 @@ export class SessionManager {
 	#grantAppendFenceEpoch: number | null = null;
 	/** Set by synchronous appends that land while publication is fenced. */
 	#atomicRewriteDirty = false;
+	/** Set while the current atomic-rewrite pass owns dirty appends taken at pass start. */
+	#atomicRewritePassDirty = false;
 
 	/**
 	 * Raw lines of the current file that belong to another writer, in file order,
@@ -1668,6 +1670,8 @@ export class SessionManager {
 				this.#diskTail = Promise.resolve();
 				this.#closeWriterEventually();
 				this.#firstUpdatedEntry = Number.POSITIVE_INFINITY;
+				this.#atomicRewriteDirty = false;
+				this.#atomicRewritePassDirty = false;
 				this.#storage.writeTextSync(sessionFile, body, {
 					sourceSnapshot,
 					expectedDiskSize,
@@ -1792,47 +1796,50 @@ export class SessionManager {
 				do {
 					stagingSignal?.throwIfAborted();
 					const dirtyBeforePass = this.#atomicRewriteDirty;
+					this.#atomicRewritePassDirty = this.#atomicRewriteDirty;
 					this.#atomicRewriteDirty = false;
-					if (this.#writer) await this.#closeWriterHandle();
-					if (!this.#sessionFile || this.#sessionFile !== sessionFile) return false;
-					if (this.#diskEpoch !== epoch) return false;
-					let originalState: SessionStorageStat | undefined;
-					if (repairingFailedFork) {
-						try {
-							originalState = this.#storage.statSync(sessionFile);
-						} catch {
-							throw new Error("Cannot verify original journal before failed-fork repair");
-						}
-					}
-					const sourceUnchanged = (sourcePath = sessionFile): boolean => {
-						if (!originalState) return true;
-						try {
-							const current = this.#storage.statSync(sourcePath);
-							return (
-								current.identity === originalState.identity &&
-								current.size === originalState.size &&
-								current.mtimeMs === originalState.mtimeMs &&
-								// The optional POSIX change stamp also catches equal-length
-								// peer rewrites that restore their previous mtime.
-								(sourcePath !== sessionFile ||
-									originalState.ctimeMs === undefined ||
-									current.ctimeMs === originalState.ctimeMs)
-							);
-						} catch {
-							return false;
-						}
-					};
-					const refresh = await this.#refreshForeignLines(repairingFailedFork);
-					if (repairingFailedFork && !sourceUnchanged()) {
-						throw new Error("Original journal changed during failed-fork repair");
-					}
-					if (this.#diskEpoch !== epoch) return false;
-					const pendingFrom = this.#firstUpdatedEntry;
-					const updatedFrom = Math.min(pendingFrom, stagedFrom);
-					this.#firstUpdatedEntry = Number.POSITIVE_INFINITY;
+					let pendingFrom = Number.POSITIVE_INFINITY;
+					let updatedFrom = Number.POSITIVE_INFINITY;
 					let published = false;
-					let foreignChangeRejected = false;
 					try {
+						if (this.#writer) await this.#closeWriterHandle();
+						if (!this.#sessionFile || this.#sessionFile !== sessionFile) return false;
+						if (this.#diskEpoch !== epoch) return false;
+						let originalState: SessionStorageStat | undefined;
+						if (repairingFailedFork) {
+							try {
+								originalState = this.#storage.statSync(sessionFile);
+							} catch {
+								throw new Error("Cannot verify original journal before failed-fork repair");
+							}
+						}
+						const sourceUnchanged = (sourcePath = sessionFile): boolean => {
+							if (!originalState) return true;
+							try {
+								const current = this.#storage.statSync(sourcePath);
+								return (
+									current.identity === originalState.identity &&
+									current.size === originalState.size &&
+									current.mtimeMs === originalState.mtimeMs &&
+									// The optional POSIX change stamp also catches equal-length
+									// peer rewrites that restore their previous mtime.
+									(sourcePath !== sessionFile ||
+										originalState.ctimeMs === undefined ||
+										current.ctimeMs === originalState.ctimeMs)
+								);
+							} catch {
+								return false;
+							}
+						};
+						const refresh = await this.#refreshForeignLines(repairingFailedFork);
+						if (repairingFailedFork && !sourceUnchanged()) {
+							throw new Error("Original journal changed during failed-fork repair");
+						}
+						if (this.#diskEpoch !== epoch) return false;
+						pendingFrom = this.#firstUpdatedEntry;
+						updatedFrom = Math.min(pendingFrom, stagedFrom);
+						this.#firstUpdatedEntry = Number.POSITIVE_INFINITY;
+						let foreignChangeRejected = false;
 						const titleSlot = this.#titleSlotLine();
 						const coldIdentity = this.#publishedFileState?.identity;
 						const shift = await this.#publishAtomically(
@@ -1872,12 +1879,17 @@ export class SessionManager {
 						}
 					} finally {
 						// Not written, so the next rewrite still owes these entries.
-						if (!published && dirtyBeforePass) this.#atomicRewriteDirty = true;
-						if (!published)
-							this.#firstUpdatedEntry = Math.min(
-								this.#firstUpdatedEntry,
-								stagingSignal?.aborted ? pendingFrom : updatedFrom,
-							);
+						if (this.#diskEpoch === epoch) {
+							if (!published && dirtyBeforePass) this.#atomicRewriteDirty = true;
+							this.#atomicRewritePassDirty = false;
+							if (!published)
+								this.#firstUpdatedEntry = Math.min(
+									this.#firstUpdatedEntry,
+									stagingSignal?.aborted ? pendingFrom : updatedFrom,
+								);
+						} else if (this.#atomicRewriteFenceEpoch === epoch) {
+							this.#atomicRewritePassDirty = false;
+						}
 					}
 				} while (this.#atomicRewriteDirty);
 				this.#fileIsCurrent = true;
@@ -1907,7 +1919,7 @@ export class SessionManager {
 		} catch (error) {
 			try {
 				// Restore edited entries before any queued ensureOnDisk can serialize them.
-				if (!publishedAny) rollback?.();
+				if (!publishedAny && this.#diskEpoch === epoch) rollback?.();
 				if (stagingSignal?.aborted && Object.is(error, stagingSignal.reason) && this.#diskEpoch === epoch) {
 					if (this.#atomicRewriteDirty) {
 						const drain = async () => {
@@ -3792,7 +3804,7 @@ export class SessionManager {
 		const dirty = this.#rewriteRequired && (!this.#deferredLegacyRewrite || !this.#fileIsCurrent);
 		// The active publish already owns entries that arrived under its append fence.
 		// Queue the flush behind it instead of asking for another full publish per child report.
-		const appendFence = this.#hasAppendFence() && this.#atomicRewriteDirty;
+		const appendFence = this.#hasAppendFence() && (this.#atomicRewriteDirty || this.#atomicRewritePassDirty);
 		if (retry || pendingMigration || (dirty && !appendFence)) {
 			await this.#rewriteAtomically();
 			this.#deferredLegacyRewrite = false;
