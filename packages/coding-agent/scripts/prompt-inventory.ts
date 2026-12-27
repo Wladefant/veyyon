@@ -38,6 +38,7 @@ import { typeScriptMemberTopLevels } from "../../../scripts/workspace-layout";
 // The benchmark harness is private and has no exports map, so its descriptor is reached
 // by relative path. The alternative is spelling its directory out here as a literal, and
 // a hand-maintained copy of this list is exactly the defect below: it went stale.
+import { skillLifecyclePrompts } from "../../../tests/evals/engine/skills/prompts/registry";
 import { editBenchmarkPrompts } from "../../../tests/evals/suites/typescript-edit/prompts/benchmark-registry";
 import { codingAgentPrompts } from "../src/prompts/registry";
 
@@ -55,9 +56,14 @@ import { codingAgentPrompts } from "../src/prompts/registry";
  * Each registry states its directory once, as the path its ids are relative to, so this
  * list now grows when a package adopts a registry rather than when somebody remembers.
  */
-const PROMPT_DIRS = [codingAgentPrompts, agentCorePrompts, aiPrompts, hashlinePrompts, editBenchmarkPrompts].map(
-	registry => registry.dir,
-);
+const PROMPT_DIRS = [
+	codingAgentPrompts,
+	agentCorePrompts,
+	aiPrompts,
+	hashlinePrompts,
+	editBenchmarkPrompts,
+	skillLifecyclePrompts,
+].map(registry => registry.dir);
 
 /**
  * Roots scanned for modules that import a template, one per top-level directory the root
@@ -109,8 +115,13 @@ function isTestModule(file: string): boolean {
 	return file.includes("/test/") || file.endsWith(".test.ts");
 }
 
+function toPosixPath(filePath: string): string {
+	return filePath.replace(/\\/g, "/");
+}
+
 function isExcluded(file: string): boolean {
-	return EXCLUDED.some(fragment => file.includes(fragment));
+	const normalized = toPosixPath(file);
+	return EXCLUDED.some(fragment => normalized.includes(fragment));
 }
 
 async function listFiles(root: string, extension: string): Promise<string[]> {
@@ -178,7 +189,7 @@ const PROMPT_DIRS_BY_DEPTH = [...PROMPT_DIRS].sort((a, b) => b.length - a.length
 /** Resolve a registry id to the template file it names, in whichever tree holds it. */
 function templateFileForId(repoRoot: string, id: string): string | undefined {
 	for (const dir of PROMPT_DIRS_BY_DEPTH) {
-		const candidate = path.join(dir, `${id}.md`);
+		const candidate = path.posix.join(dir, `${id}.md`);
 		if (Bun.file(path.join(repoRoot, candidate)).size > 0) return candidate;
 	}
 	return undefined;
@@ -188,7 +199,7 @@ async function collectRenderers(repoRoot: string): Promise<Map<string, Set<strin
 	const byTemplate = new Map<string, Set<string>>();
 	const record = (templateKey: string, source: string): void => {
 		const renderers = byTemplate.get(templateKey) ?? new Set();
-		renderers.add(path.relative(repoRoot, source));
+		renderers.add(toPosixPath(path.relative(repoRoot, source)));
 		byTemplate.set(templateKey, renderers);
 	};
 
@@ -200,7 +211,7 @@ async function collectRenderers(repoRoot: string): Promise<Map<string, Set<strin
 				const file = templateFileForId(repoRoot, match[1] as string);
 				// An id naming no file is reported through danglingReferences below,
 				// keyed by the path it would have had, so the message names a file.
-				record(file ?? path.join(PROMPT_DIRS[0], `${match[1]}.md`), source);
+				record(file ?? path.posix.join(PROMPT_DIRS[0], `${match[1]}.md`), source);
 			}
 
 			// Direct `.md` imports still count. Every package that ships prompts has a
@@ -213,7 +224,7 @@ async function collectRenderers(repoRoot: string): Promise<Map<string, Set<strin
 				// package specifier is another package's concern.
 				if (!specifier.startsWith(".")) continue;
 				const target = path.normalize(path.join(path.dirname(source), specifier));
-				record(path.relative(repoRoot, target), source);
+				record(toPosixPath(path.relative(repoRoot, target)), source);
 			}
 		}
 	}
@@ -227,7 +238,7 @@ export async function buildPromptInventory(repoRoot: string): Promise<PromptInve
 	const templateFiles: string[] = [];
 	for (const dir of PROMPT_DIRS) {
 		for (const file of await listFiles(path.join(repoRoot, dir), ".md")) {
-			templateFiles.push(path.relative(repoRoot, file));
+			templateFiles.push(toPosixPath(path.relative(repoRoot, file)));
 		}
 	}
 	templateFiles.sort();
@@ -269,12 +280,12 @@ export function formatInventory(inventory: PromptInventory): string {
 	const lines: string[] = [];
 	let currentDir = "";
 	for (const entry of inventory.templates) {
-		const dir = path.dirname(entry.file);
+		const dir = path.posix.dirname(entry.file);
 		if (dir !== currentDir) {
 			lines.push("", `## ${dir}`, "");
 			currentDir = dir;
 		}
-		const name = path.basename(entry.file);
+		const name = path.posix.basename(entry.file);
 		const vars = entry.required.length > 0 ? `requires ${entry.required.join(", ")}` : "no required variables";
 		const optional = entry.optional.length > 0 ? `; optional ${entry.optional.join(", ")}` : "";
 		lines.push(`- ${name} (${entry.bytes} bytes) — ${vars}${optional}`);

@@ -93,6 +93,18 @@ describe("the inventory describes what it found", () => {
 		expect(entry?.optional).toEqual([]);
 		expect(entry?.renderers).toContain("packages/coding-agent/src/system-prompt-builder/default-template.ts");
 	});
+
+	it("includes the skill-lifecycle prompt registry and its lifecycle renderer", () => {
+		const entry = inventory.templates.find(
+			template => template.file === "tests/evals/engine/skills/prompts/revision-prompt.md",
+		);
+
+		expect(entry).toBeDefined();
+		expect(entry?.required).toEqual(["content", "feedback", "skillName"]);
+		expect(entry?.optional).toEqual([]);
+		expect(entry?.renderers).toContain("tests/evals/engine/skills/lifecycle.ts");
+		expect(entry?.renderers).toContain("tests/evals/engine/skills/prompts/registry.ts");
+	});
 });
 
 /**
@@ -124,14 +136,18 @@ describe("the registry-lookup pattern", () => {
 	const idsIn = (source: string): string[] =>
 		[...source.matchAll(new RegExp(REGISTRY_LOOKUP))].map(match => match[1] as string);
 
-	it.each(["PROMPTS", "AGENT_PROMPTS", "AI_PROMPTS", "HASHLINE_PROMPTS", "EDIT_BENCHMARK_PROMPTS"])(
-		"matches a lookup against %s and captures the id, not the table name",
-		table => {
-			// The capture is what resolves back to a file, so a group that drifted onto the
-			// table name would make every renderer resolve to nothing.
-			expect(idsIn(lookup(table, "dialect/pi-native"))).toEqual(["dialect/pi-native"]);
-		},
-	);
+	it.each([
+		"PROMPTS",
+		"AGENT_PROMPTS",
+		"AI_PROMPTS",
+		"HASHLINE_PROMPTS",
+		"EDIT_BENCHMARK_PROMPTS",
+		"SKILL_LIFECYCLE_PROMPTS",
+	])("matches a lookup against %s and captures the id, not the table name", table => {
+		// The capture is what resolves back to a file, so a group that drifted onto the
+		// table name would make every renderer resolve to nothing.
+		expect(idsIn(lookup(table, "dialect/pi-native"))).toEqual(["dialect/pi-native"]);
+	});
 
 	it("tolerates whitespace inside the brackets, which the formatter can introduce", () => {
 		expect(idsIn(lookup("PROMPTS", "titles/system", "\n\t"))).toEqual(["titles/system"]);

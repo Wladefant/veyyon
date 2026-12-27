@@ -33,6 +33,7 @@
 
 ### Fixed
 
+- Include `skillLifecyclePrompts` in `scripts/prompt-inventory.ts` and normalize inventory paths to POSIX separators so `tests/evals/engine/skills/prompts/revision-prompt.md` resolves without dangling references ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Attribute outer quota refusals in `RetryRouting.parkUsageLimit` strictly to a valid positive integer `usage.credentialId` by passing an explicit nonmatching `NaN` target when request identity is absent or invalid, preventing fallback to sticky session routing ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Drain managed daemon shutdown, log flushing, metadata persistence queues, and completion writes before replying to broker `shutdown` RPCs ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Defer `@agentclientprotocol/sdk` and its generated Zod schema loader behind a `lazy()` `require` boundary in `cli/antigravity-cli` so CLI and RPC launches do not evaluate `@agentclientprotocol/sdk` or `zod` until an Antigravity turn starts ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
