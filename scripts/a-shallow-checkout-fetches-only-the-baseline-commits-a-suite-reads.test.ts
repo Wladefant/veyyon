@@ -163,4 +163,89 @@ describe("a shallow checkout fetches only the baseline commits a suite reads", (
 		expect(git(partial, "show", `${v1}:baseline.txt`)).toBe("baseline-v1");
 		expect(git(partial, "show", `${v1}:other.txt`)).toBe("other-v1");
 	});
+
+	it("hydrates missing blobs from a bitmap-indexed bare origin even when another branch tip holds the same blob", () => {
+		const bareOrigin = path.join(root, "bitmap-origin.git");
+		const seedWork = path.join(root, "bitmap-seed");
+		git(root, "init", "--bare", "-q", bareOrigin);
+		git(bareOrigin, "config", "uploadpack.allowFilter", "true");
+		git(bareOrigin, "config", "uploadpack.allowAnySHA1InWant", "true");
+
+		const bareUrl = `file://${bareOrigin.replaceAll("\\", "/")}`;
+		git(root, "clone", "-q", bareUrl, seedWork);
+
+		fs.mkdirSync(path.join(seedWork, "dir"), { recursive: true });
+		fs.writeFileSync(path.join(seedWork, "dir", "shared.txt"), "shared-v1");
+		fs.writeFileSync(path.join(seedWork, "dir", "unchanged.txt"), "unchanged-v1");
+		fs.writeFileSync(path.join(seedWork, "unrelated.txt"), "unrelated-v1");
+		git(seedWork, "add", ".");
+		git(seedWork, "commit", "-q", "-m", "v1");
+
+		// v2 modifies only unrelated.txt so dir/shared.txt and dir/unchanged.txt are TREESAME vs v1.
+		fs.writeFileSync(path.join(seedWork, "unrelated.txt"), "unrelated-v2");
+		git(seedWork, "add", "unrelated.txt");
+		git(seedWork, "commit", "-q", "-m", "v2");
+		const v2 = git(seedWork, "rev-parse", "HEAD");
+
+		// Keep another branch tip referencing the same blobs while the default branch advances.
+		git(seedWork, "branch", "other-tip", v2);
+		fs.writeFileSync(path.join(seedWork, "dir", "shared.txt"), "shared-v3");
+		fs.rmSync(path.join(seedWork, "dir", "unchanged.txt"));
+		git(seedWork, "add", "-A");
+		git(seedWork, "commit", "-q", "-m", "v3");
+		git(seedWork, "push", "-q", "origin", "--all");
+
+		// Build reachability bitmaps so default fetch negotiation omits blobs reachable from origin/other-tip.
+		git(bareOrigin, "repack", "-ad", "--write-bitmap-index", "-q");
+		const packFiles = fs.readdirSync(path.join(bareOrigin, "objects", "pack"));
+		expect(packFiles.some(file => file.endsWith(".bitmap"))).toBe(true);
+
+		const partial = path.join(root, "bitmap-partial");
+		git(root, "clone", "-q", "--filter=blob:none", bareUrl, partial);
+
+		const sharedOid = git(partial, "rev-parse", `${v2}:dir/shared.txt`);
+		const unchangedOid = git(partial, "rev-parse", `${v2}:dir/unchanged.txt`);
+		const expectedMissing = [sharedOid, unchangedOid].sort();
+
+		// Path-narrowed missing check works on TREESAME/deleted paths and never triggers promisor fetches.
+		const missingLive = listMissingBaselineBlobs(partial, v2, ["dir/shared.txt", "dir/unchanged.txt"]).sort();
+		expect(missingLive).toEqual(expectedMissing);
+
+		const deadUrl = `file://${path.join(root, "bitmap-offline-origin").replaceAll("\\", "/")}`;
+		git(partial, "remote", "set-url", "origin", deadUrl);
+		const missingOffline = listMissingBaselineBlobs(partial, v2, ["dir/shared.txt", "dir/unchanged.txt"]).sort();
+		expect(missingOffline).toEqual(expectedMissing);
+		const offlineBefore = spawnSync("git", ["show", `${v2}:dir/shared.txt`], {
+			cwd: partial,
+			encoding: "utf-8",
+		});
+		expect(offlineBefore.status).not.toBe(0);
+
+		// Restore origin: verify default negotiation fails against bitmaps, then fetchBaselineCommits succeeds with noop.
+		git(partial, "remote", "set-url", "origin", bareUrl);
+		const withoutNoop = spawnSync(
+			"git",
+			[
+				"-c",
+				"protocol.version=2",
+				"fetch",
+				"--no-tags",
+				"--no-write-fetch-head",
+				"--no-auto-gc",
+				"origin",
+				sharedOid,
+			],
+			{ cwd: partial, encoding: "utf-8" },
+		);
+		expect(withoutNoop.status).not.toBe(0);
+
+		expect(fetchBaselineCommits(partial, [v2])).toEqual([v2]);
+		expect(listMissingBaselineBlobs(partial, v2, ["dir/shared.txt", "dir/unchanged.txt"])).toEqual([]);
+		expect(fetchBaselineCommits(partial, [v2])).toEqual([]);
+
+		// Break origin again and confirm both hydrated blobs are readable offline.
+		git(partial, "remote", "set-url", "origin", deadUrl);
+		expect(git(partial, "show", `${v2}:dir/shared.txt`)).toBe("shared-v1");
+		expect(git(partial, "show", `${v2}:dir/unchanged.txt`)).toBe("unchanged-v1");
+	});
 });

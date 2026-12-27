@@ -4,6 +4,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { parse as parseYaml } from "yaml";
 
 interface CompositeActionStep {
 	id?: string;
@@ -1607,9 +1608,7 @@ describe("bun-install OPT79 cache strategy and workflow contracts", () => {
 	});
 
 	posixIt("hydrates baseline git blobs only on partial promisor checkouts before codegen", () => {
-		const action = Bun.YAML.parse(
-			fs.readFileSync(".github/actions/bun-install/action.yml", "utf8"),
-		) as CompositeAction;
+		const action = parseYaml(fs.readFileSync(".github/actions/bun-install/action.yml", "utf8")) as CompositeAction;
 		const depsIndex = action.runs.steps.findIndex(step => step.id === "deps");
 		const hydrateIndex = action.runs.steps.findIndex(
 			step => step.name === "Hydrate baseline git blobs for partial clones",
