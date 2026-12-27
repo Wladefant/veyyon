@@ -63,7 +63,7 @@ Package scripts in `package.json`:
 
 ## Member Kinds
 
-The member kinds declared in `engine/member-discovery.ts` are:
+The member kinds declared in `engine/members/discovery.ts` (`MEMBER_KINDS`) are:
 
 | Kind | Directory | Noun | Shape |
 |---|---|---|---|
@@ -75,11 +75,11 @@ The member kinds declared in `engine/member-discovery.ts` are:
 | `tool` | `tools` | `tool` | `program` |
 
 Naming rules:
-- Single-file members live at `<dir>/<id>.ts`. Multi-file members live at `<dir>/<id>/main.ts`.
-- A leading underscore (`_`) marks a shared helper file or directory that is excluded from discovery.
+- Single-file members live at `<dir>/<id>.ts` (excluding `.d.ts` files). Multi-file members live at `<dir>/<id>/main.ts`.
+- A leading underscore (`_`) or dot (`.`) marks a helper file or directory that is excluded from discovery.
 - Descriptor members default-export their descriptor object. The descriptor `id` property must match the file or directory name.
 - Program members execute for side effects and output reports; they have no default export.
-- Autoscan discovers all members at import time. Adding a member requires no registration function call, registry edit, or barrel re-export.
+- Descriptor members are loaded at import time in `engine/members/loaded.ts`, and program members are discovered on demand via `findMembers`. Adding a member requires no registration function call, registry edit, or barrel re-export.
 
 ## Adding a Member
 
@@ -133,29 +133,45 @@ The arm digest covers all associated files (`.yml`, `.sections.yml`, `.statement
 Finished runs write structured output under `<runs-dir>/<run-id>/`:
 
 ```
-runs/<timestamp>/
-├── report.md          # Markdown report with statistics and comparison tables
-├── results.json       # Array of TrialResultRecord objects
-├── trials.jsonl       # Append-only journal of settled trials
-├── assets/            # Staged binaries, auth databases, and arm configurations
-├── configs/           # Per-trial container job configurations (<variant>__<task>__r<n>.yaml)
-└── jobs/              # Per-trial execution artifacts (<variant>__<task>__r<n>/)
+runs/<run-id>/
+├── run.json                                  # EvalRunRecord written when the run finishes
+├── trials.jsonl                              # Append-only journal of settled trials
+├── skill-experiment.json                     # Skill experiment summary (skill experiment runs only)
+├── report.md                                 # Suite Markdown report (DeepSWE and kit suites)
+├── summary.json                              # Kit suite JSON summary (browser, miniwob)
+├── results.json                              # DeepSWE reaggregated run provenance and trial results
+├── <variant>/<task>/repeat-<n>/              # Per-trial outputs (in-process and local-cli backends)
+├── assets/                                   # Pier staged binary, auth DB, and arm/program assets
+├── configs/                                  # Pier job configs (<run>__<variant>__<task>__r<n>.yaml)
+├── jobs/<run>__<variant>__<task>__r<n>/      # Pier per-trial execution artifacts
+├── _assets/                                  # Harbor staged container programs
+└── <run>__<variant>__<task>__r<n>_<ms>/      # Harbor per-trial job directories
 ```
 
-Top-level files:
-- `report.md`: Markdown summary report containing per-arm totals, pass rates with Wilson 95% confidence intervals, cost tables, per-task breakdowns, and paired sign test comparisons.
-- `results.json`: JSON array of `TrialResultRecord` objects.
+Top-level files and directories:
+- `run.json`: Serialized `EvalRunRecord` written by `engine/run/output.ts` when a run finishes.
 - `trials.jsonl`: Append-only execution journal recording `RUN_JOURNAL_KIND`, `RUN_JOURNAL_VERSION`, the plan digest, and settled trial records.
-- `assets/`: Staged binaries (`vey`, `bun`), SQLite credential stores (`auth-agent.db`), resolved arm configuration files, attachment manifests, and staged container programs (`programs/<harness>/<arm>/`).
-- `configs/`: Per-trial container job configuration files named `<variant>__<task>__r<repeat>.yaml`.
-- `jobs/`: Per-trial execution directories named `<variant>__<task>__r<repeat>/` containing `config.json`, `result.json`, `job.log`, `lock.json`, and `<task>__<id>/` subdirectories with `trial.log`, `agent/` outputs, `verifier/` scores (`reward.json`, `ctrf.json`, `test-stdout.txt`), `artifacts/` (`model.patch`), and `egress-proxy/` logs.
+- `skill-experiment.json`: Paired skill-arm summary (`SKILL_EXPERIMENT_REPORT_FILE` in `engine/skills/report.ts`) written by `engine/run/output.ts` for skill experiment runs.
+- `report.md`: Suite Markdown summary report (when the suite implements `writeRunReport`):
+  - DeepSWE (`suites/deep-swe/aggregate/report-render.ts`) renders per-arm totals, pass rates with Wilson 95% confidence intervals, reference cost tables, prompt cache invalidations, per-task breakdowns, and paired sign test comparisons.
+  - Kit suites (`browser`, `miniwob`, via `engine/kit/suite.ts` and `engine/kit/report.ts`) render per-arm pass rates with Wilson 95% confidence intervals, mean partial credit, errors, timeouts, token/turn/wall-second totals, capability and difficulty breakdowns, passes-within turn/token/second budget curves, and paired sign test comparisons against the first arm.
+- `summary.json`: Structured `KitRunSummary` JSON written beside `report.md` by kit suites (`engine/kit/report.ts`).
+- `results.json`: DeepSWE reaggregated summary JSON containing run provenance (`model`, `binarySha`, `arms`, `tasks`, `repeats`, etc.) and its `results` array.
+- `<variant>/<task>/repeat-<n>/`: Nested per-trial directories (`trialDirFor` in `engine/run/layout.ts`) written by the `in-process` (`typescript-edit`) and `local-cli` (`browser`, `miniwob`) backends.
+- Pier backend (`backends/pier/main.ts`, `backends/pier/asset-staging.ts`):
+  - `assets/`: Staged binary (`vey`), SQLite credential store (`auth-agent.db`), resolved arm configuration files (`arms/<variant>.yml`), attachment manifests (`attachments.json`), and staged container programs (`programs/<harness>/<variant>/`).
+  - `configs/`: Per-trial container job configuration files named `<run>__<variant>__<task>__r<repeat>.yaml` (via `trialJobName` in `engine/run/layout.ts`).
+  - `jobs/`: Per-trial execution directories named `<run>__<variant>__<task>__r<repeat>/` containing `config.json`, `result.json`, `job.log`, `lock.json`, and `<task>__<id>/` subdirectories with `trial.log`, `agent/` outputs, `verifier/` scores (`reward.json`, `ctrf.json`, `test-stdout.txt`), `artifacts/` (`model.patch`), and `egress-proxy/` logs.
+- Harbor backend (`backends/harbor/main.ts`, `backends/harbor/launch-args.ts`):
+  - `_assets/`: Staged container programs (`programs/<harness>/<variant>/`) under an underscore-prefixed directory so Harbor job scans skip it.
+  - `<run>__<variant>__<task>__r<repeat>_<ms>/`: Per-trial job directories written directly under `<runs-dir>/<run-id>/` via `harbor run -o <runDir> --job-name <jobName>` (timestamp-suffixed `trialJobName`).
 
-Run record data model (`engine/run-record.ts`):
-- `EvalRunRecord`: Represents a completed or settled suite run. Contains `id`, `suite` (`name`, `version`, `provenanceSha`), `variants`, `tasks`, `repeats`, `results`, `createdAt`, optional `completedAt`, `provenance`, and `metadata`.
-- `TrialResultRecord`: Represents one settled trial execution. Contains `cell` (`task`, `variant`, `repeat`), `score` (`reward`, optional `partial`, optional `error`, `extra`), optional `artifacts` (`trialDir`, `logPaths`, `filePaths`, `rawOutput`, `usage`, `extra`), `startedAt`, `finishedAt`, and `durationMs`.
-- `TrialUsage`: Token and monetary usage metrics. Contains `inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `totalCostUsd`, and `durationMs`. Unmeasured fields are `null`, never `0`.
-- `CellSummary`: Summarizes grouped trial outcomes for a variant. Contains `variant`, `totalTrials`, `settledTrials`, `passedTrials`, `failedTrials`, `erroredTrials`, `passRate`, `meanReward`, `meanDurationMs`, `meanInputTokens`, `meanOutputTokens`, `totalCostUsd`.
-- `RunVerdict`: Assessment of run completion status, returning exit code 0 or 1 based on settled trials, measured grades, and infrastructure errors.
+Run record data model (`engine/run/record.ts`, with trial contracts in `engine/contracts.ts`):
+- `EvalRunRecord`: Represents a completed or settled suite run. Contains `id`, `suite` (`name`, `version`, optional `provenanceSha`), `variants`, `tasks`, `repeats`, `results`, `createdAt`, and optional `provenance`, `completedAt`, and `metadata`.
+- `TrialResultRecord`: Represents one settled trial execution. Contains `cell` (`variant`, `suite`, `task`, `repeat`), `score` (`reward`, `partial`, `error`, `usage`, `extra`), optional `artifacts` (`logPaths`, `trialDir`, `rawOutput`, `filePaths`, `usage`, `extra`), and optional `startedAt`, `finishedAt`, and `durationMs`.
+- `TrialUsage`: Token, cost, and latency metrics (`engine/contracts.ts`). Contains optional nullable `inputTokens`, `outputTokens`, `cacheTokens`, `cacheReadTokens`, `cacheWriteTokens`, `costUsd`, `durationSec`, and optional `extra`. Unmeasured fields are `null` or absent, never `0`.
+- `CellSummary`: Summarizes grouped trial outcomes for a variant. Contains `variant`, `total`, `passes`, `errors`, `unscored`, `timedOut`, `scored`, `denominator`, `passRate`, `meanReward`, `meanPartial`, `totalCostUsd`, `totalInputTokens`, and `totalOutputTokens`.
+- `RunVerdict`: Assessment of run completion status returned by `judgeRunOutcome`, containing `exitCode` (`0` or `1`), `settled`, `measured`, `errors`, and `failure` (`"infrastructure-errors" | "no-trial-settled" | "nothing-measured" | null`).
 
 ## Datasets and Agents
 
