@@ -508,6 +508,151 @@ describe("compaction quota refusals belong to the failed request", () => {
 			storage.close();
 		}
 	}, 30_000);
+
+	it("parks the selected credential on a pre-stream compaction rejection even when sticky routing moved mid-flight", async () => {
+		let moveSticky!: () => void;
+		let attempts = 0;
+		const { storage, failedId, healthyId, summarizer } = await setupCompaction({
+			loadBalancing: false,
+			sideComplete: async () => {
+				attempts += 1;
+				moveSticky();
+				throw new Error("Individual quota reached. QUOTA_EXHAUSTED. retry-after-ms=80000000");
+			},
+		});
+		try {
+			expect(await storage.getApiKey(PROVIDER, SESSION)).toBe("failed-api-key");
+			expect(storage.sessionCredentialRouting(PROVIDER, SESSION)?.activeCredentialId).toBe(failedId);
+			moveSticky = () => {
+				expect(storage.selectProviderCredential(PROVIDER, healthyId, { sessionId: SESSION })).toBe(true);
+				expect(storage.sessionCredentialRouting(PROVIDER, SESSION)?.activeCredentialId).toBe(healthyId);
+			};
+
+			await expect(
+				summarizer.summarizeForAutoCompaction(
+					createCompactionPreparation(model),
+					{ hookPrompt: undefined, hookContext: undefined },
+					CODEX_COMPACTION_CONTEXT,
+					[model],
+					new AbortController().signal,
+				),
+			).rejects.toThrow(/QUOTA_EXHAUSTED/);
+
+			expect(attempts).toBe(1);
+			const blocks = storage.listCredentialBlocks([failedId, healthyId]);
+			expect(blocks).toHaveLength(1);
+			expect(blocks[0]).toMatchObject({
+				credentialId: failedId,
+				providerKey: `${PROVIDER}:api_key`,
+				blockScope: "counter:google",
+			});
+			expect(blocks[0]!.blockedUntilMs).toBeGreaterThan(Date.now() + 70_000_000);
+		} finally {
+			storage.close();
+		}
+	}, 30_000);
+
+	it("parks the selected credential and retries on a sibling after a pre-stream compaction rejection", async () => {
+		const sentKeys: unknown[] = [];
+		const { storage, failedId, healthyId, summarizer } = await setupCompaction({
+			loadBalancing: true,
+			resolver: ctx => {
+				if (ctx.error !== undefined) return undefined;
+				const first = sentKeys.length === 0;
+				ctx.onCredentialSelected?.(String(first ? failedId : healthyId));
+				return first ? "failed-api-key" : "healthy-api-key";
+			},
+			sideComplete: async (_model, _ctx, options) => {
+				sentKeys.push(options.apiKey);
+				if (options.apiKey === "failed-api-key") {
+					throw new Error("Individual quota reached. QUOTA_EXHAUSTED. retry-after-ms=80000000");
+				}
+				if (options.apiKey !== "healthy-api-key") throw new Error("Unexpected sibling key");
+				return {
+					role: "assistant",
+					content: [{ type: "text", text: "Compacted summary." }],
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					usage: emptyUsage(),
+					stopReason: "stop",
+					timestamp: 2,
+				};
+			},
+		});
+		try {
+			expect(storage.selectProviderCredential(PROVIDER, healthyId, { sessionId: SESSION })).toBe(true);
+			expect(storage.sessionCredentialRouting(PROVIDER, SESSION)?.activeCredentialId).toBe(healthyId);
+
+			const result = await summarizer.summarizeForAutoCompaction(
+				createCompactionPreparation(model),
+				{ hookPrompt: undefined, hookContext: undefined },
+				CODEX_COMPACTION_CONTEXT,
+				[model],
+				new AbortController().signal,
+			);
+
+			expect(result.summary).toContain("Compacted summary.");
+			expect(sentKeys).toEqual(["failed-api-key", "healthy-api-key"]);
+			const blocks = storage.listCredentialBlocks([failedId, healthyId]);
+			expect(blocks).toHaveLength(1);
+			expect(blocks[0]).toMatchObject({
+				credentialId: failedId,
+				providerKey: `${PROVIDER}:api_key`,
+				blockScope: "counter:google",
+			});
+			expect(blocks[0]!.blockedUntilMs).toBeGreaterThan(Date.now() + 70_000_000);
+		} finally {
+			storage.close();
+		}
+	}, 30_000);
+
+	it("does not park attempt 1's credential or sticky routing when a 401 refresh fails and step (c) rotates to an unattributed key that rejects pre-stream", async () => {
+		let attempts = 0;
+		let attempt1Id = 0;
+		const { storage, failedId, healthyId, summarizer } = await setupCompaction({
+			loadBalancing: true,
+			resolver: ctx => {
+				if (ctx.error === undefined) {
+					ctx.onCredentialSelected?.(String(attempt1Id));
+					return "failed-api-key";
+				}
+				if (!ctx.lastChance) {
+					ctx.onCredentialSelected?.(String(attempt1Id));
+					throw new Error("refresh broker unavailable");
+				}
+				// Step (c) falls back to an unstored bearer without invoking onCredentialSelected.
+				return "env-fallback-key";
+			},
+			sideComplete: async (_model, _ctx, options) => {
+				attempts += 1;
+				if (options.apiKey === "failed-api-key") {
+					throw Object.assign(new Error("401 authentication_error"), { status: 401 });
+				}
+				throw new Error("Individual quota reached. QUOTA_EXHAUSTED. retry-after-ms=80000000");
+			},
+		});
+		attempt1Id = failedId;
+		try {
+			expect(storage.selectProviderCredential(PROVIDER, healthyId, { sessionId: SESSION })).toBe(true);
+			expect(storage.sessionCredentialRouting(PROVIDER, SESSION)?.activeCredentialId).toBe(healthyId);
+
+			await expect(
+				summarizer.summarizeForAutoCompaction(
+					createCompactionPreparation(model),
+					{ hookPrompt: undefined, hookContext: undefined },
+					CODEX_COMPACTION_CONTEXT,
+					[model],
+					new AbortController().signal,
+				),
+			).rejects.toThrow(/QUOTA_EXHAUSTED/);
+
+			expect(attempts).toBe(2);
+			expect(storage.listCredentialBlocks([failedId, healthyId])).toEqual([]);
+		} finally {
+			storage.close();
+		}
+	}, 30_000);
 });
 
 describe("advisor quota refusals belong to the failed request", () => {

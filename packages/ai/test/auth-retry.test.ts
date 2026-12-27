@@ -1,6 +1,18 @@
 import { describe, expect, it } from "bun:test";
 import type { ApiKeyResolveContext, OAuthAccess, OAuthAccessSource } from "@veyyon/ai";
-import { isApiKeyResolver, isAuthRetryableError, resolveApiKeyOnce, withAuth, withOAuthAccess } from "@veyyon/ai";
+import {
+	attachFailedRequestCredentialId,
+	createAuthRetryKeyState,
+	getFailedRequestCredentialId,
+	isApiKeyResolver,
+	isAuthRetryableError,
+	resolveApiKeyOnce,
+	resolveNextAuthRetryKey,
+	resolveRetryKey,
+	seedApiKeyResolver,
+	withAuth,
+	withOAuthAccess,
+} from "@veyyon/ai";
 import { ProviderHttpError } from "@veyyon/ai/error";
 
 function authError(status = 401): Error & { status: number } {
@@ -18,6 +30,22 @@ function opaque429Error(): Error & { status: number } {
 }
 
 describe("isApiKeyResolver / resolveApiKeyOnce", () => {
+	it("keeps the initial key without publishing a selection when the resolver aborts", async () => {
+		const controller = new AbortController();
+		const selected: string[] = [];
+		const key = await resolveApiKeyOnce(
+			async ctx => {
+				ctx.onCredentialSelected?.("11");
+				controller.abort();
+				return "initial";
+			},
+			controller.signal,
+			id => selected.push(id),
+		);
+		expect(key).toBe("initial");
+		expect(selected).toEqual([]);
+	});
+
 	it("narrows resolver vs static key and resolves the initial value", async () => {
 		expect(isApiKeyResolver("static")).toBe(false);
 		expect(isApiKeyResolver(undefined)).toBe(false);
@@ -428,6 +456,217 @@ describe("withAuth", () => {
 		expect(result).toBe("ok");
 		expect(keys).toEqual(["k0", "k1"]);
 	});
+
+	it("clears selectedCredentialId when a retry resolves without firing onCredentialSelected", async () => {
+		const seenAttempts: Array<{ key: string; credentialId: string | undefined }> = [];
+		const attempt1Error = usageLimitError();
+		const attempt2Error = usageLimitError();
+		let resolveCount = 0;
+		let caught: unknown;
+
+		try {
+			await withAuth(
+				ctx => {
+					resolveCount += 1;
+					if (resolveCount === 1) {
+						ctx.onCredentialSelected?.("11");
+						return "k0";
+					}
+					if (resolveCount === 2) {
+						// Fallback to an unstored/env bearer that never fires onCredentialSelected.
+						return "env-fallback-key";
+					}
+					return undefined;
+				},
+				async (key, credentialId) => {
+					seenAttempts.push({ key, credentialId });
+					throw key === "k0" ? attempt1Error : attempt2Error;
+				},
+			);
+		} catch (error) {
+			caught = error;
+		}
+
+		expect(seenAttempts).toEqual([
+			{ key: "k0", credentialId: "11" },
+			{ key: "env-fallback-key", credentialId: undefined },
+		]);
+		expect(caught).toBe(attempt2Error);
+		expect(getFailedRequestCredentialId(attempt1Error)).toBe("11");
+		expect(getFailedRequestCredentialId(attempt2Error)).toBeUndefined();
+	});
+
+	for (const refreshOutcome of ["throws", "duplicate", "empty"] as const) {
+		it(`does not leak step (b) refresh credentialId into step (c) unattributed rotation when refresh ${refreshOutcome}`, async () => {
+			const seenAttempts: Array<{ key: string; credentialId: string | undefined }> = [];
+			const attempt1Error = authError();
+			const attempt2Error = usageLimitError();
+			let caught: unknown;
+
+			try {
+				await withAuth(
+					ctx => {
+						if (ctx.error === undefined) {
+							ctx.onCredentialSelected?.("11");
+							return "k0";
+						}
+						if (!ctx.lastChance) {
+							ctx.onCredentialSelected?.("11");
+							if (refreshOutcome === "throws") throw new Error("refresh broker unavailable");
+							if (refreshOutcome === "duplicate") return "k0";
+							return "";
+						}
+						// Step (c) rotates to an unattributed bearer without invoking onCredentialSelected.
+						return "env-fallback-key";
+					},
+					async (key, credentialId) => {
+						seenAttempts.push({ key, credentialId });
+						throw key === "k0" ? attempt1Error : attempt2Error;
+					},
+				);
+			} catch (error) {
+				caught = error;
+			}
+
+			expect(seenAttempts).toEqual([
+				{ key: "k0", credentialId: "11" },
+				{ key: "env-fallback-key", credentialId: undefined },
+			]);
+			expect(caught).toBe(attempt2Error);
+			expect(getFailedRequestCredentialId(attempt1Error)).toBe("11");
+			expect(getFailedRequestCredentialId(attempt2Error)).toBeUndefined();
+		});
+	}
+
+	it("preserves attempt 1 failure attribution when retry resolution throws before or after selecting a credential", async () => {
+		for (const selectBeforeThrow of [false, true]) {
+			const seenAttempts: Array<{ key: string; credentialId: string | undefined }> = [];
+			const attempt1Error = usageLimitError();
+			let caught: unknown;
+
+			try {
+				await withAuth(
+					ctx => {
+						if (ctx.error === undefined) {
+							ctx.onCredentialSelected?.("11");
+							return "k0";
+						}
+						if (selectBeforeThrow) ctx.onCredentialSelected?.("22");
+						throw new Error("credential broker unavailable");
+					},
+					async (key, credentialId) => {
+						seenAttempts.push({ key, credentialId });
+						throw attempt1Error;
+					},
+				);
+			} catch (error) {
+				caught = error;
+			}
+
+			expect(seenAttempts).toEqual([{ key: "k0", credentialId: "11" }]);
+			expect(caught).toBe(attempt1Error);
+			expect(getFailedRequestCredentialId(caught)).toBe("11");
+		}
+	});
+
+	it("suppresses onCredentialSelected when resolveApiKeyOnce, seedApiKeyResolver, resolveRetryKey, or resolveNextAuthRetryKey does not accept a key", async () => {
+		const initialSelected: string[] = [];
+		expect(
+			await resolveApiKeyOnce(
+				ctx => {
+					ctx.onCredentialSelected?.("11");
+					return "";
+				},
+				undefined,
+				id => initialSelected.push(id),
+			),
+		).toBeUndefined();
+		expect(initialSelected).toEqual([]);
+
+		const emptySeedSelected: string[] = [];
+		const seededEmpty = seedApiKeyResolver("", () => "fallback-key", "11");
+		expect(await resolveApiKeyOnce(seededEmpty, undefined, id => emptySeedSelected.push(id))).toBe("fallback-key");
+		expect(emptySeedSelected).toEqual([]);
+
+		const retrySelected: string[] = [];
+		expect(
+			await resolveRetryKey(
+				ctx => {
+					ctx.onCredentialSelected?.("11");
+					throw new Error("broker down");
+				},
+				true,
+				usageLimitError(),
+				undefined,
+				"k0",
+				id => retrySelected.push(id),
+			),
+		).toBeUndefined();
+		expect(
+			await resolveRetryKey(
+				ctx => {
+					ctx.onCredentialSelected?.("11");
+					return "";
+				},
+				true,
+				usageLimitError(),
+				undefined,
+				"k0",
+				id => retrySelected.push(id),
+			),
+		).toBeUndefined();
+		const abortController = new AbortController();
+		expect(
+			await resolveRetryKey(
+				ctx => {
+					ctx.onCredentialSelected?.("11");
+					abortController.abort(new Error("cancelled"));
+					return "k1";
+				},
+				true,
+				usageLimitError(),
+				abortController.signal,
+				"k0",
+				id => retrySelected.push(id),
+			),
+		).toBeUndefined();
+		expect(retrySelected).toEqual([]);
+
+		const nextSelected: string[] = [];
+		const duplicateState = createAuthRetryKeyState("k0");
+		expect(
+			await resolveNextAuthRetryKey(
+				duplicateState,
+				ctx => {
+					ctx.onCredentialSelected?.("99");
+					return "k0";
+				},
+				usageLimitError(),
+				undefined,
+				id => nextSelected.push(id),
+			),
+		).toBeUndefined();
+		expect(nextSelected).toEqual([]);
+
+		const fallthroughSelected: string[] = [];
+		const fallthroughState = createAuthRetryKeyState("k0");
+		expect(
+			await resolveNextAuthRetryKey(
+				fallthroughState,
+				ctx => {
+					if (!ctx.lastChance) {
+						ctx.onCredentialSelected?.("11");
+						return "k0";
+					}
+					return "env-fallback-key";
+				},
+				authError(),
+				undefined,
+				id => fallthroughSelected.push(id),
+			),
+		).toBe("env-fallback-key");
+		expect(fallthroughSelected).toEqual([]);
+	});
 });
 
 describe("withOAuthAccess", () => {
@@ -730,5 +969,96 @@ describe("withOAuthAccess", () => {
 				missingAccessMessage: "no codex account",
 			}),
 		).rejects.toThrow("no codex account");
+	});
+
+	it("drops wrapper attribution when an unattributed OAuth retry throws the same error", async () => {
+		const failure = usageLimitError();
+		let rotations = 0;
+		const storage: OAuthAccessSource = {
+			async getOAuthAccess() {
+				return rotations === 0 ? access("t1", { credentialId: 17 }) : access("t2");
+			},
+			async rotateSessionCredential() {
+				return ++rotations === 1;
+			},
+		};
+		const attempts: string[] = [];
+		await expect(
+			withOAuthAccess(storage, "prov", async value => {
+				attempts.push(value.accessToken);
+				throw failure;
+			}),
+		).rejects.toBe(failure);
+		expect(attempts).toEqual(["t1", "t2"]);
+		expect(getFailedRequestCredentialId(failure)).toBeUndefined();
+	});
+
+	it("prefers response attribution over the OAuth wrapper identity", async () => {
+		const failure = new Error("request rejected");
+		const storage: OAuthAccessSource = {
+			async getOAuthAccess() {
+				return access("t1", { credentialId: 17 });
+			},
+			async rotateSessionCredential() {
+				return false;
+			},
+		};
+		await expect(
+			withOAuthAccess(storage, "prov", async () => {
+				attachFailedRequestCredentialId(failure, "23");
+				throw failure;
+			}),
+		).rejects.toBe(failure);
+		expect(getFailedRequestCredentialId(failure)).toBe("23");
+	});
+
+	it("records each failed attempt's OAuth credentialId without leaking attempt 1's id onto an unattributed retry", async () => {
+		const attempt1Error = usageLimitError();
+		const attempt2Error = usageLimitError();
+		let rotations = 0;
+		let caught: unknown;
+		const storage: OAuthAccessSource = {
+			async getOAuthAccess() {
+				return rotations === 0 ? access("t1", { credentialId: 17 }) : access("t2");
+			},
+			async rotateSessionCredential() {
+				rotations += 1;
+				return rotations === 1;
+			},
+		};
+
+		try {
+			await withOAuthAccess(storage, "prov", async value => {
+				throw value.accessToken === "t1" ? attempt1Error : attempt2Error;
+			});
+		} catch (error) {
+			caught = error;
+		}
+
+		expect(caught).toBe(attempt2Error);
+		expect(getFailedRequestCredentialId(attempt1Error)).toBe("17");
+		expect(getFailedRequestCredentialId(attempt2Error)).toBeUndefined();
+
+		const rotatedError = usageLimitError();
+		let secondRotations = 0;
+		let secondCaught: unknown;
+		const attributedStorage: OAuthAccessSource = {
+			async getOAuthAccess() {
+				return secondRotations === 0 ? access("t1", { credentialId: 17 }) : access("t2", { credentialId: 18 });
+			},
+			async rotateSessionCredential() {
+				secondRotations += 1;
+				return secondRotations === 1;
+			},
+		};
+		try {
+			await withOAuthAccess(attributedStorage, "prov", async value => {
+				throw value.accessToken === "t1" ? usageLimitError() : rotatedError;
+			});
+		} catch (error) {
+			secondCaught = error;
+		}
+		expect(secondCaught).toBe(rotatedError);
+		expect(getFailedRequestCredentialId(secondCaught)).toBe("18");
 	});
 });

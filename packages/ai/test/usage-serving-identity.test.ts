@@ -380,4 +380,54 @@ describe("usage serving identity", () => {
 		expect(getFailedRequestCredentialId(firstError)).toBe("101");
 		expect(getFailedRequestCredentialId(secondError)).toBe("202");
 	});
+
+	it("omits usage.credentialId on streamSimple when a 401 refresh fails and rotation falls back to an unattributed key", async () => {
+		const keysSeen: unknown[] = [];
+		registerCustomApi(
+			API,
+			(_model: Model<Api>, _ctx: Context, options?: SimpleStreamOptions) => {
+				keysSeen.push(options?.apiKey);
+				const events = new AssistantMessageEventStream();
+				queueMicrotask(() => {
+					if (options?.apiKey === "k0") {
+						const failure: AssistantMessage = {
+							...message(),
+							stopReason: "error",
+							errorStatus: 401,
+							errorMessage: "401 authentication_error",
+						};
+						events.push({ type: "start", partial: failure });
+						events.push({ type: "error", reason: "error", error: failure });
+						return;
+					}
+					const terminal = message();
+					events.push({ type: "start", partial: terminal });
+					events.push({ type: "done", reason: "stop", message: terminal });
+				});
+				return events;
+			},
+			SOURCE_ID,
+		);
+
+		const stream = streamSimple(model(), context(), {
+			apiKey: async ctx => {
+				if (ctx.error === undefined) {
+					ctx.onCredentialSelected?.("11");
+					return "k0";
+				}
+				if (!ctx.lastChance) {
+					ctx.onCredentialSelected?.("11");
+					return "k0";
+				}
+				// Step (c) falls back to an unstored/env bearer without calling onCredentialSelected.
+				return "env-fallback-key";
+			},
+		});
+		for await (const _event of stream) {
+			// Drain the stream before inspecting terminal usage attribution.
+		}
+		const result = await stream.result();
+		expect(keysSeen).toEqual(["k0", "env-fallback-key"]);
+		expect(result.usage.credentialId).toBeUndefined();
+	});
 });
