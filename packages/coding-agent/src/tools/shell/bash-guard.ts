@@ -515,6 +515,11 @@ interface HeredocBudget {
 	exceeded: boolean;
 }
 
+interface CondVisitTracker {
+	readonly offsets: readonly number[];
+	readonly visited: Uint8Array;
+}
+
 interface CommandSpanState {
 	unclosed?: boolean;
 	unclosedQuoteIndex?: number;
@@ -525,6 +530,8 @@ interface CommandSpanState {
 	quotedHeredocBodies?: QuotedHeredocBody[];
 	substitutionSpanIndices?: number[];
 	continuePastUnclosed?: boolean;
+	noComments?: boolean;
+	condTracker?: CondVisitTracker;
 	visitedFreshLineStarts?: Set<number>;
 	visitedFreshWithEquals?: Set<number>;
 	absoluteOffset?: number;
@@ -557,6 +564,7 @@ interface ScanCache {
 	readonly lastCloseBracket: number;
 	readonly heredocRestartOffsets: number[];
 	readonly heredocBudget: HeredocBudget;
+	readonly allowComments: boolean;
 	sawHeredoc: boolean;
 	sawNonProseHeredoc: boolean;
 	heredocLimitExceeded: boolean;
@@ -567,12 +575,17 @@ const MAX_ARITH_SCAN_DEPTH = 128;
 const MAX_HEREDOC_BODY_DEPTH = 8;
 const MAX_HEREDOC_OPENERS = 48;
 const MAX_FLAT_HEREDOC_RESTARTS = 48;
+const MAX_COND_NOCOMMENT_RESTARTS = 48;
 
 function maxFlatScanChars(commandLength: number): number {
 	return Math.max(commandLength * 4, 32_768);
 }
 
-function createScanCache(line: string, heredocBudget: HeredocBudget = { openers: 0, exceeded: false }): ScanCache {
+function createScanCache(
+	line: string,
+	heredocBudget: HeredocBudget = { openers: 0, exceeded: false },
+	allowComments = true,
+): ScanCache {
 	return {
 		arith: new Map(),
 		legacyArithPlain: new Map(),
@@ -582,6 +595,7 @@ function createScanCache(line: string, heredocBudget: HeredocBudget = { openers:
 		lastCloseBracket: line.lastIndexOf("]"),
 		heredocRestartOffsets: [],
 		heredocBudget,
+		allowComments,
 		sawHeredoc: false,
 		sawNonProseHeredoc: false,
 		heredocLimitExceeded: false,
@@ -1332,7 +1346,7 @@ function isProseSinkHeredocSegment(segmentText: string): boolean {
 	let positionalCount = 0;
 	for (let i = 0; i < words.length; i += 1) {
 		const word = words[i]!;
-		if (!word.quotedStart && POSIX_REDIRECT_WORD.test(word.text)) {
+		if (!word.quotedStart && !word.hasEscape && POSIX_REDIRECT_WORD.test(word.text)) {
 			const heredocMatch = PROSE_SINK_HEREDOC_REDIRECT.exec(word.text);
 			if (heredocMatch) {
 				if (!heredocMatch[1]) i += 1;
@@ -1340,12 +1354,23 @@ function isProseSinkHeredocSegment(segmentText: string): boolean {
 			}
 			const fileRedirect = PROSE_SINK_FILE_REDIRECT.exec(word.text);
 			if (!fileRedirect) return false;
-			const target = fileRedirect[1] || words[++i]?.text || "";
+			const targetWord = fileRedirect[1] ? word : words[++i];
+			if (!targetWord || targetWord.hasEscape) return false;
+			const target = fileRedirect[1] || targetWord.text;
 			if (!isProseSinkPathSafe(target)) return false;
 			continue;
 		}
+		if (word.hasEscape) return false;
 		if (sinkKind === undefined) {
-			if (word.hasCommandSubstitution || word.unquotedExpansion || /[$`=]/.test(word.text)) return false;
+			if (
+				word.quotedStart ||
+				word.literal ||
+				word.hasCommandSubstitution ||
+				word.unquotedExpansion ||
+				/[$`=]/.test(word.text)
+			) {
+				return false;
+			}
 			if (PROSE_SINK_CAT_COMMANDS.has(word.text)) {
 				sinkKind = "cat";
 				continue;
@@ -1406,10 +1431,19 @@ function recordHeredocOpenerOffsets(line: string, openerIndex: number, cache: Sc
 	}
 }
 
-function isCommandPositionPrefix(text: string): boolean {
-	const trimmed = text.trim();
-	if (trimmed === "") return true;
-	return trimmed.split(/[ \t]+/).every(token => COMMAND_POSITION_KEYWORDS.has(token) || token === "time");
+function createCondVisitTracker(command: string): CondVisitTracker | undefined {
+	if (!command.includes("#")) return undefined;
+	const offsets: number[] = [];
+	for (let i = 0; i < command.length; i += 1) {
+		if (command[i] !== "[") continue;
+		const next = skipPosixLineContinuations(command, i + 1);
+		if (command[next] === "[") {
+			offsets.push(i);
+			i = next;
+		}
+	}
+	if (offsets.length === 0) return undefined;
+	return { offsets, visited: new Uint8Array(offsets.length) };
 }
 
 /**
@@ -1427,8 +1461,9 @@ export function splitCommandSpans(
 	heredocs = true,
 	heredocDepth = 0,
 ): CommandSpan[] {
+	const allowComments = state?.noComments !== true;
 	const heredocBudget = state?.heredocBudget ?? { openers: 0, exceeded: false };
-	const cache = createScanCache(line, heredocBudget);
+	const cache = createScanCache(line, heredocBudget, allowComments);
 	const spans: CommandSpan[] = [];
 	const padSubSpanIndices = (beforeCount: number, spanIndex: number): void => {
 		if (!substitutions || !state?.substitutionSpanIndices) return;
@@ -1438,10 +1473,10 @@ export function splitCommandSpans(
 	};
 	let current = "";
 	let start = 0;
+	let chunkStart = 0;
 	let quote: '"' | "'" | undefined;
 	let quoteStart = -1;
 	let inComment = false;
-	let inCond = false;
 	let wordStart = true;
 	let braceDepth = 0;
 	let prevUnescapedRedirect = false;
@@ -1450,14 +1485,24 @@ export function splitCommandSpans(
 	let stoppedEarly = false;
 	let scannedEnd = 0;
 	const pendingHeredocs: PendingHeredoc[] = [];
+	const getCurrent = (end: number): string => {
+		if (chunkStart >= end) return current;
+		return current === "" ? line.slice(chunkStart, end) : current + line.slice(chunkStart, end);
+	};
+	const appendReplacement = (from: number, replacement: string, nextChunkStart: number): void => {
+		if (chunkStart < from) current += line.slice(chunkStart, from);
+		if (replacement !== "") current += replacement;
+		chunkStart = nextChunkStart;
+	};
 	const push = (end: number): void => {
 		for (const pending of pendingHeredocs) {
 			if (pending.segmentEnd === undefined) pending.segmentEnd = end;
 		}
-		const text = current.trim();
+		const text = getCurrent(end).trim();
 		if (text !== "") spans.push({ text, start, end });
 		current = "";
 		start = end + 1;
+		chunkStart = end + 1;
 	};
 	const finishLine = (newlineIndex: number): number => {
 		push(newlineIndex);
@@ -1560,6 +1605,7 @@ export function splitCommandSpans(
 				}
 			}
 			start = bodyPos;
+			chunkStart = bodyPos;
 			nextPos = bodyPos - 1;
 			pendingHeredocs.length = 0;
 		} else if (!heredocs && braceDepth === 0 && state?.visitedFreshLineStarts !== undefined) {
@@ -1586,6 +1632,14 @@ export function splitCommandSpans(
 		}
 		return nextPos;
 	};
+	const condTracker = state?.condTracker;
+	let condCursor = 0;
+	if (condTracker !== undefined && state?.absoluteOffset) {
+		const baseOffset = state.absoluteOffset;
+		while (condCursor < condTracker.offsets.length && condTracker.offsets[condCursor]! < baseOffset) {
+			condCursor += 1;
+		}
+	}
 	for (let index = 0; index < line.length; index += 1) {
 		if (heredocBudget.exceeded || cache.heredocLimitExceeded) {
 			stoppedEarly = true;
@@ -1594,24 +1648,35 @@ export function splitCommandSpans(
 		}
 		scannedEnd = index + 1;
 		const character = line[index]!;
-		if (inComment) {
-			if (character === "\n") {
-				inComment = false;
-				index = finishLine(index);
-				continue;
+		if (character === "[" && condTracker !== undefined && !inComment && quote === undefined && braceDepth === 0) {
+			const absIndex = (state?.absoluteOffset ?? 0) + index;
+			while (condCursor < condTracker.offsets.length && condTracker.offsets[condCursor]! < absIndex) {
+				condCursor += 1;
 			}
-			current += character;
+			if (condCursor < condTracker.offsets.length && condTracker.offsets[condCursor] === absIndex) {
+				condTracker.visited[condCursor] = 1;
+				condCursor += 1;
+			}
+		}
+		if (inComment) {
+			const newline = line.indexOf("\n", index);
+			if (newline === -1) {
+				scannedEnd = line.length;
+				break;
+			}
+			inComment = false;
+			index = finishLine(newline);
 			continue;
 		}
 		if (isShellEscape(character, quote, syntax) && index + 1 < line.length) {
 			if (syntax === "posix" && character === "\\" && line[index + 1] === "\n") {
+				appendReplacement(index, "", index + 2);
 				index += 1;
 				continue;
 			}
 			wordStart = false;
 			prevUnescapedRedirect = false;
 			prevUnescapedGt = false;
-			current += character + line[index + 1]!;
 			index += 1;
 			continue;
 		}
@@ -1623,7 +1688,7 @@ export function splitCommandSpans(
 				wordStart = false;
 				prevUnescapedRedirect = false;
 				prevUnescapedGt = false;
-				current += "$$";
+				if (afterDollar > index + 1) appendReplacement(index, "$$", afterDollar + 1);
 				index = afterDollar;
 				continue;
 			}
@@ -1633,7 +1698,7 @@ export function splitCommandSpans(
 				prevUnescapedGt = false;
 				const found = ansiCQuoteEnd(line, afterDollar + 1);
 				const stop = found === -1 ? line.length : found;
-				current += `$${line.slice(afterDollar, stop)}`;
+				if (afterDollar > index + 1) appendReplacement(index, "$", afterDollar);
 				index = stop - 1;
 				continue;
 			}
@@ -1650,7 +1715,7 @@ export function splitCommandSpans(
 						const arith = arithmeticDoubleParenEnd(line, afterDollar, substitutions, state, heredocs, cache);
 						if (arith !== undefined) {
 							padSubSpanIndices(beforeArithSubs, -1);
-							current += `$${line.slice(afterDollar, arith.end)}`;
+							if (afterDollar > index + 1) appendReplacement(index, "$", afterDollar);
 							index = arith.end - 1;
 							continue;
 						}
@@ -1662,6 +1727,7 @@ export function splitCommandSpans(
 					if (state?.continuePastUnclosed) {
 						push(index);
 						start = afterDollar + 1;
+						chunkStart = start;
 						wordStart = true;
 						prevUnescapedRedirect = false;
 						prevUnescapedGt = false;
@@ -1673,7 +1739,7 @@ export function splitCommandSpans(
 				const beforeSub = substitutions?.length ?? 0;
 				substitutions?.push(line.slice(afterDollar + 1, found === -1 ? stop : stop - 1));
 				padSubSpanIndices(beforeSub, spans.length);
-				current += `$${line.slice(afterDollar, stop)}`;
+				if (afterDollar > index + 1) appendReplacement(index, "$", afterDollar);
 				index = stop - 1;
 				continue;
 			}
@@ -1685,7 +1751,7 @@ export function splitCommandSpans(
 				const found = legacyArithmeticEnd(line, afterDollar, quote === '"', substitutions, state, heredocs, cache);
 				padSubSpanIndices(beforeLegacySubs, -1);
 				if (found !== -1) {
-					current += `$${line.slice(afterDollar, found)}`;
+					if (afterDollar > index + 1) appendReplacement(index, "$", afterDollar);
 					index = found - 1;
 					continue;
 				}
@@ -1693,13 +1759,14 @@ export function splitCommandSpans(
 				if (state?.continuePastUnclosed) {
 					push(index);
 					start = afterDollar + 1;
+					chunkStart = start;
 					wordStart = true;
 					prevUnescapedRedirect = false;
 					prevUnescapedGt = false;
 					index = afterDollar;
 					continue;
 				}
-				current += "$[";
+				if (afterDollar > index + 1) appendReplacement(index, "$[", afterDollar + 1);
 				index = afterDollar;
 				continue;
 			}
@@ -1708,7 +1775,7 @@ export function splitCommandSpans(
 				wordStart = false;
 				prevUnescapedRedirect = false;
 				prevUnescapedGt = false;
-				current += "${";
+				if (afterDollar > index + 1) appendReplacement(index, "${", afterDollar + 1);
 				index = afterDollar;
 				continue;
 			}
@@ -1723,6 +1790,7 @@ export function splitCommandSpans(
 				if (state?.continuePastUnclosed) {
 					push(index);
 					start = index + 1;
+					chunkStart = start;
 					wordStart = true;
 					prevUnescapedRedirect = false;
 					prevUnescapedGt = false;
@@ -1733,7 +1801,6 @@ export function splitCommandSpans(
 			const beforeBt = substitutions?.length ?? 0;
 			substitutions?.push(line.slice(index + 1, end === -1 ? line.length : end).replace(/\\([$\\`])/g, "$1"));
 			padSubSpanIndices(beforeBt, -1);
-			current += line.slice(index, stop);
 			index = stop - 1;
 			continue;
 		}
@@ -1744,7 +1811,6 @@ export function splitCommandSpans(
 			}
 			prevUnescapedRedirect = false;
 			prevUnescapedGt = false;
-			current += character;
 			continue;
 		}
 		if (braceDepth > 0 && character === "}") {
@@ -1752,48 +1818,17 @@ export function splitCommandSpans(
 			wordStart = false;
 			prevUnescapedRedirect = false;
 			prevUnescapedGt = false;
-			current += "}";
 			continue;
 		}
-		if (
-			syntax === "posix" &&
-			!inCond &&
-			braceDepth === 0 &&
-			character === "[" &&
-			wordStart &&
-			line[index + 1] === "[" &&
-			(index + 2 === line.length || isPosixBlankOrNewline(line, index + 2)) &&
-			isCommandPositionPrefix(current)
-		) {
-			inCond = true;
-			wordStart = false;
-			prevUnescapedRedirect = false;
-			prevUnescapedGt = false;
-			current += "[[";
-			index += 1;
-			continue;
-		}
-		if (
-			syntax === "posix" &&
-			inCond &&
-			braceDepth === 0 &&
-			character === "]" &&
-			wordStart &&
-			line[index + 1] === "]" &&
-			(index + 2 === line.length || isPosixTokenBreak(line, index + 2))
-		) {
-			inCond = false;
-			wordStart = false;
-			prevUnescapedRedirect = false;
-			prevUnescapedGt = false;
-			current += "]]";
-			index += 1;
-			continue;
-		}
-		if (!inCond && braceDepth === 0 && character === "#" && wordStart) {
+		if (allowComments && braceDepth === 0 && character === "#" && wordStart) {
 			if (ignoreComments) {
 				const newline = line.indexOf("\n", index);
-				if (newline === -1) break;
+				if (newline === -1) {
+					appendReplacement(index, "", line.length);
+					scannedEnd = line.length;
+					break;
+				}
+				appendReplacement(index, "", newline);
 				index = finishLine(newline);
 				continue;
 			}
@@ -1802,7 +1837,6 @@ export function splitCommandSpans(
 				wordStart = false;
 				prevUnescapedRedirect = false;
 				prevUnescapedGt = false;
-				current += character;
 				continue;
 			}
 		}
@@ -1812,14 +1846,13 @@ export function splitCommandSpans(
 			prevUnescapedGt = false;
 			quote = character;
 			quoteStart = index;
-			current += character;
 			continue;
 		}
 		if (
 			syntax === "posix" &&
 			braceDepth === 0 &&
 			character === "(" &&
-			(wordStart || /^(?:if|elif|while|until|for)$/.test(current.trim()))
+			(wordStart || /^(?:if|elif|while|until|for)$/.test(getCurrent(index).trim()))
 		) {
 			const afterOpen = skipPosixLineContinuations(line, index + 1);
 			if (line[afterOpen] === "(") {
@@ -1833,6 +1866,7 @@ export function splitCommandSpans(
 						spans.push({ text: innerText, start: arith.innerStart, end: arith.innerEnd });
 					}
 					start = arith.end;
+					chunkStart = arith.end;
 					wordStart = true;
 					prevUnescapedRedirect = false;
 					prevUnescapedGt = false;
@@ -1844,13 +1878,11 @@ export function splitCommandSpans(
 		if (syntax === "posix" && character === "&" && prevUnescapedRedirect) {
 			prevUnescapedRedirect = false;
 			prevUnescapedGt = false;
-			current += character;
 			continue;
 		}
 		if (syntax === "posix" && character === "|" && prevUnescapedGt) {
 			prevUnescapedRedirect = false;
 			prevUnescapedGt = false;
-			current += character;
 			continue;
 		}
 		if (syntax === "posix" && braceDepth === 0 && character === "&") {
@@ -1859,7 +1891,7 @@ export function splitCommandSpans(
 				prevUnescapedRedirect = true;
 				prevUnescapedGt = true;
 				wordStart = false;
-				current += "&>";
+				if (afterAmp > index + 1) appendReplacement(index, "&>", afterAmp + 1);
 				index = afterAmp;
 				continue;
 			}
@@ -1872,7 +1904,7 @@ export function splitCommandSpans(
 					wordStart = false;
 					prevUnescapedRedirect = false;
 					prevUnescapedGt = false;
-					current += "<<<";
+					if (afterLt2 > index + 2) appendReplacement(index, "<<<", afterLt2 + 1);
 					index = afterLt2;
 					continue;
 				}
@@ -1898,7 +1930,6 @@ export function splitCommandSpans(
 					wordStart = false;
 					prevUnescapedRedirect = false;
 					prevUnescapedGt = false;
-					current += line.slice(index, opener.end);
 					index = opener.end - 1;
 					continue;
 				}
@@ -1913,7 +1944,7 @@ export function splitCommandSpans(
 			(syntax !== "posix" && character === "\r") ||
 			(syntax === "powershell" && (character === "{" || character === "}"))
 		) {
-			const prevTrimmed = current.trim();
+			const prevTrimmed = getCurrent(index).trim();
 			const subshellOpen = prevTrimmed === "" || COMMAND_POSITION_KEYWORDS.has(prevTrimmed);
 			push(index);
 			wordStart = character !== "(" || subshellOpen;
@@ -1925,7 +1956,6 @@ export function splitCommandSpans(
 		wordStart = character === " " || character === "\t";
 		prevUnescapedRedirect = syntax === "posix" && braceDepth === 0 && (character === "<" || character === ">");
 		prevUnescapedGt = syntax === "posix" && braceDepth === 0 && character === ">";
-		current += character;
 	}
 	if (state) state.charsScanned = scannedEnd;
 	if (!stoppedEarly) {
@@ -1960,7 +1990,6 @@ interface SubstitutionFrame {
 	readonly openIndex?: number;
 	quote?: '"' | "'";
 	readonly inDoubleQuote?: boolean;
-	inCond?: boolean;
 	cmdPos: boolean;
 	wordStart: boolean;
 	pendingHeredocs?: PendingSubstitutionHeredoc[];
@@ -2224,7 +2253,7 @@ function commandSubstitutionEnd(
 			}
 			continue;
 		}
-		if (!frame.inCond && ch === "#" && frame.wordStart) {
+		if (cache.allowComments && ch === "#" && frame.wordStart) {
 			const newline = line.indexOf("\n", index);
 			if (newline < 0) return failClosed();
 			const nextIndex = consumeSubNewline(newline, frame);
@@ -2327,7 +2356,6 @@ function commandSubstitutionEnd(
 				kind: "subshell",
 				cmdPos: isSubshell,
 				wordStart: isSubshell,
-				...(frame.inCond ? { inCond: true } : {}),
 			});
 			continue;
 		}
@@ -2441,23 +2469,7 @@ function commandSubstitutionEnd(
 					index = end - 1;
 					continue;
 				}
-				if (frame.inCond && word === "]]" && wordBoundary) {
-					frame.inCond = false;
-					frame.wordStart = false;
-					frame.cmdPos = false;
-					frame.prefixMod = undefined;
-					index = end - 1;
-					continue;
-				}
 				if (frame.cmdPos) {
-					if (!frame.inCond && word === "[[" && (end >= line.length || isPosixBlankOrNewline(line, end))) {
-						frame.inCond = true;
-						frame.wordStart = false;
-						frame.cmdPos = false;
-						frame.prefixMod = undefined;
-						index = end - 1;
-						continue;
-					}
 					if (frame.kind === "case" && frame.casePhase === "body" && word === "esac" && wordBoundary) {
 						stack.pop();
 						const parent = stack.at(-1);
@@ -2601,6 +2613,7 @@ interface CommandWord {
 	quotedStart?: true;
 	unquotedExpansion?: true;
 	hasCommandSubstitution?: true;
+	hasEscape?: true;
 	literal?: boolean;
 }
 
@@ -2614,7 +2627,28 @@ interface ParsedShellWord extends CommandWord {
 }
 
 function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): ParsedShellWord[] {
-	const cache = createScanCache(segment);
+	if (syntax === "posix" && !/[$`'"\\]/.test(segment)) {
+		const plainWords: ParsedShellWord[] = [];
+		let wordStart = -1;
+		for (let i = 0; i < segment.length; i += 1) {
+			const ch = segment[i]!;
+			if (ch === " " || ch === "\t") {
+				if (wordStart !== -1) {
+					plainWords.push({ text: segment.slice(wordStart, i), literal: false });
+					wordStart = -1;
+				}
+			} else if (wordStart === -1) {
+				wordStart = i;
+			}
+		}
+		if (wordStart !== -1) plainWords.push({ text: segment.slice(wordStart), literal: false });
+		return plainWords;
+	}
+	let cache: ScanCache | undefined;
+	const getCache = (): ScanCache => {
+		cache ??= createScanCache(segment);
+		return cache;
+	};
 	const words: ParsedShellWord[] = [];
 	let current = "";
 	let literal = false;
@@ -2622,6 +2656,7 @@ function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): Pars
 	let quotedStart = false;
 	let unquotedExpansion = false;
 	let hasCommandSubstitution = false;
+	let hasEscape = false;
 	let hasLiveExpansion = false;
 	let quote: '"' | "'" | undefined;
 	const push = (): void => {
@@ -2630,6 +2665,7 @@ function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): Pars
 			if (quotedStart) word.quotedStart = true;
 			if (unquotedExpansion) word.unquotedExpansion = true;
 			if (hasCommandSubstitution) word.hasCommandSubstitution = true;
+			if (hasEscape) word.hasEscape = true;
 			words.push(word);
 		}
 		current = "";
@@ -2638,11 +2674,13 @@ function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): Pars
 		quotedStart = false;
 		unquotedExpansion = false;
 		hasCommandSubstitution = false;
+		hasEscape = false;
 		hasLiveExpansion = false;
 	};
 	for (let index = 0; index < segment.length; index += 1) {
 		const character = segment[index]!;
 		if (isShellEscape(character, quote, syntax) && index + 1 < segment.length) {
+			if (!quote) hasEscape = true;
 			if (syntax === "posix" && character === "\\" && segment[index + 1] === "\n") {
 				index += 1;
 				continue;
@@ -2659,7 +2697,7 @@ function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): Pars
 				const afterDollar = syntax === "posix" ? skipPosixLineContinuations(segment, index + 1) : index + 1;
 				if (segment[afterDollar] === "(") {
 					if (current.length === 0) quotedStart = true;
-					const stop = endOfCommandSubstitution(segment, afterDollar, syntax, true, cache);
+					const stop = endOfCommandSubstitution(segment, afterDollar, syntax, true, getCache());
 					literal = false;
 					hasLiveExpansion = true;
 					hasCommandSubstitution = true;
@@ -2669,7 +2707,7 @@ function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): Pars
 					continue;
 				}
 				if (syntax === "posix" && segment[afterDollar] === "[") {
-					const found = legacyArithmeticEnd(segment, afterDollar, true, undefined, undefined, true, cache);
+					const found = legacyArithmeticEnd(segment, afterDollar, true, undefined, undefined, true, getCache());
 					if (found !== -1) {
 						if (current.length === 0) quotedStart = true;
 						literal = false;
@@ -2742,7 +2780,7 @@ function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): Pars
 				continue;
 			}
 			if (nextChar === "(") {
-				const stop = endOfCommandSubstitution(segment, afterDollar, syntax, true, cache);
+				const stop = endOfCommandSubstitution(segment, afterDollar, syntax, true, getCache());
 				literal = false;
 				hasLiveExpansion = true;
 				hasCommandSubstitution = true;
@@ -2753,7 +2791,7 @@ function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): Pars
 				continue;
 			}
 			if (syntax === "posix" && nextChar === "[") {
-				const found = legacyArithmeticEnd(segment, afterDollar, false, undefined, undefined, true, cache);
+				const found = legacyArithmeticEnd(segment, afterDollar, false, undefined, undefined, true, getCache());
 				if (found !== -1) {
 					literal = false;
 					hasLiveExpansion = true;
@@ -2815,6 +2853,9 @@ function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): Pars
  * and is not confused with the expansion.
  */
 export function splitWords(segment: string, syntax: ShellSyntax = "posix"): ShellWord[] {
+	if (syntax === "posix" && !/[$`'"\\]/.test(segment)) {
+		return splitCommandWords(segment, syntax);
+	}
 	return splitCommandWords(segment, syntax).map(({ text, literal }) => ({ text, literal }));
 }
 
@@ -2926,7 +2967,7 @@ export function expandWord(
 	home: string,
 	env: NodeJS.ProcessEnv = process.env,
 ): ExpandedWord {
-	if (word.literal && !word.text.includes("$") && !word.text.startsWith("~")) {
+	if (!word.text.includes("$") && !word.text.includes("`") && !word.text.startsWith("~")) {
 		return { text: word.text, unknown: false, emptied: false };
 	}
 	let text = word.text;
@@ -3754,6 +3795,50 @@ function splitFlatCommandSpansWithTails(
 	return { spans: all, limitExceeded: false };
 }
 
+function splitNoCommentCondSpans(
+	command: string,
+	ignoreComments: boolean,
+): { spans: CommandSpan[]; limitExceeded: boolean } {
+	const tracker = createCondVisitTracker(command);
+	if (!tracker) return { spans: [], limitExceeded: false };
+	const all: CommandSpan[] = [];
+	const visitedFreshLineStarts = new Set<number>();
+	const charBudget = maxFlatScanChars(command.length);
+	let restarts = 0;
+	let charsScanned = 0;
+	const scanFrom = (offset: number): boolean => {
+		restarts += 1;
+		if (restarts > MAX_COND_NOCOMMENT_RESTARTS || charsScanned > charBudget) {
+			return false;
+		}
+		if (offset === 0 || command[offset - 1] === "\n") {
+			visitedFreshLineStarts.add(offset);
+		}
+		const slice = offset === 0 ? command : command.slice(offset);
+		const sliceState: CommandSpanState = {
+			noComments: true,
+			continuePastUnclosed: true,
+			condTracker: tracker,
+			visitedFreshLineStarts,
+			absoluteOffset: offset,
+			stopAtVisitedFresh: true,
+		};
+		const spans = splitCommandSpans(slice, ignoreComments, "posix", undefined, sliceState, false);
+		charsScanned += sliceState.charsScanned ?? slice.length;
+		for (const span of spans) {
+			all.push({ text: span.text, start: offset + span.start, end: offset + span.end });
+		}
+		return !sliceState.heredocLimitExceeded;
+	};
+	if (!scanFrom(0)) return { spans: all, limitExceeded: true };
+	for (let i = 0; i < tracker.offsets.length; i += 1) {
+		if (tracker.visited[i] === 1) continue;
+		tracker.visited[i] = 1;
+		if (!scanFrom(tracker.offsets[i]!)) return { spans: all, limitExceeded: true };
+	}
+	return { spans: all, limitExceeded: false };
+}
+
 export function findBuildSlotDenial(
 	command: string,
 	helperPath: string,
@@ -3769,12 +3854,25 @@ export function findBuildSlotDenial(
 		return "Refused command exceeding the shell heredoc inspection limit.";
 	}
 	const primary = findBuildSlotDenialInSpans(primarySpans, canonical, home, env, callEnv);
-	if (primary || !state.sawHeredoc) return primary;
-	const flat = splitFlatCommandSpansWithTails(command, true, collectFlatRestartOffsets(command, state));
-	if (flat.limitExceeded) {
-		return "Refused command exceeding the shell heredoc inspection limit.";
+	if (primary) return primary;
+	if (state.sawHeredoc) {
+		const flat = splitFlatCommandSpansWithTails(command, true, collectFlatRestartOffsets(command, state));
+		if (flat.limitExceeded) {
+			return "Refused command exceeding the shell heredoc inspection limit.";
+		}
+		const flatDenial = findBuildSlotDenialInSpans(flat.spans, canonical, home, env, callEnv);
+		if (flatDenial) return flatDenial;
 	}
-	return findBuildSlotDenialInSpans(flat.spans, canonical, home, env, callEnv);
+	if (command.includes("#")) {
+		const cond = splitNoCommentCondSpans(command, true);
+		if (cond.limitExceeded) {
+			return "Refused command exceeding the shell conditional inspection limit.";
+		}
+		if (cond.spans.length > 0) {
+			return findBuildSlotDenialInSpans(cond.spans, canonical, home, env, callEnv);
+		}
+	}
+	return undefined;
 }
 
 const PROCESS_STOP_DENIAL = "Stopping processes by name or pattern is blocked. Use a verified process ID (PID).";
@@ -3836,10 +3934,21 @@ export function findBroadProcessStopDenial(
 	const primarySpans = splitCommandSpans(command, true, "posix", undefined, state, true);
 	if (state.heredocLimitExceeded) return PROCESS_STOP_DENIAL;
 	const primary = findBroadProcessStopInSpans(primarySpans, env, home, depth);
-	if (primary || !state.sawHeredoc) return primary;
-	const flat = splitFlatCommandSpansWithTails(command, true, collectFlatRestartOffsets(command, state));
-	if (flat.limitExceeded) return PROCESS_STOP_DENIAL;
-	return findBroadProcessStopInSpans(flat.spans, env, home, depth);
+	if (primary) return primary;
+	if (state.sawHeredoc) {
+		const flat = splitFlatCommandSpansWithTails(command, true, collectFlatRestartOffsets(command, state));
+		if (flat.limitExceeded) return PROCESS_STOP_DENIAL;
+		const flatDenial = findBroadProcessStopInSpans(flat.spans, env, home, depth);
+		if (flatDenial) return flatDenial;
+	}
+	if (command.includes("#")) {
+		const cond = splitNoCommentCondSpans(command, true);
+		if (cond.limitExceeded) return PROCESS_STOP_DENIAL;
+		if (cond.spans.length > 0) {
+			return findBroadProcessStopInSpans(cond.spans, env, home, depth);
+		}
+	}
+	return undefined;
 }
 
 function processCommandName(word: string): string {
@@ -5168,72 +5277,116 @@ function recordCarriedValue(carried: Map<string, CarriedVarEntry>, name: string,
 	else entry.values.add(value);
 }
 
-const PROSE_SINK_SHELL_MUTATORS_AND_COMPOUNDS = new Set([
-	"eval",
-	"trap",
-	"bash",
-	"sh",
-	"zsh",
-	"dash",
-	"ksh",
-	"mksh",
-	"ash",
-	"fish",
-	"csh",
-	"tcsh",
-	"nu",
-	"alias",
-	"unalias",
-	"hash",
-	"function",
-	"enable",
-	"builtin",
-	"shopt",
-	"declare",
-	"typeset",
-	"local",
-	"readonly",
-	"unset",
-	"set",
-	"read",
-	"mapfile",
-	"readarray",
-	"source",
-	".",
-	"exec",
-	"command",
-	"env",
-	"sudo",
-	"doas",
-	"su",
-	"xargs",
-	"time",
-	"timeout",
-	"nice",
-	"ionice",
-	"coproc",
-	"if",
-	"then",
-	"elif",
-	"else",
-	"fi",
-	"while",
-	"until",
-	"for",
-	"select",
-	"do",
-	"done",
-	"case",
-	"esac",
-	"{",
-	"}",
-	"!",
-	"cmd",
-	"powershell",
-	"pwsh",
+const PROSE_ASSIGNMENT_TOKEN = /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=/;
+const PROSE_ALLOWED_BIN_PREFIX = /^(?:\/bin\/|\/usr\/bin\/|\/usr\/local\/bin\/|\/opt\/homebrew\/bin\/)/;
+const PROSE_SIBLING_SIMPLE_COMMANDS = new Set([
+	"ls",
+	"wc",
+	"head",
+	"tail",
+	"cat",
+	"echo",
+	"pwd",
+	"stat",
+	"mkdir",
+	"touch",
+	"true",
+	"false",
+	":",
 ]);
-
-const PROSE_SINK_DISALLOWED_ASSIGNMENTS = /^(?:PATH|BASH_ENV|ENV|IFS|LD_PRELOAD|LD_LIBRARY_PATH|PROMPT_COMMAND)=/;
+const PROSE_SIBLING_GIT_SUBCOMMANDS = new Set([
+	"status",
+	"diff",
+	"log",
+	"add",
+	"commit",
+	"tag",
+	"branch",
+	"rev-parse",
+	"show",
+	"ls-files",
+	"check-ignore",
+	"describe",
+	"shortlog",
+]);
+const PROSE_SIBLING_GIT_FORBIDDEN_FLAGS = new Set([
+	"-c",
+	"--config-env",
+	"--exec-path",
+	"--git-dir",
+	"--work-tree",
+	"--ext-diff",
+	"--textconv",
+	"-x",
+	"--exec",
+	"--upload-pack",
+	"--receive-pack",
+]);
+const PROSE_SIBLING_GH_PR_ACTIONS = new Set([
+	"create",
+	"edit",
+	"comment",
+	"view",
+	"list",
+	"checks",
+	"status",
+	"diff",
+	"review",
+	"merge",
+]);
+const PROSE_SIBLING_GH_ISSUE_ACTIONS = new Set(["create", "edit", "comment", "view", "list", "status"]);
+const PROSE_SIBLING_GH_RELEASE_ACTIONS = new Set(["create", "edit", "view", "list"]);
+const PROSE_SIBLING_NODE_BLOCKED_FLAGS = new Set([
+	"-e",
+	"--eval",
+	"-p",
+	"--print",
+	"-r",
+	"--require",
+	"--import",
+	"--loader",
+	"--experimental-loader",
+	"--run",
+	"-c",
+	"--check",
+	"-",
+]);
+const PROSE_SIBLING_JS_RUNNER_BLOCKED_FLAGS = new Set([
+	"-e",
+	"--eval",
+	"-p",
+	"--print",
+	"-r",
+	"--require",
+	"--preload",
+	"-c",
+	"--config",
+	"--script-shell",
+	"-",
+]);
+const PROSE_SIBLING_BUN_SUBCOMMANDS = new Set(["-v", "--version", "run", "build", "check", "lint", "fmt", "typecheck"]);
+const PROSE_SIBLING_PKG_SUBCOMMANDS = new Set(["-v", "--version", "run", "build", "lint", "check", "typecheck"]);
+const PROSE_SIBLING_CARGO_SUBCOMMANDS = new Set([
+	"-V",
+	"--version",
+	"check",
+	"build",
+	"clippy",
+	"fmt",
+	"doc",
+	"metadata",
+	"tree",
+]);
+const PROSE_SAFE_SCRIPT_NAME = /^[A-Za-z0-9][A-Za-z0-9:_-]*$/;
+const PROSE_SCRIPT_EXTENSION = /\.(?:[cm]?[jt]sx?|sh|bash)$/i;
+const PROSE_JS_MANIFEST_FILES = new Set([
+	"package.json",
+	"bunfig.toml",
+	".npmrc",
+	".yarnrc",
+	".yarnrc.yml",
+	"pnpm-workspace.yaml",
+]);
 const PROSE_SUB_GIT_COMMANDS = new Set(["git", "/bin/git", "/usr/bin/git"]);
 const PROSE_SUB_GH_COMMANDS = new Set(["gh", "/usr/bin/gh", "/usr/local/bin/gh", "/opt/homebrew/bin/gh"]);
 const PROSE_SUB_GH_PR_ACTIONS = new Set(["create", "edit", "comment", "review", "merge"]);
@@ -5241,51 +5394,303 @@ const PROSE_SUB_GH_ISSUE_ACTIONS = new Set(["create", "edit", "comment"]);
 const PROSE_SUB_GH_RELEASE_ACTIONS = new Set(["create", "edit"]);
 const PROSE_SUB_GH_VALUE_FLAGS = new Set(["--body", "-b", "--notes", "-n", "--title", "-t"]);
 
-/**
- * Whole-command pre-checks required before ANY quoted heredoc in `command` may
- * be treated as literal prose (`ignoreOpaque = true`). Fails closed on any
- * command-table hijacking (`BASH_CMDS`, functions, `alias`, `hash`, `PATH=`),
- * process substitution (`<(`/ `>(`), pipes, compound wrappers (`{`, `(`, `if`,
- * `for`, `while`, `case`, `coproc`, `time`), or shell/wrapper commands.
- */
-function passesProseSinkWholeCommandPreChecks(command: string, spans: readonly CommandSpan[]): boolean {
-	for (const span of spans) {
-		if (/\bBASH_CMDS\b/.test(span.text)) return false;
-		const beforeChar = span.start > 0 ? command[span.start - 1] : undefined;
-		const afterChar = span.end < command.length ? command[span.end] : undefined;
-		if (beforeChar === "(" || beforeChar === ")" || afterChar === "(" || afterChar === ")") return false;
-		if (afterChar === "|" && command[span.end + 1] !== "|") return false;
-		const raw = splitCommandWords(span.text, "posix");
-		let i = 0;
-		while (i < raw.length) {
-			const w = raw[i]!;
-			if (!w.quotedStart && POSIX_REDIRECT_WORD.test(w.text)) {
-				// Reject here-strings (`<<<`) or process-substitution redirects.
-				if (w.text.startsWith("<<<")) return false;
-				const match = POSIX_REDIRECT_WORD.exec(w.text);
-				i += match?.[1] ? 1 : 2;
+function normalizeProsePath(rawPath: string): string {
+	const cleaned = rawPath.replaceAll("\\", "/");
+	const leadingSlash = cleaned.startsWith("/");
+	const parts: string[] = [];
+	for (const part of cleaned.split("/")) {
+		if (part === "" || part === ".") continue;
+		if (part === ".." && parts.length > 0 && parts.at(-1) !== "..") {
+			parts.pop();
+			continue;
+		}
+		parts.push(part);
+	}
+	return (leadingSlash ? "/" : "") + parts.join("/");
+}
+
+function resolveAllowlistedCommandName(word: ParsedShellWord): string | undefined {
+	if (word.quotedStart || word.literal || word.hasEscape || word.hasCommandSubstitution || word.unquotedExpansion) {
+		return undefined;
+	}
+	if (/[$`=()]/.test(word.text)) return undefined;
+	if (!word.text.includes("/") && !word.text.includes("\\")) return word.text;
+	if (word.text.includes("\\")) return undefined;
+	if (!PROSE_ALLOWED_BIN_PREFIX.test(word.text)) return undefined;
+	return word.text.slice(word.text.lastIndexOf("/") + 1);
+}
+
+interface ProseWrittenTargets {
+	readonly normalized: Set<string>;
+	readonly basenames: Set<string>;
+	readonly stems: Set<string>;
+	readonly parentDirs: Set<string>;
+	touchesGitDir: boolean;
+	touchesJsManifest: boolean;
+	touchesCargoManifest: boolean;
+}
+
+function recordProseWrittenTarget(targets: ProseWrittenTargets, rawTarget: string): void {
+	const normalized = normalizeProsePath(rawTarget);
+	if (normalized === "") return;
+	targets.normalized.add(normalized);
+	const slash = normalized.lastIndexOf("/");
+	const base = normalized.slice(slash + 1);
+	if (base !== "") {
+		targets.basenames.add(base);
+		const stem = base.replace(PROSE_SCRIPT_EXTENSION, "");
+		if (stem !== "") targets.stems.add(stem);
+	}
+	if (slash > 0) {
+		targets.parentDirs.add(normalized.slice(0, slash));
+	}
+	if (
+		normalized === ".git" ||
+		normalized.startsWith(".git/") ||
+		normalized.includes("/.git/") ||
+		normalized.endsWith("/.git")
+	) {
+		targets.touchesGitDir = true;
+	}
+	if (PROSE_JS_MANIFEST_FILES.has(base)) {
+		targets.touchesJsManifest = true;
+	}
+	if (
+		base === "Cargo.toml" ||
+		base === "build.rs" ||
+		normalized === ".cargo" ||
+		normalized.startsWith(".cargo/") ||
+		normalized.includes("/.cargo/")
+	) {
+		targets.touchesCargoManifest = true;
+	}
+}
+
+function argumentReferencesWrittenTarget(argText: string, written: ProseWrittenTargets): boolean {
+	if (written.normalized.size === 0) return false;
+	const eq = argText.indexOf("=");
+	const candidates = eq === -1 ? [argText] : [argText, argText.slice(eq + 1)];
+	for (const candidate of candidates) {
+		if (candidate === "") continue;
+		if (candidate === "." || candidate === "./") return true;
+		const normalized = normalizeProsePath(candidate);
+		if (written.normalized.has(normalized) || written.parentDirs.has(normalized)) return true;
+		const base = normalized.slice(normalized.lastIndexOf("/") + 1);
+		if (base !== "") {
+			if (written.basenames.has(base) || written.stems.has(base)) return true;
+			const stem = base.replace(PROSE_SCRIPT_EXTENSION, "");
+			if (stem !== "" && written.stems.has(stem)) return true;
+		}
+	}
+	return false;
+}
+
+function collectProseSinkWrittenTargets(spanText: string, targets: ProseWrittenTargets): void {
+	const words = splitCommandWords(spanText, "posix");
+	let sinkKind: "cat" | "tee" | undefined;
+	for (let i = 0; i < words.length; i += 1) {
+		const word = words[i]!;
+		if (!word.quotedStart && !word.hasEscape && POSIX_REDIRECT_WORD.test(word.text)) {
+			const heredocMatch = PROSE_SINK_HEREDOC_REDIRECT.exec(word.text);
+			if (heredocMatch) {
+				if (!heredocMatch[1]) i += 1;
 				continue;
 			}
-			if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w.text)) {
-				if (PROSE_SINK_DISALLOWED_ASSIGNMENTS.test(w.text)) return false;
-				i += 1;
+			const fileRedirect = PROSE_SINK_FILE_REDIRECT.exec(word.text);
+			if (fileRedirect) {
+				const target = fileRedirect[1] || words[++i]?.text || "";
+				if (target) recordProseWrittenTarget(targets, target);
+			}
+			continue;
+		}
+		if (sinkKind === undefined) {
+			if (PROSE_SINK_CAT_COMMANDS.has(word.text)) sinkKind = "cat";
+			else if (PROSE_SINK_TEE_COMMANDS.has(word.text)) sinkKind = "tee";
+			continue;
+		}
+		if (sinkKind === "tee" && !word.text.startsWith("-")) {
+			recordProseWrittenTarget(targets, word.text);
+		}
+	}
+}
+
+function isAllowedProseSiblingSpan(raw: readonly ParsedShellWord[], written: ProseWrittenTargets): boolean {
+	const nonRedirectWords: ParsedShellWord[] = [];
+	for (let i = 0; i < raw.length; i += 1) {
+		const word = raw[i]!;
+		if (word.hasCommandSubstitution) return false;
+		if (!word.quotedStart && PROSE_ASSIGNMENT_TOKEN.test(word.text)) return false;
+		if (!word.quotedStart && (word.text === "{" || word.text === "}" || word.text === "!")) return false;
+		if (!word.quotedStart && POSIX_REDIRECT_WORD.test(word.text)) {
+			if (word.hasEscape) return false;
+			if (word.text.startsWith("<<")) return false;
+			const fileRedirect = PROSE_SINK_FILE_REDIRECT.exec(word.text);
+			if (!fileRedirect) return false;
+			const targetWord = fileRedirect[1] ? word : raw[++i];
+			if (!targetWord || targetWord.hasEscape || targetWord.hasCommandSubstitution) return false;
+			const target = fileRedirect[1] || targetWord.text;
+			if (!isProseSinkPathSafe(target)) return false;
+			continue;
+		}
+		if (word.hasEscape) return false;
+		nonRedirectWords.push(word);
+	}
+	const head = nonRedirectWords[0];
+	if (!head) return false;
+	const cmdName = resolveAllowlistedCommandName(head);
+	if (!cmdName) return false;
+	const args = nonRedirectWords.slice(1);
+	if (PROSE_SIBLING_SIMPLE_COMMANDS.has(cmdName)) {
+		return true;
+	}
+	if (cmdName === "tee") {
+		let positionalCount = 0;
+		for (const arg of args) {
+			if (arg.unquotedExpansion) return false;
+			if (PROSE_SINK_TEE_FLAGS.has(arg.text)) continue;
+			if (arg.text.startsWith("-") || positionalCount >= 1 || !isProseSinkPathSafe(arg.text)) return false;
+			positionalCount += 1;
+		}
+		return true;
+	}
+	if (cmdName === "git") {
+		if (written.touchesGitDir) return false;
+		let idx = 0;
+		while (idx < args.length) {
+			const arg = args[idx]!;
+			if (arg.text === "--no-pager") {
+				idx += 1;
+				continue;
+			}
+			if (arg.text === "-C") {
+				const dir = args[idx + 1];
+				if (!dir || dir.unquotedExpansion || !isProseSinkPathSafe(dir.text)) return false;
+				idx += 2;
 				continue;
 			}
 			break;
 		}
+		const subcmd = args[idx]?.text;
+		if (!subcmd || !PROSE_SIBLING_GIT_SUBCOMMANDS.has(subcmd)) return false;
+		for (let i = idx + 1; i < args.length; i += 1) {
+			const argText = args[i]!.text;
+			const flagName = argText.includes("=") ? argText.slice(0, argText.indexOf("=")) : argText;
+			if (PROSE_SIBLING_GIT_FORBIDDEN_FLAGS.has(flagName)) return false;
+		}
+		return true;
+	}
+	if (cmdName === "gh") {
+		const group = args[0]?.text;
+		const action = args[1]?.text;
+		return (
+			(group === "pr" && action !== undefined && PROSE_SIBLING_GH_PR_ACTIONS.has(action)) ||
+			(group === "issue" && action !== undefined && PROSE_SIBLING_GH_ISSUE_ACTIONS.has(action)) ||
+			(group === "release" && action !== undefined && PROSE_SIBLING_GH_RELEASE_ACTIONS.has(action)) ||
+			(group === "repo" && action === "view") ||
+			(group === "run" && (action === "view" || action === "list")) ||
+			(group === "auth" && action === "status")
+		);
+	}
+	if (cmdName === "node") {
+		if (written.touchesJsManifest || args.length === 0) return false;
+		for (const arg of args) {
+			if (arg.unquotedExpansion || (!arg.literal && /[$`]/.test(arg.text))) return false;
+			const flagName = arg.text.includes("=") ? arg.text.slice(0, arg.text.indexOf("=")) : arg.text;
+			if (PROSE_SIBLING_NODE_BLOCKED_FLAGS.has(flagName)) return false;
+			if (arg.text.startsWith("-") && !arg.text.startsWith("--") && /[eprc]/.test(arg.text.slice(1))) return false;
+			if (argumentReferencesWrittenTarget(arg.text, written)) return false;
+		}
+		return true;
+	}
+	if (cmdName === "bun" || cmdName === "npm" || cmdName === "pnpm" || cmdName === "yarn") {
+		if (written.touchesJsManifest || args.length === 0) return false;
+		const subcmd = args[0]!.text;
+		const allowedSubs = cmdName === "bun" ? PROSE_SIBLING_BUN_SUBCOMMANDS : PROSE_SIBLING_PKG_SUBCOMMANDS;
+		if (!allowedSubs.has(subcmd)) return false;
+		if (subcmd === "run") {
+			const scriptName = args[1]?.text;
+			if (!scriptName || !PROSE_SAFE_SCRIPT_NAME.test(scriptName)) return false;
+			if (argumentReferencesWrittenTarget(scriptName, written)) return false;
+		}
+		for (const arg of args) {
+			if (arg.unquotedExpansion || (!arg.literal && /[$`]/.test(arg.text))) return false;
+			const flagName = arg.text.includes("=") ? arg.text.slice(0, arg.text.indexOf("=")) : arg.text;
+			if (PROSE_SIBLING_JS_RUNNER_BLOCKED_FLAGS.has(flagName)) return false;
+			if (arg.text.startsWith("-") && !arg.text.startsWith("--") && /[eprc]/.test(arg.text.slice(1))) return false;
+			if (argumentReferencesWrittenTarget(arg.text, written)) return false;
+		}
+		return true;
+	}
+	if (cmdName === "cargo") {
+		if (written.touchesCargoManifest || args.length === 0) return false;
+		const subcmd = args[0]!.text;
+		if (!PROSE_SIBLING_CARGO_SUBCOMMANDS.has(subcmd)) return false;
+		for (const arg of args) {
+			if (arg.unquotedExpansion || (!arg.literal && /[$`]/.test(arg.text))) return false;
+			const flagName = arg.text.includes("=") ? arg.text.slice(0, arg.text.indexOf("=")) : arg.text;
+			if (PROSE_SIBLING_JS_RUNNER_BLOCKED_FLAGS.has(flagName)) return false;
+			if (argumentReferencesWrittenTarget(arg.text, written)) return false;
+		}
+		return true;
+	}
+	return false;
+}
+
+/**
+ * Strict whole-command allowlist required before ANY quoted heredoc in `command`
+ * may be treated as literal prose (`ignoreOpaque = true`). Rejects ALL variable
+ * assignments (`NAME=...`, `NAME[...]=...`), unquoted escapes, pipes, process
+ * substitutions, here-strings, and compound blocks, and requires EVERY command
+ * segment in the script to be either a verified `cat`/`tee` prose-sink heredoc,
+ * a verified `git`/`gh` prose-substitution host, or an explicitly allowlisted
+ * non-executing sibling command that cannot execute written files.
+ */
+function passesProseSinkWholeCommandPreChecks(command: string, spans: readonly CommandSpan[]): boolean {
+	const written: ProseWrittenTargets = {
+		normalized: new Set<string>(),
+		basenames: new Set<string>(),
+		stems: new Set<string>(),
+		parentDirs: new Set<string>(),
+		touchesGitDir: false,
+		touchesJsManifest: false,
+		touchesCargoManifest: false,
+	};
+	const parsedSpans: { span: CommandSpan; raw: ParsedShellWord[]; isHeredocSink: boolean }[] = [];
+	for (const span of spans) {
+		const beforeChar = span.start > 0 ? command[span.start - 1] : undefined;
+		const afterChar = span.end < command.length ? command[span.end] : undefined;
+		if (beforeChar === "(" || beforeChar === ")" || afterChar === "(" || afterChar === ")") return false;
+		if (afterChar === "|" && command[span.end + 1] !== "|") return false;
+		if (beforeChar === "|" && command[span.start - 2] !== "|") return false;
+		const raw = splitCommandWords(span.text, "posix");
+		if (raw.length === 0) continue;
+		let hasHeredocRedirect = false;
 		for (const word of raw) {
+			if (!word.quotedStart && PROSE_ASSIGNMENT_TOKEN.test(word.text)) return false;
 			if (!word.quotedStart && word.text.startsWith("<<<")) return false;
-			if (!word.quotedStart && (word.text === "{" || word.text === "}")) return false;
+			if (!word.quotedStart && (word.text === "{" || word.text === "}" || word.text === "!")) return false;
+			if (!word.quotedStart && !word.hasEscape && PROSE_SINK_HEREDOC_REDIRECT.test(word.text)) {
+				hasHeredocRedirect = true;
+			}
 		}
-		const head = raw[i];
-		if (!head) continue;
-		if (head.text.includes("()")) return false;
-		if (head.hasCommandSubstitution || head.unquotedExpansion || /^[$`]/.test(head.text)) return false;
-		const cmdName = processCommandName(head.text);
-		if (DECLARATION_BUILTINS.has(cmdName)) {
-			if (raw.slice(i + 1).some(arg => PROSE_SINK_DISALLOWED_ASSIGNMENTS.test(arg.text))) return false;
+		if (hasHeredocRedirect) {
+			if (!isProseSinkHeredocSegment(span.text)) return false;
+			collectProseSinkWrittenTargets(span.text, written);
+			parsedSpans.push({ span, raw, isHeredocSink: true });
+			continue;
 		}
-		if (PROSE_SINK_SHELL_MUTATORS_AND_COMPOUNDS.has(cmdName)) return false;
+		parsedSpans.push({ span, raw, isHeredocSink: false });
+	}
+	for (const entry of parsedSpans) {
+		if (entry.isHeredocSink) continue;
+		if (entry.raw.some(w => w.hasCommandSubstitution)) {
+			if (entry.raw.some(w => w.hasEscape)) return false;
+			if (!isAllowedProseSubHostSpan(entry.span.text)) return false;
+			const headName = resolveAllowlistedCommandName(entry.raw[0]!);
+			if (headName === "git" && written.touchesGitDir) return false;
+			continue;
+		}
+		if (!isAllowedProseSiblingSpan(entry.raw, written)) return false;
 	}
 	return true;
 }
@@ -5300,10 +5705,19 @@ function isAllowedProseSubHostSpan(spanText: string): boolean {
 	const raw = splitCommandWords(spanText, "posix");
 	if (raw.length < 3) return false;
 	for (const word of raw) {
+		if (word.hasEscape) return false;
 		if (!word.quotedStart && POSIX_REDIRECT_WORD.test(word.text)) return false;
 	}
 	const head = raw[0]!;
-	if (head.hasCommandSubstitution || head.unquotedExpansion || /[$`=]/.test(head.text)) return false;
+	if (
+		head.quotedStart ||
+		head.literal ||
+		head.hasCommandSubstitution ||
+		head.unquotedExpansion ||
+		/[$`=]/.test(head.text)
+	) {
+		return false;
+	}
 	if (PROSE_SUB_GIT_COMMANDS.has(head.text)) {
 		let idx = 1;
 		while (idx < raw.length) {
@@ -5464,6 +5878,7 @@ function recursiveDeleteInText(
 	allowProseSink = true,
 	resolvedHome?: string,
 	heredocDepth = 0,
+	noComments = false,
 ): string | undefined {
 	if (depth > MAX_INTERPRETED_SHELL_DEPTH) return ignoreOpaque ? undefined : OPAQUE_SHELL_DENIAL;
 	const home = resolvedHome ?? (syntax === "posix" ? resolveGuardHome(env) : "");
@@ -5475,7 +5890,9 @@ function recursiveDeleteInText(
 		quotedHeredocBodies,
 		substitutionSpanIndices,
 		heredocBudget,
-		...(ignoreOpaque ? { continuePastUnclosed: true } : {}),
+		...(noComments ? { noComments: true } : {}),
+		...(ignoreOpaque || noComments ? { continuePastUnclosed: true } : {}),
+		...(outSpanState?.condTracker !== undefined ? { condTracker: outSpanState.condTracker } : {}),
 		...(outSpanState?.visitedFreshLineStarts !== undefined
 			? {
 					visitedFreshLineStarts: outSpanState.visitedFreshLineStarts,
@@ -5495,11 +5912,14 @@ function recursiveDeleteInText(
 			outSpanState.heredocRestartOffsets = spanState.heredocRestartOffsets;
 		}
 	}
-	if ((spanState.unclosed || spanState.heredocLimitExceeded) && !ignoreOpaque) return OPAQUE_SHELL_DENIAL;
+	if ((spanState.heredocLimitExceeded || (!noComments && spanState.unclosed)) && !ignoreOpaque) {
+		return OPAQUE_SHELL_DENIAL;
+	}
 	const prosePreChecksPass =
 		heredocs &&
 		allowProseSink &&
 		!inEval &&
+		(quotedHeredocBodies.length > 0 || substitutions.length > 0) &&
 		(syntax !== "posix" || passesProseSinkWholeCommandPreChecks(command, spans));
 	for (let subIdx = 0; subIdx < substitutions.length; subIdx += 1) {
 		const sub = substitutions[subIdx]!;
@@ -5629,16 +6049,29 @@ function recursiveDeleteInText(
 			for (const name of reboundNames(raw.slice(commandIndex), watched)) {
 				stagedCarried.push({ name, value: undefined });
 			}
-			const expanded = raw.map(word => {
+			const expanded = new Array<ExpandedWord & CommandWord>(raw.length);
+			for (let idx = 0; idx < raw.length; idx += 1) {
+				const word = raw[idx]!;
 				const resolved = expandWord(word, home, spanEnv);
-				return {
-					...resolved,
-					...(word.quotedStart ? { quotedStart: true as const } : {}),
-					...(word.unquotedExpansion ? { unquotedExpansion: true as const } : {}),
-					...(word.hasCommandSubstitution ? { hasCommandSubstitution: true as const } : {}),
-					literal: word.literal,
-				};
-			});
+				const out: ExpandedWord & CommandWord = resolved.unmodelled
+					? {
+							text: resolved.text,
+							unknown: resolved.unknown,
+							emptied: resolved.emptied,
+							unmodelled: true,
+							literal: word.literal,
+						}
+					: {
+							text: resolved.text,
+							unknown: resolved.unknown,
+							emptied: resolved.emptied,
+							literal: word.literal,
+						};
+				if (word.quotedStart) out.quotedStart = true;
+				if (word.unquotedExpansion) out.unquotedExpansion = true;
+				if (word.hasCommandSubstitution) out.hasCommandSubstitution = true;
+				expanded[idx] = out;
+			}
 			if (isHostIsolatedContainerRun(expanded)) continue;
 			words = expanded;
 		}
@@ -5662,7 +6095,7 @@ function recursiveDeleteInText(
 	// earlier real heredocs with apostrophes cannot flip quote parity for a later
 	// false heredoc, while remaining linear-time).
 	if (heredocs && syntax === "posix" && spanState.sawHeredoc) {
-		const strictFlat = !ignoreOpaque && (spanState.sawNonProseHeredoc === true || !prosePreChecksPass);
+		const strictFlat = !ignoreOpaque && spanState.sawNonProseHeredoc === true;
 		const flatSource =
 			strictFlat && prosePreChecksPass ? blankProseHeredocRanges(command, quotedHeredocBodies) : command;
 		const flatIgnoreOpaque = !strictFlat;
@@ -5719,6 +6152,73 @@ function recursiveDeleteInText(
 					pending.push(tailOffset);
 					tailRestarts += 1;
 				}
+			}
+		}
+	}
+	// Inside `[[ ... ]]` conditional expressions (including after `time -p`, `coproc`,
+	// line-continued `[\\\n[`, or `]]` inside regex alternations), `#` is a literal
+	// pattern character rather than a comment introducer. Run a bounded linear
+	// `noComments` pass whenever both `#` and `[[` (or `[\\\n[`) appear, restarting
+	// at any `[[` opener not yet visited unquoted at top level.
+	if (!noComments && syntax === "posix" && command.includes("#")) {
+		const noCommentSource = prosePreChecksPass ? blankProseHeredocRanges(command, quotedHeredocBodies) : command;
+		const tracker = createCondVisitTracker(noCommentSource);
+		if (tracker) {
+			const visitedFreshLineStarts = new Set<number>();
+			const visitedFreshWithEquals = new Set<number>();
+			const charBudget = maxFlatScanChars(noCommentSource.length);
+			let restarts = 0;
+			let equalsRestarts = 0;
+			let charsScanned = 0;
+			const scanCondOffset = (
+				offset: number,
+				seedCarried?: ReadonlyMap<string, CarriedVarEntry>,
+			): string | undefined => {
+				restarts += 1;
+				if (restarts > MAX_COND_NOCOMMENT_RESTARTS || charsScanned > charBudget) {
+					return ignoreOpaque ? undefined : OPAQUE_SHELL_DENIAL;
+				}
+				if (offset === 0 || noCommentSource[offset - 1] === "\n") {
+					visitedFreshLineStarts.add(offset);
+				}
+				const slice = offset === 0 ? noCommentSource : noCommentSource.slice(offset);
+				const condState: CommandSpanState = {
+					heredocBudget,
+					condTracker: tracker,
+					visitedFreshLineStarts,
+					visitedFreshWithEquals,
+					absoluteOffset: offset,
+					stopAtVisitedFresh: true,
+					useEqualsVisitedFresh: equalsRestarts >= MAX_EQUALS_CARRIED_RESTARTS,
+				};
+				const condDenial = recursiveDeleteInText(
+					slice,
+					env,
+					syntax,
+					depth,
+					findAction,
+					seedCarried,
+					inEval,
+					ignoreOpaque,
+					false,
+					condState,
+					false,
+					home,
+					heredocDepth,
+					true,
+				);
+				if (condDenial) return condDenial;
+				charsScanned += condState.charsScanned ?? slice.length;
+				if (slice.includes("=")) equalsRestarts += 1;
+				return undefined;
+			};
+			const firstDenial = scanCondOffset(0, initialCarried);
+			if (firstDenial) return firstDenial;
+			for (let i = 0; i < tracker.offsets.length; i += 1) {
+				if (tracker.visited[i] === 1) continue;
+				tracker.visited[i] = 1;
+				const nextDenial = scanCondOffset(tracker.offsets[i]!, carried);
+				if (nextDenial) return nextDenial;
 			}
 		}
 	}
@@ -5919,10 +6419,11 @@ function findCriticalBashRiskInSpans(
 		for (let position = 0; position < words.length; position += 1) {
 			const interpreted = findRiskInInterpretedShell(words, position, home, extraProtectedPaths, env, cwd, depth);
 			if (interpreted) return interpreted;
+			const commandName = basename(words[position]!.text);
+			if (!DESTRUCTIVE_VERBS.has(commandName)) continue;
 			const argv = words.slice(position);
 			if (!isRecursiveDelete(argv)) continue;
 
-			const commandName = basename(argv[0]!.text);
 			for (let index = 1; index < argv.length; index += 1) {
 				const candidate = argv[index]!;
 				if (isFlag(candidate)) continue;
@@ -5976,55 +6477,73 @@ export function findCriticalBashRisk(
 		};
 	}
 	const primary = findCriticalBashRiskInSpans(spans, home, extraProtectedPaths, env, cwd, depth);
-	if (primary?.severity === "destroys" || !state.sawHeredoc) return primary;
+	if (primary?.severity === "destroys") return primary;
 	let fallback: CriticalBashRisk | undefined = primary;
-	const visitedFreshLineStarts = new Set<number>();
-	const visitedFreshWithEquals = new Set<number>();
-	const initialOffsets = collectFlatRestartOffsets(command, state);
-	const queued = new Set<number>(initialOffsets);
-	const pending = [...initialOffsets];
-	const charBudget = maxFlatScanChars(command.length);
-	let tailRestarts = 0;
-	let equalsRestarts = 0;
-	let restarts = 0;
-	let charsScanned = 0;
-	for (let idx = 0; idx < pending.length; idx += 1) {
-		const flatOffset = pending[idx]!;
-		if (flatOffset > command.length) continue;
-		if (flatOffset > 0 && visitedFreshLineStarts.has(flatOffset)) continue;
-		restarts += 1;
-		if (restarts > MAX_FLAT_HEREDOC_RESTARTS || charsScanned > charBudget) {
+	if (state.sawHeredoc) {
+		const visitedFreshLineStarts = new Set<number>();
+		const visitedFreshWithEquals = new Set<number>();
+		const initialOffsets = collectFlatRestartOffsets(command, state);
+		const queued = new Set<number>(initialOffsets);
+		const pending = [...initialOffsets];
+		const charBudget = maxFlatScanChars(command.length);
+		let tailRestarts = 0;
+		let equalsRestarts = 0;
+		let restarts = 0;
+		let charsScanned = 0;
+		for (let idx = 0; idx < pending.length; idx += 1) {
+			const flatOffset = pending[idx]!;
+			if (flatOffset > command.length) continue;
+			if (flatOffset > 0 && visitedFreshLineStarts.has(flatOffset)) continue;
+			restarts += 1;
+			if (restarts > MAX_FLAT_HEREDOC_RESTARTS || charsScanned > charBudget) {
+				return {
+					command: "heredoc",
+					argument: "<<",
+					reason: "command exceeds the heredoc inspection limit, so there is no telling what it deletes",
+					severity: "destroys",
+				};
+			}
+			if (flatOffset === 0 || command[flatOffset - 1] === "\n") {
+				visitedFreshLineStarts.add(flatOffset);
+			}
+			const slice = flatOffset === 0 ? command : command.slice(flatOffset);
+			const flatState: CommandSpanState = {
+				visitedFreshLineStarts,
+				visitedFreshWithEquals,
+				absoluteOffset: flatOffset,
+				stopAtVisitedFresh: true,
+				useEqualsVisitedFresh: equalsRestarts >= MAX_EQUALS_CARRIED_RESTARTS,
+			};
+			const flatSpans = splitCommandSpans(slice, false, "posix", undefined, flatState, false);
+			charsScanned += flatState.charsScanned ?? slice.length;
+			const flat = findCriticalBashRiskInSpans(flatSpans, home, extraProtectedPaths, env, cwd, depth);
+			if (flat?.severity === "destroys") return flat;
+			fallback ??= flat;
+			if (slice.includes("=")) equalsRestarts += 1;
+			if (flatState.unclosedQuoteIndex !== undefined && tailRestarts < MAX_UNCLOSED_QUOTE_TAIL_RESTARTS) {
+				const tailOffset = flatOffset + flatState.unclosedQuoteIndex + 1;
+				if (tailOffset <= command.length && !queued.has(tailOffset)) {
+					queued.add(tailOffset);
+					pending.push(tailOffset);
+					tailRestarts += 1;
+				}
+			}
+		}
+	}
+	if (command.includes("#")) {
+		const cond = splitNoCommentCondSpans(command, false);
+		if (cond.limitExceeded) {
 			return {
-				command: "heredoc",
-				argument: "<<",
-				reason: "command exceeds the heredoc inspection limit, so there is no telling what it deletes",
+				command: "conditional",
+				argument: "[[",
+				reason: "command exceeds the conditional inspection limit, so there is no telling what it deletes",
 				severity: "destroys",
 			};
 		}
-		if (flatOffset === 0 || command[flatOffset - 1] === "\n") {
-			visitedFreshLineStarts.add(flatOffset);
-		}
-		const slice = flatOffset === 0 ? command : command.slice(flatOffset);
-		const flatState: CommandSpanState = {
-			visitedFreshLineStarts,
-			visitedFreshWithEquals,
-			absoluteOffset: flatOffset,
-			stopAtVisitedFresh: true,
-			useEqualsVisitedFresh: equalsRestarts >= MAX_EQUALS_CARRIED_RESTARTS,
-		};
-		const flatSpans = splitCommandSpans(slice, false, "posix", undefined, flatState, false);
-		charsScanned += flatState.charsScanned ?? slice.length;
-		const flat = findCriticalBashRiskInSpans(flatSpans, home, extraProtectedPaths, env, cwd, depth);
-		if (flat?.severity === "destroys") return flat;
-		fallback ??= flat;
-		if (slice.includes("=")) equalsRestarts += 1;
-		if (flatState.unclosedQuoteIndex !== undefined && tailRestarts < MAX_UNCLOSED_QUOTE_TAIL_RESTARTS) {
-			const tailOffset = flatOffset + flatState.unclosedQuoteIndex + 1;
-			if (tailOffset <= command.length && !queued.has(tailOffset)) {
-				queued.add(tailOffset);
-				pending.push(tailOffset);
-				tailRestarts += 1;
-			}
+		if (cond.spans.length > 0) {
+			const condRisk = findCriticalBashRiskInSpans(cond.spans, home, extraProtectedPaths, env, cwd, depth);
+			if (condRisk?.severity === "destroys") return condRisk;
+			fallback ??= condRisk;
 		}
 	}
 	return fallback;
@@ -6046,6 +6565,7 @@ function findTruncatingWriteRisk(words: ExpandedWord[], home: string): CriticalB
 	if (normalizedHome === "") return undefined;
 
 	for (const [index, word] of words.entries()) {
+		if (!word.text.includes(">")) continue;
 		// `> path`, `1> path`, `>path` and `2>path`, but never `>>`.
 		const match = /^\d*>(?!>)(.*)$/.exec(word.text);
 		if (!match) continue;
@@ -6313,6 +6833,10 @@ export function bashCredentialTargets(command: string, env: NodeJS.ProcessEnv = 
 	if (state.sawHeredoc && !state.heredocLimitExceeded) {
 		collect(splitFlatCommandSpansWithTails(command, false, collectFlatRestartOffsets(command, state)).spans);
 	}
+	if (!state.heredocLimitExceeded && command.includes("#")) {
+		const cond = splitNoCommentCondSpans(command, false);
+		if (cond.spans.length > 0) collect(cond.spans);
+	}
 	return Array.from(found);
 }
 /**
@@ -6373,7 +6897,15 @@ export function isHomedirUnsafePackageCommand(command: string): boolean {
 	if (hasHomedirUnsafePackageInSpans(primarySpans)) {
 		return true;
 	}
-	if (!state.sawHeredoc) return false;
-	const flat = splitFlatCommandSpansWithTails(command, false, collectFlatRestartOffsets(command, state));
-	return flat.limitExceeded || hasHomedirUnsafePackageInSpans(flat.spans);
+	if (state.sawHeredoc) {
+		const flat = splitFlatCommandSpansWithTails(command, false, collectFlatRestartOffsets(command, state));
+		if (flat.limitExceeded || hasHomedirUnsafePackageInSpans(flat.spans)) return true;
+	}
+	if (command.includes("#")) {
+		const cond = splitNoCommentCondSpans(command, false);
+		if (cond.limitExceeded || (cond.spans.length > 0 && hasHomedirUnsafePackageInSpans(cond.spans))) {
+			return true;
+		}
+	}
+	return false;
 }
