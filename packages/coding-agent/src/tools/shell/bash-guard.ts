@@ -518,24 +518,47 @@ interface PendingHeredoc {
 const HEREDOC_DATA_SINKS = new Set([
 	"cat",
 	"tee",
-	"git",
-	"gh",
+	"wc",
 	"base64",
 	"sha256sum",
 	"md5sum",
-	"wc",
-	"tr",
-	"cut",
 	"sort",
 	"uniq",
-	"diff",
-	"cmp",
-	"cp",
-	"grep",
-	"rg",
+	"cut",
+	"tr",
 	"head",
 	"tail",
+	"diff",
+	"cmp",
+	"grep",
+	"rg",
 	"jq",
+	"gh",
+]);
+
+const HEREDOC_UNSAFE_COMPOUND_KEYWORDS = new Set([
+	"if",
+	"then",
+	"elif",
+	"else",
+	"fi",
+	"for",
+	"select",
+	"while",
+	"until",
+	"do",
+	"done",
+	"case",
+	"esac",
+	"function",
+	"coproc",
+	"exec",
+	"eval",
+	"source",
+	".",
+	"alias",
+	"shopt",
+	"trap",
 ]);
 
 const POSIX_REDIRECT_WORD = /^(?:\d+|\{[A-Za-z_][A-Za-z0-9_]*\})?(?:<<<|<<-|<<|>>|<>|<&|>&|>\||&>>|&>|<|>)(.*)$/;
@@ -824,6 +847,230 @@ function extractUnquotedHeredocSubstitutions(body: string, substitutions?: strin
 	}
 }
 
+function commandHasUnsafeHeredocContext(line: string, ignoreComments: boolean): boolean {
+	let quote: '"' | "'" | undefined;
+	let braceDepth = 0;
+	let wordStart = true;
+	let cmdPos = true;
+	let expectRedirectTarget = false;
+	let prevUnescapedGt = false;
+	const pendingHeredocs: Pick<PendingHeredoc, "delimiter" | "stripTabs">[] = [];
+	const consumeNewline = (newlineIndex: number): number | undefined => {
+		wordStart = true;
+		cmdPos = true;
+		expectRedirectTarget = false;
+		prevUnescapedGt = false;
+		if (pendingHeredocs.length === 0) return newlineIndex;
+		const consumed = consumeHeredocsStrict(line, newlineIndex + 1, pendingHeredocs);
+		pendingHeredocs.length = 0;
+		if (!consumed.terminated) return undefined;
+		return consumed.end - 1;
+	};
+	for (let index = 0; index < line.length; index += 1) {
+		const ch = line[index]!;
+		if (isShellEscape(ch, quote, "posix") && index + 1 < line.length) {
+			if (!quote && line[index + 1] === "\n") {
+				index += 1;
+				continue;
+			}
+			wordStart = false;
+			if (!quote) {
+				if (expectRedirectTarget) expectRedirectTarget = false;
+				else cmdPos = false;
+			}
+			prevUnescapedGt = false;
+			index += 1;
+			continue;
+		}
+		if (!quote && ch === "$" && line[index + 1] === "'") {
+			const found = ansiCQuoteEnd(line, index + 2);
+			if (found === -1) return true;
+			wordStart = false;
+			if (expectRedirectTarget) expectRedirectTarget = false;
+			else cmdPos = false;
+			prevUnescapedGt = false;
+			index = found - 1;
+			continue;
+		}
+		if (quote !== "'" && ch === "$" && line[index + 1] === "(") {
+			const found = commandSubstitutionEnd(line, index + 1, "posix");
+			if (found === -1) return true;
+			wordStart = false;
+			if (!quote) {
+				if (expectRedirectTarget) expectRedirectTarget = false;
+				else cmdPos = false;
+			}
+			prevUnescapedGt = false;
+			index = found - 1;
+			continue;
+		}
+		if (quote !== "'" && ch === "`") {
+			const end = backtickEnd(line, index + 1);
+			if (end === -1) return true;
+			wordStart = false;
+			if (!quote) {
+				if (expectRedirectTarget) expectRedirectTarget = false;
+				else cmdPos = false;
+			}
+			prevUnescapedGt = false;
+			index = end;
+			continue;
+		}
+		if (quote) {
+			if (ch === quote) quote = undefined;
+			prevUnescapedGt = false;
+			continue;
+		}
+		if (ch === "$" && line[index + 1] === "{") {
+			braceDepth += 1;
+			wordStart = false;
+			if (expectRedirectTarget) expectRedirectTarget = false;
+			else cmdPos = false;
+			prevUnescapedGt = false;
+			index += 1;
+			continue;
+		}
+		if (braceDepth > 0 && ch === "}") {
+			braceDepth -= 1;
+			wordStart = false;
+			cmdPos = false;
+			prevUnescapedGt = false;
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+			wordStart = false;
+			if (expectRedirectTarget) expectRedirectTarget = false;
+			else cmdPos = false;
+			prevUnescapedGt = false;
+			continue;
+		}
+		if (braceDepth === 0 && (ch === "{" || ch === "}" || ch === "(" || ch === ")")) {
+			return true;
+		}
+		if (ignoreComments && braceDepth === 0 && ch === "#" && wordStart) {
+			const newline = line.indexOf("\n", index);
+			if (newline === -1) break;
+			const next = consumeNewline(newline);
+			if (next === undefined) return true;
+			index = next;
+			continue;
+		}
+		if (ch === "\n") {
+			const next = consumeNewline(index);
+			if (next === undefined) return true;
+			index = next;
+			continue;
+		}
+		if (
+			braceDepth === 0 &&
+			ch === "<" &&
+			line[index + 1] === "<" &&
+			line[index + 2] !== "<" &&
+			line[index - 1] !== "<"
+		) {
+			const opener = parseHeredocOpener(line, index);
+			if (opener) {
+				pendingHeredocs.push({ delimiter: opener.delimiter, stripTabs: opener.stripTabs });
+				wordStart = false;
+				expectRedirectTarget = false;
+				prevUnescapedGt = false;
+				index = opener.end - 1;
+				continue;
+			}
+		}
+		if (ch === "|" && prevUnescapedGt) {
+			prevUnescapedGt = false;
+			wordStart = false;
+			expectRedirectTarget = true;
+			continue;
+		}
+		if (braceDepth === 0 && ch === "|") {
+			if (line[index + 1] === "|") {
+				index += 1;
+				wordStart = true;
+				cmdPos = true;
+				expectRedirectTarget = false;
+				prevUnescapedGt = false;
+				continue;
+			}
+			return true;
+		}
+		if (braceDepth === 0 && (ch === ";" || ch === "&")) {
+			if (ch === "&" && (line[index + 1] === ">" || line[index - 1] === ">" || line[index - 1] === "<")) {
+				prevUnescapedGt = false;
+				wordStart = false;
+				expectRedirectTarget = true;
+				continue;
+			}
+			if (ch === "&" && line[index + 1] === "&") index += 1;
+			wordStart = true;
+			cmdPos = true;
+			expectRedirectTarget = false;
+			prevUnescapedGt = false;
+			continue;
+		}
+		if (ch === " " || ch === "\t" || ch === "\r") {
+			wordStart = true;
+			prevUnescapedGt = false;
+			continue;
+		}
+		if (braceDepth === 0 && (ch === "<" || ch === ">")) {
+			wordStart = false;
+			expectRedirectTarget = true;
+			prevUnescapedGt = ch === ">";
+			continue;
+		}
+		if (braceDepth === 0 && wordStart) {
+			let end = index;
+			while (end < line.length && !/[\s;|&(){}<>'"\\$`]/.test(line[end]!)) end += 1;
+			if (end > index) {
+				const word = line.slice(index, end);
+				const next = line[end] ?? "";
+				if (/^\d+$/.test(word) && (next === "<" || next === ">")) {
+					wordStart = false;
+					prevUnescapedGt = false;
+					index = end - 1;
+					continue;
+				}
+				const atBoundary = next === "" || /[\s;|&(){}<>]/.test(next);
+				if (expectRedirectTarget) {
+					expectRedirectTarget = false;
+					wordStart = false;
+					prevUnescapedGt = false;
+					index = end - 1;
+					continue;
+				}
+				if (atBoundary && cmdPos) {
+					if (HEREDOC_UNSAFE_COMPOUND_KEYWORDS.has(word)) return true;
+					if (
+						word === "command" ||
+						word === "builtin" ||
+						word === "time" ||
+						word === "!" ||
+						/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)
+					) {
+						wordStart = false;
+						prevUnescapedGt = false;
+						index = end - 1;
+						continue;
+					}
+				}
+				wordStart = false;
+				cmdPos = false;
+				prevUnescapedGt = false;
+				index = end - 1;
+				continue;
+			}
+		}
+		wordStart = false;
+		if (expectRedirectTarget) expectRedirectTarget = false;
+		else cmdPos = false;
+		prevUnescapedGt = false;
+	}
+	return quote !== undefined || braceDepth > 0 || pendingHeredocs.length > 0;
+}
+
 /**
  * The same split, keeping where in the line each command sat.
  *
@@ -845,7 +1092,7 @@ export function splitCommandSpans(
 	let braceDepth = 0;
 	let prevUnescapedRedirect = false;
 	let prevUnescapedGt = false;
-	let lineHasPipeOrGroup = false;
+	let unsafeHeredocContext: boolean | undefined;
 	const pendingHeredocs: PendingHeredoc[] = [];
 	const push = (end: number): void => {
 		const text = current.trim();
@@ -860,19 +1107,21 @@ export function splitCommandSpans(
 		prevUnescapedGt = false;
 		let nextPos = newlineIndex;
 		if (pendingHeredocs.length > 0) {
+			if (unsafeHeredocContext === undefined) {
+				unsafeHeredocContext = syntax !== "posix" || commandHasUnsafeHeredocContext(line, ignoreComments);
+			}
 			let bodyPos = newlineIndex + 1;
 			for (const heredoc of pendingHeredocs) {
 				const consumed = consumeHeredocBody(line, bodyPos, heredoc);
 				bodyPos = consumed.nextPos;
 				const body = line.slice(consumed.bodyStart, consumed.bodyEnd);
 				const ownerSpan = spans[heredoc.spanIndex]?.text ?? "";
-				const pureSink = !lineHasPipeOrGroup && ownerSpan !== "" && isPureHeredocDataSink(ownerSpan);
+				const pureSink = !unsafeHeredocContext && ownerSpan !== "" && isPureHeredocDataSink(ownerSpan);
 				if (heredoc.quoted && heredoc.plainQuoted && pureSink) {
 					continue;
 				}
-				if (!heredoc.quoted && substitutions !== undefined && pureSink) {
+				if (!heredoc.quoted && substitutions !== undefined) {
 					extractUnquotedHeredocSubstitutions(body, substitutions, state);
-					continue;
 				}
 				const nestedSpans = splitCommandSpans(body, ignoreComments, syntax, substitutions, state);
 				for (const nested of nestedSpans) {
@@ -887,7 +1136,6 @@ export function splitCommandSpans(
 			nextPos = bodyPos - 1;
 			pendingHeredocs.length = 0;
 		}
-		lineHasPipeOrGroup = false;
 		return nextPos;
 	};
 	for (let index = 0; index < line.length; index += 1) {
@@ -1021,9 +1269,6 @@ export function splitCommandSpans(
 				continue;
 			}
 		}
-		if (syntax === "posix" && braceDepth === 0 && (character === "{" || character === "}")) {
-			lineHasPipeOrGroup = true;
-		}
 		if (ignoreComments && braceDepth === 0 && character === "#" && wordStart) {
 			const newline = line.indexOf("\n", index);
 			if (newline === -1) break;
@@ -1040,14 +1285,6 @@ export function splitCommandSpans(
 			(syntax === "powershell" && (character === "{" || character === "}"))
 		) {
 			push(index);
-			if (
-				syntax === "posix" &&
-				(character === "(" ||
-					character === ")" ||
-					(character === "|" && line[index + 1] !== "|" && line[index - 1] !== "|"))
-			) {
-				lineHasPipeOrGroup = true;
-			}
 			wordStart = true;
 			prevUnescapedRedirect = false;
 			prevUnescapedGt = false;
@@ -1513,6 +1750,7 @@ interface CommandWord {
 	text: string;
 	quotedStart?: true;
 	unquotedExpansion?: true;
+	hasCommandSubstitution?: true;
 	literal?: boolean;
 }
 
@@ -1532,6 +1770,7 @@ function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): Pars
 	let started = false;
 	let quotedStart = false;
 	let unquotedExpansion = false;
+	let hasCommandSubstitution = false;
 	let hasLiveExpansion = false;
 	let quote: '"' | "'" | undefined;
 	const push = (): void => {
@@ -1539,6 +1778,7 @@ function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): Pars
 			const word: ParsedShellWord = { text: current, literal };
 			if (quotedStart) word.quotedStart = true;
 			if (unquotedExpansion) word.unquotedExpansion = true;
+			if (hasCommandSubstitution) word.hasCommandSubstitution = true;
 			words.push(word);
 		}
 		current = "";
@@ -1546,6 +1786,7 @@ function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): Pars
 		started = false;
 		quotedStart = false;
 		unquotedExpansion = false;
+		hasCommandSubstitution = false;
 		hasLiveExpansion = false;
 	};
 	for (let index = 0; index < segment.length; index += 1) {
@@ -1564,6 +1805,7 @@ function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): Pars
 				const stop = endOfCommandSubstitution(segment, index + 1, syntax);
 				literal = false;
 				hasLiveExpansion = true;
+				hasCommandSubstitution = true;
 				current += segment.slice(index, stop);
 				started = true;
 				index = stop - 1;
@@ -1575,6 +1817,7 @@ function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): Pars
 				const stop = end === -1 ? segment.length : end + 1;
 				literal = false;
 				hasLiveExpansion = true;
+				hasCommandSubstitution = true;
 				current += segment.slice(index, stop);
 				started = true;
 				index = stop - 1;
@@ -1612,6 +1855,7 @@ function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): Pars
 			const stop = end === -1 ? segment.length : end + 1;
 			literal = false;
 			hasLiveExpansion = true;
+			hasCommandSubstitution = true;
 			unquotedExpansion = true;
 			current += segment.slice(index, stop);
 			started = true;
@@ -1622,6 +1866,7 @@ function splitCommandWords(segment: string, syntax: ShellSyntax = "posix"): Pars
 			const stop = endOfCommandSubstitution(segment, index + 1, syntax);
 			literal = false;
 			hasLiveExpansion = true;
+			hasCommandSubstitution = true;
 			if (syntax === "posix") unquotedExpansion = true;
 			current += segment.slice(index, stop);
 			started = true;
@@ -3014,6 +3259,58 @@ const EVAL_INIT_SUBCOMMAND_PRODUCERS = new Set([
 ]);
 
 const EVAL_NETWORK_FETCHERS = new Set(["curl", "wget", "fetch"]);
+const EVAL_HTTP_URL = /^https?:\/\/\S+$/i;
+const EVAL_SAFE_SSH_AGENT_SOCKET = /^[A-Za-z0-9._/@:+-]+$/;
+const EVAL_SAFE_SHELL_NAMES = new Set(["bash", "zsh", "sh", "fish", "ksh", "posix", "csh", "tcsh", "pwsh"]);
+const EVAL_UNSAFE_ARG_CHARS = /[\s;|&$(){}'"`\\<>#]/;
+const CURL_SAFE_LONG_FLAGS = new Set(["--silent", "--show-error", "--fail", "--location"]);
+const DIRCOLORS_SAFE_FLAGS = new Set(["-b", "-c", "--sh", "--csh", "--bourne-shell", "--c-shell"]);
+const FNM_SAFE_FLAGS = new Set(["--use-on-cd", "--resolve-engines", "--corepack-enabled"]);
+const OPAM_SAFE_FLAGS = new Set(["--set-root", "--set-switch", "--readonly", "--safe", "--csh", "--fish", "--sexp"]);
+const MISE_SAFE_FLAGS = new Set(["--shims", "--quiet", "-q", "--status"]);
+const ZOXIDE_SAFE_FLAGS = new Set(["--no-cmd"]);
+const STARSHIP_SAFE_FLAGS = new Set(["--print-full-init"]);
+const ENV_INIT_SAFE_FLAGS = new Set(["--no-rehash", "--path"]);
+
+function isSafeNetworkFetcherArgs(name: string, args: readonly CommandWord[]): boolean {
+	let urlCount = 0;
+	let endOfOptions = false;
+	for (let i = 0; i < args.length; i += 1) {
+		const arg = args[i]!.text;
+		if (arg === "" || /\s/.test(arg)) return false;
+		if (!endOfOptions && arg === "--") {
+			endOfOptions = true;
+			continue;
+		}
+		if (!endOfOptions && arg.startsWith("-")) {
+			if (name === "curl") {
+				if (CURL_SAFE_LONG_FLAGS.has(arg) || /^-[sSfL]+$/.test(arg)) continue;
+				return false;
+			}
+			if (name === "wget") {
+				if (arg === "-q" || arg === "--quiet" || arg === "-nv" || arg === "--no-verbose") continue;
+				if (arg === "-O-" || arg === "-qO-" || arg === "--output-document=-") continue;
+				if (arg === "-O" || arg === "-qO" || arg === "--output-document") {
+					if (args[++i]?.text !== "-") return false;
+					continue;
+				}
+				return false;
+			}
+			if (name === "fetch") {
+				if (arg === "-q" || arg === "-o-" || arg === "-qo-") continue;
+				if (arg === "-o" || arg === "-qo") {
+					if (args[++i]?.text !== "-") return false;
+					continue;
+				}
+				return false;
+			}
+			return false;
+		}
+		if (!EVAL_HTTP_URL.test(arg)) return false;
+		urlCount += 1;
+	}
+	return urlCount > 0;
+}
 
 function isSafeSshAgentArgs(args: readonly CommandWord[]): boolean {
 	for (let i = 0; i < args.length; i += 1) {
@@ -3021,15 +3318,51 @@ function isSafeSshAgentArgs(args: readonly CommandWord[]): boolean {
 		if (!arg.startsWith("-") || arg === "-" || arg === "--") return false;
 		for (let pos = 1; pos < arg.length; pos += 1) {
 			const flag = arg[pos]!;
-			if ("aEOPt".includes(flag)) {
-				if (pos === arg.length - 1) {
-					if (i + 1 >= args.length) return false;
-					i += 1;
-				}
+			if (flag === "s" || flag === "c") continue;
+			if (flag === "t") {
+				const attached = arg.slice(pos + 1);
+				const value = attached !== "" ? attached : args[++i]?.text;
+				if (!value || !/^\d+$/.test(value)) return false;
 				break;
 			}
-			if (!"csDdk".includes(flag)) return false;
+			if (flag === "a") {
+				const attached = arg.slice(pos + 1);
+				const value = attached !== "" ? attached : args[++i]?.text;
+				if (!value || !EVAL_SAFE_SSH_AGENT_SOCKET.test(value)) return false;
+				break;
+			}
+			return false;
 		}
+	}
+	return true;
+}
+
+function isSafeEnvProducerArgs(
+	args: readonly CommandWord[],
+	options: {
+		readonly allowDash?: boolean;
+		readonly allowShellFlag?: boolean;
+		readonly booleanFlags?: ReadonlySet<string>;
+	} = {},
+): boolean {
+	for (let i = 0; i < args.length; i += 1) {
+		const arg = args[i]!.text;
+		if (arg === "" || EVAL_UNSAFE_ARG_CHARS.test(arg)) return false;
+		if (EVAL_SAFE_SHELL_NAMES.has(arg)) continue;
+		if (options.allowDash && arg === "-") continue;
+		if (options.booleanFlags?.has(arg)) continue;
+		if (options.allowShellFlag) {
+			if (arg === "-s" || arg === "--shell") {
+				const shell = args[++i]?.text;
+				if (!shell || !EVAL_SAFE_SHELL_NAMES.has(shell)) return false;
+				continue;
+			}
+			if (arg.startsWith("--shell=")) {
+				if (!EVAL_SAFE_SHELL_NAMES.has(arg.slice("--shell=".length))) return false;
+				continue;
+			}
+		}
+		return false;
 	}
 	return true;
 }
@@ -3058,6 +3391,7 @@ function isSafeEvalSubstitutionProducer(subBody: string, env: NodeJS.ProcessEnv)
 			text: resolved.text,
 			...(word.quotedStart ? { quotedStart: true as const } : {}),
 			...(word.unquotedExpansion ? { unquotedExpansion: true as const } : {}),
+			...(word.hasCommandSubstitution ? { hasCommandSubstitution: true as const } : {}),
 			literal: word.literal,
 		});
 	}
@@ -3065,18 +3399,47 @@ function isSafeEvalSubstitutionProducer(subBody: string, env: NodeJS.ProcessEnv)
 	if (!head || head.unquotedExpansion || /[$`~=]/.test(head.text)) return false;
 	const name = basename(head.text);
 	const args = words.slice(1);
-	if (EVAL_NETWORK_FETCHERS.has(name)) return true;
+	if (EVAL_NETWORK_FETCHERS.has(name)) return isSafeNetworkFetcherArgs(name, args);
 	if (name === "ssh-agent") return isSafeSshAgentArgs(args);
-	if (name === "direnv") return args[0]?.text === "hook" || args[0]?.text === "export";
-	if (name === "brew") return args[0]?.text === "shellenv";
-	if (name === "fnm" || name === "opam") return args[0]?.text === "env";
-	if (name === "mise") return args[0]?.text === "activate" || args[0]?.text === "hook-env";
-	if (name === "poetry") return args[0]?.text === "env" && args[1]?.text === "activate";
-	if (name === "dircolors") return true;
-	if (EVAL_INIT_SUBCOMMAND_PRODUCERS.has(name)) return args[0]?.text === "init";
+	if (name === "direnv") {
+		return (
+			(args[0]?.text === "hook" || args[0]?.text === "export") &&
+			args.length === 2 &&
+			EVAL_SAFE_SHELL_NAMES.has(args[1]!.text)
+		);
+	}
+	if (name === "brew") return args[0]?.text === "shellenv" && isSafeEnvProducerArgs(args.slice(1));
+	if (name === "fnm") {
+		return (
+			args[0]?.text === "env" &&
+			isSafeEnvProducerArgs(args.slice(1), { allowShellFlag: true, booleanFlags: FNM_SAFE_FLAGS })
+		);
+	}
+	if (name === "opam") {
+		return args[0]?.text === "env" && isSafeEnvProducerArgs(args.slice(1), { booleanFlags: OPAM_SAFE_FLAGS });
+	}
+	if (name === "mise") {
+		return (
+			(args[0]?.text === "activate" || args[0]?.text === "hook-env") &&
+			isSafeEnvProducerArgs(args.slice(1), { allowShellFlag: true, booleanFlags: MISE_SAFE_FLAGS })
+		);
+	}
+	if (name === "poetry") return args.length === 2 && args[0]?.text === "env" && args[1]?.text === "activate";
+	if (name === "dircolors") return args.length === 0 || (args.length === 1 && DIRCOLORS_SAFE_FLAGS.has(args[0]!.text));
+	if (EVAL_INIT_SUBCOMMAND_PRODUCERS.has(name)) {
+		if (args[0]?.text !== "init") return false;
+		if (name === "zoxide") return isSafeEnvProducerArgs(args.slice(1), { booleanFlags: ZOXIDE_SAFE_FLAGS });
+		if (name === "starship") return isSafeEnvProducerArgs(args.slice(1), { booleanFlags: STARSHIP_SAFE_FLAGS });
+		return isSafeEnvProducerArgs(args.slice(1), { allowDash: true, booleanFlags: ENV_INIT_SAFE_FLAGS });
+	}
 	if (name === "conda" || name === "mamba" || name === "micromamba") {
 		const first = args[0]?.text ?? "";
-		return (first === "shell" || first.startsWith("shell.")) && args[1]?.text === "hook";
+		if (args[1]?.text !== "hook") return false;
+		if (first === "shell") return isSafeEnvProducerArgs(args.slice(2), { allowShellFlag: true });
+		if (first.startsWith("shell.") && EVAL_SAFE_SHELL_NAMES.has(first.slice("shell.".length))) {
+			return isSafeEnvProducerArgs(args.slice(2), { allowShellFlag: true });
+		}
+		return false;
 	}
 	return false;
 }
@@ -3093,10 +3456,19 @@ function wholeCommandSubstitutionBody(text: string): string | undefined {
 	return undefined;
 }
 
-function extractFishScripts(args: readonly CommandWord[]): string[] {
-	const scripts: string[] = [];
+function slicedScriptWord(arg: CommandWord, text: string): CommandWord {
+	return {
+		text,
+		...(arg.hasCommandSubstitution ? { hasCommandSubstitution: true as const } : {}),
+		...(arg.literal !== undefined ? { literal: arg.literal } : {}),
+	};
+}
+
+function extractFishScripts(args: readonly CommandWord[]): CommandWord[] {
+	const scripts: CommandWord[] = [];
 	for (let i = 0; i < args.length; i++) {
-		const text = args[i]!.text;
+		const arg = args[i]!;
+		const text = arg.text;
 		if (text === "--") break;
 		if (!text.startsWith("-") || text === "-") continue;
 		if (text.startsWith("--")) {
@@ -3106,8 +3478,8 @@ function extractFishScripts(args: readonly CommandWord[]): string[] {
 				(flag.length >= 4 && "--command".startsWith(flag)) ||
 				(flag.length >= 5 && "--init-command".startsWith(flag));
 			if (!isScript) continue;
-			if (equals !== -1) scripts.push(text.slice(equals + 1));
-			else if (i + 1 < args.length) scripts.push(args[++i]!.text);
+			if (equals !== -1) scripts.push(slicedScriptWord(arg, text.slice(equals + 1)));
+			else if (i + 1 < args.length) scripts.push(args[++i]!);
 			continue;
 		}
 		for (let pos = 1; pos < text.length; pos++) {
@@ -3118,10 +3490,10 @@ function extractFishScripts(args: readonly CommandWord[]): string[] {
 			}
 			if (flag === "c" || flag === "C") {
 				const attached = text.slice(pos + 1);
-				if (attached) scripts.push(attached);
+				if (attached) scripts.push(slicedScriptWord(arg, attached));
 				else {
 					if (args[i + 1]?.text === "--") i++;
-					if (i + 1 < args.length) scripts.push(args[++i]!.text);
+					if (i + 1 < args.length) scripts.push(args[++i]!);
 				}
 				break;
 			}
@@ -3130,18 +3502,19 @@ function extractFishScripts(args: readonly CommandWord[]): string[] {
 	return scripts;
 }
 
-function extractNuScripts(args: readonly CommandWord[]): string[] {
-	const scripts: string[] = [];
+function extractNuScripts(args: readonly CommandWord[]): CommandWord[] {
+	const scripts: CommandWord[] = [];
 	for (let i = 0; i < args.length; i++) {
-		const text = args[i]!.text;
+		const arg = args[i]!;
+		const text = arg.text;
 		if (text === "--") break;
 		if (!text.startsWith("-") || text === "-") continue;
 		if (text.startsWith("--")) {
 			const equals = text.indexOf("=");
 			const flag = equals === -1 ? text : text.slice(0, equals);
 			if (flag === "--commands" || flag === "--execute") {
-				if (equals !== -1) scripts.push(text.slice(equals + 1));
-				else if (i + 1 < args.length) scripts.push(args[++i]!.text);
+				if (equals !== -1) scripts.push(slicedScriptWord(arg, text.slice(equals + 1)));
+				else if (i + 1 < args.length) scripts.push(args[++i]!);
 			}
 			continue;
 		}
@@ -3149,10 +3522,10 @@ function extractNuScripts(args: readonly CommandWord[]): string[] {
 			const flag = text[pos]!;
 			if (flag === "c" || flag === "e") {
 				const attached = text.slice(pos + 1);
-				if (attached) scripts.push(attached);
+				if (attached) scripts.push(slicedScriptWord(arg, attached));
 				else {
 					if (args[i + 1]?.text === "--") i++;
-					if (i + 1 < args.length) scripts.push(args[++i]!.text);
+					if (i + 1 < args.length) scripts.push(args[++i]!);
 				}
 				break;
 			}
@@ -3162,17 +3535,18 @@ function extractNuScripts(args: readonly CommandWord[]): string[] {
 }
 
 interface ParsedSuInvocation {
-	readonly scripts: string[];
+	readonly scripts: CommandWord[];
 	readonly shell?: string;
 	readonly tailArgs: CommandWord[];
 }
 
 function parseSuInvocation(args: readonly CommandWord[]): ParsedSuInvocation {
-	const scripts: string[] = [];
+	const scripts: CommandWord[] = [];
 	let shell: string | undefined;
 	let tailArgs: CommandWord[] = [];
 	for (let i = 0; i < args.length; i++) {
-		const text = args[i]!.text;
+		const arg = args[i]!;
+		const text = arg.text;
 		if (text === "--") {
 			tailArgs = args.slice(i + 1);
 			break;
@@ -3198,8 +3572,8 @@ function parseSuInvocation(args: readonly CommandWord[]): ParsedSuInvocation {
 				(flag.length >= 3 && "--command".startsWith(flag)) ||
 				(flag.length >= 4 && "--session-command".startsWith(flag));
 			if (!isScript) continue;
-			if (inline !== undefined) scripts.push(inline);
-			else if (i + 1 < args.length) scripts.push(args[++i]!.text);
+			if (inline !== undefined) scripts.push(slicedScriptWord(arg, inline));
+			else if (i + 1 < args.length) scripts.push(args[++i]!);
 			continue;
 		}
 		for (let pos = 1; pos < text.length; pos++) {
@@ -3215,8 +3589,8 @@ function parseSuInvocation(args: readonly CommandWord[]): ParsedSuInvocation {
 			}
 			if (flag === "c") {
 				const attached = text.slice(pos + 1);
-				if (attached) scripts.push(attached);
-				else if (i + 1 < args.length) scripts.push(args[++i]!.text);
+				if (attached) scripts.push(slicedScriptWord(arg, attached));
+				else if (i + 1 < args.length) scripts.push(args[++i]!);
 				break;
 			}
 		}
@@ -3252,7 +3626,8 @@ function extractDynamicScriptArgs(
 					flag === "--init-command" ||
 					flag === "--execute";
 				if (isScript) {
-					if (equals !== -1) scripts.push({ word: { text: text.slice(equals + 1) }, syntax: "posix" });
+					if (equals !== -1)
+						scripts.push({ word: slicedScriptWord(arg, text.slice(equals + 1)), syntax: "posix" });
 					else if (i + 1 < args.length) scripts.push({ word: args[++i]!, syntax: "posix" });
 				}
 				continue;
@@ -3272,29 +3647,27 @@ function extractDynamicScriptArgs(
 				continue;
 			}
 			if (/^-[cC].+/.test(text) && !/^-[a-zA-Z]+$/.test(text)) {
-				scripts.push({ word: { text: text.slice(2) }, syntax: "posix" });
+				scripts.push({ word: slicedScriptWord(arg, text.slice(2)), syntax: "posix" });
 				continue;
 			}
 		}
 		if (POWERSHELL_SCRIPT_FLAG.test(text) && i + 1 < args.length) {
+			const tailWords = args.slice(i + 1);
 			scripts.push({
 				word: {
-					text: args
-						.slice(i + 1)
-						.map(w => w.text)
-						.join(" "),
+					text: tailWords.map(w => w.text).join(" "),
+					...(tailWords.some(w => w.hasCommandSubstitution) ? { hasCommandSubstitution: true as const } : {}),
 				},
 				syntax: "powershell",
 			});
 			break;
 		}
 		if (CMD_SCRIPT_FLAG.test(text) && i + 1 < args.length) {
+			const tailWords = args.slice(i + 1);
 			scripts.push({
 				word: {
-					text: args
-						.slice(i + 1)
-						.map(w => w.text)
-						.join(" "),
+					text: tailWords.map(w => w.text).join(" "),
+					...(tailWords.some(w => w.hasCommandSubstitution) ? { hasCommandSubstitution: true as const } : {}),
 				},
 				syntax: "cmd",
 			});
@@ -3304,6 +3677,68 @@ function extractDynamicScriptArgs(
 	return { opaque: false, scripts };
 }
 
+const MAX_CARRIED_SCRIPT_EXPANSIONS = 16;
+
+function expandCarriedScriptText(
+	script: string,
+	env: NodeJS.ProcessEnv,
+	carried?: ReadonlyMap<string, CarriedVarEntry>,
+): { opaque: true } | { opaque: false; texts: string[]; values: string[] } {
+	if (!script.includes("$")) return { opaque: false, texts: [script], values: [] };
+	const varChoices = new Map<string, readonly string[]>();
+	const referencedValues: string[] = [];
+	const pattern = /\$\{([A-Za-z_][A-Za-z0-9_]*)([^}]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g;
+	for (const match of script.matchAll(pattern)) {
+		const bracedName = match[1];
+		const bracedRest = match[2] ?? "";
+		const bareName = match[3];
+		const name = bracedName ?? bareName;
+		if (!name) continue;
+		const entry = carried?.get(name);
+		if (entry) {
+			if (bracedRest !== "" || entry.opaque || entry.values.size === 0) return { opaque: true };
+			if (!varChoices.has(name)) {
+				const vals = [...entry.values];
+				varChoices.set(name, vals);
+				referencedValues.push(...vals);
+			}
+			continue;
+		}
+		if (bracedRest === "" && !SHELL_MAINTAINED_VARIABLES.has(name)) {
+			const ambient = env[name];
+			if (ambient !== undefined && !isQuietlySubstitutable(ambient) && !varChoices.has(name)) {
+				varChoices.set(name, [ambient]);
+				referencedValues.push(ambient);
+			}
+		}
+	}
+	if (varChoices.size === 0) return { opaque: false, texts: [script], values: [] };
+	let combinations: Map<string, string>[] = [new Map<string, string>()];
+	for (const [name, vals] of varChoices) {
+		if (combinations.length * vals.length > MAX_CARRIED_SCRIPT_EXPANSIONS) return { opaque: true };
+		const next: Map<string, string>[] = [];
+		for (const combo of combinations) {
+			for (const val of vals) {
+				const copy = new Map(combo);
+				copy.set(name, val);
+				next.push(copy);
+			}
+		}
+		combinations = next;
+	}
+	const texts = combinations.map(combo =>
+		script.replace(
+			/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)(?![A-Za-z0-9_])/g,
+			(whole, braced: string | undefined, bare: string | undefined) => {
+				const name = braced ?? bare;
+				if (name !== undefined && combo.has(name)) return combo.get(name)!;
+				return whole;
+			},
+		),
+	);
+	return { opaque: false, texts, values: referencedValues };
+}
+
 function inspectScriptWord(
 	scriptWord: CommandWord,
 	env: NodeJS.ProcessEnv,
@@ -3311,22 +3746,25 @@ function inspectScriptWord(
 	depth: number,
 	findAction: boolean,
 	carried?: ReadonlyMap<string, CarriedVarEntry>,
+	inEval = false,
+	childCarried?: ReadonlyMap<string, CarriedVarEntry>,
 ): string | undefined {
-	if (syntax === "posix" && carried) {
-		const varName = wholeVariableName(scriptWord);
-		if (varName !== undefined) {
-			const entry = carried.get(varName);
-			if (entry) {
-				if (entry.opaque) return OPAQUE_SHELL_DENIAL;
-				for (const val of entry.values) {
-					const denial = recursiveDeleteInText(val, env, syntax, depth + 1, findAction);
-					if (denial) return denial;
-				}
-				return undefined;
-			}
+	if (scriptWord.hasCommandSubstitution) return OPAQUE_SHELL_DENIAL;
+	const innerCarried = childCarried ?? carried;
+	if (syntax === "posix" && !scriptWord.literal) {
+		const expanded = expandCarriedScriptText(scriptWord.text, env, carried);
+		if (expanded.opaque) return OPAQUE_SHELL_DENIAL;
+		for (const val of expanded.values) {
+			const valueDenial = recursiveDeleteInText(val, env, syntax, depth + 1, findAction);
+			if (valueDenial === RECURSIVE_DELETE_DENIAL) return valueDenial;
 		}
+		for (const text of expanded.texts) {
+			const denial = recursiveDeleteInText(text, env, syntax, depth + 1, findAction, innerCarried, inEval);
+			if (denial) return denial;
+		}
+		return undefined;
 	}
-	return recursiveDeleteInText(scriptWord.text, env, syntax, depth + 1, findAction);
+	return recursiveDeleteInText(scriptWord.text, env, syntax, depth + 1, findAction, innerCarried, inEval);
 }
 
 function recursiveDeleteInArgv(
@@ -3336,14 +3774,25 @@ function recursiveDeleteInArgv(
 	depth: number,
 	findAction = false,
 	carried?: ReadonlyMap<string, CarriedVarEntry>,
+	inEval = false,
+	childCarried?: ReadonlyMap<string, CarriedVarEntry>,
 ): string | undefined {
 	if (depth > MAX_INTERPRETED_SHELL_DEPTH) return OPAQUE_SHELL_DENIAL;
 	const unwrapped = unwrapCommandWords(words, syntax);
 	if (!unwrapped) return OPAQUE_SHELL_DENIAL;
 	const command = unwrapped.words;
 	if (unwrapped.shellTail && command.length > 0 && command.some(word => /[\s;&|\n$`]/.test(word.text))) {
+		if (command.some(word => word.hasCommandSubstitution)) return OPAQUE_SHELL_DENIAL;
 		const tailScript = command.map(word => word.text).join(" ");
-		const denial = recursiveDeleteInText(tailScript, env, "posix", depth + 1, findAction);
+		const denial = recursiveDeleteInText(
+			tailScript,
+			env,
+			"posix",
+			depth + 1,
+			findAction,
+			childCarried ?? carried,
+			inEval,
+		);
 		if (denial) return denial;
 	}
 	const headWord = command[0];
@@ -3359,13 +3808,15 @@ function recursiveDeleteInArgv(
 		(executable.includes("$(") || executable.includes("`"));
 	if (hasSubInExecutable) return OPAQUE_SHELL_DENIAL;
 	const dynamicExecutable =
-		(syntax === "cmd" && /%[^%]+%|![^!]+!/.test(executable)) || (/^[$`]/.test(executable) && args[0]?.text !== "=");
+		(syntax === "cmd" && /%[^%]+%|![^!]+!/.test(executable)) ||
+		(/^[$`]/.test(executable) && args[0]?.text !== "=") ||
+		(syntax === "posix" && inEval && headWord !== undefined && !headWord.literal && EXPANSION.test(executable));
 	if (dynamicExecutable) {
 		if (findAction || hasRecursiveDeleteArgs(args, syntax)) return OPAQUE_SHELL_DENIAL;
 		const dynamicScripts = extractDynamicScriptArgs(args, syntax);
 		if (dynamicScripts.opaque) return OPAQUE_SHELL_DENIAL;
 		for (const item of dynamicScripts.scripts) {
-			const denial = inspectScriptWord(item.word, env, item.syntax, depth, findAction, carried);
+			const denial = inspectScriptWord(item.word, env, item.syntax, depth, findAction, carried, false, childCarried);
 			if (denial) return denial;
 		}
 		if (syntax === "posix" && headWord && carried) {
@@ -3373,11 +3824,20 @@ function recursiveDeleteInArgv(
 			if (varName !== undefined) {
 				const entry = carried.get(varName);
 				if (entry) {
-					if (entry.opaque && (args.length === 0 || !headWord.quotedStart)) return OPAQUE_SHELL_DENIAL;
+					if (entry.opaque && (inEval || args.length === 0 || !headWord.quotedStart)) return OPAQUE_SHELL_DENIAL;
 					for (const val of entry.values) {
 						if (!headWord.quotedStart) {
 							const expandedWords = [...splitCommandWords(val, "posix"), ...args];
-							const denial = recursiveDeleteInArgv(expandedWords, env, "posix", depth + 1, findAction);
+							const denial = recursiveDeleteInArgv(
+								expandedWords,
+								env,
+								"posix",
+								depth + 1,
+								findAction,
+								carried,
+								inEval,
+								childCarried,
+							);
 							if (denial) return denial;
 						} else {
 							const denial = recursiveDeleteInArgv(
@@ -3386,10 +3846,21 @@ function recursiveDeleteInArgv(
 								"posix",
 								depth + 1,
 								findAction,
+								carried,
+								inEval,
+								childCarried,
 							);
 							if (denial) return denial;
 							if (args.length === 0) {
-								const textDenial = recursiveDeleteInText(val, env, "posix", depth + 1, findAction);
+								const textDenial = recursiveDeleteInText(
+									val,
+									env,
+									"posix",
+									depth + 1,
+									findAction,
+									carried,
+									inEval,
+								);
 								if (textDenial) return textDenial;
 							}
 						}
@@ -3398,7 +3869,7 @@ function recursiveDeleteInArgv(
 				}
 			}
 		}
-		if (syntax === "posix" && args.length === 0) return OPAQUE_SHELL_DENIAL;
+		if (syntax === "posix" && (inEval || args.length === 0)) return OPAQUE_SHELL_DENIAL;
 	}
 	if (findAction && (RECURSIVE_DELETE_COMMANDS.has(name) || Object.hasOwn(POWERSHELL_REMOVE, name)))
 		return RECURSIVE_DELETE_DENIAL;
@@ -3425,7 +3896,7 @@ function recursiveDeleteInArgv(
 	if (name === "su") {
 		const parsedSu = parseSuInvocation(args);
 		for (const script of parsedSu.scripts) {
-			const denial = inspectScriptWord({ text: script }, env, "posix", depth, findAction, carried);
+			const denial = inspectScriptWord(script, env, "posix", depth, findAction, carried, false, childCarried);
 			if (denial) return denial;
 		}
 		if (parsedSu.tailArgs.length > 0) {
@@ -3437,12 +3908,23 @@ function recursiveDeleteInArgv(
 				depth + 1,
 				findAction,
 				carried,
+				false,
+				childCarried,
 			);
 			if (tailDenial) return tailDenial;
 			const extraScripts = extractDynamicScriptArgs(parsedSu.tailArgs, "posix");
 			if (extraScripts.opaque) return OPAQUE_SHELL_DENIAL;
 			for (const item of extraScripts.scripts) {
-				const denial = inspectScriptWord(item.word, env, item.syntax, depth, findAction, carried);
+				const denial = inspectScriptWord(
+					item.word,
+					env,
+					item.syntax,
+					depth,
+					findAction,
+					carried,
+					false,
+					childCarried,
+				);
 				if (denial) return denial;
 			}
 		}
@@ -3450,14 +3932,14 @@ function recursiveDeleteInArgv(
 	}
 	if (name === "fish") {
 		for (const script of extractFishScripts(args)) {
-			const denial = inspectScriptWord({ text: script }, env, "posix", depth, findAction, carried);
+			const denial = inspectScriptWord(script, env, "posix", depth, findAction, carried, false, childCarried);
 			if (denial) return denial;
 		}
 		return undefined;
 	}
 	if (name === "nu") {
 		for (const script of extractNuScripts(args)) {
-			const denial = inspectScriptWord({ text: script }, env, "posix", depth, findAction, carried);
+			const denial = inspectScriptWord(script, env, "posix", depth, findAction, carried, false, childCarried);
 			if (denial) return denial;
 		}
 		return undefined;
@@ -3478,7 +3960,9 @@ function recursiveDeleteInArgv(
 			const inline = arg.text.slice(flag[0].length);
 			// Direct argv can retain the outer quotes stripped by cmd.
 			const text = ((inline ? `${inline} ` : "") + tail(i + 1)).trim().replace(/^"([\s\S]*)"$/, "$1");
-			scriptWord = { text };
+			const hasSub =
+				arg.hasCommandSubstitution === true || args.slice(i + 1).some(item => item.hasCommandSubstitution === true);
+			scriptWord = { text, ...(hasSub ? { hasCommandSubstitution: true as const } : {}) };
 			break;
 		}
 	} else if (innerSyntax === "powershell") {
@@ -3486,13 +3970,25 @@ function recursiveDeleteInArgv(
 			const arg = args[i]!;
 			if (isEncodedCommand(arg)) return OPAQUE_SHELL_DENIAL;
 			if (POWERSHELL_SCRIPT_FLAG.test(arg.text)) {
-				scriptWord = { text: tail(i + 1) };
+				const tailWords = args.slice(i + 1);
+				scriptWord = {
+					text: tail(i + 1),
+					...(tailWords.some(item => item.hasCommandSubstitution)
+						? { hasCommandSubstitution: true as const }
+						: {}),
+				};
 				break;
 			}
 			if (powerShellFlagName(arg.text) === "file") break;
 			if (powerShellValueFlag(arg.text)) i++;
 			else if (name === "powershell" && !/^[-/]/.test(arg.text)) {
-				scriptWord = { text: tail(i) };
+				const tailWords = args.slice(i);
+				scriptWord = {
+					text: tail(i),
+					...(tailWords.some(item => item.hasCommandSubstitution)
+						? { hasCommandSubstitution: true as const }
+						: {}),
+				};
 				break;
 			}
 		}
@@ -3507,7 +4003,15 @@ function recursiveDeleteInArgv(
 			}
 		}
 		if (name === "eval") {
-			scriptWord = args.length - first === 1 ? args[first] : { text: tail(first) };
+			const evalArgs = args.slice(first);
+			if (evalArgs.some(arg => arg.hasCommandSubstitution)) return OPAQUE_SHELL_DENIAL;
+			scriptWord =
+				evalArgs.length === 1
+					? evalArgs[0]
+					: {
+							text: tail(first),
+							literal: evalArgs.every(arg => arg.literal === true),
+						};
 		} else {
 			scriptWord = args[first];
 		}
@@ -3524,7 +4028,7 @@ function recursiveDeleteInArgv(
 		scriptWord = args[first];
 	}
 	if (!scriptWord?.text) return undefined;
-	return inspectScriptWord(scriptWord, env, innerSyntax, depth, findAction, carried);
+	return inspectScriptWord(scriptWord, env, innerSyntax, depth, findAction, carried, name === "eval", childCarried);
 }
 
 function recordCarriedValue(carried: Map<string, CarriedVarEntry>, name: string, value: string | undefined): void {
@@ -3543,6 +4047,8 @@ function recursiveDeleteInText(
 	syntax: ShellSyntax,
 	depth: number,
 	findAction = false,
+	initialCarried?: ReadonlyMap<string, CarriedVarEntry>,
+	inEval = false,
 ): string | undefined {
 	if (depth > MAX_INTERPRETED_SHELL_DEPTH) return OPAQUE_SHELL_DENIAL;
 	const home = syntax === "posix" ? resolveGuardHome(env) : "";
@@ -3555,6 +4061,11 @@ function recursiveDeleteInText(
 		if (denial) return denial;
 	}
 	const carried = new Map<string, CarriedVarEntry>();
+	if (initialCarried) {
+		for (const [name, entry] of initialCarried) {
+			carried.set(name, { values: new Set(entry.values), opaque: entry.opaque });
+		}
+	}
 	const stagedCarried: { name: string; value: string | undefined }[] = [];
 	for (const { text, start } of spans) {
 		for (const item of stagedCarried) recordCarriedValue(carried, item.name, item.value);
@@ -3569,6 +4080,7 @@ function recursiveDeleteInText(
 		const raw = splitCommandWords(text, syntax);
 		let words: readonly CommandWord[] = raw;
 		let spanEnv = env;
+		let childCarried: Map<string, CarriedVarEntry> | undefined;
 		if (syntax === "posix") {
 			const ownEnv = (): NodeJS.ProcessEnv => {
 				if (spanEnv === env) spanEnv = { ...env };
@@ -3588,6 +4100,7 @@ function recursiveDeleteInText(
 			}
 			const enteringEnv = spanEnv === env ? env : { ...spanEnv };
 			let commandIndex = 0;
+			const prefixAssignments: { name: string; value: string | undefined }[] = [];
 			for (const word of raw) {
 				const assignment = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(word.text);
 				if (!assignment) {
@@ -3609,7 +4122,15 @@ function recursiveDeleteInText(
 							? undefined
 							: expandedVal.text;
 					stagedCarried.push({ name, value: resolvedVal });
+					prefixAssignments.push({ name, value: resolvedVal });
 				}
+			}
+			if (prefixAssignments.length > 0 && commandIndex < raw.length) {
+				childCarried = new Map<string, CarriedVarEntry>();
+				for (const [name, entry] of carried) {
+					childCarried.set(name, { values: new Set(entry.values), opaque: entry.opaque });
+				}
+				for (const item of prefixAssignments) recordCarriedValue(childCarried, item.name, item.value);
 			}
 			const watched = new Set<string>(carried.keys());
 			for (const item of stagedCarried) watched.add(item.name);
@@ -3622,6 +4143,7 @@ function recursiveDeleteInText(
 					...resolved,
 					...(word.quotedStart ? { quotedStart: true as const } : {}),
 					...(word.unquotedExpansion ? { unquotedExpansion: true as const } : {}),
+					...(word.hasCommandSubstitution ? { hasCommandSubstitution: true as const } : {}),
 					literal: word.literal,
 				};
 			});
@@ -3635,6 +4157,8 @@ function recursiveDeleteInText(
 			depth,
 			findAction,
 			syntax === "posix" ? carried : undefined,
+			inEval,
+			syntax === "posix" ? childCarried : undefined,
 		);
 		if (denial) return denial;
 	}
