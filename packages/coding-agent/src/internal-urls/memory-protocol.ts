@@ -7,11 +7,11 @@ import { getAgentDir } from "@veyyon/utils/dirs";
 import { isEnoent } from "@veyyon/utils/fs-error";
 import { errorMessage } from "@veyyon/utils/type-guards";
 import type { Settings } from "../config/settings";
-import { readBasicMemory } from "../memory/basic-memory";
 import { getMnemopiSessionState, type MnemopiScopedMemoryHit, type MnemopiSessionState } from "../memory/mnemopi/state";
 // The path layout, not the memory subsystem: `../memory/local` reaches 558 modules because it asks a model
 // to summarise a session, and `getMemoryRoot` is a path join. `../memory/paths` is 76.
 import { getMemoryRoot } from "../memory/paths";
+import { readBasicMemoryNote } from "../memory/resolve";
 import { AgentRegistry } from "../registry/agent-registry";
 import { buildDirectoryResource, realPathWithinRoot } from "./filesystem-resource";
 import { validateRelativePath } from "./relative-path";
@@ -257,7 +257,7 @@ export class MemoryProtocolHandler implements ProtocolHandler {
 			if (settings?.get("memory.backend") === "basic-memory") {
 				if (!context?.cwd) throw new Error("Basic Memory URL reads require the calling session cwd.");
 				const identifier = resolveBasicMemoryIdentifier(url, namespace);
-				const content = await readBasicMemory(settings, context.cwd, identifier, context.signal);
+				const content = await readBasicMemoryNote(settings, context.cwd, identifier, context.signal);
 				return {
 					url: url.href,
 					content,

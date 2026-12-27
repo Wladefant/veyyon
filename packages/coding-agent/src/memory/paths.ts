@@ -16,9 +16,52 @@
  */
 
 import * as path from "node:path";
-// Owners, not the `@veyyon/utils` barrel: 2 modules against 95.
+// Owner, not the `@veyyon/utils` barrel: 1 module against 95.
 import { getMemoriesDir } from "@veyyon/utils/dirs";
-import { normalizeWindowsDriveLetter, stripWindowsExtendedLengthPathPrefix } from "@veyyon/utils/path";
+
+const WINDOWS_DRIVE_EXTENDED_PREFIX = /^\\\\[?]{1,2}\\([A-Za-z]:[\\/].*)$/;
+const WINDOWS_UNC_EXTENDED_PREFIX = /^\\\\[?]{1,2}\\UNC[\\/]([^\\/]+)[\\/](.+)$/i;
+const WINDOWS_DRIVE_EXTENDED_FORWARD_PREFIX = /^\/\/[?]\/([A-Za-z]:\/.*)$/;
+const WINDOWS_UNC_EXTENDED_FORWARD_PREFIX = /^\/\/[?]\/UNC\/([^/]+)\/(.+)$/i;
+
+/**
+ * Strip Win32 extended-length prefixes (`\\?\`, `\\??\`, `//?/`, including UNC) and uppercase a
+ * leading ASCII drive letter on Windows (`c:\...`, `c:/...`, `c:`), matching `@veyyon/utils/path`.
+ *
+ * Kept inline rather than importing `@veyyon/utils/path` so this module stays a two-import leaf
+ * (`node:path` + `@veyyon/utils/dirs`) on the `tools/fs/read.ts` graph.
+ */
+function normalizeWindowsProjectPath(cwd: string): string {
+	if (process.platform !== "win32") return cwd;
+
+	let stripped = cwd;
+	const uncMatch = WINDOWS_UNC_EXTENDED_PREFIX.exec(cwd);
+	if (uncMatch) {
+		stripped = `\\\\${uncMatch[1]}\\${uncMatch[2]}`;
+	} else {
+		const driveMatch = WINDOWS_DRIVE_EXTENDED_PREFIX.exec(cwd);
+		if (driveMatch) {
+			stripped = driveMatch[1];
+		} else {
+			const forwardUncMatch = WINDOWS_UNC_EXTENDED_FORWARD_PREFIX.exec(cwd);
+			if (forwardUncMatch) {
+				stripped = `//${forwardUncMatch[1]}/${forwardUncMatch[2]}`;
+			} else {
+				const forwardDriveMatch = WINDOWS_DRIVE_EXTENDED_FORWARD_PREFIX.exec(cwd);
+				if (forwardDriveMatch) stripped = forwardDriveMatch[1];
+			}
+		}
+	}
+
+	if (stripped.length < 2 || stripped.charCodeAt(1) !== 58) return stripped;
+	const code = stripped.charCodeAt(0);
+	if (code < 97 || code > 122) return stripped;
+	if (stripped.length > 2) {
+		const next = stripped.charCodeAt(2);
+		if (next !== 92 && next !== 47) return stripped;
+	}
+	return `${String.fromCharCode(code - 32)}${stripped.slice(1)}`;
+}
 
 /**
  * A project's memory root: `<agentDir>/memories/--<encoded cwd>--`.
@@ -43,6 +86,6 @@ export function getMemoryRoot(agentDir: string, cwd: string): string {
  * and nothing should try to decode it. Read the project path from the session, never from this name.
  */
 function encodeProjectPath(cwd: string): string {
-	const normalized = normalizeWindowsDriveLetter(stripWindowsExtendedLengthPathPrefix(cwd));
+	const normalized = normalizeWindowsProjectPath(cwd);
 	return `--${normalized.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
 }

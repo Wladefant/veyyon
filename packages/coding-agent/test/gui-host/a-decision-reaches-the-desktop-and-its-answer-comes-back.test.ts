@@ -27,6 +27,8 @@ import * as net from "node:net";
 import { APPROVAL_SELECT_OPTIONS } from "../../src/extensibility/extensions/wrapper";
 import { GuiHostUIContext, InteractionLedger } from "../../src/gui-host/interactions";
 import type { PendingDecisions } from "../../src/gui-host/wire";
+import { theme as activeTheme, setActiveTheme } from "../../src/theme/theme-binding";
+import type { Theme } from "../../src/theme/theme-class";
 
 interface InteractionsFrame {
 	Snapshot: { Interactions: { session: string; pending: PendingDecisions } };
@@ -312,5 +314,17 @@ describe("settling without an answer", () => {
 		expect(await plan).toEqual({ accepted: false, feedback: "" });
 		expect(ledger.isEmpty).toBe(true);
 		expect(ledger.pending()).toEqual({ approvals: [], questions: [], plans: [] });
+	});
+
+	test("ui.theme reflects live updates published through theme-binding", () => {
+		const previous = activeTheme;
+		const sentinel = {} as Theme;
+		try {
+			expect(ui.theme).toBe(previous);
+			setActiveTheme(sentinel);
+			expect(ui.theme).toBe(sentinel);
+		} finally {
+			setActiveTheme(previous);
+		}
 	});
 });

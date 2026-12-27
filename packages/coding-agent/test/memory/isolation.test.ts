@@ -19,6 +19,7 @@ import {
 	tryClaimGlobalPhase2Job,
 	upsertThreads,
 } from "@veyyon/coding-agent/memory/storage";
+import { normalizeWindowsDriveLetter, stripWindowsExtendedLengthPathPrefix } from "@veyyon/utils/path";
 import { restorePlatform, setPlatform } from "../../../utils/test/helpers/platform-override";
 
 const CWD_A = "/projects/alpha";
@@ -330,5 +331,49 @@ describe("Windows drive-letter case preservation in local memory", () => {
 		} finally {
 			closeMemoryDb(db);
 		}
+	});
+
+	it("keeps getMemoryRoot in exact parity with @veyyon/utils/path Windows prefix and drive normalization", () => {
+		const cases = [
+			"c:\\projects\\alpha",
+			"C:\\projects\\alpha",
+			"c:/projects/alpha",
+			"c:",
+			"\\\\?\\c:\\projects\\alpha",
+			"\\\\??\\c:\\projects\\alpha",
+			"//?/c:/projects/alpha",
+			"\\\\?\\UNC\\server\\share\\alpha",
+			"\\\\??\\UNC\\server\\share\\alpha",
+			"//?/UNC/server/share/alpha",
+			"a:1-2",
+			"c:relative",
+			"/projects/alpha",
+		];
+
+		for (const input of cases) {
+			const canonical = normalizeWindowsDriveLetter(stripWindowsExtendedLengthPathPrefix(input, "win32"), "win32");
+			expect(getMemoryRoot("/agent", input)).toBe(getMemoryRoot("/agent", canonical));
+		}
+
+		expect(getMemoryRoot("/agent", "\\\\??\\c:\\projects\\alpha")).toBe(
+			getMemoryRoot("/agent", "C:\\projects\\alpha"),
+		);
+		expect(getMemoryRoot("/agent", "//?/c:/projects/alpha")).toBe(getMemoryRoot("/agent", "C:/projects/alpha"));
+		expect(getMemoryRoot("/agent", "\\\\?\\UNC\\server\\share\\alpha")).toBe(
+			getMemoryRoot("/agent", "\\\\server\\share\\alpha"),
+		);
+		expect(getMemoryRoot("/agent", "\\\\??\\UNC\\server\\share\\alpha")).toBe(
+			getMemoryRoot("/agent", "\\\\server\\share\\alpha"),
+		);
+		expect(getMemoryRoot("/agent", "//?/UNC/server/share/alpha")).toBe(
+			getMemoryRoot("/agent", "//server/share/alpha"),
+		);
+		expect(getMemoryRoot("/agent", "a:1-2")).not.toBe(getMemoryRoot("/agent", "A:1-2"));
+
+		setPlatform("linux");
+		expect(getMemoryRoot("/agent", "c:\\projects\\alpha")).not.toBe(getMemoryRoot("/agent", "C:\\projects\\alpha"));
+		expect(getMemoryRoot("/agent", "\\\\?\\c:\\projects\\alpha")).not.toBe(
+			getMemoryRoot("/agent", "C:\\projects\\alpha"),
+		);
 	});
 });
