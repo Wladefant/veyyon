@@ -16,7 +16,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { AgentSideConnection, ClientCapabilities } from "@agentclientprotocol/sdk";
+import type { AgentSideConnection, ClientCapabilities, SessionNotification } from "@agentclientprotocol/sdk";
 import { Agent, type AgentMessage } from "@veyyon/agent-core";
 import type { Model } from "@veyyon/ai";
 import { AuthStorage } from "@veyyon/ai/auth-storage";
@@ -121,6 +121,10 @@ class MinimalAcpSession {
 
 	setSlashCommands(_commands: unknown[]): void {}
 
+	createDisplayMessageTransform(): (message: AgentMessage) => AgentMessage {
+		return message => message;
+	}
+
 	buildDisplayMessagesForEntry(entry: SessionEntry): AgentMessage[] {
 		return this.sessionManager
 			.buildEntryContext(entry)
@@ -178,17 +182,24 @@ class MinimalAcpSession {
 	}
 }
 
-function createAcpHost(sessionDir: string): { agent: AcpAgent; abortController: AbortController } {
+function createAcpHost(sessionDir: string): {
+	agent: AcpAgent;
+	abortController: AbortController;
+	updates: SessionNotification[];
+} {
 	const abortController = new AbortController();
+	const updates: SessionNotification[] = [];
 	const connection = {
 		signal: abortController.signal,
 		closed: Promise.withResolvers<void>().promise,
-		sessionUpdate: async () => {},
+		sessionUpdate: async (notification: SessionNotification) => {
+			updates.push(notification);
+		},
 	} as unknown as AgentSideConnection;
 	const agent = new AcpAgent(connection, async cwd => {
 		return new MinimalAcpSession(cwd, sessionDir) as unknown as AgentSession;
 	});
-	return { agent, abortController };
+	return { agent, abortController, updates };
 }
 
 function tuiResumeArgs(sessionPath: string, sessionDir: string): Args {
@@ -324,6 +335,7 @@ describe("cross-host session-lifetime exclusive lease across TUI, GUI, and ACP",
 			SessionLeaseError,
 		);
 		await expect(acp.agent.resumeSession({ sessionId, cwd: tempDir })).rejects.toThrow(SessionLeaseError);
+		expect(acp.updates).toEqual([]);
 
 		// Read-only ACP listing remains unaffected.
 		const acpList = await acp.agent.listSessions({ cwd: tempDir });
@@ -336,6 +348,14 @@ describe("cross-host session-lifetime exclusive lease across TUI, GUI, and ACP",
 
 		const resumed = await acp.agent.loadSession({ sessionId, cwd: tempDir, mcpServers: [] });
 		expect(resumed).toBeDefined();
+		const replayedText = acp.updates.flatMap(({ update }) =>
+			(update.sessionUpdate === "user_message_chunk" || update.sessionUpdate === "agent_message_chunk") &&
+			update.content.type === "text"
+				? [update.content.text]
+				: [],
+		);
+		expect(replayedText).toContain("seeded prompt");
+		expect(replayedText).toContain("seeded reply");
 		await acp.agent.closeSession({ sessionId });
 	});
 
