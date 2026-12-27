@@ -8,17 +8,35 @@
  * and `debug` its adapters from `dap.json`, both in the profile directory the caller supplies.
  */
 import "../../../utils/test/helpers/real-data-tripwire";
+import type * as FsPromisesModule from "node:fs/promises";
 import * as path from "node:path";
-import type { Tool, ToolFactory, ToolSession } from "@veyyon/coding-agent/tools/index";
+import { fileURLToPath } from "node:url";
+import type * as AgentRegistryModule from "@veyyon/coding-agent/registry/agent-registry";
+import type * as SecretRequestModule from "@veyyon/coding-agent/tools/agent/secret-request";
+import type * as ToolsIndexModule from "@veyyon/coding-agent/tools/index";
+import type * as GithubToolModule from "@veyyon/coding-agent/tools/web/gh";
+import type * as ArgotModule from "argot";
 import { makeToolSession } from "./tool-session";
 
+type Tool = ToolsIndexModule.Tool;
+type ToolFactory = ToolsIndexModule.ToolFactory;
+type ToolSession = ToolsIndexModule.ToolSession;
+
 // Link the filesystem and production imports after the tripwire runs.
-const fs = await import("node:fs/promises");
-const { AgentRegistry } = await import("@veyyon/coding-agent/registry/agent-registry");
-const { SecretRequestTool } = await import("@veyyon/coding-agent/tools/agent/secret-request");
-const { BUILTIN_TOOLS, HIDDEN_TOOLS } = await import("@veyyon/coding-agent/tools/index");
-const { GithubTool } = await import("@veyyon/coding-agent/tools/web/gh");
-const { ArgotSession } = await import("argot");
+const fs = require("node:fs/promises") as typeof FsPromisesModule;
+const { AgentRegistry } = require(
+	fileURLToPath(import.meta.resolve("@veyyon/coding-agent/registry/agent-registry")),
+) as typeof AgentRegistryModule;
+const { SecretRequestTool } = require(
+	fileURLToPath(import.meta.resolve("@veyyon/coding-agent/tools/agent/secret-request")),
+) as typeof SecretRequestModule;
+const { BUILTIN_TOOLS, HIDDEN_TOOLS } = require(
+	fileURLToPath(import.meta.resolve("@veyyon/coding-agent/tools/index")),
+) as typeof ToolsIndexModule;
+const { GithubTool } = require(
+	fileURLToPath(import.meta.resolve("@veyyon/coding-agent/tools/web/gh")),
+) as typeof GithubToolModule;
+const { ArgotSession } = require(fileURLToPath(import.meta.resolve("argot"))) as typeof ArgotModule;
 
 /**
  * Settings the sweep session answers, so a tool gated behind a feature flag is swept rather than

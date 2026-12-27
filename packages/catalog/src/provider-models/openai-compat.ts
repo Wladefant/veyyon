@@ -4,10 +4,10 @@ import { withScopedTimeoutSignal } from "@veyyon/utils/scoped-timeout";
 import { errorMessage } from "@veyyon/utils/type-guards";
 import { normalizeBaseUrl, trimTrailingSlashes } from "@veyyon/utils/url";
 import type { DiscoveryHooks } from "../discovery/failure";
-import type {
-	FetchOpenAICompatibleModelsOptions,
-	OpenAICompatibleModelMapperContext,
-	OpenAICompatibleModelRecord,
+import {
+	fetchOpenAICompatibleModels,
+	type OpenAICompatibleModelMapperContext,
+	type OpenAICompatibleModelRecord,
 } from "../discovery/openai-compatible";
 
 import { canonicalizeEfforts, Effort, isEffort, THINKING_EFFORTS } from "../effort";
@@ -65,14 +65,6 @@ import {
 	toModelSpec,
 } from "./bundled-references";
 import { filterModelsDevCatalogRows } from "./models-dev-policies";
-
-async function fetchOpenAICompatibleModels<TApi extends Api = "openai-completions">(
-	options: FetchOpenAICompatibleModelsOptions<TApi>,
-): Promise<ModelSpec<TApi>[] | null> {
-	// Deferred import keeps discovery out of the provider-models startup graph.
-	const mod = await import("../discovery/openai-compatible");
-	return mod.fetchOpenAICompatibleModels<TApi>(options);
-}
 
 const MODELS_DEV_URL = "https://models.dev/api.json";
 
