@@ -20,33 +20,42 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import type { WireSchemaSweepReport } from "../fixtures/builtin-tool-wire-schemas";
+import { type HermeticSpawnEnv, hermeticSpawnEnv } from "../helpers/hermetic-spawn-env";
 
 const FIXTURE = path.join(import.meta.dirname, "../fixtures/builtin-tool-wire-schemas.ts");
+/** Each case spawns one or two full-catalog child processes across all schema variants. */
+const SWEEP_TIMEOUT_MS = 30_000;
 
 /** Tools that compute their wire form from `parameters` on every launch. */
 const COMPUTED_EACH_LAUNCH = ["report_tool_issue", "secret_request", "yield"];
 
-let home = "";
+let spawn: HermeticSpawnEnv | undefined;
 
 beforeEach(() => {
-	home = fs.mkdtempSync(path.join(os.tmpdir(), "wire-schema-home-"));
+	spawn = hermeticSpawnEnv();
 });
 
 afterEach(() => {
-	fs.rmSync(home, { recursive: true, force: true });
+	spawn?.cleanup();
+	spawn = undefined;
 });
 
-/** Run the sweep as a launch of build `build` whose profile lives under {@link home}. */
+/** Run the sweep as a launch of build `build` whose profile lives under the test's isolated home. */
 function sweep(build: string): WireSchemaSweepReport {
+	if (!spawn) throw new Error("hermetic spawn environment not initialized");
 	const env: Record<string, string> = {};
-	for (const [key, value] of Object.entries(process.env)) {
-		if (value === undefined || key.startsWith("VEYYON_") || key.startsWith("XDG_")) continue;
+	for (const [key, value] of Object.entries(spawn.env)) {
+		if (value === undefined) continue;
+		// Preserve VEYYON_TEST_* sandbox admission and redirect-proof variables so
+		// the standalone fixture's real-data-tripwire / sandbox-gate admits the child
+		// and adopts spawn.home instead of minting a fresh per-PID home.
+		if (key.startsWith("VEYYON_") && !key.startsWith("VEYYON_TEST_")) continue;
 		env[key] = value;
 	}
-	env.HOME = home;
+	env.HOME = spawn.home;
+	env.USERPROFILE = spawn.home;
 	env.VEYYON_BUILD_ID = build;
 	const run = spawnSync(process.execPath, [FIXTURE], {
 		cwd: import.meta.dirname,
@@ -57,7 +66,7 @@ function sweep(build: string): WireSchemaSweepReport {
 	expect(run.stderr).toBe("");
 	expect(run.status).toBe(0);
 	const report = JSON.parse(run.stdout) as WireSchemaSweepReport;
-	expect(report.storeFile.startsWith(home)).toBe(true);
+	expect(report.storeFile.startsWith(spawn.home)).toBe(true);
 	return report;
 }
 
@@ -75,34 +84,50 @@ function toolsIn(mismatches: string[]): string[] {
 }
 
 describe("every built-in tool's wire schema", () => {
-	it("is supplied by every tool but the ones recorded here", () => {
-		const report = sweep("build-a");
-		expect(report.unbuilt).toEqual([]);
-		expect(report.nonSuppliers).toEqual(COMPUTED_EACH_LAUNCH);
-		expect(report.suppliers.filter(name => COMPUTED_EACH_LAUNCH.includes(name))).toEqual([]);
-	});
+	it(
+		"is supplied by every tool but the ones recorded here",
+		() => {
+			const report = sweep("build-a");
+			expect(report.unbuilt).toEqual([]);
+			expect(report.nonSuppliers).toEqual(COMPUTED_EACH_LAUNCH);
+			expect(report.suppliers.filter(name => COMPUTED_EACH_LAUNCH.includes(name))).toEqual([]);
+		},
+		SWEEP_TIMEOUT_MS,
+	);
 
-	it("equals the schema its parameters produce, on the launch that stores it and on the one that reads it", () => {
-		const cold = sweep("build-a");
-		expect(cold.mismatches).toEqual([]);
-		const warm = sweep("build-a");
-		expect(warm.mismatches).toEqual([]);
-		expect(warm.storedIds).toEqual(cold.storedIds);
-	});
+	it(
+		"equals the schema its parameters produce, on the launch that stores it and on the one that reads it",
+		() => {
+			const cold = sweep("build-a");
+			expect(cold.mismatches).toEqual([]);
+			const warm = sweep("build-a");
+			expect(warm.mismatches).toEqual([]);
+			expect(warm.storedIds).toEqual(cold.storedIds);
+		},
+		SWEEP_TIMEOUT_MS,
+	);
 
-	it("is read from the store by the next launch of the same build, for every tool that supplies one", () => {
-		const cold = sweep("build-a");
-		markStoredForms(cold.storeFile);
-		const warm = sweep("build-a");
-		expect(toolsIn(warm.mismatches)).toEqual(cold.suppliers);
-	});
+	it(
+		"is read from the store by the next launch of the same build, for every tool that supplies one",
+		() => {
+			const cold = sweep("build-a");
+			markStoredForms(cold.storeFile);
+			const warm = sweep("build-a");
+			expect(toolsIn(warm.mismatches)).toEqual(cold.suppliers);
+		},
+		SWEEP_TIMEOUT_MS,
+	);
 
-	it("is never read from the store by another build", () => {
-		const cold = sweep("build-a");
-		markStoredForms(cold.storeFile);
-		const other = sweep("build-b");
-		expect(other.mismatches).toEqual([]);
-		expect(other.storedIds).toEqual(cold.storedIds);
-		expect(JSON.parse(fs.readFileSync(other.storeFile, "utf8")).build).toBe("build-b");
-	});
+	it(
+		"is never read from the store by another build",
+		() => {
+			const cold = sweep("build-a");
+			markStoredForms(cold.storeFile);
+			const other = sweep("build-b");
+			expect(other.mismatches).toEqual([]);
+			expect(other.storedIds).toEqual(cold.storedIds);
+			expect(JSON.parse(fs.readFileSync(other.storeFile, "utf8")).build).toBe("build-b");
+		},
+		SWEEP_TIMEOUT_MS,
+	);
 });
