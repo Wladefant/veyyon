@@ -5,21 +5,29 @@
  * happen: an entry is keyed by session unless the marker asks otherwise, and
  * nothing in this product asks.
  *
- * WHY THIS FILE EXISTS. The placement scenario beside this one measures the cost
- * of anchoring `system[0]` — every block between the anchor and a changing tail is
- * re-read forever — and then refuses to recommend moving the marker, because the
- * justification for its depth is cross-session sharing that a single-session
- * simulation cannot see. This file is that missing half. It answers the only
- * question that decides the patch: how many agent sessions must share a parent's
- * harness before the shallow anchor pays for the parent's loss?
+ * WHY THIS FILE EXISTS. The placement scenario beside this one measures how deep
+ * `applyPromptCaching` reaches on a volatile system tail — `cacheSystemPrefixBreakpoints`
+ * marks up to three system blocks (`system[0]`, `system[1]` and `system[2]`), so
+ * keeping the shallow harness anchor on `system[0]` does not forfeit `system[1]`
+ * on a three-block prompt. That single-session scenario cannot see cross-session
+ * sharing. This file is the multi-session half: it prices keeping `system[0]`
+ * anchored both as the product ships today (`scope` unset) and once `scope: "global"`
+ * is set on that shallowest marker.
  *
- * The answer turns out to depend on a field that is not set. `scope: "global"` is
- * the prompt-caching-scope beta; this repo sends the beta header on both Anthropic
- * layouts and the field is first-class on the wire type, but no code path assigns
- * it. So today every breakpoint is session-scoped, an agent reads nothing its
- * parent wrote, and the depth of the anchor buys exactly zero of what it was
- * chosen for. The fleet is run both ways, and the crossover only exists in the arm
- * where the flag is set.
+ * HISTORY. An earlier version of this file modelled production as marking block 0
+ * and the last block only, so keeping block 0 anchored penalized every session on
+ * block 1 and only broke even at nine simultaneously sharing agents once
+ * `scope: "global"` was set. Because shipped `cacheSystemPrefixBreakpoints` marks
+ * block 1 as well, keeping block 0 anchored has zero single-session penalty on
+ * this three-block prompt: unshared it ties `deepAnchor(1)` at every fan-out, and
+ * with `scope: "global"` on the anchor it pays off from the very first sharing
+ * agent.
+ *
+ * `scope: "global"` is the prompt-caching-scope beta; this repo sends the beta
+ * header on both Anthropic layouts and the field is first-class on the wire type,
+ * but no code path assigns it. So today every breakpoint is session-scoped, an
+ * agent reads nothing its parent wrote, and the shallow anchor buys zero sharing
+ * until the field is set.
  *
  * WHAT THIS DOES NOT CATCH.
  *   - Whether the provider is session-scoped by default at all. That is modelled
@@ -27,25 +35,25 @@
  *     sessions"), not derived from traffic: a provider that shared everything by
  *     default would make the session-keyed rows here pessimistic, and nothing in
  *     the file would notice.
- *   - Real agent fan-out. The crossover is reported as a count, and which side
- *     of it a given workload sits on is a question about that workload. Nothing
- *     here claims a typical fan-out.
+ *   - Real agent fan-out or prompts with more than three system blocks, where a
+ *     three-marker system budget can still trade anchor depth against middle blocks.
  *   - The write the parent pays to publish a shared prefix is modelled as the same
  *     write it pays anyway, because it marks that prefix either way. A provider
- *     charging a premium for a globally scoped write would change the crossover
- *     and is not modelled.
+ *     charging a premium for a globally scoped write is priced separately in the
+ *     pessimistic sensitivity row.
  *
  * RED PROOFS, observed rather than predicted.
  *   - the global-scope decorator made a no-op (marker returned unchanged): the
- *     sharing row reds, which is what says the row is about the field and not
- *     about the two sessions sending identical harness bytes.
- *   - the agent's project block made identical to the parent's: the crossover
- *     row reds, since a deeper anchor then shares too and the trade disappears.
- *   - the modelled cache made to ignore which session owns an entry: the
- *     session-scoped row reds, so that row is about the key and not about the
- *     interleaving. This is also the mistake the model shipped with for one run —
- *     it made a session-scoped cache look account-wide and credited the shipped
- *     anchor with a saving it does not collect.
+ *     sharing row and the fan-out saving row both red, which is what says those
+ *     rows are about the field and not about identical harness bytes.
+ *   - the agent's project block made identical to the parent's: the fan-out
+ *     saving row reds, since `deepAnchor(1)` then shares the deeper project prefix
+ *     and beats the shallow anchor.
+ *   - the modelled cache made to ignore which session owns an entry: both the
+ *     session-scoped row and the unshared tie row red, so those rows are about
+ *     the session key and not about interleaving.
+ *   - production's middle system marker dropped (reverting to two system markers):
+ *     both the unshared tie row and the N=0 zero-penalty check red.
  *   - the shared-write premium made a no-op (the multiplier ignored): the
  *     pessimistic row reds on its own sensitivity check, so that row cannot pass by
  *     pricing two identical arms.
@@ -54,22 +62,21 @@
  *     before the decorator was narrowed to the anchor.
  *
  * MEASURED, one six-turn parent with a changing system tail plus N three-turn
- * agents that share its harness block and differ from block 1 on, in
- * base-input-price equivalents. Session-scoped, as the product ships: the shipped
- * anchor costs 24472 against 13892 at N=0 and 111882 against 75897 at N=6, so the
- * gap WIDENS by about 4234 per agent and the shallow anchor never breaks even.
- * With `scope: "global"` on the anchor, an agent's first request reads the
- * 4811-token harness prefix its parent wrote thirty seconds earlier, the gap
- * NARROWS by 1298 per agent (10580 at N=0, 2790 at N=6, 193 at N=8, −1105 at
- * N=9), so the crossover is at nine simultaneously sharing agents. Below it the
- * deeper anchor is cheaper even with sharing switched on.
+ * agents that share its 4811-token harness block and differ from block 1 on, in
+ * base-input-price equivalents. Session-scoped, as the product ships: production
+ * and `deepAnchor(1)` tie at every fan-out (13891.75 at N=0, 24225.70 at N=1,
+ * 75895.45 at N=6, delta 0), because both cache through block 1 and neither
+ * shares across sessions. With `scope: "global"` on the shallowest system marker,
+ * both still tie at N=0 (13891.75) and from N=1 onward each sharing agent reads
+ * the 4811-token harness prefix its parent wrote thirty seconds earlier, saving
+ * 5532.65 per agent (18693.05 vs 24225.70 at N=1, 42699.55 vs 75895.45 at N=6).
  *
- * The switch itself, at N=1: 39040 unshared, 33508 shared, and 37116 shared under
- * the pessimistic assumption that a shared write costs what the dearest write in
- * the table costs — still cheaper than not sharing. Scoping every system marker
- * instead of the anchor costs 49639 under the same assumption, which is worse than
- * not sharing at all, because the deepest system marker sits on a block that
- * changes every turn.
+ * The switch itself, at N=1: 24225.70 unshared, 18693.05 shared, and 22301.30
+ * shared under the pessimistic assumption that a shared write costs what the
+ * dearest write in the table costs — still cheaper than not sharing. Scoping
+ * every system marker instead of the anchor costs 25162.55 under the same
+ * assumption, which is worse than not sharing at all, because the deepest system
+ * marker sits on a block that changes every turn.
  */
 import { describe, expect, it } from "bun:test";
 import {
@@ -141,7 +148,7 @@ async function fleetCost(arm: Arm, fanOut: number): Promise<number> {
 	return (await runFleet(arm, fleetOf(fanOut))).cost;
 }
 
-/** Wide enough to contain the crossover this fixture produces, with room above it. */
+/** Fan-out range swept to verify per-agent scaling stays linear across fleet sizes. */
 const MAX_FAN_OUT = 14;
 
 /**
@@ -172,33 +179,37 @@ describe("a harness prefix shared between a parent and its agents", () => {
 		expect(globallyScoped.cost).toBeLessThan(sessionScoped.cost);
 	});
 
-	it("leaves the shallow anchor buying nothing, at every fan-out, as the product ships today", async () => {
+	it("ties a one-block-deeper anchor at every fan-out while the marker leaves the scope unset", async () => {
 		const deltas = await deltasAcrossFanOut(PRODUCTION, deepAnchor(1));
 
-		// Every fan-out, not most of them: with no sharing the extra depth is free
-		// money and more agents only widen the gap, which is the whole finding.
-		expect(deltas.every(delta => delta > 0)).toBe(true);
-		const widening = deltas.slice(1).every((delta, index) => delta > deltas[index]);
-		expect(widening).toBe(true);
+		// Shipped cacheSystemPrefixBreakpoints marks system[0], system[1] and
+		// system[2], so keeping the shallow anchor does not forfeit block 1 — and
+		// with scope unset it earns no cross-session reads either. Dropping block 1
+		// pushes deltas positive; accidental cross-session sharing pushes them
+		// negative from N=1 onward.
+		for (const delta of deltas) {
+			expect(delta).toBeCloseTo(0, 6);
+		}
 	});
 
-	it("pays for its depth only once the scope is set, and only above a fan-out this run reports", async () => {
+	it("pays for its shallow anchor from the first sharing agent once the scope is set", async () => {
 		const deltas = await deltasAcrossFanOut(sharedGlobally(PRODUCTION), sharedGlobally(deepAnchor(1)));
+		const harness = await harnessPrefixTokens();
+		const savingPerAgent = harness * (PRICE.write5m - PRICE.read);
 
-		// The trade is one parent penalty against one saving per sharing agent, so
-		// the delta shrinks by a constant per agent and crosses zero exactly once.
-		// Anything else means the fixture is measuring something other than the trade.
+		// At N=0 there are no sharing agents and both arms cache through block 1,
+		// so the shallow anchor carries zero parent penalty.
+		expect(deltas[0]).toBeCloseTo(0, 6);
+		// From N=1 onward, production's shallowest marker sits on the shared harness
+		// (system[0]) while deepAnchor(1) scopes the project-specific block 1 that
+		// no agent matches. Every added agent therefore saves one harness write
+		// minus one harness read on its opening turn.
 		const narrowing = deltas.slice(1).every((delta, index) => delta < deltas[index]);
 		expect(narrowing).toBe(true);
-		const crossover = deltas.findIndex(delta => delta <= 0);
-		expect(crossover).toBeGreaterThan(0);
-		expect(crossover).toBeLessThanOrEqual(MAX_FAN_OUT);
-
-		// The number is the point: the anchor is not justified by "agents exist",
-		// it is justified by a fan-out this large sharing that exact harness at once.
-		// Below the crossover the deeper anchor is cheaper even with sharing on.
-		expect(deltas[crossover - 1]).toBeGreaterThan(0);
-		expect(crossover).toBeGreaterThan(2);
+		expect(deltas[1]).toBeLessThan(0);
+		for (let fanOut = 1; fanOut <= MAX_FAN_OUT; fanOut++) {
+			expect(deltas[fanOut - 1] - deltas[fanOut]).toBeCloseTo(savingPerAgent, 6);
+		}
 	});
 
 	/**
