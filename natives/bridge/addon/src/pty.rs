@@ -5,6 +5,7 @@
 //! passthrough while a command is running.
 
 use std::{
+	cell::RefCell,
 	collections::HashMap,
 	io::{Read, Write},
 	sync::Arc,
@@ -184,10 +185,14 @@ struct PtySessionCore {
 /// Stateful PTY session for interactive stdin/stdout passthrough.
 #[napi]
 pub struct PtySession {
-	core: Arc<Mutex<Option<PtySessionCore>>>,
-	/// Stable handle for the child spawned by the latest accepted run. Kept after the run ends and reset only
-	/// when the next run is accepted.
-	child_process: Arc<Mutex<Option<ps::Process>>>,
+	core:           Arc<Mutex<Option<PtySessionCore>>>,
+	/// Stable handle for the child spawned by the latest accepted run. Kept
+	/// after the run ends and reset only when the next run is accepted.
+	child_process:  Arc<Mutex<Option<ps::Process>>>,
+	/// Cached JavaScript `Process` handle for `child_process` so repeated reads
+	/// of `session.process` return the same JS object until the next run is
+	/// accepted.
+	cached_process: RefCell<Option<Reference<ps::Process>>>,
 }
 
 impl Default for PtySession {
@@ -201,8 +206,9 @@ impl PtySession {
 	#[napi(constructor)]
 	pub fn new() -> Self {
 		Self {
-			core:          Arc::new(Mutex::new(None)),
-			child_process: Arc::new(Mutex::new(None)),
+			core:           Arc::new(Mutex::new(None)),
+			child_process:  Arc::new(Mutex::new(None)),
+			cached_process: RefCell::new(None),
 		}
 	}
 
@@ -273,8 +279,17 @@ impl PtySession {
 
 	/// Stable process handle for the child spawned by the latest accepted run.
 	#[napi(getter)]
-	pub fn process(&self) -> Option<ps::Process> {
-		self.child_process.lock().clone()
+	pub fn process(&self, env: Env) -> Result<Option<Reference<ps::Process>>> {
+		if let Some(cached) = self.cached_process.borrow().as_ref() {
+			return cached.clone(env).map(Some);
+		}
+		let Some(process) = self.child_process.lock().clone() else {
+			return Ok(None);
+		};
+		let reference = process.into_reference(env)?;
+		let returned = reference.clone(env)?;
+		*self.cached_process.borrow_mut() = Some(reference);
+		Ok(Some(returned))
 	}
 }
 
@@ -292,21 +307,22 @@ impl PtySession {
 
 		// Register control channel synchronously so write()/kill() work immediately.
 		let (control_tx, control_rx) = flume::unbounded::<ControlMessage>();
-		{
+		let previous_cached_process = {
 			let mut guard = core.lock();
 			if guard.is_some() {
 				return Err(Error::from_reason("PTY session already running"));
 			}
 			*self.child_process.lock() = None;
 			*guard = Some(PtySessionCore { control_tx });
-		}
+			self.cached_process.borrow_mut().take()
+		};
+		drop(previous_cached_process);
 		let child_process_slot = Arc::clone(&self.child_process);
 		task::future(env, "pty.start", async move {
-			let run_result =
-				tokio::task::spawn_blocking(move || {
-					run_pty_sync(run_config, on_chunk, control_rx, ct, &child_process_slot)
-				})
-					.await;
+			let run_result = tokio::task::spawn_blocking(move || {
+				run_pty_sync(run_config, on_chunk, control_rx, ct, &child_process_slot)
+			})
+			.await;
 
 			let mut guard = core.lock();
 			*guard = None;
@@ -432,9 +448,12 @@ fn run_pty_sync(
 		.slave
 		.spawn_command(cmd)
 		.map_err(|err| to_napi_with("Failed to spawn PTY command", err))?;
-	// Reopen the reported PID once, then verify the child is still running before retaining the candidate. A PID
-	// captured after exit is never published, even if the operating system already reused its number.
-	let child_pid = child.process_id().and_then(|value| i32::try_from(value).ok());
+	// Reopen the reported PID once, then verify the child is still running before
+	// retaining the candidate. A PID captured after exit is never published, even
+	// if the operating system already reused its number.
+	let child_pid = child
+		.process_id()
+		.and_then(|value| i32::try_from(value).ok());
 	let candidate_process = child_pid.and_then(ps::Process::from_pid);
 	let captured_status = child
 		.try_wait()
@@ -503,7 +522,8 @@ fn run_pty_sync(
 	let mut timed_out = false;
 	let mut cancelled = false;
 	let mut reader_done = false;
-	let mut exit_status: Option<(i32, Option<String>)> = captured_status.as_ref().map(exit_status_parts);
+	let mut exit_status: Option<(i32, Option<String>)> =
+		captured_status.as_ref().map(exit_status_parts);
 	let mut terminate_requested = false;
 	let mut reader_drain_deadline: Option<Instant> = None;
 	while exit_status.is_none() || !reader_done {

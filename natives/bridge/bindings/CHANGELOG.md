@@ -6,6 +6,10 @@
 
 - Add `ShellRunOptions.watchdogId` and `Shell.hasLiveRunProcess(watchdogId)` to report whether an active shell run owns a live pinned foreground process ([#1415](https://github.com/Wladefant/veyyon/pull/1415)).
 
+### Fixed
+
+- `PtySession.process` caches its JavaScript `Process` handle per run so repeated reads during and after a run return the same instance until the next run is accepted ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+
 ## [1.12.4] - 2026-11-28
 
 ### Fixed
