@@ -1005,6 +1005,18 @@ runs:
            install_completed=true
            exit "$attempt2_status"
 
+      - name: Hydrate baseline git blobs for partial clones
+        shell: ${{ inputs.shell }}
+        run: |
+           # Self-hosted runners reuse $GITHUB_WORKSPACE across jobs, so a prior
+           # `filter: blob:none` checkout leaves `remote.origin.promisor=true` in
+           # `.git/config`. Offline test sandboxes (bwrap / docker --network none)
+           # cannot lazy-fetch historical oracle blobs from the promisor remote;
+           # hydrate the listed baseline blobs once here (~700 KiB cold, ~15ms warm).
+           if [ -f "scripts/git-baseline.ts" ] && command -v git >/dev/null 2>&1 && [ "$(git config --bool --get remote.origin.promisor 2>/dev/null || true)" = "true" ]; then
+             bun scripts/git-baseline.ts --fetch
+           fi
+
       - name: Generate source codegen
         id: codegen
         shell: ${{ inputs.shell }}

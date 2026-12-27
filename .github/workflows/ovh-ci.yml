@@ -404,6 +404,9 @@ jobs:
           echo "OVH_SETUP_CARGO_MS=0" >> "$GITHUB_ENV"
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
+          # Persistent self-hosted runners reuse this checkout after blobless
+          # prepare/typecheck jobs, so baseline oracle blobs are hydrated explicitly
+          # below before tests enter the offline bwrap sandbox.
           fetch-depth: 0
           ref: ${{ inputs.target_sha || (github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha) }}
       - name: Record checkout identity
@@ -496,6 +499,10 @@ jobs:
           (( native_verify_ms >= 0 )) || native_verify_ms=0
           echo "OVH_SETUP_NATIVE_DOWNLOAD_MS=$native_download_ms" >> "$GITHUB_ENV"
           echo "OVH_SETUP_NATIVE_VERIFY_MS=$native_verify_ms" >> "$GITHUB_ENV"
+      - name: Fetch baseline git objects
+        if: steps.install.outcome == 'success'
+        shell: bash scripts/ovh-process-group.sh bash --noprofile --norc -eo pipefail {0}
+        run: bun scripts/git-baseline.ts --fetch
       - name: Prepare bwrap runtime
         id: bwrap
         if: steps.install.outcome == 'success'

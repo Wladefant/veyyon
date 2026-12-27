@@ -13,7 +13,13 @@ import { execFileSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { BASELINE_COMMITS, fetchBaselineCommits, readGitFileText, readGitTree } from "./git-baseline";
+import {
+	BASELINE_COMMITS,
+	fetchBaselineCommits,
+	listMissingBaselineBlobs,
+	readGitFileText,
+	readGitTree,
+} from "./git-baseline";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "git-baseline-"));
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -92,5 +98,69 @@ describe("a shallow checkout fetches only the baseline commits a suite reads", (
 		});
 		expect(result.status).toBe(2);
 		expect(result.stderr).toBe("Usage: bun scripts/git-baseline.ts --fetch\n");
+	});
+
+	it("hydrates missing blobs in a partial (blob:none) checkout so offline reads succeed", () => {
+		const partialOrigin = path.join(root, "partial-origin");
+		fs.mkdirSync(partialOrigin);
+		git(partialOrigin, "init", "-q");
+		git(partialOrigin, "config", "uploadpack.allowFilter", "true");
+		git(partialOrigin, "config", "uploadpack.allowAnySHA1InWant", "true");
+
+		fs.writeFileSync(path.join(partialOrigin, "baseline.txt"), "baseline-v1");
+		fs.writeFileSync(path.join(partialOrigin, "other.txt"), "other-v1");
+		git(partialOrigin, "add", "baseline.txt", "other.txt");
+		git(partialOrigin, "commit", "-q", "-m", "v1");
+		const v1 = git(partialOrigin, "rev-parse", "HEAD");
+
+		fs.writeFileSync(path.join(partialOrigin, "baseline.txt"), "baseline-v2");
+		fs.writeFileSync(path.join(partialOrigin, "other.txt"), "other-v2");
+		git(partialOrigin, "add", "baseline.txt", "other.txt");
+		git(partialOrigin, "commit", "-q", "-m", "v2");
+
+		const partial = path.join(root, "partial-runner");
+		fs.mkdirSync(partial);
+		const originUrl = `file://${partialOrigin.replaceAll("\\", "/")}`;
+		git(partial, "init", "-q");
+		git(partial, "remote", "add", "origin", originUrl);
+		// Simulate actions/checkout with filter: blob:none followed by a plain fetch without filter.
+		git(
+			partial,
+			"-c",
+			"protocol.version=2",
+			"fetch",
+			"--no-tags",
+			"--filter=blob:none",
+			"origin",
+			"+refs/heads/*:refs/remotes/origin/*",
+		);
+		const defaultBranch = git(partialOrigin, "branch", "--show-current");
+		git(partial, "checkout", "--force", `origin/${defaultBranch}`);
+		git(partial, "-c", "protocol.version=2", "fetch", "--no-tags", "origin", "+refs/heads/*:refs/remotes/origin/*");
+
+		expect(has(partial, v1)).toBe(true);
+		expect(listMissingBaselineBlobs(partial, v1, ["baseline.txt"])).toHaveLength(1);
+		expect(listMissingBaselineBlobs(partial, v1, ["other.txt"])).toHaveLength(1);
+		expect(listMissingBaselineBlobs(partial, v1)).toHaveLength(2);
+
+		// Point origin at an unreachable URL to verify historical blobs cannot be read offline before hydration.
+		const deadUrl = `file://${path.join(root, "offline-origin").replaceAll("\\", "/")}`;
+		git(partial, "remote", "set-url", "origin", deadUrl);
+		const offlineBefore = spawnSync("git", ["show", `${v1}:baseline.txt`], {
+			cwd: partial,
+			encoding: "utf-8",
+		});
+		expect(offlineBefore.status).not.toBe(0);
+
+		// Restore origin and hydrate via fetchBaselineCommits.
+		git(partial, "remote", "set-url", "origin", originUrl);
+		expect(fetchBaselineCommits(partial, [v1])).toEqual([v1]);
+		expect(listMissingBaselineBlobs(partial, v1)).toEqual([]);
+		expect(fetchBaselineCommits(partial, [v1])).toEqual([]);
+
+		// Break origin again and verify offline reads now succeed.
+		git(partial, "remote", "set-url", "origin", deadUrl);
+		expect(git(partial, "show", `${v1}:baseline.txt`)).toBe("baseline-v1");
+		expect(git(partial, "show", `${v1}:other.txt`)).toBe("other-v1");
 	});
 });

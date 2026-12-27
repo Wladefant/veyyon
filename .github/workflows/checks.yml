@@ -227,6 +227,11 @@ jobs:
       # tests failed (no leak verdict)": the gate goes red naming the suite while
       # the real cause is a missing build artifact, and it leak-checks nothing.
       - uses: ./.github/actions/bun-install
+      - name: Fetch baseline git objects
+        # Self-hosted OVH runners share this checkout with blobless jobs
+        # (secrets, changelog, test-scripts), so hydrate listed baseline blobs
+        # before changed suites run inside the offline docker sandbox.
+        run: bun scripts/git-baseline.ts --fetch
       - name: Build native addon
         # Same reason as the test job: suites that touch grep/PTY/hashline need the
         # compiled addon, and a suite that fails to RUN gives no leak verdict at all.

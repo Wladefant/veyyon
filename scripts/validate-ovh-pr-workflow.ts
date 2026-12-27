@@ -618,6 +618,9 @@ function validate(workflow: Workflow): void {
 					step.run.includes("@veyyon/natives") &&
 					step.run.includes("getSupportedLanguages")),
 		);
+		const baselineIndex = steps.findIndex(
+			step => typeof step.run === "string" && step.run.includes("bun scripts/git-baseline.ts --fetch"),
+		);
 		const bwrapIndex = steps.findIndex(step => step.id === "bwrap" || step.name === "Prepare bwrap runtime");
 		const testIndex = steps.findIndex(step => step.name === "Run selected tests serially");
 
@@ -626,7 +629,8 @@ function validate(workflow: Workflow): void {
 		equal(installIndex > checkoutIndex, true);
 		equal(downloadIndex > installIndex, true);
 		equal(verifyIndex > downloadIndex, true);
-		equal(bwrapIndex > verifyIndex, true);
+		equal(baselineIndex > verifyIndex, true);
+		equal(bwrapIndex > baselineIndex, true);
 		equal(testIndex > bwrapIndex, true);
 	});
 

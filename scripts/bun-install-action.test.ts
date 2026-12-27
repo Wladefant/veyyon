@@ -1605,4 +1605,58 @@ describe("bun-install OPT79 cache strategy and workflow contracts", () => {
 		}
 		expect(offenders).toEqual([]);
 	});
+
+	posixIt("hydrates baseline git blobs only on partial promisor checkouts before codegen", () => {
+		const action = Bun.YAML.parse(
+			fs.readFileSync(".github/actions/bun-install/action.yml", "utf8"),
+		) as CompositeAction;
+		const depsIndex = action.runs.steps.findIndex(step => step.id === "deps");
+		const hydrateIndex = action.runs.steps.findIndex(
+			step => step.name === "Hydrate baseline git blobs for partial clones",
+		);
+		const codegenIndex = action.runs.steps.findIndex(step => step.id === "codegen");
+		expect(depsIndex).toBeGreaterThan(-1);
+		expect(hydrateIndex).toBeGreaterThan(depsIndex);
+		expect(codegenIndex).toBeGreaterThan(hydrateIndex);
+		const hydrateStep = action.runs.steps[hydrateIndex];
+		if (!hydrateStep?.run) throw new Error("bun-install action has no baseline hydration script");
+		const hydrateRun = hydrateStep.run;
+
+		const runHydrate = (promisor: boolean): { exitCode: number; bunCalls: string[] } => {
+			const root = fs.mkdtempSync(path.join(os.tmpdir(), "bun-hydrate-"));
+			tempRoots.push(root);
+			const binDir = path.join(root, "bin");
+			const repoDir = path.join(root, "repo");
+			fs.mkdirSync(binDir, { recursive: true });
+			fs.mkdirSync(path.join(repoDir, "scripts"), { recursive: true });
+			fs.writeFileSync(path.join(repoDir, "scripts", "git-baseline.ts"), "// stub\n");
+			const callsFile = path.join(root, "bun-calls.txt");
+			const fakeBun = path.join(binDir, "bun");
+			fs.writeFileSync(fakeBun, `#!/bin/sh\nprintf '%s\\n' "$*" >> "${callsFile}"\n`);
+			fs.chmodSync(fakeBun, 0o755);
+
+			spawnSync("git", ["init", "-q"], { cwd: repoDir, encoding: "utf8" });
+			if (promisor) {
+				spawnSync("git", ["config", "remote.origin.promisor", "true"], { cwd: repoDir, encoding: "utf8" });
+			}
+			const proc = spawnSync("bash", ["-eo", "pipefail", "-c", hydrateRun], {
+				cwd: repoDir,
+				env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}` },
+				encoding: "utf8",
+				timeout: 15_000,
+			});
+			const bunCalls = fs.existsSync(callsFile)
+				? fs.readFileSync(callsFile, "utf8").split("\n").filter(Boolean)
+				: [];
+			return { exitCode: proc.status ?? 1, bunCalls };
+		};
+
+		const fullRepo = runHydrate(false);
+		expect(fullRepo.exitCode).toBe(0);
+		expect(fullRepo.bunCalls).toEqual([]);
+
+		const partialRepo = runHydrate(true);
+		expect(partialRepo.exitCode).toBe(0);
+		expect(partialRepo.bunCalls).toEqual(["scripts/git-baseline.ts --fetch"]);
+	});
 });
