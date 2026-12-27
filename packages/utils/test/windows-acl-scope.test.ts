@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
@@ -187,5 +187,21 @@ describe("scan-scoped Windows ACL verifier", () => {
 			),
 		).rejects.toThrow("did not exit");
 		expect(fixture.children[0].kills).toBe(1);
+	});
+
+	it("clears the shutdown timer once the verifier exits cleanly", async () => {
+		vi.useFakeTimers();
+		try {
+			const fixture = verifier((child, id) => child.stdout.write(`${id}\tOK\n`));
+			await withOwnerOnlyWindowsAclVerification(
+				options => verifyOwnerOnlyWindowsAcl("C:\\record", options),
+				fixture.options,
+			);
+			expect(vi.getTimerCount()).toBe(0);
+			vi.advanceTimersByTime(60_000);
+			expect(fixture.children[0].kills).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

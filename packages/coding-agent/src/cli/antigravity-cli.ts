@@ -4,12 +4,12 @@ import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import * as path from "node:path";
 import { Readable, Writable } from "node:stream";
-import { setTimeout as delay } from "node:timers/promises";
 import type * as AcpSdk from "@agentclientprotocol/sdk";
 import type * as AcpZodSchema from "@agentclientprotocol/sdk/dist/schema/zod.gen.js";
 import { lazy } from "@veyyon/utils/abortable";
 import { processHandle } from "@veyyon/utils/native-process";
 import { sanitizeText } from "@veyyon/utils/sanitize-text";
+import { settleWithin } from "@veyyon/utils/scoped-timeout";
 import { readLines } from "@veyyon/utils/stream";
 import { isRecord } from "@veyyon/utils/type-guards";
 import { adoptIntoPrimarySessionCpuBudget } from "../session/cpu-limit";
@@ -566,10 +566,11 @@ export async function runAntigravityCliTurn({
 		clearTimeout(cancelTimer);
 		signal.removeEventListener("abort", cancel);
 		if (canCloseSession && sessionId && !prompting) {
-			await Promise.race([
+			await settleWithin(
 				agent.request("session/close", { sessionId }).catch(() => undefined),
-				delay(1_000, undefined, { ref: false }),
-			]);
+				1_000,
+				undefined,
+			);
 		}
 		// If agy ignored cancellation, stop its owned tree before giving the root a chance
 		// to exit on EOF and leave its helpers behind.
@@ -578,7 +579,14 @@ export async function runAntigravityCliTurn({
 			connection.close();
 			child.stdin.end();
 		}
-		if (forced || !(await Promise.race([closed.then(() => true), delay(1_000, false, { ref: false })]))) {
+		if (
+			forced ||
+			!(await settleWithin(
+				closed.then(() => true),
+				1_000,
+				false,
+			))
+		) {
 			try {
 				if (root) root.killTree();
 				else if (child.pid !== undefined) status("Could not confirm Antigravity helper cleanup.");
@@ -589,7 +597,13 @@ export async function runAntigravityCliTurn({
 			connection.close();
 			child.stdin.destroy();
 			child.stdout.destroy();
-			if (!(await Promise.race([closed.then(() => true), delay(1_000, false, { ref: false })]))) {
+			if (
+				!(await settleWithin(
+					closed.then(() => true),
+					1_000,
+					false,
+				))
+			) {
 				status("Could not confirm the Antigravity subprocess exited.");
 			}
 			child.unref();

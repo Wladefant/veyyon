@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Scope the public search upstream Brave fetch timeout through `withScopedTimeoutSignal` from `@veyyon/utils/scoped-timeout` while composing `request.signal` so the backing timer is cancelled when the upstream request settles ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Hugging Face file, tree and discussion URLs pass through to the generic fetcher without repository API requests ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Ollama skips pricing and account pages and validates shorthand model names and tags against the available API listing ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Firecrawl scrapes retry HTTP 408, 429 and 5xx responses up to twice and stop when Retry-After exceeds two seconds ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).

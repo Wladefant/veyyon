@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import { KEEP_NOTHING_ENTRY_ID, resolveServerCompactionTransport } from "@veyyon/agent-core/compaction";
 import type { SessionEntry } from "@veyyon/kernel/session/session-entries";
 import type { ReadonlySessionManager } from "@veyyon/kernel/session/session-manager";
+import { withScopedTimeoutSignal } from "@veyyon/utils/scoped-timeout";
 import { z } from "zod";
 import { mapJsonStrings } from "../../json-transform";
 import type { SessionBeforeCompactEvent, SessionBeforeCompactResult } from "../shared-events";
@@ -20,37 +21,54 @@ export const MAX_TASK_ARCHIVE_BYTES = 8 * 1024 * 1024;
 
 const shortText = z.string().min(1).max(512);
 const identifier = z.string().min(1).max(128);
-const taskRecordSchema = z.object({
-	version: z.literal(1),
-	objective: z.string().min(1).max(2048),
-	constraints: z.array(shortText).max(16),
-	facts: z.array(shortText).max(16),
-	completed: z.array(z.object({
-		id: identifier,
-		summary: shortText,
-		evidence: z.array(z.string().min(1).max(256)).max(4),
-	}).strict()).max(32),
-	pending: z.array(z.object({
-		id: identifier,
-		kind: z.enum(["tool", "job", "subagent"]),
-		ownerSessionId: identifier,
-	}).strict()).max(16),
-	nextActions: z.array(shortText).max(16),
-}).strict();
+const taskRecordSchema = z
+	.object({
+		version: z.literal(1),
+		objective: z.string().min(1).max(2048),
+		constraints: z.array(shortText).max(16),
+		facts: z.array(shortText).max(16),
+		completed: z
+			.array(
+				z
+					.object({
+						id: identifier,
+						summary: shortText,
+						evidence: z.array(z.string().min(1).max(256)).max(4),
+					})
+					.strict(),
+			)
+			.max(32),
+		pending: z
+			.array(
+				z
+					.object({
+						id: identifier,
+						kind: z.enum(["tool", "job", "subagent"]),
+						ownerSessionId: identifier,
+					})
+					.strict(),
+			)
+			.max(16),
+		nextActions: z.array(shortText).max(16),
+	})
+	.strict();
 
 export type ContinuityTaskRecord = z.infer<typeof taskRecordSchema>;
 
-const storedRecordSchema = z.object({
-	version: z.literal(1),
-	sessionId: identifier,
-	coveredThroughEntryId: identifier,
-	latestUserEntryId: identifier,
-	record: taskRecordSchema,
-}).strict();
+const storedRecordSchema = z
+	.object({
+		version: z.literal(1),
+		sessionId: identifier,
+		coveredThroughEntryId: identifier,
+		latestUserEntryId: identifier,
+		record: taskRecordSchema,
+	})
+	.strict();
 
 export type StoredTaskRecord = z.infer<typeof storedRecordSchema>;
 
-type RecordStore = Pick<ReadonlySessionManager,
+type RecordStore = Pick<
+	ReadonlySessionManager,
 	"getSessionId" | "getSessionFile" | "getLeafId" | "getBranch" | "saveArtifact" | "getArtifactPath"
 >;
 
@@ -94,7 +112,10 @@ function assertNoDuplicateJsonMembers(text: string): void {
 			offset++;
 			skipWhitespace();
 			const names = new Set<string>();
-			if (text[offset] === "}") { offset++; return; }
+			if (text[offset] === "}") {
+				offset++;
+				return;
+			}
 			while (true) {
 				skipWhitespace();
 				const name = parseString();
@@ -105,28 +126,55 @@ function assertNoDuplicateJsonMembers(text: string): void {
 				offset++;
 				parseValue(depth + 1);
 				skipWhitespace();
-				if (text[offset] === ",") { offset++; continue; }
-				if (text[offset] === "}") { offset++; return; }
+				if (text[offset] === ",") {
+					offset++;
+					continue;
+				}
+				if (text[offset] === "}") {
+					offset++;
+					return;
+				}
 				throw new Error("Invalid JSON.");
 			}
 		}
 		if (char === "[") {
 			offset++;
 			skipWhitespace();
-			if (text[offset] === "]") { offset++; return; }
+			if (text[offset] === "]") {
+				offset++;
+				return;
+			}
 			while (true) {
 				parseValue(depth + 1);
 				skipWhitespace();
-				if (text[offset] === ",") { offset++; continue; }
-				if (text[offset] === "]") { offset++; return; }
+				if (text[offset] === ",") {
+					offset++;
+					continue;
+				}
+				if (text[offset] === "]") {
+					offset++;
+					return;
+				}
 				throw new Error("Invalid JSON.");
 			}
 		}
-		if (char === '"') { parseString(); return; }
+		if (char === '"') {
+			parseString();
+			return;
+		}
 		const start = offset;
 		while (offset < text.length) {
 			const current = text[offset]!;
-			if (current === "," || current === "]" || current === "}" || current === " " || current === "\t" || current === "\r" || current === "\n") break;
+			if (
+				current === "," ||
+				current === "]" ||
+				current === "}" ||
+				current === " " ||
+				current === "\t" ||
+				current === "\r" ||
+				current === "\n"
+			)
+				break;
 			offset++;
 		}
 		if (offset === start) throw new Error("Invalid JSON.");
@@ -146,7 +194,8 @@ export function parseContinuityTaskRecord(text: string): ContinuityTaskRecord {
 		assertNoDuplicateJsonMembers(text);
 		value = JSON.parse(text);
 	} catch (error) {
-		if (error instanceof DuplicateJsonMemberError) throw new Error("The task record contains duplicate JSON member names.");
+		if (error instanceof DuplicateJsonMemberError)
+			throw new Error("The task record contains duplicate JSON member names.");
 		throw new Error("The task record must be JSON.");
 	}
 	const parsed = taskRecordSchema.safeParse(value);
@@ -172,8 +221,11 @@ export function captureContinuityTaskRecord(store: RecordStore, text: string): S
 		throw new Error("Pending work must retain this execution session as its owner.");
 	}
 	return {
-		version: 1, sessionId: store.getSessionId(), coveredThroughEntryId: leaf,
-		latestUserEntryId: user, record,
+		version: 1,
+		sessionId: store.getSessionId(),
+		coveredThroughEntryId: leaf,
+		latestUserEntryId: user,
+		record,
 	};
 }
 
@@ -206,17 +258,26 @@ function archiveBranch(event: SessionBeforeCompactEvent, sessionId: string, leaf
 }
 
 /** Own timeout expires before the extension runner's 30-second handler budget. */
-async function saveBeforeDeadline(store: RecordStore, content: string, signal: AbortSignal): Promise<string | undefined> {
-	const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-	deadline.throwIfAborted();
-	const cancellation = Promise.withResolvers<never>();
-	const abort = () => cancellation.reject(new Error("Task-record archive was cancelled or timed out."));
-	deadline.addEventListener("abort", abort, { once: true });
-	try {
-		return await Promise.race([store.saveArtifact(content, "context-record"), cancellation.promise]);
-	} finally {
-		deadline.removeEventListener("abort", abort);
-	}
+async function saveBeforeDeadline(
+	store: RecordStore,
+	content: string,
+	signal: AbortSignal,
+): Promise<string | undefined> {
+	return await withScopedTimeoutSignal(
+		10_000,
+		async deadline => {
+			deadline.throwIfAborted();
+			const cancellation = Promise.withResolvers<never>();
+			const abort = () => cancellation.reject(new Error("Task-record archive was cancelled or timed out."));
+			deadline.addEventListener("abort", abort, { once: true });
+			try {
+				return await Promise.race([store.saveArtifact(content, "context-record"), cancellation.promise]);
+			} finally {
+				deadline.removeEventListener("abort", abort);
+			}
+		},
+		signal,
+	);
 }
 
 /** Core policy used by the loaded extension; failures leave the ordinary runtime in charge of rollback. */
@@ -242,13 +303,18 @@ export async function prepareTaskRecordCompaction(
 	if (state.sessionId !== sessionId || state.record.pending.some(item => item.ownerSessionId !== sessionId)) {
 		throw new Error("The task record belongs to another execution session.");
 	}
-	if (state.latestUserEntryId !== latestUserId(entries)) throw new Error("A newer user message requires an updated task record.");
-	if (entry.parentId !== state.coveredThroughEntryId || !entries.some(item => item.id === state.coveredThroughEntryId)) {
+	if (state.latestUserEntryId !== latestUserId(entries))
+		throw new Error("A newer user message requires an updated task record.");
+	if (
+		entry.parentId !== state.coveredThroughEntryId ||
+		!entries.some(item => item.id === state.coveredThroughEntryId)
+	) {
 		throw new Error("The task record does not cover this branch.");
 	}
-	const cut = event.preparation.firstKeptEntryId === KEEP_NOTHING_ENTRY_ID
-		? entries.length
-		: entries.findIndex(item => item.id === event.preparation.firstKeptEntryId);
+	const cut =
+		event.preparation.firstKeptEntryId === KEEP_NOTHING_ENTRY_ID
+			? entries.length
+			: entries.findIndex(item => item.id === event.preparation.firstKeptEntryId);
 	if (cut < 0 || cut > recordIndex + 1) {
 		throw new Error("Newly discarded work requires an updated task record.");
 	}
@@ -260,21 +326,39 @@ export async function prepareTaskRecordCompaction(
 	const digest = createHash("sha256").update(archive).digest("hex");
 	const artifactId = await saveBeforeDeadline(store, archive, event.signal);
 	event.signal.throwIfAborted();
-	if (!artifactId || !(await store.getArtifactPath(artifactId))) throw new Error("The recovery archive was not persisted.");
-	if (store.getSessionId() !== sessionId || store.getSessionFile() !== sessionFile || store.getLeafId() !== leaf ||
-		branchDigest(store.getBranch()) !== snapshotDigest) {
+	if (!artifactId || !(await store.getArtifactPath(artifactId)))
+		throw new Error("The recovery archive was not persisted.");
+	if (
+		store.getSessionId() !== sessionId ||
+		store.getSessionFile() !== sessionFile ||
+		store.getLeafId() !== leaf ||
+		branchDigest(store.getBranch()) !== snapshotDigest
+	) {
 		throw new Error("The branch changed while its recovery archive was being saved.");
 	}
 	const recovery = { sessionId, branchLeafId: leaf, artifact: `artifact://${artifactId}`, sha256: digest };
 	return {
 		compaction: {
-			summary: JSON.stringify(mapJsonStrings({
-				version: 1, policy: "task-record-retrieval", task: state.record,
-				taskRecordEntryId: entry.id, recovery,
-			}, transform)),
+			summary: JSON.stringify(
+				mapJsonStrings(
+					{
+						version: 1,
+						policy: "task-record-retrieval",
+						task: state.record,
+						taskRecordEntryId: entry.id,
+						recovery,
+					},
+					transform,
+				),
+			),
 			firstKeptEntryId: event.preparation.firstKeptEntryId,
 			tokensBefore: event.preparation.tokensBefore,
-			details: { version: 1, contextPolicy: "task-record-retrieval", recovery, archiveBytes: Buffer.byteLength(archive, "utf8") },
+			details: {
+				version: 1,
+				contextPolicy: "task-record-retrieval",
+				recovery,
+				archiveBytes: Buffer.byteLength(archive, "utf8"),
+			},
 		},
 	};
 }
@@ -283,7 +367,8 @@ export async function prepareTaskRecordCompaction(
 export default function taskRecordContext(api: BuiltinExtensionAPI): void {
 	const disabledSessions = new Set<string>();
 	api.registerFlag(TASK_RECORD_FLAG, {
-		type: "boolean", default: false,
+		type: "boolean",
+		default: false,
 		description: "Use the experimental, operator-supplied task record for local compaction",
 	});
 	api.registerCommand("context-record", {
@@ -308,12 +393,21 @@ export default function taskRecordContext(api: BuiltinExtensionAPI): void {
 	api.on("session_before_compact", async (event, ctx: ExtensionContext) => {
 		if (api.getFlag(TASK_RECORD_FLAG) !== true || disabledSessions.has(ctx.sessionManager.getSessionId())) return;
 		// Provider-native state and explicit summary instructions retain their existing owner.
-		if (!ctx.model || resolveServerCompactionTransport(ctx.model) || event.customInstructions?.trim() ||
-			event.preparation.previousPreserveData || event.preparation.remoteChain?.links.length) return;
+		if (
+			!ctx.model ||
+			resolveServerCompactionTransport(ctx.model) ||
+			event.customInstructions?.trim() ||
+			event.preparation.previousPreserveData ||
+			event.preparation.remoteChain?.links.length
+		)
+			return;
 		try {
 			return await prepareTaskRecordCompaction(event, ctx.sessionManager, ctx.obfuscateProviderText);
 		} catch (error) {
-			ctx.ui.notify(error instanceof Error ? error.message : "Task-record compaction could not be prepared.", "warning");
+			ctx.ui.notify(
+				error instanceof Error ? error.message : "Task-record compaction could not be prepared.",
+				"warning",
+			);
 			return { cancel: true };
 		}
 	});

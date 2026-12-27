@@ -13,6 +13,7 @@ import {
 	Snowflake,
 } from "@veyyon/utils";
 import { processHandle } from "@veyyon/utils/native-process";
+import { settleWithin } from "@veyyon/utils/scoped-timeout";
 import type { Subprocess } from "bun";
 import { Settings } from "../config/settings";
 import { type BackendProbeOptions, DEFAULT_PROBE_TIMEOUT_MS } from "./probe";
@@ -1070,9 +1071,8 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 		// The runner's Windows job remains the creation-time ownership guard.
 		let treeExited = false;
 		if (treeObserved) {
-			let treeTimeout: NodeJS.Timeout | undefined;
 			try {
-				const exits = await Promise.race([
+				const exits = await settleWithin(
 					Promise.all(
 						[...this.#ownedTree.values()].map(owned => {
 							let wait = this.#pendingTreeExitWaits.get(owned.pid);
@@ -1087,16 +1087,12 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 							return wait;
 						}),
 					),
-					new Promise<null>(resolve => {
-						treeTimeout = setTimeout(() => resolve(null), Math.max(0, timeoutMs));
-						treeTimeout.unref();
-					}),
-				]);
+					Math.max(0, timeoutMs),
+					null,
+				);
 				treeExited = exits?.every(Boolean) ?? false;
 			} catch (error) {
 				logger.warn("eval kernel tree exit was not confirmed", { pid: proc.pid, error: errorMessage(error) });
-			} finally {
-				clearTimeout(treeTimeout);
 			}
 		}
 		const confirmed = !!result && treeExited && !this.#groupCleanupFailed;
