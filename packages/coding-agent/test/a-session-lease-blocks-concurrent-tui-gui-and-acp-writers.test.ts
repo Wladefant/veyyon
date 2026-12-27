@@ -251,7 +251,7 @@ describe("cross-host session-lifetime exclusive lease across TUI, GUI, and ACP",
 		if (!server) {
 			server = await startGuiHostServer({ endpoint: "tcp:127.0.0.1:0", cwd: tempDir, agentDir: tempDir });
 		}
-		const client = await TestSocketClient.connect(server.endpoint);
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
 		clients.push(client);
 		await client.nextFrame();
 		await client.nextFrame();
