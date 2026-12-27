@@ -1094,7 +1094,7 @@ test("keeps the steering stall timer armed when recovery fails or steering persi
 		const persistReply = (
 			await rpc(persistOwner, "deliver", { messageId: persistFailId, text: persistFailText, mode: "steer" })
 		).response;
-		expect(persistReply).toMatchObject({ ok: false, error: "Terminal could not persist steering" });
+		expect(persistReply).toMatchObject({ ok: false, error: "Error: Terminal could not persist steering" });
 		for (let pumps = 0; vi.getTimerCount() > 1 && pumps < 200; pumps++) {
 			await fs.stat(root);
 		}
