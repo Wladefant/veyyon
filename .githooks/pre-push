@@ -72,9 +72,125 @@ is_windows_msys() {
 	[ -n "${MSYSTEM:-}" ] || [ "${OS:-}" = "Windows_NT" ]
 }
 
+normalize_host_path() {
+	local p=$1
+	local norm=""
+	if is_windows_msys; then
+		# Strip Win32 extended-length prefix (\\?\ or //?/) if present.
+		case "$p" in
+		'\\?\'*) p=${p#'\\?\'} ;;
+		'//?/'*) p=${p#'//?/'} ;;
+		esac
+		if command -v cygpath >/dev/null 2>&1; then
+			# Mixed Windows form (X:/...) unifies /c/..., /tmp/..., /g/tmp/..., and X:\...
+			# so git rev-parse --show-toplevel and readlink targets share one representation.
+			norm=$(cygpath -m "$p" 2>/dev/null || cygpath -u "$p" 2>/dev/null || printf '%s' "$p")
+			[ -n "$norm" ] || norm=$p
+		else
+			norm=$(printf '%s' "$p" | tr '\\' '/')
+		fi
+		while [ "${#norm}" -gt 1 ]; do
+			case "$norm" in
+			[A-Za-z]:/) break ;;
+			*/) norm=${norm%/} ;;
+			*) break ;;
+			esac
+		done
+		printf '%s\n' "$norm"
+		return 0
+	fi
+	while [ "${#p}" -gt 1 ]; do
+		case "$p" in
+		*/) p=${p%/} ;;
+		*) break ;;
+		esac
+	done
+	printf '%s\n' "$p"
+}
+
+is_safe_relpath() {
+	case "$1" in
+	"" | /* | . | ./* | .. | ../* | */. | */./* | */.. | */../*) return 1 ;;
+	*) return 0 ;;
+	esac
+}
+
+strip_root_prefix() {
+	local candidate=$1
+	local root_prefix=$2
+	local sep="/"
+	local cand_lc=""
+	local root_lc=""
+	local prefix_len=0
+	case "$root_prefix" in
+	*/) sep="" ;;
+	esac
+	if is_windows_msys; then
+		cand_lc=$(printf '%s' "$candidate" | tr '[:upper:]' '[:lower:]')
+		root_lc=$(printf '%s' "$root_prefix" | tr '[:upper:]' '[:lower:]')
+		case "$cand_lc" in
+		"${root_lc}${sep}"*)
+			prefix_len=$((${#root_prefix} + ${#sep}))
+			printf '%s\n' "${candidate:$prefix_len}"
+			return 0
+			;;
+		esac
+		return 1
+	fi
+	case "$candidate" in
+	"${root_prefix}${sep}"*)
+		printf '%s\n' "${candidate#"${root_prefix}${sep}"}"
+		return 0
+		;;
+	esac
+	return 1
+}
+
+resolve_workspace_relpath() {
+	local raw_target=$1
+	local norm_root=$2
+	local norm_phys_root=$3
+	local rel=""
+	local norm_target=""
+	[ -n "$raw_target" ] || return 1
+	if is_windows_msys; then
+		case "$raw_target" in
+		*'\'*) raw_target=$(printf '%s' "$raw_target" | tr '\\' '/') ;;
+		esac
+	fi
+	case "$raw_target" in
+	../../*)
+		rel=${raw_target#../../}
+		;;
+	/* | [A-Za-z]:/* | //?/*)
+		norm_target=$(normalize_host_path "$raw_target")
+		if rel=$(strip_root_prefix "$norm_target" "$norm_root"); then
+			:
+		elif [ "$norm_phys_root" != "$norm_root" ] && rel=$(strip_root_prefix "$norm_target" "$norm_phys_root"); then
+			:
+		else
+			return 1
+		fi
+		;;
+	*)
+		return 1
+		;;
+	esac
+	while [ "${#rel}" -gt 1 ]; do
+		case "$rel" in
+		*/) rel=${rel%/} ;;
+		*) break ;;
+		esac
+	done
+	is_safe_relpath "$rel" || return 1
+	printf '%s\n' "$rel"
+}
+
 link_entry() {
-	src_path=$1
-	dst_path=$2
+	local src_path=$1
+	local dst_path=$2
+	local win_dst=""
+	local win_src=""
 	if is_windows_msys; then
 		if MSYS=winsymlinks:nativestrict ln -sfn "$src_path" "$dst_path" 2>/dev/null; then
 			return 0
@@ -85,7 +201,9 @@ link_entry() {
 			elif [ -d "$dst_path" ]; then
 				rmdir "$dst_path" || return 1
 			fi
-			if cmd //c mklink /J "$(cygpath -w "$dst_path")" "$(cygpath -w "$src_path")" >/dev/null 2>&1; then
+			win_dst=$(cygpath -w "$dst_path" 2>/dev/null || true)
+			win_src=$(cygpath -w "$src_path" 2>/dev/null || true)
+			if [ -n "$win_dst" ] && [ -n "$win_src" ] && MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' cmd /c mklink /J "$win_dst" "$win_src" >/dev/null 2>&1; then
 				return 0
 			fi
 		elif [ -f "$src_path" ]; then
@@ -101,7 +219,7 @@ link_entry() {
 }
 
 unlink_entry() {
-	entry=$1
+	local entry=$1
 	[ -L "$entry" ] || [ -e "$entry" ] || return 0
 	if [ -L "$entry" ]; then
 		if ! rm -f "$entry"; then
@@ -122,7 +240,8 @@ unlink_entry() {
 }
 
 unlink_node_modules() {
-	dst="$1/node_modules"
+	local dst="$1/node_modules"
+	local entry=""
 	[ -d "$dst" ] || [ -L "$dst" ] || return 0
 	if [ -L "$dst" ]; then
 		if ! rm -f "$dst"; then
@@ -132,7 +251,7 @@ unlink_node_modules() {
 		return 0
 	fi
 	if [ -d "$dst/@veyyon" ] && [ ! -L "$dst/@veyyon" ]; then
-		for entry in "$dst/@veyyon"/*; do
+		for entry in "$dst/@veyyon"/* "$dst/@veyyon"/.[!.]* "$dst/@veyyon"/..?*; do
 			unlink_entry "$entry" || return 1
 		done
 		if ! rmdir "$dst/@veyyon"; then
@@ -145,7 +264,7 @@ unlink_node_modules() {
 			return 1
 		fi
 	fi
-	for entry in "$dst"/* "$dst"/.[!.]*; do
+	for entry in "$dst"/* "$dst"/.[!.]* "$dst"/..?*; do
 		unlink_entry "$entry" || return 1
 	done
 	if ! rmdir "$dst"; then
@@ -154,12 +273,51 @@ unlink_node_modules() {
 	fi
 }
 
+verify_worktree_workspace_links() {
+	local wt_root=$1
+	local wt_scope="$wt_root/node_modules/@veyyon"
+	local norm_wt=""
+	local phys_wt=""
+	local norm_phys_wt=""
+	local link=""
+	local resolved=""
+	local norm_resolved=""
+	[ -d "$wt_scope" ] || return 0
+	norm_wt=$(normalize_host_path "$wt_root")
+	phys_wt=$(cd "$wt_root" 2>/dev/null && pwd -P || printf '%s' "$wt_root")
+	norm_phys_wt=$(normalize_host_path "$phys_wt")
+	for link in "$wt_scope"/*; do
+		[ -L "$link" ] || [ -e "$link" ] || continue
+		resolved=$(cd "$link" 2>/dev/null && pwd -P || true)
+		if [ -z "$resolved" ]; then
+			echo "pre-push: REFUSED. Worktree workspace link $link does not resolve inside $wt_root." >&2
+			return 1
+		fi
+		norm_resolved=$(normalize_host_path "$resolved")
+		if strip_root_prefix "$norm_resolved" "$norm_wt" >/dev/null; then
+			continue
+		fi
+		if [ "$norm_phys_wt" != "$norm_wt" ] && strip_root_prefix "$norm_resolved" "$norm_phys_wt" >/dev/null; then
+			continue
+		fi
+		echo "pre-push: REFUSED. Worktree workspace link $link resolves outside $wt_root ($resolved)." >&2
+		return 1
+	done
+}
+
 link_node_modules() {
-	src="$repo_root/node_modules"
-	dst="$1/node_modules"
+	local src="$repo_root/node_modules"
+	local dst="$1/node_modules"
+	local entry=""
+	local name=""
+	local target=""
+	local rel_target=""
+	local norm_repo_root=""
+	local phys_repo_root=""
+	local norm_phys_repo_root=""
 	[ -d "$src" ] || return 0
 	mkdir -p "$dst"
-	for entry in "$src"/* "$src"/.[!.]*; do
+	for entry in "$src"/* "$src"/.[!.]* "$src"/..?*; do
 		[ -e "$entry" ] || continue
 		name=${entry##*/}
 		[ "$name" = "@veyyon" ] && continue
@@ -167,27 +325,30 @@ link_node_modules() {
 	done
 	[ -d "$src/@veyyon" ] || return 0
 	mkdir -p "$dst/@veyyon"
+	norm_repo_root=$(normalize_host_path "$repo_root")
+	phys_repo_root=$(cd "$repo_root" 2>/dev/null && pwd -P || printf '%s' "$repo_root")
+	norm_phys_repo_root=$(normalize_host_path "$phys_repo_root")
 	for entry in "$src/@veyyon"/*; do
-		[ -e "$entry" ] || continue
+		[ -L "$entry" ] || [ -e "$entry" ] || continue
 		name=${entry##*/}
 		target=$(readlink "$entry" 2>/dev/null || true)
-		if is_windows_msys && [ -n "$target" ] && command -v cygpath >/dev/null 2>&1; then
-			case "$target" in
-			[A-Za-z]:[\\/]*) target=$(cygpath -u "$target" 2>/dev/null || printf '%s' "$target") ;;
-			esac
-		fi
 		# Every workspace member is linked relative to the repository root, whatever root it sits
 		# under: `../../packages/ai`, `../../hosts/terminal/engine`, `../../plugins/web`,
 		# `../../kernel`. Matching `packages/*` alone sent the other eight back to the dirty tree,
 		# which is the failure this whole function exists to prevent, and it also gave a module two
 		# identities in one program: `@veyyon/tui` resolved outside the checkout while a relative
 		# import of the same file resolved inside it.
-		case "$target" in
-		../../*) link_entry "$1/${target#../../}" "$dst/@veyyon/$name" ;;
-		"$repo_root"/*) link_entry "$1/${target#"$repo_root"/}" "$dst/@veyyon/$name" ;;
-		*) link_entry "$entry" "$dst/@veyyon/$name" ;;
-		esac
+		if ! rel_target=$(resolve_workspace_relpath "$target" "$norm_repo_root" "$norm_phys_repo_root"); then
+			echo "pre-push: REFUSED. Workspace link $entry resolves outside $repo_root (${target:-not a link})." >&2
+			echo "          Repair node_modules/@veyyon links (e.g. bun install) or push with VEYYON_SKIP_PREPUSH=1." >&2
+			return 1
+		fi
+		if [ ! -e "$1/$rel_target" ]; then
+			continue
+		fi
+		link_entry "$1/$rel_target" "$dst/@veyyon/$name"
 	done
+	verify_worktree_workspace_links "$1"
 }
 
 checkout=""

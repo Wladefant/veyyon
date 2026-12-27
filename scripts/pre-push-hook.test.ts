@@ -42,8 +42,19 @@ interface HookRun {
 	lnMsysEnv: string;
 	/** Recorded `git worktree remove` invocations when a test wraps `git`. */
 	gitWorktreeRemoveLog: string;
+	/** Recorded `cmd` junction invocations when a test wraps `cmd`. */
+	cmdMklinkLog: string;
+	/** Where `node_modules/.bin` resolved during the check, when `withSharedBin` is set. */
+	binLinkTarget: string;
+	/** Raw target of main checkout `node_modules/@veyyon/pkg` before and after running the hook. */
+	mainWorkspaceLinkBefore: string;
+	mainWorkspaceLinkAfter: string;
+	/** Whether `node_modules/@veyyon/wip` existed inside the throwaway checkout. */
+	wipLinkExists: boolean;
 	/** Contents of `packages/pkg/index.ts` in the temp repo right after the hook exits, or null if absent. */
 	pkgIndexContent: string | null;
+	/** Contents of external worktree sentinel file right after the hook exits, or null if unused/absent. */
+	externalSentinelContent: string | null;
 }
 
 /**
@@ -81,13 +92,21 @@ async function runHook(options: {
 	mdbook?: "missing" | "success" | "missing-assets" | "nested-assets-missing" | "failing";
 	/** Extra stub executables written into `binDir` (takes precedence over `systemBin`). */
 	extraBins?: Record<string, string>;
+	/** How `node_modules/@veyyon/pkg` is set up in the main temp repository. */
+	workspaceLinkMode?: "relative" | "external-absolute" | "external-relative" | "plain-dir";
+	/** Add a shared `node_modules/.bin/tsgo` entry to assert third-party bins stay separate from `@veyyon/*`. */
+	withSharedBin?: boolean;
+	/** Add an uncommitted `packages/wip` directory and `@veyyon/wip` link absent from HEAD. */
+	withUncommittedWipPackage?: boolean;
 }): Promise<HookRun> {
 	using dir = TempDir.createSync("veyyon-hooktest-");
+	using externalDir = TempDir.createSync("veyyon-hooktest-ext-");
 	// TempDir.path() is relative to the process cwd. The hook runs as a child
 	// with its own cwd and reads PATH, and a relative PATH entry resolves against
 	// that child's cwd, so the stub would be invisible and every case would take
 	// the "bun is not on PATH" branch instead of the one under test.
 	const root = path.resolve(dir.path());
+	const externalRoot = path.resolve(externalDir.path());
 	const binDir = path.join(root, "bin");
 	await fs.mkdir(binDir, { recursive: true });
 	const systemBin = path.join(root, "system-bin");
@@ -127,10 +146,12 @@ async function runHook(options: {
 	}
 	const marker = path.join(root, "check-ran");
 	const linkMarker = path.join(root, "workspace-link");
+	const binLinkMarker = path.join(root, "bin-link");
+	const wipLinkMarker = path.join(root, "wip-link-exists");
 	if (options.withBun !== false) {
 		await Bun.write(
 			path.join(binDir, "bun"),
-			`#!/usr/bin/env bash\nif [ "$1" = "run" ] && [ "$2" = "check:ts" ]; then\n  pwd > ${JSON.stringify(marker)}\n  readlink -f node_modules/@veyyon/pkg > ${JSON.stringify(linkMarker)} 2>/dev/null || true\nfi\nexit ${options.bunExit ?? 0}\n`,
+			`#!/usr/bin/env bash\nif [ "$1" = "run" ] && [ "$2" = "check:ts" ]; then\n  pwd > ${JSON.stringify(marker)}\n  readlink -f node_modules/@veyyon/pkg > ${JSON.stringify(linkMarker)} 2>/dev/null || true\n  readlink -f node_modules/.bin > ${JSON.stringify(binLinkMarker)} 2>/dev/null || true\n  if [ -L node_modules/@veyyon/wip ] || [ -e node_modules/@veyyon/wip ]; then\n    printf 'yes\\n' > ${JSON.stringify(wipLinkMarker)}\n  fi\nfi\nexit ${options.bunExit ?? 0}\n`,
 		);
 		await Bun.$`chmod +x ${path.join(binDir, "bun")}`.quiet();
 	}
@@ -194,9 +215,34 @@ async function runHook(options: {
 	// than approximated with an absolute one.
 	await Bun.write(path.join(root, "packages", "pkg", "index.ts"), "export const committed = 1;\n");
 	await fs.mkdir(path.join(root, "node_modules", "@veyyon"), { recursive: true });
-	await fs.symlink("../../packages/pkg", path.join(root, "node_modules", "@veyyon", "pkg"));
+	const workspaceLinkPath = path.join(root, "node_modules", "@veyyon", "pkg");
+	const externalPkgDir = path.join(externalRoot, "packages", "pkg");
+	const externalSentinelPath = path.join(externalPkgDir, "index.ts");
+	const linkMode = options.workspaceLinkMode ?? "relative";
+	if (linkMode === "relative") {
+		await fs.symlink("../../packages/pkg", workspaceLinkPath);
+	} else if (linkMode === "external-absolute") {
+		await Bun.write(externalSentinelPath, "export const external = 2;\n");
+		await fs.symlink(externalPkgDir, workspaceLinkPath);
+	} else if (linkMode === "external-relative") {
+		await Bun.write(externalSentinelPath, "export const external = 2;\n");
+		const relEscape = path.relative(path.join(root, "node_modules", "@veyyon"), externalPkgDir);
+		await fs.symlink(relEscape, workspaceLinkPath);
+	} else {
+		await fs.mkdir(workspaceLinkPath, { recursive: true });
+		await Bun.write(path.join(workspaceLinkPath, "index.ts"), "export const deepCopied = 3;\n");
+	}
+	if (options.withSharedBin) {
+		await fs.mkdir(path.join(root, "node_modules", ".bin"), { recursive: true });
+		await Bun.write(path.join(root, "node_modules", ".bin", "tsgo"), "#!/usr/bin/env bash\nexit 0\n");
+	}
 	await Bun.$`git -C ${root} add packages/pkg/index.ts`.quiet();
 	await Bun.$`git -C ${root} commit -qm workspace`.quiet();
+	if (options.withUncommittedWipPackage) {
+		await Bun.write(path.join(root, "packages", "wip", "index.ts"), "export const uncommitted = 4;\n");
+		await fs.symlink("../../packages/wip", path.join(root, "node_modules", "@veyyon", "wip"));
+	}
+	const mainWorkspaceLinkBefore = await fs.readlink(workspaceLinkPath).catch(() => "");
 	if (options.handbook === "tracked-book") {
 		const book = path.join(root, "docs", "handbook", "book");
 		await Bun.write(path.join(book, "index.html"), "<html><body>generated book</body></html>\n");
@@ -249,10 +295,15 @@ async function runHook(options: {
 	const ranCheck = await Bun.file(marker).exists();
 	const checkedIn = ranCheck ? (await Bun.file(marker).text()).trim() : "";
 	const workspaceLinkTarget = (await Bun.file(linkMarker).exists()) ? (await Bun.file(linkMarker).text()).trim() : "";
+	const binLinkTarget = (await Bun.file(binLinkMarker).exists()) ? (await Bun.file(binLinkMarker).text()).trim() : "";
+	const wipLinkExists = await Bun.file(wipLinkMarker).exists();
 	const lnMsysLog = path.join(binDir, "ln-msys.log");
 	const lnMsysEnv = (await Bun.file(lnMsysLog).exists()) ? (await Bun.file(lnMsysLog).text()).trim() : "";
 	const removeLog = path.join(binDir, "git-worktree-remove.log");
 	const gitWorktreeRemoveLog = (await Bun.file(removeLog).exists()) ? (await Bun.file(removeLog).text()).trim() : "";
+	const mklinkLog = path.join(binDir, "cmd-mklink.log");
+	const cmdMklinkLog = (await Bun.file(mklinkLog).exists()) ? (await Bun.file(mklinkLog).text()).trim() : "";
+	const mainWorkspaceLinkAfter = await fs.readlink(workspaceLinkPath).catch(() => "");
 	const worktrees = (await Bun.$`git -C ${root} worktree list`.text())
 		.split("\n")
 		.filter(Boolean)
@@ -260,6 +311,7 @@ async function runHook(options: {
 		.filter(p => p !== root && p !== "");
 	// Read before `using dir` disposes `root` on return.
 	const pkgIndexContent = await fs.readFile(path.join(root, "packages", "pkg", "index.ts"), "utf8").catch(() => null);
+	const externalSentinelContent = await fs.readFile(externalSentinelPath, "utf8").catch(() => null);
 	// Remove any throwaway worktree left behind by a fail-closed refusal test so `/tmp` stays clean.
 	for (const wt of worktrees) {
 		if (path.basename(wt).startsWith("veyyon-prepush-")) {
@@ -277,7 +329,13 @@ async function runHook(options: {
 		repoRoot: root,
 		lnMsysEnv,
 		gitWorktreeRemoveLog,
+		cmdMklinkLog,
+		binLinkTarget,
+		mainWorkspaceLinkBefore,
+		mainWorkspaceLinkAfter,
+		wipLinkExists,
 		pkgIndexContent,
+		externalSentinelContent,
 	};
 }
 
@@ -617,5 +675,210 @@ describe("pre-push hook", () => {
 		expect(run.gitWorktreeRemoveLog).toBe("");
 		expect(run.leftoverWorktrees).toHaveLength(1);
 		expect(run.pkgIndexContent).toBe("export const committed = 1;\n");
+	});
+
+	/**
+	 * On Windows/MSYS, `git rev-parse --show-toplevel` returns a drive-letter path
+	 * (`C:/...`) while `readlink` on an NTFS junction returns an MSYS POSIX path
+	 * (`/c/...` or `/tmp/...`) or a different-cased Windows path. Both sides must be
+	 * canonicalized before matching so `@veyyon/*` rewrites inside the throwaway
+	 * worktree while shared `.bin` tools stay separate and main links stay intact.
+	 */
+	it("normalizes mismatched MSYS/Windows repo_root and readlink formats while separating shared .bin", async () => {
+		const cygpathStub = [
+			"#!/usr/bin/env bash",
+			'mode="$1"',
+			'val="$2"',
+			String.raw`val=$(printf '%s' "$val" | tr '\\' '/')`,
+			'case "$mode" in',
+			"  -m)",
+			'    case "$val" in',
+			`      /c/*) printf 'C:/%s\\n' "\${val#/c/}" ;;`,
+			`      [A-Za-z]:/*) printf '%s\\n' "$val" ;;`,
+			`      /*) printf 'C:%s\\n' "$val" ;;`,
+			`      *) printf '%s\\n' "$val" ;;`,
+			"    esac",
+			"    ;;",
+			"  -u)",
+			'    case "$val" in',
+			"      [A-Za-z]:/*)",
+			`        drive=$(printf '%s' "\${val%%:*}" | tr '[:upper:]' '[:lower:]')`,
+			`        printf '/%s/%s\\n' "$drive" "\${val#?:/}"`,
+			"        ;;",
+			`      *) printf '%s\\n' "$val" ;;`,
+			"    esac",
+			"    ;;",
+			"  *) exit 1 ;;",
+			"esac",
+			"",
+		].join("\n");
+		const readlinkStub = [
+			"#!/usr/bin/env bash",
+			`if [ "\${1:-}" = "-f" ]; then`,
+			'  PATH=/usr/bin:/bin exec readlink "$@"',
+			"fi",
+			"upper=$(pwd | tr '[:lower:]' '[:upper:]')",
+			`printf '/c%s/packages/pkg\\n' "$upper"`,
+			"",
+		].join("\n");
+		const run = await runHook({
+			stdin: `refs/heads/main ${SHA} refs/heads/main ${SHA}\n`,
+			bunExit: 0,
+			withSharedBin: true,
+			env: { MSYSTEM: "MINGW64", OS: "Windows_NT" },
+			extraBins: {
+				cygpath: cygpathStub,
+				readlink: readlinkStub,
+			},
+		});
+		expect(run.exitCode).toBe(0);
+		expect(run.workspaceLinkTarget).toContain("veyyon-prepush-");
+		expect(run.workspaceLinkTarget).toEndWith("/packages/pkg");
+		expect(run.workspaceLinkTarget).not.toBe(path.join(run.repoRoot, "packages", "pkg"));
+		expect(run.binLinkTarget).toBe(path.join(run.repoRoot, "node_modules", ".bin"));
+		expect(run.mainWorkspaceLinkAfter).toBe(run.mainWorkspaceLinkBefore);
+		expect(run.leftoverWorktrees).toEqual([]);
+	});
+
+	/**
+	 * Backslash and Win32 extended-length (`\\?\`) junction targets must still
+	 * resolve inside the throwaway worktree even without `cygpath` on PATH.
+	 */
+	it("rewrites Win32 extended-length backslash workspace targets into the throwaway checkout", async () => {
+		const readlinkStub = [
+			"#!/usr/bin/env bash",
+			`if [ "\${1:-}" = "-f" ]; then`,
+			'  PATH=/usr/bin:/bin exec readlink "$@"',
+			"fi",
+			String.raw`bs=$(pwd | tr '/' '\\')`,
+			String.raw`printf '%s\n' '\\?\'"$bs"'\packages\pkg'`,
+			"",
+		].join("\n");
+		const run = await runHook({
+			stdin: `refs/heads/main ${SHA} refs/heads/main ${SHA}\n`,
+			bunExit: 0,
+			env: { MSYSTEM: "MINGW64", OS: "Windows_NT" },
+			extraBins: {
+				readlink: readlinkStub,
+			},
+		});
+		expect(run.exitCode).toBe(0);
+		expect(run.workspaceLinkTarget).toContain("veyyon-prepush-");
+		expect(run.workspaceLinkTarget).toEndWith("/packages/pkg");
+		expect(run.workspaceLinkTarget).not.toBe(path.join(run.repoRoot, "packages", "pkg"));
+		expect(run.leftoverWorktrees).toEqual([]);
+	});
+
+	/**
+	 * Without `MSYS_NO_PATHCONV=1` / `MSYS2_ARG_CONV_EXCL='*'`, MSYS2 rewrites the
+	 * `/J` flag in `cmd //c mklink /J` into a Git installation path, breaking the
+	 * NTFS junction fallback on Windows hosts without Developer Mode.
+	 */
+	it("disables MSYS path conversion and passes /c mklink /J on the Windows junction fallback", async () => {
+		const cygpathStub = [
+			"#!/usr/bin/env bash",
+			'case "$1" in',
+			`  -w|-m) printf 'W:%s\\n' "$2" ;;`,
+			`  -u) printf '%s\\n' "\${2#W:}" ;;`,
+			"  *) exit 1 ;;",
+			"esac",
+			"",
+		].join("\n");
+		const cmdStub = [
+			"#!/usr/bin/env bash",
+			`printf 'PATHCONV=%s EXCL=%s ARGS=%s\\n' "\${MSYS_NO_PATHCONV:-}" "\${MSYS2_ARG_CONV_EXCL:-}" "$*" >> "\${0%/*}/cmd-mklink.log"`,
+			`if [ "\${MSYS_NO_PATHCONV:-}" != "1" ] || [ "\${MSYS2_ARG_CONV_EXCL:-}" != "*" ]; then`,
+			"  exit 1",
+			"fi",
+			`if [ "\${1:-}" != "/c" ] || [ "\${2:-}" != "mklink" ] || [ "\${3:-}" != "/J" ]; then`,
+			"  exit 1",
+			"fi",
+			`dst="\${4#W:}"`,
+			`src="\${5#W:}"`,
+			'PATH=/usr/bin:/bin exec ln -sfn "$src" "$dst"',
+			"",
+		].join("\n");
+		const run = await runHook({
+			stdin: `refs/heads/main ${SHA} refs/heads/main ${SHA}\n`,
+			bunExit: 0,
+			env: { MSYSTEM: "MINGW64", OS: "Windows_NT" },
+			extraBins: {
+				ln: "#!/usr/bin/env bash\nexit 1\n",
+				cygpath: cygpathStub,
+				cmd: cmdStub,
+			},
+		});
+		expect(run.exitCode).toBe(0);
+		expect(run.cmdMklinkLog).toContain("PATHCONV=1 EXCL=* ARGS=/c mklink /J");
+		expect(run.workspaceLinkTarget).toContain("veyyon-prepush-");
+		expect(run.workspaceLinkTarget).toEndWith("/packages/pkg");
+		expect(run.leftoverWorktrees).toEqual([]);
+	});
+
+	/**
+	 * Cross-worktree leakage (Refs #1118): if a main checkout's `node_modules/@veyyon/*`
+	 * link points to another worktree outside the repository, the hook must fail closed
+	 * rather than propagating the leaked link into the throwaway checkout.
+	 */
+	it("refuses cross-worktree absolute @veyyon links pointing outside the repository", async () => {
+		const run = await runHook({
+			stdin: `refs/heads/main ${SHA} refs/heads/main ${SHA}\n`,
+			bunExit: 0,
+			workspaceLinkMode: "external-absolute",
+		});
+		expect(run.exitCode).not.toBe(0);
+		expect(run.ranCheck).toBe(false);
+		expect(run.stderr).toContain("REFUSED");
+		expect(run.stderr).toContain("resolves outside");
+		expect(run.leftoverWorktrees).toEqual([]);
+		expect(run.externalSentinelContent).toBe("export const external = 2;\n");
+		expect(run.mainWorkspaceLinkAfter).toBe(run.mainWorkspaceLinkBefore);
+	});
+
+	/**
+	 * Relative traversal (`../../../other-wt/...`) and plain copied `@veyyon/*`
+	 * directories must both fail closed instead of leaking outside the worktree.
+	 */
+	it("refuses relative traversal escapes and non-link @veyyon workspace directories", async () => {
+		const relEscape = await runHook({
+			stdin: `refs/heads/main ${SHA} refs/heads/main ${SHA}\n`,
+			bunExit: 0,
+			workspaceLinkMode: "external-relative",
+		});
+		expect(relEscape.exitCode).not.toBe(0);
+		expect(relEscape.ranCheck).toBe(false);
+		expect(relEscape.stderr).toContain("REFUSED");
+		expect(relEscape.stderr).toContain("resolves outside");
+		expect(relEscape.leftoverWorktrees).toEqual([]);
+		expect(relEscape.externalSentinelContent).toBe("export const external = 2;\n");
+
+		const plainDir = await runHook({
+			stdin: `refs/heads/main ${SHA} refs/heads/main ${SHA}\n`,
+			bunExit: 0,
+			workspaceLinkMode: "plain-dir",
+		});
+		expect(plainDir.exitCode).not.toBe(0);
+		expect(plainDir.ranCheck).toBe(false);
+		expect(plainDir.stderr).toContain("REFUSED");
+		expect(plainDir.stderr).toContain("not a link");
+		expect(plainDir.leftoverWorktrees).toEqual([]);
+	});
+
+	/**
+	 * An uncommitted workspace package linked in the dirty working tree does not
+	 * exist in an older pushed commit and must be skipped cleanly rather than
+	 * creating a dangling link or failing Windows junction creation.
+	 */
+	it("skips uncommitted @veyyon links whose target does not exist in the pushed commit", async () => {
+		const run = await runHook({
+			stdin: `refs/heads/main ${SHA} refs/heads/main ${SHA}\n`,
+			bunExit: 0,
+			withUncommittedWipPackage: true,
+		});
+		expect(run.exitCode).toBe(0);
+		expect(run.wipLinkExists).toBe(false);
+		expect(run.workspaceLinkTarget).toContain("veyyon-prepush-");
+		expect(run.workspaceLinkTarget).toEndWith("/packages/pkg");
+		expect(run.leftoverWorktrees).toEqual([]);
 	});
 });
