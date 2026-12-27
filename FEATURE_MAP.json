@@ -104,13 +104,18 @@
     },
     "direct-recursive-shell-delete-refusal": {
       "name": "Direct recursive shell delete refusal",
-      "description": "Refuse recognized direct recursive deletes in Bash and launch without granting an approval exception.",
+      "description": "Refuse recognized recursive deletes in Bash and launch, and block unframed input to recognized shells at the broker.",
       "entry_files": [
+        "packages/coding-agent/src/launch/broker.ts",
         "packages/coding-agent/src/tools/shell/bash-guard.ts",
         "packages/coding-agent/src/tools/shell/bash.ts",
         "packages/coding-agent/src/tools/shell/launch.ts"
       ],
-      "tests": ["packages/coding-agent/test/recursive-shell-delete.test.ts"],
+      "tests": [
+        "packages/coding-agent/test/recursive-shell-delete.test.ts",
+        "packages/coding-agent/test/recursive-shell-boundary.test.ts",
+        "packages/coding-agent/test/launch/broker-termination-error.test.ts"
+      ],
       "owning_issue": "https://github.com/Wladefant/veyyon/issues/1189",
       "risk": "high",
       "components": ["coding-agent", "bash", "launch"],

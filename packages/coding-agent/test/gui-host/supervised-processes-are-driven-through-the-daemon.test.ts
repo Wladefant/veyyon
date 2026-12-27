@@ -61,12 +61,14 @@ describe("supervised processes are driven through the daemon", () => {
 		await client.nextFrame();
 		await client.nextFrame();
 
-		// 1. ProcessStart starts a real background process
+		// 1. ProcessStart starts a real background process (a non-shell runtime so ProcessSend exercises stdin)
+		const workerArgs = ["-e", "console.log('line1'); console.log('line2'); process.stdin.resume();"];
 		const startResult = await client.request(1, {
 			ProcessStart: {
-				command: "sh",
-				args: ["-c", "printf 'line1\\nline2\\n'; sleep 30"],
+				command: process.execPath,
+				args: workerArgs,
 				name: "worker-proc",
+				ready: { log: "line2", timeout: 5000 },
 			},
 		});
 
@@ -87,8 +89,8 @@ describe("supervised processes are driven through the daemon", () => {
 		const workerProc = startProcesses.find(p => p.name === "worker-proc");
 		expect(workerProc).toBeDefined();
 		expect(workerProc!.name).toBe("worker-proc");
-		expect(workerProc!.application).toBe("sh");
-		expect(workerProc!.args).toEqual(["-c", "printf 'line1\\nline2\\n'; sleep 30"]);
+		expect(workerProc!.application).toBe(process.execPath);
+		expect(workerProc!.args).toEqual(workerArgs);
 		expect(workerProc!.cwd).toBe(tempDir);
 		expect(workerProc!.lifetime).toBe("last-client-exit");
 		expect(workerProc!.exit_code).toBeNull();
@@ -110,8 +112,8 @@ describe("supervised processes are driven through the daemon", () => {
 		}>;
 		const worker = refreshedList.find(p => p.name === "worker-proc");
 		expect(worker).toBeDefined();
-		expect(worker!.application).toBe("sh");
-		expect(worker!.args).toEqual(["-c", "printf 'line1\\nline2\\n'; sleep 30"]);
+		expect(worker!.application).toBe(process.execPath);
+		expect(worker!.args).toEqual(workerArgs);
 		expect(worker!.cwd).toBe(tempDir);
 		expect(worker!.lifetime).toBe("last-client-exit");
 
@@ -197,6 +199,45 @@ describe("supervised processes are driven through the daemon", () => {
 		}
 		expect(quickProc).toBeDefined();
 		expect(quickProc!.exit_code).toBe(0);
+
+		client.destroy();
+	});
+
+	test("ProcessSend refuses unframed input to a launched shell while ProcessSignal still succeeds", async () => {
+		server = await startGuiHostServer({
+			endpoint: "tcp:127.0.0.1:0",
+			cwd: tempDir,
+		});
+		const client = await TestSocketClient.connect(server.endpoint, server.authToken);
+
+		await client.nextFrame();
+		await client.nextFrame();
+
+		const startRes = await client.request(1, {
+			ProcessStart: {
+				command: "sh",
+				args: ["-c", "sleep 30"],
+				name: "shell-proc",
+			},
+		});
+		expect(startRes.outcome).toEqual({ RequestSucceeded: { request: 1 } });
+
+		const sendRes = await client.request(2, {
+			ProcessSend: {
+				process_id: "shell-proc",
+				data: Array.from(Buffer.from("echo hi\n", "utf8")),
+			},
+		});
+		expect(sendRes.outcome.RequestFailed?.request).toBe(2);
+		expect(sendRes.outcome.RequestFailed?.error.message).toContain("Unframed shell input is blocked");
+
+		const signalRes = await client.request(3, {
+			ProcessSignal: {
+				process_id: "shell-proc",
+				signal: "SIGINT",
+			},
+		});
+		expect(signalRes.outcome).toEqual({ RequestSucceeded: { request: 3 } });
 
 		client.destroy();
 	});

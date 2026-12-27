@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { APPROVAL_MODE_VALUES, resolveApproval } from "../src/tools/core/approval";
 import { BashTool, bashApprovalDecision } from "../src/tools/shell/bash";
@@ -20,6 +20,12 @@ describe("direct recursive shell deletes", () => {
 		"rm -rf ./scratch",
 		"rm --recursive -- ./scratch ../fixtures",
 		"rm -R ./scratch/*",
+		"rm -rf ./scratch/../../outside",
+		"rm -rf ./scratch ./scratch-link/other",
+		'echo "$(rm -rf ./scratch)"',
+		"find ./scratch -type f -delete",
+		String.raw`pwsh -Command 'dEL -r -Path C:relative, C:\cache\*'`,
+		String.raw`pwsh -Command 'RI -Recurse -LiteralPath "\\?\C:\fixture"'`,
 		"echo preparing && (command /bin/rm -r ../fixtures) > report.log",
 		`bash -lc 'rm -rf "./fixture tree"'`,
 		`pwsh -Command "bash '-lc' 'rm -rf ./fixtures'"`,
@@ -31,6 +37,10 @@ describe("direct recursive shell deletes", () => {
 		"cmd /c rmdir /s /q ./fixtures",
 	])("blocks %s before approval", command => {
 		expect(approval(command)).toMatchObject({ policy: "deny", reason: expect.stringMatching(denial) });
+	});
+
+	it.each(["pwsh -Command 'iEx $source'", "pwsh -EncodedCommand opaque"])("refuses opaque code in %s", command => {
+		expect(approval(command)).toMatchObject({ policy: "deny", reason: expect.stringContaining("readable command") });
 	});
 
 	it.each([
@@ -73,6 +83,11 @@ describe("direct recursive shell deletes", () => {
 		const victimFile = join(victim, "keep.txt");
 		await writeFile(victimFile, "victim fixture");
 		await writeFile(control, "control fixture");
+		const scratch = join(cwd, "scratch");
+		await mkdir(scratch);
+		await symlink(victim, join(scratch, "link"), process.platform === "win32" ? "junction" : "dir");
+		const scratchFile = join(scratch, "keep.txt");
+		await writeFile(scratchFile, "scratch fixture");
 		const script = `Remove-Item -LiteralPath './synthetic victim' -Recurse -Force`;
 		const session = makeToolSession({
 			cwd,
@@ -91,12 +106,15 @@ describe("direct recursive shell deletes", () => {
 		const outcomes = await Promise.allSettled([
 			bashTool.execute("test-bash", { command: `powershell.exe -NoProfile -Command "${script}"` }),
 			launchTool.execute("test-start", start),
+			bashTool.execute("test-mixed", { command: "rm -rf ./scratch/keep.txt ./scratch/link/*" }),
+			launchTool.execute("test-link", { ...start, args: ["-Command", "RI ./scratch/link/* -Recurse"] }),
 		]);
 		for (const outcome of outcomes) {
 			expect(outcome).toMatchObject({ status: "rejected", reason: { message: expect.stringMatching(denial) } });
 		}
 		expect(launchTool.approval(start)).toMatchObject({ deny: true, reason: expect.stringMatching(denial) });
 		expect(await readFile(victimFile, "utf8")).toBe("victim fixture");
+		expect(await readFile(scratchFile, "utf8")).toBe("scratch fixture");
 		expect(await readFile(control, "utf8")).toBe("control fixture");
 	});
 

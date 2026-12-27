@@ -125,21 +125,25 @@ describe("a script argument the guard cannot fully resolve", () => {
  * suite that only called the classifier would not be measuring the defect.
  */
 describe("the approval decision a run with no interactive surface receives", () => {
-	const rung = (command: string): "critical" | "prompts" | "allowed" => {
+	const rung = (command: string): "denied" | "critical" | "prompts" | "allowed" => {
 		const decision = bashApprovalDecision({ command, env: { HOME } });
 		if (typeof decision === "string") return "allowed";
+		if (decision.deny === true) return "denied";
 		if (decision.critical === true) return "critical";
 		return decision.override === true ? "prompts" : "allowed";
 	};
 
-	it("does not mark an unresolvable benign script critical", () => {
-		expect(rung('eval "$(direnv hook bash)"')).not.toBe("critical");
-		expect(rung('sh -c "$SCRIPT"')).not.toBe("critical");
-		expect(rung('bash -lc "npm run build --prefix $PKG"')).not.toBe("critical");
+	it("allows variables in arguments and shell-init eval idioms, but denies an unresolved script command", () => {
+		expect(rung('eval "$(direnv hook bash)"')).toBe("allowed");
+		expect(rung('eval "$(ssh-agent -s)"')).toBe("allowed");
+		expect(bashApprovalDecision({ command: 'sh -c "$SCRIPT"', env: { HOME, SCRIPT: "$UNKNOWN" } })).toMatchObject({
+			deny: true,
+		});
+		expect(rung('bash -lc "npm run build --prefix $PKG"')).toBe("allowed");
 	});
 
-	it("still marks a delete it cannot account for critical", () => {
-		expect(rung('eval "$(rm -rf /)"')).toBe("critical");
+	it("denies a recursive delete in a substitution before the approval floor", () => {
+		expect(bashApprovalDecision({ command: 'eval "$(rm -rf /)"', env: { HOME } })).toMatchObject({ deny: true });
 	});
 
 	/**

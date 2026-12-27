@@ -23,6 +23,7 @@ import { processHandle } from "@veyyon/utils/native-process";
 import { getProcessStartIdentity, isToolCallProcessAlive } from "@veyyon/utils/process-liveness";
 import { truncateHead, truncateHeadBytes, truncateTail, truncateTailBytes } from "../session/streaming-output";
 import { workerEnvFromParent } from "../subprocess/worker-client";
+import { findRecursiveLaunchDeleteDenial, isShellLaunch } from "../tools/shell/bash-guard";
 import { acquireBrokerLease, releaseBrokerLease } from "./broker-lease";
 import { appendDaemonCompletion, type RetainedDaemonCompletion, readDaemonCompletions } from "./completions";
 import {
@@ -59,6 +60,10 @@ import {
 	parseDaemonSpec,
 	parseDaemonWireRequest,
 } from "./protocol";
+
+function launchDenial(spec: DaemonSpec): string | undefined {
+	return findRecursiveLaunchDeleteDenial(spec.application, spec.args, workerEnvFromParent(spec.env));
+}
 
 const DEFAULT_IDLE_GRACE_MS = 3_000;
 const MAX_REQUEST_BYTES = 1024 * 1024;
@@ -1058,6 +1063,8 @@ export class DaemonBroker {
 
 	/** Validate `spec`, register a fresh record under its name, and launch its first generation. */
 	async #admit(spec: DaemonSpec, owner: string | undefined): Promise<ManagedDaemon> {
+		const denial = launchDenial(spec);
+		if (denial) throw new Error(denial);
 		if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/.test(spec.name)) {
 			throw new Error("Daemon name must be 1-48 letters, numbers, dots, underscores, or hyphens");
 		}
@@ -1692,6 +1699,8 @@ export class DaemonBroker {
 		) {
 			return;
 		}
+		const denial = launchDenial(record.spec);
+		if (denial) return this.#blockScheduledRestart(record, denial, "policy");
 		const ready = record.spec.ready;
 		if (ready?.port !== undefined) {
 			const host = ready.host ?? "127.0.0.1";
@@ -1724,7 +1733,7 @@ export class DaemonBroker {
 							: health.outcome === "unhealthy"
 								? `refused automatic restart because http://${host}:${port}${ready.healthPath} is occupied and unhealthy (${health.detail ?? "non-2xx"}); stop the existing listener before restarting`
 								: `refused automatic restart because probing http://${host}:${port}${ready.healthPath} was indeterminate (${health.detail ?? "unknown"}); verify the port is free before restarting`;
-					await this.#blockScheduledRestart(record, reason);
+					await this.#blockScheduledRestart(record, reason, "port");
 					return;
 				}
 			} else {
@@ -1743,7 +1752,7 @@ export class DaemonBroker {
 						portState === "open"
 							? `refused automatic restart because ${host}:${port} is already in use; stop the existing listener before restarting`
 							: `refused automatic restart because probing ${host}:${port} was indeterminate; verify the port is free before restarting`;
-					await this.#blockScheduledRestart(record, reason);
+					await this.#blockScheduledRestart(record, reason, "port");
 					return;
 				}
 			}
@@ -1792,9 +1801,9 @@ export class DaemonBroker {
 		persist(record);
 	}
 
-	async #blockScheduledRestart(record: ManagedDaemon, reason: string): Promise<void> {
+	async #blockScheduledRestart(record: ManagedDaemon, reason: string, cause: "policy" | "port"): Promise<void> {
 		record.snapshot.state = "failed";
-		record.snapshot.ownershipUncertain = true;
+		if (cause === "port") record.snapshot.ownershipUncertain = true;
 		record.snapshot.nextRestartAt = undefined;
 		record.snapshot.terminatedBy = "launch-failure";
 		record.snapshot.exitReason = reason;
@@ -2032,6 +2041,11 @@ export class DaemonBroker {
 		const input = record.input;
 		const root = record.tree?.root;
 		if (operation.data !== undefined) {
+			// Only the broker knows the receiver after a same-name replacement.
+			// A partial write, history key or paste can complete a prior command.
+			if (isShellLaunch(record.spec.application, record.spec.args)) {
+				throw new Error("Unframed shell input is blocked. Use bash for complete commands or send a signal.");
+			}
 			if (pty) pty.write(operation.data);
 			else if (input) {
 				input.write(operation.data);
@@ -2125,6 +2139,8 @@ export class DaemonBroker {
 			return { op: "restart", daemon: { ...relaunched.snapshot } };
 		}
 		const record = found;
+		const denial = launchDenial(record.spec);
+		if (denial) throw new Error(denial);
 		record.explicitRestartGeneration = record.generation;
 		await this.#stopRecord(record, 2_000, {
 			owner: "operator-restart",

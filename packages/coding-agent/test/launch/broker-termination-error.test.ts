@@ -5,6 +5,7 @@ import * as fs from "node:fs/promises";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import type { Process } from "@veyyon/natives";
 import * as nativeProcess from "@veyyon/utils/native-process";
 import { getProcessStartIdentity } from "@veyyon/utils/process-liveness";
@@ -13,6 +14,7 @@ import { DaemonBroker } from "../../src/launch/broker";
 import { createDaemonBrokerClient, type DaemonBrokerClient } from "../../src/launch/client";
 import { daemonBrokerTokenPath, managedDaemonDir, managedDaemonMetaPath } from "../../src/launch/paths";
 import type { DaemonSnapshot, DaemonSpec } from "../../src/launch/protocol";
+import * as shellGuard from "../../src/tools/shell/bash-guard";
 import { waitForBrokerEndpoint } from "../helpers/daemon-broker";
 
 const realProcessHandle = nativeProcess.processHandle;
@@ -89,6 +91,72 @@ function withSignalBehavior(handle: Process, killTree: Process["killTree"]): Pro
 		killTree,
 	} as Process;
 }
+
+it("checks the broker's own spec before starting or writing to a shell", async () => {
+	const projectDir = await tempDir("shell-input-");
+	const { client } = await startInProcessBroker(projectDir, await tempDir("runtime-shell-"));
+	const windows = process.platform === "win32";
+	const spec: DaemonSpec = {
+		name: "shell",
+		application: windows ? "cmd.exe" : "/bin/sh",
+		args: windows ? ["/d", "/q"] : [],
+		env: {},
+		cwd: projectDir,
+		pty: false,
+		restart: "no",
+		persist: false,
+		detached: false,
+	};
+	const args = windows ? ["/d", "/c", "rd /s /q ./fixture"] : ["-c", "rm -rf ./fixture"];
+	await expect(client.request({ op: "start", spec: { ...spec, args } })).rejects.toThrow(
+		"Recursive shell deletion is blocked",
+	);
+	await client.request({ op: "start", spec });
+	for (const data of ["r", "m -rf ./fixture", "\r", "\u001b[A"]) {
+		await expect(client.request({ op: "send", name: spec.name, data })).rejects.toThrow("shell input");
+	}
+	await client.request({ op: "restart", name: spec.name });
+	await expect(client.request({ op: "send", name: spec.name, data: "echo hello\n" })).rejects.toThrow("shell input");
+	expect((await client.request({ op: "send", name: spec.name, signal: "SIGTERM" })).op).toBe("send");
+}, 20_000);
+
+it("allows a safe replacement after policy refuses a scheduled restart without a port", async () => {
+	const cwd = await tempDir("restart-policy-");
+	const { client } = await startInProcessBroker(cwd, await tempDir("runtime-policy-"));
+	const spec: DaemonSpec = {
+		name: "policy",
+		application: process.execPath,
+		args: ["-e", "process.exit(0)"],
+		env: {},
+		cwd,
+		pty: false,
+		restart: "always",
+		persist: false,
+		detached: false,
+	};
+	const guard = spyOn(shellGuard, "findRecursiveLaunchDeleteDenial")
+		.mockReturnValueOnce(undefined)
+		.mockReturnValue("restart denied by policy");
+	try {
+		await client.request({ op: "start", spec });
+		const deadline = Date.now() + 10_000;
+		for (;;) {
+			const result = await client.request({ op: "describe", name: spec.name });
+			if (result.op !== "describe") throw new Error("expected describe result");
+			if (result.daemon.state === "failed") {
+				expect(result.daemon.exitReason).toBe("restart denied by policy");
+				expect(result.daemon.ownershipUncertain).toBeFalsy();
+				break;
+			}
+			if (Date.now() >= deadline) throw new Error("restart was not refused");
+			await sleep(50);
+		}
+	} finally {
+		guard.mockRestore();
+	}
+	const replacement = await client.request({ op: "start", spec: { ...spec, restart: "no", args: ["-e", "void 0"] } });
+	expect(replacement.op).toBe("start");
+}, 20_000);
 
 describe("daemon termination error resilience", () => {
 	it("leaves a live tree unsettled when native signals are refused, then allows a later stop", async () => {
