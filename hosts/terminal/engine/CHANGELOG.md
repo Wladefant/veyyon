@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Tightened `core/paint-sequences.ts` helpers and comments to stay within its 430-line module-size ceiling with identical runtime behavior (Refs #1244).
+
 ### Fixed
 
 - Bracketed paste counts UTF-8 bytes toward the paste and terminal report limits ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
