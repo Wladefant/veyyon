@@ -515,11 +515,6 @@ interface HeredocBudget {
 	exceeded: boolean;
 }
 
-interface CondVisitTracker {
-	readonly offsets: readonly number[];
-	readonly visited: Uint8Array;
-}
-
 interface CommandSpanState {
 	unclosed?: boolean;
 	unclosedQuoteIndex?: number;
@@ -530,8 +525,6 @@ interface CommandSpanState {
 	quotedHeredocBodies?: QuotedHeredocBody[];
 	substitutionSpanIndices?: number[];
 	continuePastUnclosed?: boolean;
-	noComments?: boolean;
-	condTracker?: CondVisitTracker;
 	visitedFreshLineStarts?: Set<number>;
 	visitedFreshWithEquals?: Set<number>;
 	absoluteOffset?: number;
@@ -564,7 +557,6 @@ interface ScanCache {
 	readonly lastCloseBracket: number;
 	readonly heredocRestartOffsets: number[];
 	readonly heredocBudget: HeredocBudget;
-	readonly allowComments: boolean;
 	sawHeredoc: boolean;
 	sawNonProseHeredoc: boolean;
 	heredocLimitExceeded: boolean;
@@ -575,17 +567,12 @@ const MAX_ARITH_SCAN_DEPTH = 128;
 const MAX_HEREDOC_BODY_DEPTH = 8;
 const MAX_HEREDOC_OPENERS = 48;
 const MAX_FLAT_HEREDOC_RESTARTS = 48;
-const MAX_COND_NOCOMMENT_RESTARTS = 48;
 
 function maxFlatScanChars(commandLength: number): number {
 	return Math.max(commandLength * 4, 32_768);
 }
 
-function createScanCache(
-	line: string,
-	heredocBudget: HeredocBudget = { openers: 0, exceeded: false },
-	allowComments = true,
-): ScanCache {
+function createScanCache(line: string, heredocBudget: HeredocBudget = { openers: 0, exceeded: false }): ScanCache {
 	return {
 		arith: new Map(),
 		legacyArithPlain: new Map(),
@@ -595,7 +582,6 @@ function createScanCache(
 		lastCloseBracket: line.lastIndexOf("]"),
 		heredocRestartOffsets: [],
 		heredocBudget,
-		allowComments,
 		sawHeredoc: false,
 		sawNonProseHeredoc: false,
 		heredocLimitExceeded: false,
@@ -1331,10 +1317,49 @@ const PROSE_SINK_TEE_COMMANDS = new Set(["tee", "/bin/tee", "/usr/bin/tee"]);
 const PROSE_SINK_TEE_FLAGS = new Set(["-a", "-i", "--append", "--ignore-interrupts"]);
 const PROSE_SINK_FILE_REDIRECT = /^(?:[12])?(?:>>|>\||>)(.*)$/;
 const PROSE_SINK_HEREDOC_REDIRECT = /^<<-?(.*)$/;
+const PROSE_SINK_ALLOWED_EXTENSIONS = /\.(?:md|txt|markdown|rst|adoc|csv|log)$/;
 
 function isProseSinkPathSafe(target: string): boolean {
 	if (target === "" || /[$`()[\]{}|;&<>]/.test(target)) return false;
-	return !target.startsWith("/dev/fd/") && !target.startsWith("/proc/");
+	const lower = target.replaceAll("\\", "/").toLowerCase();
+	return !lower.startsWith("/dev/fd/") && !lower.startsWith("/proc/");
+}
+
+function isSensitiveProsePath(normalizedLower: string): boolean {
+	const base = normalizedLower.slice(normalizedLower.lastIndexOf("/") + 1);
+	if (
+		normalizedLower === ".git" ||
+		normalizedLower.startsWith(".git/") ||
+		normalizedLower.includes("/.git/") ||
+		normalizedLower.endsWith("/.git") ||
+		normalizedLower === ".husky" ||
+		normalizedLower.startsWith(".husky/") ||
+		normalizedLower.includes("/.husky/") ||
+		normalizedLower.endsWith("/.husky") ||
+		normalizedLower === ".cargo" ||
+		normalizedLower.startsWith(".cargo/") ||
+		normalizedLower.includes("/.cargo/") ||
+		normalizedLower.endsWith("/.cargo") ||
+		normalizedLower === ".ssh" ||
+		normalizedLower.startsWith(".ssh/") ||
+		normalizedLower.includes("/.ssh/") ||
+		normalizedLower.endsWith("/.ssh") ||
+		normalizedLower.startsWith(".config/git/") ||
+		normalizedLower.includes("/.config/git/")
+	) {
+		return true;
+	}
+	return base === ".gitconfig";
+}
+
+function isProseSinkWriteTargetSafe(target: string): boolean {
+	if (!isProseSinkPathSafe(target)) return false;
+	const normalized = normalizeProsePath(target);
+	if (normalized === "") return false;
+	if (normalized === "/dev/null") return true;
+	if (isSensitiveProsePath(normalized)) return false;
+	const base = normalized.slice(normalized.lastIndexOf("/") + 1);
+	return PROSE_SINK_ALLOWED_EXTENSIONS.test(base);
 }
 
 function isProseSinkHeredocSegment(segmentText: string): boolean {
@@ -1357,7 +1382,7 @@ function isProseSinkHeredocSegment(segmentText: string): boolean {
 			const targetWord = fileRedirect[1] ? word : words[++i];
 			if (!targetWord || targetWord.hasEscape) return false;
 			const target = fileRedirect[1] || targetWord.text;
-			if (!isProseSinkPathSafe(target)) return false;
+			if (!isProseSinkWriteTargetSafe(target)) return false;
 			continue;
 		}
 		if (word.hasEscape) return false;
@@ -1392,7 +1417,7 @@ function isProseSinkHeredocSegment(segmentText: string): boolean {
 			return false;
 		}
 		if (PROSE_SINK_TEE_FLAGS.has(word.text)) continue;
-		if (word.text.startsWith("-") || positionalCount >= 1 || !isProseSinkPathSafe(word.text)) return false;
+		if (word.text.startsWith("-") || positionalCount >= 1 || !isProseSinkWriteTargetSafe(word.text)) return false;
 		positionalCount += 1;
 	}
 	return sinkKind !== undefined;
@@ -1431,19 +1456,589 @@ function recordHeredocOpenerOffsets(line: string, openerIndex: number, cache: Sc
 	}
 }
 
-function createCondVisitTracker(command: string): CondVisitTracker | undefined {
-	if (!command.includes("#")) return undefined;
-	const offsets: number[] = [];
-	for (let i = 0; i < command.length; i += 1) {
-		if (command[i] !== "[") continue;
-		const next = skipPosixLineContinuations(command, i + 1);
-		if (command[next] === "[") {
-			offsets.push(i);
-			i = next;
+interface CondMaskBudget {
+	chars: number;
+	readonly limit: number;
+	exceeded: boolean;
+}
+
+function scanCondClose(
+	line: string,
+	secondOpenBracket: number,
+	budget: CondMaskBudget,
+	cache: ScanCache,
+): { end: number; hashes: number[] } | undefined {
+	const afterOpen = skipPosixLineContinuations(line, secondOpenBracket + 1);
+	if (afterOpen < line.length && !isPosixBlankOrNewline(line, afterOpen)) return undefined;
+	const parenStack: ("group" | "regex" | "extglob")[] = [];
+	let regexDepth = 0;
+	let extglobDepth = 0;
+	let quote: '"' | "'" | undefined;
+	let braceDepth = 0;
+	let wordStart = true;
+	let prevCloseParen = false;
+	let prevExtglobPrefix = false;
+	let afterRegexOp = false;
+	let inRegexWord = false;
+	let currentWord = "";
+	let termWords = 0;
+	const hashes: number[] = [];
+	const markWordChar = (extglobPrefix = false): void => {
+		if (afterRegexOp) {
+			inRegexWord = true;
+			afterRegexOp = false;
 		}
+		wordStart = false;
+		prevCloseParen = false;
+		prevExtglobPrefix = extglobPrefix;
+		currentWord = "";
+	};
+	for (let pos = afterOpen; pos < line.length; pos += 1) {
+		budget.chars += 1;
+		if (budget.chars > budget.limit) {
+			budget.exceeded = true;
+			return undefined;
+		}
+		const ch = line[pos]!;
+		if (quote !== "'" && ch === "\\" && pos + 1 < line.length) {
+			if (line[pos + 1] === "\n") {
+				pos += 1;
+				continue;
+			}
+			if (!quote && braceDepth === 0) markWordChar();
+			pos += 1;
+			continue;
+		}
+		if (quote !== "'" && ch === "$") {
+			const afterDollar = skipPosixLineContinuations(line, pos + 1);
+			const nextChar = line[afterDollar];
+			if (!quote && braceDepth === 0 && nextChar === "'") {
+				const end = ansiCQuoteEnd(line, afterDollar + 1);
+				if (end === -1) return undefined;
+				markWordChar();
+				pos = end - 1;
+				continue;
+			}
+			if (nextChar === "(") {
+				const afterInnerOpen = skipPosixLineContinuations(line, afterDollar + 1);
+				if (line[afterInnerOpen] === "(") {
+					const arith = arithmeticDoubleParenEnd(line, afterDollar, undefined, undefined, false, cache);
+					if (arith !== undefined) {
+						if (!quote && braceDepth === 0) markWordChar();
+						pos = arith.end - 1;
+						continue;
+					}
+				}
+				const innerHashes = new Set<number>();
+				const end = collectConditionalHashOffsets(line, false, budget, innerHashes, afterDollar + 1, true, cache);
+				if (budget.exceeded || end === -1) return undefined;
+				for (const h of innerHashes) hashes.push(h);
+				if (!quote && braceDepth === 0) markWordChar();
+				pos = end - 1;
+				continue;
+			}
+			if (nextChar === "[") {
+				const end = legacyArithmeticEnd(line, afterDollar, quote === '"', undefined, undefined, false, cache);
+				if (end === -1) return undefined;
+				if (!quote && braceDepth === 0) markWordChar();
+				pos = end - 1;
+				continue;
+			}
+			if (!quote && nextChar === "{") {
+				braceDepth += 1;
+				markWordChar();
+				pos = afterDollar;
+				continue;
+			}
+		}
+		if (quote !== "'" && ch === "`") {
+			const end = backtickEnd(line, pos + 1);
+			if (end === -1) return undefined;
+			if (!quote && braceDepth === 0) markWordChar();
+			pos = end;
+			continue;
+		}
+		if (quote) {
+			if (ch === quote) quote = undefined;
+			continue;
+		}
+		if (braceDepth > 0) {
+			if (ch === "}") braceDepth -= 1;
+			else if (ch === "'" || ch === '"') quote = ch;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			markWordChar();
+			continue;
+		}
+		const inPattern = inRegexWord || regexDepth > 0 || extglobDepth > 0;
+		if (ch === "#") {
+			if (!inPattern && wordStart) {
+				const nl = line.indexOf("\n", pos);
+				if (nl === -1) return undefined;
+				pos = nl - 1;
+				continue;
+			}
+			hashes.push(pos);
+			markWordChar();
+			continue;
+		}
+		if (ch === ";" && !inPattern) {
+			return undefined;
+		}
+		if (ch === "(") {
+			if (afterRegexOp || inRegexWord || regexDepth > 0) {
+				parenStack.push("regex");
+				regexDepth += 1;
+				inRegexWord = true;
+				afterRegexOp = false;
+			} else if (extglobDepth > 0 || (!wordStart && prevExtglobPrefix)) {
+				parenStack.push("extglob");
+				extglobDepth += 1;
+			} else {
+				parenStack.push("group");
+				termWords = 0;
+				afterRegexOp = false;
+			}
+			wordStart = true;
+			prevCloseParen = false;
+			prevExtglobPrefix = false;
+			currentWord = "";
+			continue;
+		}
+		if (ch === ")") {
+			const kind = parenStack.pop();
+			if (kind === undefined) return undefined;
+			if (kind === "regex") {
+				regexDepth -= 1;
+				prevCloseParen = false;
+			} else if (kind === "extglob") {
+				extglobDepth -= 1;
+				prevCloseParen = false;
+			} else {
+				inRegexWord = false;
+				afterRegexOp = false;
+				termWords = 0;
+				prevCloseParen = parenStack.length === 0;
+			}
+			wordStart = false;
+			prevExtglobPrefix = false;
+			currentWord = "";
+			continue;
+		}
+		if (regexDepth === 0 && extglobDepth === 0 && ch === "&" && line[pos + 1] === "&") {
+			inRegexWord = false;
+			afterRegexOp = false;
+			termWords = 0;
+			currentWord = "";
+			wordStart = true;
+			prevCloseParen = false;
+			prevExtglobPrefix = false;
+			pos += 1;
+			continue;
+		}
+		if (!inPattern && ch === "|" && line[pos + 1] === "|") {
+			afterRegexOp = false;
+			termWords = 0;
+			currentWord = "";
+			wordStart = true;
+			prevCloseParen = false;
+			prevExtglobPrefix = false;
+			pos += 1;
+			continue;
+		}
+		if (ch === " " || ch === "\t" || ch === "\n" || (ch === "\r" && line[pos + 1] === "\n")) {
+			if (regexDepth === 0 && extglobDepth === 0) {
+				if (!wordStart) {
+					if (currentWord === "=~") {
+						afterRegexOp = true;
+						termWords += 1;
+					} else if (currentWord === "!" && termWords === 0) {
+						afterRegexOp = false;
+					} else {
+						afterRegexOp = false;
+						termWords += 1;
+						if (termWords > 3) return undefined;
+					}
+				}
+				inRegexWord = false;
+			}
+			currentWord = "";
+			wordStart = true;
+			prevCloseParen = false;
+			prevExtglobPrefix = false;
+			continue;
+		}
+		if (parenStack.length === 0 && !inRegexWord && (wordStart || prevCloseParen) && ch === "]") {
+			const secondClose = skipPosixLineContinuations(line, pos + 1);
+			if (line[secondClose] === "]") {
+				const afterClose = skipPosixLineContinuations(line, secondClose + 1);
+				if (afterClose >= line.length || isPosixTokenBreak(line, afterClose)) {
+					return { end: secondClose + 1, hashes };
+				}
+			}
+		}
+		if (afterRegexOp) {
+			inRegexWord = true;
+			afterRegexOp = false;
+		}
+		if (regexDepth === 0 && extglobDepth === 0 && !inRegexWord && currentWord.length < 3) {
+			currentWord += ch;
+		} else {
+			currentWord = "";
+		}
+		prevExtglobPrefix =
+			ch === "?" || ch === "*" || ch === "+" || ch === "@" || (ch === "!" && (termWords > 0 || !wordStart));
+		wordStart = false;
+		prevCloseParen = false;
 	}
-	if (offsets.length === 0) return undefined;
-	return { offsets, visited: new Uint8Array(offsets.length) };
+	return undefined;
+}
+
+function collectConditionalHashOffsets(
+	line: string,
+	skipHeredocs: boolean,
+	budget: CondMaskBudget,
+	hashSet: Set<number>,
+	startIndex = 0,
+	stopAtCmdSubClose = false,
+	sharedCache?: ScanCache,
+): number {
+	const cache = sharedCache ?? createScanCache(line);
+	let quote: '"' | "'" | undefined;
+	const quoteStack: ('"' | "'" | undefined)[] = [];
+	const parenStack: ("cmdsub" | "group")[] = [];
+	let braceDepth = 0;
+	let cmdPos = true;
+	let wordStart = true;
+	let prefixMod: "time" | "coproc" | "function" | undefined;
+	const pendingHeredocs: Pick<PendingHeredoc, "delimiter" | "stripTabs" | "quoted">[] = [];
+	let heredocOpeners = 0;
+	for (let i = startIndex; i < line.length; i += 1) {
+		budget.chars += 1;
+		if (budget.chars > budget.limit) {
+			budget.exceeded = true;
+			return -1;
+		}
+		const ch = line[i]!;
+		if (quote !== "'" && ch === "\\" && i + 1 < line.length) {
+			if (line[i + 1] === "\n") {
+				i += 1;
+				continue;
+			}
+			if (!quote && braceDepth === 0) {
+				cmdPos = false;
+				wordStart = false;
+				prefixMod = undefined;
+			}
+			i += 1;
+			continue;
+		}
+		if (quote !== "'" && ch === "$") {
+			const afterDollar = skipPosixLineContinuations(line, i + 1);
+			const next = line[afterDollar];
+			if (!quote && braceDepth === 0 && next === "'") {
+				const end = ansiCQuoteEnd(line, afterDollar + 1);
+				if (end === -1) break;
+				cmdPos = false;
+				wordStart = false;
+				prefixMod = undefined;
+				i = end - 1;
+				continue;
+			}
+			if (next === "(") {
+				const afterOpen = skipPosixLineContinuations(line, afterDollar + 1);
+				if (line[afterOpen] === "(") {
+					const arith = arithmeticDoubleParenEnd(line, afterDollar, undefined, undefined, false, cache);
+					if (arith !== undefined) {
+						if (!quote && braceDepth === 0) {
+							cmdPos = false;
+							wordStart = false;
+							prefixMod = undefined;
+						}
+						i = arith.end - 1;
+						continue;
+					}
+				}
+				quoteStack.push(quote);
+				parenStack.push("cmdsub");
+				quote = undefined;
+				cmdPos = true;
+				wordStart = true;
+				prefixMod = undefined;
+				i = afterDollar;
+				continue;
+			}
+			if (next === "[") {
+				const end = legacyArithmeticEnd(line, afterDollar, quote === '"', undefined, undefined, false, cache);
+				if (end === -1) break;
+				if (!quote && braceDepth === 0) {
+					cmdPos = false;
+					wordStart = false;
+					prefixMod = undefined;
+				}
+				i = end - 1;
+				continue;
+			}
+			if (!quote && next === "{") {
+				braceDepth += 1;
+				cmdPos = false;
+				wordStart = false;
+				prefixMod = undefined;
+				i = afterDollar;
+				continue;
+			}
+		}
+		if (quote !== "'" && ch === "`") {
+			const end = backtickEnd(line, i + 1);
+			if (end === -1) break;
+			if (!quote && braceDepth === 0) {
+				cmdPos = false;
+				wordStart = false;
+				prefixMod = undefined;
+			}
+			i = end;
+			continue;
+		}
+		if (quote) {
+			if (ch === quote) quote = undefined;
+			continue;
+		}
+		if (braceDepth > 0) {
+			if (ch === "}") braceDepth -= 1;
+			else if (ch === "'" || ch === '"') quote = ch;
+			continue;
+		}
+		if (ch === "#" && wordStart) {
+			const nl = line.indexOf("\n", i);
+			if (nl === -1) break;
+			i = nl - 1;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			cmdPos = false;
+			wordStart = false;
+			prefixMod = undefined;
+			continue;
+		}
+		if (ch === "\r" && line[i + 1] === "\n") continue;
+		if (ch === "\n") {
+			if (skipHeredocs && pendingHeredocs.length > 0) {
+				const crlfOpener = i > 0 && line[i - 1] === "\r";
+				let bodyPos = i + 1;
+				for (const heredoc of pendingHeredocs) {
+					const consumed = consumeHeredocBody(line, bodyPos, heredoc, crlfOpener);
+					bodyPos = consumed.nextPos;
+				}
+				pendingHeredocs.length = 0;
+				i = bodyPos - 1;
+			}
+			cmdPos = true;
+			wordStart = true;
+			prefixMod = undefined;
+			continue;
+		}
+		if (ch === " " || ch === "\t") {
+			wordStart = true;
+			continue;
+		}
+		if (ch === "(") {
+			const afterOpen = skipPosixLineContinuations(line, i + 1);
+			if (line[afterOpen] === "(") {
+				const arith = arithmeticDoubleParenEnd(line, i, undefined, undefined, false, cache);
+				if (arith !== undefined) {
+					cmdPos = false;
+					wordStart = false;
+					prefixMod = undefined;
+					i = arith.end - 1;
+					continue;
+				}
+			}
+			parenStack.push("group");
+			cmdPos = true;
+			wordStart = true;
+			prefixMod = undefined;
+			continue;
+		}
+		if (ch === ")") {
+			if (parenStack.length === 0 && stopAtCmdSubClose) {
+				return i + 1;
+			}
+			const kind = parenStack.pop();
+			if (kind === "cmdsub") {
+				quote = quoteStack.pop();
+				if (!quote) {
+					cmdPos = false;
+					wordStart = false;
+					prefixMod = undefined;
+				}
+			} else {
+				cmdPos = true;
+				wordStart = true;
+				prefixMod = undefined;
+			}
+			continue;
+		}
+		if (ch === ";" || ch === "|" || ch === "&") {
+			cmdPos = true;
+			wordStart = true;
+			prefixMod = undefined;
+			continue;
+		}
+		if (skipHeredocs && ch === "<") {
+			const afterLt1 = skipPosixLineContinuations(line, i + 1);
+			if (line[afterLt1] === "<") {
+				const afterLt2 = skipPosixLineContinuations(line, afterLt1 + 1);
+				if (line[afterLt2] === "<") {
+					cmdPos = false;
+					wordStart = false;
+					prefixMod = undefined;
+					i = afterLt2;
+					continue;
+				}
+				const opener = parseHeredocOpener(line, i);
+				if (opener && heredocOpeners < MAX_HEREDOC_OPENERS) {
+					heredocOpeners += 1;
+					pendingHeredocs.push({
+						delimiter: opener.delimiter,
+						stripTabs: opener.stripTabs,
+						quoted: opener.quoted,
+					});
+					cmdPos = false;
+					wordStart = false;
+					prefixMod = undefined;
+					i = opener.end - 1;
+					continue;
+				}
+			}
+		}
+		if (cmdPos && wordStart && ch === "[") {
+			const second = skipPosixLineContinuations(line, i + 1);
+			if (line[second] === "[") {
+				const closed = scanCondClose(line, second, budget, cache);
+				if (budget.exceeded) return -1;
+				if (closed !== undefined) {
+					for (const hashPos of closed.hashes) hashSet.add(hashPos);
+					cmdPos = false;
+					wordStart = false;
+					prefixMod = undefined;
+					i = closed.end - 1;
+					continue;
+				}
+				cmdPos = false;
+				wordStart = false;
+				prefixMod = undefined;
+				i = second;
+				continue;
+			}
+		}
+		if (cmdPos && wordStart) {
+			let end = i;
+			let word = "";
+			while (end < line.length) {
+				const wch = line[end]!;
+				if (wch === "\\" && line[end + 1] === "\n") {
+					end += 2;
+					continue;
+				}
+				if (isPosixBlankOrNewline(line, end) || /[();|&<>'"\\$`#]/.test(wch)) break;
+				word += wch;
+				end += 1;
+			}
+			if (end > i) {
+				const next = line[end] ?? "";
+				const wordBoundary = end >= line.length || isPosixBlankOrNewline(line, end) || /[);|&<>]/.test(next);
+				if (wordBoundary) {
+					if (COMMAND_POSITION_KEYWORDS.has(word)) {
+						wordStart = false;
+						prefixMod = undefined;
+						i = end - 1;
+						continue;
+					}
+					if (word === "time") {
+						wordStart = false;
+						prefixMod = "time";
+						i = end - 1;
+						continue;
+					}
+					if (prefixMod === "time" && (word === "-p" || word === "--")) {
+						wordStart = false;
+						i = end - 1;
+						continue;
+					}
+					if (word === "coproc") {
+						wordStart = false;
+						prefixMod = "coproc";
+						i = end - 1;
+						continue;
+					}
+					if (prefixMod === "coproc" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(word)) {
+						wordStart = false;
+						prefixMod = undefined;
+						i = end - 1;
+						continue;
+					}
+					if (word === "function") {
+						wordStart = false;
+						prefixMod = "function";
+						i = end - 1;
+						continue;
+					}
+					if (prefixMod === "function" && word !== "") {
+						wordStart = false;
+						prefixMod = undefined;
+						i = end - 1;
+						continue;
+					}
+				}
+				cmdPos = false;
+				wordStart = false;
+				prefixMod = undefined;
+				i = end - 1;
+				continue;
+			}
+		}
+		cmdPos = false;
+		wordStart = false;
+		prefixMod = undefined;
+	}
+	return stopAtCmdSubClose ? -1 : line.length;
+}
+
+/**
+ * Neutralize `#` tokens strictly inside balanced `[[ ... ]]` conditional
+ * expressions (where bash treats `#` as a pattern/regex character rather than
+ * a comment introducer) while leaving every `#` comment outside `[[ ... ]]`
+ * untouched. Runs in linear O(n) time bounded by a character work budget.
+ */
+function neutralizeConditionalHashes(
+	command: string,
+	allowHeredocs = true,
+): { masked?: string; limitExceeded: boolean } {
+	if (!command.includes("#")) return { limitExceeded: false };
+	const hasOpen = command.includes("[[") || /\[(?:\\\n)+\[/.test(command);
+	if (!hasOpen) return { limitExceeded: false };
+	const hasClose = command.includes("]]") || /\](?:\\\n)+\]/.test(command);
+	if (!hasClose) return { limitExceeded: false };
+	const budget: CondMaskBudget = { chars: 0, limit: Math.max(command.length * 4, 32_768), exceeded: false };
+	const hashSet = new Set<number>();
+	collectConditionalHashOffsets(command, allowHeredocs, budget, hashSet);
+	if (allowHeredocs && !budget.exceeded && command.includes("<<")) {
+		collectConditionalHashOffsets(command, false, budget, hashSet);
+	}
+	if (budget.exceeded) return { limitExceeded: true };
+	if (hashSet.size === 0) return { limitExceeded: false };
+	const sorted = [...hashSet].sort((a, b) => a - b);
+	let out = "";
+	let cursor = 0;
+	for (const pos of sorted) {
+		out += `${command.slice(cursor, pos)}_`;
+		cursor = pos + 1;
+	}
+	out += command.slice(cursor);
+	return { masked: out, limitExceeded: false };
 }
 
 /**
@@ -1461,9 +2056,8 @@ export function splitCommandSpans(
 	heredocs = true,
 	heredocDepth = 0,
 ): CommandSpan[] {
-	const allowComments = state?.noComments !== true;
 	const heredocBudget = state?.heredocBudget ?? { openers: 0, exceeded: false };
-	const cache = createScanCache(line, heredocBudget, allowComments);
+	const cache = createScanCache(line, heredocBudget);
 	const spans: CommandSpan[] = [];
 	const padSubSpanIndices = (beforeCount: number, spanIndex: number): void => {
 		if (!substitutions || !state?.substitutionSpanIndices) return;
@@ -1632,14 +2226,6 @@ export function splitCommandSpans(
 		}
 		return nextPos;
 	};
-	const condTracker = state?.condTracker;
-	let condCursor = 0;
-	if (condTracker !== undefined && state?.absoluteOffset) {
-		const baseOffset = state.absoluteOffset;
-		while (condCursor < condTracker.offsets.length && condTracker.offsets[condCursor]! < baseOffset) {
-			condCursor += 1;
-		}
-	}
 	for (let index = 0; index < line.length; index += 1) {
 		if (heredocBudget.exceeded || cache.heredocLimitExceeded) {
 			stoppedEarly = true;
@@ -1648,16 +2234,6 @@ export function splitCommandSpans(
 		}
 		scannedEnd = index + 1;
 		const character = line[index]!;
-		if (character === "[" && condTracker !== undefined && !inComment && quote === undefined && braceDepth === 0) {
-			const absIndex = (state?.absoluteOffset ?? 0) + index;
-			while (condCursor < condTracker.offsets.length && condTracker.offsets[condCursor]! < absIndex) {
-				condCursor += 1;
-			}
-			if (condCursor < condTracker.offsets.length && condTracker.offsets[condCursor] === absIndex) {
-				condTracker.visited[condCursor] = 1;
-				condCursor += 1;
-			}
-		}
 		if (inComment) {
 			const newline = line.indexOf("\n", index);
 			if (newline === -1) {
@@ -1820,7 +2396,7 @@ export function splitCommandSpans(
 			prevUnescapedGt = false;
 			continue;
 		}
-		if (allowComments && braceDepth === 0 && character === "#" && wordStart) {
+		if (braceDepth === 0 && character === "#" && wordStart) {
 			if (ignoreComments) {
 				const newline = line.indexOf("\n", index);
 				if (newline === -1) {
@@ -2253,7 +2829,7 @@ function commandSubstitutionEnd(
 			}
 			continue;
 		}
-		if (cache.allowComments && ch === "#" && frame.wordStart) {
+		if (ch === "#" && frame.wordStart) {
 			const newline = line.indexOf("\n", index);
 			if (newline < 0) return failClosed();
 			const nextIndex = consumeSubNewline(newline, frame);
@@ -3783,6 +4359,16 @@ function splitFlatCommandSpansWithTails(
 		for (const span of spans) {
 			all.push({ text: span.text, start: offset + span.start, end: offset + span.end });
 		}
+		if (slice.includes("#")) {
+			const condSlice = neutralizeConditionalHashes(slice, false);
+			if (condSlice.limitExceeded) return { spans: all, limitExceeded: true };
+			if (condSlice.masked !== undefined) {
+				const condSpans = splitCommandSpans(condSlice.masked, ignoreComments, "posix", undefined, undefined, false);
+				for (const span of condSpans) {
+					all.push({ text: span.text, start: offset + span.start, end: offset + span.end });
+				}
+			}
+		}
 		if (sliceState.unclosedQuoteIndex !== undefined && tailRestarts < MAX_UNCLOSED_QUOTE_TAIL_RESTARTS) {
 			const tailOffset = offset + sliceState.unclosedQuoteIndex + 1;
 			if (tailOffset <= command.length && !queued.has(tailOffset)) {
@@ -3791,50 +4377,6 @@ function splitFlatCommandSpansWithTails(
 				tailRestarts += 1;
 			}
 		}
-	}
-	return { spans: all, limitExceeded: false };
-}
-
-function splitNoCommentCondSpans(
-	command: string,
-	ignoreComments: boolean,
-): { spans: CommandSpan[]; limitExceeded: boolean } {
-	const tracker = createCondVisitTracker(command);
-	if (!tracker) return { spans: [], limitExceeded: false };
-	const all: CommandSpan[] = [];
-	const visitedFreshLineStarts = new Set<number>();
-	const charBudget = maxFlatScanChars(command.length);
-	let restarts = 0;
-	let charsScanned = 0;
-	const scanFrom = (offset: number): boolean => {
-		restarts += 1;
-		if (restarts > MAX_COND_NOCOMMENT_RESTARTS || charsScanned > charBudget) {
-			return false;
-		}
-		if (offset === 0 || command[offset - 1] === "\n") {
-			visitedFreshLineStarts.add(offset);
-		}
-		const slice = offset === 0 ? command : command.slice(offset);
-		const sliceState: CommandSpanState = {
-			noComments: true,
-			continuePastUnclosed: true,
-			condTracker: tracker,
-			visitedFreshLineStarts,
-			absoluteOffset: offset,
-			stopAtVisitedFresh: true,
-		};
-		const spans = splitCommandSpans(slice, ignoreComments, "posix", undefined, sliceState, false);
-		charsScanned += sliceState.charsScanned ?? slice.length;
-		for (const span of spans) {
-			all.push({ text: span.text, start: offset + span.start, end: offset + span.end });
-		}
-		return !sliceState.heredocLimitExceeded;
-	};
-	if (!scanFrom(0)) return { spans: all, limitExceeded: true };
-	for (let i = 0; i < tracker.offsets.length; i += 1) {
-		if (tracker.visited[i] === 1) continue;
-		tracker.visited[i] = 1;
-		if (!scanFrom(tracker.offsets[i]!)) return { spans: all, limitExceeded: true };
 	}
 	return { spans: all, limitExceeded: false };
 }
@@ -3864,12 +4406,18 @@ export function findBuildSlotDenial(
 		if (flatDenial) return flatDenial;
 	}
 	if (command.includes("#")) {
-		const cond = splitNoCommentCondSpans(command, true);
+		const cond = neutralizeConditionalHashes(command, true);
 		if (cond.limitExceeded) {
 			return "Refused command exceeding the shell conditional inspection limit.";
 		}
-		if (cond.spans.length > 0) {
-			return findBuildSlotDenialInSpans(cond.spans, canonical, home, env, callEnv);
+		if (cond.masked !== undefined) {
+			const condState: CommandSpanState = {};
+			const condSpans = splitCommandSpans(cond.masked, true, "posix", undefined, condState, true);
+			if (condState.heredocLimitExceeded) {
+				return "Refused command exceeding the shell heredoc inspection limit.";
+			}
+			const condDenial = findBuildSlotDenialInSpans(condSpans, canonical, home, env, callEnv);
+			if (condDenial) return condDenial;
 		}
 	}
 	return undefined;
@@ -3942,10 +4490,14 @@ export function findBroadProcessStopDenial(
 		if (flatDenial) return flatDenial;
 	}
 	if (command.includes("#")) {
-		const cond = splitNoCommentCondSpans(command, true);
+		const cond = neutralizeConditionalHashes(command, true);
 		if (cond.limitExceeded) return PROCESS_STOP_DENIAL;
-		if (cond.spans.length > 0) {
-			return findBroadProcessStopInSpans(cond.spans, env, home, depth);
+		if (cond.masked !== undefined) {
+			const condState: CommandSpanState = {};
+			const condSpans = splitCommandSpans(cond.masked, true, "posix", undefined, condState, true);
+			if (condState.heredocLimitExceeded) return PROCESS_STOP_DENIAL;
+			const condDenial = findBroadProcessStopInSpans(condSpans, env, home, depth);
+			if (condDenial) return condDenial;
 		}
 	}
 	return undefined;
@@ -5394,8 +5946,11 @@ const PROSE_SUB_GH_ISSUE_ACTIONS = new Set(["create", "edit", "comment"]);
 const PROSE_SUB_GH_RELEASE_ACTIONS = new Set(["create", "edit"]);
 const PROSE_SUB_GH_VALUE_FLAGS = new Set(["--body", "-b", "--notes", "-n", "--title", "-t"]);
 
+const PROSE_SIBLING_FD_REDIRECT = /^(?:[12])?>&[12]$/;
+const PROSE_SIBLING_DEVNULL_REDIRECT = /^(?:[12]|&)?(?:>>|>\||>)(.*)$/;
+
 function normalizeProsePath(rawPath: string): string {
-	const cleaned = rawPath.replaceAll("\\", "/");
+	const cleaned = rawPath.replaceAll("\\", "/").toLowerCase();
 	const leadingSlash = cleaned.startsWith("/");
 	const parts: string[] = [];
 	for (const part of cleaned.split("/")) {
@@ -5444,19 +5999,14 @@ function recordProseWrittenTarget(targets: ProseWrittenTargets, rawTarget: strin
 	if (slash > 0) {
 		targets.parentDirs.add(normalized.slice(0, slash));
 	}
-	if (
-		normalized === ".git" ||
-		normalized.startsWith(".git/") ||
-		normalized.includes("/.git/") ||
-		normalized.endsWith("/.git")
-	) {
+	if (isSensitiveProsePath(normalized)) {
 		targets.touchesGitDir = true;
 	}
 	if (PROSE_JS_MANIFEST_FILES.has(base)) {
 		targets.touchesJsManifest = true;
 	}
 	if (
-		base === "Cargo.toml" ||
+		base === "cargo.toml" ||
 		base === "build.rs" ||
 		normalized === ".cargo" ||
 		normalized.startsWith(".cargo/") ||
@@ -5523,13 +6073,13 @@ function isAllowedProseSiblingSpan(raw: readonly ParsedShellWord[], written: Pro
 		if (!word.quotedStart && (word.text === "{" || word.text === "}" || word.text === "!")) return false;
 		if (!word.quotedStart && POSIX_REDIRECT_WORD.test(word.text)) {
 			if (word.hasEscape) return false;
-			if (word.text.startsWith("<<")) return false;
-			const fileRedirect = PROSE_SINK_FILE_REDIRECT.exec(word.text);
-			if (!fileRedirect) return false;
-			const targetWord = fileRedirect[1] ? word : raw[++i];
+			if (PROSE_SIBLING_FD_REDIRECT.test(word.text)) continue;
+			const devNullRedirect = PROSE_SIBLING_DEVNULL_REDIRECT.exec(word.text);
+			if (!devNullRedirect) return false;
+			const targetWord = devNullRedirect[1] ? word : raw[++i];
 			if (!targetWord || targetWord.hasEscape || targetWord.hasCommandSubstitution) return false;
-			const target = fileRedirect[1] || targetWord.text;
-			if (!isProseSinkPathSafe(target)) return false;
+			const target = devNullRedirect[1] || targetWord.text;
+			if (normalizeProsePath(target) !== "/dev/null") return false;
 			continue;
 		}
 		if (word.hasEscape) return false;
@@ -5541,16 +6091,6 @@ function isAllowedProseSiblingSpan(raw: readonly ParsedShellWord[], written: Pro
 	if (!cmdName) return false;
 	const args = nonRedirectWords.slice(1);
 	if (PROSE_SIBLING_SIMPLE_COMMANDS.has(cmdName)) {
-		return true;
-	}
-	if (cmdName === "tee") {
-		let positionalCount = 0;
-		for (const arg of args) {
-			if (arg.unquotedExpansion) return false;
-			if (PROSE_SINK_TEE_FLAGS.has(arg.text)) continue;
-			if (arg.text.startsWith("-") || positionalCount >= 1 || !isProseSinkPathSafe(arg.text)) return false;
-			positionalCount += 1;
-		}
 		return true;
 	}
 	if (cmdName === "git") {
@@ -5878,7 +6418,7 @@ function recursiveDeleteInText(
 	allowProseSink = true,
 	resolvedHome?: string,
 	heredocDepth = 0,
-	noComments = false,
+	condMasked = false,
 ): string | undefined {
 	if (depth > MAX_INTERPRETED_SHELL_DEPTH) return ignoreOpaque ? undefined : OPAQUE_SHELL_DENIAL;
 	const home = resolvedHome ?? (syntax === "posix" ? resolveGuardHome(env) : "");
@@ -5890,9 +6430,7 @@ function recursiveDeleteInText(
 		quotedHeredocBodies,
 		substitutionSpanIndices,
 		heredocBudget,
-		...(noComments ? { noComments: true } : {}),
-		...(ignoreOpaque || noComments ? { continuePastUnclosed: true } : {}),
-		...(outSpanState?.condTracker !== undefined ? { condTracker: outSpanState.condTracker } : {}),
+		...(ignoreOpaque ? { continuePastUnclosed: true } : {}),
 		...(outSpanState?.visitedFreshLineStarts !== undefined
 			? {
 					visitedFreshLineStarts: outSpanState.visitedFreshLineStarts,
@@ -5912,7 +6450,7 @@ function recursiveDeleteInText(
 			outSpanState.heredocRestartOffsets = spanState.heredocRestartOffsets;
 		}
 	}
-	if ((spanState.heredocLimitExceeded || (!noComments && spanState.unclosed)) && !ignoreOpaque) {
+	if ((spanState.heredocLimitExceeded || spanState.unclosed) && !ignoreOpaque) {
 		return OPAQUE_SHELL_DENIAL;
 	}
 	const prosePreChecksPass =
@@ -6157,69 +6695,31 @@ function recursiveDeleteInText(
 	}
 	// Inside `[[ ... ]]` conditional expressions (including after `time -p`, `coproc`,
 	// line-continued `[\\\n[`, or `]]` inside regex alternations), `#` is a literal
-	// pattern character rather than a comment introducer. Run a bounded linear
-	// `noComments` pass whenever both `#` and `[[` (or `[\\\n[`) appear, restarting
-	// at any `[[` opener not yet visited unquoted at top level.
-	if (!noComments && syntax === "posix" && command.includes("#")) {
-		const noCommentSource = prosePreChecksPass ? blankProseHeredocRanges(command, quotedHeredocBodies) : command;
-		const tracker = createCondVisitTracker(noCommentSource);
-		if (tracker) {
-			const visitedFreshLineStarts = new Set<number>();
-			const visitedFreshWithEquals = new Set<number>();
-			const charBudget = maxFlatScanChars(noCommentSource.length);
-			let restarts = 0;
-			let equalsRestarts = 0;
-			let charsScanned = 0;
-			const scanCondOffset = (
-				offset: number,
-				seedCarried?: ReadonlyMap<string, CarriedVarEntry>,
-			): string | undefined => {
-				restarts += 1;
-				if (restarts > MAX_COND_NOCOMMENT_RESTARTS || charsScanned > charBudget) {
-					return ignoreOpaque ? undefined : OPAQUE_SHELL_DENIAL;
-				}
-				if (offset === 0 || noCommentSource[offset - 1] === "\n") {
-					visitedFreshLineStarts.add(offset);
-				}
-				const slice = offset === 0 ? noCommentSource : noCommentSource.slice(offset);
-				const condState: CommandSpanState = {
-					heredocBudget,
-					condTracker: tracker,
-					visitedFreshLineStarts,
-					visitedFreshWithEquals,
-					absoluteOffset: offset,
-					stopAtVisitedFresh: true,
-					useEqualsVisitedFresh: equalsRestarts >= MAX_EQUALS_CARRIED_RESTARTS,
-				};
-				const condDenial = recursiveDeleteInText(
-					slice,
-					env,
-					syntax,
-					depth,
-					findAction,
-					seedCarried,
-					inEval,
-					ignoreOpaque,
-					false,
-					condState,
-					false,
-					home,
-					heredocDepth,
-					true,
-				);
-				if (condDenial) return condDenial;
-				charsScanned += condState.charsScanned ?? slice.length;
-				if (slice.includes("=")) equalsRestarts += 1;
-				return undefined;
-			};
-			const firstDenial = scanCondOffset(0, initialCarried);
-			if (firstDenial) return firstDenial;
-			for (let i = 0; i < tracker.offsets.length; i += 1) {
-				if (tracker.visited[i] === 1) continue;
-				tracker.visited[i] = 1;
-				const nextDenial = scanCondOffset(tracker.offsets[i]!, carried);
-				if (nextDenial) return nextDenial;
-			}
+	// pattern character rather than a comment introducer. Neutralize ONLY `#` tokens
+	// strictly inside balanced `[[ ... ]]` spans while keeping every `#` comment
+	// outside `[[ ... ]]` intact.
+	if (!condMasked && syntax === "posix" && command.includes("#")) {
+		const condSource = prosePreChecksPass ? blankProseHeredocRanges(command, quotedHeredocBodies) : command;
+		const condResult = neutralizeConditionalHashes(condSource, heredocs);
+		if (condResult.limitExceeded) return ignoreOpaque ? undefined : OPAQUE_SHELL_DENIAL;
+		if (condResult.masked !== undefined) {
+			const condDenial = recursiveDeleteInText(
+				condResult.masked,
+				env,
+				syntax,
+				depth,
+				findAction,
+				initialCarried,
+				inEval,
+				ignoreOpaque,
+				heredocs,
+				undefined,
+				prosePreChecksPass,
+				home,
+				heredocDepth,
+				true,
+			);
+			if (condDenial) return condDenial;
 		}
 	}
 	return undefined;
@@ -6519,6 +7019,23 @@ export function findCriticalBashRisk(
 			const flat = findCriticalBashRiskInSpans(flatSpans, home, extraProtectedPaths, env, cwd, depth);
 			if (flat?.severity === "destroys") return flat;
 			fallback ??= flat;
+			if (slice.includes("#")) {
+				const condSlice = neutralizeConditionalHashes(slice, false);
+				if (condSlice.limitExceeded) {
+					return {
+						command: "conditional",
+						argument: "[[",
+						reason: "command exceeds the conditional inspection limit, so there is no telling what it deletes",
+						severity: "destroys",
+					};
+				}
+				if (condSlice.masked !== undefined) {
+					const condSpans = splitCommandSpans(condSlice.masked, false, "posix", undefined, undefined, false);
+					const condFlat = findCriticalBashRiskInSpans(condSpans, home, extraProtectedPaths, env, cwd, depth);
+					if (condFlat?.severity === "destroys") return condFlat;
+					fallback ??= condFlat;
+				}
+			}
 			if (slice.includes("=")) equalsRestarts += 1;
 			if (flatState.unclosedQuoteIndex !== undefined && tailRestarts < MAX_UNCLOSED_QUOTE_TAIL_RESTARTS) {
 				const tailOffset = flatOffset + flatState.unclosedQuoteIndex + 1;
@@ -6531,7 +7048,7 @@ export function findCriticalBashRisk(
 		}
 	}
 	if (command.includes("#")) {
-		const cond = splitNoCommentCondSpans(command, false);
+		const cond = neutralizeConditionalHashes(command, true);
 		if (cond.limitExceeded) {
 			return {
 				command: "conditional",
@@ -6540,8 +7057,18 @@ export function findCriticalBashRisk(
 				severity: "destroys",
 			};
 		}
-		if (cond.spans.length > 0) {
-			const condRisk = findCriticalBashRiskInSpans(cond.spans, home, extraProtectedPaths, env, cwd, depth);
+		if (cond.masked !== undefined) {
+			const condState: CommandSpanState = {};
+			const condSpans = splitCommandSpans(cond.masked, false, "posix", undefined, condState, true);
+			if (condState.heredocLimitExceeded) {
+				return {
+					command: "heredoc",
+					argument: "<<",
+					reason: "command exceeds the heredoc inspection limit, so there is no telling what it deletes",
+					severity: "destroys",
+				};
+			}
+			const condRisk = findCriticalBashRiskInSpans(condSpans, home, extraProtectedPaths, env, cwd, depth);
 			if (condRisk?.severity === "destroys") return condRisk;
 			fallback ??= condRisk;
 		}
@@ -6834,8 +7361,10 @@ export function bashCredentialTargets(command: string, env: NodeJS.ProcessEnv = 
 		collect(splitFlatCommandSpansWithTails(command, false, collectFlatRestartOffsets(command, state)).spans);
 	}
 	if (!state.heredocLimitExceeded && command.includes("#")) {
-		const cond = splitNoCommentCondSpans(command, false);
-		if (cond.spans.length > 0) collect(cond.spans);
+		const cond = neutralizeConditionalHashes(command, true);
+		if (cond.masked !== undefined) {
+			collect(splitCommandSpans(cond.masked, false, "posix", undefined, undefined, true));
+		}
 	}
 	return Array.from(found);
 }
@@ -6902,9 +7431,14 @@ export function isHomedirUnsafePackageCommand(command: string): boolean {
 		if (flat.limitExceeded || hasHomedirUnsafePackageInSpans(flat.spans)) return true;
 	}
 	if (command.includes("#")) {
-		const cond = splitNoCommentCondSpans(command, false);
-		if (cond.limitExceeded || (cond.spans.length > 0 && hasHomedirUnsafePackageInSpans(cond.spans))) {
-			return true;
+		const cond = neutralizeConditionalHashes(command, true);
+		if (cond.limitExceeded) return true;
+		if (cond.masked !== undefined) {
+			const condState: CommandSpanState = {};
+			const condSpans = splitCommandSpans(cond.masked, false, "posix", undefined, condState, true);
+			if (condState.heredocLimitExceeded || hasHomedirUnsafePackageInSpans(condSpans)) {
+				return true;
+			}
 		}
 	}
 	return false;

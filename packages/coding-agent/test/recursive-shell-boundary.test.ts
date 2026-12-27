@@ -443,7 +443,7 @@ describe("recursive delete indirection", () => {
 		"if ! [[ $v =~ ^(foo|#bar) ]]; then :; fi; rm -rf victim",
 		"[[ x =~ a|(#) ]]; rm -rf victim",
 		"[[ x =~ (;#) ]]; rm -rf victim",
-		"[[ x == a &&\n#b == c ]]; rm -rf victim",
+		"[[ x =~ (\n#) ]]; rm -rf victim",
 		'[[ a == "]]" && x =~ ( #) ]]; rm -rf victim',
 		'echo "$([[ x =~ a|#b ]]; rm -rf victim)"',
 		'echo "$([[ x =~ ( #) ]]; rm -rf victim)"',
@@ -492,6 +492,29 @@ describe("recursive delete indirection", () => {
 		"cat > notes.md <<'EOF'\n$(echo rm -rf victim)\nEOF\nnode -e 'console.log(1)'",
 		"cat > package.json <<'EOF'\n$(echo rm -rf victim)\nEOF\nbun run build",
 		"cat > .git/hooks/pre-commit <<'EOF'\n$(echo rm -rf victim)\nEOF\ngit commit -m hi",
+		// v10 Blocker 1 — sibling redirects, case-insensitive paths, non-prose targets & git/husky configs
+		"cat <<'EOF' > p.json\n$(echo rm -rf victim)\nEOF\ncat p.json > package.json && npm run build",
+		'cat <<\'EOF\' > notes.md\n$(echo rm -rf victim)\nEOF\necho \'{"scripts":{"build":"rm -rf victim"}}\' > package.json && npm run build',
+		"cat <<'EOF' > notes.md\n$(echo rm -rf victim)\nEOF\ncat h.txt > .git/hooks/pre-commit && git commit -m x",
+		"cat <<'EOF' > notes.md\n$(echo rm -rf victim)\nEOF\ncat g.txt > .git/config && git status",
+		"cat <<'EOF' > Package.json\n$(echo rm -rf victim)\nEOF\nnpm run build",
+		"cat <<'EOF' > A.sh\n$(echo rm -rf victim)\nEOF\nnode a.sh",
+		"cat <<'EOF' > .GIT/hooks/pre-commit\n$(echo rm -rf victim)\nEOF\ngit commit -m x",
+		"cat <<'EOF' > .husky/pre-commit\n$(echo rm -rf victim)\nEOF\ngit commit -m x",
+		"cat <<'EOF' > ~/.gitconfig\n$(echo rm -rf victim)\nEOF\ngit status",
+		"cat <<'EOF' > ~/.config/git/config\n$(echo rm -rf victim)\nEOF\ngit status",
+		"cat <<'EOF' > .git/hooks/notes.md\n$(echo rm -rf victim)\nEOF\ngit commit -m x",
+		"cat <<'EOF' > notes.md\n$(echo rm -rf victim)\nEOF\ntee package.json",
+		// v10 Blocker 2 — extended conditional [[ ... ]] regex/extglob/prefix/nested shapes
+		"[[ x =~ (a)]] || x =~ b|#c ]]; rm -rf victim",
+		"[[ x =~ a&&y =~ b|#c ]]; rm -rf victim",
+		"[[ ( x =~ a|#b ) ]]; rm -rf victim",
+		"[[ -n a # ]]\n&& x =~ b|#c ]]; rm -rf victim",
+		'[[ -n "$([[ a =~ ( #) ]]; rm -rf victim)" ]]',
+		"coproc myname [[ a =~ b|#c ]]; rm -rf victim; wait",
+		"f() [[ a =~ b|#c ]]; f; rm -rf victim",
+		"function f [[ a =~ b|#c ]]; f; rm -rf victim",
+		"case x in x) [[ a =~ b|#c ]]; rm -rf victim;; esac",
 	])("refuses %s before shell dispatch", command => {
 		expect(findRecursiveShellDeleteDenial(command, {})).toBeDefined();
 	});
@@ -562,6 +585,17 @@ describe("recursive delete indirection", () => {
 		"if [[ -f foo ]]; then echo ok; fi # don't fail",
 		"if [[ -f foo ]]; then echo ok; fi # TODO: check $(unclosed",
 		"cat > notes.md <<'EOF' && git add notes.md && git commit -m 'docs'\n```sh\necho hi\n```\ndon't crash $(foo) `$HOME`\nEOF",
+		"cat > notes.md <<'EOF' && node -v 2>/dev/null 1>&2\n```sh\necho hi\n```\ndon't crash $(foo) `$HOME`\nEOF",
+		// v10 Blocker 2 — benign comments outside [[ ... ]] remain comments
+		"[[ -d x ]] && echo ok # previously: cd x; rm -rf ./dist",
+		"# run `rm -rf build` by hand\n[[ -d x ]] && echo ok",
+		"# usage: make && rm -rf build\n[[ -d x ]] && echo ok",
+		"[[ -d x ]] && echo ok # (rm -rf build is manual)",
+		"[[ -d x ]] && echo ok # was: ps | xargs kill; pkill node",
+		"[[ x =~ a|#b ]] && echo ok # previously: cd x; rm -rf ./dist",
+		"[[ -n a # previously: cd x; rm -rf ./dist\n]] && echo ok",
+		"[[ (x =~ (a)]])]] && echo ok # rm -rf ./dist",
+		"cat <<EOF > notes.md\n[[\nEOF\necho ok # usage: make && rm -rf ./dist\n[[ -d x ]] && echo ok",
 		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion under test
 		"echo $(( ${a:-1} + 2 ))",
 		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion under test
@@ -703,6 +737,14 @@ describe("heredoc and arithmetic lexer parity across guards", () => {
 		"[[\\\n a =~ b|#c ]]; rm -rf /",
 		"[[ x =~ ( ]] |#b) ]]; rm -rf /",
 		"[[ x =~ a|]]|#b ]]; rm -rf /",
+		"[[ x =~ (a)]] || x =~ b|#c ]]; rm -rf /",
+		"[[ x =~ a&&y =~ b|#c ]]; rm -rf /",
+		"[[ ( x =~ a|#b ) ]]; rm -rf /",
+		"[[ -n a # ]]\n&& x =~ b|#c ]]; rm -rf /",
+		"bash -c '[[ a =~ ( #) ]]; rm -rf /'",
+		"coproc myname [[ a =~ b|#c ]]; rm -rf /; wait",
+		"f() [[ a =~ b|#c ]]; f; rm -rf /",
+		"case x in x) [[ a =~ b|#c ]]; rm -rf /;; esac",
 		": # '\n[[ x =~ a|#b ]]; rm -rf /\n: # '",
 		"[[ a == b ]] && : # ((\nchmod -R 777 /\n: ))",
 		"(\n(# ((\nchmod -R 777 /\n: ))",
@@ -736,6 +778,12 @@ describe("heredoc and arithmetic lexer parity across guards", () => {
 		"[[\\\n a =~ b|#c ]]; pkill node",
 		"[[ x =~ ( ]] |#b) ]]; pkill node",
 		"[[ x =~ a|]]|#b ]]; pkill node",
+		"[[ x =~ (a)]] || x =~ b|#c ]]; pkill node",
+		"[[ x =~ a&&y =~ b|#c ]]; pkill node",
+		"[[ ( x =~ a|#b ) ]]; pkill node",
+		"[[ -n a # ]]\n&& x =~ b|#c ]]; pkill node",
+		"bash -c '[[ a =~ ( #) ]]; pkill node'",
+		"coproc myname [[ a =~ b|#c ]]; pkill node; wait",
 		": # '\n[[ x =~ a|#b ]]; pkill node\n: # '",
 		": # ((\npkill node\n: ))",
 		": # $[\npkill node\n: ]",
@@ -765,6 +813,30 @@ describe("heredoc and arithmetic lexer parity across guards", () => {
 		expect(bashCredentialTargets(": # ((\ncat ~/.ssh/id_rsa\n: ))", { HOME: "/home/tester" })).toContain(
 			"/home/tester/.ssh/id_rsa",
 		);
+	});
+
+	it.each([
+		"[[ -d x ]] && echo ok # previously: cd x; rm -rf ./dist",
+		"# run `rm -rf build` by hand\n[[ -d x ]] && echo ok",
+		"# usage: make && rm -rf build\n[[ -d x ]] && echo ok",
+		"[[ -d x ]] && echo ok # (rm -rf build is manual)",
+		"[[ -d x ]] && echo ok # was: ps | xargs kill; pkill node",
+		"[[ x =~ a|#b ]] && echo ok # was: rm -rf ./dist; pkill node",
+		"[[ -n a # previously: rm -rf ./dist; pkill node\n]] && echo ok",
+		"cat <<EOF > notes.md\n[[\nEOF\necho ok # usage: make && rm -rf ./dist\n[[ -d x ]] && echo ok",
+	])("keeps comments outside [[ ... ]] inert across all guards in %s", command => {
+		expect(findRecursiveShellDeleteDenial(command, {})).toBeUndefined();
+		expect(findCriticalBashRisk(command, "/home/tester", [], {})).toBeUndefined();
+		expect(findBroadProcessStopDenial(command, {}, "/home/tester")).toBeUndefined();
+		expect(isHomedirUnsafePackageCommand(command)).toBe(false);
+	});
+
+	it("permits 64 conditional command substitutions followed by a trailing comment", () => {
+		const command = `${Array.from({ length: 64 }, () => "v=$([[ -f a ]] && echo 1)").join("\n")}\n# done`;
+		expect(findRecursiveShellDeleteDenial(command, {})).toBeUndefined();
+		expect(findCriticalBashRisk(command, "/home/tester", [], {})).toBeUndefined();
+		expect(findBroadProcessStopDenial(command, {}, "/home/tester")).toBeUndefined();
+		expect(isHomedirUnsafePackageCommand(command)).toBe(false);
 	});
 });
 
