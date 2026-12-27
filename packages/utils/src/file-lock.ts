@@ -5,7 +5,7 @@
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import { scheduler } from "node:timers/promises";
 import { isEnoent } from "./fs-error";
 import { tryParseJson } from "./json";
 import * as logger from "./logger";
@@ -1766,13 +1766,13 @@ async function acquireLock(filePath: string, options: FileLockOptions = {}): Pro
 			}
 			if (deadline === undefined) {
 				if (attempt + 1 >= opts.retries) break;
-				await delay(opts.retryDelayMs, undefined, { signal: options.signal });
+				await scheduler.wait(opts.retryDelayMs, { signal: options.signal });
 			} else {
 				const remaining = deadline - performance.now();
 				if (remaining <= 0) break;
 				// Other processes poll the same pathname. Give them different wake times.
 				const interval = Math.max(1, opts.retryDelayMs);
-				await delay(Math.min(remaining, interval * (1 + Math.random())), undefined, { signal: options.signal });
+				await scheduler.wait(Math.min(remaining, interval * (1 + Math.random())), { signal: options.signal });
 			}
 		}
 		if (timeoutMs !== undefined) {
