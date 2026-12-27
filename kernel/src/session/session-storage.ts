@@ -29,6 +29,13 @@ import {
 import { Snowflake } from "@veyyon/utils/snowflake";
 import { escapeTerminalText } from "@veyyon/utils/terminal-safe";
 import { toError } from "@veyyon/utils/type-guards";
+import {
+	isArtifactSequenceMetadataEntry,
+	mergeArtifactStoreMetadata,
+	type RemovedArtifactStoreSequenceSnapshot,
+	removeArtifactStoreSequenceMetadata,
+	restoreArtifactStoreSequenceMetadata,
+} from "./artifacts";
 import { SESSION_TITLE_SLOT_ENTRY_TYPE } from "./session-entries";
 import { hasInvalidLaunchGrantEncoding, isSubagentLaunchGrantRecord } from "./session-launch-grants";
 import { overlayTitleSlotContent, type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
@@ -1030,6 +1037,9 @@ interface ArtifactMerge {
 	transcriptCopied: boolean;
 	moved: Array<{ from: string; to: string }>;
 	removed: string[];
+	sequenceSourceDir?: string;
+	createdSequenceInTarget?: string;
+	removedSequence?: { dir: string; snapshot: RemovedArtifactStoreSequenceSnapshot };
 }
 
 export class FileSessionStorage implements SessionStorage {
@@ -1859,30 +1869,39 @@ export class FileSessionStorage implements SessionStorage {
 			}
 			if (!fs.lstatSync(target, { throwIfNoEntry: false })?.isDirectory()) throw error;
 		}
-		await this.#assertNoDestinationSymlinks(source, target);
-		await this.#mergeDirectoryInto(source, target, merge);
+		await this.#assertNoDestinationSymlinks(source, target, true);
+		await this.#mergeDirectoryInto(source, target, merge, true);
+		const sequenceMerge = mergeArtifactStoreMetadata(source, target);
+		if (sequenceMerge.sourceHadMetadata) {
+			merge.sequenceSourceDir = source;
+		}
+		if (sequenceMerge.merged && merge.created.includes(target)) {
+			merge.createdSequenceInTarget = target;
+		}
 	}
 
-	async #assertNoDestinationSymlinks(source: string, target: string): Promise<void> {
+	async #assertNoDestinationSymlinks(source: string, target: string, isRoot = false): Promise<void> {
 		if (!(await fsp.lstat(source)).isDirectory() || !(await fsp.lstat(target)).isDirectory()) {
 			throw new Error("Artifact merge requires real directories");
 		}
 		for (const name of await fsp.readdir(source)) {
+			if (isRoot && name.startsWith(".artifact-sequence.lock")) continue;
 			const to = path.join(target, name);
 			const destination = fs.lstatSync(to, { throwIfNoEntry: false });
 			if (destination?.isSymbolicLink()) throw new Error("Refusing to merge artifacts through a symlink");
 			const from = path.join(source, name);
 			if (destination?.isDirectory() && (await fsp.lstat(from)).isDirectory()) {
-				await this.#assertNoDestinationSymlinks(from, to);
+				await this.#assertNoDestinationSymlinks(from, to, false);
 			}
 		}
 	}
 
-	async #mergeDirectoryInto(source: string, target: string, merge: ArtifactMerge): Promise<void> {
+	async #mergeDirectoryInto(source: string, target: string, merge: ArtifactMerge, isRoot = false): Promise<void> {
 		if (!(await fsp.lstat(source)).isDirectory() || !(await fsp.lstat(target)).isDirectory()) {
 			throw new Error("Artifact merge requires real directories");
 		}
 		for (const name of await fsp.readdir(source)) {
+			if (isRoot && isArtifactSequenceMetadataEntry(name)) continue;
 			const from = path.join(source, name);
 			const to = path.join(target, name);
 			const destination = fs.lstatSync(to, { throwIfNoEntry: false });
@@ -1901,7 +1920,7 @@ export class FileSessionStorage implements SessionStorage {
 					}
 					await this.#createArtifactDirectory(to, merge);
 				} else if (!destination.isDirectory()) continue;
-				await this.#mergeDirectoryInto(from, to, merge);
+				await this.#mergeDirectoryInto(from, to, merge, false);
 			} else if (!destination) {
 				if (!entry.isFile()) throw new Error("Expected a regular artifact file");
 				// Neither link nor exclusive copy can overwrite a concurrent arrival.
@@ -1929,6 +1948,12 @@ export class FileSessionStorage implements SessionStorage {
 			file.removed = true;
 		}
 		for (const directory of merge.directories) {
+			if (merge.sequenceSourceDir && directory === merge.sequenceSourceDir && !merge.removedSequence) {
+				const snapshot = removeArtifactStoreSequenceMetadata(directory);
+				if (snapshot.kind !== "absent") {
+					merge.removedSequence = { dir: directory, snapshot };
+				}
+			}
 			try {
 				await fsp.rmdir(directory);
 				merge.removed.push(directory);
@@ -1974,6 +1999,13 @@ export class FileSessionStorage implements SessionStorage {
 						rollbackErrors.push(toError(rollbackError));
 					}
 				}
+				if (merge.removedSequence) {
+					try {
+						restoreArtifactStoreSequenceMetadata(merge.removedSequence.dir, merge.removedSequence.snapshot);
+					} catch (rollbackError) {
+						rollbackErrors.push(toError(rollbackError));
+					}
+				}
 				for (const file of merge.staged.reverse()) {
 					try {
 						if (file.removed) await this.copyEntry(file.to, file.from);
@@ -1985,6 +2017,13 @@ export class FileSessionStorage implements SessionStorage {
 				for (const { from, to } of merge.moved.reverse()) {
 					try {
 						await fsp.rename(to, from);
+					} catch (rollbackError) {
+						rollbackErrors.push(toError(rollbackError));
+					}
+				}
+				if (merge.createdSequenceInTarget) {
+					try {
+						removeArtifactStoreSequenceMetadata(merge.createdSequenceInTarget);
 					} catch (rollbackError) {
 						rollbackErrors.push(toError(rollbackError));
 					}

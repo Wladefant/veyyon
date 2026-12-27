@@ -159,6 +159,9 @@ describe("history read bounded regressions", () => {
 		".artifact-ids.sqlite-shm",
 		".artifact-ids.sqlite-journal",
 		".artifact-ids.sqlite.jsonl",
+		".artifact-sequence",
+		".artifact-sequence.lock",
+		".artifact-sequence.upgrade",
 	])("excludes %s files and directories from history discovery", async name => {
 		await withTempDir(async dir => {
 			const artifactsDir = path.join(dir, "artifacts");
