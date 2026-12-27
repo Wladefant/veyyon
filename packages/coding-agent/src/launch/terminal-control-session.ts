@@ -8,7 +8,7 @@ import {
 	type TelegramDeliveryTraceData,
 } from "@veyyon/utils/telegram-delivery-trace";
 import type { InteractiveMode } from "../modes/terminal/interactive-mode";
-import type { SecretIntakeResult } from "../secrets/intake-broker";
+import type { SecretIntakeBroker, SecretIntakeContext, SecretIntakeResult } from "../secrets/intake-broker";
 import {
 	getSessionSecretIntake,
 	getSessionSecretIntakeContext,
@@ -377,6 +377,7 @@ export async function startTerminalControl(mode: InteractiveMode): Promise<Termi
 	const duringCompaction = new WeakSet<TerminalDeliveryOptions>();
 	await steering.recover();
 	let idleExitReserved = false;
+	const reattachSecretEvents = new Set<() => void>();
 	const control = await serveTerminalControl({
 		identity: () => ({
 			sessionId: mode.sessionManager.getSessionId(),
@@ -457,8 +458,9 @@ export async function startTerminalControl(mode: InteractiveMode): Promise<Termi
 			return true;
 		},
 		async registerSecretIntake(registration) {
+			let context: Readonly<SecretIntakeContext>;
 			try {
-				return await registerSessionSecretIntakeActor(
+				context = await registerSessionSecretIntakeActor(
 					mode.session,
 					registration.actorId,
 					registration.ownerSessionId,
@@ -466,11 +468,30 @@ export async function startTerminalControl(mode: InteractiveMode): Promise<Termi
 			} catch {
 				throw new Error("Secret intake registration refused");
 			}
+			for (const reattach of reattachSecretEvents) {
+				try {
+					reattach();
+				} catch {
+					/* Live event attachment cannot revoke an already-committed actor binding. */
+				}
+			}
+			return context;
 		},
 		secretIntakeContext() {
 			const broker = getSessionSecretIntake(mode.session);
 			const context = getSessionSecretIntakeContext(mode.session);
 			return broker && context ? context : undefined;
+		},
+		pendingSecretRequests() {
+			const broker = getSessionSecretIntake(mode.session);
+			const context = getSessionSecretIntakeContext(mode.session);
+			if (!broker || !context) return [];
+			return broker
+				.listPending(context)
+				.map(result => result.request)
+				.filter(
+					request => request.ownerSessionId === context.ownerSessionId && request.projectId === context.projectId,
+				);
 		},
 		async secretRequest(request: TerminalSecretRequest) {
 			const broker = getSessionSecretIntake(mode.session);
@@ -505,10 +526,19 @@ export async function startTerminalControl(mode: InteractiveMode): Promise<Termi
 			let previous = history();
 			let seen = new Set(previous.map(entry => entry.entryId));
 			let active = mode.session.isStreaming;
-			const attachSecretEvents = (): (() => void) => {
+			let attachedBroker: SecretIntakeBroker | undefined;
+			let stopSecretEvents = () => {};
+			const attachSecretEvents = (): void => {
 				const broker = getSessionSecretIntake(mode.session);
 				const context = getSessionSecretIntakeContext(mode.session);
-				if (!broker || !context) return () => {};
+				if (!broker || !context) {
+					stopSecretEvents();
+					stopSecretEvents = () => {};
+					attachedBroker = undefined;
+					return;
+				}
+				if (broker === attachedBroker) return;
+				stopSecretEvents();
 				const publishSecretRequest = (result: SecretIntakeResult): void => {
 					const { request } = result;
 					if (request.ownerSessionId !== context.ownerSessionId || request.projectId !== context.projectId) return;
@@ -518,11 +548,12 @@ export async function startTerminalControl(mode: InteractiveMode): Promise<Termi
 						request,
 					});
 				};
-				const stop = broker.subscribe(publishSecretRequest);
+				attachedBroker = broker;
+				stopSecretEvents = broker.subscribe(publishSecretRequest);
 				for (const request of broker.listPending(context)) publishSecretRequest(request);
-				return stop;
 			};
-			let stopSecretEvents = attachSecretEvents();
+			attachSecretEvents();
+			reattachSecretEvents.add(attachSecretEvents);
 			if (active) {
 				listener({ kind: "streaming", sessionId, active: true });
 			}
@@ -537,7 +568,9 @@ export async function startTerminalControl(mode: InteractiveMode): Promise<Termi
 					seen = new Set(next.map(entry => entry.entryId));
 					active = mode.session.isStreaming;
 					stopSecretEvents();
-					stopSecretEvents = attachSecretEvents();
+					stopSecretEvents = () => {};
+					attachedBroker = undefined;
+					attachSecretEvents();
 					return;
 				}
 				if (next !== previous) {
@@ -554,6 +587,7 @@ export async function startTerminalControl(mode: InteractiveMode): Promise<Termi
 			timer.unref();
 			return () => {
 				clearInterval(timer);
+				reattachSecretEvents.delete(attachSecretEvents);
 				stopSecretEvents();
 			};
 		},

@@ -33,7 +33,7 @@ The input is a strict discriminated union on `action` with extra keys rejected b
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `action` | `"cancel"` | Yes | Cancel a `pending`, `saving`, or `saved` request and clear its ephemeral key and `secretRef`. |
+| `action` | `"cancel"` | Yes | Cancel a `pending` or `saved` request and clear its ephemeral key and `secretRef`. Refused while `saving` is in flight so status never disagrees with an in-flight vault write. |
 | `requestId` | `string` | Yes | Base64url request ID (43 characters). |
 
 ### `action: "consume"`
@@ -61,20 +61,20 @@ The input is a strict discriminated union on `action` with extra keys rejected b
 ## Modes / Variants
 - `create`: opens a new `pending` request with an ephemeral key pair and nonce.
 - `get`: fetches request status and metadata, expiring stale rows on read.
-- `cancel`: terminates an active request (`pending`, `saving`, or `saved`) and clears in-memory state.
+- `cancel`: terminates a `pending` or `saved` request and clears in-memory state (refused while `saving` is in flight until the vault write reconciles).
 - `consume`: performs a one-shot private operation bound to the approved `tool` and `purpose`.
 
 ## Side Effects
 - Session/SQLite state: writes metadata rows (never secret values) to the `secret_intake_v1` table opened by the host.
 - Vault and protection hooks: on `consume`, reads and verifies the secret from `IntakeVault`, registers it for redaction/protection, and executes the approved private operation.
 - In-memory state: manages per-request ephemeral keys, `secretRef` entries, and value hashes inside `SecretIntakeBroker`; `cancel`, `consume`, expiry, and `close()` clear them.
-- Notifications: `create`, `cancel`, and `consume` publish updated metadata to broker subscribers.
+- Notifications: `create`, `submit` (`saving` and terminal outcome), `cancel`, `consume`, and expiry transitions publish updated metadata to broker subscribers.
 
 ## Limits & Caps
 - Tool metadata: `strict = true`, `approval = "write"`, `loadMode = "essential"`.
 - `requestId` and `secretRef` must match `/^[A-Za-z0-9_-]{43}$/` (32 random bytes base64url-encoded).
 - Request TTL (`ttlMs`) defaults to `300_000` ms (5 minutes) and is clamped to `[1, 900_000]` ms (max 15 minutes).
-- `consume` is single-use: the compare-and-swap clears `ref_hash` and transitions status to `consumed` before executing the operation.
+- `consume` is single-use: the compare-and-swap clears `ref_hash` and transitions status to `consumed` before executing the operation; pre-execution vault verification or expiry failures record `failed` or `expired`, while post-dispatch execution errors record `failed`, always keeping `ref_hash` cleared.
 - Derived child sessions do not inherit secret intake bindings or factories.
 
 ## Errors

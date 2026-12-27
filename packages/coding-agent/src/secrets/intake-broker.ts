@@ -145,7 +145,13 @@ export class SecretIntakeBroker {
 		const pending: SecretIntakeResult[] = [];
 		for (const row of rows) {
 			const result = this.get(context, row.request_id);
-			if (result.request.status === "pending" || result.request.status === "saved") pending.push(result);
+			if (
+				result.request.status === "pending" ||
+				result.request.status === "saving" ||
+				result.request.status === "saved"
+			) {
+				pending.push(result);
+			}
 		}
 		return pending;
 	}
@@ -174,15 +180,19 @@ export class SecretIntakeBroker {
 		// Authenticate first. An invalid envelope cannot consume the legitimate request's nonce.
 		let value = await openSecretSubmission(request, submission, key);
 		const saving: SecretRequestMetadata = { ...request, status: "saving" };
+		const savingJson = JSON.stringify(saving);
 		const changed = this.#options.database
 			.query(
 				"UPDATE secret_intake_v1 SET metadata=?,submission_hash=? WHERE request_id=? AND epoch=? AND submission_hash IS NULL AND metadata=?",
 			)
-			.run(JSON.stringify(saving), fingerprint, request.requestId, this.#epoch, row.metadata);
+			.run(savingJson, fingerprint, request.requestId, this.#epoch, row.metadata);
 		if (changed.changes !== 1) {
 			value = "";
+			const current = this.#load(context, submission.requestId);
+			if (current.submission_hash === fingerprint) return this.get(context, submission.requestId);
 			fail();
 		}
+		this.#publish({ request: saving });
 		try {
 			await this.#options.protection.register(value, `secret-intake:${request.requestId}`);
 			const identity = this.#identity(request);
@@ -201,24 +211,21 @@ export class SecretIntakeBroker {
 				.query(
 					"UPDATE secret_intake_v1 SET metadata=?,item_id=?,ref_hash=? WHERE request_id=? AND epoch=? AND metadata=?",
 				)
-				.run(
-					JSON.stringify(saved),
-					item.itemId,
-					digest(ref),
-					request.requestId,
-					this.#epoch,
-					JSON.stringify(saving),
-				);
+				.run(JSON.stringify(saved), item.itemId, digest(ref), request.requestId, this.#epoch, savingJson);
 			if (committed.changes !== 1) fail();
 			this.#refs.set(request.requestId, ref);
 			this.#valueHashes.set(request.requestId, digest(verified));
 			return this.#publish({ request: saved, secretRef: ref });
 		} catch {
-			const failed: SecretRequestMetadata = { ...request, status: "failed" };
-			const failure = this.#options.database
-				.query("UPDATE secret_intake_v1 SET metadata=? WHERE request_id=? AND epoch=? AND metadata=?")
-				.run(JSON.stringify(failed), request.requestId, this.#epoch, JSON.stringify(saving));
-			if (failure.changes === 1) this.#publish({ request: failed });
+			try {
+				const failed: SecretRequestMetadata = { ...request, status: "failed" };
+				const failure = this.#options.database
+					.query("UPDATE secret_intake_v1 SET metadata=? WHERE request_id=? AND epoch=? AND metadata=?")
+					.run(JSON.stringify(failed), request.requestId, this.#epoch, savingJson);
+				if (failure.changes === 1) this.#publish({ request: failed });
+			} catch {
+				/* Preserve the value-free error if the database closed while save failed. */
+			}
 			throw new Error("Secret intake vault verification failed");
 		} finally {
 			value = "";
@@ -254,25 +261,39 @@ export class SecretIntakeBroker {
 		)
 			fail();
 		const consumed: SecretRequestMetadata = { ...request, status: "consumed" };
+		const consumedJson = JSON.stringify(consumed);
 		const change = this.#options.database
 			.query(
 				"UPDATE secret_intake_v1 SET metadata=?,ref_hash=NULL WHERE request_id=? AND epoch=? AND ref_hash=? AND metadata=?",
 			)
-			.run(JSON.stringify(consumed), row.request_id, this.#epoch, digest(secretRef), row.metadata);
+			.run(consumedJson, row.request_id, this.#epoch, digest(secretRef), row.metadata);
 		if (change.changes !== 1) fail();
 		this.#refs.delete(row.request_id);
 		const expectedDigest = this.#valueHashes.get(row.request_id);
 		this.#valueHashes.delete(row.request_id);
 		let value = "";
+		let executed = false;
 		try {
 			value = await this.#options.vault.readVerified(this.#identity(request), row.item_id);
 			if (!expectedDigest || digest(value) !== expectedDigest) fail();
 			await this.#options.protection.register(value, `bitwarden-us:${row.item_id}`);
 			this.#authorize(context);
 			if (Date.parse(request.expiresAt) <= this.#now()) fail();
+			executed = true;
 			await this.#options.protection.execute(value, operation);
 			return this.#publish({ request: consumed });
 		} catch {
+			try {
+				const terminalStatus: SecretRequestMetadata["status"] =
+					!executed && Date.parse(request.expiresAt) <= this.#now() ? "expired" : "failed";
+				const terminal: SecretRequestMetadata = { ...request, status: terminalStatus };
+				const updated = this.#options.database
+					.query("UPDATE secret_intake_v1 SET metadata=? WHERE request_id=? AND epoch=? AND metadata=?")
+					.run(JSON.stringify(terminal), row.request_id, this.#epoch, consumedJson);
+				if (updated.changes === 1) this.#publish({ request: terminal });
+			} catch {
+				/* Preserve the value-free error if the database closed while consume failed. */
+			}
 			throw new Error("Secret intake private operation failed");
 		} finally {
 			value = "";
@@ -308,30 +329,49 @@ export class SecretIntakeBroker {
 	#load(context: SecretIntakeContext, requestId: string): StoredRequest {
 		this.#authorize(context);
 		if (typeof requestId !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(requestId)) fail();
-		const row = this.#options.database
-			.query<StoredRequest, [string]>("SELECT * FROM secret_intake_v1 WHERE request_id=?")
-			.get(requestId);
-		if (!row || row.actor_id !== context.actorId) fail();
-		const metadata = this.#metadata(row);
-		if (metadata.ownerSessionId !== context.ownerSessionId || metadata.projectId !== context.projectId) fail();
-		if (
-			(row.epoch !== this.#epoch || Date.parse(metadata.expiresAt) <= this.#now()) &&
-			["pending", "saving", "saved"].includes(metadata.status)
-		) {
-			row.metadata = JSON.stringify({ ...metadata, status: "expired" });
-			this.#options.database
-				.query("UPDATE secret_intake_v1 SET metadata=?,ref_hash=NULL WHERE request_id=?")
-				.run(row.metadata, requestId);
-			this.#keys.delete(requestId);
-			this.#refs.delete(requestId);
-			this.#valueHashes.delete(requestId);
+		// Bounded CAS retry: at most three non-terminal states precede a terminal commit.
+		for (let attempt = 0; attempt < 4; attempt++) {
+			const row = this.#options.database
+				.query<StoredRequest, [string]>("SELECT * FROM secret_intake_v1 WHERE request_id=?")
+				.get(requestId);
+			if (!row || row.actor_id !== context.actorId) fail();
+			const metadata = this.#metadata(row);
+			if (metadata.ownerSessionId !== context.ownerSessionId || metadata.projectId !== context.projectId) fail();
+			if (
+				!(
+					(row.epoch !== this.#epoch || Date.parse(metadata.expiresAt) <= this.#now()) &&
+					["pending", "saving", "saved"].includes(metadata.status)
+				)
+			) {
+				return row;
+			}
+			const expiredRequest: SecretRequestMetadata = { ...metadata, status: "expired" };
+			const expiredMetadata = JSON.stringify(expiredRequest);
+			const expired = this.#options.database
+				.query("UPDATE secret_intake_v1 SET metadata=?,ref_hash=NULL WHERE request_id=? AND metadata=?")
+				.run(expiredMetadata, requestId, row.metadata);
+			if (expired.changes === 1) {
+				row.metadata = expiredMetadata;
+				row.ref_hash = null;
+				this.#keys.delete(requestId);
+				this.#refs.delete(requestId);
+				this.#valueHashes.delete(requestId);
+				this.#publish({ request: expiredRequest });
+				return row;
+			}
 		}
-		return row;
+		fail();
 	}
 	#end(context: SecretIntakeContext, requestId: string, status: "declined" | "cancelled"): SecretIntakeResult {
 		const row = this.#load(context, requestId);
 		const request = this.#metadata(row);
-		if (!["pending", "saving", "saved"].includes(request.status)) fail();
+		// Transitioning to `saving` is the point of no return while durable vault I/O is in flight;
+		// refuse decline/cancel until save reconciles so status never disagrees with the vault.
+		const allowed =
+			status === "declined"
+				? request.status === "pending"
+				: request.status === "pending" || request.status === "saved";
+		if (!allowed) fail();
 		const ended: SecretRequestMetadata = { ...request, status };
 		const change = this.#options.database
 			.query("UPDATE secret_intake_v1 SET metadata=?,ref_hash=NULL WHERE request_id=? AND metadata=? AND epoch=?")
