@@ -22,6 +22,7 @@ import {
 	acquireSessionLease,
 	acquireSessionLeaseSync,
 	SessionLeaseError,
+	type SessionLeaseHandle,
 	sessionLeaseLockDirectory,
 } from "@veyyon/kernel/session/session-lease";
 import { listSessions, listSessionsReadOnly } from "@veyyon/kernel/session/session-listing";
@@ -1157,4 +1158,82 @@ describe("cross-host session-lifetime exclusive lease", () => {
 		}
 		expect(manager3.hasWriterLease()).toBe(false);
 	});
+
+	it("invalidates cached lease keys when an ancestor symlink or junction is retargeted before setSessionName and rewrites", async () => {
+		using tempDir = TempDir.createSync("session-lease-symlink-swap-");
+		const real1 = path.join(tempDir.path(), "real1");
+		const real2 = path.join(tempDir.path(), "real2");
+		const real1Sessions = path.join(real1, "sessions");
+		const real2Sessions = path.join(real2, "sessions");
+		const linkDir = path.join(tempDir.path(), "link");
+		const linkSessions = path.join(linkDir, "sessions");
+		const real1File = path.join(real1Sessions, "s.jsonl");
+		const real2File = path.join(real2Sessions, "s.jsonl");
+		const linkFile = path.join(linkSessions, "s.jsonl");
+		const linkType = process.platform === "win32" ? "junction" : "dir";
+		const removeDirLink = async (target: string): Promise<void> => {
+			if (process.platform === "win32") {
+				await fs.rmdir(target);
+			} else {
+				await fs.unlink(target);
+			}
+		};
+
+		await fs.mkdir(real1Sessions, { recursive: true });
+		await fs.mkdir(real2Sessions, { recursive: true });
+		const seeded = await seedSession(real1Sessions);
+		await fs.rename(seeded, real1File);
+		await fs.symlink(real1, linkDir, linkType);
+
+		const manager = await SessionManager.open(linkFile, linkSessions, undefined, {
+			suppressBreadcrumb: true,
+			writerLease: true,
+		});
+		let holder2: SessionLeaseHandle | undefined;
+		try {
+			manager.appendMessage(userMessage("before-symlink-swap"));
+			await manager.flush();
+
+			await fs.copyFile(real1File, real2File);
+			await removeDirLink(linkDir);
+			await fs.symlink(real2, linkDir, linkType);
+
+			holder2 = await acquireSessionLease(real2File);
+			const real2BytesBefore = await fs.readFile(real2File);
+
+			let renameError: unknown;
+			try {
+				await manager.setSessionName("renamed-after-swap", "user");
+			} catch (error) {
+				renameError = error;
+			}
+			expect(renameError).toBeInstanceOf(SessionLeaseError);
+			expect((renameError as Error).message).toContain("Session is already held by another active writer");
+
+			let flushError: unknown;
+			try {
+				await manager.flush();
+			} catch (error) {
+				flushError = error;
+			}
+			expect(flushError).toBeInstanceOf(SessionLeaseError);
+			expect((flushError as Error).message).toContain("Session is already held by another active writer");
+
+			let flushSyncError: unknown;
+			try {
+				manager.flushSync();
+			} catch (error) {
+				flushSyncError = error;
+			}
+			expect(flushSyncError).toBeInstanceOf(SessionLeaseError);
+			expect((flushSyncError as Error).message).toContain("Session is already held by another active writer");
+
+			const real2BytesAfter = await fs.readFile(real2File);
+			expect(real2BytesAfter.equals(real2BytesBefore)).toBe(true);
+		} finally {
+			await manager.close().catch(() => undefined);
+			if (holder2) await holder2.release();
+			await removeDirLink(linkDir).catch(() => undefined);
+		}
+	}, 15_000);
 });

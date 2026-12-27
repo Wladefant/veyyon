@@ -2233,6 +2233,7 @@ export class SessionManager {
 			this.#noteDiskFailure(new Error("Cannot write to a closed SessionManager"));
 			return;
 		}
+		this.#invalidateLeaseKeyCache();
 		const sessionFile = this.#sessionFile;
 		const repairingFailedFork = this.#abortedForkLifecycleLinesByFile.has(sessionFile);
 		const runRewrite = (): void => {
@@ -2343,6 +2344,7 @@ export class SessionManager {
 	): Promise<void> {
 		if (this.#closed) throw new Error("Cannot mutate a closed SessionManager");
 		if (!this.#persist || !this.#sessionFile) return;
+		this.#invalidateLeaseKeyCache();
 		// Keep a cancellable edit local to its own pass. An abort while
 		// waiting for the lock must not invalidate the published prefix.
 		const stagedFrom = stagingSignal && updatedFrom !== "if-needed" ? updatedFrom : Number.POSITIVE_INFINITY;
@@ -2971,6 +2973,7 @@ export class SessionManager {
 			this.#fileReplacedUnderWriter() ||
 			this.#storage.existsStateSync(this.#sessionFile) !== "present"
 		) {
+			this.#invalidateLeaseKeyCache();
 			await this.#rewriteAtomically();
 			return;
 		}
