@@ -110,6 +110,7 @@ const OFF_THE_BOOT_PATH = [
 	"coding-agent/src/main.ts",
 	"coding-agent/src/sdk.ts",
 	"coding-agent/src/index.ts",
+	"coding-agent/src/cli/profile-alias.ts",
 	"coding-agent/src/config/settings.ts",
 	"coding-agent/src/config/settings-schema.ts",
 	"coding-agent/src/theme/theme.ts",

@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Move `DEFAULT_SHARE_URL` beside `DEFAULT_RELAY_URL` in `@veyyon/wire/collab-link` and re-export it unchanged from `@veyyon/wire` ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+
 ## [1.8.0] - 2026-11-05
 
 ### Added

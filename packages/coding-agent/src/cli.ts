@@ -47,7 +47,6 @@ import * as logger from "@veyyon/utils/logger";
 import { declareWorkerHostEntry, installWorkerInbox } from "@veyyon/utils/worker-host";
 import { EXIT_FAILURE, EXIT_USAGE } from "./cli/exit-codes";
 import { OPTIONAL_VALUE_FLAGS } from "./cli/flag-tables";
-import { installProfileAlias, resolveProfileAliasCommandFromProcess } from "./cli/profile-alias";
 import { extractProfileFlags } from "./cli/profile-bootstrap";
 import { DAEMON_BROKER_WORKER_ARG } from "./launch/protocol";
 import {
@@ -454,6 +453,7 @@ export async function runCli(argv: string[]): Promise<void> {
 			if (!profile) {
 				throw new CliUsageError("--alias requires --profile <name> or VEYYON_PROFILE");
 			}
+			const { installProfileAlias, resolveProfileAliasCommandFromProcess } = await import("./cli/profile-alias");
 			const result = await installProfileAlias({
 				profile,
 				aliasName: extracted.aliasName,

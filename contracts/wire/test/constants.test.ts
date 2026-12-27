@@ -10,6 +10,10 @@ import {
 	ROOM_KEY_BYTES,
 	WRITE_TOKEN_BYTES,
 } from "../src";
+import {
+	DEFAULT_RELAY_URL as LEAF_DEFAULT_RELAY_URL,
+	DEFAULT_SHARE_URL as LEAF_DEFAULT_SHARE_URL,
+} from "../src/collab-link";
 
 /**
  * Host, guest, and relay clients import these numbers as the collab link
@@ -40,5 +44,7 @@ describe("collab wire constants", () => {
 	it("uses wss for the default relay (never plaintext ws)", () => {
 		expect(DEFAULT_RELAY_URL.startsWith("wss://")).toBe(true);
 		expect(DEFAULT_SHARE_URL.startsWith("https://")).toBe(true);
+		expect(LEAF_DEFAULT_RELAY_URL).toBe(DEFAULT_RELAY_URL);
+		expect(LEAF_DEFAULT_SHARE_URL).toBe(DEFAULT_SHARE_URL);
 	});
 });
