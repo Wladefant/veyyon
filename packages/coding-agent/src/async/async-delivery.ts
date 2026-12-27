@@ -1,5 +1,6 @@
 import { errorMessage, logger } from "@veyyon/utils";
-import { type ProducerSecretOwner } from "../secrets/producer-owner";
+import { writeFileCreatingParents } from "@veyyon/utils/fs-io";
+import type { ProducerSecretOwner } from "../secrets/producer-owner";
 import { truncateMiddle } from "../session/streaming-output";
 import { formatArtifactErrorNotice, type OutputMeta, stripOutputNotice } from "../tools/core/output-meta";
 
@@ -61,7 +62,7 @@ export async function formatAsyncResultForFollowUp(
 		try {
 			const { path: artifactPath, id: artifactId } = await allocator.allocateArtifactPath("async");
 			if (artifactPath && artifactId) {
-				await Bun.write(artifactPath, safeResult);
+				await writeFileCreatingParents(artifactPath, safeResult);
 				return `${preview}\nFull output: artifact://${artifactId}`;
 			}
 		} catch (error) {

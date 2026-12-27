@@ -51,6 +51,15 @@ registerPluginCacheInvalidator(clearEnabledPluginsCache);
 // Runtime Config Loading
 // =============================================================================
 
+async function readJsonFile<T>(filePath: string): Promise<T> {
+	const raw = await fs.promises.readFile(filePath);
+	// Windows PowerShell redirects output as UTF-16LE with a BOM.
+	const utf16 = raw.length >= 2 && raw[0] === 0xff && raw[1] === 0xfe;
+	const utf8Bom = raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf;
+	const text = utf16 ? raw.toString("utf16le", 2) : raw.toString("utf8", utf8Bom ? 3 : 0);
+	return JSON.parse(text) as T;
+}
+
 /**
  * Load plugin runtime config from lock file.
  *
@@ -62,7 +71,7 @@ registerPluginCacheInvalidator(clearEnabledPluginsCache);
 async function loadRuntimeConfig(home?: string): Promise<PluginRuntimeConfig> {
 	const lockPath = getPluginsLockfile(home);
 	try {
-		return normalizePluginRuntimeConfig(await Bun.file(lockPath).json());
+		return normalizePluginRuntimeConfig(await readJsonFile<Partial<PluginRuntimeConfig> | null>(lockPath));
 	} catch (err) {
 		if (isEnoent(err)) return normalizePluginRuntimeConfig({});
 		throw err;
@@ -75,7 +84,7 @@ async function loadRuntimeConfig(home?: string): Promise<PluginRuntimeConfig> {
 async function loadProjectOverrides(cwd: string): Promise<ProjectPluginOverrides> {
 	for (const overridesPath of getConfigDirPaths("plugin-overrides.json", { user: false, cwd })) {
 		try {
-			return await Bun.file(overridesPath).json();
+			return await readJsonFile<ProjectPluginOverrides>(overridesPath);
 		} catch (err) {
 			if (isEnoent(err)) continue;
 			// JSON parse error - continue to next path
@@ -138,7 +147,7 @@ async function collectPluginsAtRoot(
 	let depsKeys: string[] = [];
 	const pkgJsonPath = path.join(root, "package.json");
 	try {
-		const pkg: { dependencies?: Record<string, string> } = await Bun.file(pkgJsonPath).json();
+		const pkg = await readJsonFile<{ dependencies?: Record<string, string> }>(pkgJsonPath);
 		depsKeys = Object.keys(pkg.dependencies ?? {});
 	} catch (err) {
 		// Linked-only setups may have no `<root>/package.json` yet — that's
@@ -149,7 +158,7 @@ async function collectPluginsAtRoot(
 	const lockPath = path.join(root, "veyyon-plugins.lock.json");
 	let runtimeConfig: PluginRuntimeConfig;
 	try {
-		runtimeConfig = normalizePluginRuntimeConfig(await Bun.file(lockPath).json());
+		runtimeConfig = normalizePluginRuntimeConfig(await readJsonFile<Partial<PluginRuntimeConfig> | null>(lockPath));
 	} catch (err) {
 		if (!isEnoent(err)) reportUnreadablePluginFile(lockPath, err, "the linked plugins and enable state it records");
 		runtimeConfig = normalizePluginRuntimeConfig({});
@@ -161,7 +170,7 @@ async function collectPluginsAtRoot(
 		const pluginPkgPath = path.join(nodeModulesPath, name, "package.json");
 		let pluginPkg: { version: string } & ManifestHolder<PluginManifest>;
 		try {
-			pluginPkg = await Bun.file(pluginPkgPath).json();
+			pluginPkg = await readJsonFile<{ version: string } & ManifestHolder<PluginManifest>>(pluginPkgPath);
 		} catch (err) {
 			// Lockfile entry without a corresponding node_modules tree means the
 			// link was deleted out from under us; skip silently.
@@ -315,7 +324,7 @@ async function collectRegistryNamedPlugins(
 			const pluginPkgPath = path.join(pluginRoot, "package.json");
 			let pluginPkg: { version: string } & ManifestHolder<PluginManifest>;
 			try {
-				pluginPkg = await Bun.file(pluginPkgPath).json();
+				pluginPkg = await readJsonFile<{ version: string } & ManifestHolder<PluginManifest>>(pluginPkgPath);
 			} catch (err) {
 				if (isEnoent(err)) continue;
 				reportUnreadablePluginFile(pluginPkgPath, err, `the plugin "${name}"`);

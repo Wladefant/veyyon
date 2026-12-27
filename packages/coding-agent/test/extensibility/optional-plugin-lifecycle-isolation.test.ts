@@ -119,6 +119,32 @@ describe("Optional Plugin Lifecycle & Isolation", () => {
 		clearClaudePluginRootsCache();
 	}
 
+	for (const encoding of ["utf16le", "utf8"] as const) {
+		it(`honors a BOM in project overrides encoded as ${encoding}`, async () => {
+			setupPlugin("p1", { extensions: ["index.js"] }, { "index.js": "export default () => {};" });
+			writePluginsLockfile({ p1: { version: "1.0.0", enabled: true, enabledFeatures: null } });
+			expect((await getEnabledPlugins(projectDir.path())).map(plugin => plugin.name)).toEqual(["p1"]);
+
+			const dir = path.join(projectDir.path(), ".veyyon");
+			fs.mkdirSync(dir, { recursive: true });
+			fs.writeFileSync(path.join(dir, "plugin-overrides.json"), '\uFEFF{"disabled":["p1"]}', encoding);
+			clearClaudePluginRootsCache();
+			expect(await getEnabledPlugins(projectDir.path())).toEqual([]);
+		});
+
+		it(`honors a BOM in the plugin lockfile encoded as ${encoding}`, async () => {
+			setupPlugin("p1", { extensions: ["index.js"] }, { "index.js": "export default () => {};" });
+			const p1 = { version: "1.0.0", enabled: true, enabledFeatures: null };
+			writePluginsLockfile({ p1 });
+			expect((await getEnabledPlugins(projectDir.path())).map(plugin => plugin.name)).toEqual(["p1"]);
+
+			const lock = path.join(getPluginsDir(), "veyyon-plugins.lock.json");
+			fs.writeFileSync(lock, "\uFEFF" + JSON.stringify({ plugins: { p1: { ...p1, enabled: false } } }), encoding);
+			clearClaudePluginRootsCache();
+			expect(await getEnabledPlugins(projectDir.path())).toEqual([]);
+		});
+	}
+
 	it("disabled plugin is NEVER imported and unrelated enabled plugins load normally", async () => {
 		// Plugin A: Disabled globally in lockfile. If imported, it records evidence in global tracker.
 		setupPlugin(

@@ -953,20 +953,48 @@ function sanitizeToolType(toolType: string): string {
  * @returns the verified UTF-8 byte count.
  */
 export async function writeArtifactAtomically(path: string, content: string): Promise<number> {
-	const expectedBytes = Buffer.byteLength(content);
+	const payload = Buffer.from(content, "utf8");
+	const expectedBytes = payload.byteLength;
 	await atomicWriteFileWith(path, async tempPath => {
-		const writtenBytes = await Bun.write(tempPath, content);
+		const handle = await fs.open(tempPath, "w");
+		let writtenBytes = 0;
+		try {
+			while (writtenBytes < expectedBytes) {
+				const { bytesWritten } = await handle.write(
+					payload,
+					writtenBytes,
+					expectedBytes - writtenBytes,
+					writtenBytes,
+				);
+				if (bytesWritten === 0) break;
+				writtenBytes += bytesWritten;
+			}
+		} finally {
+			await handle.close();
+		}
 		if (writtenBytes !== expectedBytes) {
 			throw new Error(`Artifact write incomplete: wrote ${writtenBytes} of ${expectedBytes} bytes`);
 		}
-		const onDiskBytes = Bun.file(tempPath).size;
+		const onDiskBytes = (await fs.stat(tempPath)).size;
 		if (onDiskBytes !== expectedBytes) {
 			throw new Error(`Artifact size mismatch: found ${onDiskBytes} of ${expectedBytes} bytes`);
 		}
-		// Read the payload back through the same reader a resolver uses, so a file
+		// Read the payload back through a blocking node:fs open so a file
 		// the buffers accept but the filesystem cannot return fails here rather than
 		// reaching the caller as a short artifact.
-		await Bun.file(tempPath).slice(0, Math.min(expectedBytes, 1)).arrayBuffer();
+		const verifyLength = Math.min(expectedBytes, 1);
+		const readHandle = await fs.open(tempPath, "r");
+		try {
+			if (verifyLength > 0) {
+				const probe = new Uint8Array(verifyLength);
+				const { bytesRead } = await readHandle.read(probe, 0, verifyLength, 0);
+				if (bytesRead !== verifyLength) {
+					throw new Error(`Artifact readback incomplete: read ${bytesRead} of ${verifyLength} bytes`);
+				}
+			}
+		} finally {
+			await readHandle.close();
+		}
 	});
 	return expectedBytes;
 }
