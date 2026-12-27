@@ -101,6 +101,14 @@ describe("Optional Plugin Lifecycle & Isolation", () => {
 	): void {
 		const pluginsRoot = getPluginsDir();
 		fs.mkdirSync(pluginsRoot, { recursive: true });
+		// Non-symlink plugin installs must also be declared in `<pluginsRoot>/package.json#dependencies`
+		// so `collectInstalledNames` does not treat them as stale lockfile orphans.
+		fs.writeFileSync(
+			path.join(pluginsRoot, "package.json"),
+			JSON.stringify({
+				dependencies: Object.fromEntries(Object.entries(plugins).map(([name, entry]) => [name, entry.version])),
+			}),
+		);
 		fs.writeFileSync(
 			path.join(pluginsRoot, "veyyon-plugins.lock.json"),
 			JSON.stringify({
@@ -246,7 +254,7 @@ describe("Optional Plugin Lifecycle & Isolation", () => {
 	});
 
 	it("missing plugin on disk (ENOENT) is skipped cleanly without corrupting other plugins", async () => {
-		// Plugin exists in lockfile but directory does not exist on disk
+		// Plugin is declared in root manifest and lockfile, but its directory does not exist on disk
 		writePluginsLockfile({
 			"@test/ghost-plugin": { version: "1.0.0", enabled: true, enabledFeatures: null },
 			"@test/real-plugin": { version: "1.0.0", enabled: true, enabledFeatures: null },
