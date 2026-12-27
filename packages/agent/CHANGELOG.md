@@ -4,6 +4,7 @@
 
 ### Changed
 
+- Import `isRecord` in `compaction/token-estimate.ts` from `@veyyon/utils/type-guards` instead of the `@veyyon/utils` root barrel so token estimation stays decoupled from the utils barrel; no user-facing behavior change ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Import `appendDuplicateSuffix` and `MAX_TOOL_CALL_ID_LENGTH` from `@veyyon/ai/utils` instead of `@veyyon/ai/providers/transform-messages` so the agent loop does not statically pull a provider transform module onto startup; no user-facing behavior change ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Import Telegram delivery tracing utilities directly from `@veyyon/utils/telegram-delivery-trace` instead of the `@veyyon/utils` root barrel ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 

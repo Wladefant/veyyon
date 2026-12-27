@@ -15,8 +15,8 @@
  */
 
 import type { AssistantMessage, ImageContent, TextContent, VideoContent } from "@veyyon/ai";
-import { isRecord } from "@veyyon/utils";
 import { stringifyJson } from "@veyyon/utils/json";
+import { isRecord } from "@veyyon/utils/type-guards";
 import { countTokens } from "../tokenizer";
 import type { AgentMessage } from "../types";
 import { LEGACY_FRAME_TOKEN_ESTIMATE } from "./legacy-snapcompact-archive";
