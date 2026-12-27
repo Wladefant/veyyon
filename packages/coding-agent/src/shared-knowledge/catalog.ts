@@ -1,17 +1,17 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { loadYaml } from "@veyyon/utils/yaml-sync";
 import {
-	scanContentForSecrets,
 	isForbiddenDatabaseFile,
-	isForbiddenSecretFile,
 	isForbiddenRuntimeFile,
+	isForbiddenSecretFile,
 	normalizeRelativePath,
+	scanContentForSecrets,
 	validateSecurityAllowlist,
 } from "./allowlist";
 import { extractHindsightReference, validateHindsightReference } from "./hindsight-reference";
 import { assertSafePath } from "./safe-fs";
-import { YAML } from "bun";
 import {
 	type CatalogItem,
 	type ExportOptions,
@@ -122,7 +122,13 @@ async function scanDirectory(
 }
 
 /** Never read bytes from a source that the plan did not select. */
-async function readSelectedSource(root: string, fullPath: string, catalogPath: string, reviewedPaths: Set<string> | undefined, skippedPaths: Set<string>): Promise<string | undefined> {
+async function readSelectedSource(
+	root: string,
+	fullPath: string,
+	catalogPath: string,
+	reviewedPaths: Set<string> | undefined,
+	skippedPaths: Set<string>,
+): Promise<string | undefined> {
 	if (reviewedPaths && !reviewedPaths.has(catalogPath)) {
 		try {
 			await fs.lstat(fullPath);
@@ -139,7 +145,10 @@ async function readSelectedSource(root: string, fullPath: string, catalogPath: s
 /**
  * Collects all text knowledge catalog items from local directories according to options.
  */
-export async function collectLocalKnowledge(options: ExportOptions, reviewedItems?: CatalogItem[]): Promise<{
+export async function collectLocalKnowledge(
+	options: ExportOptions,
+	reviewedItems?: CatalogItem[],
+): Promise<{
 	items: CatalogItem[];
 	files: Map<string, string>; // relativePath -> content
 	hindsightReference?: HindsightReferenceConfig;
@@ -197,14 +206,17 @@ export async function collectLocalKnowledge(options: ExportOptions, reviewedItem
 
 	// 3. Learned lessons
 	if (enabledCategories.has("lessons") && agentDir) {
-		const candidatePaths = [
-			path.join(agentDir, "memories", "learned.md"),
-			path.join(agentDir, "learned.md"),
-		];
+		const candidatePaths = [path.join(agentDir, "memories", "learned.md"), path.join(agentDir, "learned.md")];
 
 		for (const candidate of candidatePaths) {
 			try {
-				const content = await readSelectedSource(agentDir, candidate, "lessons/learned.md", reviewedPaths, skippedPaths);
+				const content = await readSelectedSource(
+					agentDir,
+					candidate,
+					"lessons/learned.md",
+					reviewedPaths,
+					skippedPaths,
+				);
 				if (content === undefined) continue;
 				const allowCheck = await validateSecurityAllowlist("lessons/learned.md", { fullPath: candidate, content });
 				if (!allowCheck.valid) throw new Error("Unsafe learned knowledge source");
@@ -281,18 +293,18 @@ export async function collectLocalKnowledge(options: ExportOptions, reviewedItem
 				const catalogPath = "rules/global-AGENTS.md";
 				const content = await readSelectedSource(globalDir, globalAgents, catalogPath, reviewedPaths, skippedPaths);
 				if (content !== undefined) {
-				const allowCheck = await validateSecurityAllowlist(catalogPath, { fullPath: globalAgents, content });
-				if (!allowCheck.valid) throw new Error("Unsafe global knowledge source");
-				if (allowCheck.valid) {
-					items.push({
-						category: "rules",
-						relativePath: catalogPath,
-						name: "global-AGENTS",
-						sha256: computeSha256(content),
-						size: Buffer.byteLength(content, "utf-8"),
-					});
-					files.set(catalogPath, content);
-				}
+					const allowCheck = await validateSecurityAllowlist(catalogPath, { fullPath: globalAgents, content });
+					if (!allowCheck.valid) throw new Error("Unsafe global knowledge source");
+					if (allowCheck.valid) {
+						items.push({
+							category: "rules",
+							relativePath: catalogPath,
+							name: "global-AGENTS",
+							sha256: computeSha256(content),
+							size: Buffer.byteLength(content, "utf-8"),
+						});
+						files.set(catalogPath, content);
+					}
 				}
 			} catch (error) {
 				const err = error as NodeJS.ErrnoException;
@@ -333,9 +345,13 @@ export async function collectLocalKnowledge(options: ExportOptions, reviewedItem
 			try {
 				await assertSafePath(agentDir, configPath);
 				const raw = await fs.readFile(configPath, "utf-8");
-				const parsedConfig: unknown = YAML.parse(raw);
-				if (!parsedConfig || typeof parsedConfig !== "object" || Array.isArray(parsedConfig)) throw new Error("Invalid settings object");
-				const extracted = extractHindsightReference(parsedConfig as Record<string, unknown>);
+				const yaml = loadYaml();
+				const doc = yaml.parseDocument(raw, { uniqueKeys: true });
+				if (doc.errors.length || doc.warnings.length || (doc.contents !== null && !yaml.isMap(doc.contents))) {
+					throw new Error("Invalid settings object");
+				}
+				const parsedConfig = (doc.toJS({ maxAliasCount: 0 }) ?? {}) as Record<string, unknown>;
+				const extracted = extractHindsightReference(parsedConfig);
 				if (extracted) {
 					hindsightReference = extracted;
 				}
@@ -357,10 +373,16 @@ export async function collectLocalKnowledge(options: ExportOptions, reviewedItem
 			});
 			files.set(catalogPath, jsonText);
 		}
-	}
-	else if (enabledCategories.has("config") && reviewedPaths) {
+	} else if (enabledCategories.has("config") && reviewedPaths) {
 		if (options.hindsightConfig) skippedPaths.add("config/hindsight-reference.json");
-		else if (agentDir) await readSelectedSource(agentDir, path.join(agentDir, "config.yml"), "config/hindsight-reference.json", reviewedPaths, skippedPaths);
+		else if (agentDir)
+			await readSelectedSource(
+				agentDir,
+				path.join(agentDir, "config.yml"),
+				"config/hindsight-reference.json",
+				reviewedPaths,
+				skippedPaths,
+			);
 	}
 
 	return { items, files, hindsightReference, skippedPaths: [...skippedPaths] };
@@ -370,32 +392,72 @@ export async function collectLocalKnowledge(options: ExportOptions, reviewedItem
 export async function validateCatalogItem(value: unknown): Promise<CatalogItem> {
 	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid catalog item");
 	const item = value as CatalogItem;
-	if (Object.keys(item).some(key => !["category", "relativePath", "name", "tier", "sha256", "size"].includes(key)) ||
+	if (
+		Object.keys(item).some(key => !["category", "relativePath", "name", "tier", "sha256", "size"].includes(key)) ||
 		!KNOWLEDGE_CATEGORIES.includes(item.category) ||
-		typeof item.relativePath !== "string" || !item.relativePath.startsWith(`${item.category}/`) ||
-		typeof item.name !== "string" || !/^[a-zA-Z0-9_.-]+$/.test(item.name) ||
-		typeof item.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(item.sha256) ||
-		!Number.isSafeInteger(item.size) || item.size < 0 ||
-		(item.category === "skills" ? item.tier !== "authored" : item.category === "managed-skills" ? item.tier !== "managed" : item.tier !== undefined) ||
-		!(await validateSecurityAllowlist(item.relativePath)).valid) throw new Error("Invalid catalog item fields");
-	const expectedName = item.category === "lessons" ? "learned-lessons" : deriveItemName(item.relativePath, item.category);
-	if (item.name !== expectedName || !scanContentForSecrets(JSON.stringify({ name: item.name, relativePath: item.relativePath })).valid) throw new Error("Invalid catalog item identity");
+		typeof item.relativePath !== "string" ||
+		!item.relativePath.startsWith(`${item.category}/`) ||
+		typeof item.name !== "string" ||
+		!/^[a-zA-Z0-9_.-]+$/.test(item.name) ||
+		typeof item.sha256 !== "string" ||
+		!/^[a-f0-9]{64}$/.test(item.sha256) ||
+		!Number.isSafeInteger(item.size) ||
+		item.size < 0 ||
+		(item.category === "skills"
+			? item.tier !== "authored"
+			: item.category === "managed-skills"
+				? item.tier !== "managed"
+				: item.tier !== undefined) ||
+		!(await validateSecurityAllowlist(item.relativePath)).valid
+	)
+		throw new Error("Invalid catalog item fields");
+	const expectedName =
+		item.category === "lessons" ? "learned-lessons" : deriveItemName(item.relativePath, item.category);
+	if (
+		item.name !== expectedName ||
+		!scanContentForSecrets(JSON.stringify({ name: item.name, relativePath: item.relativePath })).valid
+	)
+		throw new Error("Invalid catalog item identity");
 	return item;
 }
-
 
 async function validateCatalogManifest(value: unknown): Promise<KnowledgeManifest> {
 	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid catalog manifest");
 	const data = value as Record<string, unknown>;
-	if (Object.keys(data).some(key => !["schemaVersion", "createdAt", "generator", "generatorVersion", "baselineId", "categories", "items", "hindsightReference"].includes(key)) ||
-		data.schemaVersion !== KNOWLEDGE_SCHEMA_VERSION || typeof data.createdAt !== "string" || !Number.isFinite(Date.parse(data.createdAt)) ||
-		data.generator !== GENERATOR_ID || typeof data.generatorVersion !== "string" ||
-		!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(data.generatorVersion) ||
-		(data.baselineId !== undefined && (typeof data.baselineId !== "string" || !/^[a-zA-Z0-9_.-]+$/.test(data.baselineId))) ||
-		!scanContentForSecrets(JSON.stringify({ generatorVersion: data.generatorVersion, baselineId: data.baselineId })).valid ||
-		!Array.isArray(data.categories) || data.categories.some(category => !KNOWLEDGE_CATEGORIES.includes(category)) ||
-		new Set(data.categories).size !== data.categories.length || !Array.isArray(data.items)) throw new Error("Invalid catalog manifest fields");
-	if (new Date(data.createdAt as string).toISOString() !== data.createdAt) throw new Error("Invalid catalog timestamp");
+	if (
+		Object.keys(data).some(
+			key =>
+				![
+					"schemaVersion",
+					"createdAt",
+					"generator",
+					"generatorVersion",
+					"baselineId",
+					"categories",
+					"items",
+					"hindsightReference",
+				].includes(key),
+		) ||
+		data.schemaVersion !== KNOWLEDGE_SCHEMA_VERSION ||
+		typeof data.createdAt !== "string" ||
+		!Number.isFinite(Date.parse(data.createdAt)) ||
+		data.generator !== GENERATOR_ID ||
+		typeof data.generatorVersion !== "string" ||
+		!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(
+			data.generatorVersion,
+		) ||
+		(data.baselineId !== undefined &&
+			(typeof data.baselineId !== "string" || !/^[a-zA-Z0-9_.-]+$/.test(data.baselineId))) ||
+		!scanContentForSecrets(JSON.stringify({ generatorVersion: data.generatorVersion, baselineId: data.baselineId }))
+			.valid ||
+		!Array.isArray(data.categories) ||
+		data.categories.some(category => !KNOWLEDGE_CATEGORIES.includes(category)) ||
+		new Set(data.categories).size !== data.categories.length ||
+		!Array.isArray(data.items)
+	)
+		throw new Error("Invalid catalog manifest fields");
+	if (new Date(data.createdAt as string).toISOString() !== data.createdAt)
+		throw new Error("Invalid catalog timestamp");
 	if (data.hindsightReference !== undefined) validateHindsightReference(data.hindsightReference);
 	const manifest = data as unknown as KnowledgeManifest;
 	const destinations = new Set<string>();
@@ -406,7 +468,8 @@ async function validateCatalogManifest(value: unknown): Promise<KnowledgeManifes
 		if (destinations.has(destination)) throw new Error("Duplicate catalog destination");
 		destinations.add(destination);
 	}
-	if ((manifest.hindsightReference !== undefined) !== destinations.has("config/hindsight-reference.json")) throw new Error("Unbound Hindsight reference");
+	if ((manifest.hindsightReference !== undefined) !== destinations.has("config/hindsight-reference.json"))
+		throw new Error("Unbound Hindsight reference");
 	return manifest;
 }
 
@@ -419,7 +482,10 @@ export async function readReviewedPlanItems(planPath: string): Promise<CatalogIt
 }
 
 /** Approve exact reviewed bytes only; a plan never approves future discoveries. */
-export async function validateReviewedPlan(planPath: string, candidates: CatalogItem[]): Promise<{ items: CatalogItem[]; skippedPaths: string[] }> {
+export async function validateReviewedPlan(
+	planPath: string,
+	candidates: CatalogItem[],
+): Promise<{ items: CatalogItem[]; skippedPaths: string[] }> {
 	if (typeof planPath !== "string" || !planPath) throw new Error("A reviewed export plan is required");
 	await assertSafePath(path.dirname(path.resolve(planPath)), planPath);
 	const plan = await validateCatalogManifest(JSON.parse(await fs.readFile(planPath, "utf-8")));
@@ -428,8 +494,15 @@ export async function validateReviewedPlan(planPath: string, candidates: Catalog
 	const items: CatalogItem[] = [];
 	for (const reviewed of plan.items) {
 		const candidate = current.get(reviewed.relativePath);
-		if (!candidate || candidate.sha256 !== reviewed.sha256 || candidate.category !== reviewed.category ||
-			candidate.size !== reviewed.size || candidate.tier !== reviewed.tier || candidate.name !== reviewed.name) throw new Error("Reviewed source is missing or changed");
+		if (
+			!candidate ||
+			candidate.sha256 !== reviewed.sha256 ||
+			candidate.category !== reviewed.category ||
+			candidate.size !== reviewed.size ||
+			candidate.tier !== reviewed.tier ||
+			candidate.name !== reviewed.name
+		)
+			throw new Error("Reviewed source is missing or changed");
 		await validateCatalogItem(candidate);
 		items.push(candidate);
 		current.delete(reviewed.relativePath);
@@ -437,7 +510,8 @@ export async function validateReviewedPlan(planPath: string, candidates: Catalog
 	if (plan.hindsightReference) {
 		const referenceBytes = `${JSON.stringify(plan.hindsightReference, null, 2)}\n`;
 		const referenceItem = items.find(item => item.relativePath === "config/hindsight-reference.json");
-		if (!referenceItem || referenceItem.sha256 !== computeSha256(referenceBytes)) throw new Error("Reviewed reference differs from selected content");
+		if (!referenceItem || referenceItem.sha256 !== computeSha256(referenceBytes))
+			throw new Error("Reviewed reference differs from selected content");
 	}
 	return { items, skippedPaths: [...current.keys()] };
 }
@@ -471,7 +545,6 @@ export async function readCatalog(catalogDir: string): Promise<{
 	const files = new Map<string, string>();
 
 	for (const item of manifest.items) {
-
 		const fullPath = path.join(catalogDir, item.relativePath);
 		await assertSafePath(catalogDir, fullPath);
 
@@ -500,13 +573,17 @@ export async function readCatalog(catalogDir: string): Promise<{
 	}
 
 	const referenceText = files.get("config/hindsight-reference.json");
-	if ((manifest.hindsightReference !== undefined) !== (referenceText !== undefined)) throw new Error("Unbound Hindsight reference");
+	if ((manifest.hindsightReference !== undefined) !== (referenceText !== undefined))
+		throw new Error("Unbound Hindsight reference");
 	if (referenceText !== undefined) {
 		const reference: unknown = JSON.parse(referenceText);
 		validateHindsightReference(reference);
 		const keys = Object.keys(reference).sort() as (keyof HindsightReferenceConfig)[];
-		if (keys.length !== Object.keys(manifest.hindsightReference!).length ||
-			keys.some(key => JSON.stringify(reference[key]) !== JSON.stringify(manifest.hindsightReference![key]))) throw new Error("Hindsight reference differs from verified content");
+		if (
+			keys.length !== Object.keys(manifest.hindsightReference!).length ||
+			keys.some(key => JSON.stringify(reference[key]) !== JSON.stringify(manifest.hindsightReference![key]))
+		)
+			throw new Error("Hindsight reference differs from verified content");
 	}
 
 	return { manifest, files };
