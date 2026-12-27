@@ -1,7 +1,12 @@
 import { describe, expect, it } from "bun:test";
-import { resolveDialect } from "@veyyon/coding-agent/sdk";
+import { resolveDialect } from "@veyyon/coding-agent/config/dialect-format";
+import { resolveDialect as sdkResolveDialect } from "@veyyon/coding-agent/sdk";
 
 describe("resolveDialect", () => {
+	it("re-exports config/dialect-format from the sdk barrel", () => {
+		expect(sdkResolveDialect).toBe(resolveDialect);
+	});
+
 	it("uses preferred owned dialects in auto mode for models without native tools", () => {
 		expect(resolveDialect("auto", { id: "MiniMax-M3", supportsTools: false })).toBe("minimax");
 		expect(resolveDialect("auto", { id: "qwen3-coder-plus", supportsTools: false })).toBe("qwen3");
