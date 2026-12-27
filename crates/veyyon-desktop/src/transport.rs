@@ -1,5 +1,8 @@
+mod connect;
+
 use std::{collections::HashSet, time::SystemTime};
 
+use connect::connect_endpoint;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use veyyon_desktop_model::{
@@ -245,19 +248,16 @@ pub fn spawn_transport(
 				}))
 				.await;
 
-			let connect_result = match &endpoint {
-				Endpoint::Tcp { host, port } => {
-					tokio::net::TcpStream::connect(format!("{host}:{port}"))
-						.await
-						.map(tokio_util::either::Either::Left)
-				},
-				Endpoint::Unix { path } => tokio::net::UnixStream::connect(path)
-					.await
-					.map(tokio_util::either::Either::Right),
-			};
-
-			let stream = match connect_result {
+			let stream = match connect_endpoint(&endpoint).await {
 				Ok(s) => s,
+				Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+					let _ = ingress_tx
+						.send(HostEvent::ConnectionChanged(ConnectionState::Fatal {
+							message: err.to_string(),
+						}))
+						.await;
+					break;
+				},
 				Err(err) => {
 					let Ok(delay) = reconnect_policy.next_delay() else {
 						let _ = ingress_tx

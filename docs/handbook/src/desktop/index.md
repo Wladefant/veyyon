@@ -2,9 +2,9 @@
 
 Veyyon has two front ends. The terminal host draws inside a terminal emulator
 through differential ANSI writes. The native desktop is a GPUI application in
-`crates/veyyon-desktop`; it renders on the GPU through wgpu and Vulkan, and
-attaches to a GUI host (`veyyon gui`) over a Unix domain socket or a TCP
-loopback socket.
+`crates/veyyon-desktop`; it renders on the GPU through wgpu (Vulkan on Linux,
+DirectX 12 or Vulkan on Windows, Metal on macOS), and attaches to a GUI host
+(`veyyon gui`) over a Unix domain socket or a TCP loopback socket.
 
 The desktop runs no agent of its own. Sessions, models, tools, approvals and
 settings are the host's, reached over that socket, so the sessions it lists are
@@ -23,7 +23,8 @@ VEYYON_BIN="$PWD/packages/coding-agent/src/cli.ts" cargo run -p veyyon-desktop
 ```
 
 `VEYYON_BIN` selects the executable used to start `veyyon gui`. Without this
-environment variable, the desktop searches `PATH` for `veyyon`.
+environment variable, the desktop searches `PATH` for `veyyon` (`veyyon.exe` on
+Windows).
 
 The initial and minimum window dimensions are 800 × 560 pixels, configured in
 `crates/veyyon-desktop-tokens/tokens/surface/shell.toml`. Startup validates the
@@ -47,15 +48,17 @@ cargo run -p veyyon-desktop -- --endpoint tcp:127.0.0.1:17654
 ```
 
 Endpoint resolution checks `--endpoint`, then `VEYYON_GUI_ENDPOINT`, then
-`<agent-dir>/gui-host.sock`. Use `unix:<path>` for a Unix domain socket or
-`tcp:<host>:<port>` for TCP. An empty TCP host selects `127.0.0.1`. An endpoint
-without a recognized scheme selects the default socket; it is not a relative
-socket path.
+`<agent-dir>/gui-host.endpoint`, then `<agent-dir>/gui-host.sock` on Unix. Use
+`unix:<path>` for a Unix domain socket or `tcp:<host>:<port>` for TCP. An empty
+TCP host selects `127.0.0.1`. On Windows, `veyyon gui` defaults to
+`tcp:127.0.0.1:0` and publishes the bound loopback address to
+`<agent-dir>/gui-host.endpoint`.
 
-The default agent directory is `~/.veyyon/profiles/<profile>/agent`, where
-`VEYYON_PROFILE` selects the profile and `default` is used otherwise. Without an
-explicit endpoint, the desktop attaches to the default socket if it accepts
-connections. If the socket is absent, the desktop starts `veyyon gui` in the
+The default agent directory is `~/.veyyon/profiles/<profile>/agent` (resolved
+from `USERPROFILE` on Windows), where `VEYYON_PROFILE` selects the profile and
+`default` is used otherwise. Without an explicit endpoint, the desktop attaches
+to a live published endpoint in `<agent-dir>/gui-host.endpoint` or, on Unix, the
+default socket. If nothing answers, the desktop starts `veyyon gui` in the
 current working directory and waits up to five seconds for its listening banner.
 An explicit endpoint disables automatic host startup.
 

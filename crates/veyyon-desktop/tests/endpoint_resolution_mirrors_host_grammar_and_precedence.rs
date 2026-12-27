@@ -1,6 +1,22 @@
-use std::path::{Path, PathBuf};
+use std::{
+	path::{Path, PathBuf},
+	sync::Mutex,
+};
 
-use veyyon_desktop::{Endpoint, EndpointError, VEYYON_GUI_ENDPOINT_ENV};
+use veyyon_desktop::{
+	DEFAULT_ENDPOINT_FILENAME, Endpoint, EndpointError, VEYYON_GUI_ENDPOINT_ENV,
+	gui_host_endpoint_path, read_published_endpoint,
+};
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn platform_abs_dir(suffix: &str) -> PathBuf {
+	if cfg!(windows) {
+		PathBuf::from(format!(r"C:\tmp\{suffix}"))
+	} else {
+		PathBuf::from(format!("/tmp/{suffix}"))
+	}
+}
 
 #[test]
 fn unix_endpoint_parses_absolute_and_relative_paths() {
@@ -60,45 +76,79 @@ fn tcp_endpoint_invalid_ports_are_rejected_as_named_error() {
 
 #[test]
 fn bare_string_defaults_to_unix_socket_in_agent_dir() {
-	let agent_dir = Path::new("/tmp/agent-test-dir");
+	let agent_dir = platform_abs_dir("agent-test-dir");
 	let endpoint =
-		Endpoint::parse("no-scheme-value", Some(agent_dir)).expect("bare string fallback");
-	assert_eq!(endpoint, Endpoint::Unix {
-		path: PathBuf::from("/tmp/agent-test-dir/gui-host.sock"),
-	});
+		Endpoint::parse("no-scheme-value", Some(&agent_dir)).expect("bare string fallback");
+	assert_eq!(endpoint, Endpoint::Unix { path: agent_dir.join("gui-host.sock") });
 }
 
 #[test]
-fn resolution_precedence_respects_explicit_over_env_over_default() {
-	let agent_dir = Path::new("/tmp/profiles/work");
+fn resolution_precedence_respects_explicit_over_env_over_published_over_default() {
+	let _guard = ENV_LOCK
+		.lock()
+		.unwrap_or_else(|poisoned| poisoned.into_inner());
+	let agent_dir = platform_abs_dir("profiles/work");
 
 	// 1. Explicit override
-	let explicit_ep =
-		Endpoint::resolve(Some("tcp:10.0.0.1:5555"), agent_dir).expect("explicit endpoint overrides");
+	let explicit_ep = Endpoint::resolve(Some("tcp:10.0.0.1:5555"), &agent_dir)
+		.expect("explicit endpoint overrides");
 	assert_eq!(explicit_ep, Endpoint::Tcp { host: "10.0.0.1".to_string(), port: 5555 });
 
-	// 2. Default fallback when no explicit or env
+	// 2. Default fallback when no explicit, env, or published endpoint file
 	let previous_env = std::env::var(VEYYON_GUI_ENDPOINT_ENV).ok();
-	// SAFETY: single-threaded test modifying isolated environment variable
+	// SAFETY: protected by ENV_LOCK across tests in this binary.
 	unsafe { std::env::remove_var(VEYYON_GUI_ENDPOINT_ENV) };
 
-	let default_ep = Endpoint::resolve(None, agent_dir).expect("default unix fallback");
-	assert_eq!(default_ep, Endpoint::Unix {
-		path: PathBuf::from("/tmp/profiles/work/gui-host.sock"),
-	});
+	let default_ep = Endpoint::resolve(None, &agent_dir).expect("default unix fallback");
+	assert_eq!(default_ep, Endpoint::Unix { path: agent_dir.join("gui-host.sock") });
 
-	// 3. Env var precedence
-	// SAFETY: single-threaded test modifying isolated environment variable
+	// 3. Published gui-host.endpoint beats default fallback
+	let scratch = veyyon_test_scratch::scratch_dir("endpoint-file-precedence");
+	let endpoint_file = gui_host_endpoint_path(scratch.path());
+	assert_eq!(endpoint_file, scratch.join(DEFAULT_ENDPOINT_FILENAME));
+	std::fs::write(&endpoint_file, "tcp:127.0.0.1:43210\r\n").expect("write published endpoint");
+	assert_eq!(
+		read_published_endpoint(scratch.path()),
+		Some(Endpoint::Tcp { host: "127.0.0.1".to_string(), port: 43210 })
+	);
+	let published_ep = Endpoint::resolve(None, scratch.path()).expect("published endpoint resolves");
+	assert_eq!(published_ep, Endpoint::Tcp { host: "127.0.0.1".to_string(), port: 43210 });
+
+	// 4. Env var beats published file
+	// SAFETY: protected by ENV_LOCK across tests in this binary.
 	unsafe { std::env::set_var(VEYYON_GUI_ENDPOINT_ENV, "tcp:127.0.0.1:7654") };
-	let env_ep = Endpoint::resolve(None, agent_dir).expect("env var resolution");
+	let env_ep = Endpoint::resolve(None, scratch.path()).expect("env var resolution");
 	assert_eq!(env_ep, Endpoint::Tcp { host: "127.0.0.1".to_string(), port: 7654 });
+
+	// 5. Explicit beats env var and published file
+	let explicit_over_all = Endpoint::resolve(Some("tcp:10.0.0.2:6666"), scratch.path())
+		.expect("explicit overrides env and file");
+	assert_eq!(explicit_over_all, Endpoint::Tcp { host: "10.0.0.2".to_string(), port: 6666 });
 
 	// Cleanup env
 	if let Some(val) = previous_env {
-		// SAFETY: restoring original test environment variable
+		// SAFETY: protected by ENV_LOCK across tests in this binary.
 		unsafe { std::env::set_var(VEYYON_GUI_ENDPOINT_ENV, val) };
 	} else {
-		// SAFETY: restoring original test environment variable
+		// SAFETY: protected by ENV_LOCK across tests in this binary.
 		unsafe { std::env::remove_var(VEYYON_GUI_ENDPOINT_ENV) };
 	}
+}
+
+#[test]
+fn published_endpoint_ignores_missing_empty_and_malformed_files() {
+	let scratch = veyyon_test_scratch::scratch_dir("endpoint-file-invalid");
+	assert_eq!(read_published_endpoint(scratch.path()), None);
+
+	let file = gui_host_endpoint_path(scratch.path());
+	for bad in ["", "   \n", "not-an-endpoint\n", "tcp:127.0.0.1:0\n", "unix:\n"] {
+		std::fs::write(&file, bad).expect("write malformed endpoint file");
+		assert_eq!(read_published_endpoint(scratch.path()), None, "input {bad:?} must be ignored");
+	}
+
+	std::fs::write(&file, "unix:/tmp/veyyon-published.sock\n").expect("write unix endpoint");
+	assert_eq!(
+		read_published_endpoint(scratch.path()),
+		Some(Endpoint::Unix { path: Path::new("/tmp/veyyon-published.sock").to_path_buf() })
+	);
 }

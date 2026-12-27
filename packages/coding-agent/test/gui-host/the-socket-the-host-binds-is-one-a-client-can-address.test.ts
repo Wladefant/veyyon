@@ -117,7 +117,7 @@ test("the limit is the platform's, not this platform's", () => {
 test("a profile socket that fits is the one the host binds", async () => {
 	const root = await scratch("fits");
 	expect(guiHostSocketPath(root)).toBe(path.join(root, "gui-host.sock"));
-	expect(parseEndpoint("", root)).toEqual({
+	expect(parseEndpoint("", root, "linux")).toEqual({
 		type: "unix",
 		path: path.join(root, "gui-host.sock"),
 		formatted: `unix:${path.join(root, "gui-host.sock")}`,

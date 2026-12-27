@@ -63,15 +63,23 @@ interface ParsedEndpoint {
 
 /**
  * Parse an endpoint string in `unix:<path>` or `tcp:<host>:<port>` format.
+ *
+ * When no scheme is provided, defaults to `tcp:127.0.0.1:0` on Windows
+ * (`win32`) where libuv AF_UNIX listeners do not accept filesystem socket
+ * paths, and to the profile Unix domain socket on Unix platforms.
  */
-export function parseEndpoint(written: string, defaultAgentDir?: string): ParsedEndpoint {
+export function parseEndpoint(
+	written: string,
+	defaultAgentDir?: string,
+	platform: string = process.platform,
+): ParsedEndpoint {
 	if (written.startsWith("unix:")) {
 		const socketPath = written.slice(5);
 		if (socketPath.trim().length === 0) {
 			throw new Error("Unix endpoint path must not be empty");
 		}
 		const resolved = path.resolve(socketPath);
-		assertUnixPathFits(resolved);
+		assertUnixPathFits(resolved, platform);
 		return {
 			type: "unix",
 			path: resolved,
@@ -99,9 +107,18 @@ export function parseEndpoint(written: string, defaultAgentDir?: string): Parsed
 		};
 	}
 
+	if (platform === "win32") {
+		return {
+			type: "tcp",
+			host: "127.0.0.1",
+			port: 0,
+			formatted: "tcp:127.0.0.1:0",
+		};
+	}
+
 	// Default fallback to unix socket if no scheme was provided
 	const resolvedAgentDir = defaultAgentDir ?? getAgentDir();
-	const defaultSocketPath = guiHostSocketPath(resolvedAgentDir);
+	const defaultSocketPath = guiHostSocketPath(resolvedAgentDir, { platform });
 	return {
 		type: "unix",
 		path: defaultSocketPath,
