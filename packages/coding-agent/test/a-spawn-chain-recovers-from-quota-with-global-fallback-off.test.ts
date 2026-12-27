@@ -60,7 +60,10 @@ function fixture(explicit = true, global = false) {
 			getAvailable: () => models,
 			getApiKey: async () => "fake-key",
 			refreshSelectedModelMetadata: async (model: (typeof models)[number]) => model,
-			authStorage: { markUsageLimitReached: async () => ({ switched: false }) },
+			authStorage: {
+				hasRunOAuthPin: () => false,
+				markUsageLimitReached: async () => ({ switched: false }),
+			},
 			normalizeSuppressedSelector: cooldownKey,
 			isSelectorSuppressed: (selector: string) => (cooldowns.get(cooldownKey(selector)) ?? 0) > Date.now(),
 			suppressSelector: (selector: string, until: number) => cooldowns.set(cooldownKey(selector), until),
