@@ -7,12 +7,18 @@ import { registerOAuthProvider, unregisterOAuthProviders } from "@veyyon/ai/oaut
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@veyyon/ai/oauth/types";
 import type { Api, Context, Model, ModelSpec, SimpleStreamOptions, ThinkingConfig } from "@veyyon/ai/types";
 import type { AssistantMessageEventStream } from "@veyyon/ai/utils/event-stream";
-import { buildModel } from "@veyyon/catalog/build";
+import { buildModel, resolveSpecModelKind } from "@veyyon/catalog/build";
 import { resolveSessionContextWindow } from "@veyyon/catalog/context-window";
 import { isVertexExpressOpenAIUrl } from "@veyyon/catalog/hosts";
 import { modelCacheStamp, readModelCache } from "@veyyon/catalog/model-cache";
 import { createModelManager, type ModelManagerOptions, type ModelRefreshStrategy } from "@veyyon/catalog/model-manager";
-import { bundledCatalogDigest, getBundledModels, getBundledProviders } from "@veyyon/catalog/models";
+import {
+	bundledCatalogDigest,
+	getBundledChatProviders,
+	getBundledModels,
+	getBundledProviders,
+	readBundledModelKeys,
+} from "@veyyon/catalog/models";
 import {
 	googleAntigravityModelManagerOptions,
 	googleGeminiCliModelManagerOptions,
@@ -1057,14 +1063,32 @@ export class ModelRegistry {
 
 	#getKnownProviders(): Set<string> {
 		// Variant collapsing groups by the provider's first appearance in the merged layers.
+		// ModelRegistry serves chat models only (#getProviderModels filters modelKind === "chat"),
+		// so each layer contributes a provider only when it can supply at least one chat model.
 		const providers = new Set<string>();
-		for (const provider of getBundledProviders()) {
+		for (const provider of getBundledChatProviders()) {
 			if (!this.#cachedAuthoritativeProviders.has(provider)) providers.add(provider);
 		}
-		for (const provider of this.#cachedStandardByProvider.keys()) providers.add(provider);
-		for (const provider of this.#cachedDiscoveriesByProvider.keys()) providers.add(provider);
-		for (const model of this.#customModelOverlays) providers.add(model.provider);
-		for (const model of this.#runtimeModelOverlays) providers.add(model.provider);
+		for (const [provider, models] of this.#cachedStandardByProvider) {
+			if (models.some(model => modelKind(model) === "chat")) providers.add(provider);
+		}
+		for (const [provider, models] of this.#cachedDiscoveriesByProvider) {
+			if (models.some(model => modelKind(model) === "chat")) providers.add(provider);
+		}
+		for (const overlays of [this.#customModelOverlays, this.#runtimeModelOverlays]) {
+			for (const { provider, id } of overlays) {
+				if (providers.has(provider) || resolveSpecModelKind({ provider }) !== "chat") continue;
+				// Every existing model of a provider still absent here is non-chat. A same-id
+				// overlay keeps that kind in mergeCustomModels. Only a new id takes the default.
+				if (this.#cachedStandardByProvider.get(provider)?.some(model => model.id === id)) continue;
+				if (this.#cachedDiscoveriesByProvider.get(provider)?.some(model => model.id === id)) continue;
+				if (!this.#cachedAuthoritativeProviders.has(provider) && getBundledProviders().includes(provider)) {
+					const keys = readBundledModelKeys();
+					if (keys.ids.some((key, index) => key === id && keys.candidateAt(index).provider === provider)) continue;
+				}
+				providers.add(provider);
+			}
+		}
 		return providers;
 	}
 
@@ -1349,7 +1373,9 @@ export class ModelRegistry {
 			const withConfigModels = mergeCustomModels(resolved, this.#customModelOverlays);
 			const combined = mergeCustomModels(withConfigModels, this.#runtimeModelOverlays);
 			const withOverrides = applyModelOverrides(collapseBuiltModelVariants(combined), this.#modelOverrides);
-			this.#models = this.#applyProviderReportedWindows(this.#applyRuntimeProviderOverrides(withOverrides));
+			this.#models = this.#applyProviderReportedWindows(this.#applyRuntimeProviderOverrides(withOverrides)).filter(
+				model => modelKind(model) === "chat",
+			);
 			this.#reindexProviderModelsFromGlobal();
 			return builtInDiscovery.hardFailure;
 		}
@@ -2006,7 +2032,7 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * Every provider holding at least one model, in {@link getAll} order. Reads provider names
+	 * Every provider holding at least one model, in {@link getAll} order. Reads provider metadata
 	 * only, so it does not build a catalog that is not built yet.
 	 */
 	getProviders(): string[] {
@@ -2393,7 +2419,9 @@ export class ModelRegistry {
 			this.#runtimeModelOverlays = this.#runtimeModelOverlays.filter(m => m.provider !== providerName);
 			for (let oi = 0; oi < newOverlays.length; oi++) this.#runtimeModelOverlays.push(newOverlays[oi]!);
 
-			const finalizedModels = newOverlays.map(overlay => finalizeCustomModel(overlay, { useDefaults: true }));
+			const finalizedModels = newOverlays
+				.map(overlay => finalizeCustomModel(overlay, { useDefaults: true }))
+				.filter(model => modelKind(model) === "chat");
 			const runtimeTransportOverride = this.#runtimeProviderOverrides.get(providerName);
 			const withRuntimeTransportOverride = runtimeTransportOverride
 				? finalizedModels.map(model => applyProviderTransportOverride(model, runtimeTransportOverride))

@@ -27,6 +27,9 @@ const OPEN_BRACE = 0x7b;
 const CLOSE_BRACE = 0x7d;
 const PROVIDER_CLOSE_LINE = "\n\t}";
 const MODEL_CLOSE_LINE = "\n\t\t}";
+const KIND_FIELD = '\n\t\t\t"kind": ';
+const PROVIDER_FIELD = '\n\t\t\t"provider": ';
+const INVALID_FIELD = Symbol("invalid-field");
 /** A key JSON.parse moves ahead of every other key of its object: a canonical array index. */
 const ARRAY_INDEX_KEY = /^(?:0|[1-9][0-9]*)$/;
 
@@ -145,6 +148,132 @@ export function indexCatalogModelSpans(
 		}
 	}
 	return { ids, starts, ends };
+}
+
+/**
+ * The providers in `spans` that hold at least one model whose `(provider, kind)` satisfies
+ * `matches`, in `spans` order, or `null` when a provider is not in the generator's layout or carries
+ * a key or field shape a byte scan cannot reproduce.
+ *
+ * `provider` passed to `matches` is the model object's own `"provider"` string when present, and
+ * `""` otherwise; `kind` is the model object's `"kind"` string when present, or `undefined` when
+ * absent or `null`.
+ */
+export function indexCatalogProvidersByModelKind(
+	bytes: Buffer,
+	spans: ReadonlyMap<string, CatalogSpan>,
+	matches: (provider: string, kind: string | undefined) => boolean,
+): string[] | null {
+	const matched: string[] = [];
+	for (const [provider, span] of spans) {
+		if (ARRAY_INDEX_KEY.test(provider)) return null;
+		if (bytes[span.start + 1] === CLOSE_BRACE) continue;
+		let line = span.start + 1;
+		let hasMatch = false;
+		let hasNonMatch = false;
+		for (;;) {
+			if (
+				bytes[line] !== NEWLINE ||
+				bytes[line + 1] !== TAB ||
+				bytes[line + 2] !== TAB ||
+				bytes[line + 3] !== QUOTE
+			) {
+				return null;
+			}
+			const keyStart = line + 3;
+			const keyEnd = closingQuote(bytes, keyStart + 1);
+			if (keyEnd < 0) return null;
+			if (bytes[keyEnd + 1] !== COLON || bytes[keyEnd + 2] !== SPACE || bytes[keyEnd + 3] !== OPEN_BRACE)
+				return null;
+			const start = keyEnd + 3;
+			let end: number;
+			if (bytes[start + 1] === CLOSE_BRACE) {
+				end = start + 2;
+			} else if (bytes[start + 1] === NEWLINE) {
+				const close = bytes.indexOf(MODEL_CLOSE_LINE, start);
+				if (close < 0 || close + MODEL_CLOSE_LINE.length > span.end) return null;
+				end = close + MODEL_CLOSE_LINE.length;
+			} else {
+				return null;
+			}
+			const modelKindField = readModelStringField(bytes, start, end, KIND_FIELD);
+			if (modelKindField === INVALID_FIELD) return null;
+			const modelProviderField = readModelStringField(bytes, start, end, PROVIDER_FIELD);
+			if (modelProviderField === INVALID_FIELD) return null;
+			if (matches(modelProviderField ?? "", modelKindField)) {
+				hasMatch = true;
+			} else {
+				hasNonMatch = true;
+			}
+			if (bytes[end] === COMMA) {
+				line = end + 1;
+				continue;
+			}
+			if (
+				end + PROVIDER_CLOSE_LINE.length !== span.end ||
+				bytes.toString("latin1", end, span.end) !== PROVIDER_CLOSE_LINE
+			) {
+				return null;
+			}
+			break;
+		}
+		// Only a mixed provider can have a duplicate model key overwrite every matching row with a
+		// non-matching row; check duplicate keys there and fall back to JSON.parse when one exists.
+		if (hasMatch && hasNonMatch && hasDuplicateModelKeys(bytes, span)) return null;
+		if (hasMatch) matched.push(provider);
+	}
+	return matched;
+}
+
+/** Whether a layout-validated provider span repeats any model key. */
+function hasDuplicateModelKeys(bytes: Buffer, span: CatalogSpan): boolean {
+	const seen = new Set<string>();
+	let line = span.start + 1;
+	for (;;) {
+		const keyStart = line + 3;
+		const keyEnd = closingQuote(bytes, keyStart + 1);
+		const id = keyText(bytes, keyStart, keyEnd);
+		if (seen.has(id)) return true;
+		seen.add(id);
+		const start = keyEnd + 3;
+		const end =
+			bytes[start + 1] === CLOSE_BRACE
+				? start + 2
+				: bytes.indexOf(MODEL_CLOSE_LINE, start) + MODEL_CLOSE_LINE.length;
+		if (bytes[end] !== COMMA) return false;
+		line = end + 1;
+	}
+}
+
+/**
+ * Read a top-level string (or null/absent -> undefined) property from one model object span
+ * `[start, end)` in the generator's layout. Returns `INVALID_FIELD` when the key repeats or holds
+ * a non-string, non-null value so the caller can fall back to `JSON.parse`.
+ */
+function readModelStringField(
+	bytes: Buffer,
+	start: number,
+	end: number,
+	fieldPrefix: string,
+): string | undefined | typeof INVALID_FIELD {
+	const slice = bytes.subarray(start, end);
+	const found = slice.indexOf(fieldPrefix);
+	if (found < 0) return undefined;
+	if (slice.indexOf(fieldPrefix, found + fieldPrefix.length) >= 0) return INVALID_FIELD;
+	const valueStart = start + found + fieldPrefix.length;
+	const lineEnd = bytes.indexOf(NEWLINE, valueStart);
+	if (lineEnd < 0 || lineEnd >= end) return INVALID_FIELD;
+	const valueEnd = bytes[lineEnd - 1] === COMMA ? lineEnd - 1 : lineEnd;
+	if (valueEnd <= valueStart) return INVALID_FIELD;
+	if (bytes[valueStart] === QUOTE) {
+		const quoteEnd = closingQuote(bytes, valueStart + 1);
+		if (quoteEnd !== valueEnd - 1) return INVALID_FIELD;
+		return keyText(bytes, valueStart, quoteEnd);
+	}
+	if (valueEnd - valueStart === 4 && bytes.toString("latin1", valueStart, valueEnd) === "null") {
+		return undefined;
+	}
+	return INVALID_FIELD;
 }
 
 /** The string the JSON key literal `[quote, closing]` decodes to, read without a parse when it holds no escape. */

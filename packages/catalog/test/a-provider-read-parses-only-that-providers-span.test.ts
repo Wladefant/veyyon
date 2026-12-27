@@ -24,7 +24,9 @@ import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import * as path from "node:path";
 import { promisify } from "node:util";
-import { indexCatalogSpans } from "../src/catalog-spans";
+import { resolveSpecModelKind } from "../src/build";
+import { indexCatalogProvidersByModelKind, indexCatalogSpans } from "../src/catalog-spans";
+import type { Api, ModelSpec } from "../src/types";
 
 const run = promisify(execFile);
 const MODELS_TS = path.join(import.meta.dirname, "..", "src", "models.ts");
@@ -49,6 +51,98 @@ function spansRoundTrip(bytes: Buffer): void {
 describe("the committed catalog", () => {
 	it("indexes into one span per provider, each parsing to that provider of the whole document", () => {
 		spansRoundTrip(readFileSync(MODELS_JSON));
+	});
+
+	it("indexes chat providers without parsing models, matching the whole document in order", () => {
+		const bytes = readFileSync(MODELS_JSON);
+		const spans = indexCatalogSpans(bytes);
+		expect(spans).not.toBeNull();
+		const whole = JSON.parse(bytes.toString("utf8")) as Record<string, Record<string, ModelSpec<Api>>>;
+		const expected = Object.entries(whole)
+			.filter(([, models]) => Object.values(models).some(spec => resolveSpecModelKind(spec) === "chat"))
+			.map(([provider]) => provider);
+		const indexed = indexCatalogProvidersByModelKind(
+			bytes,
+			spans!,
+			(provider, kind) => resolveSpecModelKind({ provider, kind: kind as ModelSpec<Api>["kind"] }) === "chat",
+		);
+		expect(indexed).toEqual(expected);
+		expect(indexed).not.toContain("local");
+		expect(indexed).not.toContain("web");
+		expect(indexed).toContain("openai-codex");
+	});
+});
+
+describe("chat-provider span indexing in the generator's layout", () => {
+	const isChat = (provider: string, kind: string | undefined): boolean =>
+		resolveSpecModelKind({ provider, kind: kind as ModelSpec<Api>["kind"] }) === "chat";
+
+	function chatProvidersRoundTrip(doc: Record<string, Record<string, Record<string, unknown>>>): string[] {
+		const bytes = generated(doc);
+		const spans = indexCatalogSpans(bytes);
+		expect(spans).not.toBeNull();
+		const indexed = indexCatalogProvidersByModelKind(bytes, spans!, isChat);
+		expect(indexed).not.toBeNull();
+		const expected = Object.entries(doc)
+			.filter(([, models]) =>
+				Object.values(models).some(
+					spec =>
+						resolveSpecModelKind({
+							provider: typeof spec.provider === "string" ? spec.provider : "",
+							kind: spec.kind as ModelSpec<Api>["kind"],
+						}) === "chat",
+				),
+			)
+			.map(([provider]) => provider);
+		expect(indexed).toEqual(expected);
+		return indexed!;
+	}
+
+	it("skips empty and runner-only providers while keeping mixed and nested-kind chat providers", () => {
+		const providers = chatProvidersRoundTrip({
+			empty: {},
+			"runner-only": {
+				tts: { id: "tts", provider: "runner-only", kind: "tts" },
+				stt: { id: "stt", provider: "runner-only", kind: "stt" },
+			},
+			mixed: {
+				img: { id: "img", provider: "mixed", kind: "image" },
+				chat: { id: "chat", provider: "mixed" },
+			},
+			"nested-kind": {
+				m: { id: "m", provider: "nested-kind", compat: { kind: "search" } },
+			},
+			"null-kind": {
+				m: { id: "m", provider: "null-kind", kind: null },
+			},
+			web: {
+				brave: { id: "brave", provider: "web" },
+			},
+			typesafe: {
+				jev: { id: "jev", provider: "typesafe" },
+			},
+			"web-with-chat": {
+				brave: { id: "brave", provider: "web" },
+				chat: { id: "chat", provider: "web", kind: "chat" },
+			},
+		});
+		expect(providers).toEqual(["mixed", "nested-kind", "null-kind", "web-with-chat"]);
+	});
+
+	it("refuses layouts or key shapes a byte scan cannot reproduce", () => {
+		const rejected: Record<string, string> = {
+			"an array-index provider key": `{\n\t"5": {\n\t\t"x": {}\n\t}\n}`,
+			"a duplicate model key in a mixed provider": `{\n\t"a": {\n\t\t"x": {\n\t\t\t"id": "x"\n\t\t},\n\t\t"x": {\n\t\t\t"id": "x",\n\t\t\t"kind": "search"\n\t\t}\n\t}\n}`,
+			"a duplicate kind property on one model": `{\n\t"a": {\n\t\t"x": {\n\t\t\t"kind": "chat",\n\t\t\t"kind": "search"\n\t\t}\n\t}\n}`,
+			"a non-string kind value": `{\n\t"a": {\n\t\t"x": {\n\t\t\t"kind": 42\n\t\t}\n\t}\n}`,
+			"a one-line model": `{\n\t"a": {\n\t\t"x": {"kind": "search"}\n\t}\n}`,
+			"a non-object model": `{\n\t"a": {\n\t\t"x": 1\n\t}\n}`,
+		};
+		for (const text of Object.values(rejected)) {
+			const bytes = Buffer.from(text);
+			const spans = indexCatalogSpans(bytes);
+			expect(spans === null ? null : indexCatalogProvidersByModelKind(bytes, spans, isChat)).toBeNull();
+		}
 	});
 });
 
@@ -123,6 +217,17 @@ describe("bundled catalog reads in a fresh process", () => {
 		expect(result).toEqual({ providers: Object.keys(whole).length, models: Object.keys(whole.anthropic!).length });
 		const span = spans.get("anthropic")!;
 		expect(Math.max(...lengths)).toBe(span.end - span.start);
+	}, 30_000);
+
+	it("lists chat providers without parsing any provider or model object", async () => {
+		const longestKeyLiteral = Math.max(...Array.from(spans.keys(), key => JSON.stringify(key).length));
+		const { lengths, result } = await inFreshProcess<string[]>(`return m.getBundledChatProviders();`);
+		const wholeSpecs = JSON.parse(bytes.toString("utf8")) as Record<string, Record<string, ModelSpec<Api>>>;
+		const expected = Object.entries(wholeSpecs)
+			.filter(([, models]) => Object.values(models).some(spec => resolveSpecModelKind(spec) === "chat"))
+			.map(([provider]) => provider);
+		expect(result).toEqual(expected);
+		expect(lengths.filter(length => length > longestKeyLiteral)).toEqual([]);
 	}, 30_000);
 
 	it("build every provider in one task from its span, to the same models as the whole document", async () => {
