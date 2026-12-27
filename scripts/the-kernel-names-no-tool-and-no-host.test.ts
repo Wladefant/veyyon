@@ -130,11 +130,16 @@ describe("the kernel names no tool and no host", () => {
 		// session file is not already owned by a live terminal writer before another process opens it.
 		// Then `session/session-load-cooling`, which moves compacted history to disk while a large session
 		// file streams in; it names the compaction entry shapes and the session modules beside it, and no
+		// tool, host or mode. Then `session/session-launch-grants` (fork), which validates, parses and
+		// serializes `subagent_launch_grant` journal receipt lines, `session/windows-write-through-rename`
+		// (fork), which replaces Windows session journals write-through via `MoveFileExW`, and
+		// `session/session-lease` (fork), which enforces an exclusive cross-host writer lease before
+		// mutating a session journal; all three name only platform, utils and session entry shapes, and no
 		// tool, host or mode.
-		expect(kernelFiles.length).toBe(69);
+		expect(kernelFiles.length).toBe(72);
 		expect(concernCounts.registry).toBe(8);
 		expect(concernCounts.loader).toBe(12);
-		expect(concernCounts.session).toBe(45);
+		expect(concernCounts.session).toBe(48);
 		expect(concernCounts.settings).toBe(4);
 		expect(concernCounts.registry).toBeGreaterThan(0);
 		expect(concernCounts.loader).toBeGreaterThan(0);

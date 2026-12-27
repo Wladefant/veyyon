@@ -7,6 +7,10 @@
 - Resolve `GoogleCompat` (`base64SkipThoughtSignature`, default `false`) for Google Gemini APIs in `buildCompat`/`buildModel` ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 8a4a370cfc80).
 - Enable `supportsConfigurationUpdate` for `gpt-6.2-astra` and `gpt-6.2-sol` alongside `gpt-6-astra`, and add Codex subscription pricing ($8/$40/$0.40 and $2/$10/$0.10 with zero cache-write cost), 2× priority tier multipliers, and 872K extended-context ceilings for both GPT-6.2 models while retaining legacy IDs ([Refs #1167](https://github.com/Wladefant/veyyon/issues/1167)).
 
+### Changed
+
+- Keep `openai-compatible` discovery imports top-level in catalog provider models while deferring Google, Antigravity, and ChatGPT Web discovery modules via bundled relative `require` so `provider-models` module reach stays cut with no user-facing behavior change ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
+
 ### Fixed
 
 - Fold per-tier `gemini-3.8-flash-{low,medium,high}` Cloud Code Assist deployments into the `gemini-3.8-flash` `google-level` family and align the `step-5-preview` StepFun static seed input modalities (`text`, `image`, `video`) with the bundled catalog ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).

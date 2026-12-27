@@ -25,21 +25,39 @@
  *    was called.
  */
 import "../../../utils/test/helpers/real-data-tripwire";
+import type * as FsModule from "node:fs";
 import * as path from "node:path";
-import type { AgentEvent, Agent as AgentInstance } from "@veyyon/agent-core";
-import type { MockModel, MockResponseSource } from "@veyyon/ai/providers/mock";
-import type { ToolSession } from "@veyyon/coding-agent/tools/index";
-import type { SettingsTestState } from "./settings-test-state";
+import { fileURLToPath } from "node:url";
+import type * as AgentCoreModule from "@veyyon/agent-core";
+import type * as MockProviderModule from "@veyyon/ai/providers/mock";
+import type * as SettingsModule from "@veyyon/coding-agent/config/settings";
+import type * as ToolsIndexModule from "@veyyon/coding-agent/tools/index";
+import type * as UtilsModule from "@veyyon/utils";
+import type * as SettingsTestStateModule from "./settings-test-state";
 import { makeToolSession } from "./tool-session";
 
+type AgentEvent = AgentCoreModule.AgentEvent;
+type AgentInstance = AgentCoreModule.Agent;
+type MockModel = MockProviderModule.MockModel;
+type MockResponseSource = MockProviderModule.MockResponseSource;
+type ToolSession = ToolsIndexModule.ToolSession;
+type SettingsTestState = SettingsTestStateModule.SettingsTestState;
+
 // Link the filesystem and production imports after the tripwire runs.
-const fs = await import("node:fs");
-const { Agent } = await import("@veyyon/agent-core");
-const { createMockModel } = await import("@veyyon/ai/providers/mock");
-const { Settings } = await import("@veyyon/coding-agent/config/settings");
-const { BUILTIN_TOOLS } = await import("@veyyon/coding-agent/tools/index");
-const { TempDir } = await import("@veyyon/utils");
-const { beginSettingsTest, restoreSettingsTestState } = await import("./settings-test-state");
+const fs = require("node:fs") as typeof FsModule;
+const { Agent } = require(fileURLToPath(import.meta.resolve("@veyyon/agent-core"))) as typeof AgentCoreModule;
+const { createMockModel } = require(
+	fileURLToPath(import.meta.resolve("@veyyon/ai/providers/mock")),
+) as typeof MockProviderModule;
+const { Settings } = require(
+	fileURLToPath(import.meta.resolve("@veyyon/coding-agent/config/settings")),
+) as typeof SettingsModule;
+const { BUILTIN_TOOLS } = require(
+	fileURLToPath(import.meta.resolve("@veyyon/coding-agent/tools/index")),
+) as typeof ToolsIndexModule;
+const { TempDir } = require(fileURLToPath(import.meta.resolve("@veyyon/utils"))) as typeof UtilsModule;
+const { beginSettingsTest, restoreSettingsTestState } =
+	require("./settings-test-state") as typeof SettingsTestStateModule;
 
 /** Tools a file-oriented integration test almost always wants. */
 export const DEFAULT_INTEGRATION_TOOLS = ["read", "write", "edit"] as const;

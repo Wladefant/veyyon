@@ -22,13 +22,20 @@
  */
 import "../../../utils/test/helpers/real-data-tripwire";
 import * as path from "node:path";
-import type { SettingPath, Settings as SettingsStore } from "@veyyon/coding-agent/config/settings";
+import { fileURLToPath } from "node:url";
+import type * as SettingsModule from "@veyyon/coding-agent/config/settings";
 import type { ToolSession } from "@veyyon/coding-agent/tools/index";
+import type * as UtilsModule from "@veyyon/utils";
+
+type SettingPath = SettingsModule.SettingPath;
+type SettingsStore = SettingsModule.Settings;
 
 // Bun snapshots builtin namespaces while linking static imports. Load the
 // production graph only after the tripwire has redirected node:os and patched node:fs.
-const { Settings } = await import("@veyyon/coding-agent/config/settings");
-const { getAgentDir } = await import("@veyyon/utils");
+const { Settings } = require(
+	fileURLToPath(import.meta.resolve("@veyyon/coding-agent/config/settings")),
+) as typeof SettingsModule;
+const { getAgentDir } = require(fileURLToPath(import.meta.resolve("@veyyon/utils"))) as typeof UtilsModule;
 
 /**
  * A stand-in for `Settings` that answers the few keys a test names.

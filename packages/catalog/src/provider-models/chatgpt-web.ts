@@ -16,9 +16,20 @@
  * declared model list.
  */
 import { normalizeBaseUrl } from "@veyyon/utils/url";
+import type * as ChatGptWebDiscovery from "../discovery/chatgpt-web";
 import type { ModelManagerOptions } from "../model-manager";
 import { CHATGPT_WEB_LOCAL_ENDPOINT } from "../provider-endpoints";
 import type { FetchImpl } from "../types";
+
+// Load ChatGPT Web discovery on first use so `@veyyon/catalog/provider-models` stays off the
+// discovery graph (`packages/ai/test/module-reach-stays-cut.test.ts`).
+// Bare `require` is rewritten by Bun's bundler into an in-bundle lazy init, keeping compiled binaries working.
+let chatGptWebDiscovery: typeof ChatGptWebDiscovery | undefined;
+
+function loadChatGptWebDiscovery(): typeof ChatGptWebDiscovery {
+	chatGptWebDiscovery ??= require("../discovery/chatgpt-web") as typeof ChatGptWebDiscovery;
+	return chatGptWebDiscovery;
+}
 
 /**
  * Normalizes a base URL for the local `codex-chatgpt-web` Responses bridge.
@@ -43,6 +54,7 @@ export function normalizeChatGptWebBaseUrl(raw: string | undefined): string {
 	}
 	return normalized;
 }
+
 export interface ChatGptWebModelManagerConfig {
 	/**
 	 * ChatGPT/Codex OAuth access token. Named `apiKey` because that is the field
@@ -67,8 +79,7 @@ export function chatGptWebModelManagerOptions(
 		staticModels: [],
 		dynamicModelsAuthoritative: true,
 		fetchDynamicModels: async hooks => {
-			const { fetchChatGptWebModels } = await import("../discovery/chatgpt-web");
-			const result = await fetchChatGptWebModels({
+			const result = await loadChatGptWebDiscovery().fetchChatGptWebModels({
 				accessToken: config?.apiKey ?? "",
 				baseUrl,
 				...(config?.fetch ? { fetchFn: config.fetch } : {}),

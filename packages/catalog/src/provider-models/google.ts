@@ -1,7 +1,25 @@
+import type * as AntigravityDiscovery from "../discovery/antigravity";
+import type * as GeminiDiscovery from "../discovery/gemini";
 import type { ModelManagerOptions } from "../model-manager";
 import { CLOUD_CODE_ENDPOINT } from "../provider-endpoints";
 import type { FetchImpl } from "../types";
 import { GEMINI_CLI_VARIANT_COLLAPSE_TABLE } from "../variant-collapse";
+
+// Load Google discovery readers on first use so `@veyyon/catalog/provider-models` stays off the
+// discovery and wire-header graphs (`packages/ai/test/module-reach-stays-cut.test.ts`).
+// Bare `require` is rewritten by Bun's bundler into an in-bundle lazy init, keeping compiled binaries working.
+let geminiDiscovery: typeof GeminiDiscovery | undefined;
+let antigravityDiscovery: typeof AntigravityDiscovery | undefined;
+
+function loadGeminiDiscovery(): typeof GeminiDiscovery {
+	geminiDiscovery ??= require("../discovery/gemini") as typeof GeminiDiscovery;
+	return geminiDiscovery;
+}
+
+function loadAntigravityDiscovery(): typeof AntigravityDiscovery {
+	antigravityDiscovery ??= require("../discovery/antigravity") as typeof AntigravityDiscovery;
+	return antigravityDiscovery;
+}
 
 export interface GoogleModelManagerConfig {
 	apiKey?: string;
@@ -36,11 +54,12 @@ export function googleModelManagerOptions(
 		providerId: "google",
 		...(apiKey
 			? {
-					fetchDynamicModels: async hooks => {
-						// Deferred import: static import pulls discovery into @veyyon/catalog/provider-models and inflates the reach graph.
-						const { fetchGeminiModels } = await import("../discovery/gemini");
-						return fetchGeminiModels({ apiKey, fetch: config?.fetch, onFailure: hooks?.onFailure });
-					},
+					fetchDynamicModels: hooks =>
+						loadGeminiDiscovery().fetchGeminiModels({
+							apiKey,
+							fetch: config?.fetch,
+							onFailure: hooks?.onFailure,
+						}),
 				}
 			: undefined),
 	};
@@ -58,16 +77,13 @@ export function googleAntigravityModelManagerOptions(
 		providerId: "google-antigravity",
 		...(token
 			? {
-					fetchDynamicModels: async hooks => {
-						// Deferred import: static import pulls discovery into @veyyon/catalog/provider-models and inflates the reach graph.
-						const { fetchAntigravityDiscoveryModels } = await import("../discovery/antigravity");
-						return fetchAntigravityDiscoveryModels({
+					fetchDynamicModels: hooks =>
+						loadAntigravityDiscovery().fetchAntigravityDiscoveryModels({
 							token,
 							endpoint: config?.endpoint,
 							fetcher: config?.fetch,
 							onFailure: hooks?.onFailure,
-						});
-					},
+						}),
 				}
 			: undefined),
 	};
@@ -83,9 +99,7 @@ export function googleGeminiCliModelManagerOptions(
 		...(token
 			? {
 					fetchDynamicModels: async hooks => {
-						// Deferred import: static import pulls discovery into @veyyon/catalog/provider-models and inflates the reach graph.
-						const { fetchAntigravityDiscoveryModels } = await import("../discovery/antigravity");
-						const models = await fetchAntigravityDiscoveryModels({
+						const models = await loadAntigravityDiscovery().fetchAntigravityDiscoveryModels({
 							token,
 							endpoint,
 							fetcher: config?.fetch,

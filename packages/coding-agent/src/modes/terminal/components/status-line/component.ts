@@ -22,7 +22,7 @@ import { StatusPresentationProducer } from "../../../../presentation/status-prod
 import { withIcon } from "../../../../theme/icon-label";
 import { transitionsEnabled } from "../../../../theme/shimmer";
 import { theme } from "../../../../theme/theme-binding";
-import type { GitStatusSummary } from "../../../../utils/git";
+import type * as ProcessGit from "../../../../utils/git";
 import {
 	headBranchForLookup,
 	headLabel,
@@ -54,6 +54,14 @@ export { messageFingerprint } from "../../../../presentation/status-producer";
 
 const STATUS_USAGE_START_DELAY_MS = 0;
 const STATUS_USAGE_REFRESH_TIMEOUT_MS = 2_000;
+
+type GitStatusSummary = ProcessGit.GitStatusSummary;
+
+// Process-backed Git helpers load on first use so the first-frame status row never eagerly evaluates `utils/git`.
+// Bare `require` is rewritten by Bun's bundler into an in-bundle lazy init, keeping compiled binaries working.
+function loadProcessGit(): typeof ProcessGit {
+	return require("../../../../utils/git") as typeof ProcessGit;
+}
 /**
  * How old the dirty marker grows before a render runs `git status` again. A turn's end, a `!` or
  * `%` command and a HEAD change refresh it at once through {@link StatusLineComponent.refreshGitStatus};
@@ -358,9 +366,7 @@ export class StatusLineComponent implements Component {
 		const repository = resolveRepositorySync(effectiveGitCwd);
 		if (!repository) return;
 
-		const watchPath = isReftableRepoSync(repository)
-			? path.join(repository.gitDir, "reftable")
-			: repository.headPath;
+		const watchPath = isReftableRepoSync(repository) ? path.join(repository.gitDir, "reftable") : repository.headPath;
 
 		try {
 			const watcher = fs.watch(watchPath, () => {
@@ -444,7 +450,7 @@ export class StatusLineComponent implements Component {
 		const head = !repository
 			? null
 			: isReftableRepoSync(repository)
-				? (require("../../../../utils/git") as typeof import("../../../../utils/git")).head.resolveSync(gitCwd)
+				? loadProcessGit().head.resolveSync(gitCwd)
 				: resolveHeadStateFromFiles(repository);
 		const gitHeadPath = head?.headPath ?? null;
 		this.#cachedBranchCwd = gitCwd;
@@ -473,7 +479,7 @@ export class StatusLineComponent implements Component {
 			const lookupCwd = effectiveGitCwd;
 			(async () => {
 				try {
-					const resolved = await (await import("../../../../utils/git")).branch.default(lookupCwd);
+					const resolved = await loadProcessGit().branch.default(lookupCwd);
 					if (this.#disposed || this.#defaultBranchCwd !== lookupCwd) return;
 					if (resolved) {
 						this.#defaultBranch = resolved;
@@ -516,7 +522,7 @@ export class StatusLineComponent implements Component {
 		(async () => {
 			let nextStatus: GitStatusSummary | null = null;
 			try {
-				nextStatus = await (await import("../../../../utils/git")).status.summary(gitCwd);
+				nextStatus = await loadProcessGit().status.summary(gitCwd);
 			} catch {
 				nextStatus = null;
 			} finally {
@@ -578,7 +584,7 @@ export class StatusLineComponent implements Component {
 				}
 			};
 			try {
-				const processGit = await import("../../../../utils/git");
+				const processGit = loadProcessGit();
 				const result = await withScopedTimeoutSignal(processGit.GIT_COMMAND_TIMEOUT_MS, signal =>
 					processGit.github.run(lookupCwd, ["pr", "view", "--json", "number,url"], signal),
 				);
