@@ -9,9 +9,12 @@
  *
  * The class this closes is "a SessionManager mutation left the cached branch stale". Every mutator on
  * the prototype is driven through a seeded random sequence, and after each step both reads are
- * compared against the free functions run over `getEntries()` from scratch. The mutator set is read
- * from the prototype at run time, so a new `append*`, `branch*`, `reset*`, `create*`, `new*` or
- * `fork*` method turns this suite red until it is given an operation here.
+ * compared against the free functions run over `getEntries()` from scratch. Persistent-only mutators
+ * that require a canonical disk journal (such as `appendSubagentLaunchGrant`, which writes an
+ * out-of-graph receipt) are enumerated alongside the in-memory set and driven against a real persisted
+ * session in their own test. The mutator set is read from the prototype at run time, so a new
+ * `append*`, `branch*`, `reset*`, `create*`, `new*` or `fork*` method turns this suite red until it is
+ * given an operation here.
  *
  * It also pins the copy contract: `getBranch()` hands out an array the caller may edit, and an edit
  * must not reach the cache.
@@ -25,9 +28,14 @@
  */
 
 import { describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { AssistantMessage, UserMessage } from "@veyyon/ai";
 import { emptyUsage } from "@veyyon/catalog/models";
 import { buildSessionContext, walkBranchPath } from "@veyyon/kernel/session/session-context";
+import { SUBAGENT_LAUNCH_GRANT_ENTRY_TYPE, type SubagentLaunchGrant } from "@veyyon/kernel/session/session-entries";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 
 type Rng = () => number;
@@ -119,6 +127,35 @@ const OPERATIONS: Record<string, (manager: SessionManager, rng: Rng, step: numbe
 	fork: manager => manager.fork(),
 };
 
+interface PersistentContext {
+	artifactDir: string;
+	step: number;
+	recordedGrants: SubagentLaunchGrant[];
+}
+
+/**
+ * Mutators that require a persistent canonical disk journal and therefore cannot run in the
+ * in-memory seeded walk. Every name listed here is still enumerated against `SessionManager.prototype`
+ * and driven against a real persisted session in its own test below.
+ */
+const PERSISTENT_OPERATIONS: Record<string, (manager: SessionManager, context: PersistentContext) => Promise<void>> = {
+	appendSubagentLaunchGrant: async (manager, context) => {
+		const agentId = `agent-grant-${context.step}`;
+		const grant: SubagentLaunchGrant = {
+			type: SUBAGENT_LAUNCH_GRANT_ENTRY_TYPE,
+			version: 1,
+			rootSessionId: manager.getSessionId(),
+			agentId,
+			childSessionId: randomUUID(),
+			sessionFile: path.join(context.artifactDir, `${agentId}.jsonl`),
+			grants: { mergeRepos: ["Example/project"], dismissRepos: [] },
+		};
+		await manager.ensureOnDisk();
+		await manager.appendSubagentLaunchGrant(grant);
+		context.recordedGrants.push(grant);
+	},
+};
+
 function mutatorNames(): string[] {
 	return Object.getOwnPropertyNames(SessionManager.prototype)
 		.filter(name => /^(append|branch|reset|create|new|fork)/.test(name))
@@ -140,7 +177,11 @@ function expectReadsMatchFreshWalk(manager: SessionManager, context: string): vo
 
 describe("the active branch read from the index matches a fresh walk", () => {
 	test("every entry-mutating SessionManager method has an operation in this suite", () => {
-		expect(mutatorNames()).toEqual(Object.keys(OPERATIONS).sort());
+		const inMemoryNames = Object.keys(OPERATIONS);
+		const persistentNames = Object.keys(PERSISTENT_OPERATIONS);
+		const overlap = inMemoryNames.filter(name => persistentNames.includes(name));
+		expect(overlap).toEqual([]);
+		expect(mutatorNames()).toEqual([...inMemoryNames, ...persistentNames].sort());
 	});
 
 	for (const seed of [1, 7, 42, 1337]) {
@@ -157,6 +198,56 @@ describe("the active branch read from the index matches a fresh walk", () => {
 			}
 		});
 	}
+
+	test("persistent-only mutators never leave getBranch or buildSessionContext stale", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "veyyon-active-branch-"));
+		const manager = SessionManager.create(tempDir, path.join(tempDir, "sessions", "project"));
+		let reopened: SessionManager | undefined;
+		try {
+			const firstId = manager.appendMessage(userMessage(0));
+			manager.appendMessage(assistantMessage(1));
+			await manager.ensureOnDisk();
+			const journal = manager.getSessionFile();
+			if (!journal) throw new Error("Expected a persistent session file");
+			const rootDir = await fs.realpath(path.dirname(journal));
+			const context: PersistentContext = {
+				artifactDir: path.join(rootDir, path.basename(journal, ".jsonl")),
+				step: 0,
+				recordedGrants: [],
+			};
+
+			for (const [name, operation] of Object.entries(PERSISTENT_OPERATIONS)) {
+				context.step++;
+				await operation(manager, context);
+				expectReadsMatchFreshWalk(manager, `after ${name} (step ${context.step})`);
+
+				// Mutate entries and branch around the persistent call, then exercise it again on the
+				// branched leaf so cached branch extension and drop paths are both checked afterward.
+				manager.appendMessage(userMessage(100 + context.step));
+				expectReadsMatchFreshWalk(manager, `after appendMessage following ${name}`);
+				manager.branch(firstId);
+				expectReadsMatchFreshWalk(manager, `after branch following ${name}`);
+				manager.appendMessage(assistantMessage(200 + context.step));
+				expectReadsMatchFreshWalk(manager, `after branched append following ${name}`);
+
+				context.step++;
+				await operation(manager, context);
+				expectReadsMatchFreshWalk(manager, `after second ${name} on branched leaf`);
+			}
+
+			expect(manager.getSubagentLaunchGrants()).toEqual(context.recordedGrants);
+			await manager.flush();
+
+			reopened = await SessionManager.open(journal);
+			expect(reopened.getSubagentLaunchGrants()).toEqual(context.recordedGrants);
+			expect(reopened.getBranch().map(entry => entry.id)).toEqual(manager.getBranch().map(entry => entry.id));
+			expectReadsMatchFreshWalk(reopened, "after reopening persistent session with launch grants");
+		} finally {
+			await reopened?.close();
+			await manager.close();
+			await fs.rm(tempDir, { recursive: true, force: true });
+		}
+	});
 
 	test("editing the array getBranch returns does not change the next read", () => {
 		const manager = SessionManager.inMemory("/repo");
