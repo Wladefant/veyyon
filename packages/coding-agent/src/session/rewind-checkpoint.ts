@@ -6,6 +6,7 @@
  * takes one entry and returns a value; none of it touches live session state.
  */
 
+import { readColdEntry, readColdMessage } from "@veyyon/kernel/session/session-cold-payloads";
 import type { SessionEntry, SessionMessageEntry } from "@veyyon/kernel/session/session-entries";
 import { contentText } from "@veyyon/utils/content-text";
 import { TOOL } from "../tools/core/builtin-names";
@@ -19,13 +20,15 @@ import { reportFromRewindReportContent, stringProperty } from "./agent-session-m
  */
 export function completedRewindFromEntry(entry: SessionEntry): CompletedRewindState | undefined {
 	if (entry.type !== "custom_message" || entry.customType !== "rewind-report") return undefined;
-	const details = entry.details;
+	const resolved = readColdEntry(entry) ?? entry;
+	if (resolved.type !== "custom_message") return undefined;
+	const details = resolved.details;
 	if (!details || typeof details !== "object") return undefined;
 	const startedAt = stringProperty(details, "startedAt");
 	const rewoundAt = stringProperty(details, "rewoundAt");
 	if (!startedAt || !rewoundAt) return undefined;
 	const report =
-		stringProperty(details, "report")?.trim() || reportFromRewindReportContent(contentText(entry.content));
+		stringProperty(details, "report")?.trim() || reportFromRewindReportContent(contentText(resolved.content));
 	return report.length > 0 ? { report, startedAt, rewoundAt } : undefined;
 }
 
@@ -47,7 +50,8 @@ export function isSuccessfulCheckpointEntry(entry: SessionEntry): entry is Sessi
  */
 export function checkpointStartedAtFromEntry(entry: SessionEntry): string | undefined {
 	if (!isSuccessfulCheckpointEntry(entry)) return undefined;
-	const details = entry.message.details;
+	const message = readColdMessage(entry.message);
+	const details = message.details;
 	if (details && typeof details === "object") {
 		const startedAt = stringProperty(details, "startedAt");
 		if (startedAt) return startedAt;

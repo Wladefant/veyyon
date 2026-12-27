@@ -2360,6 +2360,335 @@ describe("ACP agent", () => {
 		harness.abortController.abort();
 	});
 
+	it("opens a stored session directly in its reachable recorded cwd without appending prompt_cache_invalidated", async () => {
+		const root = await TempDir.create("veyyon-acp-cross-cwd-no-mutate-");
+		const agentDir = root.join("agent");
+		const sessionDir = root.join("sessions");
+		const cwdA = root.join("project-a");
+		const cwdB = root.join("project-b");
+		await fsp.mkdir(agentDir, { recursive: true });
+		await fsp.mkdir(sessionDir, { recursive: true });
+		await fsp.mkdir(cwdA, { recursive: true });
+		await fsp.mkdir(cwdB, { recursive: true });
+		await fsp.writeFile(path.join(cwdA, "AGENTS.md"), "# Project A rules\nAlways use project A conventions.\n");
+		await fsp.writeFile(path.join(cwdB, "AGENTS.md"), "# Project B rules\nAlways use project B conventions.\n");
+		const authStorage = await AuthStorage.create(root.join("auth.db"));
+		authStorage.setRuntimeApiKey(TEST_MODELS[0].provider, "test-key");
+		const abortController = new AbortController();
+		const updates: SessionNotification[] = [];
+		const createdCwds: string[] = [];
+		const openedSessions: AgentSession[] = [];
+		const connection = {
+			sessionUpdate: async (notification: SessionNotification) => {
+				updates.push(notification);
+			},
+			signal: abortController.signal,
+			closed: Promise.withResolvers<void>().promise,
+		} as unknown as AgentSideConnection;
+		const makeRealSession = async (sessionCwd: string): Promise<AgentSession> => {
+			createdCwds.push(sessionCwd);
+			const { session } = await createAgentSession({
+				cwd: sessionCwd,
+				agentDir,
+				authStorage,
+				sessionManager: SessionManager.create(sessionCwd, sessionDir),
+				settings: Settings.isolated({}),
+				modelRegistry: new ModelRegistry(authStorage, root.join("models.yml")),
+				model: TEST_MODELS[0],
+				toolNames: ["read"],
+				disableExtensionDiscovery: true,
+				skills: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+			});
+			openedSessions.push(session);
+			return session;
+		};
+		const agent = new AcpAgent(connection, makeRealSession, undefined, undefined, sessionDir);
+		try {
+			await agent.initialize({
+				protocolVersion: 1,
+				clientCapabilities: {},
+			} as Parameters<typeof agent.initialize>[0]);
+
+			const seed = await makeRealSession(cwdA);
+			seed.sessionManager.appendMessage({ role: "user", content: "PERSISTED-IN-PROJECT-A", timestamp: Date.now() });
+			await seed.sessionManager.ensureOnDisk();
+			await seed.sessionManager.flush();
+			const sessionId = seed.sessionId;
+			const sessionFile = seed.sessionManager.getSessionFile();
+			if (!sessionFile) throw new Error("Expected persisted transcript file");
+			await seed.dispose();
+
+			const textBeforeLoad = await fsp.readFile(sessionFile, "utf-8");
+			createdCwds.length = 0;
+			updates.length = 0;
+
+			await agent.loadSession({ sessionId, cwd: cwdB, mcpServers: [] });
+			const loadedSession = openedSessions.at(-1);
+			if (!loadedSession) throw new Error("Expected loaded session");
+			await loadedSession.sessionManager.flush();
+
+			expect(createdCwds).toEqual([path.resolve(cwdA)]);
+			expect(loadedSession.sessionManager.getCwd()).toBe(path.resolve(cwdA));
+			const textAfterLoad = await fsp.readFile(sessionFile, "utf-8");
+			expect(textAfterLoad).not.toContain("prompt_cache_invalidated");
+			expect(textAfterLoad).toBe(textBeforeLoad);
+
+			// When the recorded cwd no longer exists, loadSession falls back to the client's cwd cleanly.
+			await agent.closeSession({ sessionId });
+			await fsp.rm(cwdA, { recursive: true, force: true });
+			createdCwds.length = 0;
+			await agent.loadSession({ sessionId, cwd: cwdB, mcpServers: [] });
+			expect(createdCwds).toEqual([path.resolve(cwdB)]);
+			expect(openedSessions.at(-1)?.sessionManager.getCwd()).toBe(path.resolve(cwdB));
+			await agent.closeSession({ sessionId });
+		} finally {
+			abortController.abort();
+			await setImmediate();
+			for (const session of openedSessions) {
+				await session.dispose().catch(() => {});
+			}
+			authStorage.close();
+			await root.remove();
+		}
+	}, 30_000);
+
+	it("scopes ACP listSessions, loadSession, resumeSession, forkSession, and _veyyon listing to --session-dir", async () => {
+		const harness = await createHarness();
+		const isolatedDir = path.join(path.dirname(harness.cwdA), "isolated-sessions");
+		await fsp.mkdir(isolatedDir, { recursive: true });
+
+		// Create a session in the default directory AND a separate isolated copy with a distinct marker.
+		const defaultSession = new FakeAgentSession(harness.cwdA);
+		defaultSession.sessionManager.appendMessage({ role: "user", content: "DEFAULT-DIR-ONLY", timestamp: Date.now() });
+		await defaultSession.sessionManager.ensureOnDisk();
+		await defaultSession.sessionManager.flush();
+		const defaultFile = defaultSession.sessionManager.getSessionFile();
+		if (!defaultFile) throw new Error("Expected default session file");
+		const sharedSessionId = defaultSession.sessionId;
+		await defaultSession.dispose();
+
+		// Copy the session file with the SAME sessionId into isolatedDir and append a marker only in isolatedDir.
+		const isolatedFile = path.join(isolatedDir, path.basename(defaultFile));
+		await fsp.copyFile(defaultFile, isolatedFile);
+		const isolatedWriter = await SessionManager.open(isolatedFile, isolatedDir);
+		isolatedWriter.appendMessage({ role: "user", content: "ISOLATED-COPY-ONLY", timestamp: Date.now() });
+		await isolatedWriter.flush();
+		await isolatedWriter.close();
+
+		const updates: SessionNotification[] = [];
+		const abortController = new AbortController();
+		const isolatedSessions: FakeAgentSession[] = [];
+		const connection = {
+			sessionUpdate: async (notification: SessionNotification) => {
+				updates.push(notification);
+			},
+			signal: abortController.signal,
+			closed: Promise.withResolvers<void>().promise,
+		} as unknown as AgentSideConnection;
+		const agent = new AcpAgent(
+			connection,
+			async cwd => {
+				const session = new FakeAgentSession(cwd);
+				session.sessionManager = SessionManager.create(cwd, isolatedDir);
+				session.sessionId = session.sessionManager.getSessionId();
+				session.agent.sessionId = session.sessionId;
+				isolatedSessions.push(session);
+				return session as unknown as AgentSession;
+			},
+			undefined,
+			undefined,
+			isolatedDir,
+		);
+
+		try {
+			// listSessions must only see isolatedDir (and filter by cwd when given).
+			const listedAll = await agent.listSessions({});
+			expect(listedAll.sessions.map(session => session.sessionId)).toEqual([sharedSessionId]);
+			const listedCwdA = await agent.listSessions({ cwd: harness.cwdA });
+			expect(listedCwdA.sessions.map(session => session.sessionId)).toEqual([sharedSessionId]);
+			const listedCwdB = await agent.listSessions({ cwd: harness.cwdB });
+			expect(listedCwdB.sessions).toEqual([]);
+
+			// _veyyon/sessions/listAll and _veyyon/chats/byCwd must also stay inside isolatedDir.
+			const extAll = (await agent.extMethod("_veyyon/sessions/listAll", {})) as {
+				sessions: Array<{ sessionId: string }>;
+			};
+			expect(extAll.sessions.map(session => session.sessionId)).toEqual([sharedSessionId]);
+			const extCwdB = (await agent.extMethod("_veyyon/chats/byCwd", { cwd: harness.cwdB })) as {
+				sessions: Array<{ sessionId: string }>;
+			};
+			expect(extCwdB.sessions).toEqual([]);
+
+			// resumeSession refuses foreign cwd inside isolatedDir.
+			await expect(agent.resumeSession({ sessionId: sharedSessionId, cwd: harness.cwdB })).rejects.toThrow(
+				`ACP session not found: ${sharedSessionId}`,
+			);
+
+			// loadSession resolves the isolated copy even though defaultDir holds the same sessionId (no ambiguity error!).
+			const defaultSizeBefore = fs.statSync(defaultFile).size;
+			const isolatedSizeBefore = fs.statSync(isolatedFile).size;
+			await agent.loadSession({ sessionId: sharedSessionId, cwd: harness.cwdB, mcpServers: [] });
+			const replayedTexts = updates.flatMap(({ update }) =>
+				update.sessionUpdate === "user_message_chunk" && update.content.type === "text"
+					? [update.content.text]
+					: [],
+			);
+			expect(replayedTexts).toContain("ISOLATED-COPY-ONLY");
+			const loaded = isolatedSessions.at(-1);
+			expect(loaded?.sessionManager.getSessionFile()).toBe(isolatedFile);
+
+			// Follow-up prompt appends to the isolated copy only and leaves the default-dir original untouched.
+			await agent.prompt({
+				sessionId: sharedSessionId,
+				prompt: [{ type: "text", text: "follow up on isolated copy" }],
+			});
+			await loaded?.sessionManager.flush();
+			expect(fs.statSync(isolatedFile).size).toBeGreaterThan(isolatedSizeBefore);
+			expect(fs.statSync(defaultFile).size).toBe(defaultSizeBefore);
+			expect(fs.readdirSync(isolatedDir).filter(name => name.endsWith(".jsonl"))).toEqual([
+				path.basename(isolatedFile),
+			]);
+
+			await agent.closeSession({ sessionId: sharedSessionId });
+		} finally {
+			abortController.abort();
+			harness.abortController.abort();
+		}
+	});
+
+	it("matches --session-dir cwd filters across equivalent symlinks and Windows drive-letter casing", async () => {
+		const harness = await createHarness();
+		const isolatedDir = path.join(path.dirname(harness.cwdA), "isolated-normalized-cwd");
+		await fsp.mkdir(isolatedDir, { recursive: true });
+
+		const resolvedCwdA = path.resolve(harness.cwdA);
+		let aliasCwd: string;
+		if (process.platform === "win32") {
+			const drive = resolvedCwdA[0] ?? "C";
+			const flippedDrive = drive === drive.toUpperCase() ? drive.toLowerCase() : drive.toUpperCase();
+			aliasCwd = `${flippedDrive}${resolvedCwdA.slice(1)}`;
+		} else {
+			aliasCwd = path.join(path.dirname(resolvedCwdA), "project-a-symlink");
+			await fsp.symlink(resolvedCwdA, aliasCwd, "dir");
+		}
+		expect(aliasCwd).not.toBe(resolvedCwdA);
+
+		const writer = SessionManager.create(resolvedCwdA, isolatedDir);
+		writer.appendMessage({ role: "user", content: "NORMALIZED-CWD-SESSION", timestamp: Date.now() });
+		await writer.ensureOnDisk();
+		await writer.flush();
+		const sessionId = writer.getSessionId();
+		await writer.close();
+
+		const abortController = new AbortController();
+		const openedSessions: FakeAgentSession[] = [];
+		const connection = {
+			sessionUpdate: async () => {},
+			signal: abortController.signal,
+			closed: Promise.withResolvers<void>().promise,
+		} as unknown as AgentSideConnection;
+		const agent = new AcpAgent(
+			connection,
+			async cwd => {
+				const session = new FakeAgentSession(cwd);
+				session.sessionManager = SessionManager.create(cwd, isolatedDir);
+				session.sessionId = session.sessionManager.getSessionId();
+				session.agent.sessionId = session.sessionId;
+				openedSessions.push(session);
+				return session as unknown as AgentSession;
+			},
+			undefined,
+			undefined,
+			isolatedDir,
+		);
+
+		try {
+			const listed = await agent.listSessions({ cwd: aliasCwd });
+			expect(listed.sessions.map(session => session.sessionId)).toEqual([sessionId]);
+
+			const extByCwd = (await agent.extMethod("_veyyon/chats/byCwd", { cwd: aliasCwd })) as {
+				sessions: Array<{ sessionId: string }>;
+			};
+			expect(extByCwd.sessions.map(session => session.sessionId)).toEqual([sessionId]);
+
+			// Resuming from disk via aliasCwd succeeds, and re-resuming while active accepts aliasCwd too.
+			await agent.resumeSession({ sessionId, cwd: aliasCwd });
+			expect(openedSessions).toHaveLength(1);
+			await agent.resumeSession({ sessionId, cwd: aliasCwd });
+			expect(openedSessions).toHaveLength(1);
+
+			await agent.closeSession({ sessionId });
+		} finally {
+			abortController.abort();
+			harness.abortController.abort();
+		}
+	});
+
+	it("disposes a freshly opened session and skips extension session_start when the connection aborts during open", async () => {
+		const harness = await createHarness();
+		const stored = new FakeAgentSession(harness.cwdA);
+		stored.sessionManager.appendMessage({ role: "user", content: "stored", timestamp: Date.now() });
+		await stored.sessionManager.ensureOnDisk();
+		await stored.sessionManager.flush();
+		const sessionId = stored.sessionId;
+		await stored.dispose();
+
+		const abortController = new AbortController();
+		const switchEntered = Promise.withResolvers<void>();
+		const releaseSwitch = Promise.withResolvers<void>();
+		let sessionStartEvents = 0;
+		let createdSession: FakeAgentSession | undefined;
+		const connection = {
+			sessionUpdate: async () => {},
+			signal: abortController.signal,
+			closed: Promise.withResolvers<void>().promise,
+		} as unknown as AgentSideConnection;
+		const agent = new AcpAgent(connection, async cwd => {
+			const session = new FakeAgentSession(cwd);
+			(session as unknown as { extensionRunner: unknown }).extensionRunner = {
+				initialize: () => {},
+				emit: async (event: { type: string }) => {
+					if (event.type === "session_start") sessionStartEvents += 1;
+				},
+			};
+			const realSwitch = session.switchSession.bind(session);
+			session.switchSession = async sessionPath => {
+				switchEntered.resolve();
+				await releaseSwitch.promise;
+				return await realSwitch(sessionPath);
+			};
+			createdSession = session;
+			return session as unknown as AgentSession;
+		});
+
+		try {
+			await agent.initialize({
+				protocolVersion: 1,
+				clientCapabilities: {},
+			} as Parameters<typeof agent.initialize>[0]);
+
+			const pendingLoad = agent.loadSession({ sessionId, cwd: harness.cwdA, mcpServers: [] });
+			await switchEntered.promise;
+			abortController.abort(new Error("client timed out during open"));
+			releaseSwitch.resolve();
+
+			await expect(pendingLoad).rejects.toThrow("client timed out during open");
+			expect(createdSession?.disposed).toBe(true);
+			expect(sessionStartEvents).toBe(0);
+			await expect(
+				agent.prompt({ sessionId, prompt: [{ type: "text", text: "after aborted open" }] }),
+			).rejects.toThrow(`Unsupported ACP session: ${sessionId}`);
+		} finally {
+			abortController.abort();
+			harness.abortController.abort();
+		}
+	});
+
 	it("loads a stored session over ACP JSON-RPC after the client cwd changes", async () => {
 		const harness = await createHarness();
 		const stored = new FakeAgentSession(harness.cwdA);

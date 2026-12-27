@@ -12,8 +12,10 @@ import { convertToLlm } from "@veyyon/coding-agent/session/messages";
 import { CheckpointRuntime } from "@veyyon/coding-agent/session/runtime/checkpoint-runtime";
 import type { ToolSession } from "@veyyon/coding-agent/tools";
 import { RewindTool } from "@veyyon/coding-agent/tools/fs/checkpoint";
+import { ColdEntryPayloads, coldFieldsOf } from "@veyyon/kernel/session/session-cold-payloads";
 import type { SessionEntry } from "@veyyon/kernel/session/session-entries";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
+import type { PinnedSessionReader } from "@veyyon/kernel/session/session-storage";
 import { TempDir } from "@veyyon/utils";
 
 const checkpointSchema = z.object({ goal: z.string() });
@@ -567,5 +569,102 @@ describe("CheckpointRuntime rewind report isolation", () => {
 			rewound: true,
 		});
 		expect(runtime.takeReport([rewind])).toBe("clamped report");
+	});
+
+	it("rehydrates active checkpoint or completed rewind without warming cold compacted entries", () => {
+		const oldCheckpoint: SessionEntry = {
+			type: "message",
+			id: "entry_ckpt_old",
+			parentId: null,
+			timestamp: "2026-01-01T00:00:00.000Z",
+			message: toolResultMessage("call_ckpt_old", "checkpoint", "checkpoint:old", {
+				startedAt: "2026-01-01T00:00:00.000Z",
+				padding: "a".repeat(512),
+			}),
+		};
+		const oldRewind: SessionEntry = {
+			type: "custom_message",
+			id: "entry_rw_old",
+			parentId: "entry_ckpt_old",
+			timestamp: "2026-01-01T00:01:00.000Z",
+			customType: "rewind-report",
+			content: `Rewind\nReport:\n${"r".repeat(512)}`,
+			display: true,
+			details: {
+				startedAt: "2026-01-01T00:00:00.000Z",
+				rewoundAt: "2026-01-01T00:01:00.000Z",
+				report: `completed-old-report-${"x".repeat(512)}`,
+			},
+		};
+		const activeCheckpoint: SessionEntry = {
+			type: "message",
+			id: "entry_ckpt_active",
+			parentId: "entry_rw_old",
+			timestamp: "2026-01-01T00:02:00.000Z",
+			message: toolResultMessage("call_ckpt_active", "checkpoint", "checkpoint:active", {
+				startedAt: "2026-01-01T00:02:00.000Z",
+				padding: "b".repeat(512),
+			}),
+		};
+
+		const lines = [oldCheckpoint, oldRewind, activeCheckpoint].map(entry => `${JSON.stringify(entry)}\n`);
+		const raw = Buffer.from(lines.join(""), "utf-8");
+		let readCount = 0;
+		const reader: PinnedSessionReader = {
+			identity: "mem:checkpoint",
+			read(offset, length) {
+				readCount += 1;
+				return raw.toString("utf-8", offset, offset + length);
+			},
+			scanLines() {
+				return raw.length;
+			},
+			close() {},
+		};
+		const cold = new ColdEntryPayloads();
+		expect(
+			cold.pin(
+				reader.identity,
+				() => reader,
+				line => JSON.parse(line) as SessionEntry,
+			),
+		).toBe(true);
+		let offset = 0;
+		for (const [index, entry] of [oldCheckpoint, oldRewind, activeCheckpoint].entries()) {
+			const length = Buffer.byteLength(lines[index]!, "utf-8");
+			expect(cold.cool(entry, offset, length)).toBe(true);
+			offset += length;
+		}
+		expect(coldFieldsOf(oldCheckpoint.message)?.includes("details")).toBe(true);
+		expect(coldFieldsOf(oldRewind)?.includes("details")).toBe(true);
+		expect(coldFieldsOf(activeCheckpoint.message)?.includes("details")).toBe(true);
+
+		// Rehydrating when an active checkpoint is at the tail must read ONLY that checkpoint and warm nothing.
+		const runtime = new CheckpointRuntime();
+		runtime.rehydrate([oldCheckpoint, oldRewind, activeCheckpoint]);
+		expect(runtime.state).toEqual({
+			checkpointEntryId: "entry_ckpt_active",
+			startedAt: "2026-01-01T00:02:00.000Z",
+			checkpointMessageCount: 2,
+		});
+		expect(readCount).toBe(1);
+		expect(cold.warmed).toBe(0);
+		expect(coldFieldsOf(oldCheckpoint.message)?.includes("details")).toBe(true);
+		expect(coldFieldsOf(oldRewind)?.includes("details")).toBe(true);
+		expect(coldFieldsOf(activeCheckpoint.message)?.includes("details")).toBe(true);
+
+		// Rehydrating when a cold rewind-report is latest must recover it without warming it or earlier checkpoints.
+		readCount = 0;
+		runtime.rehydrate([oldCheckpoint, oldRewind]);
+		expect(runtime.state).toBeUndefined();
+		expect(runtime.lastCompleted).toEqual({
+			startedAt: "2026-01-01T00:00:00.000Z",
+			rewoundAt: "2026-01-01T00:01:00.000Z",
+			report: `completed-old-report-${"x".repeat(512)}`,
+		});
+		expect(readCount).toBe(1);
+		expect(cold.warmed).toBe(0);
+		expect(coldFieldsOf(oldCheckpoint.message)?.includes("details")).toBe(true);
+		expect(coldFieldsOf(oldRewind)?.includes("details")).toBe(true);
 	});
 });

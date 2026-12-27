@@ -41,12 +41,20 @@ import {
 	type Usage,
 } from "@agentclientprotocol/sdk";
 import type { AgentToolResult } from "@veyyon/agent-core";
-import { BlobStore, resolveImageDataSync } from "@veyyon/kernel/session/blob-store";
+import { BlobStore, blobsDirForSessionDir, resolveImageDataSync } from "@veyyon/kernel/session/blob-store";
 import { readBranchMessagesForReplay } from "@veyyon/kernel/session/session-context";
 import type { SessionEntry, UsageStatistics } from "@veyyon/kernel/session/session-entries";
 import type { SessionInfo as StoredSessionInfo } from "@veyyon/kernel/session/session-listing";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
-import { clampLow, errorMessage, getBlobsDir, isEnoent, logger, VERSION } from "@veyyon/utils";
+import {
+	clampLow,
+	errorMessage,
+	getBlobsDir,
+	isEnoent,
+	logger,
+	normalizePathForComparison,
+	VERSION,
+} from "@veyyon/utils";
 import { formatModelString } from "../../config/model-resolver";
 import { Settings } from "../../config/settings";
 import { disableProvider, enableProvider, reset as resetCapabilities } from "../../discovery/capability";
@@ -540,18 +548,22 @@ export class AcpAgent implements Agent {
 	#cleanupRegistered = false;
 	#clientCapabilities: ClientCapabilities | undefined;
 	#cancelCleanupTimeoutMs = ACP_CANCEL_CLEANUP_TIMEOUT_MS;
-	#blobs = new BlobStore(getBlobsDir());
+	#sessionDir: string | undefined;
+	#blobs: BlobStore;
 
 	constructor(
 		connection: AgentSideConnection,
 		createSession: CreateAcpSession,
 		initialSession?: AgentSession,
 		runtimeMCPConfig?: RuntimeMCPConfig,
+		sessionDir?: string,
 	) {
 		this.#connection = connection;
 		this.#initialSession = initialSession;
 		this.#createSession = createSession;
 		this.#runtimeMCPConfig = runtimeMCPConfig;
+		this.#sessionDir = sessionDir ? path.resolve(sessionDir) : undefined;
+		this.#blobs = new BlobStore(this.#sessionDir ? blobsDirForSessionDir(this.#sessionDir) : getBlobsDir());
 	}
 
 	setCancelCleanupTimeoutForTesting(timeoutMs: number): void {
@@ -668,7 +680,7 @@ export class AcpAgent implements Agent {
 		for (const record of this.#sessions.values()) {
 			await record.session.sessionManager.flush();
 		}
-		const sessions = await listStoredSessions(params.cwd ?? undefined);
+		const sessions = await listStoredSessions(params.cwd ?? undefined, this.#sessionDir);
 		const offset = parseCursor(params.cursor ?? undefined);
 		const paged = sessions.slice(offset, offset + SESSION_PAGE_SIZE);
 		const nextOffset = offset + paged.length;
@@ -1000,15 +1012,15 @@ export class AcpAgent implements Agent {
 				return buildAcpSpeechModelsCatalog();
 			case "_veyyon/sessions/listAll": {
 				const limit = typeof params.limit === "number" ? clampLow(params.limit as number, 1, 5000) : 1000;
-				const sessions = await SessionManager.listAll();
-				const sorted = sessions.sort((l, r) => r.modified.getTime() - l.modified.getTime()).slice(0, limit);
+				const sessions = await listStoredSessions(undefined, this.#sessionDir);
+				const sorted = sessions.slice(0, limit);
 				return {
 					sessions: sorted.map(s => toSessionInfo(s)),
 					total: sessions.length,
 				};
 			}
 			case "_veyyon/projects/list": {
-				const sessions = await SessionManager.listAll();
+				const sessions = await listStoredSessions(undefined, this.#sessionDir);
 				const buckets = new Map<
 					string,
 					{ cwd: string; sessionCount: number; lastActivityAt: number; lastTitle: string }
@@ -1039,8 +1051,8 @@ export class AcpAgent implements Agent {
 				const cwd = typeof params.cwd === "string" ? (params.cwd as string) : undefined;
 				if (!cwd) throw new Error("cwd required");
 				const limit = typeof params.limit === "number" ? clampLow(params.limit as number, 1, 500) : 100;
-				const sessions = await SessionManager.list(cwd);
-				const sorted = sessions.sort((l, r) => r.modified.getTime() - l.modified.getTime()).slice(0, limit);
+				const sessions = await listStoredSessions(cwd, this.#sessionDir);
+				const sorted = sessions.slice(0, limit);
 				return { sessions: sorted.map(s => toSessionInfo(s)) };
 			}
 			case "_veyyon/usage": {
@@ -1177,7 +1189,7 @@ export class AcpAgent implements Agent {
 			throw new Error(`ACP session not found: ${sessionId}`);
 		}
 		return {
-			record: await this.#openStoredSession(storedSession.path, cwd, mcpServers, sessionId),
+			record: await this.#openStoredSession(storedSession, cwd, mcpServers, sessionId),
 			openedFromDisk: true,
 		};
 	}
@@ -1224,20 +1236,30 @@ export class AcpAgent implements Agent {
 		return await this.#registerPreparedSession(session, mcpServers);
 	}
 
+	#throwIfConnectionAborted(): void {
+		if (this.#connection.signal.aborted) {
+			throw this.#connection.signal.reason ?? new Error("ACP connection closed");
+		}
+	}
+
 	async #openStoredSession(
-		sessionPath: string,
+		storedSession: StoredSessionInfo,
 		cwd: string,
 		mcpServers: McpServer[],
 		sessionId: string,
 	): Promise<ManagedSessionRecord> {
+		this.#throwIfConnectionAborted();
 		this.#resolveMcpServerConfigs(mcpServers);
-		const session = await this.#createSession(path.resolve(cwd));
+		const initialCwd = await resolveStoredSessionInitialCwd(storedSession.cwd, cwd);
+		const session = await this.#createSession(initialCwd);
 		session.sessionManager.enableWriterLease();
 		try {
-			const success = await session.switchSession(sessionPath);
+			this.#throwIfConnectionAborted();
+			const success = await session.switchSession(storedSession.path);
 			if (!success) {
 				throw new Error(`ACP session load was cancelled: ${sessionId}`);
 			}
+			this.#throwIfConnectionAborted();
 		} catch (error) {
 			await disposeStandaloneSession(session);
 			throw error;
@@ -1255,15 +1277,19 @@ export class AcpAgent implements Agent {
 		// `record.lifetimeUnsubscribe` is installed in `#scheduleBootstrapUpdates`
 		// so it shares the bootstrap race guard — see that comment for why.
 		try {
+			this.#throwIfConnectionAborted();
 			// Validate, connect, and activate MCP servers before materializing a new
 			// transcript on disk or running extension `session_start` hooks, so a
 			// rejected setup leaves neither a ghost transcript nor irreversible
 			// extension side effects.
 			await this.#configureMcpServers(record, mcpServers);
+			this.#throwIfConnectionAborted();
 			if (options?.ensureOnDisk) {
 				await session.sessionManager.ensureOnDisk();
+				this.#throwIfConnectionAborted();
 			}
 			await this.#configureExtensions(record);
+			this.#throwIfConnectionAborted();
 			this.#sessions.set(session.sessionId, record);
 			return record;
 		} catch (error) {
@@ -1930,7 +1956,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async #findStoredSessionById(sessionId: string, cwd?: string): Promise<StoredSessionInfo | undefined> {
-		const sessions = await listStoredSessions(cwd);
+		const sessions = await listStoredSessions(cwd, this.#sessionDir);
 		let match: StoredSessionInfo | undefined;
 		let canonicalPath: string | undefined;
 		for (const session of sessions) {
@@ -1963,9 +1989,7 @@ export class AcpAgent implements Agent {
 		const replayedToolCallArgs = new Map<string, unknown>();
 		const representedPendingIds: string[] = [];
 		for (const { entryId, message } of readBranchMessagesForReplay(branch)) {
-			if (this.#connection.signal.aborted) {
-				throw this.#connection.signal.reason ?? new Error("ACP connection closed");
-			}
+			this.#throwIfConnectionAborted();
 			for (const notification of this.#messageToReplayNotifications(
 				record.session.sessionId,
 				toDisplayMessage(message) as ReplayableMessage,
@@ -1979,9 +2003,7 @@ export class AcpAgent implements Agent {
 				representedPendingIds.push(entryId);
 			}
 		}
-		if (this.#connection.signal.aborted) {
-			throw this.#connection.signal.reason ?? new Error("ACP connection closed");
-		}
+		this.#throwIfConnectionAborted();
 		// Tool cards are historical, but ACP's plan replaces the client's current checklist.
 		await this.#emitRecordedTodoPlan(record, branch);
 		// Only acknowledge the snapshot represented by this successful full replay.
@@ -2584,7 +2606,7 @@ function createManagedSessionRecord(session: AgentSession): ManagedSessionRecord
 function assertMatchingCwd(session: AgentSession, cwd: string): void {
 	const expected = path.resolve(cwd);
 	const actual = path.resolve(session.sessionManager.getCwd());
-	if (actual !== expected) {
+	if (normalizePathForComparison(actual) !== normalizePathForComparison(expected)) {
 		throw new Error(`ACP session ${session.sessionId} is already loaded for ${actual}, not ${expected}`);
 	}
 }
@@ -2897,9 +2919,40 @@ function buildTurnUsage(previous: UsageStatistics, current: UsageStatistics): Us
 	return usage;
 }
 
-async function listStoredSessions(cwd?: string): Promise<StoredSessionInfo[]> {
-	const sessions = cwd ? await SessionManager.list(cwd) : await SessionManager.listAll();
+async function listStoredSessions(cwd?: string, sessionDir?: string): Promise<StoredSessionInfo[]> {
+	let sessions: StoredSessionInfo[];
+	if (sessionDir) {
+		sessions = await SessionManager.list(cwd ?? "", sessionDir);
+		if (cwd) {
+			const normalizedCwd = normalizePathForComparison(cwd);
+			sessions = sessions.filter(
+				session => session.cwd.length === 0 || normalizePathForComparison(session.cwd) === normalizedCwd,
+			);
+		}
+	} else {
+		sessions = cwd ? await SessionManager.list(cwd) : await SessionManager.listAll();
+	}
 	return sessions.sort((left, right) => right.modified.getTime() - left.modified.getTime());
+}
+
+async function resolveStoredSessionInitialCwd(storedCwd: string, fallbackCwd: string): Promise<string> {
+	const resolvedFallback = path.resolve(fallbackCwd);
+	if (!storedCwd || !path.isAbsolute(storedCwd)) {
+		return resolvedFallback;
+	}
+	const resolvedStored = path.resolve(storedCwd);
+	if (normalizePathForComparison(resolvedStored) === normalizePathForComparison(resolvedFallback)) {
+		return resolvedFallback;
+	}
+	try {
+		if ((await fs.stat(resolvedStored)).isDirectory()) {
+			return resolvedStored;
+		}
+	} catch {
+		// Unreachable recorded cwd: fall back to the client's requested cwd,
+		// matching SessionManager.#switchToLoadedFile and SessionSwitch.
+	}
+	return resolvedFallback;
 }
 
 function parseCursor(cursor: string | undefined): number {

@@ -11,14 +11,19 @@ export function createAcpConnection(
 	createSession: AcpSessionFactory,
 	initialSession?: AgentSession,
 	runtimeMCPConfig?: RuntimeMCPConfig,
+	sessionDir?: string,
 ): AgentSideConnection {
-	return new AgentSideConnection(conn => new AcpAgent(conn, createSession, initialSession, runtimeMCPConfig), transport);
+	return new AgentSideConnection(
+		conn => new AcpAgent(conn, createSession, initialSession, runtimeMCPConfig, sessionDir),
+		transport,
+	);
 }
 
 export async function runAcpMode(
 	createSession: AcpSessionFactory,
 	initialSession?: AgentSession,
 	runtimeMCPConfig?: RuntimeMCPConfig,
+	sessionDir?: string,
 ): Promise<never> {
 	// Humans who run `veyyon acp` by hand see a silent process and assume it is
 	// broken (stdout is the JSON-RPC transport, so nothing may be printed
@@ -34,7 +39,7 @@ export async function runAcpMode(
 	const input = stream.Writable.toWeb(process.stdout);
 	const output = stream.Readable.toWeb(process.stdin);
 	const transport = ndJsonStream(input, output);
-	const connection = createAcpConnection(transport, createSession, initialSession, runtimeMCPConfig);
+	const connection = createAcpConnection(transport, createSession, initialSession, runtimeMCPConfig, sessionDir);
 	await connection.closed;
 	process.exit(0);
 }

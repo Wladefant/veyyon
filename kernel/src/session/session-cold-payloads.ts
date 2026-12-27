@@ -462,8 +462,15 @@ function locateLine(file: ColdFile, id: string): LinePosition | undefined {
  * the file. An entry whose line is in no part of the object still fails, naming the bytes it read.
  */
 function readBack(entry: SessionEntry, state: ColdState): Record<string, unknown> {
-	const restored = restoreAt(entry, state, state.offset, state.length);
+	let restored = restoreAt(entry, state, state.offset, state.length);
 	if (!(restored instanceof Error)) return restored;
+	// Clear any buffered read-ahead window before relocating; if the failed read
+	// was served from buffered bytes (e.g. stale data before an in-place rewrite
+	// at the same offset), retry once from disk before scanning the whole file.
+	if (state.file.reader.invalidate?.() === true) {
+		restored = restoreAt(entry, state, state.offset, state.length);
+		if (!(restored instanceof Error)) return restored;
+	}
 	const moved = locateLine(state.file, entry.id);
 	if (moved === undefined || (moved.offset === state.offset && moved.length === state.length)) throw restored;
 	const relocated = restoreAt(entry, state, moved.offset, moved.length);
@@ -734,6 +741,7 @@ export class ColdEntryPayloads {
 			return false;
 		let written: string | undefined;
 		try {
+			file.reader.invalidate?.();
 			written = file.reader.read(offset, length);
 		} catch {
 			written = undefined;
