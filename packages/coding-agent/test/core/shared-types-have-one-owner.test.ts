@@ -232,6 +232,12 @@ const UNIFIED = [
 		resolution: "the single-`error` half of the same collision",
 	},
 	{
+		name: "AllowlistValidationResult",
+		owner: "packages/coding-agent/src/shared-knowledge/allowlist.ts",
+		resolution:
+			"reports an optional `reason` string; renamed off the retired generic `ValidationResult` beside `CommitValidationResult` and `PluginSettingValidationResult`",
+	},
+	{
 		name: "TodoPhase",
 		owner: "packages/coding-agent/src/tools/agent/todo.ts",
 		resolution:
