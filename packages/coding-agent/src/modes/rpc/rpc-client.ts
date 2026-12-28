@@ -61,6 +61,11 @@ export interface RpcClientOptions {
 	args?: string[];
 	/** Custom tools owned by the embedding host and exposed over the RPC transport */
 	customTools?: RpcClientCustomTool[];
+	/**
+	 * Maximum milliseconds to wait for a stopped worker process to exit before
+	 * escalating termination and releasing subsequent restarts. Defaults to 5000 ms.
+	 */
+	reapTimeoutMs?: number;
 }
 
 export type ModelInfo = Pick<Model, "provider" | "id" | "contextWindow" | "reasoning" | "thinking">;
@@ -196,6 +201,10 @@ function normalizeToolResult<TDetails>(result: RpcClientToolResult<TDetails>): A
 // RPC Client
 // ============================================================================
 
+/**
+ * Default upper bound (in ms) on how long {@link RpcClient} waits for a stopped
+ * worker process to exit before escalating termination and releasing restart.
+ */
 const REAP_TIMEOUT_MS = 5_000;
 
 export class RpcClient {
@@ -225,10 +234,12 @@ export class RpcClient {
 	 * Start the RPC agent process.
 	 *
 	 * Safe to call again after {@link stop} on the same instance: awaits any
-	 * in-flight worker reaping before spawning a replacement, mints a fresh
-	 * {@link AbortController} for each start, and any failure after the child
-	 * spawn kills the child and clears internal state so callers may retry
-	 * without leaking processes.
+	 * in-flight worker reaping (bounded by `reapTimeoutMs`, defaulting to
+	 * {@link REAP_TIMEOUT_MS}, releasing restart even if escalation throws or the
+	 * worker fails to settle within the bound) before spawning a replacement,
+	 * mints a fresh {@link AbortController} for each start, and any failure after
+	 * the child spawn kills the child and clears internal state so callers may
+	 * retry without leaking processes.
 	 */
 	async start(): Promise<void> {
 		if (this.#process || this.#startingVersion !== null) {
@@ -383,35 +394,49 @@ export class RpcClient {
 		if (!this.#process) return;
 
 		const child = this.#process;
+		const abortController = this.#abortController;
+		const pendingHostToolCalls = Array.from(this.#pendingHostToolCalls.values());
 		this.#process = null;
-		this.#abortController.abort();
 		this.#pendingRequests.clear();
-		for (const pendingCall of this.#pendingHostToolCalls.values()) {
-			pendingCall.controller.abort();
-		}
 		this.#pendingHostToolCalls.clear();
 
+		// Register reaping and terminate the worker before invoking any abort
+		// listeners so a reentrant start() observes #reaping immediately and a
+		// throwing abort listener cannot skip child.kill().
 		this.#trackReaping(child);
 		try {
 			child.kill();
 		} catch {
 			// best-effort cleanup
 		}
+		abortController.abort();
+		for (const pendingCall of pendingHostToolCalls) {
+			pendingCall.controller.abort();
+		}
 	}
 
+	/**
+	 * Track a stopping worker's exit so subsequent restarts wait for reaping.
+	 *
+	 * Reaping wait is bounded by `reapTimeoutMs` (default {@link REAP_TIMEOUT_MS}):
+	 * if `child.exited` does not settle within the bound, we attempt best-effort
+	 * immediate escalation (`child.kill(undefined, -1)`) and release restart even
+	 * if escalation throws or the worker still fails to settle.
+	 */
 	#trackReaping(child: ptree.ChildProcess): void {
 		const previous = this.#reaping;
+		const reapTimeoutMs = this.options.reapTimeoutMs ?? REAP_TIMEOUT_MS;
 		const childExited = child.exited.then(
 			() => undefined,
 			() => undefined,
 		);
 		const waitChild = async (): Promise<void> => {
 			const { promise: timeoutPromise, resolve: onTimeout } = Promise.withResolvers<void>();
-			const reapTimeout = startTimeout(REAP_TIMEOUT_MS, () => {
+			const reapTimeout = startTimeout(reapTimeoutMs, () => {
 				try {
 					child.kill(undefined, -1);
 				} catch {
-					// best-effort escalation
+					// best-effort escalation; still release the bounded wait below
 				}
 				onTimeout();
 			});

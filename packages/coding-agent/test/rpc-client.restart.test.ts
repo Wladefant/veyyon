@@ -11,37 +11,60 @@ interface ControlledChild {
 	child: ChildProcess<TestStdin>;
 	exited: PromiseWithResolvers<number>;
 	killed: boolean;
+	emit: (frame: unknown) => void;
 }
 
-function createControlledRpcChild(options?: { exited?: Promise<number>; onKill?: () => void }): ControlledChild {
+function createControlledRpcChild(options?: {
+	exited?: Promise<number>;
+	onKill?: (reason?: unknown, gracefulMs?: number) => void;
+}): ControlledChild {
 	const exited = Promise.withResolvers<number>();
 	let stdoutController: ReadableStreamDefaultController<Uint8Array> | null = null;
+	const enqueueFrame = (frame: unknown) => {
+		stdoutController?.enqueue(new TextEncoder().encode(`${JSON.stringify(frame)}\n`));
+	};
 	const stdout = new ReadableStream<Uint8Array>({
 		start(controller) {
 			stdoutController = controller;
-			controller.enqueue(new TextEncoder().encode(`${JSON.stringify({ type: "ready" })}\n`));
+			enqueueFrame({ type: "ready" });
 		},
 	});
 	const handle: ControlledChild = {
 		exited,
 		killed: false,
+		emit: enqueueFrame,
 		child: {
 			stdout,
 			stdin: {
-				write() {},
+				write(chunk: string | Uint8Array) {
+					const text = typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk);
+					for (const line of text.split("\n")) {
+						if (!line.trim()) continue;
+						const frame = JSON.parse(line) as { id?: string; type?: string; tools?: Array<{ name: string }> };
+						if (frame.type === "set_host_tools" && frame.id) {
+							enqueueFrame({
+								type: "response",
+								id: frame.id,
+								command: "set_host_tools",
+								success: true,
+								data: { toolNames: (frame.tools ?? []).map(tool => tool.name) },
+							});
+						}
+					}
+				},
 				flush() {},
 			},
 			stderr: undefined,
 			exited: options?.exited ?? exited.promise,
 			peekStderr: () => "",
-			kill: () => {
+			kill: (reason?: unknown, gracefulMs?: number) => {
 				handle.killed = true;
 				try {
 					stdoutController?.close();
 				} catch {
 					// stream may already be closed or cancelled
 				}
-				options?.onKill?.();
+				options?.onKill?.(reason, gracefulMs);
 			},
 			[Symbol.dispose]() {},
 		} as unknown as ChildProcess<TestStdin>,
@@ -281,5 +304,130 @@ describe("RpcClient worker reaping on restart", () => {
 
 		client.stop();
 		children[1].exited.resolve(0);
+	});
+
+	test("reentrant start() from a host-tool abort listener during stop() awaits worker reaping", async () => {
+		const children: ControlledChild[] = [];
+		const timeline: string[] = [];
+		vi.spyOn(ptree, "spawn").mockImplementation(<In extends TestStdin>() => {
+			const index = children.length;
+			timeline.push(`spawn ${index}`);
+			const controlled = createControlledRpcChild({
+				onKill: () => {
+					timeline.push(`kill ${index}`);
+				},
+			});
+			children.push(controlled);
+			return controlled.child as unknown as ChildProcess<In>;
+		});
+
+		const toolStarted = Promise.withResolvers<void>();
+		let reentrantStart: Promise<void> | undefined;
+
+		using client = new RpcClient({
+			cliPath: MOCK_AGENT,
+			customTools: [
+				{
+					name: "reentrant_restart_tool",
+					label: "Reentrant Restart Tool",
+					description: "Triggers a synchronous start() from its abort listener during stop().",
+					parameters: { type: "object", properties: {} },
+					execute(_params, context) {
+						const done = Promise.withResolvers<string>();
+						context.signal.addEventListener(
+							"abort",
+							() => {
+								reentrantStart = client.start();
+								done.resolve("aborted");
+							},
+							{ once: true },
+						);
+						toolStarted.resolve();
+						return done.promise;
+					},
+				},
+			],
+		});
+
+		await client.start();
+		expect(timeline).toEqual(["spawn 0"]);
+
+		children[0].emit({
+			type: "host_tool_call",
+			id: "call_1",
+			toolCallId: "tc_1",
+			toolName: "reentrant_restart_tool",
+			arguments: {},
+		});
+		await toolStarted.promise;
+
+		client.stop();
+		expect(reentrantStart).toBeDefined();
+
+		await delay(25);
+		expect(children.length).toBe(1);
+		expect(timeline).toEqual(["spawn 0", "kill 0"]);
+
+		timeline.push("exit 0");
+		children[0].exited.resolve(0);
+		await reentrantStart;
+
+		expect(children.length).toBe(2);
+		expect(timeline).toEqual(["spawn 0", "kill 0", "exit 0", "spawn 1"]);
+
+		client.stop();
+		children[1].exited.resolve(0);
+	});
+
+	test("reaping releases restart on bounded timeout even when exited never settles and escalation throws", async () => {
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => {
+			unhandled.push(reason);
+		};
+		process.on("unhandledRejection", onUnhandled);
+
+		try {
+			const children: ControlledChild[] = [];
+			const firstChildKillGracefulMs: Array<number | undefined> = [];
+			vi.spyOn(ptree, "spawn").mockImplementation(<In extends TestStdin>() => {
+				const index = children.length;
+				const controlled = createControlledRpcChild(
+					index === 0
+						? {
+								onKill: (_reason, gracefulMs) => {
+									firstChildKillGracefulMs.push(gracefulMs);
+									if (gracefulMs === -1) {
+										throw new Error("escalation kill failed");
+									}
+								},
+							}
+						: undefined,
+				);
+				children.push(controlled);
+				return controlled.child as unknown as ChildProcess<In>;
+			});
+
+			using client = new RpcClient({ cliPath: MOCK_AGENT, reapTimeoutMs: 30 });
+			await client.start();
+			expect(children.length).toBe(1);
+
+			client.stop();
+			expect(firstChildKillGracefulMs).toEqual([undefined]);
+
+			// Worker 0 never resolves its exited promise, and escalation throws.
+			const restart = client.start();
+			expect(children.length).toBe(1);
+
+			await restart;
+			expect(children.length).toBe(2);
+			expect(firstChildKillGracefulMs).toEqual([undefined, -1]);
+
+			client.stop();
+			children[1].exited.resolve(0);
+			await delay(10);
+			expect(unhandled).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+		}
 	});
 });
