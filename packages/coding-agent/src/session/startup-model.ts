@@ -18,7 +18,7 @@ import { isAuthenticated, kNoAuth } from "../config/auth-state";
 import { type EffortSource, resolveEffort, withLegacyDefaultEffort } from "../config/effort-resolver";
 import { normalizeModelPatternList } from "../config/model-pattern-list";
 import type { ModelRegistry } from "../config/model-registry";
-import { modelResolutionFailureMessage } from "../config/model-resolution-failure";
+import { type ModelRegistryView, modelResolutionFailureMessage } from "../config/model-resolution-failure";
 import {
 	formatModelSelectorValue,
 	formatModelStringWithRouting,
@@ -79,6 +79,22 @@ function deferredModelPatterns(modelPattern: string | string[] | undefined): str
 	if (Array.isArray(modelPattern)) return modelPattern.map(pattern => pattern.trim()).filter(Boolean);
 	const trimmed = modelPattern?.trim();
 	return trimmed ? [trimmed] : [];
+}
+
+/** Normalized lowercase provider names from `disabledProviders`. */
+function disabledProviderSet(settings: Settings): ReadonlySet<string> {
+	const disabled = new Set<string>();
+	for (const provider of settings.get("disabledProviders") ?? []) {
+		const normalized = provider.trim().toLowerCase();
+		if (normalized) disabled.add(normalized);
+	}
+	return disabled;
+}
+
+/** Drop models whose provider is in `disabledProviders`. */
+function excludeDisabledProviders(models: readonly Model[], disabledProviders: ReadonlySet<string>): readonly Model[] {
+	if (disabledProviders.size === 0) return models;
+	return models.filter(model => !disabledProviders.has(model.provider.trim().toLowerCase()));
 }
 
 /**
@@ -434,7 +450,8 @@ export class StartupModelSelection {
 	async #resolveDeferredPatterns(): Promise<void> {
 		const { options, settings, modelRegistry } = this.#inputs;
 		const expandedModelPatterns = normalizeModelPatternList(this.#deferredPatterns);
-		let availableModels = modelRegistry.getAll();
+		const disabledProviders = disabledProviderSet(settings);
+		let availableModels = excludeDisabledProviders(modelRegistry.getAll(), disabledProviders);
 		const matchPreferences = getModelMatchPreferences(settings);
 		// The background refresh (refreshInBackground at startup) may not have completed yet.
 		// When an explicit --model points at a dynamically-discovered model that isn't in the
@@ -444,7 +461,7 @@ export class StartupModelSelection {
 		// `#resolveFallbackModel`.
 		if (!expandedModelPatterns.some(pattern => parseModelPattern(pattern, availableModels, matchPreferences).model)) {
 			await logger.time("resolveExplicitModelDiscovery", () => modelRegistry.refresh("online-if-uncached"));
-			availableModels = modelRegistry.getAll();
+			availableModels = excludeDisabledProviders(modelRegistry.getAll(), disabledProviders);
 		}
 		for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
 			const primary = parseModelPattern(expandedModelPatterns[patternIndex], availableModels, matchPreferences);
@@ -471,7 +488,16 @@ export class StartupModelSelection {
 		// what sent a real investigation into model allowlists for a day (BACKLOG
 		// AUTH-FAILURE-BLAMES-MODEL-ID). The classification is `modelResolutionFailureMessage`,
 		// under test.
-		this.#fallbackMessage = modelResolutionFailureMessage(this.#deferredPatterns, modelRegistry);
+		const failureView: ModelRegistryView =
+			disabledProviders.size === 0
+				? modelRegistry
+				: {
+						getProviders: () => [...new Set(availableModels.map(model => model.provider))],
+						getAll: () => availableModels,
+						getAvailable: () => excludeDisabledProviders(modelRegistry.getAvailable(), disabledProviders),
+						getError: () => modelRegistry.getError?.(),
+					};
+		this.#fallbackMessage = modelResolutionFailureMessage(this.#deferredPatterns, failureView);
 	}
 
 	/**
