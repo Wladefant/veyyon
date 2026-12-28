@@ -724,6 +724,12 @@ describe("normalizeSchemaForGoogle parity with python-genai process_schema", () 
 		expect(normalizeSchemaForGoogle({ not: { any_of: [{ const: 1 }] } })).toEqual({});
 	});
 
+	it("detects unrepresentable enums when a shared object appears as both schema and schema map under not", () => {
+		const shared = { default: { enum: [1] } };
+		expect(normalizeSchemaForGoogle({ not: { items: shared, properties: shared } })).toEqual({});
+		expect(normalizeSchemaForGoogle({ not: { properties: shared, items: shared } })).toEqual({});
+	});
+
 	it("preserves negated enum semantics inside object properties, items, and anyOf", () => {
 		expect(
 			normalizeSchemaForGoogle({

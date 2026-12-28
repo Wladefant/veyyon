@@ -77,8 +77,10 @@ Schemas sent on the Google JSON Schema path MUST follow:
    - `type: ["T", "null"]` becomes `type: "T"` and `nullable: true`.
    - Google expects scalar type, not `type[]`.
 
-3. **`const` is converted to `enum`**
+3. **`const` is converted to `enum` (string-only on Google)**
    - If `const` exists, schema uses/merges `enum` with the const value.
+   - Google's `enum` field accepts non-empty string values only: positive schemas drop empty or non-string `enum` arrays while keeping their inferred/declared `type`.
+   - When a `not` subschema contains an unrepresentable (empty or non-string) `enum` or non-string `const` in any schema-valued descendant, the enclosing `not` keyword is omitted instead of dropping only the inner enum (which would widen the negated subschema and tighten or invert the negation).
 
 4. **Object schemas get an explicit properties map**
    - `{ "type": "object" }` becomes `{ "type": "object", "properties": {} }`.

@@ -111,20 +111,25 @@ function classifySchemaChild(key: string, value: unknown): SchemaChildKind | und
 function hasUnrepresentableGoogleEnumConstraint(
 	value: unknown,
 	insideSchemaMap = false,
-	seen = new Set<object>(),
+	seenSchemas = new Set<object>(),
+	seenMaps = new Set<object>(),
 ): boolean {
 	if (Array.isArray(value)) {
-		if (seen.has(value)) return false;
-		seen.add(value);
-		return value.some(entry => hasUnrepresentableGoogleEnumConstraint(entry, false, seen));
+		if (seenSchemas.has(value)) return false;
+		seenSchemas.add(value);
+		return value.some(entry => hasUnrepresentableGoogleEnumConstraint(entry, false, seenSchemas, seenMaps));
 	}
 	if (!isRecord(value)) return false;
+	const seen = insideSchemaMap ? seenMaps : seenSchemas;
 	if (seen.has(value)) return false;
 	seen.add(value);
 
 	if (insideSchemaMap) {
 		for (const key in value) {
-			if (Object.hasOwn(value, key) && hasUnrepresentableGoogleEnumConstraint(value[key], false, seen)) {
+			if (
+				Object.hasOwn(value, key) &&
+				hasUnrepresentableGoogleEnumConstraint(value[key], false, seenSchemas, seenMaps)
+			) {
 				return true;
 			}
 		}
@@ -143,7 +148,7 @@ function hasUnrepresentableGoogleEnumConstraint(
 		if (!Object.hasOwn(value, key)) continue;
 		const child = value[key];
 		const childKind = classifySchemaChild(key, child);
-		if (childKind && hasUnrepresentableGoogleEnumConstraint(child, childKind === "map", seen)) {
+		if (childKind && hasUnrepresentableGoogleEnumConstraint(child, childKind === "map", seenSchemas, seenMaps)) {
 			return true;
 		}
 	}
