@@ -21842,6 +21842,7 @@
 			"thinking": {
 				"mode": "effort",
 				"efforts": [
+					"low",
 					"high",
 					"max"
 				]
@@ -21897,6 +21898,7 @@
 			"thinking": {
 				"mode": "effort",
 				"efforts": [
+					"low",
 					"high",
 					"max"
 				]
@@ -28963,6 +28965,7 @@
 			"reasoning": true,
 			"reasoningOptions": {
 				"efforts": [
+					"low",
 					"high",
 					"max"
 				]
@@ -28986,6 +28989,7 @@
 			"thinking": {
 				"mode": "effort",
 				"efforts": [
+					"low",
 					"high",
 					"max"
 				]
@@ -38290,6 +38294,7 @@
 			"reasoning": true,
 			"reasoningOptions": {
 				"efforts": [
+					"low",
 					"high",
 					"max"
 				]
@@ -38308,6 +38313,7 @@
 			"thinking": {
 				"mode": "effort",
 				"efforts": [
+					"low",
 					"high",
 					"max"
 				]
@@ -44358,6 +44364,7 @@
 			"reasoning": true,
 			"reasoningOptions": {
 				"efforts": [
+					"low",
 					"high",
 					"xhigh"
 				]
@@ -44376,6 +44383,7 @@
 			"thinking": {
 				"mode": "effort",
 				"efforts": [
+					"low",
 					"high",
 					"xhigh"
 				]
@@ -44459,6 +44467,7 @@
 			"reasoning": true,
 			"reasoningOptions": {
 				"efforts": [
+					"low",
 					"high",
 					"xhigh"
 				]
@@ -44477,6 +44486,7 @@
 			"thinking": {
 				"mode": "effort",
 				"efforts": [
+					"low",
 					"high",
 					"xhigh"
 				]
@@ -65078,6 +65088,7 @@
 			"reasoning": true,
 			"reasoningOptions": {
 				"efforts": [
+					"low",
 					"high",
 					"max"
 				]
@@ -65096,6 +65107,7 @@
 			"thinking": {
 				"mode": "effort",
 				"efforts": [
+					"low",
 					"high",
 					"max"
 				]
@@ -65384,6 +65396,7 @@
 			"reasoning": true,
 			"reasoningOptions": {
 				"efforts": [
+					"low",
 					"high",
 					"max"
 				]
@@ -65402,6 +65415,7 @@
 			"thinking": {
 				"mode": "effort",
 				"efforts": [
+					"low",
 					"high",
 					"max"
 				]
@@ -91013,6 +91027,7 @@
 			"reasoning": true,
 			"reasoningOptions": {
 				"efforts": [
+					"low",
 					"high",
 					"max"
 				]
@@ -91031,6 +91046,7 @@
 			"thinking": {
 				"mode": "effort",
 				"efforts": [
+					"low",
 					"high",
 					"max"
 				]
@@ -91045,6 +91061,7 @@
 			"reasoning": true,
 			"reasoningOptions": {
 				"efforts": [
+					"low",
 					"high",
 					"max"
 				]
@@ -91063,6 +91080,7 @@
 			"thinking": {
 				"mode": "effort",
 				"efforts": [
+					"low",
 					"high",
 					"max"
 				]
@@ -94603,6 +94621,7 @@
 			"reasoning": true,
 			"reasoningOptions": {
 				"efforts": [
+					"low",
 					"high",
 					"max"
 				]
@@ -94623,6 +94642,7 @@
 			"thinking": {
 				"mode": "effort",
 				"efforts": [
+					"low",
 					"high",
 					"max"
 				]
@@ -94637,6 +94657,7 @@
 			"reasoning": true,
 			"reasoningOptions": {
 				"efforts": [
+					"low",
 					"high",
 					"max"
 				]
@@ -94656,6 +94677,7 @@
 			"thinking": {
 				"mode": "effort",
 				"efforts": [
+					"low",
 					"high",
 					"max"
 				]
@@ -107981,6 +108003,7 @@
 			"reasoning": true,
 			"reasoningOptions": {
 				"efforts": [
+					"low",
 					"high",
 					"xhigh"
 				]
@@ -107999,6 +108022,7 @@
 			"thinking": {
 				"mode": "effort",
 				"efforts": [
+					"low",
 					"high",
 					"xhigh"
 				]
@@ -121142,6 +121166,7 @@
 			"reasoning": true,
 			"reasoningOptions": {
 				"efforts": [
+					"low",
 					"high",
 					"max"
 				]
@@ -121160,6 +121185,7 @@
 			"thinking": {
 				"mode": "effort",
 				"efforts": [
+					"low",
 					"high",
 					"max"
 				]

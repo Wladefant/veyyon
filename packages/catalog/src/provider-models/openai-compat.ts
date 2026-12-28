@@ -19,6 +19,7 @@ import {
 } from "../fireworks-model-id";
 import {
 	anthropicModelSupportsThinking,
+	isDeepseekV4FlashModelId,
 	isGlmVisionModelId,
 	isGrokReasoningEffortCapable,
 	isKimiModelId,
@@ -137,6 +138,9 @@ const REASONING_NON_LEVEL_VALUES: Record<string, true> = {
  * declares `["none"]` and `groq/qwen/qwen3.6-27b` declares `["none","default"]`,
  * and both were falling through to identity, which offered four and five levels
  * the endpoint says it does not accept.
+ *
+ * DeepSeek V4 Flash accepts `low`, but several hosts' rows declare its ladder
+ * from `high` up, so a declared V4 Flash ladder is completed with `low`.
  */
 export function mapModelsDevReasoningOptions(
 	options: readonly ModelsDevReasoningOption[] | undefined,
@@ -154,6 +158,7 @@ export function mapModelsDevReasoningOptions(
 			if (efforts.length === 1 && modelId !== undefined && modelId.toLowerCase().endsWith(`-${efforts[0]}`)) {
 				return { noEffortControl: true };
 			}
+			if (modelId !== undefined && isDeepseekV4FlashModelId(modelId)) efforts.push(Effort.Low);
 			return { efforts: canonicalizeEfforts(efforts) };
 		}
 		const levelless = values?.every(
