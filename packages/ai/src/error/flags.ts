@@ -413,6 +413,21 @@ function withoutJsStackLines(message: string): string {
 		.join("\n");
 }
 
+function parseHttpStatusCode(candidate: unknown): number | undefined {
+	if (typeof candidate === "number") {
+		return Number.isInteger(candidate) && candidate >= 400 && candidate <= 599 ? candidate : undefined;
+	}
+	if (typeof candidate === "string") {
+		if (candidate.length < 3 || candidate.length > 32) return undefined;
+		const trimmed = candidate.trim();
+		if (trimmed.length === 3 && /^\d{3}$/.test(trimmed)) {
+			const parsed = Number(trimmed);
+			if (parsed >= 400 && parsed <= 599) return parsed;
+		}
+	}
+	return undefined;
+}
+
 function structuredHttpStatus(error: unknown, depth = 0): number | undefined {
 	if (!error || typeof error !== "object" || depth > 2) return undefined;
 	const info = error as {
@@ -421,17 +436,12 @@ function structuredHttpStatus(error: unknown, depth = 0): number | undefined {
 		response?: { status?: unknown } | null;
 		cause?: unknown;
 	};
-	const rawStatus = info.status ?? info.statusCode ?? info.response?.status;
-	let parsed: number | undefined;
-	if (typeof rawStatus === "number" && Number.isFinite(rawStatus)) {
-		parsed = rawStatus;
-	} else if (typeof rawStatus === "string") {
-		const trimmedStatus = rawStatus.trim();
-		if (trimmedStatus.length === 3 && /^\d{3}$/.test(trimmedStatus)) {
-			parsed = Number(trimmedStatus);
-		}
+	const response =
+		info.response && typeof info.response === "object" ? (info.response as { status?: unknown }) : undefined;
+	for (const candidate of [info.status, info.statusCode, response?.status]) {
+		const parsed = parseHttpStatusCode(candidate);
+		if (parsed !== undefined) return parsed;
 	}
-	if (parsed !== undefined && parsed >= 100 && parsed <= 599) return parsed;
 	return structuredHttpStatus(info.cause, depth + 1);
 }
 

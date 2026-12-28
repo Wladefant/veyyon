@@ -225,6 +225,21 @@ describe("aierr flag helpers", () => {
 		expect(AIError.isTransientStreamParseError(Object.assign(new Error("Unexpected EOF"), { status: 500 }))).toBe(
 			false,
 		);
+		expect(
+			AIError.isTransientStreamParseError(
+				Object.assign(new Error("Unexpected EOF"), { status: "error", response: { status: 401 } }),
+			),
+		).toBe(false);
+		expect(
+			AIError.isTransientStreamParseError(
+				Object.assign(new Error("Unexpected EOF"), { status: 0, statusCode: 503 }),
+			),
+		).toBe(false);
+		expect(
+			AIError.isTransientStreamParseError(
+				Object.assign(new Error("Unexpected EOF"), { status: " ".repeat(50_000), response: { status: "502" } }),
+			),
+		).toBe(false);
 	});
 
 	it("rejects inline stack= text with huge whitespace in linear time", () => {
