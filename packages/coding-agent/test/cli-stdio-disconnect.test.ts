@@ -42,7 +42,7 @@ describe("CLI stdio disconnect handling", () => {
 	it("handles EPIPE on stdout cleanly, marks stdout disconnected, and fires onDisconnect once", () => {
 		const fakeStdout = new EventEmitter();
 		const { proc } = createFakeProcess("linux");
-		const disconnects: Array<{ reason: "EPIPE" | "SIGPIPE"; error?: unknown }> = [];
+		const disconnects: Array<{ reason: "EPIPE"; error?: unknown }> = [];
 
 		const dispose = registerStdioDisconnectHandling({
 			stdout: fakeStdout,
@@ -70,7 +70,7 @@ describe("CLI stdio disconnect handling", () => {
 	it("surfaces non-EPIPE stream errors via onUnhandledError or rethrow instead of swallowing them", () => {
 		const fakeStdout = new EventEmitter();
 		const { proc } = createFakeProcess("linux");
-		const disconnects: Array<{ reason: "EPIPE" | "SIGPIPE"; error?: unknown }> = [];
+		const disconnects: Array<{ reason: "EPIPE"; error?: unknown }> = [];
 		const unhandled: unknown[] = [];
 
 		const disposeWithHandler = registerStdioDisconnectHandling({
@@ -106,22 +106,47 @@ describe("CLI stdio disconnect handling", () => {
 		}
 	});
 
-	it("handles SIGPIPE on POSIX and skips SIGPIPE safely on win32", () => {
+	it("suppresses SIGPIPE on POSIX without marking stdout disconnected and skips SIGPIPE safely on win32", () => {
 		const posixStdout = new EventEmitter();
 		const { emitter: posixEmitter, proc: posixProc } = createFakeProcess("linux");
-		const posixDisconnects: Array<"EPIPE" | "SIGPIPE"> = [];
+		const posixDisconnects: Array<{ reason: "EPIPE"; error?: unknown }> = [];
+		const stderrChunks: string[] = [];
 
 		const disposePosix = registerStdioDisconnectHandling({
 			stdout: posixStdout,
 			proc: posixProc,
-			onDisconnect: reason => posixDisconnects.push(reason),
+			onDisconnect: (reason, error) => posixDisconnects.push({ reason, error }),
 		});
 
 		try {
 			expect(posixEmitter.listenerCount("SIGPIPE")).toBe(1);
-			posixEmitter.emit("SIGPIPE");
-			expect(posixDisconnects).toEqual(["SIGPIPE"]);
+			expect(() => posixEmitter.emit("SIGPIPE")).not.toThrow();
+			expect(posixDisconnects).toEqual([]);
+			expect(isStdoutDisconnected(posixStdout)).toBe(false);
+
+			const unattributedEpipe = createErrnoError("EPIPE", "write EPIPE");
+			const exitCodeBeforeStdoutEpipe = handleCliRejection(unattributedEpipe, {
+				stdout: posixStdout,
+				stderr: { write: chunk => stderrChunks.push(chunk), isTTY: false },
+				stack: false,
+			});
+			expect(exitCodeBeforeStdoutEpipe).toBe(1);
+			expect(stderrChunks.join("")).toContain("Error: write EPIPE");
+
+			// A subsequent stdout-specific EPIPE still confirms disconnect and exits cleanly.
+			const stdoutEpipe = createErrnoError("EPIPE", "write EPIPE");
+			posixStdout.emit("error", stdoutEpipe);
 			expect(isStdoutDisconnected(posixStdout)).toBe(true);
+			expect(posixDisconnects).toEqual([{ reason: "EPIPE", error: stdoutEpipe }]);
+
+			const cleanStderrChunks: string[] = [];
+			const exitCodeAfterStdoutEpipe = handleCliRejection(unattributedEpipe, {
+				stdout: posixStdout,
+				stderr: { write: chunk => cleanStderrChunks.push(chunk), isTTY: false },
+				stack: false,
+			});
+			expect(exitCodeAfterStdoutEpipe).toBe(0);
+			expect(cleanStderrChunks).toEqual([]);
 		} finally {
 			disposePosix();
 		}

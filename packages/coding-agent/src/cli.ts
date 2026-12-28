@@ -674,7 +674,7 @@ export interface StdioDisconnectProcess {
 export interface StdioDisconnectOptions {
 	stdout?: StdioDisconnectStream;
 	proc?: StdioDisconnectProcess;
-	onDisconnect?: (reason: "EPIPE" | "SIGPIPE", error?: unknown) => void;
+	onDisconnect?: (reason: "EPIPE", error?: unknown) => void;
 	onUnhandledError?: (error: unknown) => void;
 }
 
@@ -737,8 +737,15 @@ export function handleCliRejection(err: unknown, options?: CliRejectionOptions):
 }
 
 /**
- * Handle broken stdout pipes (`EPIPE` / `SIGPIPE`) so one-shot CLI runs exit cleanly
- * when a downstream consumer closes early (e.g. `veyyon --help | head`).
+ * Handle broken stdout pipes (`EPIPE`) so one-shot CLI runs exit cleanly when a
+ * downstream consumer closes early (e.g. `veyyon --help | head`).
+ *
+ * On POSIX, a no-op `SIGPIPE` listener is installed to suppress abrupt
+ * process-wide termination so the kernel delivers `EPIPE` to the specific
+ * failing stream/fd. Because `SIGPIPE` is process-wide (and can come from any
+ * broken pipe/socket, such as a subprocess stdin pipe), it never marks `stdout`
+ * disconnected or invokes `onDisconnect`; only `stdout`'s own `EPIPE` error
+ * confirms a stdout disconnect.
  *
  * Non-`EPIPE` stream errors are never swallowed: they are routed to `onUnhandledError`
  * when supplied, or rethrown so they surface normally. Returns an idempotent dispose
@@ -758,16 +765,16 @@ export function registerStdioDisconnectHandling(options?: StdioDisconnectOptions
 	let disposed = false;
 	let sigpipeRegistered = false;
 
-	const triggerDisconnect = (reason: "EPIPE" | "SIGPIPE", error?: unknown): void => {
+	const triggerDisconnect = (error?: unknown): void => {
 		disconnectedStdoutStreams.add(stdout);
 		if (disconnected) return;
 		disconnected = true;
-		onDisconnect(reason, error);
+		onDisconnect("EPIPE", error);
 	};
 
 	const handleStdoutError = (error: unknown): void => {
 		if (isBrokenPipeError(error)) {
-			triggerDisconnect("EPIPE", error);
+			triggerDisconnect(error);
 			return;
 		}
 		if (options?.onUnhandledError) {
@@ -777,9 +784,10 @@ export function registerStdioDisconnectHandling(options?: StdioDisconnectOptions
 		throw error;
 	};
 
-	const handleSigpipe = (): void => {
-		triggerDisconnect("SIGPIPE");
-	};
+	// Suppress default process-wide SIGPIPE termination on POSIX so the kernel
+	// surfaces EPIPE on the specific failing stream/fd. Never mark stdout
+	// disconnected here because SIGPIPE can originate from any pipe/socket.
+	const handleSigpipe = (): void => {};
 
 	stdout.on("error", handleStdoutError);
 
