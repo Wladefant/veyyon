@@ -405,6 +405,37 @@ export function applyOpenAIResponsesServiceTierCost(
 	scaleUsageCost(usage, multiplier);
 }
 
+/**
+ * Reconcile token-price estimates with OpenRouter's authoritative account charge.
+ *
+ * Scales the delivered attempt's component costs proportionally to match the
+ * reported charge (or assigns it to `input` when catalog pricing is zero or
+ * unavailable) while preserving any carried `usage.discarded?.cost` in
+ * `usage.cost.total`.
+ */
+export function applyOpenRouterReportedCost(model: Pick<Model, "provider">, usage: Usage, rawUsage: unknown): void {
+	if (model.provider !== "openrouter" || typeof rawUsage !== "object" || rawUsage === null) return;
+	const reportedCost = Reflect.get(rawUsage, "cost");
+	if (typeof reportedCost !== "number" || !Number.isFinite(reportedCost) || reportedCost < 0) return;
+
+	const normalizedCost = reportedCost === 0 ? 0 : reportedCost;
+	const estimatedAttemptCost = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;
+	if (normalizedCost > 0 && Number.isFinite(estimatedAttemptCost) && estimatedAttemptCost > 0) {
+		const scale = normalizedCost / estimatedAttemptCost;
+		usage.cost.input *= scale;
+		usage.cost.output *= scale;
+		usage.cost.cacheRead *= scale;
+		usage.cost.cacheWrite *= scale;
+	} else {
+		// Keep legacy component-only aggregators additive when catalog pricing is unavailable.
+		usage.cost.input = normalizedCost;
+		usage.cost.output = 0;
+		usage.cost.cacheRead = 0;
+		usage.cost.cacheWrite = 0;
+	}
+	usage.cost.total = normalizedCost + (usage.discarded?.cost ?? 0);
+}
+
 export interface OpenAIUsageAccountingInput {
 	promptTokens: number;
 	outputTokens: number;
