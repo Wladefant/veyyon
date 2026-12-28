@@ -1201,7 +1201,12 @@ export class ModelRegistry {
 	#addImplicitDiscoverableProviders(configuredProviders: Set<string>): void {
 		const disabledProviders = disabledProviderIds();
 		for (const runtime of IMPLICIT_LOCAL_RUNTIMES) {
-			if (configuredProviders.has(runtime.provider) || disabledProviders.has(runtime.provider)) continue;
+			if (
+				configuredProviders.has(runtime.provider) ||
+				this.#isProviderDisabled(runtime.provider, disabledProviders)
+			) {
+				continue;
+			}
 			this.#discoverableProviders.push({
 				provider: runtime.provider,
 				api: runtime.api,
@@ -1338,7 +1343,7 @@ export class ModelRegistry {
 			providerFilter
 				? this.#discoverableProviders.filter(provider => providerFilter.has(provider.provider))
 				: this.#discoverableProviders
-		).filter(provider => !disabledProviders.has(provider.provider));
+		).filter(provider => !this.#isProviderDisabled(provider.provider, disabledProviders));
 		const configuredDiscoveriesPromise =
 			selectedDiscoverableProviders.length === 0
 				? Promise.resolve<Model<Api>[]>([])
@@ -1741,7 +1746,7 @@ export class ModelRegistry {
 		];
 		const disabledProviders = disabledProviderIds();
 		const discovers = ({ providerId }: { providerId: string }): boolean =>
-			!disabledProviders.has(providerId) &&
+			!this.#isProviderDisabled(providerId, disabledProviders) &&
 			!configuredDiscoveryProviders.has(providerId) &&
 			(providerFilter ? providerFilter.has(providerId) : true);
 		const standardProviderDescriptors = PROVIDER_DESCRIPTORS.filter(discovers);
@@ -1802,6 +1807,7 @@ export class ModelRegistry {
 		// Append runtime model managers registered by extensions via fetchDynamicModels.
 		for (const { options: managerOpts } of this.#runtimeModelManagers.values()) {
 			if (
+				!this.#isProviderDisabled(managerOpts.providerId, disabledProviders) &&
 				!configuredDiscoveryProviders.has(managerOpts.providerId) &&
 				(!providerFilter || providerFilter.has(managerOpts.providerId))
 			) {
@@ -2053,6 +2059,11 @@ export class ModelRegistry {
 		return available;
 	}
 
+	#isProviderDisabled(provider: string, disabledProviders: ReadonlySet<string> = disabledProviderIds()): boolean {
+		const normalized = provider.trim().toLowerCase();
+		return normalized.length > 0 && disabledProviders.has(normalized);
+	}
+
 	/**
 	 * Availability predicate with per-provider memoization. Auth lookups
 	 * (`authStorage.hasAuth`) and the disabled-provider set are resolved once
@@ -2066,7 +2077,7 @@ export class ModelRegistry {
 			let available = byProvider.get(provider);
 			if (available === undefined) {
 				available =
-					!disabledProviders.has(provider) &&
+					!this.#isProviderDisabled(provider, disabledProviders) &&
 					(this.#keylessProviders.has(provider) || this.authStorage.hasAuth(provider));
 				byProvider.set(provider, available);
 			}
@@ -2139,7 +2150,7 @@ export class ModelRegistry {
 	getDiscoverableProviders(): string[] {
 		const disabledProviders = disabledProviderIds();
 		return this.#discoverableProviders
-			.filter(provider => !disabledProviders.has(provider.provider))
+			.filter(provider => !this.#isProviderDisabled(provider.provider, disabledProviders))
 			.map(provider => provider.provider);
 	}
 
@@ -2151,6 +2162,7 @@ export class ModelRegistry {
 	 * Find a model by provider and ID.
 	 */
 	find(provider: string, modelId: string): Model<Api> | undefined {
+		if (this.#isProviderDisabled(provider)) return undefined;
 		if (this.#models !== undefined) {
 			const models = this.#providerModels.get(provider) ?? [];
 			return resolveProviderModelReference(provider, modelId, models);
@@ -2203,6 +2215,7 @@ export class ModelRegistry {
 			onCredentialSelected?: (credentialId: string) => void;
 		},
 	): Promise<string | undefined> {
+		if (this.#isProviderDisabled(provider)) return undefined;
 		if (this.authStorage.hasRunOAuthPin(provider)) {
 			const config = this.#customProviderApiKeys.get(provider);
 			if (config && !config.fallback) return undefined;
@@ -2242,6 +2255,7 @@ export class ModelRegistry {
 	}
 
 	async #peekApiKeyForProvider(provider: string): Promise<string | undefined> {
+		if (this.#isProviderDisabled(provider)) return undefined;
 		const commandKey = this.#resolveCommandBackedApiKey(provider);
 		if (commandKey.configured && !commandKey.fallback) return commandKey.value;
 		if (this.#keylessProviders.has(provider) && !this.authStorage.hasAuth(provider)) {

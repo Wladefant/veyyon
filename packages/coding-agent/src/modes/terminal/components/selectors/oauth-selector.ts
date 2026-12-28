@@ -163,10 +163,11 @@ export class OAuthSelectorComponent implements Component {
 		// Hide a login entry when either its own id or the provider id it stores credentials under is
 		// disabled, so alias logins (e.g. `openai-codex-device` ⇒ `openai-codex`) disappear alongside
 		// the model provider they authenticate.
-		this.#allProviders = getOAuthProviders().filter(
-			provider =>
-				!disabled.has(provider.id) && !(provider.storeCredentialsAs && disabled.has(provider.storeCredentialsAs)),
-		);
+		this.#allProviders = getOAuthProviders().filter(provider => {
+			const normalizedId = provider.id.trim().toLowerCase();
+			const normalizedTarget = provider.storeCredentialsAs?.trim().toLowerCase();
+			return !disabled.has(normalizedId) && !(normalizedTarget && disabled.has(normalizedTarget));
+		});
 		this.#filteredProviders = this.#allProviders;
 	}
 

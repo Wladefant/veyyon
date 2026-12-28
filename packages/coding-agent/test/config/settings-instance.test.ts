@@ -27,6 +27,7 @@ import * as path from "node:path";
 import { moduleSpecifiersIn, namedImportsFrom, typeOnlyModuleSpecifiersIn } from "@veyyon/utils/module-reach";
 import { resetSettingsForTest, Settings } from "../../src/config/settings";
 import {
+	disabledProviderIds,
 	isSettingsInitialized,
 	registerSettingsTestResetHook,
 	SETTINGS_NOT_INITIALIZED_MESSAGE,
@@ -255,5 +256,20 @@ describe("the slot module is a leaf", () => {
 		expect(typeof store.registerSettingsTestResetHook).toBe("function");
 		expect(store.settings).toBe(settings);
 		expect(store.isSettingsInitialized).toBe(isSettingsInitialized);
+	});
+});
+
+describe("disabledProviderIds", () => {
+	it("returns an empty set before settings are initialized", () => {
+		resetSettingsForTest();
+		expect([...disabledProviderIds()]).toEqual([]);
+	});
+
+	it("trims, lowercases, and drops empty entries", async () => {
+		await Settings.init({
+			inMemory: true,
+			overrides: { disabledProviders: [" AnThRoPiC ", "MyCustom", "   ", ""] },
+		});
+		expect([...disabledProviderIds()]).toEqual(["anthropic", "mycustom"]);
 	});
 });

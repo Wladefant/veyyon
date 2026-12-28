@@ -18,6 +18,7 @@ function model(provider: string, id: string) {
 }
 
 const models = [
+	model("anthropic", "claude-sonnet-4-5"),
 	model("disabled", "foo"),
 	model("disabled", "shared-id"),
 	model("disabled", "only-on-disabled"),
@@ -42,6 +43,45 @@ describe("CLI disabled providers", () => {
 			expect(result.error).toContain('Provider "disabled" is disabled in settings');
 		});
 	}
+
+	test("rejects provider-qualified and bare CLI selectors when disabledProviders entries have whitespace and mixed case", () => {
+		const qualified = resolveCliModel({
+			cliModel: "anthropic/claude-sonnet-4-5",
+			modelRegistry,
+			disabledProviders: [" AnThRoPiC "],
+		});
+		expect(qualified.model).toBeUndefined();
+		expect(qualified.disabledProvider).toBe("anthropic");
+		expect(qualified.error).toContain('Provider "anthropic" is disabled in settings');
+
+		const flagged = resolveCliModel({
+			cliProvider: "anthropic",
+			cliModel: "claude-sonnet-4-5",
+			modelRegistry,
+			disabledProviders: [" AnThRoPiC "],
+		});
+		expect(flagged.model).toBeUndefined();
+		expect(flagged.disabledProvider).toBe("anthropic");
+
+		const bare = resolveCliModel({
+			cliModel: "only-on-disabled",
+			modelRegistry,
+			disabledProviders: ["  DiSaBlEd  "],
+		});
+		expect(bare.model).toBeUndefined();
+		expect(bare.disabledProvider).toBe("disabled");
+	});
+
+	test("ignores whitespace-only entries in disabledProviders", () => {
+		const result = resolveCliModel({
+			cliModel: "shared-id",
+			modelRegistry,
+			disabledProviders: ["   ", "  DiSaBlEd  "],
+		});
+		expect(result.model?.provider).toBe("enabled");
+		expect(result.error).toBeUndefined();
+		expect(result.disabledProvider).toBeUndefined();
+	});
 
 	test("matches a mixed-case disabled set before selecting a shared id", () => {
 		const result = resolveCliModel({
