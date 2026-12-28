@@ -22,6 +22,7 @@ import {
 	isCopilotModelNotSupported,
 	STREAM_BEFORE_MESSAGE_START_PATTERN,
 	STREAM_EVENT_ORDER_PATTERN,
+	STREAM_PARSE_DIAGNOSTIC_PATTERN,
 	STREAM_PARSE_TRUNCATION_PATTERN,
 } from "./domains/network";
 import { matchesOverflowText } from "./domains/request";
@@ -406,6 +407,7 @@ export function isContextOverflow(message: ContextOverflowMessage, contextWindow
 
 /** Transient stream corruption where the response was truncated mid-JSON. */
 export function isTransientStreamParseError(error: unknown): boolean {
+	if (typeof error === "string") return STREAM_PARSE_DIAGNOSTIC_PATTERN.test(error);
 	return error instanceof Error && STREAM_PARSE_TRUNCATION_PATTERN.test(error.message);
 }
 

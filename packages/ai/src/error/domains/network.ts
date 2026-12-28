@@ -89,6 +89,13 @@ export const STREAM_BEFORE_MESSAGE_START_PATTERN = /before message_start/i;
  */
 export const STREAM_PARSE_TRUNCATION_PATTERN =
 	/unterminated string|unexpected end of json input|unexpected end of data|unexpected eof|end of file|eof while parsing|truncated/i;
+/**
+ * Persisted diagnostic form of {@link STREAM_PARSE_TRUNCATION_PATTERN}: recognizes explicit
+ * stream JSON/EOF parser diagnostics in raw strings (`errorMessage`, `stopDetails.explanation`)
+ * without matching broad prose such as bare `"truncated"` or `"end of file"`.
+ */
+export const STREAM_PARSE_DIAGNOSTIC_PATTERN =
+	/(?:json parse error:\s*(?:unterminated string|unexpected end of json input|unexpected end of data|unexpected eof|end of file|eof while parsing|truncated)|json\.parse:\s*(?:unterminated string|unexpected end of data)|unexpected end of json input|unexpected eof|eof while parsing)/i;
 /** `stream event order`: the envelope's events did not arrive in the order the protocol states. */
 export const STREAM_EVENT_ORDER_PATTERN = /stream event order|before message_start/i;
 const STREAM_CORRUPTION_EXTRA_PATTERN = /bad record mac|stream error.*received from peer|(?<![\w-])1302(?![\w-])/i;
