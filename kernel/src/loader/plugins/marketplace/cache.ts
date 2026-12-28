@@ -54,6 +54,35 @@ export function getCachedPluginPath(
 	return path.join(cacheDir, `${marketplace}___${pluginName}___${version}`);
 }
 
+async function copyPluginTree(src: string, dest: string): Promise<void> {
+	const resolvedSrc = path.resolve(src);
+	const resolvedDest = path.resolve(dest);
+	const rel = path.relative(resolvedSrc, resolvedDest);
+	if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) {
+		throw new Error(`Cannot copy ${src} into its own descendant ${dest}`);
+	}
+	const stats = await fs.lstat(resolvedSrc);
+	if (stats.isSymbolicLink()) {
+		const target = await fs.readlink(resolvedSrc);
+		const isDirTarget = await fs
+			.stat(resolvedSrc)
+			.then(s => s.isDirectory())
+			.catch(() => false);
+		await fs.symlink(target, resolvedDest, process.platform === "win32" && isDirTarget ? "junction" : undefined);
+		return;
+	}
+	if (stats.isDirectory()) {
+		await fs.mkdir(resolvedDest, { recursive: true });
+		const entries = await fs.readdir(resolvedSrc, { withFileTypes: true });
+		for (const entry of entries) {
+			await copyPluginTree(path.join(resolvedSrc, entry.name), path.join(resolvedDest, entry.name));
+		}
+		return;
+	}
+	await fs.mkdir(path.dirname(resolvedDest), { recursive: true });
+	await fs.copyFile(resolvedSrc, resolvedDest);
+}
+
 /**
  * Copy `sourcePath` into the cache, returning the absolute cache path.
  *
@@ -73,10 +102,11 @@ export async function cachePlugin(
 	await fs.mkdir(cacheDir, { recursive: true });
 
 	// Copy to a staging directory first, then atomically rename into place.
-	// This prevents destroying an active install if fs.cp fails mid-copy.
+	// This avoids destroying an active install on a partial copy and avoids
+	// ancestor stat walks (`fs.cp`) that fail under restricted outer parent ACLs.
 	const stagingPath = `${targetPath}.staging-${Date.now()}`;
 	try {
-		await fs.cp(sourcePath, stagingPath, { recursive: true });
+		await copyPluginTree(sourcePath, stagingPath);
 		await fs.rm(targetPath, { recursive: true, force: true });
 		await fs.rename(stagingPath, targetPath);
 	} catch (err) {

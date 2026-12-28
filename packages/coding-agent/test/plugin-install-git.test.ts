@@ -571,4 +571,123 @@ describe("PluginManager.install with git sources", () => {
 			expect(await fs.readdir(pluginsNodeModules)).toEqual([]);
 		});
 	}
+
+	test("upgrades a git plugin by bare name from its recorded source, keeping it disabled", async () => {
+		await fs.writeFile(
+			pluginsPkgJson,
+			JSON.stringify(
+				{ name: "veyyon-plugins", private: true, dependencies: { "ida-mcp": "github:HexRaysSA/ida-mcp#latest" } },
+				null,
+				2,
+			),
+		);
+		const seedDir = path.join(pluginsNodeModules, "ida-mcp");
+		await fs.mkdir(seedDir, { recursive: true });
+		await fs.writeFile(path.join(seedDir, "package.json"), JSON.stringify({ name: "ida-mcp", version: "1.0.0" }));
+		await fs.writeFile(
+			path.join(tmpRoot, "veyyon-plugins.lock.json"),
+			JSON.stringify({
+				plugins: { "ida-mcp": { version: "1.0.0", enabledFeatures: null, enabled: false } },
+				settings: {},
+			}),
+		);
+		const cacheDir = path.join(tmpRoot, "bun-cache");
+		await fs.mkdir(cacheDir);
+
+		const spawnedCommands: string[][] = [];
+		mockBunSpawn((cmd: string[]) => {
+			spawnedCommands.push([...cmd]);
+			const stdout = cmd[1] === "pm" ? textStream(`${cacheDir}\n`) : emptyStream();
+			const prepare =
+				cmd[1] === "update"
+					? fs.writeFile(path.join(seedDir, "package.json"), JSON.stringify({ name: "ida-mcp", version: "2.0.0" }))
+					: Promise.resolve();
+			return { pid: 1, stdout, stderr: emptyStream(), exited: prepare.then(() => 0) } as Subprocess;
+		});
+
+		const { from, plugin } = await new PluginManager(tmpRoot).upgrade("ida-mcp");
+
+		expect(from).toBe("1.0.0");
+		expect(plugin.version).toBe("2.0.0");
+		expect(plugin.enabled).toBe(false);
+		expect(spawnedCommands).toEqual([
+			["bun", "install", "github:HexRaysSA/ida-mcp#latest"],
+			["bun", "pm", "cache"],
+			["bun", "update", "ida-mcp"],
+		]);
+		const lock = JSON.parse(await fs.readFile(path.join(tmpRoot, "veyyon-plugins.lock.json"), "utf8"));
+		expect(lock.plugins["ida-mcp"]).toEqual({ version: "2.0.0", enabledFeatures: null, enabled: false });
+	});
+
+	test("upgrades an npm plugin by scoped name and prunes removed features", async () => {
+		await fs.writeFile(
+			pluginsPkgJson,
+			JSON.stringify({ name: "veyyon-plugins", private: true, dependencies: { "@acme/search": "^1.0.0" } }, null, 2),
+		);
+		const seedDir = path.join(pluginsNodeModules, "@acme", "search");
+		await fs.mkdir(seedDir, { recursive: true });
+		await fs.writeFile(
+			path.join(seedDir, "package.json"),
+			JSON.stringify({
+				name: "@acme/search",
+				version: "1.0.0",
+				veyyon: { features: { web: {}, legacy: {} } },
+			}),
+		);
+		await fs.writeFile(
+			path.join(tmpRoot, "veyyon-plugins.lock.json"),
+			JSON.stringify({
+				plugins: { "@acme/search": { version: "1.0.0", enabledFeatures: ["web", "legacy"], enabled: true } },
+				settings: {},
+			}),
+		);
+
+		const spawnedCommands: string[][] = [];
+		mockBunSpawn((cmd: string[]) => {
+			spawnedCommands.push([...cmd]);
+			const prepare = fs.writeFile(
+				path.join(seedDir, "package.json"),
+				JSON.stringify({
+					name: "@acme/search",
+					version: "1.4.0",
+					veyyon: { features: { web: {} } },
+				}),
+			);
+			return { pid: 1, stdout: emptyStream(), stderr: emptyStream(), exited: prepare.then(() => 0) } as Subprocess;
+		});
+
+		const { from, plugin } = await new PluginManager(tmpRoot).upgrade("@acme/search");
+
+		expect(from).toBe("1.0.0");
+		expect(plugin.version).toBe("1.4.0");
+		expect(plugin.enabledFeatures).toEqual(["web"]);
+		expect(plugin.enabled).toBe(true);
+		expect(spawnedCommands).toEqual([["bun", "install", "@acme/search"]]);
+		const lock = JSON.parse(await fs.readFile(path.join(tmpRoot, "veyyon-plugins.lock.json"), "utf8"));
+		expect(lock.plugins["@acme/search"]).toEqual({ version: "1.4.0", enabledFeatures: ["web"], enabled: true });
+	});
+
+	test("refuses to upgrade plugins that are missing or backed by a local path", async () => {
+		await expect(new PluginManager(tmpRoot).upgrade("ida-mcp")).rejects.toThrow(/ida-mcp is not installed/);
+
+		await fs.writeFile(
+			pluginsPkgJson,
+			JSON.stringify(
+				{ name: "veyyon-plugins", private: true, dependencies: { "local-dep": "file:../local-dep" } },
+				null,
+				2,
+			),
+		);
+		await fs.writeFile(
+			path.join(tmpRoot, "veyyon-plugins.lock.json"),
+			JSON.stringify({
+				plugins: { "linked-dev": { version: "0.1.0", enabledFeatures: null, enabled: true } },
+				settings: {},
+			}),
+		);
+
+		const mgr = new PluginManager(tmpRoot);
+		await expect(mgr.upgrade("linked-dev")).rejects.toThrow(/linked from a local path/);
+		await expect(mgr.upgrade("local-dep")).rejects.toThrow(/installed from a local path/);
+	});
 });
