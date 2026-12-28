@@ -113,11 +113,14 @@ function hasUnrepresentableGoogleEnumConstraint(
 	insideSchemaMap = false,
 	seenSchemas = new Set<object>(),
 	seenMaps = new Set<object>(),
+	validEnumArrays = new Set<readonly unknown[]>(),
 ): boolean {
 	if (Array.isArray(value)) {
 		if (seenSchemas.has(value)) return false;
 		seenSchemas.add(value);
-		return value.some(entry => hasUnrepresentableGoogleEnumConstraint(entry, false, seenSchemas, seenMaps));
+		return value.some(entry =>
+			hasUnrepresentableGoogleEnumConstraint(entry, false, seenSchemas, seenMaps, validEnumArrays),
+		);
 	}
 	if (!isRecord(value)) return false;
 	const seen = insideSchemaMap ? seenMaps : seenSchemas;
@@ -128,7 +131,7 @@ function hasUnrepresentableGoogleEnumConstraint(
 		for (const key in value) {
 			if (
 				Object.hasOwn(value, key) &&
-				hasUnrepresentableGoogleEnumConstraint(value[key], false, seenSchemas, seenMaps)
+				hasUnrepresentableGoogleEnumConstraint(value[key], false, seenSchemas, seenMaps, validEnumArrays)
 			) {
 				return true;
 			}
@@ -136,11 +139,12 @@ function hasUnrepresentableGoogleEnumConstraint(
 		return false;
 	}
 
-	if (
-		Array.isArray(value.enum) &&
-		(value.enum.length === 0 || value.enum.some(enumValue => typeof enumValue !== "string"))
-	) {
-		return true;
+	const enumValues = value.enum;
+	if (Array.isArray(enumValues) && !validEnumArrays.has(enumValues)) {
+		if (enumValues.length === 0 || enumValues.some(enumValue => typeof enumValue !== "string")) {
+			return true;
+		}
+		validEnumArrays.add(enumValues);
 	}
 	if (Object.hasOwn(value, "const") && typeof value.const !== "string") return true;
 
@@ -148,7 +152,10 @@ function hasUnrepresentableGoogleEnumConstraint(
 		if (!Object.hasOwn(value, key)) continue;
 		const child = value[key];
 		const childKind = classifySchemaChild(key, child);
-		if (childKind && hasUnrepresentableGoogleEnumConstraint(child, childKind === "map", seenSchemas, seenMaps)) {
+		if (
+			childKind &&
+			hasUnrepresentableGoogleEnumConstraint(child, childKind === "map", seenSchemas, seenMaps, validEnumArrays)
+		) {
 			return true;
 		}
 	}

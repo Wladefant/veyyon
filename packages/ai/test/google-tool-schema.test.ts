@@ -730,6 +730,25 @@ describe("normalizeSchemaForGoogle parity with python-genai process_schema", () 
 		expect(normalizeSchemaForGoogle({ not: { properties: shared, items: shared } })).toEqual({});
 	});
 
+	it("caches validated shared enum arrays across negated anyOf branches", () => {
+		let elementReads = 0;
+		const rawValues = ["", "a", "b"];
+		const values = new Proxy(rawValues, {
+			get(target, prop, receiver) {
+				if (prop === "0") elementReads += 1;
+				return Reflect.get(target, prop, receiver);
+			},
+		});
+		const anyOf = Array.from({ length: 16 }, () => ({ enum: values }));
+
+		expect(normalizeSchemaForGoogle({ not: { anyOf: [...anyOf, { const: 1 }] } })).toEqual({});
+		// One pass during Zod decontamination + one validation pass in hasUnrepresentableGoogleEnumConstraint.
+		expect(elementReads).toBeLessThanOrEqual(2);
+		expect(normalizeSchemaForGoogle({ not: { anyOf } })).toEqual({
+			not: { anyOf: anyOf.map(() => ({ type: "string", enum: rawValues })) },
+		});
+	});
+
 	it("preserves negated enum semantics inside object properties, items, and anyOf", () => {
 		expect(
 			normalizeSchemaForGoogle({

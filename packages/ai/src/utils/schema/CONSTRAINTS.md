@@ -79,7 +79,7 @@ Schemas sent on the Google JSON Schema path MUST follow:
 
 3. **`const` is converted to `enum` (string-only on Google)**
    - If `const` exists, schema uses/merges `enum` with the const value.
-   - Google's `enum` field accepts non-empty string values only: positive schemas drop empty or non-string `enum` arrays while keeping their inferred/declared `type`.
+   - Google's `enum` field requires a non-empty array of string values (e.g., `enum: [""]` survives normalization while `enum: []` is omitted): positive schemas drop empty or non-string `enum` arrays while keeping their inferred/declared `type`.
    - When a `not` subschema contains an unrepresentable (empty or non-string) `enum` or non-string `const` in any schema-valued descendant, the enclosing `not` keyword is omitted instead of dropping only the inner enum (which would widen the negated subschema and tighten or invert the negation).
 
 4. **Object schemas get an explicit properties map**
