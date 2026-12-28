@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Recover completed tool calls after transient stream JSON parse failures while keeping incomplete, unknown, refused, and sensitive calls non-executable ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 7c6d691c1089).
 - Cancelling a run while a non-interruptible tool continues after a peer IRC interrupt now attributes its skip placeholder to `cancelled-run` instead of `irc` ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Attach the failed request's credential identity (`usage.credentialId` or the credential selected by `withAuth`) to compaction summarization errors so outer retry parking attributes quota refusals to the exact credential that failed ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Preserve the pre-stream credential identity reported via `onCredentialSelected` on finalized assistant messages when a custom `streamFn` omits `usage.credentialId` and did not run a post-seed auth retry ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).

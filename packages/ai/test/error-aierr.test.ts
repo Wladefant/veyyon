@@ -151,4 +151,103 @@ describe("aierr flag helpers", () => {
 		expect(AIError.retriable(AIError.create(AIError.Flag.Transient))).toBe(true);
 		expect(AIError.retriable(AIError.create(AIError.Flag.UsageLimit))).toBe(true);
 	});
+
+	it("recognizes explicit transient stream parse diagnostics without broad text false positives", () => {
+		const message = "JSON Parse error: Unterminated string";
+		expect(AIError.isTransientStreamParseError(new Error(message))).toBe(true);
+		expect(AIError.isTransientStreamParseError(new Error("response truncated"))).toBe(true);
+		expect(AIError.isTransientStreamParseError(new Error("rate_limit_error"))).toBe(false);
+		expect(AIError.isTransientStreamParseError(new Error("401 Unauthorized"))).toBe(false);
+		expect(AIError.isTransientStreamParseError(new Error("Request was aborted"))).toBe(false);
+		expect(AIError.isTransientStreamParseError(message)).toBe(true);
+		expect(AIError.isTransientStreamParseError("Unexpected end of JSON input")).toBe(true);
+		expect(AIError.isTransientStreamParseError("SyntaxError: Unexpected end of JSON input")).toBe(true);
+		expect(AIError.isTransientStreamParseError("JSON Parse error: Unexpected EOF")).toBe(true);
+		expect(AIError.isTransientStreamParseError("Unterminated string in JSON")).toBe(true);
+		expect(AIError.isTransientStreamParseError("Unterminated string in JSON at position 42")).toBe(true);
+		expect(AIError.isTransientStreamParseError("Unterminated string in JSON at position 42 (line 1 column 43)")).toBe(
+			true,
+		);
+		expect(AIError.isTransientStreamParseError("JSON.parse: unexpected end of data at line 1 column 8")).toBe(true);
+		expect(
+			AIError.isTransientStreamParseError("JSON.parse: unexpected end of data at line 1 column 8 of the JSON data"),
+		).toBe(true);
+		expect(AIError.isTransientStreamParseError("JSON.parse: unterminated string literal")).toBe(true);
+		expect(AIError.isTransientStreamParseError("JSON Parse error: truncated")).toBe(true);
+		expect(AIError.isTransientStreamParseError("Unexpected EOF")).toBe(true);
+		expect(AIError.isTransientStreamParseError("Unexpected EOF while parsing JSON")).toBe(true);
+		expect(AIError.isTransientStreamParseError("Unexpected EOF (line 1, column 12)")).toBe(true);
+		expect(AIError.isTransientStreamParseError("SSE parse error: unexpected EOF")).toBe(true);
+		expect(AIError.isTransientStreamParseError("EOF while parsing")).toBe(true);
+		expect(AIError.isTransientStreamParseError("EOF while parsing a value at line 1 column 12")).toBe(true);
+		expect(AIError.isTransientStreamParseError("truncated")).toBe(false);
+		expect(AIError.isTransientStreamParseError("end of file")).toBe(false);
+		expect(AIError.isTransientStreamParseError("Unexpected token in JSON")).toBe(false);
+		expect(AIError.isTransientStreamParseError("rate_limit_error")).toBe(false);
+		expect(AIError.isTransientStreamParseError("401 Unauthorized")).toBe(false);
+		expect(AIError.isTransientStreamParseError("401 Unauthorized: unexpected EOF in credentials file")).toBe(false);
+		expect(
+			AIError.isTransientStreamParseError(new Error("401 Unauthorized: unexpected EOF in credentials file")),
+		).toBe(false);
+		expect(AIError.isTransientStreamParseError("403 Forbidden: JSON Parse error: Unexpected EOF")).toBe(false);
+		expect(AIError.isTransientStreamParseError("400 Bad Request: Unexpected end of JSON input")).toBe(false);
+		expect(AIError.isTransientStreamParseError("404 Not Found: Unexpected end of JSON input")).toBe(false);
+		expect(AIError.isTransientStreamParseError("422 Unprocessable Entity: Unexpected end of JSON input")).toBe(false);
+		expect(AIError.isTransientStreamParseError("429 Too Many Requests: Unexpected end of JSON input")).toBe(false);
+		expect(AIError.isTransientStreamParseError("unexpected EOF in credentials file")).toBe(false);
+		expect(AIError.isTransientStreamParseError("Unexpected EOF in JSON credentials file")).toBe(false);
+		expect(AIError.isTransientStreamParseError("JSON Parse error: Unexpected EOF in credentials file")).toBe(false);
+		expect(AIError.isTransientStreamParseError(new Error("unexpected EOF in credentials file"))).toBe(false);
+		expect(AIError.isTransientStreamParseError(new Error("Unexpected EOF in JSON credentials file"))).toBe(false);
+		expect(
+			AIError.isTransientStreamParseError(new Error("JSON Parse error: Unexpected EOF in credentials file")),
+		).toBe(false);
+		expect(AIError.isTransientStreamParseError("EOF while parsing credentials file")).toBe(false);
+		expect(AIError.isTransientStreamParseError("Request was aborted")).toBe(false);
+		expect(AIError.isTransientStreamParseError("")).toBe(false);
+		expect(AIError.isTransientStreamParseError(undefined)).toBe(false);
+		expect(AIError.isTransientStreamParseError(null)).toBe(false);
+		expect(AIError.isTransientStreamParseError({ message: "Unexpected end of JSON input" })).toBe(false);
+		expect(AIError.isTransientStreamParseError(`JSON Parse error:${" ".repeat(50_000)}x`)).toBe(false);
+		expect(AIError.isTransientStreamParseError(`Unexpected EOF${" ".repeat(50_000)}x`)).toBe(false);
+		expect(AIError.isTransientStreamParseError(`${" ".repeat(50_000)}x`)).toBe(false);
+		expect(
+			AIError.isTransientStreamParseError(
+				new Error("Unexpected EOF\n    at JSON.parse (<anonymous>)\n    at read (/repo/src/stream.ts:1:1)"),
+			),
+		).toBe(true);
+		expect(
+			AIError.isTransientStreamParseError(new AIError.ProviderHttpError("Unexpected end of JSON input", 401)),
+		).toBe(false);
+		expect(AIError.isTransientStreamParseError(Object.assign(new Error("Unexpected EOF"), { statusCode: 429 }))).toBe(
+			false,
+		);
+		expect(AIError.isTransientStreamParseError(Object.assign(new Error("Unexpected EOF"), { status: 500 }))).toBe(
+			false,
+		);
+		expect(
+			AIError.isTransientStreamParseError(
+				Object.assign(new Error("Unexpected EOF"), { status: "error", response: { status: 401 } }),
+			),
+		).toBe(false);
+		expect(
+			AIError.isTransientStreamParseError(
+				Object.assign(new Error("Unexpected EOF"), { status: 0, statusCode: 503 }),
+			),
+		).toBe(false);
+		expect(
+			AIError.isTransientStreamParseError(
+				Object.assign(new Error("Unexpected EOF"), { status: " ".repeat(50_000), response: { status: "502" } }),
+			),
+		).toBe(false);
+	});
+
+	it("rejects inline stack= text with huge whitespace in linear time", () => {
+		const pathological = new Error(`Unexpected EOF stack=error${" ".repeat(16_000)}x`);
+		const start = performance.now();
+		const result = AIError.isTransientStreamParseError(pathological);
+		const elapsedMs = performance.now() - start;
+		expect(result).toBe(false);
+		expect(elapsedMs).toBeLessThan(50);
+	});
 });

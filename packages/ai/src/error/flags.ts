@@ -22,7 +22,8 @@ import {
 	isCopilotModelNotSupported,
 	STREAM_BEFORE_MESSAGE_START_PATTERN,
 	STREAM_EVENT_ORDER_PATTERN,
-	STREAM_PARSE_TRUNCATION_PATTERN,
+	STREAM_PARSE_DIAGNOSTIC_PATTERN,
+	STREAM_TRUNCATED_RESPONSE_PATTERN,
 } from "./domains/network";
 import { matchesOverflowText } from "./domains/request";
 import type { Signal } from "./domains/types";
@@ -404,9 +405,60 @@ export function isContextOverflow(message: ContextOverflowMessage, contextWindow
 // decides what it means; these two predicates are the identity questions the providers ask about a
 // stream they were reading when it broke.
 
+function withoutJsStackLines(message: string): string {
+	if (!message.includes("\n")) return message;
+	return message
+		.split("\n")
+		.filter(line => !/^\s+at\s/.test(line))
+		.join("\n");
+}
+
+function parseHttpStatusCode(candidate: unknown): number | undefined {
+	if (typeof candidate === "number") {
+		return Number.isInteger(candidate) && candidate >= 400 && candidate <= 599 ? candidate : undefined;
+	}
+	if (typeof candidate === "string") {
+		if (candidate.length < 3 || candidate.length > 32) return undefined;
+		const trimmed = candidate.trim();
+		if (trimmed.length === 3 && /^\d{3}$/.test(trimmed)) {
+			const parsed = Number(trimmed);
+			if (parsed >= 400 && parsed <= 599) return parsed;
+		}
+	}
+	return undefined;
+}
+
+function structuredHttpStatus(error: unknown, depth = 0): number | undefined {
+	if (!error || typeof error !== "object" || depth > 2) return undefined;
+	const info = error as {
+		status?: unknown;
+		statusCode?: unknown;
+		response?: { status?: unknown } | null;
+		cause?: unknown;
+	};
+	const response =
+		info.response && typeof info.response === "object" ? (info.response as { status?: unknown }) : undefined;
+	for (const candidate of [info.status, info.statusCode, response?.status]) {
+		const parsed = parseHttpStatusCode(candidate);
+		if (parsed !== undefined) return parsed;
+	}
+	return structuredHttpStatus(info.cause, depth + 1);
+}
+
 /** Transient stream corruption where the response was truncated mid-JSON. */
 export function isTransientStreamParseError(error: unknown): boolean {
-	return error instanceof Error && STREAM_PARSE_TRUNCATION_PATTERN.test(error.message);
+	if (typeof error === "string") {
+		const trimmed = error.trim();
+		return trimmed.length > 0 && STREAM_PARSE_DIAGNOSTIC_PATTERN.test(trimmed);
+	}
+	if (!(error instanceof Error)) return false;
+	const httpStatus = structuredHttpStatus(error);
+	if (httpStatus !== undefined && httpStatus >= 400 && httpStatus < 600) return false;
+	const trimmed = withoutJsStackLines(error.message).trim();
+	return (
+		trimmed.length > 0 &&
+		(STREAM_PARSE_DIAGNOSTIC_PATTERN.test(trimmed) || STREAM_TRUNCATED_RESPONSE_PATTERN.test(trimmed))
+	);
 }
 
 /** Any malformed stream-envelope error (prefix-tagged or out-of-order events). */

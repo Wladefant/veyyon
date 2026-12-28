@@ -14,6 +14,7 @@ import type {
 	InstrumentationLevel,
 	Model,
 	SimpleStreamOptions,
+	ToolCall,
 	ToolCallStatus,
 	ToolChoice,
 	ToolResultMessage,
@@ -137,7 +138,10 @@ export const STREAM_INTERRUPTED_AFTER_CONTENT_STOP_DETAIL = "stream_interrupted_
 /** Sentinel returned by the abort race in `streamAssistantResponse`. */
 const ABORTED: unique symbol = Symbol("agent-loop-aborted");
 
-const EMPTY_STRING_SET: ReadonlySet<string> = new Set<string>();
+const EMPTY_COMPLETED_TOOL_CALLS: ReadonlyCompletedToolCalls = {
+	blocks: new Set<ToolCall>(),
+	byIndex: new Map<number, CompletedToolCallEntry>(),
+};
 
 /**
  * Cap on consecutive re-samples triggered by a non-terminal stop
@@ -1043,7 +1047,7 @@ async function endAbortedRun(run: LoopRun): Promise<true> {
 	const message = emitAbortedAssistantMessage(
 		null,
 		false,
-		EMPTY_STRING_SET,
+		EMPTY_COMPLETED_TOOL_CALLS,
 		run.context,
 		run.config,
 		run.stream,
@@ -1758,7 +1762,10 @@ class AssistantTurnStream {
 	 */
 	readonly #requestStartedAt: number;
 	/** Tool calls whose `toolcall_end` the provider delivered: only these survive an abort or an error. */
-	readonly #completedToolCallIds = new Set<string>();
+	readonly #completedToolCalls: CompletedToolCalls = {
+		blocks: new Set(),
+		byIndex: new Map(),
+	};
 	#partial: AssistantMessage | null = null;
 	/** Whether the partial is the context's last message, announced by a `message_start`. */
 	#addedPartial = false;
@@ -1855,7 +1862,7 @@ class AssistantTurnStream {
 				this.#partial = event.partial;
 				if (this.#addedPartial) {
 					context.messages[context.messages.length - 1] = event.partial;
-					this.#completedToolCallIds.clear();
+					this.#clearCompletedToolCalls();
 					this.#publishUpdate(event, event.partial);
 				} else {
 					context.messages.push(event.partial);
@@ -1876,7 +1883,7 @@ class AssistantTurnStream {
 			case "image_end":
 				if (!this.#partial) break;
 				if (event.type === "toolcall_end") {
-					this.#completedToolCallIds.add(event.toolCall.id);
+					this.#recordCompletedToolCall(event);
 				}
 				this.#partial = event.partial;
 				context.messages[context.messages.length - 1] = event.partial;
@@ -1905,7 +1912,7 @@ class AssistantTurnStream {
 	async #commitFinal(response: AssistantMessageEventStream, eventType: "done" | "error"): Promise<AssistantMessage> {
 		const { context, config, stream } = this.#run;
 		const result = recoverTransientErrorToolTurn(
-			retainCompletedToolCalls(await response.result(), this.#completedToolCallIds),
+			retainCompletedToolCalls(await response.result(), this.#completedToolCalls),
 			context.tools ?? [],
 		);
 		this.#rejectHarmonyLeak(result);
@@ -1964,7 +1971,7 @@ class AssistantTurnStream {
 		const aborted = emitAbortedAssistantMessage(
 			this.#partial,
 			this.#addedPartial,
-			this.#completedToolCallIds,
+			this.#completedToolCalls,
 			context,
 			config,
 			stream,
@@ -2051,14 +2058,34 @@ class AssistantTurnStream {
 			case "error":
 				return false;
 			case "start":
-				this.#completedToolCallIds.clear();
+				this.#clearCompletedToolCalls();
 				break;
 			case "toolcall_end":
-				this.#completedToolCallIds.add(event.toolCall.id);
+				this.#recordCompletedToolCall(event);
 				break;
 		}
 		this.#partial = event.partial;
 		return true;
+	}
+
+	#clearCompletedToolCalls(): void {
+		this.#completedToolCalls.blocks.clear();
+		this.#completedToolCalls.byIndex.clear();
+	}
+
+	#recordCompletedToolCall(event: Extract<AssistantMessageEvent, { type: "toolcall_end" }>): void {
+		this.#completedToolCalls.blocks.add(event.toolCall);
+		const partialBlock = event.partial.content[event.contentIndex];
+		const matchedPartialBlock =
+			partialBlock?.type === "toolCall" && partialBlock.id === event.toolCall.id ? partialBlock : undefined;
+		if (matchedPartialBlock) {
+			this.#completedToolCalls.blocks.add(matchedPartialBlock);
+		}
+		this.#completedToolCalls.byIndex.set(event.contentIndex, {
+			block: matchedPartialBlock ?? event.toolCall,
+			id: event.toolCall.id,
+			name: event.toolCall.name,
+		});
 	}
 
 	/**
@@ -2138,9 +2165,59 @@ function completedStreamedArguments(block: StreamingPartialJsonCarrier): Record<
  * kept, with those arguments, rather than deleted and misreported: see
  * {@link completedStreamedArguments}.
  */
+interface CompletedToolCallEntry {
+	readonly block: ToolCall;
+	readonly id: string;
+	readonly name: string;
+}
+
+interface ReadonlyCompletedToolCalls {
+	readonly blocks: ReadonlySet<ToolCall>;
+	readonly byIndex: ReadonlyMap<number, CompletedToolCallEntry>;
+}
+
+interface CompletedToolCalls {
+	readonly blocks: Set<ToolCall>;
+	readonly byIndex: Map<number, CompletedToolCallEntry>;
+}
+
+function isCompletedToolCall(
+	block: ToolCall,
+	contentIndex: number,
+	content: AssistantMessage["content"],
+	completedToolCalls: ReadonlyCompletedToolCalls,
+): boolean {
+	if (completedToolCalls.blocks.has(block)) return true;
+	const entry = completedToolCalls.byIndex.get(contentIndex);
+	if (entry === undefined) return false;
+	if (entry.id !== block.id || entry.name !== block.name) return false;
+	if (entry.block !== block && content.includes(entry.block)) return false;
+	return true;
+}
+
+function normalizePolicyStopKind(value: string | null | undefined): "refusal" | "sensitive" | null {
+	const normalized = value?.trim().toLowerCase();
+	return normalized === "refusal" || normalized === "sensitive" ? normalized : null;
+}
+
+function policyStopCategory(stopDetails: AssistantMessage["stopDetails"]): "refusal" | "sensitive" | null {
+	return normalizePolicyStopKind(stopDetails?.type) ?? normalizePolicyStopKind(stopDetails?.category);
+}
+
+function wrapInterruptedStopDetails(message: AssistantMessage): NonNullable<AssistantMessage["stopDetails"]> {
+	if (message.stopDetails?.type === STREAM_INTERRUPTED_AFTER_CONTENT_STOP_DETAIL) {
+		return message.stopDetails;
+	}
+	return {
+		type: STREAM_INTERRUPTED_AFTER_CONTENT_STOP_DETAIL,
+		category: policyStopCategory(message.stopDetails) ?? message.stopDetails?.type ?? null,
+		explanation: message.stopDetails?.explanation ?? message.errorMessage ?? null,
+	};
+}
+
 function retainCompletedToolCalls(
 	message: AssistantMessage,
-	completedToolCallIds: ReadonlySet<string>,
+	completedToolCalls: ReadonlyCompletedToolCalls,
 ): AssistantMessage {
 	if (message.stopReason !== "error" && message.stopReason !== "aborted") return message;
 	const incompleteToolCalls: IncompleteToolCall[] = [];
@@ -2150,12 +2227,12 @@ function retainCompletedToolCalls(
 	// on `incompleteToolCalls.length === 0` alone would throw that rewrite away and
 	// replay the tolerant partial parse the streaming block was carrying.
 	let settledAny = false;
-	for (const block of message.content) {
+	for (const [contentIndex, block] of message.content.entries()) {
 		if (block.type !== "toolCall") {
 			content.push(block);
 			continue;
 		}
-		if (completedToolCallIds.has(block.id)) {
+		if (isCompletedToolCall(block, contentIndex, message.content, completedToolCalls)) {
 			content.push(block);
 			continue;
 		}
@@ -2174,14 +2251,7 @@ function retainCompletedToolCalls(
 		...message,
 		content,
 		incompleteToolCalls,
-		stopDetails:
-			message.stopDetails?.type === STREAM_INTERRUPTED_AFTER_CONTENT_STOP_DETAIL
-				? message.stopDetails
-				: {
-						type: STREAM_INTERRUPTED_AFTER_CONTENT_STOP_DETAIL,
-						category: message.stopDetails?.type ?? null,
-						explanation: message.stopDetails?.explanation ?? message.errorMessage ?? null,
-					},
+		stopDetails: wrapInterruptedStopDetails(message),
 	};
 }
 
@@ -2265,6 +2335,13 @@ function storedToolCallIds(messages: readonly AgentMessage[], skipTrailing: bool
 	return ids;
 }
 
+function isRecoverableStreamDiagnostic(text: string): boolean {
+	if (AIError.isTransientStreamParseError(text)) return true;
+	if (!AIError.isStreamReadErrorText(text) && !AIError.isStreamEnvelopeErrorText(text)) return false;
+	const httpStatus = AIError.status({ message: text });
+	return httpStatus === undefined || httpStatus < 400 || httpStatus >= 500;
+}
+
 function recoverTransientErrorToolTurn(
 	message: AssistantMessage,
 	availableTools: ReadonlyArray<Pick<AgentTool, "name" | "customWireName">>,
@@ -2272,31 +2349,36 @@ function recoverTransientErrorToolTurn(
 	if (message.stopReason !== "error") return message;
 	const toolCalls = message.content.filter(block => block.type === "toolCall");
 	if (toolCalls.length === 0) return message;
+	if (policyStopCategory(message.stopDetails) !== null) return message;
+	if (
+		AIError.vetoesRetry(message.errorId) ||
+		AIError.is(message.errorId, AIError.Flag.AuthFailed) ||
+		AIError.is(message.errorId, AIError.Flag.UsageLimit) ||
+		AIError.is(message.errorId, AIError.Flag.ModelNotInPlan) ||
+		AIError.is(message.errorId, AIError.Flag.ContextOverflow) ||
+		AIError.is(message.errorId, AIError.Flag.Grammar) ||
+		AIError.is(message.errorId, AIError.Flag.FastModeUnsupported) ||
+		AIError.is(message.errorId, AIError.Flag.ToolChoiceRejected)
+	) {
+		return message;
+	}
+	for (const structuredStatus of [message.errorStatus, AIError.statusFromId(message.errorId)]) {
+		if (structuredStatus !== undefined && structuredStatus >= 400 && structuredStatus < 500) return message;
+	}
 	const availableToolNames = new Set<string>();
 	for (const tool of availableTools) {
 		availableToolNames.add(tool.name);
 		if (tool.customWireName !== undefined) availableToolNames.add(tool.customWireName);
 	}
 	if (!toolCalls.every(toolCall => availableToolNames.has(toolCall.name))) return message;
-	const errorText = `${message.errorMessage ?? ""}\n${message.stopDetails?.explanation ?? ""}`;
-	if (
-		!AIError.isStreamReadErrorText(errorText) &&
-		!AIError.isStreamEnvelopeErrorText(errorText) &&
-		!AIError.isTransientStreamParseError(message.errorMessage) &&
-		!AIError.isTransientStreamParseError(message.stopDetails?.explanation)
-	)
-		return message;
+	const diagnostics = [message.errorMessage, message.stopDetails?.explanation]
+		.map(value => value?.trim())
+		.filter((value): value is string => Boolean(value));
+	if (diagnostics.length === 0 || !diagnostics.every(isRecoverableStreamDiagnostic)) return message;
 	return {
 		...message,
 		stopReason: "toolUse",
-		stopDetails:
-			message.stopDetails?.type === STREAM_INTERRUPTED_AFTER_CONTENT_STOP_DETAIL
-				? message.stopDetails
-				: {
-						type: STREAM_INTERRUPTED_AFTER_CONTENT_STOP_DETAIL,
-						category: message.stopDetails?.type ?? null,
-						explanation: message.stopDetails?.explanation ?? message.errorMessage ?? null,
-					},
+		stopDetails: wrapInterruptedStopDetails(message),
 		errorMessage: undefined,
 		errorId: undefined,
 		errorStatus: undefined,
@@ -2363,7 +2445,7 @@ export function abortReasonText(signal: AbortSignal | undefined): string {
 function emitAbortedAssistantMessage(
 	partialMessage: AssistantMessage | null,
 	addedPartial: boolean,
-	completedToolCallIds: ReadonlySet<string>,
+	completedToolCalls: ReadonlyCompletedToolCalls,
 	context: AgentContext,
 	config: AgentLoopConfig,
 	stream: EventStream<AgentEvent, AgentMessage[]>,
@@ -2396,7 +2478,7 @@ function emitAbortedAssistantMessage(
 	// labeled user interrupt still surfaces through `errorMessage`, but partial
 	// tool arguments are unsafe to keep and can carry incomplete provider IDs.
 	const retained = ensureUniqueToolCallIds(
-		retainCompletedToolCalls(base, completedToolCallIds),
+		retainCompletedToolCalls(base, completedToolCalls),
 		storedToolCallIds(context.messages, addedPartial),
 	);
 	const scopedAbort = toolScopedAbortReason(requestSignal);
