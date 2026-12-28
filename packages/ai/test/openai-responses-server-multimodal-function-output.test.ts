@@ -4,6 +4,7 @@ import type { ToolResultMessage } from "@veyyon/ai/types";
 
 const SAMPLE_PNG_BASE64 = "iVBORw0KGgo=";
 const SAMPLE_JPEG_BASE64 = "/9j/4AAQ";
+const SAMPLE_WEBP_BASE64 = "UklGRg==";
 
 function parseSingleToolResult(output: unknown): ToolResultMessage {
 	const parsed = parseRequest({
@@ -97,10 +98,21 @@ describe("openai-responses parseRequest multimodal function_call_output", () => 
 			{ type: "input_image", image_url: "data:image/png,raw-bytes" },
 			{ type: "input_image", image_url: "data:text/plain;base64,SGVsbG8=" },
 			{ type: "input_image", image_url: "data:image/png;base64,not!valid!base64" },
+			{ type: "input_image", image_url: "data:image/png;base64,A==" },
+			{ type: "input_image", image_url: "data:image/png;base64,AAAA==" },
+			{ type: "input_image", image_url: "data:image/png;base64,A===" },
+			{ type: "input_image", image_url: "data:image/png;base64,AA==AAAA" },
 			{ type: "input_image", file_id: "file_abc123" },
 			{ type: "input_image" },
 			{ type: "input_file", filename: "trace.pdf" },
-			{ type: "input_image", image_url: `data:image/webp;base64,${SAMPLE_PNG_BASE64}` },
+			{
+				type: "input_file",
+				file_id: null,
+				filename: null,
+				file_data: null,
+				file_url: "https://example.com/report.pdf",
+			},
+			{ type: "input_image", image_url: `data:image/webp;base64,${SAMPLE_WEBP_BASE64}` },
 			{ type: "input_text", text: "after" },
 		]);
 
@@ -111,12 +123,56 @@ describe("openai-responses parseRequest multimodal function_call_output", () => 
 			{ type: "text", text: "[image: data:image/png,raw-bytes]" },
 			{ type: "text", text: "[image: data:text/plain;base64,SGVsbG8=]" },
 			{ type: "text", text: "[image: data:image/png;base64,not!valid!base64]" },
+			{ type: "text", text: "[image: data:image/png;base64,A==]" },
+			{ type: "text", text: "[image: data:image/png;base64,AAAA==]" },
+			{ type: "text", text: "[image: data:image/png;base64,A===]" },
+			{ type: "text", text: "[image: data:image/png;base64,AA==AAAA]" },
 			{ type: "text", text: "[image: file_abc123]" },
 			{ type: "text", text: "[image: ?]" },
 			{ type: "text", text: "[file: trace.pdf]" },
-			{ type: "image", data: SAMPLE_PNG_BASE64, mimeType: "image/webp" },
+			{ type: "text", text: "[file: https://example.com/report.pdf]" },
+			{ type: "image", data: SAMPLE_WEBP_BASE64, mimeType: "image/webp" },
 			{ type: "text", text: "after" },
 		]);
+	});
+
+	it("keeps user message input_image and input_file validation unchanged while allowing nullable fields in function_call_output", () => {
+		expect(() =>
+			parseRequest({
+				model: "gpt-5",
+				input: [
+					{
+						role: "user",
+						content: [{ type: "input_image", image_url: "https://example.com/screen.png", detail: null }],
+					},
+				],
+			}),
+		).toThrow(/openai-responses:/);
+
+		expect(() =>
+			parseRequest({
+				model: "gpt-5",
+				input: [
+					{
+						role: "user",
+						content: [{ type: "input_image", image_url: "https://example.com/screen.png", detail: "original" }],
+					},
+				],
+			}),
+		).toThrow(/openai-responses:/);
+
+		const parsed = parseRequest({
+			model: "gpt-5",
+			input: [
+				{
+					role: "user",
+					content: [{ type: "input_file", file_url: 42 }],
+				},
+			],
+		});
+		const userMessage = parsed.context.messages[0];
+		if (userMessage?.role !== "user") throw new Error("expected a user message");
+		expect(userMessage.content).toBe("[file: ?]");
 	});
 
 	it("normalizes empty, omitted, or unrepresentable array outputs to an empty text block", () => {

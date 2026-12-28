@@ -106,7 +106,7 @@ function referencePlaceholder(block: Exclude<InputBlockUnion, { text: string }>)
 				hasFileId: typeof block.file_id === "string",
 			});
 		}
-		return `[image: ${block.image_url || block.file_id || "?"}]`;
+		return `[image: ${stringOrUndefined(block.image_url) || stringOrUndefined(block.file_id) || "?"}]`;
 	}
 	if (!warnedFileNotSupported) {
 		warnedFileNotSupported = true;
@@ -115,11 +115,11 @@ function referencePlaceholder(block: Exclude<InputBlockUnion, { text: string }>)
 			hasFileData: typeof block.file_data === "string",
 		});
 	}
-	return `[file: ${block.file_id || block.filename || block.file_url || "?"}]`;
+	return `[file: ${stringOrUndefined(block.file_id) || stringOrUndefined(block.filename) || stringOrUndefined(block.file_url) || "?"}]`;
 }
 
 const IMAGE_MIME_RE = /^image\/[a-z0-9.+-]+$/i;
-const BASE64_PAYLOAD_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const BASE64_PAYLOAD_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 /**
  * Decode a `data:image/<subtype>[;params];base64,<data>` URL into the inline
@@ -139,8 +139,8 @@ function parseBase64ImageDataUrl(url: string): { mimeType: string; data: string 
 	}
 	const mimeType = segments[0]?.trim().toLowerCase() ?? "";
 	if (!IMAGE_MIME_RE.test(mimeType)) return undefined;
-	const data = url.slice(comma + 1).replace(/\s+/g, "");
-	if (data.length === 0 || data.length % 4 === 1 || !BASE64_PAYLOAD_RE.test(data)) return undefined;
+	const data = url.slice(comma + 1).replace(/[ \t\r\n\f]+/g, "");
+	if (data.length === 0 || data.length % 4 !== 0 || !BASE64_PAYLOAD_RE.test(data)) return undefined;
 	return { mimeType, data };
 }
 

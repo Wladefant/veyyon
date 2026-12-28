@@ -34,6 +34,26 @@ const plainTextSchema = type({
 
 const inputImageBlockSchema = type({
 	type: "'input_image'",
+	"detail?": "'auto' | 'low' | 'high'",
+	"image_url?": "string",
+	"file_id?": "string",
+}).narrow((v, ctx) => {
+	return (
+		typeof v.image_url === "string" ||
+		typeof v.file_id === "string" ||
+		ctx.mustBe("at least one of `image_url` or `file_id` for input_image")
+	);
+});
+
+const inputFileBlockSchema = type({
+	type: "'input_file'",
+	"file_id?": "string",
+	"filename?": "string",
+	"file_data?": "string",
+});
+
+const functionCallOutputImageBlockSchema = type({
+	type: "'input_image'",
 	"detail?": "'auto' | 'low' | 'high' | 'original' | null",
 	"image_url?": "string | null",
 	"file_id?": "string | null",
@@ -45,7 +65,7 @@ const inputImageBlockSchema = type({
 	);
 });
 
-const inputFileBlockSchema = type({
+const functionCallOutputFileBlockSchema = type({
 	type: "'input_file'",
 	"file_id?": "string | null",
 	"filename?": "string | null",
@@ -77,7 +97,12 @@ const inputContentBlockSchema = inputTextSchema.or(plainTextSchema).or(inputImag
 
 const outputContentBlockSchema = outputTextSchema.or(plainTextSchema).or(outputRefusalSchema);
 
-const functionCallOutputContentBlockSchema = inputContentBlockSchema.or(outputTextSchema).or(outputRefusalSchema);
+const functionCallOutputContentBlockSchema = inputTextSchema
+	.or(plainTextSchema)
+	.or(functionCallOutputImageBlockSchema)
+	.or(functionCallOutputFileBlockSchema)
+	.or(outputTextSchema)
+	.or(outputRefusalSchema);
 
 // ─── Input items ────────────────────────────────────────────────────────────
 
