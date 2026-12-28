@@ -692,6 +692,51 @@ export function isStdoutDisconnected(stream: object = process.stdout): boolean {
 }
 
 /**
+ * Whether an uncaught CLI rejection is a confirmed broken-stdout-pipe failure
+ * that should exit cleanly (`0`) rather than printing a fatal error.
+ *
+ * Unrelated `EPIPE` errors (such as writing to a subprocess stdin pipe on
+ * `fd: 9` while stdout is still open) return `false` so they still surface as
+ * fatal CLI errors.
+ */
+export function shouldIgnoreBrokenStdoutPipeError(error: unknown, stdout: object = process.stdout): boolean {
+	if (!isBrokenPipeError(error)) return false;
+	const errorFd = (error as { fd?: unknown }).fd;
+	if (typeof errorFd === "number") {
+		if (errorFd !== 1) return false;
+		return isStdoutDisconnected(stdout) || stdout === process.stdout || (stdout as { fd?: unknown }).fd === 1;
+	}
+	return isStdoutDisconnected(stdout);
+}
+
+export interface CliRejectionOptions {
+	stdout?: object;
+	stderr?: { write(chunk: string): unknown; isTTY?: boolean };
+	stack?: boolean;
+}
+
+/**
+ * Handle an uncaught rejection escaping `awaitCliCompletion(runCli(...))`.
+ * Returns `0` only for confirmed broken-stdout-pipe errors; all other
+ * rejections (including unrelated `EPIPE` errors on non-stdout pipes) format
+ * to stderr and return `EXIT_FAILURE`.
+ */
+export function handleCliRejection(err: unknown, options?: CliRejectionOptions): number {
+	const stdout = options?.stdout ?? process.stdout;
+	if (shouldIgnoreBrokenStdoutPipeError(err, stdout)) {
+		return 0;
+	}
+	const stderr = options?.stderr ?? process.stderr;
+	stderr.write(
+		formatCliFatal(err, {
+			stack: options?.stack ?? process.env.VEYYON_STACK === "1",
+			colors: stderr.isTTY === true,
+		}),
+	);
+	return EXIT_FAILURE;
+}
+
+/**
  * Handle broken stdout pipes (`EPIPE` / `SIGPIPE`) so one-shot CLI runs exit cleanly
  * when a downstream consumer closes early (e.g. `veyyon --help | head`).
  *
@@ -776,15 +821,6 @@ if (isProcessEntry || !Bun.isMainThread) {
 		registerStdioDisconnectHandling();
 	}
 	awaitCliCompletion(runCli(process.argv.slice(2))).catch((err: unknown) => {
-		if (isBrokenPipeError(err)) {
-			process.exit(0);
-		}
-		process.stderr.write(
-			formatCliFatal(err, {
-				stack: process.env.VEYYON_STACK === "1",
-				colors: process.stderr.isTTY === true,
-			}),
-		);
-		process.exit(EXIT_FAILURE);
+		process.exit(handleCliRejection(err));
 	});
 }

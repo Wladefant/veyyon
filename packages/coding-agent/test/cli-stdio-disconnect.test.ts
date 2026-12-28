@@ -1,14 +1,19 @@
 import { describe, expect, it } from "bun:test";
 import { EventEmitter } from "node:events";
 import {
+	handleCliRejection,
 	isBrokenPipeError,
 	isStdoutDisconnected,
 	registerStdioDisconnectHandling,
 	type StdioDisconnectProcess,
+	shouldIgnoreBrokenStdoutPipeError,
 } from "@veyyon/coding-agent/cli";
 
-function createErrnoError(code: string, message: string): NodeJS.ErrnoException {
-	return Object.assign(new Error(message), { code, syscall: "write" });
+function createErrnoError(code: string, message: string, fd?: number): NodeJS.ErrnoException & { fd?: number } {
+	return Object.assign(
+		new Error(message),
+		fd === undefined ? { code, syscall: "write" } : { code, syscall: "write", fd },
+	);
 }
 
 function createFakeProcess(
@@ -165,5 +170,65 @@ describe("CLI stdio disconnect handling", () => {
 		expect(isBrokenPipeError(new Error("plain error"))).toBe(false);
 		expect(isBrokenPipeError(null)).toBe(false);
 		expect(isBrokenPipeError("EPIPE")).toBe(false);
+	});
+
+	it("does not swallow unrelated EPIPE rejections (e.g. fd 9) while stdout is connected", () => {
+		const fakeStdout = new EventEmitter();
+		const unrelatedEpipe = createErrnoError("EPIPE", "write EPIPE", 9);
+		const unattributedEpipe = createErrnoError("EPIPE", "write EPIPE");
+		const stderrChunks: string[] = [];
+
+		expect(isStdoutDisconnected(fakeStdout)).toBe(false);
+		expect(shouldIgnoreBrokenStdoutPipeError(unrelatedEpipe, fakeStdout)).toBe(false);
+		expect(shouldIgnoreBrokenStdoutPipeError(unattributedEpipe, fakeStdout)).toBe(false);
+
+		const exitCode = handleCliRejection(unrelatedEpipe, {
+			stdout: fakeStdout,
+			stderr: { write: chunk => stderrChunks.push(chunk), isTTY: false },
+			stack: false,
+		});
+
+		expect(exitCode).toBe(1);
+		expect(stderrChunks.join("")).toContain("Error: write EPIPE");
+	});
+
+	it("treats confirmed stdout disconnect + EPIPE (and verified stdout fd 1 EPIPE) as a clean exit", () => {
+		const fakeStdout = new EventEmitter();
+		const { proc } = createFakeProcess("linux");
+		const stderrChunks: string[] = [];
+
+		const dispose = registerStdioDisconnectHandling({
+			stdout: fakeStdout,
+			proc,
+			onDisconnect: () => {},
+		});
+
+		try {
+			const stdoutEpipe = createErrnoError("EPIPE", "write EPIPE");
+			fakeStdout.emit("error", stdoutEpipe);
+
+			expect(isStdoutDisconnected(fakeStdout)).toBe(true);
+			expect(shouldIgnoreBrokenStdoutPipeError(stdoutEpipe, fakeStdout)).toBe(true);
+
+			const exitCode = handleCliRejection(stdoutEpipe, {
+				stdout: fakeStdout,
+				stderr: { write: chunk => stderrChunks.push(chunk), isTTY: false },
+				stack: false,
+			});
+
+			expect(exitCode).toBe(0);
+			expect(stderrChunks).toEqual([]);
+
+			// Even after stdout disconnects, an explicit non-stdout fd or non-EPIPE error must still fail.
+			expect(shouldIgnoreBrokenStdoutPipeError(createErrnoError("EPIPE", "write EPIPE", 9), fakeStdout)).toBe(false);
+			expect(shouldIgnoreBrokenStdoutPipeError(createErrnoError("EIO", "i/o error"), fakeStdout)).toBe(false);
+		} finally {
+			dispose();
+		}
+
+		// Synchronous EPIPE directly targeting stdout fd 1 before the error event fires.
+		const syncStdout = Object.assign(new EventEmitter(), { fd: 1 });
+		const syncStdoutEpipe = createErrnoError("EPIPE", "write EPIPE", 1);
+		expect(shouldIgnoreBrokenStdoutPipeError(syncStdoutEpipe, syncStdout)).toBe(true);
 	});
 });
