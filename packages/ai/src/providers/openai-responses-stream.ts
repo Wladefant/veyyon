@@ -692,23 +692,29 @@ function responsesFailureMessage(
 	return "Unknown error (no error details in response)";
 }
 
-function normalizeResponsesErrorCode(code: unknown): string | undefined {
-	if (typeof code !== "string") return undefined;
-	const trimmed = code.trim();
+function normalizeResponsesErrorField(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const trimmed = value.trim();
 	return trimmed.length > 0 ? trimmed : undefined;
 }
 
 function extractResponsesErrorCode(error: { code?: unknown; type?: unknown } | null | undefined): string | undefined {
-	return normalizeResponsesErrorCode(error?.code) ?? normalizeResponsesErrorCode(error?.type);
+	return normalizeResponsesErrorField(error?.code) ?? normalizeResponsesErrorField(error?.type);
+}
+
+function extractResponsesErrorParam(error: unknown): string | undefined {
+	if (typeof error !== "object" || error === null) return undefined;
+	return normalizeResponsesErrorField((error as { param?: unknown }).param);
 }
 
 /** The error a Responses `error` event reports. */
 function responsesErrorEventError(event: ResponsesEvent<"error">, provider: string): AIError.ProviderResponseError {
-	// Error events carry either a nested `error` object or the code/message
+	// Error events carry either a nested `error` object or the code/message/param
 	// fields inline, depending on the backend.
 	const errorEvent = event as {
-		error?: { code?: unknown; type?: unknown; message?: unknown };
+		error?: { code?: unknown; type?: unknown; param?: unknown; message?: unknown };
 		code?: unknown;
+		param?: unknown;
 		message?: unknown;
 	};
 	const err = errorEvent.error ?? errorEvent;
@@ -716,13 +722,16 @@ function responsesErrorEventError(event: ResponsesEvent<"error">, provider: stri
 	const message = err.message ?? errorEvent.message ?? "no message";
 	// Do not fall back to `errorEvent.type`, which is the SSE event discriminant ("error").
 	const structuredCode =
-		normalizeResponsesErrorCode(errorEvent.error?.code) ??
-		normalizeResponsesErrorCode(errorEvent.code) ??
-		normalizeResponsesErrorCode(errorEvent.error?.type);
+		normalizeResponsesErrorField(errorEvent.error?.code) ??
+		normalizeResponsesErrorField(errorEvent.code) ??
+		normalizeResponsesErrorField(errorEvent.error?.type);
+	const structuredParam =
+		normalizeResponsesErrorField(errorEvent.error?.param) ?? normalizeResponsesErrorField(errorEvent.param);
 	return new AIError.ProviderResponseError(`Error Code ${code}: ${message}`, {
 		provider,
 		kind: "output",
 		code: structuredCode,
+		param: structuredParam,
 	});
 }
 
@@ -810,6 +819,7 @@ class ResponsesStreamDecoder<TApi extends Api> {
 						provider: this.#model.provider,
 						kind: "output",
 						code: extractResponsesErrorCode(error),
+						param: extractResponsesErrorParam(error),
 					},
 				);
 			}
@@ -1181,6 +1191,7 @@ class ResponsesStreamDecoder<TApi extends Api> {
 					provider: model.provider,
 					kind: "output",
 					code: extractResponsesErrorCode(error),
+					param: extractResponsesErrorParam(error),
 				},
 			);
 		}

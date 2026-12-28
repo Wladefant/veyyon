@@ -966,6 +966,63 @@ describe("openai-responses stateful chaining", () => {
 					})}\n\n`,
 					{ status: 200, headers: { "content-type": "text/event-stream" } },
 				),
+			() =>
+				new Response(
+					`data: ${JSON.stringify({
+						type: "error",
+						code: "invalid_value",
+						param: "previous_response_id",
+						message: "Invalid value",
+					})}\n\n`,
+					{ status: 200, headers: { "content-type": "text/event-stream" } },
+				),
+			() =>
+				new Response(
+					`${[
+						{ type: "response.created", response: { id: "resp_failed" } },
+						{
+							type: "response.failed",
+							response: {
+								id: "resp_failed",
+								status: "failed",
+								error: {
+									code: "invalid_value",
+									param: "previous_response_id",
+									message: "Invalid value",
+								},
+							},
+						},
+					]
+						.map(event => `data: ${JSON.stringify(event)}`)
+						.join("\n\n")}\n\n`,
+					{ status: 200, headers: { "content-type": "text/event-stream" } },
+				),
+			() =>
+				new Response(
+					JSON.stringify({
+						code: "invalid_value",
+						message: "The previous_response_id provided is invalid.",
+					}),
+					{ status: 400, headers: { "content-type": "application/json" } },
+				),
+			() =>
+				new Response(
+					`data: ${JSON.stringify({
+						type: "error",
+						code: "invalid_value",
+						message: "The previous_response_id provided is invalid.",
+					})}\n\n`,
+					{ status: 200, headers: { "content-type": "text/event-stream" } },
+				),
+			() =>
+				new Response(
+					`data: ${JSON.stringify({
+						type: "error",
+						code: "invalid_value",
+						message: "The previous response ID supplied is expired",
+					})}\n\n`,
+					{ status: 200, headers: { "content-type": "text/event-stream" } },
+				),
 		];
 
 		for (const [index, buildFailure] of staleFailureResponses.entries()) {

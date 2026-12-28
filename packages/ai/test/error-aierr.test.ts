@@ -102,6 +102,17 @@ describe("AIError.classify — structural provider errors", () => {
 		const err = new AIError.ProviderResponseError("upstream error", { provider: "google", kind: "output" });
 		expect(AIError.retriable(AIError.classify(err))).toBe(false);
 	});
+
+	it("preserves structured code and param on ProviderResponseError", () => {
+		const err = new AIError.ProviderResponseError("Error Code invalid_value: Invalid value", {
+			provider: "openai",
+			kind: "output",
+			code: "invalid_value",
+			param: "previous_response_id",
+		});
+		expect(err.code).toBe("invalid_value");
+		expect(err.param).toBe("previous_response_id");
+	});
 });
 
 describe("AIError.finalize", () => {

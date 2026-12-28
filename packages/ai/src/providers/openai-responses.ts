@@ -370,12 +370,16 @@ const STALE_PREVIOUS_RESPONSE_PARAM_CODES = new Set([
 ]);
 
 const STALE_PREVIOUS_RESPONSE_AFTER_PATTERN =
-	/(?<!\b(?:in|from)\s+)(?<!\b(?:in|from)\s+the\s+)\bprevious[ _]?response(?:_id|\s+id)?\b['"`]?(?:\s+(?:anchor|parameter|value|with|id|is|was|were|has|have|been|may|might|could|cannot|no|longer|be|or|['"`][^\s'"]+['"`]|resp_[a-z0-9_-]+))*[\s:'"`]*\b(?:not[ _]?found|not\s+be\s+found|not\s+supported|unsupported|invalid|expired|stale)\b/i;
+	/(?<!\b(?:in|from)\s+)(?<!\b(?:in|from)\s+the\s+)\bprevious[ _]?response(?:_id|\s+id)?\b['"`]?(?:[\s,]+(?:anchor|parameter|param|value|field|argument|with|id|provided|supplied|given|specified|passed|sent|referenced|requested|you|that|which|is|was|were|has|have|been|may|might|could|cannot|no|longer|be|or|['"`][^\s'"]+['"`]|resp_[a-z0-9_-]+))*[\s:'"`]*\b(?:not[ _]?found|not\s+be\s+found|not\s+supported|unsupported|invalid|expired|stale|no\s+longer\s+valid|not\s+valid|does\s+not\s+exist)\b/i;
 
 const STALE_PREVIOUS_RESPONSE_BEFORE_PATTERN =
-	/\b(?:not[ _]?found|not\s+find|not\s+supported|unsupported|invalid|expired|stale)\b(?:\s+(?:the|a|parameter|value|field|argument|id|for|of|with))*[\s:'"`]*\bprevious[ _]?response(?:_id|\s+id)?\b/i;
+	/\b(?:not[ _]?found|not\s+find|not\s+supported|unsupported|invalid|expired|stale)\b(?:\s+(?:the|a|an|provided|supplied|given|specified|passed|sent|referenced|requested|parameter|param|value|field|argument|id|for|of|with))*[\s:'"`]*\bprevious[ _]?response(?:_id|\s+id)?\b/i;
 
 function extractStructuredOpenAIResponsesErrorParam(error: Error): string | undefined {
+	if (error instanceof AIError.ProviderResponseError) {
+		const providerParam = normalizeErrorCode(error.param);
+		if (providerParam) return providerParam;
+	}
 	const direct = normalizeErrorCode((error as { param?: unknown }).param);
 	if (direct) return direct;
 	const nested = normalizeErrorCode((error as { error?: { param?: unknown } | null }).error?.param);
