@@ -8,6 +8,8 @@
 import { getProjectDir } from "@veyyon/utils";
 import chalk from "chalk";
 import { Settings } from "../config/settings";
+import { initializeWithSettings } from "../discovery";
+import { loadSkills } from "../extensibility/skills";
 import type { ToolSession } from "../tools";
 import { TOOL_EXECUTION_ENTRIES } from "../tools/core/execution-registry";
 import { wrapToolWithMetaNotice } from "../tools/core/output-meta";
@@ -27,11 +29,23 @@ export async function runReadCommand(cmd: ReadCommandArgs): Promise<void> {
 
 	const cwd = getProjectDir();
 	const settings = await Settings.init({ cwd });
+	initializeWithSettings(settings);
+
+	const skills = cmd.path.toLowerCase().includes("skill://")
+		? (
+				await loadSkills({
+					...settings.getGroup("skills"),
+					cwd,
+					disabledExtensions: settings.get("disabledExtensions"),
+				})
+			).skills
+		: undefined;
 
 	const session: ToolSession = {
 		cwd,
 		hasUI: false,
 		settings,
+		skills,
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 	};
