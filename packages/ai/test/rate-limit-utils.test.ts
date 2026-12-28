@@ -11,6 +11,7 @@ import { classify, Flag, isUsageLimit, recover } from "@veyyon/ai/error/flags";
 import {
 	calculateRateLimitBackoffMs,
 	formatZeroAllowanceNotice,
+	matchesUsageLimitText,
 	parseRateLimitReason,
 	RATE_LIMIT_BACKOFF_CONTEXTS,
 	type RateLimitReason,
@@ -495,6 +496,124 @@ describe("isUsageLimit", () => {
 			expect(attemptedKeys).toEqual(["kimi-account-1", "kimi-account-2"]);
 			expect(seenLastChance).toEqual([false, true]);
 		}
+	});
+
+	it("gives authoritative stream error headers precedence over embedded JSON in both directions", async () => {
+		const nonTerminatedWithEmbeddedJson =
+			'Anthropic stream error (invalid_request_error): Invalid input: {"type":"access_terminated_error"}';
+		expect(parseRateLimitReason(nonTerminatedWithEmbeddedJson)).toBe("UNKNOWN");
+		expect(isUsageLimit(nonTerminatedWithEmbeddedJson)).toBe(false);
+
+		const nonTerminatedSsePayload =
+			'event: error\ndata: {"type":"error","error":{"type":"invalid_request_error","message":"Invalid input: {\\"type\\":\\"access_terminated_error\\"}"}}\n\n';
+		let nonTerminatedSseError: unknown;
+		try {
+			for await (const _event of iterateAnthropicEvents(
+				new Response(nonTerminatedSsePayload, { status: 200, headers: { "content-type": "text/event-stream" } }),
+			)) {
+				// consume stream until the error event throws
+			}
+		} catch (error) {
+			nonTerminatedSseError = error;
+		}
+		expect(nonTerminatedSseError).toBeInstanceOf(Error);
+		expect(parseRateLimitReason((nonTerminatedSseError as Error).message)).toBe("UNKNOWN");
+		expect((classify(nonTerminatedSseError) & Flag.UsageLimit) !== 0).toBe(false);
+		expect(isUsageLimit(nonTerminatedSseError)).toBe(false);
+		expect(isAuthRetryableError(nonTerminatedSseError)).toBe(false);
+
+		const nonTerminatedAttempts: string[] = [];
+		let caughtNonTerminated: unknown;
+		try {
+			await withAuth(
+				ctx => (ctx.error === undefined ? "kimi-account-1" : "kimi-account-2"),
+				async key => {
+					nonTerminatedAttempts.push(key);
+					throw nonTerminatedSseError;
+				},
+			);
+		} catch (thrown) {
+			caughtNonTerminated = thrown;
+		}
+		expect(caughtNonTerminated).toBe(nonTerminatedSseError);
+		expect(nonTerminatedAttempts).toEqual(["kimi-account-1"]);
+
+		const terminatedWithEmbeddedJson =
+			'Anthropic stream error (access_terminated_error): Access denied: {"code":"invalid_value"}';
+		expect(parseRateLimitReason(terminatedWithEmbeddedJson)).toBe("QUOTA_EXHAUSTED");
+		expect(isUsageLimit(terminatedWithEmbeddedJson)).toBe(true);
+
+		const terminatedSsePayload =
+			'event: error\ndata: {"type":"error","error":{"type":"access_terminated_error","message":"Access denied: {\\"code\\":\\"invalid_value\\"}"}}\n\n';
+		let terminatedSseError: unknown;
+		try {
+			for await (const _event of iterateAnthropicEvents(
+				new Response(terminatedSsePayload, { status: 200, headers: { "content-type": "text/event-stream" } }),
+			)) {
+				// consume stream until the error event throws
+			}
+		} catch (error) {
+			terminatedSseError = error;
+		}
+		expect(terminatedSseError).toBeInstanceOf(Error);
+		expect(parseRateLimitReason((terminatedSseError as Error).message)).toBe("QUOTA_EXHAUSTED");
+		expect((classify(terminatedSseError) & Flag.UsageLimit) !== 0).toBe(true);
+		expect(isUsageLimit(terminatedSseError)).toBe(true);
+		expect(isAuthRetryableError(terminatedSseError)).toBe(true);
+		expect(recover(classify(terminatedSseError), "credential")).toEqual({ action: "rotate-credential" });
+
+		const terminatedAttempts: string[] = [];
+		const terminatedLastChance: boolean[] = [];
+		const rotated = await withAuth(
+			ctx => {
+				terminatedLastChance.push(ctx.lastChance);
+				if (ctx.error === undefined) return "kimi-account-1";
+				return ctx.lastChance ? "kimi-account-2" : "kimi-account-1-refreshed";
+			},
+			async key => {
+				terminatedAttempts.push(key);
+				if (key === "kimi-account-1") throw terminatedSseError;
+				return "ok";
+			},
+		);
+		expect(rotated).toBe("ok");
+		expect(terminatedAttempts).toEqual(["kimi-account-1", "kimi-account-2"]);
+		expect(terminatedLastChance).toEqual([false, true]);
+
+		// HTTP status headers like `(403)` are not error-type headers and still fall through to JSON bodies.
+		expect(
+			parseRateLimitReason('Cloud Code Assist API error (403): {"error":{"type":"access_terminated_error"}}'),
+		).toBe("QUOTA_EXHAUSTED");
+		expect(isUsageLimit('Cloud Code Assist API error (403): {"error":{"type":"access_terminated_error"}}')).toBe(
+			true,
+		);
+		expect(
+			parseRateLimitReason(
+				'Cloud Code Assist API error (403): {"error":{"code":"invalid_value","message":"access_terminated_error"}}',
+			),
+		).toBe("UNKNOWN");
+		expect(
+			isUsageLimit(
+				'Cloud Code Assist API error (403): {"error":{"code":"invalid_value","message":"access_terminated_error"}}',
+			),
+		).toBe(false);
+	});
+
+	it("avoids quadratic backtracking on whitespace-heavy error headers", () => {
+		const parenInputs = [`error (${" ".repeat(4000)}x`, `error (${" ".repeat(4000)}x y):`];
+		for (const input of parenInputs) {
+			const start = performance.now();
+			expect(parseRateLimitReason(input)).toBe("UNKNOWN");
+			expect(isUsageLimit(input)).toBe(false);
+			const elapsedMs = performance.now() - start;
+			expect(elapsedMs).toBeLessThan(50);
+		}
+
+		const barePrefixInput = `error${" ".repeat(4000)}x`;
+		const start = performance.now();
+		expect(parseRateLimitReason(barePrefixInput)).toBe("UNKNOWN");
+		expect(matchesUsageLimitText(barePrefixInput)).toBe(false);
+		expect(performance.now() - start).toBeLessThan(50);
 	});
 });
 
