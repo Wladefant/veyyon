@@ -13,7 +13,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdir } from "node:fs/promises";
+import { mkdir, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { ThinkingLevel } from "@veyyon/agent-core";
@@ -422,6 +422,9 @@ describe("task spawn routing", () => {
 		"overlay-binding",
 		"project",
 		"grants",
+		"duplicate-dir",
+		"duplicate-dir-symlink",
+		"duplicate-account",
 		"unavailable",
 		"wrong-identity",
 		"profile-quota",
@@ -436,6 +439,8 @@ describe("task spawn routing", () => {
 			const binary = await prepareAntigravityFixture(scratch.path());
 			const directory = scratch.join("agy-neon-01", "antigravity-acp");
 			const accountSha256 = createHash("sha256").update("agy-neon-01@fixture.invalid").digest("hex");
+			const otherDirectory = scratch.join("agy-neon-02", "antigravity-acp");
+			const otherAccountSha256 = createHash("sha256").update("agy-neon-02@fixture.invalid").digest("hex");
 			await Bun.write(
 				path.join(directory, "settings.json"),
 				JSON.stringify({ auth: { type: "oauth-personal" }, useG1Credits: false }),
@@ -452,7 +457,24 @@ describe("task spawn routing", () => {
 				agents: [taskAgent, role],
 				projectAgentsDir: null,
 			});
-			const antigravityProfiles = { [role.name]: { directory, accountSha256 } };
+			let siblingProfile: { directory: string; accountSha256: string } | undefined;
+			if (scenario === "duplicate-dir") {
+				siblingProfile = {
+					directory: `${directory}${path.sep}..${path.sep}antigravity-acp`,
+					accountSha256: otherAccountSha256,
+				};
+			} else if (scenario === "duplicate-dir-symlink") {
+				const link = scratch.join("agy-neon-link");
+				await symlink(directory, link, process.platform === "win32" ? "junction" : "dir");
+				siblingProfile = { directory: link, accountSha256: otherAccountSha256 };
+			} else if (scenario === "duplicate-account") {
+				await mkdir(otherDirectory, { recursive: true });
+				siblingProfile = { directory: otherDirectory, accountSha256: accountSha256.toUpperCase() };
+			}
+			const antigravityProfiles = {
+				[role.name]: { directory, accountSha256 },
+				...(siblingProfile ? { "agy-sibling": siblingProfile } : {}),
+			};
 			await Bun.write(
 				scratch.join("config.yml"),
 				JSON.stringify({
@@ -506,11 +528,16 @@ describe("task spawn routing", () => {
 						? 'Agent "agy-research" is disabled'
 						: scenario === "grants"
 							? "Antigravity tasks cannot receive repository grants."
-							: scenario === "project" || scenario === "overlay-binding"
-								? "Antigravity tasks require a user role"
-								: "Antigravity tasks are off.";
+							: scenario === "duplicate-dir" || scenario === "duplicate-dir-symlink"
+								? 'Duplicate Antigravity profile directory in agent.antigravityProfiles for roles "agy-research" and "agy-sibling"'
+								: scenario === "duplicate-account"
+									? 'Duplicate Antigravity accountSha256 in agent.antigravityProfiles for roles "agy-research" and "agy-sibling"'
+									: scenario === "project" || scenario === "overlay-binding"
+										? "Antigravity tasks require a user role"
+										: "Antigravity tasks are off.";
 				expect(result.isError).toBe(true);
 				expect(firstToolResultText(result)).toContain(expected);
+				expect(firstToolResultText(result)).not.toContain(accountSha256);
 				expect(await trace.exists()).toBe(false);
 				expect(recordedGrants).toHaveLength(0);
 				return;

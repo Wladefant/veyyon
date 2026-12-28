@@ -88,7 +88,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 		case "session/prompt":
 			promptId = message.id;
 			if (scenario === "selected-model") update(id, `${model.currentValue}: `);
-			if (scenario === "cancel" || scenario === "cancel-forced") {
+			if (scenario === "cancel" || scenario === "cancel-forced" || scenario === "cancel-stuck") {
 				if (scenario === "cancel-forced") {
 					const helper = Bun.spawn([process.execPath, "-e", "await Bun.sleep(20000)"], {
 						stdin: "ignore",
@@ -96,6 +96,8 @@ for await (const line of createInterface({ input: process.stdin })) {
 						stderr: "ignore",
 					});
 					trace(`helper:${helper.pid}`);
+				} else if (scenario === "cancel-stuck") {
+					setTimeout(() => process.exit(1), 30_000);
 				}
 				update(id, "ready to cancel");
 			} else if (scenario === "error") {
@@ -222,7 +224,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 			}
 			break;
 		case "session/cancel":
-			if (scenario !== "cancel-forced" && message.params.sessionId === id) {
+			if (scenario !== "cancel-forced" && scenario !== "cancel-stuck" && message.params.sessionId === id) {
 				send({ id: promptId, result: { stopReason: "cancelled" } });
 			}
 			break;

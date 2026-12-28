@@ -1845,21 +1845,21 @@ export async function withFileLock<T>(
 export type TryFileLockResult<T> = { acquired: true; value: T } | { acquired: false };
 
 /**
- * Run `fn` under the pathname lock if it is immediately available.
+ * Acquire an exclusive advisory lock on `filePath` if it is immediately available,
+ * returning a {@link FileLockHandle} or `null` when already held.
  *
  * Like {@link withFileLock}, aliases are not canonicalized. A caller protecting
  * a security-sensitive file must pin/canonicalize that file independently.
  */
-export async function tryWithFileLock<T>(
+export async function tryAcquireFileLock(
 	filePath: string,
-	fn: () => Promise<T>,
 	options: FileLockOptions = {},
-): Promise<TryFileLockResult<T>> {
+): Promise<FileLockHandle | null> {
 	const opts = validateOptions(options);
 	const lockPath = getLockPath(filePath);
 	const existingTurn = inProcessTurns.get(lockPath)?.active;
 	if (existingTurn?.phase === "holding" || existingTurn?.phase === "releasing") {
-		return { acquired: false };
+		return null;
 	}
 	for (let attempt = 0; attempt < 2; attempt++) {
 		await settleTransition(lockPath, opts.staleMs);
@@ -1896,21 +1896,47 @@ export async function tryWithFileLock<T>(
 				turnQueue.progress = Promise.withResolvers<void>();
 				progressed.resolve();
 			};
-			try {
-				return { acquired: true, value: await fn() };
-			} finally {
-				turn.phase = "releasing";
-				const fenced = startFencedRelease(lockPath, lease, complete);
-				turn.release = fenced.trace;
-				await fenced.callerDone;
-			}
+			let released = false;
+			let releasePromise: Promise<void> | undefined;
+			return {
+				async release(): Promise<void> {
+					if (!released) {
+						released = true;
+						turn.phase = "releasing";
+						const fenced = startFencedRelease(lockPath, lease, complete);
+						turn.release = fenced.trace;
+						releasePromise = fenced.callerDone;
+					}
+					await releasePromise;
+				},
+			};
 		}
 		const observation = await inspectLockDirectory(lockPath);
 		if (!observation || !observationIsStale(observation, opts.staleMs, Date.now())) break;
 		const result = await retireObservedLock(lockPath, observation, { kind: "stale", staleMs: opts.staleMs });
 		if (result !== "removed") break;
 	}
-	return { acquired: false };
+	return null;
+}
+
+/**
+ * Run `fn` under the pathname lock if it is immediately available.
+ *
+ * Like {@link withFileLock}, aliases are not canonicalized. A caller protecting
+ * a security-sensitive file must pin/canonicalize that file independently.
+ */
+export async function tryWithFileLock<T>(
+	filePath: string,
+	fn: () => Promise<T>,
+	options: FileLockOptions = {},
+): Promise<TryFileLockResult<T>> {
+	const handle = await tryAcquireFileLock(filePath, options);
+	if (handle === null) return { acquired: false };
+	try {
+		return { acquired: true, value: await fn() };
+	} finally {
+		await handle.release();
+	}
 }
 
 /**

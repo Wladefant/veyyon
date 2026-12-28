@@ -50,7 +50,11 @@ does not change the default model in Veyyon or Antigravity.
 The command uses Antigravity plan limits, not the Google AI Ultra third-party pilot.
 Turn **Use AI Credits** off in `agy` with `agy /config`. The selected profile must explicitly set `useG1Credits` to `false`. The command refuses known API billing
 or credit overage settings and does not inherit API-key or alternate-profile variables.
-It does not retry failures or switch accounts.
+It does not retry failures or switch accounts. Veyyon holds an exclusive per-profile lock
+for the duration of each `agy acp` turn so concurrent turns cannot share one native profile
+directory; if the profile lock is already held by another active turn, the request fails
+closed without falling back to another profile, and releases the lock on exit, error, abort,
+or timeout.
 
 Antigravity keeps its own tools, permissions and conversation history. Veyyon requests the
 Antigravity terminal sandbox and denies permission requests it receives; it cannot override
@@ -111,8 +115,12 @@ Antigravity permissions still apply, just as in standalone mode.
 4. Ask Veyyon to delegate a task to `agy-research`.
 
 Only user roles can use these bindings. To delegate to a different account,
-create a second role with its own profile binding. If authentication fails or
-the selected account runs out of quota, the job ends without switching accounts.
+create a second role with its own profile binding. Every entry in
+`agent.antigravityProfiles` must resolve to a distinct canonical profile
+directory and a distinct normalized `accountSha256`; duplicate directories
+(including symlink or relative aliases) or duplicate account fingerprints fail
+closed before spawning `agy`. If authentication fails or the selected account
+runs out of quota, the job ends without switching accounts.
 
 No Antigravity role ships enabled. The pin does not appear in `/model` and does
 not change the parent's model. If `agy` does not confirm the requested model,
