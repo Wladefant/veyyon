@@ -225,6 +225,10 @@ const FROZEN_OUTCOMES: Record<string, ToolLoadOutcome> = {
 		active: ["read", "search", "goal"],
 		discoverable: [],
 	},
+	"empty-tool-names-discovery-all": {
+		active: ["goal"],
+		discoverable: [],
+	},
 	"eval-backends-disabled": {
 		active: [
 			"read",
@@ -474,6 +478,16 @@ describe("tool loading resolves to identical outcomes after consolidation", () =
 	 */
 	it("explicit-tool-names-discovery-all", async () => {
 		await expectFrozenOutcome("explicit-tool-names-discovery-all");
+	});
+
+	/**
+	 * An empty whitelist, which is what `--no-tools` passes, under discovery-all.
+	 *
+	 * LOCKS OUT: reading `toolNames: []` as "no whitelist". The active list alone cannot show that
+	 * mistake; the discoverable index can, because it would offer the default tools for activation.
+	 */
+	it("empty-tool-names-discovery-all", async () => {
+		await expectFrozenOutcome("empty-tool-names-discovery-all");
 	});
 
 	/**

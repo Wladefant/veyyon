@@ -207,6 +207,9 @@ export const TOOL_LOAD_CASES: readonly ToolLoadCase[] = [
 		settings: { "tools.discoveryMode": "all" },
 		toolNames: ["read", "search"],
 	},
+	// An empty whitelist is still a whitelist. Under discovery-all, a tool built by mistake is
+	// hidden from the active list but shows up in the discoverable index.
+	{ name: "empty-tool-names-discovery-all", settings: { "tools.discoveryMode": "all" }, toolNames: [] },
 	// Both default-true backends off; `eval.rb` / `eval.jl` default false, so no backend is
 	// allowed and the tool must not exist. Covers `resolveEvalToolAvailability`.
 	{ name: "eval-backends-disabled", settings: { "eval.py": false, "eval.js": false } },
