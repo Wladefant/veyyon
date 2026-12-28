@@ -981,4 +981,120 @@ describe("AsyncJobManager.evictCompletedJobs", () => {
 		expect(manager.getAllJobs()).toEqual([]);
 		await manager.dispose();
 	});
+
+	test("stale settlement from a cancelled and released job does not mark a recycled-ID job settled", async () => {
+		const manager = new AsyncJobManager({
+			retentionMs: 60_000,
+			onJobComplete: async () => {},
+		});
+
+		const gateA = Promise.withResolvers<string>();
+		const idA = manager.register("bash", "job A", () => gateA.promise, { id: "recycled-id" });
+		const jobA = manager.getJob(idA);
+		expect(jobA).toBeDefined();
+
+		expect(manager.cancel(idA)).toBe(true);
+		manager.release(idA);
+		expect(manager.getJob(idA)).toBeUndefined();
+
+		const gateB = Promise.withResolvers<string>();
+		const idB = manager.register("bash", "job B", () => gateB.promise, { id: "recycled-id" });
+		expect(idB).toBe(idA);
+		const jobB = manager.getJob(idB);
+		expect(jobB).toBeDefined();
+		expect(jobB).not.toBe(jobA);
+
+		// Job A settles after Job B has already recycled the same ID.
+		gateA.resolve("stale A output");
+		await jobA?.promise;
+
+		// Job B is cancelled while its runner is still unwinding; it must not be evicted yet.
+		expect(manager.cancel(idB)).toBe(true);
+		expect(manager.evictCompletedJobs()).toBe(0);
+		expect(manager.getJob(idB)).toBe(jobB);
+		expect(manager.getJob(idB)?.status).toBe("cancelled");
+
+		gateB.resolve("B cleanup done");
+		await manager.waitForAll();
+		expect(manager.evictCompletedJobs()).toBe(1);
+		expect(manager.getJob(idB)).toBeUndefined();
+		await manager.dispose();
+	});
+
+	test("positive retention timer does not purge a job while its completion delivery is still pending", async () => {
+		const deliveryStarted = Promise.withResolvers<void>();
+		const releaseDelivery = Promise.withResolvers<void>();
+		const delivered: Array<{ jobId: string; text: string }> = [];
+		const manager = new AsyncJobManager({
+			retentionMs: 10,
+			onJobComplete: async (jobId, text) => {
+				deliveryStarted.resolve();
+				await releaseDelivery.promise;
+				delivered.push({ jobId, text });
+			},
+		});
+
+		const jobId = manager.register("task", "slow delivery", async () => "delivered output", {
+			id: "retention-pending-delivery",
+		});
+		await manager.waitForAll();
+		await deliveryStarted.promise;
+
+		// Wait well past retentionMs while delivery remains in flight.
+		await sleep(35);
+		expect(manager.hasPendingDeliveries()).toBe(true);
+		expect(manager.getJob(jobId)).toBeDefined();
+		expect(manager.getJob(jobId)?.status).toBe("completed");
+
+		// Once delivery resolves, the job whose retention already elapsed evicts cleanly.
+		releaseDelivery.resolve();
+		expect(await manager.drainDeliveries({ timeoutMs: 2_000 })).toBe(true);
+		expect(delivered).toEqual([{ jobId, text: "delivered output" }]);
+		expect(manager.hasPendingDeliveries()).toBe(false);
+		expect(manager.getJob(jobId)).toBeUndefined();
+		await manager.dispose();
+	});
+
+	test("does not evict a watched job or let waitForAll resolve before async onSettled finishes", async () => {
+		const manager = new AsyncJobManager({
+			retentionMs: 60_000,
+			onJobComplete: async () => {},
+		});
+
+		const onSettledStarted = Promise.withResolvers<void>();
+		const releaseOnSettled = Promise.withResolvers<void>();
+		let onSettledFinished = false;
+		const jobId = "watched-async-on-settled";
+		manager.watchJobs([jobId]);
+
+		manager.register("task", "watched async onSettled", async () => "runner done", {
+			id: jobId,
+			onSettled: async () => {
+				onSettledStarted.resolve();
+				await releaseOnSettled.promise;
+				onSettledFinished = true;
+			},
+		});
+
+		await onSettledStarted.promise;
+		expect(manager.getJob(jobId)?.status).toBe("completed");
+		expect(manager.evictCompletedJobs()).toBe(0);
+		expect(manager.getJob(jobId)).toBeDefined();
+
+		let waitForAllResolved = false;
+		const waitPromise = manager.waitForAll().then(() => {
+			waitForAllResolved = true;
+		});
+		await sleep(25);
+		expect(waitForAllResolved).toBe(false);
+		expect(onSettledFinished).toBe(false);
+
+		releaseOnSettled.resolve();
+		await waitPromise;
+		expect(waitForAllResolved).toBe(true);
+		expect(onSettledFinished).toBe(true);
+		expect(manager.evictCompletedJobs()).toBe(1);
+		expect(manager.getJob(jobId)).toBeUndefined();
+		await manager.dispose();
+	});
 });
