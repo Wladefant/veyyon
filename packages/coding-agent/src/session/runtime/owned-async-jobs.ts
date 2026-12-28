@@ -136,8 +136,9 @@ export class OwnedAsyncJobs {
 	}
 
 	/**
-	 * Cancel the jobs registered by this agent and by every agent it spawned, as a lifecycle
-	 * transition (a new session, a switch, a handoff, dispose) cleans up its own background work.
+	 * Cancel running jobs and evict settled jobs registered by this agent and by every agent it
+	 * spawned, as a lifecycle transition (a new session, a switch, a handoff, dispose) cleans up
+	 * its own background work.
 	 *
 	 * DOWN the spawn tree, never up or sideways. A spawned agent serves the agent that spawned it,
 	 * so once this session is torn down or moved to a new one, a grandchild's job has no one to
@@ -153,8 +154,10 @@ export class OwnedAsyncJobs {
 		const manager = this.#manager;
 		if (!agentId || !manager) return;
 		manager.cancelAll({ ownerId: agentId });
+		manager.evictCompletedJobs({ ownerId: agentId });
 		for (const descendant of AgentRegistry.global().descendantsOf(agentId)) {
 			manager.cancelAll({ ownerId: descendant });
+			manager.evictCompletedJobs({ ownerId: descendant });
 		}
 	}
 

@@ -178,6 +178,10 @@ export class AsyncJobManager {
 	readonly #suppressedDeliveries = new Set<string>();
 	readonly #watchedJobs = new Set<string>();
 	readonly #evictionTimers = new Map<string, NodeJS.Timeout>();
+	/** Jobs whose runner and `onSettled` callback have settled. */
+	readonly #settledJobs = new WeakSet<AsyncJob>();
+	/** Jobs whose retention timer fired while a completion delivery was still pending. */
+	readonly #retentionExpiredJobs = new WeakSet<AsyncJob>();
 	/** Jobs whose caller consumed the result itself, evicted as they settle rather than retained. */
 	readonly #released = new Set<string>();
 	readonly #pollEscalation = new Map<string | undefined, PollEscalationState>();
@@ -239,6 +243,7 @@ export class AsyncJobManager {
 		this.#suppressedDeliveries.delete(id);
 		const abortController = new AbortController();
 		const startTime = Date.now();
+		const settled = Promise.withResolvers<void>();
 		const job: AsyncJob = {
 			id,
 			type,
@@ -246,7 +251,7 @@ export class AsyncJobManager {
 			startTime,
 			label: producerSecretOwner?.redact(label) ?? label,
 			abortController,
-			promise: Promise.resolve(),
+			promise: settled.promise,
 			endsOnItsOwn: options?.endsOnItsOwn ?? JOB_ENDS_ON_ITS_OWN[type],
 			ownerId: options?.ownerId,
 			ownerScope: options?.ownerScope,
@@ -255,6 +260,7 @@ export class AsyncJobManager {
 			queued: options?.queued === true,
 			producerSecretOwner,
 		};
+		this.#jobs.set(id, job);
 
 		const reportProgress = async (text: string, details?: Record<string, unknown>): Promise<void> => {
 			const safeText = producerSecretOwner?.redact(text) ?? text;
@@ -273,7 +279,7 @@ export class AsyncJobManager {
 		const setStartupPhase = (phase: TaskStartupPhase): void => {
 			if (job.status === "running" && !abortController.signal.aborted) job.startupPhase = phase;
 		};
-		job.promise = (async () => {
+		void (async () => {
 			try {
 				const text = await (producerSecretOwner
 					? runWithProducerSecretOwner(producerSecretOwner, () =>
@@ -299,27 +305,23 @@ export class AsyncJobManager {
 				const safeText = producerSecretOwner?.redact(text) ?? text;
 				if (job.status === "cancelled") {
 					job.resultText = safeText;
-					this.#scheduleEviction(id);
 					return;
 				}
 				job.status = "completed";
 				job.resultText = safeText;
-				this.#enqueueDelivery(id, safeText);
-				if (!this.isDeliverySuppressed(id) || this.#retentionMs > 0 || this.#released.has(id)) {
-					this.#scheduleEviction(id);
+				if (this.#jobs.get(id) === job) {
+					this.#enqueueDelivery(id, safeText);
 				}
 			} catch (error) {
 				const errorText = producerSecretOwner?.redact(errorMessage(error)) ?? errorMessage(error);
 				if (job.status === "cancelled") {
 					job.errorText = errorText;
-					this.#scheduleEviction(id);
 					return;
 				}
 				job.status = "failed";
 				job.errorText = errorText;
-				this.#enqueueDelivery(id, errorText);
-				if (!this.isDeliverySuppressed(id) || this.#retentionMs > 0 || this.#released.has(id)) {
-					this.#scheduleEviction(id);
+				if (this.#jobs.get(id) === job) {
+					this.#enqueueDelivery(id, errorText);
 				}
 			} finally {
 				if (!this.#disposed && options?.onSettled) {
@@ -332,10 +334,24 @@ export class AsyncJobManager {
 						});
 					}
 				}
+				if (!this.#disposed) {
+					this.#settledJobs.add(job);
+					if (
+						this.#jobs.get(id) === job &&
+						(job.status === "cancelled" ||
+							!this.isDeliverySuppressed(id) ||
+							this.#retentionMs > 0 ||
+							this.#released.has(id))
+					) {
+						this.#scheduleEviction(id);
+					}
+				}
 			}
-		})();
+		})().then(
+			() => settled.resolve(),
+			error => settled.reject(error),
+		);
 
-		this.#jobs.set(id, job);
 		return id;
 	}
 
@@ -442,7 +458,12 @@ export class AsyncJobManager {
 			if (!this.#watchedJobs.delete(jobId)) continue;
 			removed += 1;
 			this.#requeueSettledDelivery(jobId);
-			if (this.#evictsOnSettle(jobId)) {
+			const job = this.#jobs.get(jobId);
+			if (
+				job &&
+				this.#settledJobs.has(job) &&
+				(this.#evictsOnSettle(jobId) || this.#retentionExpiredJobs.has(job))
+			) {
 				this.#scheduleEviction(jobId);
 			}
 		}
@@ -508,12 +529,15 @@ export class AsyncJobManager {
 			this.#deliveries.length,
 			...this.#deliveries.filter(delivery => !this.isDeliverySuppressed(delivery.jobId)),
 		);
-		if (this.#retentionMs <= 0) {
-			for (const jobId of uniqueJobIds) {
-				const job = this.#jobs.get(jobId);
-				if (job && job.status !== "running" && !this.#watchedJobs.has(jobId)) {
-					this.#scheduleEviction(jobId);
-				}
+		for (const jobId of uniqueJobIds) {
+			const job = this.#jobs.get(jobId);
+			if (
+				job &&
+				this.#settledJobs.has(job) &&
+				!this.#watchedJobs.has(jobId) &&
+				(this.#retentionMs <= 0 || this.#retentionExpiredJobs.has(job))
+			) {
+				this.#scheduleEviction(jobId);
 			}
 		}
 		return before - this.#deliveries.length;
@@ -543,7 +567,12 @@ export class AsyncJobManager {
 			if (!jobId) continue;
 			if (!this.#suppressedDeliveries.delete(jobId)) continue;
 			this.#requeueSettledDelivery(jobId);
-			if (this.#evictsOnSettle(jobId)) {
+			const job = this.#jobs.get(jobId);
+			if (
+				job &&
+				this.#settledJobs.has(job) &&
+				(this.#evictsOnSettle(jobId) || this.#retentionExpiredJobs.has(job))
+			) {
 				this.#scheduleEviction(jobId);
 			}
 		}
@@ -559,6 +588,22 @@ export class AsyncJobManager {
 			job.status = "cancelled";
 			job.abortController.abort();
 		}
+	}
+
+	/**
+	 * Immediately evict settled (`completed`, `failed`, `cancelled`) jobs matching
+	 * `filter` instead of waiting for retention expiry. Running jobs, cancelled
+	 * jobs whose runner has not yet settled, and settled jobs with queued or
+	 * in-flight completion deliveries are preserved.
+	 */
+	evictCompletedJobs(filter?: AsyncJobFilter): number {
+		let evicted = 0;
+		for (const job of filterJobs(this.#jobs.values(), filter)) {
+			if (job.status === "running" || !this.#settledJobs.has(job)) continue;
+			if (this.#hasPendingDelivery(job.id)) continue;
+			if (this.#purgeJob(job.id)) evicted += 1;
+		}
+		return evicted;
 	}
 
 	async waitForAll(): Promise<void> {
@@ -674,11 +719,28 @@ export class AsyncJobManager {
 		return candidate;
 	}
 
-	#purgeJob(jobId: string): void {
-		this.#jobs.delete(jobId);
+	#purgeJob(jobId: string): boolean {
+		const timer = this.#evictionTimers.get(jobId);
+		if (timer !== undefined) {
+			clearTimeout(timer);
+			this.#evictionTimers.delete(jobId);
+		}
+		const job = this.#jobs.get(jobId);
+		if (job) {
+			this.#settledJobs.delete(job);
+			this.#retentionExpiredJobs.delete(job);
+		}
 		this.#suppressedDeliveries.delete(jobId);
 		this.#watchedJobs.delete(jobId);
 		this.#released.delete(jobId);
+		return this.#jobs.delete(jobId);
+	}
+
+	#hasPendingDelivery(jobId: string): boolean {
+		return (
+			this.#deliveries.some(delivery => delivery.jobId === jobId) ||
+			this.#inFlightDeliveries.some(delivery => delivery.jobId === jobId)
+		);
 	}
 
 	/** Whether `jobId` is evicted once it settles and nothing holds it, rather than retained. */
@@ -689,23 +751,24 @@ export class AsyncJobManager {
 	#scheduleEviction(jobId: string): void {
 		if (this.#disposed) return;
 		const job = this.#jobs.get(jobId);
-		if (job?.status === "running") return;
-		if (this.#evictsOnSettle(jobId)) {
-			if (
-				this.#watchedJobs.has(jobId) ||
-				this.#deliveries.some(delivery => delivery.jobId === jobId) ||
-				this.#inFlightDeliveries.some(delivery => delivery.jobId === jobId)
-			) {
+		if (!job || job.status === "running") return;
+		if (this.#evictsOnSettle(jobId) || this.#retentionExpiredJobs.has(job)) {
+			if (this.#watchedJobs.has(jobId) || this.#hasPendingDelivery(jobId)) {
 				return;
 			}
-			clearTimeout(this.#evictionTimers.get(jobId));
-			this.#evictionTimers.delete(jobId);
 			this.#purgeJob(jobId);
 			return;
 		}
 		clearTimeout(this.#evictionTimers.get(jobId));
 		const timer = setTimeout(() => {
-			this.#evictionTimers.delete(jobId);
+			if (this.#evictionTimers.get(jobId) === timer) {
+				this.#evictionTimers.delete(jobId);
+			}
+			if (this.#jobs.get(jobId) !== job) return;
+			if (this.#hasPendingDelivery(jobId)) {
+				this.#retentionExpiredJobs.add(job);
+				return;
+			}
 			this.#purgeJob(jobId);
 		}, this.#retentionMs);
 		timer.unref();
@@ -847,9 +910,12 @@ export class AsyncJobManager {
 			this.#inFlightDeliveries.push(delivery);
 			try {
 				const operation = () => this.#onJobComplete(delivery.jobId, delivery.text, delivery.job);
-				await (delivery.producerSecretOwner
+				const result: unknown = delivery.producerSecretOwner
 					? runWithProducerSecretOwner(delivery.producerSecretOwner, operation)
-					: operation());
+					: operation();
+				if (isPromiseLike(result)) {
+					await result;
+				}
 			} catch (error) {
 				delivery.attempt += 1;
 				delivery.lastError = errorMessage(error);
@@ -866,7 +932,13 @@ export class AsyncJobManager {
 			} finally {
 				const index = this.#inFlightDeliveries.indexOf(delivery);
 				if (index !== -1) this.#inFlightDeliveries.splice(index, 1);
-				if (this.#evictsOnSettle(delivery.jobId)) {
+				const currentJob = this.#jobs.get(delivery.jobId);
+				if (
+					currentJob &&
+					(!delivery.job || currentJob === delivery.job) &&
+					this.#settledJobs.has(currentJob) &&
+					(this.#evictsOnSettle(delivery.jobId) || this.#retentionExpiredJobs.has(currentJob))
+				) {
 					this.#scheduleEviction(delivery.jobId);
 				}
 				if (this.#deliveries.length > 0) this.#ensureDeliveryLoop();
@@ -875,6 +947,15 @@ export class AsyncJobManager {
 		delivery.promise = promise;
 		return promise;
 	}
+}
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+	return (
+		(typeof value === "object" || typeof value === "function") &&
+		value !== null &&
+		"then" in value &&
+		typeof value.then === "function"
+	);
 }
 
 function filterJobs(jobs: Iterable<AsyncJob>, filter?: AsyncJobFilter): AsyncJob[] {

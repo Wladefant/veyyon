@@ -240,6 +240,51 @@ describe("/new", () => {
 		expect(manager.getJob(other)?.status).toBe("running");
 		gate.resolve("done");
 	});
+
+	it("purges settled owned async jobs on /new while keeping other owners' jobs", async () => {
+		const manager = new AsyncJobManager({ retentionMs: 60_000, onJobComplete: () => {} });
+		managers.push(manager);
+		const { session } = persistedSession({ asyncJobManager: manager, agentId: OWNER });
+
+		const completed = manager.register("task", "prior completed", async () => "done", { ownerId: OWNER });
+		const failed = manager.register(
+			"bash",
+			"prior failed",
+			async () => {
+				throw new Error("boom");
+			},
+			{ ownerId: OWNER },
+		);
+		const otherOwner = manager.register("task", "other completed", async () => "done", { ownerId: "Elsewhere" });
+		manager.watchJobs([completed, failed, otherOwner]);
+		await manager.waitForAll();
+
+		expect(manager.getJob(completed)?.status).toBe("completed");
+		expect(manager.getJob(failed)?.status).toBe("failed");
+		expect(await session.newSession()).toBe(true);
+
+		expect(manager.getJob(completed)).toBeUndefined();
+		expect(manager.getJob(failed)).toBeUndefined();
+		expect(manager.getJob(otherOwner)?.status).toBe("completed");
+	});
+
+	it("purges settled owned async jobs when switching to another session while keeping other owners' jobs", async () => {
+		const manager = new AsyncJobManager({ retentionMs: 60_000, onJobComplete: () => {} });
+		managers.push(manager);
+		const { session, sessionManager } = persistedSession({ asyncJobManager: manager, agentId: OWNER });
+		await writeTurn(sessionManager, "first session");
+		const targetSession = persistedManager();
+		const targetFile = await writeTurn(targetSession, "target session");
+
+		const completed = manager.register("task", "prior completed", async () => "done", { ownerId: OWNER });
+		const otherOwner = manager.register("task", "other completed", async () => "done", { ownerId: "Elsewhere" });
+		manager.watchJobs([completed, otherOwner]);
+		await manager.waitForAll();
+
+		expect(await session.switchSession(targetFile)).toBe(true);
+		expect(manager.getJob(completed)).toBeUndefined();
+		expect(manager.getJob(otherOwner)?.status).toBe("completed");
+	});
 });
 
 describe("/fork", () => {

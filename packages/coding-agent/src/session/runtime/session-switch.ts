@@ -534,6 +534,7 @@ export class SessionSwitch {
 		this.#restoreTranscriptThinkingAndTier(closedTurnContext ?? sessionContext);
 
 		if (switchingToDifferentSession) {
+			host.cancelOwnAsyncJobs();
 			host.resetMemoryContextForNewTranscript();
 			await host.endConversation();
 		}
