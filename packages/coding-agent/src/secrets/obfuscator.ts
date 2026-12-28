@@ -2088,7 +2088,7 @@ function obfuscateAssistantContentForProvider(
 			case "image":
 				return block;
 			case "anthropicServerTool":
-				assertOpaqueProviderFieldSafe(obfuscator, JSON.stringify(block.block), "anthropic-server-tool");
+				assertOpaqueProviderPayloadSafe(obfuscator, block.block);
 				return block;
 			default:
 				assertOpaqueProviderFieldSafe(obfuscator, block.thoughtSignature, "tool-thought-signature");

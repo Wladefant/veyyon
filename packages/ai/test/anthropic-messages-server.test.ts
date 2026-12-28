@@ -150,6 +150,36 @@ describe("anthropic-messages-server server-tool blocks", () => {
 			]);
 		});
 
+		it("emits leading server-tool blocks before thinking_start", async () => {
+			const finalMessage = makeAssistantMessage([
+				{ type: "anthropicServerTool", block: SERVER_TOOL_USE_BLOCK },
+				{ type: "anthropicServerTool", block: WEB_SEARCH_RESULT_BLOCK },
+				{ type: "thinking", thinking: "evaluating results", thinkingSignature: "SIG" },
+				{ type: "text", text: "sunny" },
+			]);
+			const events: AssistantMessageEvent[] = [
+				{ type: "thinking_start", contentIndex: 2, partial: finalMessage },
+				{ type: "thinking_delta", contentIndex: 2, delta: "evaluating results", partial: finalMessage },
+				{ type: "thinking_end", contentIndex: 2, content: "evaluating results", partial: finalMessage },
+				{ type: "text_start", contentIndex: 3, partial: finalMessage },
+				{ type: "text_delta", contentIndex: 3, delta: "sunny", partial: finalMessage },
+				{ type: "text_end", contentIndex: 3, content: "sunny", partial: finalMessage },
+				{ type: "done", reason: "stop", message: finalMessage },
+			];
+
+			const sse = await collectSse(encodeStream(makeStream(events), "claude-opus-4-7"));
+			expect(sse[0]?.event).toBe("message_start");
+			expect(sse.filter(event => event.event === "content_block_start").map(event => event.data)).toEqual([
+				{ type: "content_block_start", index: 0, content_block: SERVER_TOOL_USE_BLOCK },
+				{ type: "content_block_start", index: 1, content_block: WEB_SEARCH_RESULT_BLOCK },
+				{ type: "content_block_start", index: 2, content_block: { type: "thinking", thinking: "" } },
+				{ type: "content_block_start", index: 3, content_block: { type: "text", text: "" } },
+			]);
+			expect(sse.filter(event => event.event === "content_block_stop").map(event => event.data.index)).toEqual([
+				0, 1, 2, 3,
+			]);
+		});
+
 		it("emits leading server-tool blocks before tool_use and trailing server-tool blocks on done", async () => {
 			const trailingResult = {
 				type: "web_search_tool_result" as const,
@@ -318,6 +348,43 @@ describe("anthropic-messages-server server-tool blocks", () => {
 			expect(assistant.content).toHaveLength(2);
 			expect(assistant.content[0]).toMatchObject({ type: "text" });
 			expect(assistant.content[1]).toEqual({ type: "text", text: "still intact" });
+		});
+
+		it("rejects malformed web_search_tool_result content primitives and inherited prototype properties", () => {
+			const inheritedContentBlock = Object.assign(Object.create({ content: [] }), {
+				type: "web_search_tool_result",
+				tool_use_id: "srv_2",
+			});
+			const validErrorResult = {
+				type: "web_search_tool_result" as const,
+				tool_use_id: "srv_3",
+				content: { type: "web_search_tool_result_error", error_code: "too_many_requests" },
+			};
+			const parsed = parseRequest({
+				model: "claude-opus-4-7",
+				max_tokens: 512,
+				messages: [
+					{ role: "user", content: "hi" },
+					{
+						role: "assistant",
+						content: [
+							{ type: "web_search_tool_result", tool_use_id: "srv_1", content: 42 },
+							inheritedContentBlock,
+							validErrorResult,
+							{ type: "text", text: "sibling intact" },
+						],
+					},
+				],
+			});
+
+			const assistant = parsed.context.messages[1];
+			expect(assistant?.role).toBe("assistant");
+			if (assistant?.role !== "assistant") throw new Error("expected assistant message");
+			expect(assistant.content).toHaveLength(4);
+			expect(assistant.content[0]).toMatchObject({ type: "text" });
+			expect(assistant.content[1]).toMatchObject({ type: "text" });
+			expect(assistant.content[2]).toEqual({ type: "anthropicServerTool", block: validErrorResult });
+			expect(assistant.content[3]).toEqual({ type: "text", text: "sibling intact" });
 		});
 	});
 });

@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Add `ServerToolContent` to `AssistantContent` so wire projections carry Anthropic server-tool blocks ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
+
 ### Changed
 
 - Move `DEFAULT_SHARE_URL` beside `DEFAULT_RELAY_URL` in `@veyyon/wire/collab-link` and re-export it unchanged from `@veyyon/wire` ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).

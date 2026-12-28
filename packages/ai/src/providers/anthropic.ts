@@ -4498,6 +4498,9 @@ function convertAnthropicAssistantBlock(
 			to: block.to,
 		};
 	}
+	if (block.type === "anthropicServerTool") {
+		return block.block;
+	}
 	if (block.type === "toolCall") {
 		return {
 			type: "tool_use",

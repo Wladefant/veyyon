@@ -264,6 +264,71 @@ describe("SecretObfuscator regex behavior", () => {
 		const obfuscator = new SecretObfuscator([{ type: "regex", origin: "config", content: "esp" }]);
 		expect(obfuscator.obfuscate("the response despite whitespace")).toBe("the response despite whitespace");
 	});
+
+	it("rejects escaped secrets containing quotes, backslashes, or newlines inside anthropicServerTool blocks", () => {
+		const secret = 'secret"value\\with\nnewline';
+		const obfuscator = new SecretObfuscator([{ type: "plain", origin: "config", content: secret }]);
+
+		const messageWithValueSecret: Message = {
+			role: "assistant",
+			content: [
+				{
+					type: "anthropicServerTool",
+					block: {
+						type: "server_tool_use",
+						id: "srvtoolu_1",
+						name: "web_search",
+						input: { query: `lookup ${secret}` },
+					},
+				},
+			],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-opus-4-7",
+			usage: emptyUsage(),
+			stopReason: "stop",
+			timestamp: 1,
+		};
+
+		expect(() => obfuscateMessages(obfuscator, [messageWithValueSecret])).toThrow(
+			/Refusing to send provider context/,
+		);
+
+		const messageWithKeySecret: Message = {
+			...messageWithValueSecret,
+			content: [
+				{
+					type: "anthropicServerTool",
+					block: {
+						type: "server_tool_use",
+						id: "srvtoolu_2",
+						name: "web_search",
+						input: { [secret]: "weather" },
+					},
+				},
+			],
+		};
+
+		expect(() => obfuscateMessages(obfuscator, [messageWithKeySecret])).toThrow(/Refusing to send provider context/);
+
+		const cleanMessage: Message = {
+			...messageWithValueSecret,
+			content: [
+				{
+					type: "anthropicServerTool",
+					block: {
+						type: "server_tool_use",
+						id: "srvtoolu_3",
+						name: "web_search",
+						input: { query: "weather forecast" },
+					},
+				},
+			],
+		};
+
+		const [obfuscated] = obfuscateMessages(obfuscator, [cleanMessage]);
+		expect(obfuscated).toBe(cleanMessage);
+	});
 });
 
 describe("SecretObfuscator cross-turn cache stability", () => {

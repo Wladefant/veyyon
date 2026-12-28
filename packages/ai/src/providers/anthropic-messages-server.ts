@@ -183,11 +183,49 @@ function walkUserContent(
 	return messages;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	if (!isRecord(value)) return false;
+	const proto = Object.getPrototypeOf(value);
+	return proto === Object.prototype || proto === null;
+}
+
+function isValidWebSearchResultItem(item: unknown): boolean {
+	return (
+		isPlainObject(item) &&
+		Object.hasOwn(item, "type") &&
+		item.type === "web_search_result" &&
+		Object.hasOwn(item, "url") &&
+		typeof item.url === "string" &&
+		Object.hasOwn(item, "title") &&
+		typeof item.title === "string" &&
+		Object.hasOwn(item, "encrypted_content") &&
+		typeof item.encrypted_content === "string"
+	);
+}
+
+function isValidWebSearchToolResultContent(content: unknown): boolean {
+	if (Array.isArray(content)) {
+		return content.every(isValidWebSearchResultItem);
+	}
+	return (
+		isPlainObject(content) &&
+		Object.hasOwn(content, "type") &&
+		content.type === "web_search_tool_result_error" &&
+		Object.hasOwn(content, "error_code") &&
+		typeof content.error_code === "string" &&
+		content.error_code.length > 0
+	);
+}
+
 function parseAnthropicServerToolBlock(block: Record<string, unknown>): AnthropicServerToolContent | undefined {
+	if (!Object.hasOwn(block, "type")) return undefined;
 	if (block.type === "server_tool_use") {
-		if (typeof block.id !== "string" || block.id.length === 0) return undefined;
-		if (typeof block.name !== "string" || block.name.length === 0) return undefined;
-		if (block.input !== undefined && block.input !== null && !isRecord(block.input)) return undefined;
+		if (!Object.hasOwn(block, "id") || typeof block.id !== "string" || block.id.length === 0) return undefined;
+		if (!Object.hasOwn(block, "name") || typeof block.name !== "string" || block.name.length === 0) return undefined;
+		const hasInput = Object.hasOwn(block, "input");
+		if (hasInput && block.input !== undefined && block.input !== null && !isPlainObject(block.input)) {
+			return undefined;
+		}
 		return {
 			type: "anthropicServerTool",
 			block: {
@@ -195,13 +233,19 @@ function parseAnthropicServerToolBlock(block: Record<string, unknown>): Anthropi
 				type: "server_tool_use",
 				id: block.id,
 				name: block.name,
-				...(block.input !== undefined ? { input: block.input as Record<string, unknown> | null } : {}),
+				...(hasInput && block.input !== undefined ? { input: block.input as Record<string, unknown> | null } : {}),
 			},
 		};
 	}
 	if (block.type === "web_search_tool_result") {
-		if (typeof block.tool_use_id !== "string" || block.tool_use_id.length === 0) return undefined;
-		if (!("content" in block)) return undefined;
+		if (
+			!Object.hasOwn(block, "tool_use_id") ||
+			typeof block.tool_use_id !== "string" ||
+			block.tool_use_id.length === 0
+		) {
+			return undefined;
+		}
+		if (!Object.hasOwn(block, "content") || !isValidWebSearchToolResultContent(block.content)) return undefined;
 		return {
 			type: "anthropicServerTool",
 			block: {
