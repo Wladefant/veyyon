@@ -46,6 +46,13 @@ export interface ModelsDevFallback<TApi extends Api = Api, TPayload = unknown> {
 	 * at request time.
 	 */
 	enrichOnly?: boolean;
+	/**
+	 * When true, mapped rows may introduce model ids absent from the static
+	 * catalog without replacing or overriding static model metadata — including
+	 * across fresh matching caches and fallback cache reads written before
+	 * additive mode was enabled.
+	 */
+	additiveOnly?: boolean;
 }
 
 /**
@@ -173,6 +180,8 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	const cache = readModelCache<TApi>(cacheProviderId, ttlMs, now, dbPath);
 	const dynamicModelsAuthoritative = options.dynamicModelsAuthoritative ?? false;
 	const modelsDev = options.modelsDev ?? defaultModelsDevFallback<TApi>(options.providerId, options.cacheDbPath);
+	const additiveStaticModelIds =
+		modelsDev?.additiveOnly && staticModels.length > 0 ? new Set(staticModels.map(model => model.id)) : undefined;
 	// Both policies can prune ids even when discovery supplies the entire catalog.
 	const policy = dynamicModelsAuthoritative ? "authoritative" : "merged";
 	const overlay = modelsDev?.enrichOnly ? "enrich" : "add";
@@ -198,9 +207,21 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	// was merged in last time, the cache row IS the authoritative merge result.
 	// Re-running `mergeDynamicModels(static, cache)` would just rebuild the same
 	// objects (~800ms in the steady-state cold-start profile for `veyyon -p hi`).
+	// Additive caches still need same-id rows stripped because an older binary
+	// may have written the snapshot before additive semantics were enabled;
+	// authoritative dynamic snapshots skip this so pruned static-only models
+	// are not resurrected.
 	if (!shouldFetchFromNetwork && cache?.fresh && hasAuthoritativeCache && cacheFingerprintMatches) {
+		const cachedModels = passModelList<TApi>(cache.models);
+		const resolvedModels =
+			additiveStaticModelIds && !dynamicModelsAuthoritative
+				? mergeDynamicModels(
+						staticModels,
+						cachedModels.filter(model => !additiveStaticModelIds.has(model.id)),
+					)
+				: cachedModels;
 		return {
-			models: collapseBuiltModelVariants(passModelList<TApi>(cache.models)),
+			models: collapseBuiltModelVariants(resolvedModels),
 			stale: false,
 		};
 	}
@@ -214,7 +235,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	const shouldUseFreshCacheAsAuthoritative =
 		strategy === "online-if-uncached" && hasUsableFreshCache && hasAuthoritativeCache;
 	const dynamicFetchSucceeded = fetchedDynamicModels !== null;
-	const cacheModels = dynamicFetchSucceeded
+	const preparedCacheModels = dynamicFetchSucceeded
 		? []
 		: prepareCacheModelsForStaticMismatch(
 				normalizeModelList<TApi>(cache?.models ?? []).models,
@@ -222,6 +243,12 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				cacheFingerprintMatches,
 				options.dropCachedModelIdsOnStaticMismatch,
 			);
+	// Additive shared-catalog rows may only introduce IDs. Apply that boundary
+	// to cache fallback too, including snapshots written before additive mode
+	// was enabled.
+	const cacheModels = additiveStaticModelIds
+		? preparedCacheModels.filter(model => !additiveStaticModelIds.has(model.id))
+		: preparedCacheModels;
 	const dynamicModels = fetchedDynamicModels?.models ?? [];
 	const dynamicResultAuthoritative = dynamicModels.length > 0;
 	// `fetchModelsDev` already built these rows. A second `buildModel` would read
@@ -230,7 +257,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	// An enrich-only overlay (OAuth twin surfaces) fills declared surfaces on ids
 	// some real source serves and never adds an id of its own: the endpoint's
 	// listing is subscription-gated, so overlay-only ids would fail at request time.
-	const modelsDevModels = modelsDev?.enrichOnly
+	const enrichedModelsDevModels = modelsDev?.enrichOnly
 		? modelsDevModelsAll.filter(model => {
 				return (
 					staticModels.some(served => served.id === model.id) ||
@@ -239,6 +266,9 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				);
 			})
 		: modelsDevModelsAll;
+	const modelsDevModels = additiveStaticModelIds
+		? enrichedModelsDevModels.filter(model => !additiveStaticModelIds.has(model.id))
+		: enrichedModelsDevModels;
 	const mergedWithModelsDev = mergeDynamicModels(
 		staticModels,
 		modelsDevModels,
@@ -279,15 +309,19 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 			// model until it ages out. Writing nothing lets the next launch retry
 			// immediately (Refs #107).
 			const latestCache = readModelCache<TApi>(cacheProviderId, ttlMs, now, dbPath);
+			const preparedLatestCacheModels = prepareCacheModelsForStaticMismatch(
+				normalizeModelList<TApi>(latestCache?.models ?? cache?.models ?? []).models,
+				staticModels,
+				cacheFingerprintMatches,
+				options.dropCachedModelIdsOnStaticMismatch,
+			);
+			const latestCacheModels = additiveStaticModelIds
+				? preparedLatestCacheModels.filter(model => !additiveStaticModelIds.has(model.id))
+				: preparedLatestCacheModels;
 			const fallbackSnapshotModels = collapseBuiltModelVariants(
 				mergeDynamicModels(
 					mergeDynamicModels(staticModels, modelsDevModels, fetchedModelsDevModels?.explicitKindModels),
-					prepareCacheModelsForStaticMismatch(
-						normalizeModelList<TApi>(latestCache?.models ?? cache?.models ?? []).models,
-						staticModels,
-						cacheFingerprintMatches,
-						options.dropCachedModelIdsOnStaticMismatch,
-					),
+					latestCacheModels,
 				),
 			);
 			if (fallbackSnapshotModels.length > 0 || latestCache !== null || cache !== null) {

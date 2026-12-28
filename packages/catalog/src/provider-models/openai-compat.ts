@@ -5447,6 +5447,11 @@ export interface ModelsDevProviderDescriptor {
 	 * request time.
 	 */
 	enrichOnly?: boolean;
+	/**
+	 * When true, mapped overlay rows may add model ids absent from the static
+	 * catalog without replacing or overriding static model metadata.
+	 */
+	additiveOnly?: boolean;
 }
 
 /** Generic mapper that converts models.dev data using provider descriptors. */
