@@ -70,6 +70,7 @@
 - Fail fast on HTTP 429 responses reporting a zero `x-ratelimit-limit` or `x-ratelimit-limit-*` allowance and classify `spend[- _]?limit` messages as persistent usage limits ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Defer committing streamed tool calls in `withEmptyCompletionRetry` on `toolcall_start` or empty/missing-argument `toolcall_end` markers so stalled or empty-stop incomplete calls retry instead of surfacing empty arguments, while preserving valid zero-arg and non-delta tool calls ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Retry Cloud Code Assist Gemini turns whose only output was a discarded planning leak instead of treating the dropped leak as delivered content ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi c1b8070ef575).
+- Accept multimodal `function_call_output` arrays containing base64 `input_image` data URLs alongside text, refusal, and file fallback blocks in the OpenAI Responses auth-gateway parser ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 6f1236fccca0).
 - Expose active per-scope credential quota blocks across in-memory and persisted stores while excluding plan restrictions and reconciled predictions ([Refs #611](https://github.com/Wladefant/veyyon/issues/611)).
 - Send the runtime-resolved Codex client version in OpenAI Codex Responses requests so GPT-6.3 Astra and newer Codex SKUs are not gated behind a stale client version ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
 

@@ -17,7 +17,16 @@ import { isRecord } from "@veyyon/utils/type-guards";
 import { resolvePromptCacheKey } from "../auth-gateway/http";
 import type { AuthGatewayParsedRequest as ParsedRequest } from "../auth-gateway/types";
 import * as AIError from "../error";
-import type { AssistantMessage, Context, Message, TextContent, ThinkingContent, Tool, ToolCall } from "../types";
+import type {
+	AssistantMessage,
+	Context,
+	ImageContent,
+	Message,
+	TextContent,
+	ThinkingContent,
+	Tool,
+	ToolCall,
+} from "../types";
 import { isServiceTier } from "../types";
 import { type } from "../utils/schema/arktype";
 import { makeMsgId, stringOrUndefined } from "./openai-responses-server-output";
@@ -69,15 +78,26 @@ function extractReasoningTextFromItem(item: OpenAIResponsesReasoningItem): strin
 type InputBlockUnion =
 	| { type: "input_text"; text: string }
 	| { type: "text"; text: string }
-	| { type: "input_image"; detail?: "auto" | "low" | "high"; image_url?: string; file_id?: string }
-	| { type: "input_file"; file_id?: string; filename?: string; file_data?: string };
+	| {
+			type: "input_image";
+			detail?: "auto" | "low" | "high" | "original" | null;
+			image_url?: string | null;
+			file_id?: string | null;
+	  }
+	| {
+			type: "input_file";
+			file_id?: string | null;
+			filename?: string | null;
+			file_data?: string | null;
+			file_url?: string | null;
+	  };
 
 /**
  * The text an `input_image` / `input_file` block stands in as. pi-ai's `ImageContent` only carries
  * inline base64 data and there is no resolver for OpenAI `image_url` / `file_id` references, so
  * each becomes a bracketed placeholder. Logs once per kind.
  */
-function referencePlaceholder(block: Exclude<InputBlockUnion, { text: string }>): string {
+function referencePlaceholder(block: Exclude<InputBlockUnion, { text: string }>, includeFileUrl = false): string {
 	if (block.type === "input_image") {
 		if (!warnedImageNotSupported) {
 			warnedImageNotSupported = true;
@@ -86,7 +106,7 @@ function referencePlaceholder(block: Exclude<InputBlockUnion, { text: string }>)
 				hasFileId: typeof block.file_id === "string",
 			});
 		}
-		return `[image: ${block.image_url ?? block.file_id ?? "?"}]`;
+		return `[image: ${stringOrUndefined(block.image_url) ?? stringOrUndefined(block.file_id) ?? "?"}]`;
 	}
 	if (!warnedFileNotSupported) {
 		warnedFileNotSupported = true;
@@ -95,7 +115,42 @@ function referencePlaceholder(block: Exclude<InputBlockUnion, { text: string }>)
 			hasFileData: typeof block.file_data === "string",
 		});
 	}
-	return `[file: ${block.file_id ?? block.filename ?? "?"}]`;
+	const fileRef =
+		stringOrUndefined(block.file_id) ??
+		stringOrUndefined(block.filename) ??
+		(includeFileUrl ? stringOrUndefined(block.file_url) : undefined) ??
+		"?";
+	return `[file: ${fileRef}]`;
+}
+
+const IMAGE_MIME_RE = /^image\/[a-z0-9.+-]+$/i;
+const BASE64_PAYLOAD_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+/**
+ * Decode a `data:image/<subtype>[;params];base64,<data>` URL into the inline
+ * base64 payload and normalized MIME type that pi-ai's {@link ImageContent}
+ * carries. Returns `undefined` for non-data URLs, non-image MIME types,
+ * non-base64 encodings, or empty/malformed payloads.
+ */
+function parseBase64ImageDataUrl(url: string): { mimeType: string; data: string } | undefined {
+	if (url.slice(0, 5).toLowerCase() !== "data:") return undefined;
+	const comma = url.indexOf(",");
+	if (comma < 0) return undefined;
+	const segments = url.slice(5, comma).split(";");
+	if (segments.length < 2) return undefined;
+	if (segments[segments.length - 1]?.trim().toLowerCase() !== "base64") return undefined;
+	for (let i = 1; i < segments.length - 1; i++) {
+		if (!segments[i]?.includes("=")) return undefined;
+	}
+	const mimeType = segments[0]?.trim().toLowerCase() ?? "";
+	if (!IMAGE_MIME_RE.test(mimeType)) return undefined;
+	const data = url.slice(comma + 1).replace(/[ \t\r\n\f]+/g, "");
+	if (data.length === 0 || data.length % 4 !== 0 || !BASE64_PAYLOAD_RE.test(data)) return undefined;
+	return { mimeType, data };
+}
+
+function parseImageDetail(detail: unknown): ImageContent["detail"] {
+	return detail === "auto" || detail === "low" || detail === "high" || detail === "original" ? detail : undefined;
 }
 
 /** Walk an input message's content array and produce pi-ai's `TextContent[]`. */
@@ -194,21 +249,71 @@ function buildTools(tools: Array<OpenAIResponsesTool | { type: string }> | undef
 	return out.length > 0 ? out : undefined;
 }
 
-/** Flatten a function_call_output array form (text + refusal) into a single string. */
-function flattenFunctionOutputArray(blocks: readonly unknown[]): string {
-	const parts: string[] = [];
-	for (const raw of blocks) {
+type ToolOutputContentBlock = TextContent | ImageContent;
+
+/**
+ * Parse a `function_call_output` payload (plain string or multimodal block
+ * array) into pi-ai tool-result content blocks.
+ *
+ * Valid `input_image` base64 data URLs become {@link ImageContent}; non-data or
+ * malformed `input_image` references and `input_file` blocks fall back to the
+ * same bracketed text placeholder used by {@link inputContentParts}. Empty or
+ * unrepresentable outputs normalize to a single empty text block so downstream
+ * providers always receive non-empty tool-result content.
+ */
+function functionOutputContent(
+	output: OpenAIResponsesFunctionCallOutputItem["output"] | undefined,
+): ToolOutputContentBlock[] {
+	if (typeof output === "string") return [{ type: "text", text: output }];
+	if (!Array.isArray(output)) return [{ type: "text", text: "" }];
+	const parts: ToolOutputContentBlock[] = [];
+	for (const raw of output as readonly unknown[]) {
 		if (!isRecord(raw)) continue;
 		const t = raw.type;
-		if (t === "output_text" || t === "text") {
+		if (t === "input_text" || t === "output_text" || t === "text") {
 			const text = stringOrUndefined(raw.text);
-			if (text) parts.push(text);
+			if (text) parts.push({ type: "text", text });
 		} else if (t === "refusal") {
 			const refusal = stringOrUndefined(raw.refusal);
-			if (refusal) parts.push(`[refusal: ${refusal}]`);
+			if (refusal) parts.push({ type: "text", text: `[refusal: ${refusal}]` });
+		} else if (t === "input_image") {
+			const imageUrl = stringOrUndefined(raw.image_url);
+			const parsed = imageUrl ? parseBase64ImageDataUrl(imageUrl) : undefined;
+			if (parsed) {
+				const detail = parseImageDetail(raw.detail);
+				parts.push({
+					type: "image",
+					data: parsed.data,
+					mimeType: parsed.mimeType,
+					...(detail ? { detail } : {}),
+				});
+			} else {
+				parts.push({
+					type: "text",
+					text: referencePlaceholder({
+						type: "input_image",
+						image_url: imageUrl,
+						file_id: stringOrUndefined(raw.file_id),
+					}),
+				});
+			}
+		} else if (t === "input_file") {
+			parts.push({
+				type: "text",
+				text: referencePlaceholder(
+					{
+						type: "input_file",
+						file_id: stringOrUndefined(raw.file_id),
+						filename: stringOrUndefined(raw.filename),
+						file_data: stringOrUndefined(raw.file_data),
+						file_url: stringOrUndefined(raw.file_url),
+					},
+					true,
+				),
+			});
 		}
 	}
-	return parts.join("");
+	return parts.length > 0 ? parts : [{ type: "text", text: "" }];
 }
 
 // ─── input items ────────────────────────────────────────────────────────────
@@ -316,20 +421,15 @@ function bridgeCustomToolCall(call: OpenAIResponsesCustomToolCallItem, into: Inp
 	openAssistantTurn(into).content.push(toolCall);
 }
 
-function bridgeToolOutput(callId: string, text: string, into: InputBridge): void {
+function bridgeToolOutput(callId: string, content: ToolOutputContentBlock[], into: InputBridge): void {
 	into.messages.push({
 		role: "toolResult",
 		toolCallId: callId,
 		toolName: findToolNameById(into.messages, callId),
-		content: [{ type: "text", text }],
+		content: content.length > 0 ? content : [{ type: "text", text: "" }],
 		isError: false,
 		timestamp: into.now,
 	});
-}
-
-function functionOutputText(output: OpenAIResponsesFunctionCallOutputItem["output"]): string {
-	if (typeof output === "string") return output;
-	return Array.isArray(output) ? flattenFunctionOutputArray(output) : "";
 }
 
 function bridgeInputItem(item: RequestInputItem, into: InputBridge): void {
@@ -345,11 +445,11 @@ function bridgeInputItem(item: RequestInputItem, into: InputBridge): void {
 			return bridgeCustomToolCall(item as OpenAIResponsesCustomToolCallItem, into);
 		case "function_call_output": {
 			const output = item as OpenAIResponsesFunctionCallOutputItem;
-			return bridgeToolOutput(output.call_id, functionOutputText(output.output), into);
+			return bridgeToolOutput(output.call_id, functionOutputContent(output.output), into);
 		}
 		case "custom_tool_call_output": {
 			const output = item as OpenAIResponsesCustomToolCallOutputItem;
-			return bridgeToolOutput(output.call_id, output.output, into);
+			return bridgeToolOutput(output.call_id, [{ type: "text", text: output.output }], into);
 		}
 	}
 	// Other item types are tolerated but not bridged.
