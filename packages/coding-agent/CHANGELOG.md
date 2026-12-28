@@ -4,6 +4,7 @@
 
 ### Added
 
+- Add an opt-in model relay that ranks session models, escalates on failures and budget limits, and preserves cooldowns and recovery progress across JSON handoffs ([Refs #1854](https://github.com/Wladefant/veyyon/issues/1854)).
 - Add reproducible provider-bound advertised-schema baseline and tiktoken (`o200k_base`/`cl100k_base`) token-delta benchmark for the fixed built-in tool set ([Refs #697](https://github.com/Wladefant/veyyon/issues/697)).
 - Add offline dry-run-by-default Veyyon turn and tool daily self-improvement telemetry contract, consent and Issue #682 gate, JSONL/SQL/OTLP source adapters, cohort-isolated aggregation, crash-safe outbox publisher, and scoped 14/7/90-day retention under `@veyyon/coding-agent/debug/daily-improvement/*` ([Refs #700](https://github.com/Wladefant/veyyon/issues/700)).
 - Add signed, process-bound SDK tickets for merge helpers to verify the registered landing owner, session lineage, repository and exact head ([Refs #1165](https://github.com/Wladefant/veyyon/issues/1165)).

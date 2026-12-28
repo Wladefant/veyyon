@@ -271,6 +271,31 @@ Retry stops and will not auto-continue when any of these occur:
 
 A new retry chain can still start later on a future retryable error after counters reset.
 
+## Opt-in model relay between attempts
+
+Hosts can import `ModelRelayBrain` from `@veyyon/coding-agent/session/model-relay`.
+Give each session an ordered policy of distinct provider and model pairs and a nondecreasing
+`nowMs` clock in epoch milliseconds. Lane order expresses preference, cheapest first.
+`selectSessionRelayModel(session, brain, request)` from `@veyyon/coding-agent/session/model-relay-selection`
+intersects the session's available models with the task's optional `request.availableModels` list
+and respects registry suppression. The host supplies the permitted set for each task phase.
+An empty list permits no fallback. The adapter returns the live model alongside the decision.
+An exhausted decision has no target. The host still owns credential rotation, replay safety,
+run pins and the choice to apply a temporary model switch.
+
+Record one settled outcome per attempt with `recordOutcome`. Verification and provider errors
+share a failure streak. Stalls and rate limits have separate thresholds. Exhausted quota, a positive
+retry delay, remaining quota at or below the lane floor, or a call above its latency or cost limit
+parks the lane immediately. Cost is in millionths of a US dollar. The longer of the lane cooldown
+and provider delay wins. A parked lane accepts its next attempt at the deadline. Recovery also
+requires the configured number of consecutive successes on the active lane. Polling earns no credit.
+
+For `review` and `stuck`, supply the original source model. Both require a different catalog family.
+A review leaves the work lane in place. A stuck handoff changes it. For cross-process handoff,
+JSON-encode `brain.exportRelayState()` and pass the decoded value to `brain.importRelayState(value)`
+on a brain with the same policy and clock basis. Version 1 stores aggregate counts, last samples,
+streaks and the active lane. The receiving session checks its own model availability on each decision.
+
 ## Operational caveats
 
 - Classification produces typed `AIError` flag ids, but the inputs are still largely text patterns plus HTTP status; structural provider signals (`ProviderHttpError` codes, known error classes, `stopDetails`) are folded in where they exist.
