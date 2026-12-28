@@ -178,6 +178,8 @@ export class AsyncJobManager {
 	readonly #suppressedDeliveries = new Set<string>();
 	readonly #watchedJobs = new Set<string>();
 	readonly #evictionTimers = new Map<string, NodeJS.Timeout>();
+	/** Jobs whose runner has settled (completed, failed, or finished unwinding after cancel). */
+	readonly #settledJobs = new Set<string>();
 	/** Jobs whose caller consumed the result itself, evicted as they settle rather than retained. */
 	readonly #released = new Set<string>();
 	readonly #pollEscalation = new Map<string | undefined, PollEscalationState>();
@@ -299,11 +301,13 @@ export class AsyncJobManager {
 				const safeText = producerSecretOwner?.redact(text) ?? text;
 				if (job.status === "cancelled") {
 					job.resultText = safeText;
+					this.#settledJobs.add(id);
 					this.#scheduleEviction(id);
 					return;
 				}
 				job.status = "completed";
 				job.resultText = safeText;
+				this.#settledJobs.add(id);
 				this.#enqueueDelivery(id, safeText);
 				if (!this.isDeliverySuppressed(id) || this.#retentionMs > 0 || this.#released.has(id)) {
 					this.#scheduleEviction(id);
@@ -312,11 +316,13 @@ export class AsyncJobManager {
 				const errorText = producerSecretOwner?.redact(errorMessage(error)) ?? errorMessage(error);
 				if (job.status === "cancelled") {
 					job.errorText = errorText;
+					this.#settledJobs.add(id);
 					this.#scheduleEviction(id);
 					return;
 				}
 				job.status = "failed";
 				job.errorText = errorText;
+				this.#settledJobs.add(id);
 				this.#enqueueDelivery(id, errorText);
 				if (!this.isDeliverySuppressed(id) || this.#retentionMs > 0 || this.#released.has(id)) {
 					this.#scheduleEviction(id);
@@ -561,6 +567,22 @@ export class AsyncJobManager {
 		}
 	}
 
+	/**
+	 * Immediately evict settled (`completed`, `failed`, `cancelled`) jobs matching
+	 * `filter` instead of waiting for retention expiry. Running jobs, cancelled
+	 * jobs whose runner has not yet settled, and settled jobs with queued or
+	 * in-flight completion deliveries are preserved.
+	 */
+	evictCompletedJobs(filter?: AsyncJobFilter): number {
+		let evicted = 0;
+		for (const job of filterJobs(this.#jobs.values(), filter)) {
+			if (job.status === "running" || !this.#settledJobs.has(job.id)) continue;
+			if (this.#hasPendingDelivery(job.id)) continue;
+			if (this.#purgeJob(job.id)) evicted += 1;
+		}
+		return evicted;
+	}
+
 	async waitForAll(): Promise<void> {
 		await Promise.all(Array.from(this.#jobs.values()).map(job => job.promise));
 	}
@@ -640,6 +662,7 @@ export class AsyncJobManager {
 		const drained = await this.drainDeliveries({ timeoutMs: Math.max(deadline - Date.now(), 0) });
 		this.#clearEvictionTimers();
 		this.#jobs.clear();
+		this.#settledJobs.clear();
 		this.#deliveries.length = 0;
 		this.#inFlightDeliveries.length = 0;
 		this.#suppressedDeliveries.clear();
@@ -674,11 +697,24 @@ export class AsyncJobManager {
 		return candidate;
 	}
 
-	#purgeJob(jobId: string): void {
-		this.#jobs.delete(jobId);
+	#purgeJob(jobId: string): boolean {
+		const timer = this.#evictionTimers.get(jobId);
+		if (timer !== undefined) {
+			clearTimeout(timer);
+			this.#evictionTimers.delete(jobId);
+		}
+		this.#settledJobs.delete(jobId);
 		this.#suppressedDeliveries.delete(jobId);
 		this.#watchedJobs.delete(jobId);
 		this.#released.delete(jobId);
+		return this.#jobs.delete(jobId);
+	}
+
+	#hasPendingDelivery(jobId: string): boolean {
+		return (
+			this.#deliveries.some(delivery => delivery.jobId === jobId) ||
+			this.#inFlightDeliveries.some(delivery => delivery.jobId === jobId)
+		);
 	}
 
 	/** Whether `jobId` is evicted once it settles and nothing holds it, rather than retained. */
@@ -691,15 +727,9 @@ export class AsyncJobManager {
 		const job = this.#jobs.get(jobId);
 		if (job?.status === "running") return;
 		if (this.#evictsOnSettle(jobId)) {
-			if (
-				this.#watchedJobs.has(jobId) ||
-				this.#deliveries.some(delivery => delivery.jobId === jobId) ||
-				this.#inFlightDeliveries.some(delivery => delivery.jobId === jobId)
-			) {
+			if (this.#watchedJobs.has(jobId) || this.#hasPendingDelivery(jobId)) {
 				return;
 			}
-			clearTimeout(this.#evictionTimers.get(jobId));
-			this.#evictionTimers.delete(jobId);
 			this.#purgeJob(jobId);
 			return;
 		}
