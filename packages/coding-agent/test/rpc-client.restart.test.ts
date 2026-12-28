@@ -1,7 +1,53 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { RpcClient } from "@veyyon/coding-agent/modes/rpc/rpc-client";
+import { type ChildProcess, ptree } from "@veyyon/utils";
 import { hermeticSpawnEnv } from "./helpers/hermetic-spawn-env";
+
+type TestStdin = "pipe" | "ignore" | Buffer | Uint8Array | null;
+
+interface ControlledChild {
+	child: ChildProcess<TestStdin>;
+	exited: PromiseWithResolvers<number>;
+	killed: boolean;
+}
+
+function createControlledRpcChild(options?: { exited?: Promise<number>; onKill?: () => void }): ControlledChild {
+	const exited = Promise.withResolvers<number>();
+	let stdoutController: ReadableStreamDefaultController<Uint8Array> | null = null;
+	const stdout = new ReadableStream<Uint8Array>({
+		start(controller) {
+			stdoutController = controller;
+			controller.enqueue(new TextEncoder().encode(`${JSON.stringify({ type: "ready" })}\n`));
+		},
+	});
+	const handle: ControlledChild = {
+		exited,
+		killed: false,
+		child: {
+			stdout,
+			stdin: {
+				write() {},
+				flush() {},
+			},
+			stderr: undefined,
+			exited: options?.exited ?? exited.promise,
+			peekStderr: () => "",
+			kill: () => {
+				handle.killed = true;
+				try {
+					stdoutController?.close();
+				} catch {
+					// stream may already be closed or cancelled
+				}
+				options?.onKill?.();
+			},
+			[Symbol.dispose]() {},
+		} as unknown as ChildProcess<TestStdin>,
+	};
+	return handle;
+}
 
 const MOCK_AGENT = path.join(import.meta.dir, "fixtures", "mock-rpc-agent.ts");
 
@@ -45,4 +91,195 @@ describe("RpcClient lifecycle (issue #4079 B)", () => {
 		// legitimate startup error.
 		await expect(client.start()).rejects.toThrow(/Unknown provider.*__missing_provider__/);
 	}, 30000);
+});
+
+describe("RpcClient worker reaping on restart", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	test("start() after stop() waits for the previous child's exited promise before spawning a replacement", async () => {
+		const children: ControlledChild[] = [];
+		vi.spyOn(ptree, "spawn").mockImplementation(<In extends TestStdin>() => {
+			const controlled = createControlledRpcChild();
+			children.push(controlled);
+			return controlled.child as unknown as ChildProcess<In>;
+		});
+
+		using client = new RpcClient({ cliPath: MOCK_AGENT });
+		await client.start();
+		expect(children.length).toBe(1);
+
+		client.stop();
+		expect(children[0].killed).toBe(true);
+
+		let restartSettled = false;
+		const restart = client.start().then(() => {
+			restartSettled = true;
+		});
+
+		await delay(25);
+		expect(children.length).toBe(1);
+		expect(restartSettled).toBe(false);
+
+		children[0].exited.resolve(0);
+		await restart;
+		expect(children.length).toBe(2);
+		expect(restartSettled).toBe(true);
+
+		client.stop();
+		children[1].exited.resolve(0);
+	});
+
+	test("start() proceeds cleanly when the stopped child's exited promise is already resolved", async () => {
+		const children: ControlledChild[] = [];
+		vi.spyOn(ptree, "spawn").mockImplementation(<In extends TestStdin>() => {
+			const controlled = createControlledRpcChild();
+			children.push(controlled);
+			return controlled.child as unknown as ChildProcess<In>;
+		});
+
+		using client = new RpcClient({ cliPath: MOCK_AGENT });
+		await client.start();
+		children[0].exited.resolve(0);
+		await children[0].exited.promise;
+		client.stop();
+
+		await client.start();
+		expect(children.length).toBe(2);
+
+		client.stop();
+		children[1].exited.resolve(0);
+	});
+
+	test("start() proceeds cleanly without unhandled rejections when the stopped child's exited promise rejects", async () => {
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => {
+			unhandled.push(reason);
+		};
+		process.on("unhandledRejection", onUnhandled);
+
+		try {
+			const children: ControlledChild[] = [];
+			vi.spyOn(ptree, "spawn").mockImplementation(<In extends TestStdin>() => {
+				if (children.length === 1) {
+					const syncReject = Promise.withResolvers<number>();
+					const controlled = createControlledRpcChild({
+						exited: syncReject.promise,
+						onKill: () => syncReject.reject(new Error("killed synchronously")),
+					});
+					children.push(controlled);
+					return controlled.child as unknown as ChildProcess<In>;
+				}
+				const controlled = createControlledRpcChild();
+				children.push(controlled);
+				return controlled.child as unknown as ChildProcess<In>;
+			});
+
+			using client = new RpcClient({ cliPath: MOCK_AGENT });
+			await client.start();
+			client.stop();
+
+			const firstRestart = client.start();
+			await delay(20);
+			expect(children.length).toBe(1);
+
+			children[0].exited.reject(new Error("process killed by signal"));
+			await firstRestart;
+			expect(children.length).toBe(2);
+
+			// Second stop triggers synchronous rejection during kill().
+			client.stop();
+			await client.start();
+			expect(children.length).toBe(3);
+
+			client.stop();
+			children[2].exited.resolve(0);
+			await delay(10);
+			expect(unhandled).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+		}
+	});
+
+	test("stop() while start() is awaiting reaping cancels the pending start without spawning", async () => {
+		const children: ControlledChild[] = [];
+		vi.spyOn(ptree, "spawn").mockImplementation(<In extends TestStdin>() => {
+			const controlled = createControlledRpcChild();
+			children.push(controlled);
+			return controlled.child as unknown as ChildProcess<In>;
+		});
+
+		using client = new RpcClient({ cliPath: MOCK_AGENT });
+		await client.start();
+		client.stop();
+
+		const cancelledStart = client.start();
+		await delay(15);
+		expect(children.length).toBe(1);
+
+		client.stop();
+		children[0].exited.resolve(0);
+
+		await expect(cancelledStart).rejects.toThrow(/stopped while starting/i);
+		expect(children.length).toBe(1);
+
+		// A subsequent start() after the cancelled restart succeeds cleanly.
+		await client.start();
+		expect(children.length).toBe(2);
+
+		client.stop();
+		children[1].exited.resolve(0);
+	});
+
+	test("concurrent start() while reaping rejects the duplicate caller and lets the first proceed", async () => {
+		const children: ControlledChild[] = [];
+		vi.spyOn(ptree, "spawn").mockImplementation(<In extends TestStdin>() => {
+			const controlled = createControlledRpcChild();
+			children.push(controlled);
+			return controlled.child as unknown as ChildProcess<In>;
+		});
+
+		using client = new RpcClient({ cliPath: MOCK_AGENT });
+		await client.start();
+		client.stop();
+
+		const firstStart = client.start();
+		const duplicateStart = client.start();
+
+		await expect(duplicateStart).rejects.toThrow("Client already started");
+		expect(children.length).toBe(1);
+
+		children[0].exited.resolve(0);
+		await firstStart;
+		expect(children.length).toBe(2);
+
+		client.stop();
+		children[1].exited.resolve(0);
+	});
+
+	test("repeated stop() calls preserve in-flight reaping until the stopped worker exits", async () => {
+		const children: ControlledChild[] = [];
+		vi.spyOn(ptree, "spawn").mockImplementation(<In extends TestStdin>() => {
+			const controlled = createControlledRpcChild();
+			children.push(controlled);
+			return controlled.child as unknown as ChildProcess<In>;
+		});
+
+		using client = new RpcClient({ cliPath: MOCK_AGENT });
+		await client.start();
+		client.stop();
+		client.stop();
+
+		const restart = client.start();
+		await delay(20);
+		expect(children.length).toBe(1);
+
+		children[0].exited.resolve(0);
+		await restart;
+		expect(children.length).toBe(2);
+
+		client.stop();
+		children[1].exited.resolve(0);
+	});
 });
