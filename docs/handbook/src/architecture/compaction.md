@@ -574,9 +574,11 @@ Post-navigation event exposing new/old leaf and optional summary entry.
 
 ## Runtime behavior and failure semantics
 
-- Manual compaction aborts current agent operation first.
-- `abortCompaction()` cancels manual compaction, auto-compaction, and handoff generation controllers.
-- Auto compaction emits start/end session events for UI/state updates.
+- Manual compaction aborts current agent operation first (`abort_drain`), propagating the compaction abort signal and 8-minute preparation deadline (`COMPACTION_PREPARATION_TIMEOUT_MS`) into `AgentSession.abort()` so cancelling or timing out a stalled `waitForIdle()` clears `#abortInProgress` rather than blocking subsequent prompts with `AgentBusyError`.
+- `abortCompaction()` cancels manual compaction, pre-compaction entry checks (`dedupe` and remote-port credential lookup), active auto-compaction/remote-port controllers, draining `auto_compaction_end` listener waits, and handoff generation controllers.
+- All entry and preparation awaits — `abort_drain`, Tier-0 duplicate-tool-result elision (`dedupeRedundantToolResults`), remote compaction credential lookup (`getApiKey`), `auto_compaction_start` extension listeners, `session_before_compact`, hook preparation, and summarization — are bounded by the compaction abort signal and `COMPACTION_PREPARATION_TIMEOUT_MS`.
+- Pre-entry checks (`dedupe` and remote-port credential lookup) run under an abortable pre-compaction controller before `isCompacting` becomes `true` and before `auto_compaction_start` is emitted, so skipping or cancelling them never strands terminal compaction-queued input or emits an unmatched `auto_compaction_end`.
+- Once active auto-compaction or remote-port compaction sets `isCompacting` to `true`, `auto_compaction_start` is delivered synchronously to session subscribers before awaiting extension hooks so a cancelled or timed-out listener cannot deliver `auto_compaction_start` after `auto_compaction_end`. Every exit clears `isCompacting` before emitting a matched `auto_compaction_end` with a bounded post-commit hook wait so a stalled `auto_compaction_end` listener cannot keep `isCompacting` true indefinitely.
 - Auto compaction can try multiple model candidates and retry transient failures; long retry delays prefer the next candidate when one is available.
 - Overflow errors are excluded from generic retry path because they are handled by context promotion/compaction.
 - If auto-compaction fails:

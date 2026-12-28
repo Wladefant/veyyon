@@ -32,6 +32,7 @@ import type { Settings } from "../../config/settings";
 import type { ExtensionRunner } from "../../extensibility/extensions";
 import type { AgentSessionEvent } from "../agent-session-types";
 import {
+	awaitAutoCompactionStart,
 	awaitCompactionPreparation,
 	awaitPostCommitStage,
 	type CompactionStageBase,
@@ -57,7 +58,7 @@ export interface CompactionCommitSession {
 
 /** What compaction commit and remote-port routines need beyond the session's public surface. */
 export interface CompactionCommitHost {
-	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
+	emitSessionEvent(event: AgentSessionEvent, options?: { signal?: AbortSignal }): Promise<void>;
 	providerSessionState(): Map<string, ProviderSessionState>;
 	effectiveServiceTier(model: Model): ServiceTier | undefined;
 	baseSystemPrompt(): string[];
@@ -260,19 +261,38 @@ export async function executeRemoteCompactionPort(
 		readonly reserveTokens: number | undefined;
 		readonly controller: AbortController;
 		readonly deadline: number;
+		readonly emitAutoCompactionEnd: (
+			event: Extract<AgentSessionEvent, { type: "auto_compaction_end" }>,
+		) => Promise<void>;
 	},
 ): Promise<PortRemoteCompactionOutcome> {
-	const { entry, source, apiKey, remote, activeProvider, action, reserveTokens, controller, deadline } = params;
+	const {
+		entry,
+		source,
+		apiKey,
+		remote,
+		activeProvider,
+		action,
+		reserveTokens,
+		controller,
+		deadline,
+		emitAutoCompactionEnd,
+	} = params;
 	const stageBase: CompactionStageBase = {
 		mode: "remote_port",
 		reason: "provider_switch",
 		signal: controller.signal,
 	};
+	let startDispatched = false;
 	try {
 		await runCompactionStage(session.sessionId, { ...stageBase, stage: "auto_compaction_start" }, () =>
-			awaitCompactionPreparation(controller, deadline, "auto_compaction_start", () =>
-				host.emitSessionEvent({ type: "auto_compaction_start", reason: "provider_switch", action }),
-			),
+			awaitAutoCompactionStart(session.sessionId, controller, deadline, () => {
+				startDispatched = true;
+				return host.emitSessionEvent(
+					{ type: "auto_compaction_start", reason: "provider_switch", action },
+					{ signal: controller.signal },
+				);
+			}),
 		);
 		const summary = await runCompactionStage(session.sessionId, { ...stageBase, stage: "remote_port" }, () =>
 			awaitCompactionPreparation(controller, deadline, "remote compaction port", () =>
@@ -316,7 +336,7 @@ export async function executeRemoteCompactionPort(
 			host.afterHistoryCompacted();
 			host.rebasePendingContextSnapshotAfterHistoryRewrite();
 		});
-		await host.emitSessionEvent({
+		await emitAutoCompactionEnd({
 			type: "auto_compaction_end",
 			action,
 			result: {
@@ -342,16 +362,18 @@ export async function executeRemoteCompactionPort(
 			timedOut,
 			error: errorMessage(error),
 		});
-		await host.emitSessionEvent({
-			type: "auto_compaction_end",
-			action,
-			result: undefined,
-			aborted,
-			willRetry: false,
-			errorMessage: aborted
-				? undefined
-				: `Could not summarize the ${remote.provider} compaction for ${activeProvider}: ${errorMessage(error)}`,
-		});
+		if (startDispatched) {
+			await emitAutoCompactionEnd({
+				type: "auto_compaction_end",
+				action,
+				result: undefined,
+				aborted,
+				willRetry: false,
+				errorMessage: aborted
+					? undefined
+					: `Could not summarize the ${remote.provider} compaction for ${activeProvider}: ${errorMessage(error)}`,
+			});
+		}
 		if (aborted) return "aborted";
 		if (timedOut) return "timeout";
 		return "skipped";

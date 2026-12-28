@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
-import { Agent } from "@veyyon/agent-core";
+import { Agent, type StreamFn } from "@veyyon/agent-core";
 import * as compactionModule from "@veyyon/agent-core/compaction";
 import {
 	CompactionCancelledError,
@@ -9,6 +9,7 @@ import {
 	type RemoteCompactionPreserveData,
 } from "@veyyon/agent-core/compaction";
 import { AuthStorage } from "@veyyon/ai/auth-storage";
+import { AssistantMessageEventStream } from "@veyyon/ai/utils/event-stream";
 import { emptyUsage } from "@veyyon/catalog/models";
 import { ModelRegistry } from "@veyyon/coding-agent/config/model-registry";
 import { Settings } from "@veyyon/coding-agent/config/settings";
@@ -16,7 +17,7 @@ import type { ExtensionRunner } from "@veyyon/coding-agent/extensibility/extensi
 import { AgentSession } from "@veyyon/coding-agent/session/agent-session";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { FileSessionStorage } from "@veyyon/kernel/session/session-storage";
-import { logger, TempDir } from "@veyyon/utils";
+import { logger, TempDir, untilAborted } from "@veyyon/utils";
 import { requireBundledModel } from "../../agent/test/helpers";
 
 const BOUNDED_WAIT_MS = 2_000;
@@ -57,7 +58,11 @@ describe("manual compact cancellation releases in-progress state", () => {
 		}
 	});
 
-	async function createCompactionFixture(extensionRunner?: ExtensionRunner, storage?: FileSessionStorage) {
+	async function createCompactionFixture(
+		extensionRunner?: ExtensionRunner,
+		storage?: FileSessionStorage,
+		streamFn?: StreamFn,
+	) {
 		const tempDir = TempDir.createSync("@pi-compaction-abort-");
 		tempDirs.push(tempDir);
 		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
@@ -86,6 +91,7 @@ describe("manual compact cancellation releases in-progress state", () => {
 		const agent = new Agent({
 			getApiKey: () => "test-key",
 			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+			...(streamFn ? { streamFn } : {}),
 		});
 		const session = new AgentSession({
 			agent,
@@ -617,7 +623,81 @@ describe("manual compact cancellation releases in-progress state", () => {
 	);
 
 	it.each(["abort", "timeout"] as const)(
-		"forwards AbortSignal into Tier-0 dedupeRedundantToolResults and releases isCompacting and .jsonl.lock on %s",
+		"releases #abortInProgress without AgentBusyError when real abort_drain waitForIdle stalls on %s",
+		async trigger => {
+			let repliedPrompts = 0;
+			const streamFn: StreamFn = model => {
+				repliedPrompts += 1;
+				const stream = new AssistantMessageEventStream();
+				const message = {
+					role: "assistant" as const,
+					content: [{ type: "text" as const, text: "FOLLOW_UP_OK" }],
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					stopReason: "stop" as const,
+					usage: USAGE,
+					timestamp: Date.now(),
+				};
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial: message });
+					stream.push({ type: "done", reason: "stop", message });
+				});
+				return stream;
+			};
+			const { session, sessionManager } = await createCompactionFixture(undefined, undefined, streamFn);
+			const enteredWaitForIdle = Promise.withResolvers<void>();
+			const releaseWaitForIdle = Promise.withResolvers<void>();
+			pendingReleases.push(releaseWaitForIdle);
+			vi.spyOn(session.agent, "waitForIdle").mockImplementationOnce(async () => {
+				enteredWaitForIdle.resolve();
+				await releaseWaitForIdle.promise;
+			});
+
+			if (trigger === "timeout") vi.useFakeTimers();
+			try {
+				const compactPromise = session.compact();
+				await enteredWaitForIdle.promise;
+				expect(session.isCompacting).toBe(true);
+
+				if (trigger === "abort") {
+					session.abortCompaction();
+				} else {
+					vi.advanceTimersByTime(8 * 60_000);
+				}
+
+				// Do NOT release waitForIdle before verifying compact rejection and subsequent prompt.
+				const rejection = await compactPromise.then(
+					() => undefined,
+					error => error,
+				);
+				if (trigger === "abort") {
+					expect(rejection).toBeInstanceOf(CompactionCancelledError);
+				} else {
+					expect(rejection).toMatchObject({
+						name: "TimeoutError",
+						message: "Compaction timed out during abort drain",
+					});
+				}
+				expect(session.isCompacting).toBe(false);
+				expect(sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
+
+				if (trigger === "timeout") vi.useRealTimers();
+				const accepted = await within(
+					session.prompt("follow-up after cancelled abort_drain"),
+					"subsequent prompt after cancelled abort_drain",
+				);
+				expect(accepted).toBe(true);
+				expect(repliedPrompts).toBe(1);
+			} finally {
+				if (trigger === "timeout") vi.useRealTimers();
+				releaseWaitForIdle.resolve();
+			}
+		},
+	);
+
+	it.each(["abort", "timeout"] as const)(
+		"forwards AbortSignal into Tier-0 dedupeRedundantToolResults and releases .jsonl.lock without manual unblock or unmatched events on %s",
 		async trigger => {
 			const storage = new FileSessionStorage();
 			const { session, sessionManager } = await createCompactionFixture(undefined, storage);
@@ -668,17 +748,20 @@ describe("manual compact cancellation releases in-progress state", () => {
 			const releaseRewrite = Promise.withResolvers<void>();
 			pendingReleases.push(releaseRewrite);
 			const realRewrite = storage.rewriteTailAtomic.bind(storage);
-			vi.spyOn(storage, "rewriteTailAtomic").mockImplementationOnce(async (...args) => {
-				enteredRewrite.resolve();
-				await releaseRewrite.promise;
-				await realRewrite(...args);
-			});
+			vi.spyOn(storage, "rewriteTailAtomic").mockImplementationOnce(
+				async (fpath, headBytes, keepBytes, head, tail, options) => {
+					enteredRewrite.resolve();
+					// Respect only the real propagated stagingSignal — never manually release before cleanup checks.
+					await untilAborted(options?.stagingSignal, () => releaseRewrite.promise);
+					await realRewrite(fpath, headBytes, keepBytes, head, tail, options);
+				},
+			);
 
-			const autoEnded = Promise.withResolvers<{ aborted: boolean; errorMessage?: string }>();
-			let startCount = 0;
+			const lifecycleEvents: string[] = [];
 			session.subscribe(event => {
-				if (event.type === "auto_compaction_start") startCount += 1;
-				if (event.type === "auto_compaction_end") autoEnded.resolve(event);
+				if (event.type === "auto_compaction_start" || event.type === "auto_compaction_end") {
+					lifecycleEvents.push(event.type);
+				}
 			});
 
 			if (trigger === "timeout") vi.useFakeTimers();
@@ -699,7 +782,8 @@ describe("manual compact cancellation releases in-progress state", () => {
 				await enteredRewrite.promise;
 				expect(receivedSignal).toBeInstanceOf(AbortSignal);
 				expect(receivedSignal?.aborted).toBe(false);
-				expect(session.isCompacting).toBe(true);
+				// Pre-entry dedupe does not mark isCompacting true before auto_compaction_start.
+				expect(session.isCompacting).toBe(false);
 				expect((await fsp.stat(`${journal}.lock`)).isDirectory()).toBe(true);
 
 				if (trigger === "abort") {
@@ -708,20 +792,10 @@ describe("manual compact cancellation releases in-progress state", () => {
 					vi.advanceTimersByTime(8 * 60_000);
 				}
 				expect(receivedSignal?.aborted).toBe(true);
-				releaseRewrite.resolve();
 
-				const endEvent = await autoEnded.promise;
 				await session.waitForIdle();
 				expect(session.isCompacting).toBe(false);
-				expect(startCount).toBe(0);
-				if (trigger === "abort") {
-					expect(endEvent).toMatchObject({ aborted: true });
-				} else {
-					expect(endEvent).toMatchObject({
-						aborted: false,
-						errorMessage: expect.stringContaining("Compaction timed out during dedupe"),
-					});
-				}
+				expect(lifecycleEvents).toEqual([]);
 				expect(
 					stageLogs.find(
 						entry => entry.message === "Compaction stage finished" && entry.context.stage === "dedupe",
@@ -749,8 +823,89 @@ describe("manual compact cancellation releases in-progress state", () => {
 		},
 	);
 
+	it("keeps isCompacting false and emits no unmatched lifecycle events when Tier-0 dedupe clears threshold", async () => {
+		const { session, sessionManager } = await createCompactionFixture();
+		const duplicateBody = "DEDUP_THRESHOLD_CLEAR\n".repeat(400);
+		for (let i = 0; i < 2; i++) {
+			sessionManager.appendMessage({ role: "user", content: `run ${i}`, timestamp: Date.now() });
+			sessionManager.appendMessage({
+				role: "assistant",
+				content: [{ type: "toolCall", id: `call-clear-${i}`, name: "bash", arguments: { command: "cat dup.log" } }],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				stopReason: "toolUse",
+				usage: USAGE,
+				timestamp: Date.now(),
+			});
+			sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: `call-clear-${i}`,
+				toolName: "bash",
+				content: [{ type: "text", text: duplicateBody }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+		}
+		const liveDuplicateCount = () =>
+			sessionManager
+				.getBranch()
+				.filter(
+					entry =>
+						entry.type === "message" &&
+						entry.message.role === "toolResult" &&
+						entry.message.content.some(block => block.type === "text" && block.text === duplicateBody),
+				).length;
+		vi.spyOn(session, "getContextUsage").mockImplementation(() => {
+			const tokens = liveDuplicateCount() >= 2 ? 190_000 : 1_000;
+			return { tokens, contextWindow: 200_000, percent: tokens / 2_000 };
+		});
+
+		const enteredDedupe = Promise.withResolvers<void>();
+		const releaseDedupe = Promise.withResolvers<void>();
+		pendingReleases.push(releaseDedupe);
+		const realDedupe = session.dedupeRedundantToolResults.bind(session);
+		let compactingDuringDedupe: boolean | undefined;
+		vi.spyOn(session, "dedupeRedundantToolResults").mockImplementationOnce(async signal => {
+			compactingDuringDedupe = session.isCompacting;
+			enteredDedupe.resolve();
+			await releaseDedupe.promise;
+			return realDedupe(signal);
+		});
+
+		const lifecycleEvents: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_start" || event.type === "auto_compaction_end") {
+				lifecycleEvents.push(event.type);
+			}
+		});
+
+		const highUsageAssistant = {
+			role: "assistant" as const,
+			content: [{ type: "text" as const, text: "high usage reply" }],
+			api: "anthropic-messages" as const,
+			provider: "anthropic" as const,
+			model: "claude-sonnet-4-5",
+			stopReason: "stop" as const,
+			usage: { ...emptyUsage(), input: 190_000, output: 1_000, totalTokens: 191_000 },
+			timestamp: Date.now(),
+		};
+		session.agent.emitExternalEvent({ type: "message_end", message: highUsageAssistant });
+		session.agent.emitExternalEvent({ type: "agent_end", messages: [highUsageAssistant] });
+
+		await within(enteredDedupe.promise, "dedupe entered");
+		expect(compactingDuringDedupe).toBe(false);
+		expect(session.isCompacting).toBe(false);
+		releaseDedupe.resolve();
+
+		await session.waitForIdle();
+		expect(session.isCompacting).toBe(false);
+		expect(liveDuplicateCount()).toBe(1);
+		expect(lifecycleEvents).toEqual([]);
+	});
+
 	it.each(["abort", "timeout"] as const)(
-		"exits promptly and clears isCompacting when remote-port getApiKey stalls on %s",
+		"exits promptly without pinning isCompacting or emitting unmatched events when remote-port getApiKey stalls on %s",
 		async trigger => {
 			const { session, sessionManager, modelRegistry } = await createCompactionFixture();
 			const minting = requireBundledModel("openai", "gpt-5.1");
@@ -779,16 +934,20 @@ describe("manual compact cancellation releases in-progress state", () => {
 				return await release.promise;
 			});
 
-			let startCount = 0;
+			const lifecycleEvents: string[] = [];
 			session.subscribe(event => {
-				if (event.type === "auto_compaction_start") startCount += 1;
+				if (event.type === "auto_compaction_start" || event.type === "auto_compaction_end") {
+					lifecycleEvents.push(event.type);
+				}
 			});
 
 			if (trigger === "timeout") vi.useFakeTimers();
 			try {
 				const running = session.runIdleCompaction();
 				await entered.promise;
-				expect(session.isCompacting).toBe(true);
+				// Pre-entry credential lookup must not mark isCompacting true before auto_compaction_start.
+				expect(session.isCompacting).toBe(false);
+				expect(session.hasPostPromptWork).toBe(true);
 
 				if (trigger === "abort") {
 					session.abortCompaction();
@@ -798,13 +957,15 @@ describe("manual compact cancellation releases in-progress state", () => {
 
 				await running;
 				expect(session.isCompacting).toBe(false);
-				expect(startCount).toBe(0);
+				expect(session.hasPostPromptWork).toBe(false);
+				expect(lifecycleEvents).toEqual([]);
 				expect(sessionManager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(1);
 
 				release.resolve("late-api-key");
 				const flushed = Promise.withResolvers<void>();
 				queueMicrotask(() => flushed.resolve());
 				await flushed.promise;
+				expect(lifecycleEvents).toEqual([]);
 				expect(sessionManager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(1);
 			} finally {
 				if (trigger === "timeout") vi.useRealTimers();
@@ -813,9 +974,14 @@ describe("manual compact cancellation releases in-progress state", () => {
 		},
 	);
 
-	it.each(["abort", "timeout"] as const)(
-		"exits promptly and clears isCompacting when an auto_compaction_start listener stalls on %s",
-		async trigger => {
+	it.each([
+		{ trigger: "abort" as const, lateOutcome: "resolve" as const },
+		{ trigger: "abort" as const, lateOutcome: "reject" as const },
+		{ trigger: "timeout" as const, lateOutcome: "resolve" as const },
+		{ trigger: "timeout" as const, lateOutcome: "reject" as const },
+	])(
+		"preserves strict start -> end order and never delivers late start when auto_compaction_start stalls ($trigger, late $lateOutcome)",
+		async ({ trigger, lateOutcome }) => {
 			const entered = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
 			pendingReleases.push(release);
@@ -825,7 +991,10 @@ describe("manual compact cancellation releases in-progress state", () => {
 					if (event.type !== "auto_compaction_start") return undefined;
 					entered.resolve();
 					await release.promise;
-					throw new Error("late auto_compaction_start rejection after wait released");
+					if (lateOutcome === "reject") {
+						throw new Error("late auto_compaction_start rejection after wait released");
+					}
+					return undefined;
 				},
 			} as unknown as ExtensionRunner;
 
@@ -836,9 +1005,16 @@ describe("manual compact cancellation releases in-progress state", () => {
 					stageLogs.push({ message, context: context ? { ...context } : {} });
 				}
 			});
+			const lifecycleEvents: string[] = [];
 			const autoEnded = Promise.withResolvers<{ aborted: boolean; errorMessage?: string }>();
 			session.subscribe(event => {
-				if (event.type === "auto_compaction_end") autoEnded.resolve(event);
+				if (event.type === "auto_compaction_start") {
+					lifecycleEvents.push(event.type);
+				}
+				if (event.type === "auto_compaction_end") {
+					lifecycleEvents.push(event.type);
+					autoEnded.resolve(event);
+				}
 			});
 
 			const unhandledRejections: unknown[] = [];
@@ -851,6 +1027,7 @@ describe("manual compact cancellation releases in-progress state", () => {
 				const running = session.runIdleCompaction();
 				await entered.promise;
 				expect(session.isCompacting).toBe(true);
+				expect(lifecycleEvents).toEqual(["auto_compaction_start"]);
 
 				if (trigger === "abort") {
 					session.abortCompaction();
@@ -869,6 +1046,7 @@ describe("manual compact cancellation releases in-progress state", () => {
 						errorMessage: "Auto-compaction failed: Compaction timed out during auto_compaction_start",
 					});
 				}
+				expect(lifecycleEvents).toEqual(["auto_compaction_start", "auto_compaction_end"]);
 				expect(stageLogs.some(entry => entry.context.stage === "prepare")).toBe(false);
 				expect(sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
 
@@ -876,6 +1054,79 @@ describe("manual compact cancellation releases in-progress state", () => {
 				const flushed = Promise.withResolvers<void>();
 				queueMicrotask(() => flushed.resolve());
 				await flushed.promise;
+				expect(lifecycleEvents).toEqual(["auto_compaction_start", "auto_compaction_end"]);
+				expect(unhandledRejections).toEqual([]);
+			} finally {
+				if (trigger === "timeout") vi.useRealTimers();
+				process.off("unhandledRejection", onUnhandledRejection);
+				release.resolve();
+			}
+		},
+	);
+
+	it.each(["abort", "timeout"] as const)(
+		"clears isCompacting before auto_compaction_end and bounds a stalled auto_compaction_end listener on %s",
+		async trigger => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			pendingReleases.push(release);
+			const extensionRunner = {
+				hasHandlers: (eventType: string) => eventType === "auto_compaction_end",
+				emit: async (event: { type: string }) => {
+					if (event.type !== "auto_compaction_end") return undefined;
+					entered.resolve();
+					await release.promise;
+					throw new Error("late auto_compaction_end rejection after wait released");
+				},
+			} as unknown as ExtensionRunner;
+
+			const { session, sessionManager } = await createCompactionFixture(extensionRunner);
+			vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+				summary: "COMMITTED_BEFORE_STALLED_END_LISTENER",
+				shortSummary: undefined,
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				details: {},
+			}));
+
+			const lifecycleEvents: string[] = [];
+			session.subscribe(event => {
+				if (event.type === "auto_compaction_start" || event.type === "auto_compaction_end") {
+					lifecycleEvents.push(event.type);
+				}
+			});
+
+			const unhandledRejections: unknown[] = [];
+			const onUnhandledRejection = (reason: unknown): void => {
+				unhandledRejections.push(reason);
+			};
+			process.on("unhandledRejection", onUnhandledRejection);
+			if (trigger === "timeout") vi.useFakeTimers();
+			try {
+				const running = session.runIdleCompaction();
+				await entered.promise;
+				// Even while the auto_compaction_end extension hook is stalled, isCompacting is already false.
+				expect(session.isCompacting).toBe(false);
+				expect(lifecycleEvents).toEqual(["auto_compaction_start"]);
+
+				if (trigger === "abort") {
+					session.abortCompaction();
+				} else {
+					vi.advanceTimersByTime(8 * 60_000);
+				}
+
+				await running;
+				expect(session.isCompacting).toBe(false);
+				expect(lifecycleEvents).toEqual(["auto_compaction_start", "auto_compaction_end"]);
+				const compactions = sessionManager.getBranch().filter(entry => entry.type === "compaction");
+				expect(compactions).toHaveLength(1);
+				expect(compactions[0]?.summary).toBe("COMMITTED_BEFORE_STALLED_END_LISTENER");
+
+				release.resolve();
+				const flushed = Promise.withResolvers<void>();
+				queueMicrotask(() => flushed.resolve());
+				await flushed.promise;
+				expect(lifecycleEvents).toEqual(["auto_compaction_start", "auto_compaction_end"]);
 				expect(unhandledRejections).toEqual([]);
 			} finally {
 				if (trigger === "timeout") vi.useRealTimers();

@@ -202,6 +202,51 @@ export async function awaitPostCommitStage(
 	}
 }
 
+/**
+ * Dispatch `auto_compaction_start` synchronously and bound waiting on its listeners by the
+ * compaction abort signal and preparation deadline. Synchronous dispatch ensures subscribers
+ * receive `auto_compaction_start` as soon as `isCompacting` becomes true, and late listener
+ * completion or rejection after abort/timeout cannot emit out of order or leak unhandled rejections.
+ */
+export async function awaitAutoCompactionStart(
+	sessionId: string,
+	controller: AbortController,
+	deadline: number,
+	dispatch: () => Promise<void>,
+): Promise<void> {
+	const { signal } = controller;
+	signal.throwIfAborted();
+	const makeTimeoutError = () => new DOMException("Compaction timed out during auto_compaction_start", "TimeoutError");
+	const remaining = deadline - performance.now();
+	if (remaining <= 0) {
+		controller.abort(makeTimeoutError());
+		signal.throwIfAborted();
+	}
+	let waitEnded = false;
+	let pending: Promise<void>;
+	try {
+		pending = Promise.resolve(dispatch());
+	} catch (error) {
+		pending = Promise.reject(error);
+	}
+	void pending.catch(error => {
+		if (!waitEnded) return;
+		logger.warn("Compaction auto_compaction_start listener failed after compaction released wait", {
+			sessionId,
+			error: errorMessage(error),
+		});
+	});
+	try {
+		signal.throwIfAborted();
+		await raceWithTimeout(pending, remaining, makeTimeoutError, {
+			signal,
+			onTimeout: async () => controller.abort(makeTimeoutError()),
+		});
+	} finally {
+		waitEnded = true;
+	}
+}
+
 /** Race preparation only. Do not release compaction state while a journal write is active. */
 export async function awaitCompactionPreparation<T>(
 	controller: AbortController,
