@@ -97,7 +97,7 @@ type InputBlockUnion =
  * inline base64 data and there is no resolver for OpenAI `image_url` / `file_id` references, so
  * each becomes a bracketed placeholder. Logs once per kind.
  */
-function referencePlaceholder(block: Exclude<InputBlockUnion, { text: string }>): string {
+function referencePlaceholder(block: Exclude<InputBlockUnion, { text: string }>, includeFileUrl = false): string {
 	if (block.type === "input_image") {
 		if (!warnedImageNotSupported) {
 			warnedImageNotSupported = true;
@@ -115,7 +115,12 @@ function referencePlaceholder(block: Exclude<InputBlockUnion, { text: string }>)
 			hasFileData: typeof block.file_data === "string",
 		});
 	}
-	return `[file: ${stringOrUndefined(block.file_id) || stringOrUndefined(block.filename) || stringOrUndefined(block.file_url) || "?"}]`;
+	const fileRef =
+		stringOrUndefined(block.file_id) ||
+		stringOrUndefined(block.filename) ||
+		(includeFileUrl ? stringOrUndefined(block.file_url) : undefined) ||
+		"?";
+	return `[file: ${fileRef}]`;
 }
 
 const IMAGE_MIME_RE = /^image\/[a-z0-9.+-]+$/i;
@@ -295,13 +300,16 @@ function functionOutputContent(
 		} else if (t === "input_file") {
 			parts.push({
 				type: "text",
-				text: referencePlaceholder({
-					type: "input_file",
-					file_id: stringOrUndefined(raw.file_id),
-					filename: stringOrUndefined(raw.filename),
-					file_data: stringOrUndefined(raw.file_data),
-					file_url: stringOrUndefined(raw.file_url),
-				}),
+				text: referencePlaceholder(
+					{
+						type: "input_file",
+						file_id: stringOrUndefined(raw.file_id),
+						filename: stringOrUndefined(raw.filename),
+						file_data: stringOrUndefined(raw.file_data),
+						file_url: stringOrUndefined(raw.file_url),
+					},
+					true,
+				),
 			});
 		}
 	}

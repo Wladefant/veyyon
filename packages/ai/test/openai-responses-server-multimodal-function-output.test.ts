@@ -175,6 +175,41 @@ describe("openai-responses parseRequest multimodal function_call_output", () => 
 		expect(userMessage.content).toBe("[file: ?]");
 	});
 
+	it("scopes input_file file_url placeholder fallback to function_call_output", () => {
+		const parsed = parseRequest({
+			model: "gpt-5",
+			input: [
+				{
+					role: "system",
+					content: [{ type: "input_file", file_url: "https://example.org/sys" }],
+				},
+				{
+					role: "developer",
+					content: [{ type: "input_file", file_url: "https://example.org/dev" }],
+				},
+				{
+					role: "user",
+					content: [{ type: "input_file", file_url: "https://example.org/a" }],
+				},
+			],
+		});
+		expect(parsed.context.systemPrompt).toEqual(["[file: ?]"]);
+		const developerMessage = parsed.context.messages[0];
+		if (developerMessage?.role !== "developer") throw new Error("expected a developer message");
+		expect(developerMessage.content).toBe("[file: ?]");
+		const userMessage = parsed.context.messages[1];
+		if (userMessage?.role !== "user") throw new Error("expected a user message");
+		expect(userMessage.content).toBe("[file: ?]");
+
+		const toolResult = parseSingleToolResult([
+			{
+				type: "input_file",
+				file_url: "https://example.org/a",
+			},
+		]);
+		expect(toolResult.content).toEqual([{ type: "text", text: "[file: https://example.org/a]" }]);
+	});
+
 	it("normalizes empty, omitted, or unrepresentable array outputs to an empty text block", () => {
 		expect(parseSingleToolResult([]).content).toEqual([{ type: "text", text: "" }]);
 		expect(parseSingleToolResult(undefined).content).toEqual([{ type: "text", text: "" }]);
