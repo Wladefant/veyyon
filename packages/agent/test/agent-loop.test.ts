@@ -1061,45 +1061,52 @@ describe("agentLoop with AgentMessage", () => {
 	});
 
 	it("does not recover when unrelated auth or file errors contain parse phrases", async () => {
-		const executedParams: Array<{ value: string }> = [];
-		const toolSchema = type({ value: "string" });
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				executedParams.push(params);
-				return { content: [], details: { value: params.value } };
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } }],
-					stopReason: "error",
-					errorMessage: "401 Unauthorized: unexpected EOF in credentials file",
+		for (const errorMessage of [
+			"401 Unauthorized: unexpected EOF in credentials file",
+			"Unexpected EOF in JSON credentials file",
+			"JSON Parse error: Unexpected EOF in credentials file",
+			"unexpected EOF in credentials file",
+		]) {
+			const executedParams: Array<{ value: string }> = [];
+			const toolSchema = type({ value: "string" });
+			const tool: AgentTool<typeof toolSchema, { value: string }> = {
+				name: "echo",
+				label: "Echo",
+				description: "Echo tool",
+				parameters: toolSchema,
+				async execute(_toolCallId, params) {
+					executedParams.push(params);
+					return { content: [], details: { value: params.value } };
 				},
-				{ content: ["should not continue"] },
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
+			};
+			const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+			const mock = createMockModel({
+				responses: [
+					{
+						content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } }],
+						stopReason: "error",
+						errorMessage,
+					},
+					{ content: ["should not continue"] },
+				],
+			});
+			const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
 
-		const messages = await agentLoop(
-			[createUserMessage("run echo")],
-			context,
-			config,
-			undefined,
-			mock.stream,
-		).result();
+			const messages = await agentLoop(
+				[createUserMessage("run echo")],
+				context,
+				config,
+				undefined,
+				mock.stream,
+			).result();
 
-		expect(executedParams).toEqual([]);
-		expect(mock.calls).toHaveLength(1);
-		expect(messages.map(message => message.role)).toEqual(["user", "assistant", "toolResult"]);
-		const errorTurn = messages[1] as AssistantMessage;
-		expect(errorTurn.stopReason).toBe("error");
-		expect(errorTurn.errorMessage).toBe("401 Unauthorized: unexpected EOF in credentials file");
+			expect(executedParams).toEqual([]);
+			expect(mock.calls).toHaveLength(1);
+			expect(messages.map(message => message.role)).toEqual(["user", "assistant", "toolResult"]);
+			const errorTurn = messages[1] as AssistantMessage;
+			expect(errorTurn.stopReason).toBe("error");
+			expect(errorTurn.errorMessage).toBe(errorMessage);
+		}
 	});
 
 	it("does not recover a mixed known and unknown completed tool turn", async () => {

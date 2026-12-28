@@ -23,7 +23,7 @@ import {
 	STREAM_BEFORE_MESSAGE_START_PATTERN,
 	STREAM_EVENT_ORDER_PATTERN,
 	STREAM_PARSE_DIAGNOSTIC_PATTERN,
-	STREAM_PARSE_TRUNCATION_PATTERN,
+	STREAM_TRUNCATED_RESPONSE_PATTERN,
 } from "./domains/network";
 import { matchesOverflowText } from "./domains/request";
 import type { Signal } from "./domains/types";
@@ -412,7 +412,14 @@ export function isTransientStreamParseError(error: unknown): boolean {
 		if (!trimmed || !STREAM_PARSE_DIAGNOSTIC_PATTERN.test(trimmed)) return false;
 		return status({ message: trimmed }) === undefined;
 	}
-	if (!(error instanceof Error) || !STREAM_PARSE_TRUNCATION_PATTERN.test(error.message)) return false;
+	if (!(error instanceof Error)) return false;
+	const trimmed = withoutStackTrace(error.message).trim();
+	if (
+		!trimmed ||
+		(!STREAM_PARSE_DIAGNOSTIC_PATTERN.test(trimmed) && !STREAM_TRUNCATED_RESPONSE_PATTERN.test(trimmed))
+	) {
+		return false;
+	}
 	const httpStatus = status(error);
 	return httpStatus === undefined || httpStatus < 400 || httpStatus >= 500;
 }

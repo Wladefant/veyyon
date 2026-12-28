@@ -89,17 +89,37 @@ export const STREAM_BEFORE_MESSAGE_START_PATTERN = /before message_start/i;
  */
 export const STREAM_PARSE_TRUNCATION_PATTERN =
 	/unterminated string|unexpected end of json input|unexpected end of data|unexpected eof|end of file|eof while parsing|truncated/i;
+const STREAM_PARSE_PREFIX_SOURCE = String.raw`(?:(?:syntaxerror|(?:stream|sse) parse error|failed to parse (?:stream|sse|json)(?: (?:event|chunk|data|payload|response))?):\s*)?`;
+const STREAM_PARSE_LINE_COL_SOURCE = String.raw`line \d+,? col(?:umn)? \d+`;
+const STREAM_PARSE_LOCATION_SUFFIX_SOURCE = String.raw`(?:\s+(?:at (?:(?:position|offset|byte|index|char) \d+(?:\s+\(${STREAM_PARSE_LINE_COL_SOURCE}\))?|${STREAM_PARSE_LINE_COL_SOURCE}(?:\s+of the json data)?)|\(${STREAM_PARSE_LINE_COL_SOURCE}\)))?`;
+const STREAM_PARSE_TARGET_SOURCE =
+	"(?:a (?:value|string|object|array|list|number|key|json)|an (?:object|array)|(?:json|sse)(?: (?:stream|response|chunk|event|payload|data))?|stream(?: (?:response|chunk|event|payload|data))?|value|string|object|array|list|number|key|response|chunk|event)";
+const STREAM_PARSE_EOF_CONTEXT_SOURCE = String.raw`(?:while (?:parsing|reading|decoding)\s+${STREAM_PARSE_TARGET_SOURCE}|in (?:(?:json|sse)(?: (?:stream|response|chunk|event|payload|data))?|stream(?: (?:response|chunk|event|payload|data))?|response|chunk|event))`;
+
 /**
  * Persisted diagnostic form of {@link STREAM_PARSE_TRUNCATION_PATTERN}: recognizes explicit
  * stream JSON/SSE parse diagnostics in raw strings (`errorMessage`, `stopDetails.explanation`)
- * without matching broad prose (`"truncated"`, `"end of file"`), unrelated file/credential EOF
- * messages (`"unexpected EOF in credentials file"`), or HTTP/auth/terminal error prefixes.
+ * and thrown `Error` messages without matching broad prose (`"truncated"`, `"end of file"`),
+ * unrelated file/credential EOF messages (`"unexpected EOF in credentials file"`,
+ * `"Unexpected EOF in JSON credentials file"`, `"JSON Parse error: Unexpected EOF in credentials file"`),
+ * or HTTP/auth/terminal error prefixes.
  *
- * Anchored at the start of the string (allowing only explicit JS/SSE/stream parser prefixes) and
- * free of nested or overlapping quantifiers so matching stays strictly linear-time.
+ * Anchored at both ends (allowing only explicit JS/SSE/stream parser prefixes and known
+ * parser location suffixes) and free of nested or overlapping quantifiers so matching stays
+ * strictly linear-time.
  */
-export const STREAM_PARSE_DIAGNOSTIC_PATTERN =
-	/^\s*(?:(?:syntaxerror|(?:stream|sse) parse error|failed to parse (?:stream|sse|json)(?: (?:event|chunk|data|payload|response))?):\s*)?(?:json parse error:\s*(?:unterminated string|unexpected end of json input|unexpected end of data|unexpected eof|end of file|eof while parsing|truncated)|json\.parse:\s*(?:unterminated string|unexpected end of data|end of data)|unexpected end of json input\b|unterminated string in json\b|unexpected eof(?:\s*$|\s+(?:(?:(?:while|in) (?:parsing|reading|decoding) |in )(?:json|sse|stream|response|chunk|event)\b|while parsing (?:a )?(?:json|value|string|object|array|list|number)\b|at (?:line|position) \d+))|eof while parsing(?:\s*$|\s+(?:(?:a (?:value|string|object|array|list|number|key|json)|an (?:object|array)|json|sse|stream|response|chunk|event)\b|at (?:line|position) \d+)))/i;
+export const STREAM_PARSE_DIAGNOSTIC_PATTERN = new RegExp(
+	String.raw`^\s*${STREAM_PARSE_PREFIX_SOURCE}(?:json parse error:\s*(?:unterminated string(?: literal)?|unexpected end of json input|unexpected end of data|unexpected eof(?:\s+${STREAM_PARSE_EOF_CONTEXT_SOURCE})?|end of file|eof while parsing(?:\s+${STREAM_PARSE_TARGET_SOURCE})?|truncated(?:\s+(?:json|input|data|string|value|object|array|response|stream|payload|chunk|event))?)|json\.parse:\s*(?:unterminated string(?: literal)?|(?:unexpected )?end of data)|unexpected end of json input|unterminated string in json|unexpected eof(?:\s+${STREAM_PARSE_EOF_CONTEXT_SOURCE})?|eof while parsing(?:\s+${STREAM_PARSE_TARGET_SOURCE})?)${STREAM_PARSE_LOCATION_SUFFIX_SOURCE}\.?\s*$`,
+	"i",
+);
+
+/**
+ * Anchored response/stream truncation wording for thrown `Error` instances whose message
+ * reports a truncated stream/response directly (e.g. `"response truncated"`), without matching
+ * unrelated file/credential truncation prose.
+ */
+export const STREAM_TRUNCATED_RESPONSE_PATTERN =
+	/^\s*(?:(?:response|stream|body|json|sse|payload|chunk|event) truncated|truncated (?:response|stream|body|json|sse|payload|chunk|event))\.?\s*$/i;
 /** `stream event order`: the envelope's events did not arrive in the order the protocol states. */
 export const STREAM_EVENT_ORDER_PATTERN = /stream event order|before message_start/i;
 const STREAM_CORRUPTION_EXTRA_PATTERN = /bad record mac|stream error.*received from peer|(?<![\w-])1302(?![\w-])/i;
