@@ -679,7 +679,13 @@ it("fails closed on malformed, nonexistent, or file-backed sibling agent.antigra
 		expect(emailDuplicateAccount.error).not.toContain("@example.com");
 	}
 
-	for (const sensitiveRole of ["C:\\Users\\secret\\profile", "/home/secret/profile"]) {
+	for (const sensitiveRole of [
+		"C:\\Users\\secret\\profile",
+		"/home/secret/profile",
+		shaB,
+		"deadbeef01234567",
+		"role-with-a-very-long-opaque-token-identifier",
+	]) {
 		const pathRoleResult = await resolveAntigravityProfile(
 			{
 				"role-a": { directory: dirA, accountSha256: shaA },
@@ -694,6 +700,21 @@ it("fails closed on malformed, nonexistent, or file-backed sibling agent.antigra
 			expect(pathRoleResult.error).not.toContain("secret");
 			expect(pathRoleResult.error).not.toContain(sensitiveRole);
 		}
+	}
+
+	const shaRoleDuplicateDir = await resolveAntigravityProfile(
+		{
+			"role-a": { directory: dirA, accountSha256: shaA },
+			[shaB]: { directory: dirA, accountSha256: shaB },
+		},
+		"role-a",
+		scratch.path(),
+	);
+	expect(shaRoleDuplicateDir.ok).toBe(false);
+	if (!shaRoleDuplicateDir.ok) {
+		expect(shaRoleDuplicateDir.error).toContain("Duplicate Antigravity profile directory");
+		expect(shaRoleDuplicateDir.error).toContain('"<redacted-role>"');
+		expect(shaRoleDuplicateDir.error).not.toContain(shaB);
 	}
 });
 
@@ -843,7 +864,6 @@ it("quarantines the profile lock when subprocess termination is unconfirmed and 
 				exitConfirmTimeoutMs: 100,
 				terminateChild: child => {
 					stuckChild = child;
-					throw new Error("simulated killTree failure");
 				},
 			},
 		});
@@ -851,7 +871,6 @@ it("quarantines the profile lock when subprocess termination is unconfirmed and 
 		await ready.promise;
 		firstAbort.abort();
 		expect(await firstTurn).toBe(130);
-		expect(firstStatuses.join("\n")).toContain("Could not confirm Antigravity helper cleanup.");
 		expect(firstStatuses.join("\n")).toContain("Could not confirm the Antigravity subprocess exited.");
 		expect(stuckChild).toBeDefined();
 		expect(stuckChild!.exitCode).toBeNull();
@@ -910,8 +929,69 @@ it("quarantines the profile lock when subprocess termination is unconfirmed and 
 	}
 }, 30_000);
 
+it("keeps the profile lock quarantined when killTree fails even after the root child exits", async () => {
+	const prepared = await nativeFixture("cancel-stuck");
+	const { binary, cwd: stuckCwd, profile, cleanup } = prepared;
+	const normalCwd = path.join(path.dirname(stuckCwd), "normal");
+	const lockDir = path.join(profile.directory, ".veyyon-antigravity-turn.lock");
+	try {
+		await mkdir(normalCwd, { recursive: true });
+		const ready = Promise.withResolvers<void>();
+		const firstAbort = new AbortController();
+		const firstStatuses: string[] = [];
+		const firstTurn = runAntigravityCliTurn({
+			binary,
+			cwd: stuckCwd,
+			profile,
+			model: "gemini-4-neon",
+			prompt: "Trigger killTree failure with root exit",
+			signal: firstAbort.signal,
+			text: chunk => {
+				if (chunk.includes("ready to cancel")) ready.resolve();
+			},
+			status: message => firstStatuses.push(message),
+			hooks: {
+				exitConfirmTimeoutMs: 1_000,
+				killTree: () => {
+					throw new Error("simulated killTree failure");
+				},
+			},
+		});
+
+		await ready.promise;
+		firstAbort.abort();
+		expect(await firstTurn).toBe(130);
+		expect(firstStatuses.join("\n")).toContain("Could not confirm Antigravity helper cleanup.");
+		expect(firstStatuses.join("\n")).not.toContain("Could not confirm the Antigravity subprocess exited.");
+		expect(await pathExists(lockDir)).toBe(true);
+
+		// Even though the root child exited, helper termination was unconfirmed so the lock stays quarantined.
+		const blockedStatuses: string[] = [];
+		const blockedText: string[] = [];
+		const blockedCode = await runAntigravityCliTurn({
+			binary,
+			cwd: normalCwd,
+			profile,
+			model: "gemini-4-neon",
+			prompt: "Must stay blocked after failed killTree",
+			signal: new AbortController().signal,
+			text: chunk => blockedText.push(chunk),
+			status: message => blockedStatuses.push(message),
+		});
+		expect(blockedCode).toBe(1);
+		expect(blockedText).toEqual([]);
+		expect(blockedStatuses.join("\n")).toContain("already in use by another active turn");
+		expect(await pathExists(lockDir)).toBe(true);
+		expect(await readTraceIfPresent(normalCwd)).toBeNull();
+	} finally {
+		cleanup();
+	}
+}, 30_000);
+
 it("releases the profile lock cleanly after an explicit timeout cleanup", async () => {
-	const prepared = await nativeFixture("cancel-forced");
+	// Use `cancel` so the fixture acknowledges session/cancel and exits cleanly without
+	// spawning an unconfirmed helper tree (which stays quarantined if native killTree is unavailable).
+	const prepared = await nativeFixture("cancel");
 	const { binary, cwd: timeoutCwd, profile, cleanup } = prepared;
 	const normalCwd = path.join(path.dirname(timeoutCwd), "normal");
 	try {

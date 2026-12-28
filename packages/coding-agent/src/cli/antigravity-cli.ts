@@ -87,12 +87,23 @@ export type AntigravityProfileResolution = { ok: true; profile: AntigravityProfi
 
 const ACCOUNT_SHA256_RE = /^[a-f0-9]{64}$/;
 const SAFE_ROLE_LABEL_RE = /^[A-Za-z0-9._-]+$/;
+const SAFE_ROLE_LABEL_MAX_LENGTH = 32;
+const ROLE_LABEL_HEX_RUN_RE = /[0-9a-fA-F]{16,}/;
 const PROFILE_TURN_LOCK_NAME = ".veyyon-antigravity-turn";
 const MISSING_PROFILE_BINDING_ERROR =
 	"Antigravity tasks require a user role with an explicit directory and accountSha256 in the profile's agent.antigravityProfiles.";
 
 function safeRoleLabel(roleName: string): string {
-	return SAFE_ROLE_LABEL_RE.test(roleName) && roleName !== "." && roleName !== ".." ? roleName : "<redacted-role>";
+	if (
+		roleName.length > SAFE_ROLE_LABEL_MAX_LENGTH ||
+		roleName === "." ||
+		roleName === ".." ||
+		!SAFE_ROLE_LABEL_RE.test(roleName) ||
+		ROLE_LABEL_HEX_RUN_RE.test(roleName)
+	) {
+		return "<redacted-role>";
+	}
+	return roleName;
 }
 
 function normalizeCanonicalPath(filePath: string): string {
@@ -437,6 +448,7 @@ function nativeAcpStream(
 
 export interface AntigravityTurnHooks {
 	terminateChild?: (child: ChildProcess, root: { killTree(): void } | null) => void;
+	killTree?: (root: { killTree(): void } | null) => void;
 	exitConfirmTimeoutMs?: number;
 }
 
@@ -454,13 +466,23 @@ interface AntigravityTurn {
 }
 
 /**
- * Profile locks whose subprocess termination was not confirmed before cleanup timed out.
- * Each lock remains held until its subprocess actually emits `exit`.
+ * Profile locks whose subprocess or process-tree termination was not confirmed before cleanup timed out.
+ * When tree termination is confirmed and only root exit is pending, the lock releases once the child
+ * emits `exit`. When tree termination is unconfirmed, helper descendants may survive, so the lock stays
+ * quarantined until this parent process exits.
  */
 const quarantinedProfileLocks = new Map<string, FileLockHandle>();
 
-function quarantineProfileLock(profileKey: string, lock: FileLockHandle, child: ChildProcess): void {
+function quarantineProfileLock(
+	profileKey: string,
+	lock: FileLockHandle,
+	child: ChildProcess,
+	releaseOnChildExit: boolean,
+): void {
 	quarantinedProfileLocks.set(profileKey, lock);
+	if (!releaseOnChildExit) {
+		return;
+	}
 	let releasing = false;
 	const releaseQuarantined = () => {
 		if (releasing) return;
@@ -570,9 +592,9 @@ export async function runAntigravityCliTurn({
 			status,
 			onReady,
 			hooks,
-			onUnconfirmedExit: child => {
+			onUnconfirmedExit: (child, releaseOnChildExit) => {
 				lockQuarantined = true;
-				quarantineProfileLock(canonicalProfileKey, lock, child);
+				quarantineProfileLock(canonicalProfileKey, lock, child, releaseOnChildExit);
 			},
 		});
 	} finally {
@@ -586,7 +608,7 @@ interface LockedAntigravityTurn extends AntigravityTurn {
 	profileDir: string;
 	logs: string;
 	receiptsBefore: Set<string>;
-	onUnconfirmedExit: (child: ChildProcess) => void;
+	onUnconfirmedExit: (child: ChildProcess, releaseOnChildExit: boolean) => void;
 }
 
 async function runLockedAntigravityCliTurn({
@@ -850,16 +872,25 @@ async function runLockedAntigravityCliTurn({
 					false,
 				))
 			) {
+				let treeTerminationConfirmed = false;
 				if (hooks?.terminateChild) {
 					try {
 						hooks.terminateChild(child, root);
+						treeTerminationConfirmed = true;
 					} catch {
 						status("Could not confirm Antigravity helper cleanup.");
 					}
 				} else {
 					try {
-						if (root) root.killTree();
-						else status("Could not confirm Antigravity helper cleanup.");
+						if (hooks?.killTree) {
+							hooks.killTree(root);
+							treeTerminationConfirmed = true;
+						} else if (root) {
+							root.killTree();
+							treeTerminationConfirmed = true;
+						} else {
+							status("Could not confirm Antigravity helper cleanup.");
+						}
 					} catch {
 						status("Could not confirm Antigravity helper cleanup.");
 					}
@@ -874,7 +905,7 @@ async function runLockedAntigravityCliTurn({
 				connection.close();
 				child.stdin.destroy();
 				child.stdout.destroy();
-				const confirmed =
+				const rootExitConfirmed =
 					isChildExited() ||
 					(await settleWithin(
 						exited.promise.then(() => true),
@@ -882,9 +913,11 @@ async function runLockedAntigravityCliTurn({
 						false,
 					)) ||
 					isChildExited();
-				if (!confirmed) {
+				if (!rootExitConfirmed) {
 					status("Could not confirm the Antigravity subprocess exited.");
-					onUnconfirmedExit(child);
+				}
+				if (!rootExitConfirmed || !treeTerminationConfirmed) {
+					onUnconfirmedExit(child, treeTerminationConfirmed);
 				}
 				child.unref();
 			}
