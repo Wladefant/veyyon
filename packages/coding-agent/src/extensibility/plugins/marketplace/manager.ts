@@ -100,6 +100,26 @@ interface InstalledLocation {
 	readonly inProject: boolean;
 }
 
+export interface MarketplaceUpgradeEntry {
+	readonly pluginId: string;
+	readonly scope: "user" | "project";
+	readonly from: string;
+	readonly to: string;
+}
+
+export interface MarketplaceUpgradeFailure {
+	readonly pluginId: string;
+	readonly scope: "user" | "project";
+	readonly from: string;
+	readonly to?: string;
+	readonly error: string;
+}
+
+export interface MarketplaceUpgradeAllReport {
+	readonly upgraded: MarketplaceUpgradeEntry[];
+	readonly failed: MarketplaceUpgradeFailure[];
+}
+
 // ── Manager ──────────────────────────────────────────────────────────────────
 
 export class MarketplaceManager {
@@ -551,9 +571,16 @@ export class MarketplaceManager {
 	// Compare installed plugin versions against their catalog entries.
 	// Returns one entry per (pluginId, scope) pair where the catalog declares a newer version.
 	// Catalog entries without a version field are skipped.
-	async checkForUpdates(): Promise<Array<{ pluginId: string; scope: "user" | "project"; from: string; to: string }>> {
+	// When `onFailure` is supplied, catalog read/discovery errors are reported instead of silently ignored.
+	async checkForUpdates(
+		onFailure?: (failure: MarketplaceUpgradeFailure) => void,
+	): Promise<Array<{ pluginId: string; scope: "user" | "project"; from: string; to: string }>> {
 		const mktReg = await readMarketplacesRegistry(this.#opts.marketplacesRegistryPath);
 		const updates: Array<{ pluginId: string; scope: "user" | "project"; from: string; to: string }> = [];
+		const catalogCache = new Map<
+			string,
+			{ readonly ok: true; readonly catalog: MarketplaceCatalog } | { readonly ok: false; readonly error: string }
+		>();
 
 		// Keyed by (path, scope) so each scope is checked independently.
 		// A plugin current in user scope but stale in project scope must still appear.
@@ -563,7 +590,19 @@ export class MarketplaceManager {
 		}
 
 		for (const [regPath, scope] of registryEntries) {
-			const instReg = await readInstalledPluginsRegistry(regPath);
+			let instReg: InstalledPluginsRegistry;
+			try {
+				instReg = await readInstalledPluginsRegistry(regPath);
+			} catch (error) {
+				if (!onFailure) throw error;
+				onFailure({
+					pluginId: `${scope}-registry`,
+					scope,
+					from: "unknown",
+					error: errorMessage(error),
+				});
+				continue;
+			}
 			for (const [pluginId, entries] of Object.entries(instReg.plugins)) {
 				const parsed = parsePluginId(pluginId);
 				if (!parsed) continue;
@@ -573,14 +612,27 @@ export class MarketplaceManager {
 				const mktEntry = mktReg.marketplaces.find(m => m.name === parsed.marketplace);
 				if (!mktEntry) continue;
 
-				let catalogVersion: string | undefined;
-				try {
-					const catalog = await readCatalog(mktEntry);
-					catalogVersion = catalog.plugins.find(p => p.name === parsed.name)?.version;
-				} catch {
+				let cached = catalogCache.get(mktEntry.name);
+				if (!cached) {
+					try {
+						cached = { ok: true, catalog: await readCatalog(mktEntry) };
+					} catch (error) {
+						cached = { ok: false, error: errorMessage(error) };
+					}
+					catalogCache.set(mktEntry.name, cached);
+				}
+
+				if (!cached.ok) {
+					onFailure?.({
+						pluginId,
+						scope,
+						from: installed.version,
+						error: cached.error,
+					});
 					continue;
 				}
 
+				const catalogVersion = cached.catalog.plugins.find(p => p.name === parsed.name)?.version;
 				if (!catalogVersion || catalogVersion === installed.version) continue;
 
 				// Treat newer semver as an update; fall back to inequality for non-semver tags.
@@ -639,19 +691,31 @@ export class MarketplaceManager {
 
 	// Upgrade every (pluginId, scope) pair that checkForUpdates reports as outdated.
 	// Only stale scopes are touched; a current user install is not re-installed when only
-	// the project scope is stale. Per-entry failures are skipped so partial success is
-	// still returned, and each skip is reported: the returned list only names what
-	// succeeded, so a plugin that never upgrades is otherwise invisible.
-	async upgradeAllPlugins(): Promise<
-		Array<{ pluginId: string; scope: "user" | "project"; from: string; to: string }>
-	> {
-		const updates = await this.checkForUpdates();
-		const results: Array<{ pluginId: string; scope: "user" | "project"; from: string; to: string }> = [];
+	// the project scope is stale. Per-entry catalog read and upgrade failures are collected
+	// and logged so remaining plugins still upgrade and CLI callers can report failures and
+	// exit non-zero.
+	async upgradeAllPluginsWithReport(): Promise<MarketplaceUpgradeAllReport> {
+		const upgraded: MarketplaceUpgradeEntry[] = [];
+		const failed: MarketplaceUpgradeFailure[] = [];
+		const updates = await this.checkForUpdates(failure => {
+			logger.warn(
+				`Plugin ${failure.pluginId} could not be checked for upgrades, so version ${failure.from} stays installed: ` +
+					`${failure.error}`,
+				{
+					pluginId: failure.pluginId,
+					scope: failure.scope,
+					from: failure.from,
+					error: failure.error,
+				},
+			);
+			failed.push(failure);
+		});
 		for (const update of updates) {
 			try {
 				const entry = await this.upgradePlugin(update.pluginId, update.scope);
-				results.push({ pluginId: update.pluginId, scope: update.scope, from: update.from, to: entry.version });
+				upgraded.push({ pluginId: update.pluginId, scope: update.scope, from: update.from, to: entry.version });
 			} catch (error) {
+				const message = errorMessage(error);
 				logger.warn(
 					`Plugin ${update.pluginId} could not be upgraded, so version ${update.from} stays installed. ` +
 						`Fix: run \`veyyon plugin upgrade ${update.pluginId}\` to retry, or ` +
@@ -661,12 +725,24 @@ export class MarketplaceManager {
 						scope: update.scope,
 						from: update.from,
 						to: update.to,
-						error: errorMessage(error),
+						error: message,
 					},
 				);
+				failed.push({
+					pluginId: update.pluginId,
+					scope: update.scope,
+					from: update.from,
+					to: update.to,
+					error: message,
+				});
 			}
 		}
-		return results;
+		return { upgraded, failed };
+	}
+
+	async upgradeAllPlugins(): Promise<MarketplaceUpgradeEntry[]> {
+		const { upgraded } = await this.upgradeAllPluginsWithReport();
+		return upgraded;
 	}
 
 	// ── Private helpers ───────────────────────────────────────────────────────

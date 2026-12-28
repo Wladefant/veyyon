@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- Replace `fs.cp` with a recursive `copyPluginTree` helper in `cachePlugin` so marketplace plugin caching avoids ancestor stat walks under restricted outer parent ACLs on Windows ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Open staged artifact writes and verification readbacks in `writeArtifactAtomically` through blocking `node:fs/promises` handles instead of `Bun.write`/`Bun.file` so leased files wait instead of failing with `EAGAIN` ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Construct synthetic tool results in `SessionManager.forkFrom` (`repairInterruptedTail`) via a typed `SyntheticToolResultDetails` helper with fork-specific text instead of reusing the agent loop's reserved abort headline ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Canonicalize Windows drive-letter casing and strip `\\?\` extended-length prefixes in `SessionManager` cwd resolution (`#cwd`, `setCwd`, `moveTo`, header adoption, `createEmptySessionFile`, and `continueRecent`), and match encoded session directory names case-insensitively on Windows in `session-paths.ts` (`resolveManagedSessionRoot` and legacy session dir migration) so `moveTo` keeps lowercase-drive sessions inside custom `agentDir` roots ([Refs #1041](https://github.com/Wladefant/veyyon/issues/1041)).

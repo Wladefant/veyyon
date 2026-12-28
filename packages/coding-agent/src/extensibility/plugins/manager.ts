@@ -47,6 +47,109 @@ const VALID_PACKAGE_NAME = /^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]
 /** Characters that are never valid in any plugin install spec — git or npm. */
 const SHELL_METACHARS = /[;&|`$(){}<>\\\n\r\t]/;
 
+/** Dependency spec prefixes that point at a local directory rather than a remote registry or git repo. */
+const LOCAL_DEPENDENCY_SPEC = /^(file|link|workspace|portal):/i;
+
+/** Tarball archive URLs cannot be safely rewritten into registry or git upgrades. */
+const TARBALL_ARCHIVE_SPEC = /\.(?:tgz|tar\.gz|tar)(?:$|[?#])/i;
+
+/** Valid npm dist-tag (e.g. `latest`, `next`, `beta-1`); never contains path separators or protocols. */
+const NPM_DIST_TAG = /^[a-zA-Z][a-zA-Z0-9._-]*$/;
+
+const SEMVER_PART = "(?:0|[1-9]\\d*|x|X|\\*)";
+const SEMVER_VERSION = `v?${SEMVER_PART}(?:\\.${SEMVER_PART}(?:\\.${SEMVER_PART})?)?(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?`;
+const SEMVER_COMPARATOR = new RegExp(`^(?:\\^|~|>=|<=|>|<|=)?${SEMVER_VERSION}$`);
+const SEMVER_PLAIN_VERSION = new RegExp(`^${SEMVER_VERSION}$`);
+
+export interface PluginUpgradeResult {
+	readonly from: string | undefined;
+	readonly plugin: InstalledPlugin;
+}
+
+export interface PluginUpgradeAllEntry {
+	readonly name: string;
+	readonly from: string | undefined;
+	readonly to: string;
+}
+
+export interface PluginUpgradeFailure {
+	readonly name: string;
+	readonly error: string;
+}
+
+export interface PluginUpgradeAllReport {
+	readonly upgraded: PluginUpgradeAllEntry[];
+	readonly failed: PluginUpgradeFailure[];
+}
+
+interface InternalInstallOptions extends InstallOptions {
+	readonly preservedState?: {
+		readonly enabled: boolean;
+		readonly enabledFeatures: string[] | null;
+	};
+}
+
+type ResolvedUpgradeSource =
+	| { readonly kind: "npm"; readonly spec: string }
+	| { readonly kind: "git"; readonly spec: string }
+	| { readonly kind: "local" }
+	| { readonly kind: "unsupported" };
+
+function isLocalDependencySpec(spec: string): boolean {
+	const trimmed = spec.trim();
+	if (LOCAL_DEPENDENCY_SPEC.test(trimmed)) return true;
+	if (trimmed === "." || trimmed === ".." || trimmed === "~") return true;
+	if (trimmed.startsWith("./") || trimmed.startsWith("../")) return true;
+	if (trimmed.startsWith(".\\") || trimmed.startsWith("..\\")) return true;
+	if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) return true;
+	if (trimmed.startsWith("/") || trimmed.startsWith("\\\\")) return true;
+	if (/^[A-Za-z]:/.test(trimmed)) return true;
+	return false;
+}
+
+function isNpmVersionSpec(spec: string): boolean {
+	if (spec === "*" || spec === "x" || spec === "X") return true;
+	if (NPM_DIST_TAG.test(spec) && !spec.includes("..")) return true;
+	const orBranches = spec.split("||");
+	for (const rawBranch of orBranches) {
+		const branch = rawBranch.trim();
+		if (!branch) return false;
+		const hyphenParts = branch.split(/\s+-\s+/);
+		if (hyphenParts.length === 2) {
+			if (!SEMVER_PLAIN_VERSION.test(hyphenParts[0]!) || !SEMVER_PLAIN_VERSION.test(hyphenParts[1]!)) {
+				return false;
+			}
+			continue;
+		}
+		if (hyphenParts.length > 2) return false;
+		const normalized = branch.replace(/(>=|<=|>|<|=|\^|~)\s+/g, "$1");
+		const tokens = normalized.split(/\s+/);
+		if (tokens.length === 0) return false;
+		for (const token of tokens) {
+			if (!SEMVER_COMPARATOR.test(token)) return false;
+		}
+	}
+	return true;
+}
+
+function resolveUpgradeSource(name: string, recorded: string): ResolvedUpgradeSource {
+	const trimmed = recorded.trim();
+	if (!trimmed) return { kind: "unsupported" };
+	if (isLocalDependencySpec(trimmed)) return { kind: "local" };
+	if (TARBALL_ARCHIVE_SPEC.test(trimmed)) return { kind: "unsupported" };
+	if (parseGitUrl(trimmed)) return { kind: "git", spec: trimmed };
+	if (isNpmVersionSpec(trimmed)) return { kind: "npm", spec: name };
+	return { kind: "unsupported" };
+}
+
+function preserveEnabledFeatures(previousEnabledFeatures: string[] | null, manifest: PluginManifest): string[] | null {
+	if (previousEnabledFeatures === null) {
+		return null;
+	}
+	const available = new Set(Object.keys(manifest.features ?? {}));
+	return previousEnabledFeatures.filter(feature => available.has(feature));
+}
+
 /**
  * Validate package name to prevent command injection. npm specs only — git
  * specs (`github:user/repo`, `https://github.com/...`, ...) MUST go through
@@ -248,6 +351,10 @@ export class PluginManager {
 	 * @returns Installed plugin metadata
 	 */
 	async install(specString: string, options: InstallOptions = {}): Promise<InstalledPlugin> {
+		return this.#install(specString, options);
+	}
+
+	async #install(specString: string, options: InternalInstallOptions = {}): Promise<InstalledPlugin> {
 		const spec = parsePluginSpec(specString);
 		const gitSource = parseGitUrl(spec.packageName);
 		if (gitSource) {
@@ -375,9 +482,12 @@ export class PluginManager {
 			const manifest: PluginManifest = manifestFromPackageJson(pkg) || { version: pkg.version };
 			manifest.version = pkg.version;
 
-			// Resolve enabled features
+			// Resolve enabled features and enabled state
+			const enabled = options.preservedState ? options.preservedState.enabled : true;
 			let enabledFeatures: string[] | null = null;
-			if (spec.features === "*") {
+			if (options.preservedState) {
+				enabledFeatures = preserveEnabledFeatures(options.preservedState.enabledFeatures, manifest);
+			} else if (spec.features === "*") {
 				// All features
 				enabledFeatures = manifest.features ? Object.keys(manifest.features) : null;
 			} else if (Array.isArray(spec.features)) {
@@ -407,19 +517,31 @@ export class PluginManager {
 				path: path.join(getPluginsNodeModules(), actualName),
 				manifest,
 				enabledFeatures,
-				enabled: true,
+				enabled,
 			};
 
 			await validateInstalledExtensions(installedPlugin);
 
-			// Update runtime config
+			// Update runtime config atomically inside the rollback transaction so a
+			// failed lockfile write restores the previous state and never leaves a
+			// disabled plugin enabled.
 			const config = await this.#ensureConfigLoaded();
+			const previousConfigEntry = pkg.name in config.plugins ? { ...config.plugins[pkg.name] } : undefined;
 			config.plugins[pkg.name] = {
 				version: pkg.version,
 				enabledFeatures,
-				enabled: true,
+				enabled,
 			};
-			await this.#saveRuntimeConfig();
+			try {
+				await this.#saveRuntimeConfig();
+			} catch (saveErr) {
+				if (previousConfigEntry) {
+					config.plugins[pkg.name] = previousConfigEntry;
+				} else {
+					delete config.plugins[pkg.name];
+				}
+				throw saveErr;
+			}
 
 			return installedPlugin;
 		} catch (err) {
@@ -442,6 +564,92 @@ export class PluginManager {
 		} finally {
 			await cleanupSnapshot(packageSnapshot);
 		}
+	}
+
+	/**
+	 * Upgrade an installed npm or git plugin by re-installing it from the source
+	 * recorded in `plugins/package.json`: git plugins re-resolve their recorded
+	 * ref, npm plugins move to the latest published version. The enabled state
+	 * and feature selection survive the upgrade atomically inside the install
+	 * transaction.
+	 */
+	async upgrade(name: string, options: { force?: boolean } = {}): Promise<PluginUpgradeResult> {
+		validatePackageName(name);
+		const deps = await readDeps(getPluginsPackageJson());
+		const config = await this.#ensureConfigLoaded();
+		const recorded = deps[name];
+		if (recorded === undefined) {
+			if (config.plugins[name]) {
+				throw new Error(`${name} is linked from a local path; there is nothing to upgrade`);
+			}
+			throw new Error(`${name} is not installed`);
+		}
+		if (typeof recorded !== "string") {
+			throw new Error(`${name} uses an unsupported dependency specifier; cannot upgrade automatically`);
+		}
+		const resolvedSource = resolveUpgradeSource(name, recorded);
+		if (resolvedSource.kind === "local") {
+			throw new Error(`${name} is installed from a local path (${recorded}); there is nothing to upgrade`);
+		}
+		if (resolvedSource.kind === "unsupported") {
+			throw new Error(
+				`${name} uses an unsupported dependency specifier (${recorded}); cannot upgrade automatically`,
+			);
+		}
+
+		const previous = config.plugins[name] ? { ...config.plugins[name] } : undefined;
+		let from = previous?.version;
+		try {
+			const raw = await fs.promises.readFile(path.join(getPluginsNodeModules(), name, "package.json"), "utf8");
+			const pkg = JSON.parse(raw) as { version?: unknown };
+			if (typeof pkg.version === "string") from = pkg.version;
+		} catch (err) {
+			if (!isEnoent(err)) throw err;
+		}
+
+		const plugin = await this.#install(resolvedSource.spec, {
+			force: options.force,
+			preservedState: previous,
+		});
+		return { from, plugin };
+	}
+
+	/**
+	 * Upgrade every npm- and git-installed plugin recorded in `plugins/package.json`.
+	 * Local path dependencies, linked plugins, and unsupported dependency specifiers
+	 * are skipped, and per-plugin failures are logged and returned so remaining
+	 * plugins still upgrade while callers can surface failures explicitly.
+	 */
+	async upgradeAll(options: { force?: boolean } = {}): Promise<PluginUpgradeAllReport> {
+		const deps = await readDeps(getPluginsPackageJson());
+		const upgraded: PluginUpgradeAllEntry[] = [];
+		const failed: PluginUpgradeFailure[] = [];
+		for (const [name, recorded] of Object.entries(deps)) {
+			if (typeof recorded !== "string") {
+				continue;
+			}
+			const resolvedSource = resolveUpgradeSource(name, recorded);
+			if (resolvedSource.kind === "local" || resolvedSource.kind === "unsupported") {
+				continue;
+			}
+			try {
+				const { from, plugin } = await this.upgrade(name, options);
+				upgraded.push({ name: plugin.name, from, to: plugin.version });
+			} catch (error) {
+				const message = errorMessage(error);
+				logger.warn(
+					`Plugin ${name} could not be upgraded, so the currently installed version stays in place. ` +
+						`Fix: run \`veyyon plugin upgrade ${name}\` to retry, or ` +
+						`\`veyyon plugin uninstall ${name}\` and install it again.`,
+					{
+						plugin: name,
+						error: message,
+					},
+				);
+				failed.push({ name, error: message });
+			}
+		}
+		return { upgraded, failed };
 	}
 
 	/**
@@ -1167,6 +1375,39 @@ async function isMarketplaceRuntimeLink(
 	}
 }
 
+async function copyTreeVerbatim(src: string, dest: string): Promise<void> {
+	const resolvedSrc = path.resolve(src);
+	const resolvedDest = path.resolve(dest);
+	const rel = path.relative(resolvedSrc, resolvedDest);
+	if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) {
+		throw new Error(`Cannot copy ${src} into its own descendant ${dest}`);
+	}
+	const stats = await fs.promises.lstat(resolvedSrc);
+	if (stats.isSymbolicLink()) {
+		const target = await fs.promises.readlink(resolvedSrc);
+		const isDirTarget = await fs.promises
+			.stat(resolvedSrc)
+			.then(s => s.isDirectory())
+			.catch(() => false);
+		await fs.promises.symlink(
+			target,
+			resolvedDest,
+			process.platform === "win32" && isDirTarget ? "junction" : undefined,
+		);
+		return;
+	}
+	if (stats.isDirectory()) {
+		await fs.promises.mkdir(resolvedDest, { recursive: true });
+		const entries = await fs.promises.readdir(resolvedSrc, { withFileTypes: true });
+		for (const entry of entries) {
+			await copyTreeVerbatim(path.join(resolvedSrc, entry.name), path.join(resolvedDest, entry.name));
+		}
+		return;
+	}
+	await fs.promises.mkdir(path.dirname(resolvedDest), { recursive: true });
+	await fs.promises.copyFile(resolvedSrc, resolvedDest);
+}
+
 async function snapshotInstalledPackage(actualName: string | undefined): Promise<PluginPackageSnapshot | null> {
 	if (!actualName) {
 		return null;
@@ -1183,7 +1424,7 @@ async function snapshotInstalledPackage(actualName: string | undefined): Promise
 
 	const backupRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), "veyyon-plugin-backup-"));
 	const backupPath = path.join(backupRoot, "package");
-	await fs.promises.cp(packagePath, backupPath, { recursive: true, verbatimSymlinks: true });
+	await copyTreeVerbatim(packagePath, backupPath);
 	return { actualName, packagePath, backupRoot, backupPath };
 }
 
@@ -1228,7 +1469,7 @@ async function rollbackFailedInstall(
 		return;
 	}
 	await fs.promises.mkdir(path.dirname(snapshot.packagePath), { recursive: true });
-	await fs.promises.cp(snapshot.backupPath, snapshot.packagePath, { recursive: true, verbatimSymlinks: true });
+	await copyTreeVerbatim(snapshot.backupPath, snapshot.packagePath);
 }
 
 async function validateInstalledExtensions(plugin: InstalledPlugin): Promise<void> {

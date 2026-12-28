@@ -4,10 +4,20 @@
  * Handles `veyyon plugin <command>` subcommands for plugin lifecycle management.
  */
 
+import { parsePluginId } from "@veyyon/kernel/loader/plugins/plugin-id";
 import { APP_NAME, attachFaultSink, errorMessage, getProjectDir } from "@veyyon/utils";
 import chalk from "chalk";
-import { PluginManager, parseSettingValue, validateSetting } from "../extensibility/plugins";
-import { createMarketplaceManager, type MarketplaceManager } from "../extensibility/plugins/marketplace";
+import {
+	PluginManager,
+	type PluginUpgradeAllEntry,
+	parseSettingValue,
+	validateSetting,
+} from "../extensibility/plugins";
+import {
+	createMarketplaceManager,
+	type MarketplaceManager,
+	type MarketplaceUpgradeEntry,
+} from "../extensibility/plugins/marketplace";
 import { theme } from "../theme/theme-binding";
 
 // =============================================================================
@@ -124,7 +134,7 @@ async function dispatchPluginCommand(cmd: PluginCommandArgs): Promise<void> {
 			await handleDiscover(cmd.args, cmd.flags);
 			break;
 		case "upgrade":
-			await handleUpgrade(cmd.args, cmd.flags);
+			await handleUpgrade(manager, cmd.args, cmd.flags);
 			break;
 	}
 }
@@ -239,39 +249,180 @@ async function handleDiscover(args: string[], _flags: PluginCommandArgs["flags"]
 	}
 }
 
-async function handleUpgrade(args: string[], flags: PluginCommandArgs["flags"]): Promise<void> {
+async function handleUpgrade(
+	pluginManager: PluginManager,
+	args: string[],
+	flags: PluginCommandArgs["flags"],
+): Promise<void> {
 	const manager = await makeMarketplaceManager();
-	const pluginId = args[0];
+	let pluginId = args[0];
+
+	// Marketplace IDs are `name@marketplace`; anything else is either a bare
+	// marketplace plugin name or an npm/git-installed plugin (e.g. `ida-mcp`
+	// from `github:HexRaysSA/ida-mcp#latest`, or a scoped `@scope/pkg`).
+	if (pluginId && !parsePluginId(pluginId)) {
+		const bareName = pluginId;
+		const matching = (await manager.listInstalledPlugins()).filter(
+			plugin => plugin.id.slice(0, plugin.id.lastIndexOf("@")) === bareName,
+		);
+		let uniqueCandidates = [...new Set(matching.map(plugin => plugin.id))];
+		if (uniqueCandidates.length > 1 && flags.scope) {
+			const scopedCandidates = [
+				...new Set(matching.filter(plugin => plugin.scope === flags.scope).map(plugin => plugin.id)),
+			];
+			if (scopedCandidates.length > 0) {
+				uniqueCandidates = scopedCandidates;
+			}
+		}
+		if (uniqueCandidates.length > 1) {
+			console.error(
+				chalk.red(
+					`${bareName} is installed from ${uniqueCandidates.length} marketplaces. Qualify it: ${uniqueCandidates.join(", ")}`,
+				),
+			);
+			process.exit(1);
+		}
+		if (uniqueCandidates.length === 1) {
+			pluginId = uniqueCandidates[0];
+		} else {
+			await upgradePackagePlugin(pluginManager, bareName, flags);
+			return;
+		}
+	}
+
+	let hasUpgradeFailures = false;
 	try {
 		if (pluginId) {
 			if (flags.scope) {
 				const result = await manager.upgradePlugin(pluginId, flags.scope);
-				console.log(chalk.green(`Upgraded ${pluginId} (${flags.scope}) to ${result.version}`));
+				if (flags.json) {
+					console.log(
+						JSON.stringify({ upgraded: pluginId, scope: flags.scope, version: result.version }, null, 2),
+					);
+				} else {
+					console.log(chalk.green(`Upgraded ${pluginId} (${flags.scope}) to ${result.version}`));
+				}
 			} else {
 				const entries = await manager.upgradePluginAcrossScopes(pluginId);
-				for (const entry of entries) {
-					console.log(chalk.green(`Upgraded ${pluginId} (${entry.scope}) to ${entry.version}`));
+				if (flags.json) {
+					console.log(
+						JSON.stringify(
+							{
+								upgraded: pluginId,
+								entries: entries.map(entry => ({ scope: entry.scope, version: entry.version })),
+							},
+							null,
+							2,
+						),
+					);
+				} else {
+					for (const entry of entries) {
+						console.log(chalk.green(`Upgraded ${pluginId} (${entry.scope}) to ${entry.version}`));
+					}
 				}
 			}
 		} else {
 			if (flags.scope) {
 				console.error(
 					chalk.yellow(
-						`Warning: --scope is ignored when upgrading all plugins. Use 'veyyon plugin upgrade <id> --scope ${flags.scope}' to target a specific plugin and scope.`,
+						`Warning: --scope is ignored when upgrading all plugins. Use '${APP_NAME} plugin upgrade <id> --scope ${flags.scope}' to target a specific plugin and scope.`,
 					),
 				);
 			}
-			const results = await manager.upgradeAllPlugins();
-			if (results.length === 0) {
-				console.log("All marketplace plugins are up to date.");
+			const failures: Array<{
+				source: "marketplace" | "npm";
+				name: string;
+				scope?: "user" | "project";
+				error: string;
+			}> = [];
+			let marketplaceResults: MarketplaceUpgradeEntry[] = [];
+			try {
+				const marketplaceReport = await manager.upgradeAllPluginsWithReport();
+				marketplaceResults = marketplaceReport.upgraded;
+				for (const f of marketplaceReport.failed) {
+					failures.push({ source: "marketplace", name: f.pluginId, scope: f.scope, error: f.error });
+				}
+			} catch (err) {
+				failures.push({ source: "marketplace", name: "marketplace", error: errorMessage(err) });
+			}
+			let npmResults: PluginUpgradeAllEntry[] = [];
+			try {
+				const npmReport = await pluginManager.upgradeAll({ force: flags.force });
+				npmResults = npmReport.upgraded;
+				for (const f of npmReport.failed) {
+					failures.push({ source: "npm", name: f.name, error: f.error });
+				}
+			} catch (err) {
+				failures.push({ source: "npm", name: "npm", error: errorMessage(err) });
+			}
+
+			if (flags.json) {
+				console.log(
+					JSON.stringify(
+						{
+							marketplace: marketplaceResults,
+							npm: npmResults.map(r => ({ name: r.name, from: r.from ?? null, to: r.to })),
+							failed: failures,
+						},
+						null,
+						2,
+					),
+				);
+			} else if (marketplaceResults.length === 0 && npmResults.length === 0 && failures.length === 0) {
+				console.log("All plugins are up to date.");
 			} else {
-				for (const r of results) {
+				for (const r of marketplaceResults) {
 					console.log(chalk.green(`  ${r.pluginId} (${r.scope}): ${r.from} -> ${r.to}`));
 				}
+				for (const r of npmResults) {
+					if (r.from && r.from === r.to) {
+						console.log(chalk.green(`  ${r.name}: up to date (${r.to})`));
+					} else {
+						console.log(chalk.green(`  ${r.name}: ${r.from ?? "unknown"} -> ${r.to}`));
+					}
+				}
+				for (const f of failures) {
+					const label = f.scope ? `${f.name} (${f.scope})` : f.name;
+					console.error(chalk.red(`  ${label}: failed (${f.error})`));
+				}
+			}
+			if (failures.length > 0) {
+				hasUpgradeFailures = true;
 			}
 		}
 	} catch (err) {
 		console.error(chalk.red(`Failed to upgrade: ${errorMessage(err)}`));
+		process.exit(1);
+	}
+	if (hasUpgradeFailures) {
+		process.exit(1);
+	}
+}
+
+/** Upgrade an npm/git-installed plugin in place from its recorded source. */
+async function upgradePackagePlugin(
+	manager: PluginManager,
+	name: string,
+	flags: PluginCommandArgs["flags"],
+): Promise<void> {
+	if (flags.scope === "project") {
+		console.error(
+			chalk.yellow(
+				`Warning: --scope is only supported for marketplace plugins (name@marketplace). Ignoring for ${name}.`,
+			),
+		);
+	}
+	try {
+		const { from, plugin } = await manager.upgrade(name, { force: flags.force });
+		if (flags.json) {
+			console.log(JSON.stringify({ upgraded: plugin.name, from: from ?? null, to: plugin.version }, null, 2));
+		} else if (from === plugin.version) {
+			console.log(chalk.green(`${plugin.name} is up to date (${plugin.version})`));
+		} else {
+			console.log(chalk.green(`Upgraded ${plugin.name}${from ? ` from ${from}` : ""} to ${plugin.version}`));
+		}
+	} catch (err) {
+		console.error(chalk.red(`Failed to upgrade ${name}: ${errorMessage(err)}`));
 		process.exit(1);
 	}
 }

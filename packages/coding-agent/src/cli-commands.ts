@@ -275,12 +275,16 @@ const RESERVED_TOP_LEVEL_WORDS = new Map<string, string>([
 	],
 ]);
 
-for (const verb of ["uninstall", "upgrade", "enable", "disable"]) {
+for (const verb of ["uninstall", "enable", "disable"]) {
 	RESERVED_TOP_LEVEL_WORDS.set(
 		verb,
 		`Use \`veyyon plugin ${verb} <name@marketplace>\` to manage plugins, or \`veyyon launch ${verb}\` to send a prompt.`,
 	);
 }
+RESERVED_TOP_LEVEL_WORDS.set(
+	"upgrade",
+	"Use `veyyon plugin upgrade [name]` to manage plugins, or `veyyon launch upgrade` to send a prompt.",
+);
 
 const PLUGIN_BOOLEAN_FLAGS = new Set(["--json", "--fix", "--force", "--dry-run", "--local"]);
 
