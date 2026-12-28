@@ -332,7 +332,8 @@ export interface FetchWithRetryOptions extends RequestInit {
 	/**
 	 * Per-delay cap. Server-provided `Retry-After` hints exceeding this return
 	 * the current response immediately — caller deals with the `!response.ok`.
-	 * Default `60_000`.
+	 * Default `60_000`. Read by {@link resolveMaxRetryDelayMs}, so a non-positive
+	 * value disables the cap.
 	 */
 	maxDelayMs?: number;
 	/**
@@ -387,6 +388,20 @@ export interface FetchWithRetryOptions extends RequestInit {
  * `retry-after` means one minute on one path and an unbounded sleep on another.
  */
 export const DEFAULT_MAX_DELAY_MS = 60_000;
+/** The longest delay a timer holds. Past it the runtime fires after 1ms, so a longer wait is refused. */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+/**
+ * The retry-delay cap a caller's `maxRetryDelayMs` stands for. Absent or `NaN` is
+ * {@link DEFAULT_MAX_DELAY_MS}; a non-positive value disables the cap, which leaves only the longest
+ * wait a timer can hold. Always positive and finite, so a retry ladder compares a hint against it directly.
+ */
+export function resolveMaxRetryDelayMs(maxRetryDelayMs: number | null | undefined): number {
+	// A `NaN` or infinite option arrives as `null` once it has crossed a JSON transport.
+	if (maxRetryDelayMs == null || Number.isNaN(maxRetryDelayMs)) return DEFAULT_MAX_DELAY_MS;
+	return maxRetryDelayMs > 0 ? Math.min(maxRetryDelayMs, MAX_TIMER_DELAY_MS) : MAX_TIMER_DELAY_MS;
+}
+
 const DEFAULT_MAX_ATTEMPTS = 5;
 
 /**
@@ -405,7 +420,7 @@ export async function fetchWithRetry(
 ): Promise<Response> {
 	const {
 		maxAttempts = DEFAULT_MAX_ATTEMPTS,
-		maxDelayMs = DEFAULT_MAX_DELAY_MS,
+		maxDelayMs,
 		defaultDelayMs,
 		prepareInit,
 		shouldRetryResponse,
@@ -417,7 +432,7 @@ export async function fetchWithRetry(
 	const signal = baseInit.signal as AbortSignal | undefined;
 	const policy: RetryPolicy = {
 		maxAttempts,
-		maxDelayMs,
+		maxDelayMs: resolveMaxRetryDelayMs(maxDelayMs),
 		defaultDelayMs,
 		shouldRetryResponse,
 		shouldRetryError,

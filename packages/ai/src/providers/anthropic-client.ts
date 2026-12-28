@@ -32,7 +32,7 @@ export { AnthropicApiError, AnthropicConnectionError, AnthropicConnectionTimeout
 
 import { ANTHROPIC_API_ENDPOINT } from "@veyyon/catalog/provider-endpoints";
 import { exponentialBackoffDelay } from "@veyyon/utils/backoff";
-import { DEFAULT_MAX_DELAY_MS } from "@veyyon/utils/fetch-retry";
+import { resolveMaxRetryDelayMs } from "@veyyon/utils/fetch-retry";
 import type { FetchImpl } from "../types";
 import { getRetryAfterMsFromHeaders } from "../utils/retry-after";
 import type { MessageCreateParamsStreaming } from "./anthropic-wire";
@@ -53,8 +53,8 @@ export interface AnthropicRequestOptions {
 	maxRetries?: number;
 	/**
 	 * Longest single server-directed wait this request will sit on. A
-	 * `retry-after` above it surfaces the refusal instead. Defaults to
-	 * {@link DEFAULT_MAX_DELAY_MS}.
+	 * `retry-after` above it surfaces the refusal instead. Defaults to 60000;
+	 * a non-positive value disables the cap.
 	 */
 	maxRetryDelayMs?: number;
 	/** Per-request headers merged after client defaults. */
@@ -227,7 +227,7 @@ export class AnthropicMessagesClient implements AnthropicMessagesClientLike {
 		const callerSignal = options?.signal;
 		const timeoutMs = options?.timeout ?? opts.timeout ?? DEFAULT_TIMEOUT_MS;
 		const maxRetries = Math.max(0, options?.maxRetries ?? opts.maxRetries ?? DEFAULT_MAX_RETRIES);
-		const maxRetryDelayMs = options?.maxRetryDelayMs ?? DEFAULT_MAX_DELAY_MS;
+		const maxRetryDelayMs = resolveMaxRetryDelayMs(options?.maxRetryDelayMs);
 		const url = `${opts.baseURL ?? ANTHROPIC_API_ENDPOINT}${path}`;
 		const headers = this.#buildHeaders(options?.headers);
 		const body = options?.serializedBody ?? JSON.stringify(params);

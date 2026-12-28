@@ -12,6 +12,7 @@
  */
 
 import { emptyUsage } from "@veyyon/catalog/models";
+import { resolveMaxRetryDelayMs } from "@veyyon/utils/fetch-retry";
 import { errorMessage } from "@veyyon/utils/type-guards";
 import * as AIError from "../error";
 import type { Api, AssistantMessage, AssistantMessageEvent, Context, Model, OptionsForApi } from "../types";
@@ -337,7 +338,16 @@ export function createLazyStream<TApi extends Api>(
 
 export const streamAnthropic = createLazyStream(
 	"anthropic-messages",
-	() => import("./anthropic").then(module => ({ stream: module.streamAnthropic })),
+	() =>
+		import("./anthropic").then(module => ({
+			// The provider's stream-level retry compares a server hint with this cap directly, so a
+			// non-positive value has to be resolved to "no cap" before it gets there.
+			stream: (model, context, options) =>
+				module.streamAnthropic(model, context, {
+					...options,
+					maxRetryDelayMs: resolveMaxRetryDelayMs(options?.maxRetryDelayMs),
+				}),
+		})),
 	PROVIDER_HANDLED_STREAM_TIMEOUTS,
 );
 export const streamAzureOpenAIResponses = createLazyStream(

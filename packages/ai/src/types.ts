@@ -229,7 +229,7 @@ export interface StreamOptions {
 	 * If the server's requested delay exceeds this value, the request fails immediately
 	 * with an error containing the requested delay, allowing higher-level retry logic
 	 * to handle it with user visibility.
-	 * Default: 60000 (60 seconds). Set to 0 to disable the cap.
+	 * Default: 60000 (60 seconds). A non-positive value disables the cap.
 	 */
 	maxRetryDelayMs?: number;
 	/**
