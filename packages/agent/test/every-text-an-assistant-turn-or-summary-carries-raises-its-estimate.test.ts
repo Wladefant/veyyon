@@ -81,13 +81,22 @@ const GROWTH: {
 		base: { type: "fallback", from: { model: "a" }, to: { model: "b" } },
 		grown: {},
 	},
-	// Persisted Anthropic server-tool blocks are opaque provider replay material; the estimator does not charge them yet.
 	anthropicServerTool: {
 		base: {
 			type: "anthropicServerTool",
 			block: { type: "server_tool_use", id: "srv-1", name: "web_search", input: { query: "q" } },
 		},
-		grown: {},
+		grown: {
+			block: {
+				type: "anthropicServerTool",
+				block: {
+					type: "server_tool_use",
+					id: "srv-1",
+					name: "web_search",
+					input: { query: "weather ".repeat(10000) },
+				},
+			},
+		},
 	},
 };
 
@@ -100,11 +109,18 @@ describe("every field an assistant block carries to the provider raises its esti
 		}
 	}
 
+	it("counts large anthropicServerTool payloads even without text", () => {
+		const largeEstimate = estimateTokens(assistant(GROWTH.anthropicServerTool.grown.block));
+		const baseEstimate = estimateTokens(assistant(GROWTH.anthropicServerTool.base));
+		expect(baseEstimate).toBeGreaterThan(0);
+		expect(largeEstimate).toBeGreaterThan(baseEstimate);
+	});
+
 	it("records exactly which blocks bill nothing", () => {
 		const unbilled = Object.entries(GROWTH)
 			.filter(([, { grown }]) => Object.keys(grown).length === 0)
 			.map(([type]) => type);
-		expect(unbilled).toEqual(["image", "fallback", "anthropicServerTool"]);
+		expect(unbilled).toEqual(["image", "fallback"]);
 	});
 });
 
