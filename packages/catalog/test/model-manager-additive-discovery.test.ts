@@ -408,4 +408,119 @@ describe("ModelManager additiveOnly runtime discovery invariants", () => {
 			maxTokens: 32_768,
 		});
 	});
+
+	test("preserves live dynamic overrides of static models across online-if-uncached and failed-fetch fallbacks when additiveOnly is enabled", async () => {
+		const cacheDbPath = await makeTempDbPath("veyyon-additive-dynamic-cache-");
+		const staticKept = makeSpec("static-kept", {
+			name: "Static Kept",
+			contextWindow: 100_000,
+		});
+		const staticUpdated = makeSpec("static-updated", {
+			name: "Static Original",
+			contextWindow: 100_000,
+		});
+		const overlayCollision = makeSpec("static-kept", {
+			name: "Overlay Must Not Override Static",
+			contextWindow: 1,
+		});
+		const overlayOnly = makeSpec("overlay-only", {
+			name: "Overlay Only",
+		});
+		const dynamicUpdated = makeSpec("static-updated", {
+			name: "Dynamic Live Update",
+			contextWindow: 256_000,
+		});
+
+		let dynamicCalls = 0;
+		const options = {
+			providerId: PROVIDER_ID,
+			cacheDbPath,
+			staticModels: [staticKept, staticUpdated],
+			modelsDev: {
+				additiveOnly: true,
+				fetch: async () => [overlayCollision, overlayOnly],
+				map: (payload: TestSpec[]) => payload,
+			},
+			fetchDynamicModels: async () => {
+				dynamicCalls++;
+				return [dynamicUpdated];
+			},
+		};
+
+		const live = await resolveProviderModels(options, "online");
+		expect(live.stale).toBe(false);
+		expect(live.models.find(model => model.id === "static-kept")).toMatchObject({
+			name: "Static Kept",
+			contextWindow: 100_000,
+		});
+		expect(live.models.find(model => model.id === "static-updated")).toMatchObject({
+			name: "Dynamic Live Update",
+			contextWindow: 256_000,
+		});
+
+		const cached = await resolveProviderModels(options, "online-if-uncached");
+		expect(dynamicCalls).toBe(1);
+		expect(cached.stale).toBe(false);
+		expect(cached.models.find(model => model.id === "static-kept")).toMatchObject({
+			name: "Static Kept",
+			contextWindow: 100_000,
+		});
+		expect(cached.models.find(model => model.id === "static-updated")).toMatchObject({
+			name: "Dynamic Live Update",
+			contextWindow: 256_000,
+		});
+
+		const failedOptions = {
+			...options,
+			fetchDynamicModels: async () => null,
+		};
+		const firstFallback = await resolveProviderModels(failedOptions, "online");
+		expect(firstFallback.stale).toBe(true);
+		expect(firstFallback.models.find(model => model.id === "static-updated")).toMatchObject({
+			name: "Dynamic Live Update",
+			contextWindow: 256_000,
+		});
+
+		const secondFallback = await resolveProviderModels(failedOptions, "online");
+		expect(secondFallback.stale).toBe(true);
+		expect(secondFallback.models.find(model => model.id === "static-updated")).toMatchObject({
+			name: "Dynamic Live Update",
+			contextWindow: 256_000,
+		});
+	});
+
+	test("deduplicates duplicate overlay model ids even when staticModels is empty", async () => {
+		const cacheDbPath = await makeTempDbPath("veyyon-additive-empty-static-dup-");
+		const first = makeSpec("duplicate-model", {
+			name: "Duplicate First",
+			contextWindow: 64_000,
+			maxTokens: 8_192,
+		});
+		const second = makeSpec("duplicate-model", {
+			name: "Duplicate Second",
+			contextWindow: 128_000,
+			maxTokens: 16_384,
+		});
+
+		const result = await resolveProviderModels(
+			{
+				providerId: PROVIDER_ID,
+				cacheDbPath,
+				staticModels: [],
+				modelsDev: {
+					additiveOnly: true,
+					fetch: async () => [first, second],
+					map: payload => payload,
+				},
+			},
+			"online",
+		);
+
+		expect(result.models.map(model => model.id)).toEqual(["duplicate-model"]);
+		expect(result.models[0]).toMatchObject({
+			name: "Duplicate Second",
+			contextWindow: 128_000,
+			maxTokens: 16_384,
+		});
+	});
 });
