@@ -34,9 +34,9 @@ const plainTextSchema = type({
 
 const inputImageBlockSchema = type({
 	type: "'input_image'",
-	"detail?": "'auto' | 'low' | 'high'",
-	"image_url?": "string",
-	"file_id?": "string",
+	"detail?": "'auto' | 'low' | 'high' | 'original' | null",
+	"image_url?": "string | null",
+	"file_id?": "string | null",
 }).narrow((v, ctx) => {
 	return (
 		typeof v.image_url === "string" ||
@@ -47,9 +47,10 @@ const inputImageBlockSchema = type({
 
 const inputFileBlockSchema = type({
 	type: "'input_file'",
-	"file_id?": "string",
-	"filename?": "string",
-	"file_data?": "string",
+	"file_id?": "string | null",
+	"filename?": "string | null",
+	"file_data?": "string | null",
+	"file_url?": "string | null",
 });
 
 const outputTextSchema = type({
@@ -75,6 +76,8 @@ const reasoningTextSchema = type({
 const inputContentBlockSchema = inputTextSchema.or(plainTextSchema).or(inputImageBlockSchema).or(inputFileBlockSchema);
 
 const outputContentBlockSchema = outputTextSchema.or(plainTextSchema).or(outputRefusalSchema);
+
+const functionCallOutputContentBlockSchema = inputContentBlockSchema.or(outputTextSchema).or(outputRefusalSchema);
 
 // ─── Input items ────────────────────────────────────────────────────────────
 
@@ -117,8 +120,9 @@ const functionCallItemSchema = type({
 const functionCallOutputItemSchema = type({
 	type: "'function_call_output'",
 	call_id: "string >= 1",
-	// Codex CLI replays multimodal tool results in array form (text + refusal).
-	"output?": type("string").or(outputContentBlockSchema.array()),
+	// OpenAI Responses and Codex CLI replay multimodal tool results in array form
+	// (text, image, file, or refusal blocks).
+	"output?": type("string").or(functionCallOutputContentBlockSchema.array()),
 });
 
 const customToolCallItemSchema = type({

@@ -1,0 +1,129 @@
+import { describe, expect, it } from "bun:test";
+import { parseRequest } from "@veyyon/ai/providers/openai-responses-server";
+import type { ToolResultMessage } from "@veyyon/ai/types";
+
+const SAMPLE_PNG_BASE64 = "iVBORw0KGgo=";
+const SAMPLE_JPEG_BASE64 = "/9j/4AAQ";
+
+function parseSingleToolResult(output: unknown): ToolResultMessage {
+	const parsed = parseRequest({
+		model: "gpt-5",
+		input: [
+			{
+				type: "function_call",
+				id: "fc_1",
+				call_id: "call_1",
+				name: "screenshot",
+				arguments: "{}",
+			},
+			{
+				type: "function_call_output",
+				call_id: "call_1",
+				...(output !== undefined ? { output } : {}),
+			},
+		],
+	});
+
+	const toolResult = parsed.context.messages.find(
+		(message): message is ToolResultMessage => message.role === "toolResult",
+	);
+	if (!toolResult) throw new Error("expected a toolResult message");
+	return toolResult;
+}
+
+describe("openai-responses parseRequest multimodal function_call_output", () => {
+	it("preserves text, refusal, and valid base64 input_image blocks in wire order", () => {
+		const toolResult = parseSingleToolResult([
+			{ type: "input_text", text: "Captured viewport" },
+			{
+				type: "input_image",
+				image_url: `data:image/png;base64,${SAMPLE_PNG_BASE64}`,
+				detail: "high",
+			},
+			{ type: "output_text", text: "Dimensions: 1280x720" },
+			{ type: "text", text: "Done" },
+			{ type: "refusal", refusal: "redacted region" },
+		]);
+
+		expect(toolResult.toolCallId).toBe("call_1");
+		expect(toolResult.toolName).toBe("screenshot");
+		expect(toolResult.isError).toBe(false);
+		expect(toolResult.content).toEqual([
+			{ type: "text", text: "Captured viewport" },
+			{ type: "image", data: SAMPLE_PNG_BASE64, mimeType: "image/png", detail: "high" },
+			{ type: "text", text: "Dimensions: 1280x720" },
+			{ type: "text", text: "Done" },
+			{ type: "text", text: "[refusal: redacted region]" },
+		]);
+	});
+
+	it("preserves image-only function_call_output arrays without adding empty text", () => {
+		const toolResult = parseSingleToolResult([
+			{
+				type: "input_image",
+				image_url: `DATA:IMAGE/JPEG;charset=utf-8;BASE64, ${SAMPLE_JPEG_BASE64} `,
+				detail: "original",
+			},
+		]);
+
+		expect(toolResult.content).toEqual([
+			{ type: "image", data: SAMPLE_JPEG_BASE64, mimeType: "image/jpeg", detail: "original" },
+		]);
+	});
+
+	it("omits detail on ImageContent when input_image omits or nulls detail", () => {
+		const toolResult = parseSingleToolResult([
+			{
+				type: "input_image",
+				image_url: `data:image/png;base64,${SAMPLE_PNG_BASE64}`,
+				detail: null,
+			},
+		]);
+
+		expect(toolResult.content).toEqual([{ type: "image", data: SAMPLE_PNG_BASE64, mimeType: "image/png" }]);
+		expect(Object.hasOwn(toolResult.content[0]!, "detail")).toBe(false);
+	});
+
+	it("keeps plain string function_call_output unchanged", () => {
+		expect(parseSingleToolResult("plain text result").content).toEqual([{ type: "text", text: "plain text result" }]);
+		expect(parseSingleToolResult("").content).toEqual([{ type: "text", text: "" }]);
+	});
+
+	it("falls back to placeholders for malformed, non-data-URI, or non-image input_image parts without losing siblings", () => {
+		const toolResult = parseSingleToolResult([
+			{ type: "input_text", text: "before" },
+			{ type: "input_image", image_url: "https://example.com/screen.png" },
+			{ type: "input_image", image_url: "data:image/png;base64," },
+			{ type: "input_image", image_url: "data:image/png,raw-bytes" },
+			{ type: "input_image", image_url: "data:text/plain;base64,SGVsbG8=" },
+			{ type: "input_image", image_url: "data:image/png;base64,not!valid!base64" },
+			{ type: "input_image", file_id: "file_abc123" },
+			{ type: "input_image" },
+			{ type: "input_file", filename: "trace.pdf" },
+			{ type: "input_image", image_url: `data:image/webp;base64,${SAMPLE_PNG_BASE64}` },
+			{ type: "input_text", text: "after" },
+		]);
+
+		expect(toolResult.content).toEqual([
+			{ type: "text", text: "before" },
+			{ type: "text", text: "[image: https://example.com/screen.png]" },
+			{ type: "text", text: "[image: data:image/png;base64,]" },
+			{ type: "text", text: "[image: data:image/png,raw-bytes]" },
+			{ type: "text", text: "[image: data:text/plain;base64,SGVsbG8=]" },
+			{ type: "text", text: "[image: data:image/png;base64,not!valid!base64]" },
+			{ type: "text", text: "[image: file_abc123]" },
+			{ type: "text", text: "[image: ?]" },
+			{ type: "text", text: "[file: trace.pdf]" },
+			{ type: "image", data: SAMPLE_PNG_BASE64, mimeType: "image/webp" },
+			{ type: "text", text: "after" },
+		]);
+	});
+
+	it("normalizes empty, omitted, or unrepresentable array outputs to an empty text block", () => {
+		expect(parseSingleToolResult([]).content).toEqual([{ type: "text", text: "" }]);
+		expect(parseSingleToolResult(undefined).content).toEqual([{ type: "text", text: "" }]);
+		expect(
+			parseSingleToolResult([{ type: "unknown_future_part" }, { type: "input_text", text: "" }]).content,
+		).toEqual([{ type: "text", text: "" }]);
+	});
+});
