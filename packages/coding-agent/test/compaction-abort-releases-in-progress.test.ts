@@ -13,8 +13,16 @@ import { AssistantMessageEventStream } from "@veyyon/ai/utils/event-stream";
 import { emptyUsage } from "@veyyon/catalog/models";
 import { ModelRegistry } from "@veyyon/coding-agent/config/model-registry";
 import { Settings } from "@veyyon/coding-agent/config/settings";
-import type { ExtensionRunner } from "@veyyon/coding-agent/extensibility/extensions";
+import type { ExtensionFactory, ExtensionRunner } from "@veyyon/coding-agent/extensibility/extensions";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@veyyon/coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner as RealExtensionRunner } from "@veyyon/coding-agent/extensibility/extensions/runner";
+import {
+	ComposerEscape,
+	type ComposerEscapeContext,
+} from "@veyyon/coding-agent/modes/terminal/controllers/composer-escape";
+import type { QueuedSubmissions } from "@veyyon/coding-agent/modes/terminal/controllers/queued-submissions";
 import { AgentSession } from "@veyyon/coding-agent/session/agent-session";
+import { EventBus } from "@veyyon/coding-agent/utils/event-bus";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { FileSessionStorage } from "@veyyon/kernel/session/session-storage";
 import { logger, TempDir, untilAborted } from "@veyyon/utils";
@@ -62,6 +70,8 @@ describe("manual compact cancellation releases in-progress state", () => {
 		extensionRunner?: ExtensionRunner,
 		storage?: FileSessionStorage,
 		streamFn?: StreamFn,
+		extensionFactories?: readonly ExtensionFactory[],
+		settingsOverrides?: Record<string, unknown>,
 	) {
 		const tempDir = TempDir.createSync("@pi-compaction-abort-");
 		tempDirs.push(tempDir);
@@ -70,6 +80,18 @@ describe("manual compact cancellation releases in-progress state", () => {
 		authStorage.setRuntimeApiKey("anthropic", "test-key");
 		const modelRegistry = new ModelRegistry(authStorage);
 		const sessionManager = SessionManager.create(tempDir.path(), tempDir.path(), storage);
+
+		let resolvedRunner = extensionRunner;
+		if (!resolvedRunner && extensionFactories && extensionFactories.length > 0) {
+			const runtime = new ExtensionRuntime();
+			const eventBus = new EventBus();
+			const loaded = await Promise.all(
+				extensionFactories.map((factory, index) =>
+					loadExtensionFromFactory(factory, tempDir.path(), eventBus, runtime, `test-ext-${index + 1}`),
+				),
+			);
+			resolvedRunner = new RealExtensionRunner(loaded, runtime, tempDir.path(), sessionManager, modelRegistry);
+		}
 
 		const bundled = requireBundledModel("anthropic", "claude-sonnet-4-5");
 		const model = { ...bundled, contextWindow: 200_000, maxTokens: 64_000 };
@@ -100,12 +122,59 @@ describe("manual compact cancellation releases in-progress state", () => {
 				"compaction.keepRecentTokens": 1,
 				"compaction.remote": false,
 				"retry.enabled": false,
+				...settingsOverrides,
 			}),
 			modelRegistry,
-			extensionRunner,
+			extensionRunner: resolvedRunner,
 		});
 		activeSessions.push(session);
 		return { session, sessionManager, modelRegistry };
+	}
+
+	function createComposerEscape(session: AgentSession): {
+		escape: ComposerEscape;
+		counters: { treeOpens: number; userMessageOpens: number; draftDiscards: number };
+	} {
+		const counters = { treeOpens: 0, userMessageOpens: 0, draftDiscards: 0 };
+		const ctx: ComposerEscapeContext = {
+			cancelPendingSubmission: () => false,
+			collabGuest: undefined,
+			editor: {
+				getText: () => "",
+				setText: () => {},
+				discardDraft: () => {
+					counters.draftDiscards += 1;
+				},
+			} as unknown as ComposerEscapeContext["editor"],
+			focusedAgentId: undefined,
+			handleBtwEscape: () => false,
+			handleOmfgEscape: () => false,
+			hasActiveBtw: () => false,
+			hasActiveOmfg: () => false,
+			isBashMode: false,
+			isPythonMode: false,
+			lastEscapeTime: 0,
+			loadingAnimation: undefined,
+			loopModeEnabled: false,
+			pauseLoop: () => {},
+			session,
+			showTreeSelector: () => {
+				counters.treeOpens += 1;
+			},
+			showUserMessageSelector: () => {
+				counters.userMessageOpens += 1;
+			},
+			ui: {
+				requestRender: () => {},
+				resetDisplay: () => {},
+				holdFrameForInput: () => {},
+			} as unknown as ComposerEscapeContext["ui"],
+			unfocusSession: async () => {},
+			updateEditorBorderColor: () => {},
+			viewSession: session,
+		};
+		const queue = { restoreToEditor: () => {} } as unknown as QueuedSubmissions;
+		return { escape: new ComposerEscape(ctx, queue), counters };
 	}
 
 	it("rejects promptly, clears isCompacting, ignores late completion, and allows retry when provider compact ignores AbortSignal", async () => {
@@ -1105,9 +1174,11 @@ describe("manual compact cancellation releases in-progress state", () => {
 			try {
 				const running = session.runIdleCompaction();
 				await entered.promise;
-				// Even while the auto_compaction_end extension hook is stalled, isCompacting is already false.
+				// Subscribers already received auto_compaction_end synchronously before isCompacting cleared,
+				// while hasAbortableCompaction stays true until the draining extension hook wait finishes or aborts.
 				expect(session.isCompacting).toBe(false);
-				expect(lifecycleEvents).toEqual(["auto_compaction_start"]);
+				expect(session.hasAbortableCompaction).toBe(true);
+				expect(lifecycleEvents).toEqual(["auto_compaction_start", "auto_compaction_end"]);
 
 				if (trigger === "abort") {
 					session.abortCompaction();
@@ -1117,6 +1188,7 @@ describe("manual compact cancellation releases in-progress state", () => {
 
 				await running;
 				expect(session.isCompacting).toBe(false);
+				expect(session.hasAbortableCompaction).toBe(false);
 				expect(lifecycleEvents).toEqual(["auto_compaction_start", "auto_compaction_end"]);
 				const compactions = sessionManager.getBranch().filter(entry => entry.type === "compaction");
 				expect(compactions).toHaveLength(1);
@@ -1135,4 +1207,375 @@ describe("manual compact cancellation releases in-progress state", () => {
 			}
 		},
 	);
+
+	it.each(["abort", "timeout"] as const)(
+		"never delivers late auto_compaction_start to a subsequent extension after %s",
+		async trigger => {
+			const ext1Entered = Promise.withResolvers<void>();
+			const ext1Release = Promise.withResolvers<void>();
+			pendingReleases.push(ext1Release);
+			const ext2Events: string[] = [];
+
+			const { session } = await createCompactionFixture(undefined, undefined, undefined, [
+				pi => {
+					pi.on("auto_compaction_start", async () => {
+						ext1Entered.resolve();
+						await ext1Release.promise;
+					});
+				},
+				pi => {
+					pi.on("auto_compaction_start", async () => {
+						ext2Events.push("auto_compaction_start");
+					});
+					pi.on("auto_compaction_end", async () => {
+						ext2Events.push("auto_compaction_end");
+					});
+				},
+			]);
+
+			const subscriberEvents: string[] = [];
+			session.subscribe(event => {
+				if (event.type === "auto_compaction_start" || event.type === "auto_compaction_end") {
+					subscriberEvents.push(event.type);
+				}
+			});
+
+			const unhandledRejections: unknown[] = [];
+			const onUnhandledRejection = (reason: unknown): void => {
+				unhandledRejections.push(reason);
+			};
+			process.on("unhandledRejection", onUnhandledRejection);
+			if (trigger === "timeout") vi.useFakeTimers();
+			try {
+				const running = session.runIdleCompaction();
+				await ext1Entered.promise;
+				expect(session.isCompacting).toBe(true);
+				expect(subscriberEvents).toEqual(["auto_compaction_start"]);
+
+				if (trigger === "abort") {
+					session.abortCompaction();
+				} else {
+					vi.advanceTimersByTime(8 * 60_000);
+				}
+
+				await running;
+				expect(session.isCompacting).toBe(false);
+				expect(subscriberEvents).toEqual(["auto_compaction_start", "auto_compaction_end"]);
+
+				// Resolve extension 1 after abort/timeout: extension 2 must NEVER observe late start after end.
+				ext1Release.resolve();
+				const flushed = Promise.withResolvers<void>();
+				queueMicrotask(() => queueMicrotask(() => flushed.resolve()));
+				await flushed.promise;
+
+				expect(ext2Events).toEqual(["auto_compaction_end"]);
+				expect(subscriberEvents).toEqual(["auto_compaction_start", "auto_compaction_end"]);
+				expect(unhandledRejections).toEqual([]);
+			} finally {
+				if (trigger === "timeout") vi.useRealTimers();
+				process.off("unhandledRejection", onUnhandledRejection);
+				ext1Release.resolve();
+			}
+		},
+	);
+
+	it("preserves strict start -> end -> start -> end and cancels stale end hooks when a second idle pass starts during a stalled end hook", async () => {
+		const pass1EndEntered = Promise.withResolvers<void>();
+		const pass1EndRelease = Promise.withResolvers<void>();
+		pendingReleases.push(pass1EndRelease);
+
+		let ext1EndCalls = 0;
+		const ext2EndSummaries: Array<string | undefined> = [];
+
+		const { session, sessionManager } = await createCompactionFixture(undefined, undefined, undefined, [
+			pi => {
+				pi.on("auto_compaction_end", async () => {
+					ext1EndCalls += 1;
+					if (ext1EndCalls === 1) {
+						pass1EndEntered.resolve();
+						await pass1EndRelease.promise;
+					}
+				});
+			},
+			pi => {
+				pi.on("auto_compaction_end", async event => {
+					ext2EndSummaries.push(event.result?.summary);
+				});
+			},
+		]);
+
+		let summaryIndex = 0;
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
+			summaryIndex += 1;
+			return {
+				summary: `SUMMARY_${summaryIndex}`,
+				shortSummary: undefined,
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				details: {},
+			};
+		});
+
+		const subscriberEvents: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_start" || event.type === "auto_compaction_end") {
+				subscriberEvents.push(event.type);
+			}
+		});
+
+		const unhandledRejections: unknown[] = [];
+		const onUnhandledRejection = (reason: unknown): void => {
+			unhandledRejections.push(reason);
+		};
+		process.on("unhandledRejection", onUnhandledRejection);
+		try {
+			const pass1 = session.runIdleCompaction();
+			await within(pass1EndEntered.promise, "pass 1 auto_compaction_end entered");
+
+			// Subscribers already saw pass 1's end atomically before isCompacting cleared.
+			expect(session.isCompacting).toBe(false);
+			expect(session.hasAbortableCompaction).toBe(true);
+			expect(subscriberEvents).toEqual(["auto_compaction_start", "auto_compaction_end"]);
+
+			// Add fresh turns so pass 2 has new work to compact, then launch pass 2 while pass 1's end hook is stalled.
+			for (let i = 0; i < 2; i++) {
+				sessionManager.appendMessage({ role: "user", content: `second pass q${i}`, timestamp: Date.now() });
+				sessionManager.appendMessage({
+					role: "assistant",
+					content: [{ type: "text", text: `second pass a${i}` }],
+					api: "anthropic-messages",
+					provider: "anthropic",
+					model: "claude-sonnet-4-5",
+					stopReason: "stop",
+					usage: USAGE,
+					timestamp: Date.now(),
+				});
+			}
+
+			const pass2 = session.runIdleCompaction();
+			await within(Promise.all([pass1, pass2]), "both idle passes finish without waiting on pass 1 hook");
+
+			expect(subscriberEvents).toEqual([
+				"auto_compaction_start",
+				"auto_compaction_end",
+				"auto_compaction_start",
+				"auto_compaction_end",
+			]);
+			expect(session.isCompacting).toBe(false);
+			expect(session.hasAbortableCompaction).toBe(false);
+
+			// Resolving pass 1's stalled extension 1 must NOT deliver pass 1's stale end to extension 2.
+			pass1EndRelease.resolve();
+			const flushed = Promise.withResolvers<void>();
+			queueMicrotask(() => queueMicrotask(() => flushed.resolve()));
+			await flushed.promise;
+
+			expect(ext2EndSummaries).toEqual(["SUMMARY_2"]);
+			expect(subscriberEvents).toEqual([
+				"auto_compaction_start",
+				"auto_compaction_end",
+				"auto_compaction_start",
+				"auto_compaction_end",
+			]);
+			expect(unhandledRejections).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", onUnhandledRejection);
+			pass1EndRelease.resolve();
+		}
+	});
+
+	it("cancels pre-entry preparation (isPreparing) and draining end hooks via ComposerEscape", async () => {
+		// Part 1: Escape cancels pre-entry remote-port credential lookup while isCompacting is false.
+		const { session: prepSession, sessionManager: prepManager, modelRegistry } = await createCompactionFixture();
+		const minting = requireBundledModel("openai", "gpt-5.1");
+		const keptId = prepManager.appendMessage({ role: "user", content: "kept turn", timestamp: Date.now() });
+		const remoteWindow: RemoteCompactionPreserveData = {
+			version: 1,
+			provider: minting.provider,
+			api: minting.api,
+			model: minting.id,
+			window: [{ id: "cmp_esc_001", type: "compaction", encrypted_content: "gAAAAABp-escape-prep" }],
+			compactedAt: "2025-01-01T00:02:00Z",
+		};
+		prepManager.appendCompaction("", undefined, keptId, 100_000, undefined, false, {
+			[REMOTE_COMPACTION_PRESERVE_KEY]: remoteWindow,
+		});
+
+		const keyEntered = Promise.withResolvers<void>();
+		const keyRelease = Promise.withResolvers<string | undefined>();
+		pendingReleases.push({
+			promise: keyRelease.promise.then(() => undefined),
+			resolve: () => keyRelease.resolve(undefined),
+			reject: keyRelease.reject,
+		});
+		vi.spyOn(modelRegistry, "getApiKey").mockImplementationOnce(async () => {
+			keyEntered.resolve();
+			return await keyRelease.promise;
+		});
+
+		const { escape: prepEscape, counters: prepCounters } = createComposerEscape(prepSession);
+		const prepRun = prepSession.runIdleCompaction();
+		await within(keyEntered.promise, "remote-port getApiKey entered");
+		expect(prepSession.isCompacting).toBe(false);
+		expect(prepSession.hasAbortableCompaction).toBe(true);
+
+		prepEscape.handleEscape();
+		await within(prepRun, "idle compaction exits after Escape cancels isPreparing");
+		expect(prepSession.hasAbortableCompaction).toBe(false);
+		expect(prepCounters).toEqual({ treeOpens: 0, userMessageOpens: 0, draftDiscards: 0 });
+		keyRelease.resolve(undefined);
+
+		// Part 2: Escape cancels a draining auto_compaction_end hook while isCompacting is already false.
+		const endEntered = Promise.withResolvers<void>();
+		const endRelease = Promise.withResolvers<void>();
+		pendingReleases.push(endRelease);
+		let ext2EndCount = 0;
+		const { session: drainSession } = await createCompactionFixture(undefined, undefined, undefined, [
+			pi => {
+				pi.on("auto_compaction_end", async () => {
+					endEntered.resolve();
+					await endRelease.promise;
+				});
+			},
+			pi => {
+				pi.on("auto_compaction_end", async () => {
+					ext2EndCount += 1;
+				});
+			},
+		]);
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary: "ESCAPE_DRAIN_SUMMARY",
+			shortSummary: undefined,
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: preparation.tokensBefore,
+			details: {},
+		}));
+
+		const { escape: drainEscape, counters: drainCounters } = createComposerEscape(drainSession);
+		const drainRun = drainSession.runIdleCompaction();
+		await within(endEntered.promise, "draining auto_compaction_end entered");
+		expect(drainSession.isCompacting).toBe(false);
+		expect(drainSession.hasAbortableCompaction).toBe(true);
+
+		drainEscape.handleEscape();
+		await within(drainRun, "idle compaction exits after Escape cancels draining end hook");
+		expect(drainSession.hasAbortableCompaction).toBe(false);
+		expect(drainCounters).toEqual({ treeOpens: 0, userMessageOpens: 0, draftDiscards: 0 });
+
+		endRelease.resolve();
+		const flushed = Promise.withResolvers<void>();
+		queueMicrotask(() => queueMicrotask(() => flushed.resolve()));
+		await flushed.promise;
+		expect(ext2EndCount).toBe(0);
+	});
+
+	it("emits balanced start -> end and bounds cancellation on guard-suppressed auto-compaction", async () => {
+		const startEntered = Promise.withResolvers<void>();
+		const startRelease = Promise.withResolvers<void>();
+		const endEntered = Promise.withResolvers<void>();
+		const endRelease = Promise.withResolvers<void>();
+		pendingReleases.push(startRelease, endRelease);
+
+		let pass = 0;
+		const ext2Events: string[] = [];
+
+		const { session } = await createCompactionFixture(
+			undefined,
+			undefined,
+			undefined,
+			[
+				pi => {
+					pi.on("auto_compaction_start", async () => {
+						if (pass === 2) {
+							startEntered.resolve();
+							await startRelease.promise;
+						}
+					});
+					pi.on("auto_compaction_end", async () => {
+						if (pass === 3) {
+							endEntered.resolve();
+							await endRelease.promise;
+						}
+					});
+				},
+				pi => {
+					pi.on("auto_compaction_start", async () => {
+						if (pass >= 2) ext2Events.push(`p${pass}:start`);
+					});
+					pi.on("auto_compaction_end", async event => {
+						if (pass >= 2)
+							ext2Events.push(`p${pass}:end:${event.aborted ? "aborted" : event.skipped ? "skipped" : "ok"}`);
+					});
+				},
+			],
+			{ "compaction.enabled": true, "compaction.threshold": "100000", "compaction.keepRecentTokens": 10_000 },
+		);
+
+		vi.spyOn(session, "getContextUsage").mockReturnValue({
+			tokens: 150_000,
+			contextWindow: 200_000,
+			percent: 75,
+		});
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary: "GUARD_ARM_SUMMARY",
+			shortSummary: undefined,
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: preparation.tokensBefore,
+			details: {},
+		}));
+
+		// Pass 1: completes with context still >= threshold, arming the auto-compaction loop guard.
+		pass = 1;
+		await within(session.runIdleCompaction(), "pass 1 arms auto-compaction loop guard");
+
+		const subscriberEvents: Array<{ type: string; skipped?: boolean; aborted?: boolean }> = [];
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_start") {
+				subscriberEvents.push({ type: event.type });
+			} else if (event.type === "auto_compaction_end") {
+				subscriberEvents.push({ type: event.type, skipped: event.skipped, aborted: event.aborted });
+			}
+		});
+
+		// Pass 2: guard-suppressed pass whose auto_compaction_start hook stalls; Escape cancels cleanly.
+		pass = 2;
+		const { escape: guardEscape } = createComposerEscape(session);
+		const pass2 = session.runIdleCompaction();
+		await within(startEntered.promise, "guard-suppressed auto_compaction_start entered");
+		expect(session.isCompacting).toBe(true);
+		guardEscape.handleEscape();
+		await within(pass2, "guard-suppressed pass 2 exits after Escape");
+		expect(session.isCompacting).toBe(false);
+		expect(session.hasAbortableCompaction).toBe(false);
+		startRelease.resolve();
+		const flush2 = Promise.withResolvers<void>();
+		queueMicrotask(() => queueMicrotask(() => flush2.resolve()));
+		await flush2.promise;
+		expect(subscriberEvents).toEqual([
+			{ type: "auto_compaction_start" },
+			{ type: "auto_compaction_end", skipped: undefined, aborted: true },
+		]);
+		expect(ext2Events).toEqual(["p2:end:aborted"]);
+
+		// Pass 3: guard-suppressed pass whose auto_compaction_end hook stalls; Escape cancels cleanly.
+		subscriberEvents.length = 0;
+		ext2Events.length = 0;
+		pass = 3;
+		const pass3 = session.runIdleCompaction();
+		await within(endEntered.promise, "guard-suppressed auto_compaction_end entered");
+		expect(session.isCompacting).toBe(false);
+		expect(session.hasAbortableCompaction).toBe(true);
+		expect(subscriberEvents).toEqual([
+			{ type: "auto_compaction_start" },
+			{ type: "auto_compaction_end", skipped: true, aborted: false },
+		]);
+		guardEscape.handleEscape();
+		await within(pass3, "guard-suppressed pass 3 exits after Escape");
+		expect(session.hasAbortableCompaction).toBe(false);
+		endRelease.resolve();
+		const flush3 = Promise.withResolvers<void>();
+		queueMicrotask(() => queueMicrotask(() => flush3.resolve()));
+		await flush3.promise;
+		expect(ext2Events).toEqual(["p3:start"]);
+	});
 });

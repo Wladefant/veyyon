@@ -42,6 +42,21 @@ import {
 
 export type PortRemoteCompactionOutcome = "ported" | "aborted" | "timeout" | "skipped";
 
+/** The fields a compaction entry records, taken from a hook's or a summarizer's result. */
+export function compactionRecord(
+	source: Pick<CompactionResult, "summary" | "shortSummary" | "firstKeptEntryId" | "tokensBefore" | "details">,
+	preserveData: Record<string, unknown> | undefined,
+): CompactionResult {
+	return {
+		summary: source.summary,
+		shortSummary: source.shortSummary,
+		firstKeptEntryId: source.firstKeptEntryId,
+		tokensBefore: source.tokensBefore,
+		details: source.details,
+		preserveData,
+	};
+}
+
 /** What compaction commit and remote-port routines read from the session's public surface. */
 export interface CompactionCommitSession {
 	readonly agent: Agent;

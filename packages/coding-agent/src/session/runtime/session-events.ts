@@ -84,10 +84,10 @@ export class SessionEvents {
 		if (options?.signal?.aborted) return;
 		if (event.type === "auto_compaction_start") {
 			this.emit(event);
-			await this.extensions.forward(event);
+			await this.extensions.forward(event, options?.signal);
 			return;
 		}
-		await this.extensions.forward(event);
+		await this.extensions.forward(event, options?.signal);
 		if (options?.signal?.aborted) return;
 		if (event.type === "agent_end" && this.#host.promptInFlight()) {
 			this.#heldAgentEnd = event;

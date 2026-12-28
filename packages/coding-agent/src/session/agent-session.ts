@@ -623,7 +623,7 @@ export class AgentSession {
 
 	readonly #compaction = new CompactionRuntime(this, {
 		emitSessionEvent: (event, options) => this.#events.send(event, options),
-		forwardCompactionEndToExtensions: event => this.#events.extensions.forward(event),
+		forwardCompactionEndToExtensions: (event, signal) => this.#events.extensions.forward(event, signal),
 		emitCompactionEndToSubscribers: event => this.#events.emit(event),
 		promptGeneration: () => this.#promptGeneration,
 		scheduleAgentContinue: options => this.#continuations.scheduleContinue(options),
@@ -3877,6 +3877,11 @@ export class AgentSession {
 	/** Whether auto-compaction is currently running */
 	get isCompacting(): boolean {
 		return this.#compaction.isCompacting;
+	}
+
+	/** Whether active compaction, pre-entry preparation, or a draining end-hook wait can be cancelled. */
+	get hasAbortableCompaction(): boolean {
+		return this.#compaction.hasAbortableCompaction;
 	}
 
 	/**

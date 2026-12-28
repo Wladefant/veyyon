@@ -136,18 +136,24 @@ export async function awaitPostCommitStage(
 	deadline: number,
 	stage: string,
 	run: () => Promise<void>,
-	options: { readonly alwaysDispatch?: boolean } = {},
+	options: {
+		readonly alwaysDispatch?: boolean;
+		readonly onTimeout?: () => void;
+		readonly onSettled?: () => void;
+	} = {},
 ): Promise<void> {
 	const alwaysDispatch = options.alwaysDispatch === true;
 	const remaining = deadline - performance.now();
 	if (!alwaysDispatch) {
 		if (operatorSignal.aborted) {
+			options.onSettled?.();
 			logger.warn(`Skipping post-commit compaction ${stage}: compaction was aborted`, {
 				sessionId,
 			});
 			return;
 		}
 		if (remaining <= 0) {
+			options.onSettled?.();
 			logger.warn(`Skipping post-commit compaction ${stage}: compaction deadline elapsed`, {
 				sessionId,
 			});
@@ -162,10 +168,14 @@ export async function awaitPostCommitStage(
 	} catch (error) {
 		pending = Promise.reject(error);
 	}
+	if (options.onSettled) {
+		pending = pending.finally(options.onSettled);
+	}
 	// Always observe late rejections so abandoning the await on abort/timeout never leaks an
 	// UnhandledPromiseRejection if the background hook/cleanup rejects afterwards.
 	void pending.catch(error => {
 		if (!waitEnded) return;
+		if (operatorSignal.aborted && error === operatorSignal.reason) return;
 		logger.warn(`Post-commit compaction ${stage} failed after compaction released wait`, {
 			sessionId,
 			error: errorMessage(error),
@@ -189,7 +199,10 @@ export async function awaitPostCommitStage(
 
 	const makeTimeoutError = () => new DOMException(`Compaction timed out during ${stage}`, "TimeoutError");
 	try {
-		await raceWithTimeout(pending, remaining, makeTimeoutError, { signal: operatorSignal });
+		await raceWithTimeout(pending, remaining, makeTimeoutError, {
+			signal: operatorSignal,
+			...(options.onTimeout ? { onTimeout: async () => options.onTimeout?.() } : {}),
+		});
 	} catch (error) {
 		logger.warn(`Post-commit compaction ${stage} did not finish`, {
 			sessionId,
@@ -231,6 +244,7 @@ export async function awaitAutoCompactionStart(
 	}
 	void pending.catch(error => {
 		if (!waitEnded) return;
+		if (signal.aborted && error === signal.reason) return;
 		logger.warn("Compaction auto_compaction_start listener failed after compaction released wait", {
 			sessionId,
 			error: errorMessage(error),

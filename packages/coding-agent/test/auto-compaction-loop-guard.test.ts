@@ -423,7 +423,8 @@ describe("CompactionRuntime auto-compaction loop guard (#685)", () => {
 		const secondOutcome = await runtime.runAutoCompaction("threshold", false);
 		expect(secondOutcome).toBe(COMPACTION_CHECK_NONE);
 
-		// Emitted skipped auto_compaction_end event
+		// Emitted balanced start -> skipped auto_compaction_end lifecycle events
+		expect(state.emittedEvents.map(e => e.type)).toEqual(["auto_compaction_start", "auto_compaction_end"]);
 		const skippedEndEvents = state.emittedEvents.filter(
 			e =>
 				e.type === "auto_compaction_end" &&
