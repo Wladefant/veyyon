@@ -821,4 +821,406 @@ describe("LiteLLM provider discovery", () => {
 			},
 		});
 	});
+
+	test("maps LiteLLM per-token input, output, and cache costs onto per-million pricing", async () => {
+		const fetchMock: FetchImpl = async (input: string | URL | Request) => {
+			const url = inputUrl(input);
+			if (url === MODELS_DEV_URL) {
+				return Response.json({});
+			}
+			if (url === "http://primary:4000/model_group/info") {
+				return Response.json({
+					data: [
+						{
+							model_group: "openrouter/acme/big",
+							model_name: "Acme Big",
+							max_input_tokens: 262_144,
+							max_output_tokens: 16_384,
+							input_cost_per_token: 0.000_005,
+							output_cost_per_token: 0.000_03,
+							cache_read_input_token_cost: 0.000_000_5,
+							cache_creation_input_token_cost: 0.000_006_25,
+							supports_vision: true,
+						},
+						{
+							model_group: "openrouter/acme/nested",
+							model_info: {
+								max_input_tokens: 128_000,
+								max_output_tokens: 8_192,
+								input_cost_per_token: 0.000_000_29,
+								output_cost_per_token: 0.000_001_15,
+								cache_read_input_token_cost: "0.000000075",
+								supports_vision: false,
+							},
+						},
+					],
+				});
+			}
+			if (url === "http://primary:4000/v1/models") {
+				throw new Error("/v1/models should not be called when rich metadata succeeds");
+			}
+			throw new Error(`Unexpected URL: ${url}`);
+		};
+		const options = litellmModelManagerOptions({
+			apiKey: "sk-rich",
+			baseUrl: "http://primary:4000/v1",
+			fetch: fetchMock,
+		});
+
+		const models = await options.fetchDynamicModels?.();
+
+		expect(models).toHaveLength(2);
+		expect(models?.find(model => model.id === "openrouter/acme/big")).toMatchObject({
+			id: "openrouter/acme/big",
+			contextWindow: 262_144,
+			cost: { input: 5, output: 30, cacheRead: 0.5, cacheWrite: 6.25 },
+		});
+		expect(models?.find(model => model.id === "openrouter/acme/nested")).toMatchObject({
+			id: "openrouter/acme/nested",
+			contextWindow: 128_000,
+			cost: { input: 0.29, output: 1.15, cacheRead: 0.075, cacheWrite: 0 },
+		});
+	});
+
+	test("gives LiteLLM rich metadata cost precedence over bundled reference cost", async () => {
+		const fetchMock: FetchImpl = async (input: string | URL | Request) => {
+			const url = inputUrl(input);
+			if (url === "http://primary:4000/model_group/info") {
+				return Response.json({
+					data: [
+						{
+							model_group: "proxied-model",
+							model_info: {
+								supports_vision: false,
+								input_cost_per_token: 0.000_004,
+								output_cost_per_token: 0.000_02,
+								cache_read_input_token_cost: 0.000_000_4,
+								cache_creation_input_token_cost: 0.000_005,
+							},
+						},
+					],
+				});
+			}
+			return new Response("{}", { status: 404 });
+		};
+		const referenceCost = { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 };
+		const referenceResolver = (id: string): ModelSpec<"openai-completions"> | undefined =>
+			id === "proxied-model"
+				? {
+						id: "proxied-model",
+						name: "Proxied Model",
+						api: "openai-completions",
+						provider: "openai",
+						baseUrl: "https://api.openai.com/v1",
+						reasoning: false,
+						input: ["text"],
+						cost: referenceCost,
+						contextWindow: 128_000,
+						maxTokens: 16_384,
+					}
+				: undefined;
+
+		const specs = await fetchLiteLLMRichModels<"openai-completions">({
+			api: "openai-completions",
+			provider: "litellm",
+			baseUrl: "http://primary:4000/v1",
+			fetch: fetchMock,
+			referenceResolver,
+		});
+
+		expect(specs).toHaveLength(1);
+		expect(specs?.[0]?.cost).toEqual({
+			input: 4,
+			output: 20,
+			cacheRead: 0.4,
+			cacheWrite: 5,
+		});
+	});
+
+	test("falls back to reference or zero cost when LiteLLM cost fields are absent, zero, negative, or non-finite", async () => {
+		const rawPayload = JSON.stringify({
+			data: [
+				{
+					model_group: "known-absent",
+					supports_vision: false,
+				},
+				{
+					model_group: "unknown-absent",
+					supports_vision: false,
+				},
+				{
+					model_group: "known-zero",
+					model_info: {
+						supports_vision: false,
+						input_cost_per_token: 0,
+						output_cost_per_token: 0,
+						cache_read_input_token_cost: 0,
+						cache_creation_input_token_cost: 0,
+					},
+				},
+				{
+					model_group: "known-invalid",
+					model_info: {
+						supports_vision: false,
+						input_cost_per_token: -0.000_005,
+						output_cost_per_token: "NaN",
+						cache_read_input_token_cost: "Infinity",
+						cache_creation_input_token_cost: "not-a-number",
+					},
+				},
+				{
+					model_group: "unknown-invalid",
+					model_info: {
+						supports_vision: false,
+						input_cost_per_token: -1,
+						output_cost_per_token: "Infinity",
+						cache_read_input_token_cost: -0.5,
+						cache_creation_input_token_cost: "NaN",
+					},
+				},
+				{
+					model_group: "known-overflow",
+					model_info: {
+						supports_vision: false,
+						input_cost_per_token: 1e308,
+					},
+				},
+				{
+					model_group: "known-cache-only",
+					model_info: {
+						supports_vision: false,
+						cache_read_input_token_cost: 0.000_000_5,
+					},
+				},
+				{
+					model_group: "partial-sanitized",
+					model_info: {
+						supports_vision: false,
+						input_cost_per_token: 0.000_003,
+						output_cost_per_token: -0.000_001,
+						cache_read_input_token_cost: "NaN",
+						cache_creation_input_token_cost: "Infinity",
+					},
+				},
+			],
+		}).replace('"input_cost_per_token":-1', '"input_cost_per_token":1e400');
+
+		const fetchMock: FetchImpl = async (input: string | URL | Request) => {
+			const url = inputUrl(input);
+			if (url === "http://primary:4000/model_group/info") {
+				return new Response(rawPayload, {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			}
+			return new Response("{}", { status: 404 });
+		};
+		const referenceCost = { input: 1.5, output: 6, cacheRead: 0.15, cacheWrite: 1.875 };
+		const referenceResolver = (id: string): ModelSpec<"openai-completions"> | undefined =>
+			id.startsWith("known-")
+				? {
+						id,
+						name: id,
+						api: "openai-completions",
+						provider: "openai",
+						baseUrl: "https://api.openai.com/v1",
+						reasoning: false,
+						input: ["text"],
+						cost: referenceCost,
+						contextWindow: 128_000,
+						maxTokens: 16_384,
+					}
+				: undefined;
+
+		const specs = await fetchLiteLLMRichModels<"openai-completions">({
+			api: "openai-completions",
+			provider: "litellm",
+			baseUrl: "http://primary:4000/v1",
+			fetch: fetchMock,
+			referenceResolver,
+		});
+
+		const byId = new Map(specs?.map(spec => [spec.id, spec.cost]));
+		expect(byId.get("known-absent")).toEqual(referenceCost);
+		expect(byId.get("unknown-absent")).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+		expect(byId.get("known-zero")).toEqual(referenceCost);
+		expect(byId.get("known-invalid")).toEqual(referenceCost);
+		expect(byId.get("unknown-invalid")).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+		expect(byId.get("known-overflow")).toEqual(referenceCost);
+		expect(byId.get("known-cache-only")).toEqual(referenceCost);
+		expect(byId.get("partial-sanitized")).toEqual({ input: 3, output: 0, cacheRead: 0, cacheWrite: 0 });
+	});
+
+	test("carries LiteLLM rich cost across multi-endpoint merges", async () => {
+		const fetchMock: FetchImpl = async (input: string | URL | Request) => {
+			const url = inputUrl(input);
+			if (url === "http://primary:4000/model_group/info") {
+				return Response.json({
+					data: [
+						{
+							model_group: "cost-from-group",
+							input_cost_per_token: 0.000_005,
+							output_cost_per_token: 0.000_03,
+						},
+						{
+							model_group: "cost-from-info",
+							max_input_tokens: 64_000,
+						},
+					],
+				});
+			}
+			if (url === "http://primary:4000/v2/model/info") {
+				return new Response("{}", { status: 404 });
+			}
+			if (url === "http://primary:4000/model/info") {
+				return Response.json({
+					data: [
+						{
+							model_name: "cost-from-group",
+							model_info: {
+								supports_vision: true,
+							},
+						},
+						{
+							model_name: "cost-from-info",
+							model_info: {
+								supports_vision: false,
+								input_cost_per_token: 0.000_002,
+								output_cost_per_token: 0.000_008,
+								cache_read_input_token_cost: 0.000_000_2,
+								cache_creation_input_token_cost: 0.000_002_5,
+							},
+						},
+					],
+				});
+			}
+			return new Response("{}", { status: 404 });
+		};
+
+		const specs = await fetchLiteLLMRichModels<"openai-completions">({
+			api: "openai-completions",
+			provider: "litellm",
+			baseUrl: "http://primary:4000/v1",
+			fetch: fetchMock,
+		});
+
+		expect(specs).toHaveLength(2);
+		expect(specs?.find(spec => spec.id === "cost-from-group")).toMatchObject({
+			input: ["text", "image"],
+			cost: { input: 5, output: 30, cacheRead: 0, cacheWrite: 0 },
+		});
+		expect(specs?.find(spec => spec.id === "cost-from-info")).toMatchObject({
+			input: ["text"],
+			cost: { input: 2, output: 8, cacheRead: 0.2, cacheWrite: 2.5 },
+		});
+	});
+
+	test("rejects non-decimal numeric string cost formats (hex, binary, octal) and falls back cleanly", async () => {
+		const fetchMock: FetchImpl = async (input: string | URL | Request) => {
+			const url = inputUrl(input);
+			if (url === "http://primary:4000/model_group/info") {
+				return Response.json({
+					data: [
+						{
+							model_group: "known-hex",
+							model_info: {
+								supports_vision: false,
+								input_cost_per_token: "0x10",
+								output_cost_per_token: "0x20",
+								cache_read_input_token_cost: "0x1",
+								cache_creation_input_token_cost: "0x2",
+							},
+						},
+						{
+							model_group: "known-binary",
+							model_info: {
+								supports_vision: false,
+								input_cost_per_token: "0b10",
+								output_cost_per_token: "0B11",
+							},
+						},
+						{
+							model_group: "known-octal",
+							model_info: {
+								supports_vision: false,
+								input_cost_per_token: "0o10",
+								output_cost_per_token: "0O17",
+							},
+						},
+						{
+							model_group: "unknown-non-decimal",
+							model_info: {
+								supports_vision: false,
+								input_cost_per_token: "0x10",
+								output_cost_per_token: "0b10",
+								cache_read_input_token_cost: "0o10",
+								cache_creation_input_token_cost: " 0x10 ",
+							},
+						},
+						{
+							model_group: "known-non-string-primitives",
+							model_info: {
+								supports_vision: false,
+								input_cost_per_token: true,
+								output_cost_per_token: null,
+								cache_read_input_token_cost: "",
+								cache_creation_input_token_cost: "   ",
+							},
+						},
+						{
+							model_group: "scientific-with-non-decimal",
+							model_info: {
+								supports_vision: false,
+								input_cost_per_token: " 5e-6 ",
+								output_cost_per_token: "0x10",
+								cache_read_input_token_cost: "0b10",
+								cache_creation_input_token_cost: "0o10",
+							},
+						},
+						{
+							model_group: "known-long-malformed",
+							model_info: {
+								supports_vision: false,
+								input_cost_per_token: `${"1".repeat(8000)}x`,
+							},
+						},
+					],
+				});
+			}
+			return new Response("{}", { status: 404 });
+		};
+		const referenceCost = { input: 1.5, output: 6, cacheRead: 0.15, cacheWrite: 1.875 };
+		const referenceResolver = (id: string): ModelSpec<"openai-completions"> | undefined =>
+			id.startsWith("known-")
+				? {
+						id,
+						name: id,
+						api: "openai-completions",
+						provider: "openai",
+						baseUrl: "https://api.openai.com/v1",
+						reasoning: false,
+						input: ["text"],
+						cost: referenceCost,
+						contextWindow: 128_000,
+						maxTokens: 16_384,
+					}
+				: undefined;
+
+		const specs = await fetchLiteLLMRichModels<"openai-completions">({
+			api: "openai-completions",
+			provider: "litellm",
+			baseUrl: "http://primary:4000/v1",
+			fetch: fetchMock,
+			referenceResolver,
+		});
+
+		const byId = new Map(specs?.map(spec => [spec.id, spec.cost]));
+		expect(byId.get("known-hex")).toEqual(referenceCost);
+		expect(byId.get("known-binary")).toEqual(referenceCost);
+		expect(byId.get("known-octal")).toEqual(referenceCost);
+		expect(byId.get("unknown-non-decimal")).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+		expect(byId.get("known-non-string-primitives")).toEqual(referenceCost);
+		expect(byId.get("scientific-with-non-decimal")).toEqual({ input: 5, output: 0, cacheRead: 0, cacheWrite: 0 });
+		expect(byId.get("known-long-malformed")).toEqual(referenceCost);
+	});
 });
