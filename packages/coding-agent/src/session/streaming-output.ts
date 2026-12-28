@@ -1,6 +1,12 @@
 import type { AgentToolUpdateCallback } from "@veyyon/agent-core";
 // Owners, not the `@veyyon/utils` barrel: 3 modules against 74.
-import { capTextBytes, dropFrontBytes, truncateHeadBytes, truncateTailBytes } from "@veyyon/utils/byte-truncate";
+import {
+	type ByteTruncationResult,
+	capTextBytes,
+	dropFrontBytes,
+	truncateHeadBytes,
+	truncateTailBytes,
+} from "@veyyon/utils/byte-truncate";
 import { clampLow } from "@veyyon/utils/math";
 import { sanitizeText, splitTrailingPartialEscape } from "@veyyon/utils/sanitize-text";
 
@@ -490,12 +496,35 @@ export const MIDDLE_ELISION_MAX_BYTES =
 	) + 2;
 
 /**
+ * Whether a line too long for the byte budget left a line-based window with no text: that line is
+ * the outermost one, or only an empty line stands outside it (output ending in a newline).
+ */
+function isEmptiedByLongLine(window: TruncationResult): boolean {
+	return window.outputBytes === 0 && window.truncatedBy === "bytes";
+}
+
+/** `window` keeping the bytes of `cut`, which ends or starts inside a line, instead of whole lines. */
+function withByteWindow(window: TruncationResult, cut: ByteTruncationResult): TruncationResult {
+	return {
+		...window,
+		content: cut.text,
+		outputLines: countNewlines(cut.text) + 1,
+		outputBytes: cut.bytes,
+		lastLinePartial: true,
+		firstLineExceedsLimit: false,
+	};
+}
+
+/**
  * Truncate content keeping a head window and a tail window, eliding the middle.
  *
  * The combined output is `<head>\n<marker>\n<tail>` when truncation is needed.
  * `maxHeadBytes` defaults to `floor(maxBytes / 2)`; the tail receives the
  * remainder. Falls back to `truncateTail` / `truncateHead` if either side's
- * budget is empty or the content already fits.
+ * budget is empty. A side whose window a too-long line leaves empty keeps the
+ * bytes of its budget from that line, cut on a character boundary; the other side
+ * keeps whole lines. The windows never overlap: content over the byte budget is
+ * longer than both together, and content over the line budget has a line in neither.
  */
 export function truncateMiddle(content: string, options: TruncationOptions = {}): TruncationResult {
 	const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
@@ -520,24 +549,23 @@ export function truncateMiddle(content: string, options: TruncationOptions = {})
 		return truncateHead(content, { maxBytes: headBytes, maxLines: headLines });
 	}
 
-	const head = truncateHead(content, { maxBytes: headBytes, maxLines: headLines });
-	const tail = truncateTail(content, { maxBytes: tailBytes, maxLines: tailLines });
+	let head = truncateHead(content, { maxBytes: headBytes, maxLines: headLines });
+	if (isEmptiedByLongLine(head)) head = withByteWindow(head, truncateHeadBytes(content, headBytes));
+	let tail = truncateTail(content, { maxBytes: tailBytes, maxLines: tailLines });
+	if (isEmptiedByLongLine(tail)) tail = withByteWindow(tail, truncateTailBytes(content, tailBytes));
 
 	const headLinesKept = head.outputLines ?? 0;
 	const tailLinesKept = tail.outputLines ?? 0;
 	const headBytesKept = head.outputBytes ?? Buffer.byteLength(head.content, "utf-8");
 	const tailBytesKept = tail.outputBytes ?? Buffer.byteLength(tail.content, "utf-8");
 
-	// Head unusable (first line exceeds budget) → tail-only.
-	if (headLinesKept === 0 || head.firstLineExceedsLimit) return tail;
-	// Tail unusable → head-only.
-	if (tailLinesKept === 0) return head;
-	// A partial tail counts as a line even when most of its bytes are missing.
-	if (!tail.lastLinePartial && headLinesKept + tailLinesKept >= totalLines) {
+	// A partial line counts as a line even when most of its bytes are missing.
+	if (!head.lastLinePartial && !tail.lastLinePartial && headLinesKept + tailLinesKept >= totalLines) {
 		return noTruncResult(content, totalLines, totalBytes);
 	}
 
-	const elidedLines = totalLines - headLinesKept - tailLinesKept;
+	// Both windows count a line they each keep a part of, so the kept counts can exceed the total.
+	const elidedLines = Math.max(0, totalLines - headLinesKept - tailLinesKept);
 	// `totalBytes - headBytesKept - tailBytesKept` includes newline separators
 	// between the kept windows and the elided region; close enough for a notice.
 	const elidedBytes = Math.max(0, totalBytes - headBytesKept - tailBytesKept);
