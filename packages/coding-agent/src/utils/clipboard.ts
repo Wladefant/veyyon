@@ -309,7 +309,8 @@ async function readTextViaPowerShell(): Promise<string | null> {
  * because terminal clipboard paths can leave image payloads invisible to the
  * native bridge.
  *
- * @returns PNG payload or null when no image is available.
+ * @returns PNG payload, or null when no image is available or the native read
+ *   fails, so callers can fall back to the clipboard text.
  */
 export async function readImageFromClipboard(): Promise<ClipboardImage | null> {
 	if (process.env.TERMUX_VERSION) {
@@ -338,7 +339,15 @@ export async function readImageFromClipboard(): Promise<ClipboardImage | null> {
 		return null;
 	}
 
-	return (await native.readImageFromClipboard()) ?? null;
+	try {
+		return (await native.readImageFromClipboard()) ?? null;
+	} catch (err) {
+		// Some selection owners make arboard throw instead of reporting no image:
+		// a text-only selection written by xclip fails with "incorrect type
+		// received from clipboard". Null lets the caller paste the text.
+		logger.warn("clipboard: native image read failed", { error: String(err) });
+		return null;
+	}
 }
 
 /**
