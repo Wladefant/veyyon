@@ -4482,10 +4482,28 @@ function getLiteLLMMetadataValue(entry: LiteLLMRichModelEntry, key: string): unk
 	return entry[key] ?? getLiteLLMModelInfo(entry)?.[key];
 }
 
-/** Per-million USD cost from a `*_per_token` LiteLLM field, or `undefined` when absent/non-positive/non-finite. */
+const LITELLM_DECIMAL_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+/**
+ * Per-million USD cost from a `*_per_token` LiteLLM field, or `undefined` when
+ * absent, malformed, non-positive, or non-finite. Strictly positive (`> 0`)
+ * rates are required so zero-cost placeholders fall back to bundled reference pricing.
+ */
 function getLiteLLMPerMillionCost(entry: LiteLLMRichModelEntry, key: string): number | undefined {
-	const perToken = toNumber(getLiteLLMMetadataValue(entry, key));
-	if (perToken === undefined || perToken <= 0) {
+	const raw = getLiteLLMMetadataValue(entry, key);
+	let perToken: number;
+	if (typeof raw === "number") {
+		perToken = raw;
+	} else if (typeof raw === "string") {
+		const trimmed = raw.trim();
+		if (!LITELLM_DECIMAL_NUMBER_RE.test(trimmed)) {
+			return undefined;
+		}
+		perToken = Number(trimmed);
+	} else {
+		return undefined;
+	}
+	if (!Number.isFinite(perToken) || perToken <= 0) {
 		return undefined;
 	}
 	const perMillion = perToken * 1_000_000;

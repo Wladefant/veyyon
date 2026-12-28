@@ -1114,4 +1114,105 @@ describe("LiteLLM provider discovery", () => {
 			cost: { input: 2, output: 8, cacheRead: 0.2, cacheWrite: 2.5 },
 		});
 	});
+
+	test("rejects non-decimal numeric string cost formats (hex, binary, octal) and falls back cleanly", async () => {
+		const fetchMock: FetchImpl = async (input: string | URL | Request) => {
+			const url = inputUrl(input);
+			if (url === "http://primary:4000/model_group/info") {
+				return Response.json({
+					data: [
+						{
+							model_group: "known-hex",
+							model_info: {
+								supports_vision: false,
+								input_cost_per_token: "0x10",
+								output_cost_per_token: "0x20",
+								cache_read_input_token_cost: "0x1",
+								cache_creation_input_token_cost: "0x2",
+							},
+						},
+						{
+							model_group: "known-binary",
+							model_info: {
+								supports_vision: false,
+								input_cost_per_token: "0b10",
+								output_cost_per_token: "0B11",
+							},
+						},
+						{
+							model_group: "known-octal",
+							model_info: {
+								supports_vision: false,
+								input_cost_per_token: "0o10",
+								output_cost_per_token: "0O17",
+							},
+						},
+						{
+							model_group: "unknown-non-decimal",
+							model_info: {
+								supports_vision: false,
+								input_cost_per_token: "0x10",
+								output_cost_per_token: "0b10",
+								cache_read_input_token_cost: "0o10",
+								cache_creation_input_token_cost: " 0x10 ",
+							},
+						},
+						{
+							model_group: "known-non-string-primitives",
+							model_info: {
+								supports_vision: false,
+								input_cost_per_token: true,
+								output_cost_per_token: null,
+								cache_read_input_token_cost: "",
+								cache_creation_input_token_cost: "   ",
+							},
+						},
+						{
+							model_group: "scientific-with-non-decimal",
+							model_info: {
+								supports_vision: false,
+								input_cost_per_token: " 5e-6 ",
+								output_cost_per_token: "0x10",
+								cache_read_input_token_cost: "0b10",
+								cache_creation_input_token_cost: "0o10",
+							},
+						},
+					],
+				});
+			}
+			return new Response("{}", { status: 404 });
+		};
+		const referenceCost = { input: 1.5, output: 6, cacheRead: 0.15, cacheWrite: 1.875 };
+		const referenceResolver = (id: string): ModelSpec<"openai-completions"> | undefined =>
+			id.startsWith("known-")
+				? {
+						id,
+						name: id,
+						api: "openai-completions",
+						provider: "openai",
+						baseUrl: "https://api.openai.com/v1",
+						reasoning: false,
+						input: ["text"],
+						cost: referenceCost,
+						contextWindow: 128_000,
+						maxTokens: 16_384,
+					}
+				: undefined;
+
+		const specs = await fetchLiteLLMRichModels<"openai-completions">({
+			api: "openai-completions",
+			provider: "litellm",
+			baseUrl: "http://primary:4000/v1",
+			fetch: fetchMock,
+			referenceResolver,
+		});
+
+		const byId = new Map(specs?.map(spec => [spec.id, spec.cost]));
+		expect(byId.get("known-hex")).toEqual(referenceCost);
+		expect(byId.get("known-binary")).toEqual(referenceCost);
+		expect(byId.get("known-octal")).toEqual(referenceCost);
+		expect(byId.get("unknown-non-decimal")).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+		expect(byId.get("known-non-string-primitives")).toEqual(referenceCost);
+		expect(byId.get("scientific-with-non-decimal")).toEqual({ input: 5, output: 0, cacheRead: 0, cacheWrite: 0 });
+	});
 });
