@@ -2362,8 +2362,9 @@ function recoverTransientErrorToolTurn(
 	) {
 		return message;
 	}
-	const structuredStatus = message.errorStatus ?? AIError.statusFromId(message.errorId);
-	if (structuredStatus !== undefined && structuredStatus >= 400 && structuredStatus < 500) return message;
+	for (const structuredStatus of [message.errorStatus, AIError.statusFromId(message.errorId)]) {
+		if (structuredStatus !== undefined && structuredStatus >= 400 && structuredStatus < 500) return message;
+	}
 	const availableToolNames = new Set<string>();
 	for (const tool of availableTools) {
 		availableToolNames.add(tool.name);

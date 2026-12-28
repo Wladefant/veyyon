@@ -19,7 +19,7 @@ import type {
 import type { AssistantMessage, AssistantMessageEvent, Message, ToolResultMessage } from "@veyyon/ai";
 import { Flag, is, recover } from "@veyyon/ai/error";
 import { createMockModel, type MockResponse } from "@veyyon/ai/providers/mock";
-import { AssistantMessageEventStream } from "@veyyon/ai/utils/event-stream";
+import { AssistantMessageEventStream, EventStream } from "@veyyon/ai/utils/event-stream";
 import { emptyUsage } from "@veyyon/catalog/models";
 import { parseJsonWithRepair } from "@veyyon/utils/json-parse";
 import { INTENT_FIELD } from "@veyyon/wire";
@@ -1182,12 +1182,24 @@ describe("agentLoop with AgentMessage", () => {
 	});
 
 	it("does not recover ordinary transient errors or terminal stops quoting parse diagnostics", async () => {
-		for (const stopDetails of [
-			undefined,
-			{ type: "refusal", explanation: "Unexpected end of JSON input" },
-			{ type: "sensitive", explanation: "Unexpected end of JSON input" },
-			{ type: " Refusal ", explanation: "Unexpected end of JSON input" },
-			{ type: "error", category: "SENSITIVE", explanation: "Unexpected end of JSON input" },
+		for (const testCase of [
+			{ stopDetails: undefined, errorMessage: "rate_limit_error" },
+			{
+				stopDetails: { type: "refusal", explanation: "Unexpected end of JSON input" },
+				errorMessage: "Unexpected end of JSON input",
+			},
+			{
+				stopDetails: { type: "sensitive", explanation: "Unexpected end of JSON input" },
+				errorMessage: "Unexpected end of JSON input",
+			},
+			{
+				stopDetails: { type: " Refusal ", explanation: "Unexpected end of JSON input" },
+				errorMessage: "Unexpected end of JSON input",
+			},
+			{
+				stopDetails: { type: "error", category: "SENSITIVE", explanation: "Unexpected end of JSON input" },
+				errorMessage: "Unexpected end of JSON input",
+			},
 		]) {
 			const executedParams: Array<{ value: string }> = [];
 			const toolSchema = type({ value: "string" });
@@ -1210,8 +1222,8 @@ describe("agentLoop with AgentMessage", () => {
 					{
 						content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } }],
 						stopReason: "error",
-						stopDetails,
-						errorMessage: "rate_limit_error",
+						stopDetails: testCase.stopDetails,
+						errorMessage: testCase.errorMessage,
 					},
 					{ content: ["should not continue"] },
 				],
@@ -1231,8 +1243,83 @@ describe("agentLoop with AgentMessage", () => {
 			expect(messages.map(message => message.role)).toEqual(["user", "assistant", "toolResult"]);
 			const errorTurn = messages[1] as AssistantMessage;
 			expect(errorTurn.stopReason).toBe("error");
-			expect(errorTurn.errorMessage).toBe("rate_limit_error");
-			expect(errorTurn.stopDetails).toEqual(stopDetails);
+			expect(errorTurn.errorMessage).toBe(testCase.errorMessage);
+			expect(errorTurn.stopDetails).toEqual(testCase.stopDetails);
+		}
+	});
+
+	it("does not recover when either errorStatus or errorId carries a 4xx status", async () => {
+		for (const statusPair of [
+			{ errorStatus: 503, errorId: 401 },
+			{ errorStatus: 401, errorId: 503 },
+		]) {
+			const executedParams: Array<{ value: string }> = [];
+			const toolSchema = type({ value: "string" });
+			const tool: AgentTool<typeof toolSchema, { value: string }> = {
+				name: "echo",
+				label: "Echo",
+				description: "Echo tool",
+				parameters: toolSchema,
+				async execute(_toolCallId, params) {
+					executedParams.push(params);
+					return {
+						content: [{ type: "text", text: `echoed: ${params.value}` }],
+						details: { value: params.value },
+					};
+				},
+			};
+			const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+			const completedCall = {
+				type: "toolCall" as const,
+				id: "tool-1",
+				name: "echo",
+				arguments: { value: "hello" },
+			};
+			const mock = createMockModel({ responses: [{ content: ["should not continue"] }] });
+			let streamCalls = 0;
+			const streamFn: typeof mock.stream = (model, callContext, options) => {
+				streamCalls++;
+				if (streamCalls > 1) return mock.stream(model, callContext, options);
+				const stream = new EventStream<AssistantMessageEvent, AssistantMessage>(
+					event => event.type === "done" || event.type === "error",
+					event => {
+						if (event.type === "done") return event.message;
+						if (event.type === "error") return event.error;
+						throw new Error(`Unexpected terminal event: ${event.type}`);
+					},
+				);
+				queueMicrotask(() => {
+					const partial: AssistantMessage = {
+						...createAssistantMessage([completedCall], "error"),
+						errorMessage: "Unexpected EOF",
+						errorStatus: statusPair.errorStatus,
+						errorId: statusPair.errorId,
+					};
+					stream.push({ type: "start", partial });
+					stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: completedCall, partial });
+					stream.push({ type: "error", reason: "error", error: partial });
+				});
+				return stream;
+			};
+			const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
+
+			const messages = await agentLoop(
+				[createUserMessage("run echo")],
+				context,
+				config,
+				undefined,
+				streamFn,
+			).result();
+
+			expect(executedParams).toEqual([]);
+			expect(streamCalls).toBe(1);
+			expect(mock.calls).toHaveLength(0);
+			expect(messages.map(message => message.role)).toEqual(["user", "assistant", "toolResult"]);
+			const errorTurn = messages[1] as AssistantMessage;
+			expect(errorTurn.stopReason).toBe("error");
+			expect(errorTurn.errorMessage).toBe("Unexpected EOF");
+			expect(errorTurn.errorStatus).toBe(statusPair.errorStatus);
+			expect(errorTurn.errorId).toBe(statusPair.errorId);
 		}
 	});
 
