@@ -358,6 +358,12 @@ function isOpenAIResponsesStalePreviousResponseError(error: unknown): boolean {
 	);
 }
 
+function isOpenAIResponsesInvalidPromptError(error: unknown): boolean {
+	if (!(error instanceof Error)) return false;
+	if ((error as { code?: unknown }).code === "invalid_prompt") return true;
+	return /\binvalid_prompt\b/i.test(error.message);
+}
+
 function registerOpenAIResponsesChainStaleFailure(chain: OpenAIResponsesChainState, error: unknown): void {
 	resetOpenAIResponsesChainState(chain);
 	chain.staleFailures += 1;
@@ -550,6 +556,7 @@ class OpenAIResponsesStreamRun {
 	/** Set once a rejection dropped strict tools; every later rebuild of this call keeps them off. */
 	#strictToolsDisabled = false;
 	#encryptedReasoningRetryAvailable = true;
+	#chainReplayAvailable = true;
 	readonly #attemptState: OpenAIResponsesAttemptState;
 	readonly #preparedRequests = new WeakMap<
 		OpenAIResponsesSamplingParams,
@@ -797,18 +804,26 @@ class OpenAIResponsesStreamRun {
 			);
 			return this.#chainAttempt(built.params, built.strictToolsApplied);
 		}
-		return this.#replayAttempt(plan, error);
+		const replayAttempt = this.#tryReplayAttempt(plan, error);
+		if (replayAttempt) return replayAttempt;
+		throw error;
 	}
 
 	/**
-	 * The server rejected the chain baseline: reset it, count the failure (or disable chaining
-	 * outright on Zero Data Retention), and replay the full transcript. The replay carries no
-	 * `previous_response_id`, so this rung cannot repeat. Rethrows `error` for any other rejection.
+	 * The server rejected a chained request (stale `previous_response_id`, Zero Data Retention,
+	 * or a blocked stateful `invalid_prompt`): reset the chain baseline and replay the full
+	 * transcript once without `previous_response_id`. Returns undefined for any other rejection
+	 * or once the single replay has already been used.
 	 */
-	#replayAttempt(plan: OpenAIResponsesRequestPlan, error: unknown): OpenAIResponsesAttempt {
+	#tryReplayAttempt(plan: OpenAIResponsesRequestPlan, error: unknown): OpenAIResponsesAttempt | undefined {
 		const chain = this.#chainState;
-		if (!chain || !this.#sentPreviousResponseId || this.#abortTracker.requestSignal.aborted) {
-			throw error;
+		if (
+			!this.#chainReplayAvailable ||
+			!chain ||
+			!this.#sentPreviousResponseId ||
+			this.#abortTracker.requestSignal.aborted
+		) {
+			return undefined;
 		}
 		const zdrRejection =
 			error instanceof Error &&
@@ -818,9 +833,17 @@ class OpenAIResponsesStreamRun {
 			markOpenAIResponsesChainZeroDataRetention(chain, error);
 		} else if (isOpenAIResponsesStalePreviousResponseError(error)) {
 			registerOpenAIResponsesChainStaleFailure(chain, error);
+		} else if (isOpenAIResponsesInvalidPromptError(error)) {
+			resetOpenAIResponsesChainState(chain);
+			logger.debug("OpenAI responses stateful prompt blocked (invalid_prompt); retrying with full transcript", {
+				provider: this.model.provider,
+				model: this.model.id,
+				error: errorMessage(error),
+			});
 		} else {
-			throw error;
+			return undefined;
 		}
+		this.#chainReplayAvailable = false;
 		this.#sentPreviousResponseId = undefined;
 		const { params, strictToolsApplied } = buildParams(
 			this.model,
@@ -833,9 +856,10 @@ class OpenAIResponsesStreamRun {
 			this.#attemptState.dropEncryptedReasoning,
 		);
 		// Only ZDR forces `store: false` (the org never persists responses). A
-		// non-ZDR stale baseline is transient, so keep storing: the full-context
-		// retry must be chainable next turn, and the consecutive stale-failure
-		// breaker only trips when each retry stores and the next turn re-chains.
+		// non-ZDR stale baseline or blocked stateful prompt is turn-specific, so
+		// keep storing: the full-context retry must be chainable next turn, and
+		// the consecutive stale-failure breaker only trips when each retry stores
+		// and the next turn re-chains.
 		params.store = !zdrRejection;
 		return { params, chained: { params }, strictToolsApplied };
 	}
@@ -975,22 +999,23 @@ class OpenAIResponsesStreamRun {
 				const failure = abortTracker.getLocalAbortReason() ?? error;
 				const replaySafe =
 					!sawReplayUnsafe && !abortTracker.requestSignal.aborted && !abortTracker.wasCallerAbort();
-				// An in-stream refusal of replayed encrypted reasoning, before any output.
-				const encryptedReasoningRetryAttempt = replaySafe
-					? this.#retryWithoutEncryptedReasoning(plan, attempt, failure)
+				// An in-stream refusal of replayed encrypted reasoning or a rejected
+				// chained request (e.g. `invalid_prompt`), before any replay-unsafe output.
+				const immediateRetryAttempt = replaySafe
+					? (this.#retryWithoutEncryptedReasoning(plan, attempt, failure) ?? this.#tryReplayAttempt(plan, failure))
 					: undefined;
 				const canRetryTransient =
 					replaySafe &&
 					retryAttempt < OPENAI_RESPONSES_MAX_TRANSIENT_STREAM_RETRIES &&
 					isRetryableOpenAIResponsesStreamFailure(failure);
-				if (!encryptedReasoningRetryAttempt && !canRetryTransient) {
+				if (!immediateRetryAttempt && !canRetryTransient) {
 					forwardEvents();
 					throw failure;
 				}
 				this.#resetOutputForRetry();
-				if (encryptedReasoningRetryAttempt) {
+				if (immediateRetryAttempt) {
 					if (abortTracker.wasCallerAbort()) throw new AIError.RequestAbortError();
-					const reopened = await this.#open(plan, encryptedReasoningRetryAttempt);
+					const reopened = await this.#open(plan, immediateRetryAttempt);
 					handle = reopened.handle;
 					attempt = reopened.attempt;
 					continue;
