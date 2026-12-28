@@ -1119,4 +1119,39 @@ describe("AsyncJobManager.evictCompletedJobs", () => {
 		expect(manager.getJob(jobId)).toBeUndefined();
 		await manager.dispose();
 	});
+
+	test("forwards unexpected runner rejection to waitForAll without unhandled rejection", async () => {
+		const unhandled: unknown[] = [];
+		const onUnhandledRejection = (reason: unknown): void => {
+			unhandled.push(reason);
+		};
+		process.on("unhandledRejection", onUnhandledRejection);
+
+		try {
+			const redactorError = new Error("redactor exploded");
+			const throwingOwner = {
+				redact: (text: string): string => {
+					if (text === "boom") {
+						throw redactorError;
+					}
+					return text;
+				},
+			};
+			const manager = new AsyncJobManager({
+				onJobComplete: async () => {},
+			});
+
+			runWithProducerSecretOwner(throwingOwner, () =>
+				manager.register("task", "throwing redactor", async () => {
+					throw new Error("boom");
+				}),
+			);
+
+			await expect(manager.waitForAll()).rejects.toBe(redactorError);
+			await sleep(20);
+			expect(unhandled).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", onUnhandledRejection);
+		}
+	});
 });

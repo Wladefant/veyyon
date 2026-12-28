@@ -324,34 +324,33 @@ export class AsyncJobManager {
 					this.#enqueueDelivery(id, errorText);
 				}
 			} finally {
-				try {
-					if (!this.#disposed && options?.onSettled) {
-						try {
-							await options.onSettled(job);
-						} catch (error) {
-							logger.warn("Async job settlement callback failed", {
-								jobId: id,
-								error: errorMessage(error),
-							});
-						}
+				if (!this.#disposed && options?.onSettled) {
+					try {
+						await options.onSettled(job);
+					} catch (error) {
+						logger.warn("Async job settlement callback failed", {
+							jobId: id,
+							error: errorMessage(error),
+						});
 					}
-					if (!this.#disposed) {
-						this.#settledJobs.add(job);
-						if (
-							this.#jobs.get(id) === job &&
-							(job.status === "cancelled" ||
-								!this.isDeliverySuppressed(id) ||
-								this.#retentionMs > 0 ||
-								this.#released.has(id))
-						) {
-							this.#scheduleEviction(id);
-						}
+				}
+				if (!this.#disposed) {
+					this.#settledJobs.add(job);
+					if (
+						this.#jobs.get(id) === job &&
+						(job.status === "cancelled" ||
+							!this.isDeliverySuppressed(id) ||
+							this.#retentionMs > 0 ||
+							this.#released.has(id))
+					) {
+						this.#scheduleEviction(id);
 					}
-				} finally {
-					settled.resolve();
 				}
 			}
-		})();
+		})().then(
+			() => settled.resolve(),
+			error => settled.reject(error),
+		);
 
 		return id;
 	}
