@@ -605,4 +605,276 @@ describe("openai-responses stateful chaining", () => {
 		expect(sentRequests).toHaveLength(1);
 		expect(sentRequests[0]?.previous_response_id).toBeUndefined();
 	});
+
+	it("does not replay when a chained HTTP 400 has an unrelated structured code whose message mentions invalid_prompt", async () => {
+		const sentRequests: Array<Record<string, unknown>> = [];
+		const fetchImpl: FetchImpl = async (_input, init) => {
+			const request = JSON.parse(String(init?.body)) as Record<string, unknown>;
+			sentRequests.push(request);
+			if (typeof request.previous_response_id === "string") {
+				return new Response(
+					JSON.stringify({
+						error: {
+							code: "invalid_value",
+							message: "Unknown tool 'invalid_prompt'",
+						},
+					}),
+					{ status: 400, headers: { "content-type": "application/json" } },
+				);
+			}
+			return createStatefulSse(`Answer ${sentRequests.length}`, `resp_${sentRequests.length}`);
+		};
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const options = {
+			apiKey: "test-key",
+			sessionId: "stateful-http-unrelated-code-session",
+			providerSessionState,
+			statefulResponses: true,
+			reasoning: "low" as const,
+			fetch: fetchImpl,
+		};
+
+		const firstUser = { role: "user" as const, content: "First question", timestamp: 1000 };
+		const firstResponse = await streamOpenAIResponses(
+			model,
+			{ systemPrompt, messages: [firstUser] },
+			options,
+		).result();
+		const secondResponse = await streamOpenAIResponses(
+			model,
+			{
+				systemPrompt,
+				messages: [firstUser, firstResponse, { role: "user", content: "Second question", timestamp: 1001 }],
+			},
+			options,
+		).result();
+
+		expect(secondResponse.stopReason).toBe("error");
+		expect(secondResponse.errorMessage).toContain("Unknown tool 'invalid_prompt'");
+		expect(sentRequests).toHaveLength(2);
+		expect(sentRequests[1]?.previous_response_id).toBe("resp_1");
+	});
+
+	it("does not replay when a chained SSE error or response.failed has an unrelated structured code mentioning invalid_prompt", async () => {
+		const sseFailurePayloads = [
+			[
+				{ type: "response.created", response: { id: "resp_failed" } },
+				{
+					type: "response.failed",
+					response: {
+						id: "resp_failed",
+						status: "failed",
+						error: {
+							code: "invalid_value",
+							message: "Unknown tool 'invalid_prompt'",
+						},
+					},
+				},
+			],
+			[
+				{
+					type: "error",
+					code: "invalid_value",
+					message: "Unknown tool 'invalid_prompt'",
+				},
+			],
+		];
+
+		for (const [index, failureEvents] of sseFailurePayloads.entries()) {
+			const sentRequests: Array<Record<string, unknown>> = [];
+			const fetchImpl: FetchImpl = async (_input, init) => {
+				const request = JSON.parse(String(init?.body)) as Record<string, unknown>;
+				sentRequests.push(request);
+				if (typeof request.previous_response_id === "string") {
+					return new Response(`${failureEvents.map(event => `data: ${JSON.stringify(event)}`).join("\n\n")}\n\n`, {
+						status: 200,
+						headers: { "content-type": "text/event-stream" },
+					});
+				}
+				return createStatefulSse(`Answer ${sentRequests.length}`, `resp_${sentRequests.length}`);
+			};
+			const providerSessionState = new Map<string, ProviderSessionState>();
+			const options = {
+				apiKey: "test-key",
+				sessionId: `stateful-sse-unrelated-code-session-${index}`,
+				providerSessionState,
+				statefulResponses: true,
+				reasoning: "low" as const,
+				fetch: fetchImpl,
+			};
+
+			const firstUser = { role: "user" as const, content: "First question", timestamp: 1000 };
+			const firstResponse = await streamOpenAIResponses(
+				model,
+				{ systemPrompt, messages: [firstUser] },
+				options,
+			).result();
+			const secondResponse = await streamOpenAIResponses(
+				model,
+				{
+					systemPrompt,
+					messages: [firstUser, firstResponse, { role: "user", content: "Second question", timestamp: 1001 }],
+				},
+				options,
+			).result();
+
+			expect(secondResponse.stopReason).toBe("error");
+			expect(secondResponse.errorMessage).toContain("Unknown tool 'invalid_prompt'");
+			expect(sentRequests).toHaveLength(2);
+			expect(sentRequests[1]?.previous_response_id).toBe("resp_1");
+		}
+	});
+
+	it("does not replay when an unstructured chained HTTP 400 mentions invalid_prompt only in prose", async () => {
+		const sentRequests: Array<Record<string, unknown>> = [];
+		const fetchImpl: FetchImpl = async (_input, init) => {
+			const request = JSON.parse(String(init?.body)) as Record<string, unknown>;
+			sentRequests.push(request);
+			if (typeof request.previous_response_id === "string") {
+				return new Response(
+					JSON.stringify({
+						error: {
+							message: "Unknown tool 'invalid_prompt'",
+						},
+					}),
+					{ status: 400, headers: { "content-type": "application/json" } },
+				);
+			}
+			return createStatefulSse(`Answer ${sentRequests.length}`, `resp_${sentRequests.length}`);
+		};
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const options = {
+			apiKey: "test-key",
+			sessionId: "stateful-http-prose-mention-session",
+			providerSessionState,
+			statefulResponses: true,
+			reasoning: "low" as const,
+			fetch: fetchImpl,
+		};
+
+		const firstUser = { role: "user" as const, content: "First question", timestamp: 1000 };
+		const firstResponse = await streamOpenAIResponses(
+			model,
+			{ systemPrompt, messages: [firstUser] },
+			options,
+		).result();
+		const secondResponse = await streamOpenAIResponses(
+			model,
+			{
+				systemPrompt,
+				messages: [firstUser, firstResponse, { role: "user", content: "Second question", timestamp: 1001 }],
+			},
+			options,
+		).result();
+
+		expect(secondResponse.stopReason).toBe("error");
+		expect(secondResponse.errorMessage).toContain("Unknown tool 'invalid_prompt'");
+		expect(sentRequests).toHaveLength(2);
+		expect(sentRequests[1]?.previous_response_id).toBe("resp_1");
+	});
+
+	it("replays the full transcript once when a chained HTTP 400 carries a top-level invalid_prompt code", async () => {
+		const sentRequests: Array<Record<string, unknown>> = [];
+		const fetchImpl: FetchImpl = async (_input, init) => {
+			const request = JSON.parse(String(init?.body)) as Record<string, unknown>;
+			sentRequests.push(request);
+			if (typeof request.previous_response_id === "string") {
+				return new Response(
+					JSON.stringify({
+						code: "invalid_prompt",
+						message: "Blocked",
+					}),
+					{ status: 400, headers: { "content-type": "application/json" } },
+				);
+			}
+			return createStatefulSse(`Answer ${sentRequests.length}`, `resp_${sentRequests.length}`);
+		};
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const options = {
+			apiKey: "test-key",
+			sessionId: "stateful-http-top-level-invalid-prompt-session",
+			providerSessionState,
+			statefulResponses: true,
+			reasoning: "low" as const,
+			fetch: fetchImpl,
+		};
+
+		const firstUser = { role: "user" as const, content: "First question", timestamp: 1000 };
+		const firstResponse = await streamOpenAIResponses(
+			model,
+			{ systemPrompt, messages: [firstUser] },
+			options,
+		).result();
+		const secondResponse = await streamOpenAIResponses(
+			model,
+			{
+				systemPrompt,
+				messages: [firstUser, firstResponse, { role: "user", content: "Second question", timestamp: 1001 }],
+			},
+			options,
+		).result();
+
+		expect(secondResponse.stopReason).toBe("stop");
+		expect(JSON.stringify(secondResponse.content)).toContain("Answer 3");
+		expect(sentRequests).toHaveLength(3);
+		expect(sentRequests[1]?.previous_response_id).toBe("resp_1");
+		expect(sentRequests[2]?.previous_response_id).toBeUndefined();
+		expect(sentRequests[2]?.store).toBe(true);
+		expect(JSON.stringify(sentRequests[2]?.input)).toContain("First question");
+		expect(JSON.stringify(sentRequests[2]?.input)).toContain("Second question");
+	});
+
+	it("replays the full transcript once when a chained request fails with a direct SSE error event for invalid_prompt", async () => {
+		const sentRequests: Array<Record<string, unknown>> = [];
+		const fetchImpl: FetchImpl = async (_input, init) => {
+			const request = JSON.parse(String(init?.body)) as Record<string, unknown>;
+			sentRequests.push(request);
+			if (typeof request.previous_response_id === "string") {
+				const events = [
+					{
+						type: "error",
+						code: "invalid_prompt",
+						message: "Blocked",
+					},
+				];
+				return new Response(`${events.map(event => `data: ${JSON.stringify(event)}`).join("\n\n")}\n\n`, {
+					status: 200,
+					headers: { "content-type": "text/event-stream" },
+				});
+			}
+			return createStatefulSse(`Answer ${sentRequests.length}`, `resp_${sentRequests.length}`);
+		};
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const options = {
+			apiKey: "test-key",
+			sessionId: "stateful-direct-sse-error-invalid-prompt-session",
+			providerSessionState,
+			statefulResponses: true,
+			reasoning: "low" as const,
+			fetch: fetchImpl,
+		};
+
+		const firstUser = { role: "user" as const, content: "First question", timestamp: 1000 };
+		const firstResponse = await streamOpenAIResponses(
+			model,
+			{ systemPrompt, messages: [firstUser] },
+			options,
+		).result();
+		const secondResponse = await streamOpenAIResponses(
+			model,
+			{
+				systemPrompt,
+				messages: [firstUser, firstResponse, { role: "user", content: "Second question", timestamp: 1001 }],
+			},
+			options,
+		).result();
+
+		expect(secondResponse.stopReason).toBe("stop");
+		expect(JSON.stringify(secondResponse.content)).toContain("Answer 3");
+		expect(sentRequests).toHaveLength(3);
+		expect(sentRequests[1]?.previous_response_id).toBe("resp_1");
+		expect(sentRequests[2]?.previous_response_id).toBeUndefined();
+		expect(JSON.stringify(sentRequests[2]?.input)).toContain("First question");
+		expect(JSON.stringify(sentRequests[2]?.input)).toContain("Second question");
+	});
 });

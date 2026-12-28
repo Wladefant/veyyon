@@ -358,10 +358,33 @@ function isOpenAIResponsesStalePreviousResponseError(error: unknown): boolean {
 	);
 }
 
+const INVALID_PROMPT_MESSAGE_CODE_PATTERN =
+	/(?:^\s*(?:\d{3}\s+)?(?:error\s+code\s+)?invalid_prompt\s*:|(?:^|[\s,{([])["']?code["']?\s*[:=]\s*["']?invalid_prompt["']?(?=$|[\s,})\];]))/i;
+
+function normalizeErrorCode(code: unknown): string | undefined {
+	if (typeof code !== "string") return undefined;
+	const trimmed = code.trim();
+	return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function extractStructuredOpenAIResponsesErrorCode(error: Error): string | undefined {
+	const direct = normalizeErrorCode((error as { code?: unknown }).code);
+	if (direct) return direct;
+	const nested = normalizeErrorCode((error as { error?: { code?: unknown } | null }).error?.code);
+	if (nested) return nested;
+	if (error instanceof OpenAIHttpError) {
+		return normalizeErrorCode(OpenAIHttpError.parseEnvelope(error.captured.bodyJson, undefined).code);
+	}
+	return undefined;
+}
+
 function isOpenAIResponsesInvalidPromptError(error: unknown): boolean {
 	if (!(error instanceof Error)) return false;
-	if ((error as { code?: unknown }).code === "invalid_prompt") return true;
-	return /\binvalid_prompt\b/i.test(error.message);
+	const structuredCode = extractStructuredOpenAIResponsesErrorCode(error);
+	if (structuredCode !== undefined) {
+		return structuredCode.toLowerCase() === "invalid_prompt";
+	}
+	return INVALID_PROMPT_MESSAGE_CODE_PATTERN.test(error.message);
 }
 
 function registerOpenAIResponsesChainStaleFailure(chain: OpenAIResponsesChainState, error: unknown): void {

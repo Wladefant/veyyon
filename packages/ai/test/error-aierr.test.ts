@@ -152,3 +152,49 @@ describe("aierr flag helpers", () => {
 		expect(AIError.retriable(AIError.create(AIError.Flag.UsageLimit))).toBe(true);
 	});
 });
+
+describe("OpenAIHttpError.parseEnvelope", () => {
+	it("preserves top-level code alongside message on flat compat envelopes", () => {
+		expect(
+			AIError.OpenAIHttpError.parseEnvelope(
+				{ code: "invalid_prompt", message: "Blocked" },
+				'{"code":"invalid_prompt"}',
+			),
+		).toEqual({
+			detail: "Blocked",
+			code: "invalid_prompt",
+		});
+	});
+
+	it("preserves top-level code on string-error and code-only envelopes", () => {
+		expect(AIError.OpenAIHttpError.parseEnvelope({ error: "Blocked", code: "invalid_prompt" }, undefined)).toEqual({
+			detail: "Blocked",
+			code: "invalid_prompt",
+		});
+		expect(AIError.OpenAIHttpError.parseEnvelope({ code: "invalid_prompt" }, '{"code":"invalid_prompt"}')).toEqual({
+			detail: '{"code":"invalid_prompt"}',
+			code: "invalid_prompt",
+		});
+	});
+
+	it("prefers error.code over top-level code and type fallbacks, ignoring blank codes", () => {
+		expect(
+			AIError.OpenAIHttpError.parseEnvelope(
+				{ error: { code: "invalid_value", type: "invalid_request_error", message: "Bad field" }, code: "ignored" },
+				undefined,
+			),
+		).toEqual({
+			detail: "Bad field",
+			code: "invalid_value",
+		});
+		expect(
+			AIError.OpenAIHttpError.parseEnvelope(
+				{ error: { code: "   ", type: "invalid_request_error", message: "Blocked" }, code: "invalid_prompt" },
+				undefined,
+			),
+		).toEqual({
+			detail: "Blocked",
+			code: "invalid_prompt",
+		});
+	});
+});

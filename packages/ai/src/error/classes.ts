@@ -56,6 +56,12 @@ export class ProviderHttpError extends Error {
 	}
 }
 
+function nonEmptyString(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const trimmed = value.trim();
+	return trimmed.length > 0 ? trimmed : undefined;
+}
+
 /** Non-2xx response from an OpenAI-wire endpoint, with the decoded body attached. */
 export class OpenAIHttpError extends ProviderHttpError {
 	readonly captured: CapturedHttpErrorResponse;
@@ -69,28 +75,34 @@ export class OpenAIHttpError extends ProviderHttpError {
 	/**
 	 * Pull a human-readable message and machine code out of an OpenAI-style error
 	 * envelope (`{ error: { message, code, type } }`), tolerating the flat shapes
-	 * compat hosts return (`{ error: "..." }`, `{ message: "..." }`) and falling
-	 * back to the raw body text.
+	 * compat hosts return (`{ error: "..." }`, `{ message: "...", code: "..." }`)
+	 * and falling back to the raw body text.
 	 */
 	static parseEnvelope(
 		bodyJson: unknown,
 		bodyText: string | undefined,
 	): { detail: string | undefined; code: string | undefined } {
 		if (typeof bodyJson === "object" && bodyJson !== null) {
-			const envelope = bodyJson as { error?: unknown; message?: unknown };
+			const envelope = bodyJson as { error?: unknown; message?: unknown; code?: unknown; type?: unknown };
+			const topCode = nonEmptyString(envelope.code);
+			const topType = nonEmptyString(envelope.type);
 			const error = envelope.error;
 			if (typeof error === "object" && error !== null) {
 				const { message, code, type } = error as { message?: unknown; code?: unknown; type?: unknown };
 				return {
 					detail: typeof message === "string" && message.length > 0 ? message : bodyText,
-					code: typeof code === "string" ? code : typeof type === "string" ? type : undefined,
+					code: nonEmptyString(code) ?? topCode ?? nonEmptyString(type) ?? topType,
 				};
 			}
+			const fallbackCode = topCode ?? topType;
 			if (typeof error === "string" && error.length > 0) {
-				return { detail: error, code: undefined };
+				return { detail: error, code: fallbackCode };
 			}
 			if (typeof envelope.message === "string" && envelope.message.length > 0) {
-				return { detail: envelope.message, code: undefined };
+				return { detail: envelope.message, code: fallbackCode };
+			}
+			if (fallbackCode !== undefined) {
+				return { detail: bodyText, code: fallbackCode };
 			}
 		}
 		return { detail: bodyText, code: undefined };
