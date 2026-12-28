@@ -405,23 +405,50 @@ export function isContextOverflow(message: ContextOverflowMessage, contextWindow
 // decides what it means; these two predicates are the identity questions the providers ask about a
 // stream they were reading when it broke.
 
+function withoutJsStackLines(message: string): string {
+	if (!message.includes("\n")) return message;
+	return message
+		.split("\n")
+		.filter(line => !/^\s+at\s/.test(line))
+		.join("\n");
+}
+
+function structuredHttpStatus(error: unknown, depth = 0): number | undefined {
+	if (!error || typeof error !== "object" || depth > 2) return undefined;
+	const info = error as {
+		status?: unknown;
+		statusCode?: unknown;
+		response?: { status?: unknown } | null;
+		cause?: unknown;
+	};
+	const rawStatus = info.status ?? info.statusCode ?? info.response?.status;
+	let parsed: number | undefined;
+	if (typeof rawStatus === "number" && Number.isFinite(rawStatus)) {
+		parsed = rawStatus;
+	} else if (typeof rawStatus === "string") {
+		const trimmedStatus = rawStatus.trim();
+		if (trimmedStatus.length === 3 && /^\d{3}$/.test(trimmedStatus)) {
+			parsed = Number(trimmedStatus);
+		}
+	}
+	if (parsed !== undefined && parsed >= 100 && parsed <= 599) return parsed;
+	return structuredHttpStatus(info.cause, depth + 1);
+}
+
 /** Transient stream corruption where the response was truncated mid-JSON. */
 export function isTransientStreamParseError(error: unknown): boolean {
 	if (typeof error === "string") {
 		const trimmed = error.trim();
-		if (!trimmed || !STREAM_PARSE_DIAGNOSTIC_PATTERN.test(trimmed)) return false;
-		return status({ message: trimmed }) === undefined;
+		return trimmed.length > 0 && STREAM_PARSE_DIAGNOSTIC_PATTERN.test(trimmed);
 	}
 	if (!(error instanceof Error)) return false;
-	const trimmed = withoutStackTrace(error.message).trim();
-	if (
-		!trimmed ||
-		(!STREAM_PARSE_DIAGNOSTIC_PATTERN.test(trimmed) && !STREAM_TRUNCATED_RESPONSE_PATTERN.test(trimmed))
-	) {
-		return false;
-	}
-	const httpStatus = status(error);
-	return httpStatus === undefined || httpStatus < 400 || httpStatus >= 500;
+	const httpStatus = structuredHttpStatus(error);
+	if (httpStatus !== undefined && httpStatus >= 400 && httpStatus < 600) return false;
+	const trimmed = withoutJsStackLines(error.message).trim();
+	return (
+		trimmed.length > 0 &&
+		(STREAM_PARSE_DIAGNOSTIC_PATTERN.test(trimmed) || STREAM_TRUNCATED_RESPONSE_PATTERN.test(trimmed))
+	);
 }
 
 /** Any malformed stream-envelope error (prefix-tagged or out-of-order events). */

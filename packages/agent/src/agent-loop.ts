@@ -2335,6 +2335,13 @@ function storedToolCallIds(messages: readonly AgentMessage[], skipTrailing: bool
 	return ids;
 }
 
+function isRecoverableStreamDiagnostic(text: string): boolean {
+	if (AIError.isTransientStreamParseError(text)) return true;
+	if (!AIError.isStreamReadErrorText(text) && !AIError.isStreamEnvelopeErrorText(text)) return false;
+	const httpStatus = AIError.status({ message: text });
+	return httpStatus === undefined || httpStatus < 400 || httpStatus >= 500;
+}
+
 function recoverTransientErrorToolTurn(
 	message: AssistantMessage,
 	availableTools: ReadonlyArray<Pick<AgentTool, "name" | "customWireName">>,
@@ -2343,23 +2350,30 @@ function recoverTransientErrorToolTurn(
 	const toolCalls = message.content.filter(block => block.type === "toolCall");
 	if (toolCalls.length === 0) return message;
 	if (policyStopCategory(message.stopDetails) !== null) return message;
-	const httpStatus =
-		message.errorStatus ?? (message.errorMessage ? AIError.status({ message: message.errorMessage }) : undefined);
-	if (httpStatus !== undefined && httpStatus >= 400 && httpStatus < 500) return message;
+	if (
+		AIError.vetoesRetry(message.errorId) ||
+		AIError.is(message.errorId, AIError.Flag.AuthFailed) ||
+		AIError.is(message.errorId, AIError.Flag.UsageLimit) ||
+		AIError.is(message.errorId, AIError.Flag.ModelNotInPlan) ||
+		AIError.is(message.errorId, AIError.Flag.ContextOverflow) ||
+		AIError.is(message.errorId, AIError.Flag.Grammar) ||
+		AIError.is(message.errorId, AIError.Flag.FastModeUnsupported) ||
+		AIError.is(message.errorId, AIError.Flag.ToolChoiceRejected)
+	) {
+		return message;
+	}
+	const structuredStatus = message.errorStatus ?? AIError.statusFromId(message.errorId);
+	if (structuredStatus !== undefined && structuredStatus >= 400 && structuredStatus < 500) return message;
 	const availableToolNames = new Set<string>();
 	for (const tool of availableTools) {
 		availableToolNames.add(tool.name);
 		if (tool.customWireName !== undefined) availableToolNames.add(tool.customWireName);
 	}
 	if (!toolCalls.every(toolCall => availableToolNames.has(toolCall.name))) return message;
-	const errorText = `${message.errorMessage ?? ""}\n${message.stopDetails?.explanation ?? ""}`;
-	if (
-		!AIError.isStreamReadErrorText(errorText) &&
-		!AIError.isStreamEnvelopeErrorText(errorText) &&
-		!AIError.isTransientStreamParseError(message.errorMessage) &&
-		!AIError.isTransientStreamParseError(message.stopDetails?.explanation)
-	)
-		return message;
+	const diagnostics = [message.errorMessage, message.stopDetails?.explanation]
+		.map(value => value?.trim())
+		.filter((value): value is string => Boolean(value));
+	if (diagnostics.length === 0 || !diagnostics.every(isRecoverableStreamDiagnostic)) return message;
 	return {
 		...message,
 		stopReason: "toolUse",

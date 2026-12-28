@@ -211,5 +211,28 @@ describe("aierr flag helpers", () => {
 		expect(AIError.isTransientStreamParseError(`JSON Parse error:${" ".repeat(50_000)}x`)).toBe(false);
 		expect(AIError.isTransientStreamParseError(`Unexpected EOF${" ".repeat(50_000)}x`)).toBe(false);
 		expect(AIError.isTransientStreamParseError(`${" ".repeat(50_000)}x`)).toBe(false);
+		expect(
+			AIError.isTransientStreamParseError(
+				new Error("Unexpected EOF\n    at JSON.parse (<anonymous>)\n    at read (/repo/src/stream.ts:1:1)"),
+			),
+		).toBe(true);
+		expect(
+			AIError.isTransientStreamParseError(new AIError.ProviderHttpError("Unexpected end of JSON input", 401)),
+		).toBe(false);
+		expect(AIError.isTransientStreamParseError(Object.assign(new Error("Unexpected EOF"), { statusCode: 429 }))).toBe(
+			false,
+		);
+		expect(AIError.isTransientStreamParseError(Object.assign(new Error("Unexpected EOF"), { status: 500 }))).toBe(
+			false,
+		);
+	});
+
+	it("rejects inline stack= text with huge whitespace in linear time", () => {
+		const pathological = new Error(`Unexpected EOF stack=error${" ".repeat(16_000)}x`);
+		const start = performance.now();
+		const result = AIError.isTransientStreamParseError(pathological);
+		const elapsedMs = performance.now() - start;
+		expect(result).toBe(false);
+		expect(elapsedMs).toBeLessThan(50);
 	});
 });

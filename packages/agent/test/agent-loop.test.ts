@@ -839,7 +839,6 @@ describe("agentLoop with AgentMessage", () => {
 			queueMicrotask(() => {
 				const partial: AssistantMessage = {
 					...createAssistantMessage([completedCall, incompleteCall], "error"),
-					errorMessage: "provider stream parse failed",
 					stopDetails: {
 						type: "parse_error",
 						explanation: "JSON Parse error: Unterminated string",
@@ -1234,6 +1233,64 @@ describe("agentLoop with AgentMessage", () => {
 			expect(errorTurn.stopReason).toBe("error");
 			expect(errorTurn.errorMessage).toBe("rate_limit_error");
 			expect(errorTurn.stopDetails).toEqual(stopDetails);
+		}
+	});
+
+	it("does not recover when errorMessage and stopDetails.explanation carry conflicting errors", async () => {
+		for (const conflict of [
+			{
+				errorMessage: "Unexpected end of JSON input",
+				stopDetails: { type: "error", explanation: "401 Unauthorized" },
+			},
+			{
+				errorMessage: "rate_limit_error",
+				stopDetails: { type: "error", explanation: "Unexpected end of JSON input" },
+			},
+		]) {
+			const executedParams: Array<{ value: string }> = [];
+			const toolSchema = type({ value: "string" });
+			const tool: AgentTool<typeof toolSchema, { value: string }> = {
+				name: "echo",
+				label: "Echo",
+				description: "Echo tool",
+				parameters: toolSchema,
+				async execute(_toolCallId, params) {
+					executedParams.push(params);
+					return {
+						content: [{ type: "text", text: `echoed: ${params.value}` }],
+						details: { value: params.value },
+					};
+				},
+			};
+			const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+			const mock = createMockModel({
+				responses: [
+					{
+						content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } }],
+						stopReason: "error",
+						stopDetails: conflict.stopDetails,
+						errorMessage: conflict.errorMessage,
+					},
+					{ content: ["should not continue"] },
+				],
+			});
+			const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
+
+			const messages = await agentLoop(
+				[createUserMessage("run echo")],
+				context,
+				config,
+				undefined,
+				mock.stream,
+			).result();
+
+			expect(executedParams).toEqual([]);
+			expect(mock.calls).toHaveLength(1);
+			expect(messages.map(message => message.role)).toEqual(["user", "assistant", "toolResult"]);
+			const errorTurn = messages[1] as AssistantMessage;
+			expect(errorTurn.stopReason).toBe("error");
+			expect(errorTurn.errorMessage).toBe(conflict.errorMessage);
+			expect(errorTurn.stopDetails).toEqual(conflict.stopDetails);
 		}
 	});
 
