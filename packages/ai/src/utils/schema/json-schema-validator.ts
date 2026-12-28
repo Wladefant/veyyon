@@ -848,10 +848,15 @@ function validateNumberKeywords(
 	return valid;
 }
 
-export function validateJsonSchemaValue(schema: unknown, value: unknown): JsonSchemaValidationResult {
+/** Validates `value` against `schema`; local `$ref`s resolve against `root`, the document `schema` was taken from. */
+export function validateJsonSchemaValue(
+	schema: unknown,
+	value: unknown,
+	root: unknown = schema,
+): JsonSchemaValidationResult {
 	const issues: JsonSchemaValidationIssue[] = [];
 	const ctx: ValidationContext = {
-		root: schema,
+		root,
 		seenPairs: new Set(),
 		objectIds: new WeakMap(),
 		nextObjectId: 0,
@@ -861,6 +866,6 @@ export function validateJsonSchemaValue(schema: unknown, value: unknown): JsonSc
 	return { success, issues };
 }
 
-export function isJsonSchemaValueValid(schema: unknown, value: unknown): boolean {
-	return validateJsonSchemaValue(schema, value).success;
+export function isJsonSchemaValueValid(schema: unknown, value: unknown, root: unknown = schema): boolean {
+	return validateJsonSchemaValue(schema, value, root).success;
 }

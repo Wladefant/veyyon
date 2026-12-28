@@ -700,14 +700,26 @@ function rewriteThroughCombinators<C>(
 	return next;
 }
 
+/** Where a placeholder rewrite stands in the argument tree and the schema. */
+interface PlaceholderScope {
+	/** The value is the argument object itself. */
+	isRoot: boolean;
+	/** The document local `$ref`s resolve against. */
+	root: unknown;
+	/**
+	 * The enclosing union branch is still a guess, so undeclared null keys stay:
+	 * another branch may require them.
+	 */
+	speculative: boolean;
+}
+
 /**
  * Strips "no value" placeholders LLMs emit on optional properties (null,
  * `"null"`, and an empty string the property schema rejects), substitutes the
  * declared default for a nullish required property, and parses a numeric
- * string where a number-typed node expects one. `isRoot` marks the argument
- * object itself.
+ * string where a number-typed node expects one.
  */
-function normalizeOptionalNullsForSchema(schema: unknown, value: unknown, isRoot: boolean): unknown {
+function normalizeOptionalNullsForSchema(schema: unknown, value: unknown, scope: PlaceholderScope): unknown {
 	if (value === null || value === undefined) return value;
 	if (schema === null || typeof schema !== "object") return value;
 	const schemaObject = schema as Record<string, unknown>;
@@ -717,14 +729,17 @@ function normalizeOptionalNullsForSchema(schema: unknown, value: unknown, isRoot
 		value,
 		normalizeOptionalNullsInUnion,
 		normalizeOptionalNullsForSchema,
-		isRoot,
+		scope,
 	);
 	if (combined !== value) return combined;
 
 	if (Array.isArray(value)) {
 		const itemSchema = schemaObject.items;
 		if (!isRecord(itemSchema)) return value;
-		return rewriteArrayItems(EMPTY_LIST, itemSchema, value, normalizeOptionalNullsForSchema, false);
+		return rewriteArrayItems(EMPTY_LIST, itemSchema, value, normalizeOptionalNullsForSchema, {
+			...scope,
+			isRoot: false,
+		});
 	}
 
 	// Coerce string → number/integer when the schema branch declares those types.
@@ -742,13 +757,12 @@ function normalizeOptionalNullsForSchema(schema: unknown, value: unknown, isRoot
 		schemaObject,
 		properties as Record<string, unknown>,
 		value as Record<string, unknown>,
-		isRoot,
+		scope,
 	);
 }
 
 /**
- * Rewrites `value` under the first union branch whose rewrite that branch
- * accepts, else under the first branch whose rewrite changed it.
+ * Rewrites `value` under the first union branch that accepts its rewrite.
  *
  * A value some branch already accepts is returned untouched: these passes
  * rescue values that would otherwise FAIL validation, and a passing value is
@@ -759,19 +773,69 @@ function normalizeOptionalNullsForSchema(schema: unknown, value: unknown, isRoot
  * type and losing data outright ("007" -> 7). The intended coercion target,
  * `number | null` receiving "123", matches NEITHER branch raw, so the guard
  * leaves it to the rewrite.
+ *
+ * Every branch starts from the same `value`, and a rewrite that keeps
+ * undeclared null keys is tried under all of them before one that drops those
+ * keys, so a closed branch cannot discard a null a later branch requires. A
+ * value cleanup would change under some branch also gets each candidate's repair
+ * finished before that cleanup; any other value keeps to the later passes. When
+ * no branch accepts any rewrite, the first one that changed `value` stands, for
+ * the later passes and the error echo.
  */
-function normalizeOptionalNullsInUnion(branches: unknown[], value: unknown, isRoot: boolean): unknown {
+function normalizeOptionalNullsInUnion(branches: unknown[], value: unknown, scope: PlaceholderScope): unknown {
+	const { root } = scope;
 	for (const branch of branches) {
-		if (isJsonSchemaValueValid(branch, value)) return value;
+		if (isJsonSchemaValueValid(branch, value, root)) return value;
 	}
-	let candidate = value;
+	const speculative: PlaceholderScope = { ...scope, speculative: true };
+	const candidates: unknown[] = [];
 	for (const branch of branches) {
-		const normalized = normalizeOptionalNullsForSchema(branch, value, isRoot);
-		if (normalized === value) continue;
-		if (isJsonSchemaValueValid(branch, normalized)) return normalized;
-		if (candidate === value) candidate = normalized;
+		const candidate = normalizeOptionalNullsForSchema(branch, value, speculative);
+		if (candidate !== value && isJsonSchemaValueValid(branch, candidate, root)) return candidate;
+		candidates.push(candidate);
 	}
-	return candidate;
+	const cleanup: PlaceholderScope = { ...scope, isRoot: false, speculative: false };
+	const atStake = branches.some(branch => normalizeOptionalNullsForSchema(branch, value, cleanup) !== value);
+	for (let i = 0; atStake && i < branches.length; i += 1) {
+		const repaired = repairUnionCandidate(branches[i], candidates[i], speculative);
+		if (repaired !== undefined) return repaired;
+	}
+	let fallback = value;
+	for (let i = 0; i < branches.length; i += 1) {
+		const candidate = scope.speculative ? candidates[i] : normalizeOptionalNullsForSchema(branches[i], value, scope);
+		if (candidate === value) continue;
+		if (isJsonSchemaValueValid(branches[i], candidate, root)) return candidate;
+		if (fallback === value) fallback = candidate;
+	}
+	return fallback;
+}
+
+/**
+ * Finishes the repair of one union candidate against its own branch, or returns
+ * `undefined` when the branch still rejects it. The passes that follow see only
+ * one value for the whole union, so a candidate that also needs an enum trim or
+ * a string parsed must be completed here. Only strings are coerced: dropping
+ * keys, stringifying and wrapping would let a guessed branch lose or reshape
+ * data another branch accepts.
+ */
+function repairUnionCandidate(branch: unknown, candidate: unknown, scope: PlaceholderScope): unknown | undefined {
+	if (candidate === null || typeof candidate !== "object") return undefined;
+	const { root } = scope;
+	let current: unknown = candidate;
+	for (let pass = 0; pass <= MAX_COERCION_PASSES; pass += 1) {
+		current = normalizeEnumStringWhitespace(branch, current, { root, refs: NO_REFS });
+		const result = validateJsonSchemaValue(branch, current, root);
+		if (result.success) return current;
+		const issues: FlatIssue[] = [];
+		for (const issue of flattenJsonSchemaIssues(result.issues)) {
+			if (issue.keyword !== "type" || typeof getValueAtPointer(current, issue.instancePath) !== "string") continue;
+			issues.push({ ...issue, unionBranch: true });
+		}
+		const coercion = coerceArgsFromIssues(current, issues);
+		if (!coercion.changed) return undefined;
+		current = normalizeOptionalNullsForSchema(branch, coercion.value, scope);
+	}
+	return undefined;
 }
 
 /** The property rewrite that leaves the property as it is. */
@@ -783,13 +847,13 @@ function normalizeOptionalNullProperties(
 	schema: Record<string, unknown>,
 	properties: Record<string, unknown>,
 	value: Record<string, unknown>,
-	isRoot: boolean,
+	scope: PlaceholderScope,
 ): Record<string, unknown> {
 	const required: readonly unknown[] = Array.isArray(schema.required) ? schema.required : EMPTY_LIST;
 	let next = value;
 	for (const key of Object.keys(properties)) {
-		if (!(key in next)) continue;
-		const replacement = optionalNullPropertyReplacement(properties[key], next[key], required, key);
+		if (!Object.hasOwn(next, key)) continue;
+		const replacement = optionalNullPropertyReplacement(properties[key], next[key], required, key, scope);
 		if (replacement === PROPERTY_UNCHANGED) continue;
 		if (next === value) next = { ...value };
 		if (replacement === PROPERTY_OMITTED) delete next[key];
@@ -800,7 +864,8 @@ function normalizeOptionalNullProperties(
 	// `preserveUnknownRootFields` pass re-attaches root extras so callers can
 	// observe (and reject) hallucinated fields. Stripping here would erase the
 	// field before that snapshot, hiding the rejection signal.
-	if (isRoot || schema.additionalProperties !== false) return next;
+	// They also stay while the enclosing union branch is a guess.
+	if (scope.isRoot || scope.speculative || schema.additionalProperties !== false) return next;
 	return dropUndeclaredNullKeys(properties, next, value);
 }
 
@@ -817,19 +882,20 @@ function optionalNullPropertyReplacement(
 	current: unknown,
 	required: readonly unknown[],
 	key: string,
+	scope: PlaceholderScope,
 ): unknown {
 	const nullish = current === null || current === "null";
 	if (
 		(nullish || current === "") &&
 		!required.includes(key) &&
-		(nullish || !isJsonSchemaValueValid(propertySchema, current))
+		(nullish || !isJsonSchemaValueValid(propertySchema, current, scope.root))
 	) {
 		return PROPERTY_OMITTED;
 	}
 	if (nullish && typeof propertySchema === "object" && propertySchema !== null && "default" in propertySchema) {
 		return structuredCloneJSON(propertySchema.default);
 	}
-	const normalized = normalizeOptionalNullsForSchema(propertySchema, current, false);
+	const normalized = normalizeOptionalNullsForSchema(propertySchema, current, { ...scope, isRoot: false });
 	return normalized === current ? PROPERTY_UNCHANGED : normalized;
 }
 
@@ -2015,7 +2081,7 @@ const SCHEMA_NORMALIZATION_PASSES: readonly SchemaNormalizationPass[] = [
 	// strings only when their property schema rejects the explicit value, and
 	// substitute defaults. Handles LLM outputting placeholders for "no value"
 	// even when validation would otherwise pass.
-	(json, value) => normalizeOptionalNullsForSchema(json, value, true),
+	(json, value) => normalizeOptionalNullsForSchema(json, value, { isRoot: true, root: json, speculative: false }),
 	(json, value) => normalizeEnumStringWhitespace(json, value, { root: json, refs: NO_REFS }),
 	// Strip trailing whitespace from string values on well-known
 	// identifier-like property names (paths, URLs, titles). Some models tack
