@@ -230,7 +230,7 @@ function rank(state: RelayState, context: RelayContext, now: number): RelayCandi
 	const opponent =
 		context.purpose === "review" || context.purpose === "stuck" ? family(identity.parse(context.source)) : undefined;
 	const candidates = lanes.map((lane, index): RelayCandidate => {
-		const candidate = { lane: lane.id, model: lane.model };
+		const candidate = { lane: lane.id, model: { ...lane.model } };
 		if (available && !available.has(modelKey(lane.model))) return { ...candidate, reasonCode: "unavailable" };
 		if (opponent !== undefined && family(lane.model) === opponent) return { ...candidate, reasonCode: "same_family" };
 		const park = cooldown(lane, state.ledger[index]);
@@ -298,7 +298,7 @@ export class ModelRelayBrain {
 
 	/** The immutable policy order, so a host can scope its availability checks to these models. */
 	get lanes(): readonly RelayLane[] {
-		return this.#state.policy.lanes;
+		return structuredClone(this.#state.policy.lanes);
 	}
 
 	#time(): number {
@@ -369,7 +369,7 @@ export class ModelRelayBrain {
 			...common,
 			status: "selected",
 			toLane: target.lane,
-			model: target.model,
+			model: { ...target.model },
 			reasonCode: selectionReason(context, previous, target),
 		};
 	}
@@ -392,11 +392,16 @@ export class ModelRelayBrain {
 			validateHealth(row, lanes[index], next.updatedAtMs);
 			// Several attempts can land in the same millisecond. Time alone cannot spot a stale handoff.
 			const prior = this.#state.ledger[index];
-			if (
-				kind.options.some(signal => row.counts[signal] < prior.counts[signal]) ||
-				(row.last?.atMs ?? 0) < (prior.last?.atMs ?? 0)
-			) {
+			if (kind.options.some(signal => row.counts[signal] < prior.counts[signal])) {
 				throw new Error("Relay observations moved backwards");
+			}
+			if (isDeepStrictEqual(row.counts, prior.counts)) {
+				if (!isDeepStrictEqual(row, prior)) throw new Error("Relay observation changed without a new attempt");
+				continue;
+			}
+			const earliest = cooldown(lanes[index], prior)?.cooldownUntilMs ?? prior.last?.atMs ?? 0;
+			if (!row.last || row.last.atMs < earliest || row.counts[row.last.kind] === prior.counts[row.last.kind]) {
+				throw new Error("Inconsistent relay attempt progression");
 			}
 		}
 		const active = next.ledger.findIndex(row => row.lane === next.activeLane);

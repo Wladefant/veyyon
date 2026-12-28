@@ -89,6 +89,66 @@ describe("relay handoff", () => {
 		}
 	});
 
+	it("keeps lane and decision models separate from policy and each other after import", () => {
+		const { brain } = startRelay();
+		const before = brain.exportRelayState();
+		brain.importRelayState(before);
+		const lanes = brain.lanes;
+		const decision = brain.selectLane();
+		expect(lanes).not.toBe(brain.lanes);
+		expect(lanes[0]).not.toBe(brain.lanes[0]);
+		expect(lanes[0].model).not.toBe(brain.lanes[0].model);
+		expect(decision.model).not.toBe(decision.candidateRanking[0].model);
+		Reflect.set(lanes[0], "cooldownMs", 1);
+		Reflect.set(lanes[0].model, "id", "changed");
+		Reflect.set(decision.candidateRanking[1].model, "provider", "changed");
+		if (!decision.model) throw new Error("Expected a selection");
+		Reflect.set(decision.model, "id", "changed");
+		expect(decision.candidateRanking[0].model).toEqual(fast);
+		expect(brain.exportRelayState()).toEqual(before);
+		expect(brain.selectLane().model).toEqual(fast);
+	});
+
+	it("rejects rewritten observations and premature attempts even with a newer snapshot clock", () => {
+		const { brain, clock } = startRelay();
+		brain.recordOutcome({ lane: "fast", kind: "rate_limited", retryAfterMs: 2000 });
+		const before = brain.exportRelayState();
+		clock.now = 2100;
+		const [first, ...rest] = before.ledger;
+		for (const patch of [
+			{ last: { ...first.last, retryAfterMs: null } },
+			{ last: { ...first.last, retryAfterMs: 1 } },
+			{ last: { ...first.last, atMs: 101 } },
+			{ counts: { ...first.counts, success: 1 }, last: { ...first.last, atMs: 2100 } },
+			{ counts: { ...first.counts, rate_limited: 2 }, last: { ...first.last, atMs: 2099 } },
+		]) {
+			expect(() =>
+				brain.importRelayState({ ...before, updatedAtMs: 2100, ledger: [{ ...first, ...patch }, ...rest] }),
+			).toThrow();
+			expect(brain.exportRelayState()).toEqual(before);
+		}
+	});
+
+	it("accepts repeated snapshots, selection changes, same-tick progress and recovery at expiry", () => {
+		const { brain, clock } = startRelay();
+		const peer = new ModelRelayBrain(policy, () => clock.now);
+		const sync = () => {
+			const snapshot = brain.exportRelayState();
+			peer.importRelayState(snapshot);
+			peer.importRelayState(snapshot);
+			expect(peer.exportRelayState()).toEqual(snapshot);
+		};
+		brain.recordOutcome({ lane: "fast", kind: "provider_error" });
+		sync();
+		brain.recordOutcome({ lane: "fast", kind: "verification_failed" });
+		sync();
+		brain.selectLane();
+		sync();
+		clock.now = 1100;
+		brain.recordOutcome({ lane: "fast", kind: "success" });
+		sync();
+	});
+
 	it("rejects an older observation even when both snapshots have the same timestamp", () => {
 		const { brain } = startRelay();
 		const before = brain.exportRelayState();
