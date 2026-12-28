@@ -1,13 +1,13 @@
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstat, readdir, readFile, realpath } from "node:fs/promises";
+import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import * as path from "node:path";
 import { Readable, Writable } from "node:stream";
 import type * as AcpSdk from "@agentclientprotocol/sdk";
 import type * as AcpZodSchema from "@agentclientprotocol/sdk/dist/schema/zod.gen.js";
 import { lazy } from "@veyyon/utils/abortable";
-import { type TryFileLockResult, tryWithFileLock } from "@veyyon/utils/file-lock";
+import { type FileLockHandle, tryAcquireFileLock } from "@veyyon/utils/file-lock";
 import { processHandle } from "@veyyon/utils/native-process";
 import { stripWindowsExtendedLengthPathPrefix } from "@veyyon/utils/path";
 import { sanitizeText } from "@veyyon/utils/sanitize-text";
@@ -86,9 +86,14 @@ export interface AntigravityProfile {
 export type AntigravityProfileResolution = { ok: true; profile: AntigravityProfile } | { ok: false; error: string };
 
 const ACCOUNT_SHA256_RE = /^[a-f0-9]{64}$/;
+const SAFE_ROLE_LABEL_RE = /^[A-Za-z0-9._-]+$/;
 const PROFILE_TURN_LOCK_NAME = ".veyyon-antigravity-turn";
 const MISSING_PROFILE_BINDING_ERROR =
 	"Antigravity tasks require a user role with an explicit directory and accountSha256 in the profile's agent.antigravityProfiles.";
+
+function safeRoleLabel(roleName: string): string {
+	return SAFE_ROLE_LABEL_RE.test(roleName) && roleName !== "." && roleName !== ".." ? roleName : "<redacted-role>";
+}
 
 function normalizeCanonicalPath(filePath: string): string {
 	const cleaned = path.resolve(stripWindowsExtendedLengthPathPrefix(filePath));
@@ -96,41 +101,23 @@ function normalizeCanonicalPath(filePath: string): string {
 }
 
 async function canonicalizeProfileDirectory(directory: string, baseCwd?: string): Promise<string> {
-	const target = path.isAbsolute(directory) ? directory : baseCwd ? path.resolve(baseCwd, directory) : directory;
-	try {
-		return normalizeCanonicalPath(await realpath(target));
-	} catch (error) {
-		const code = isRecord(error) && typeof error.code === "string" ? error.code : "";
-		if (code !== "ENOENT" && code !== "ENOTDIR") {
-			throw error;
-		}
-		const resolved = path.resolve(target);
-		const tail: string[] = [];
-		let current = resolved;
-		for (;;) {
-			try {
-				const realCurrent = await realpath(current);
-				return normalizeCanonicalPath(tail.length > 0 ? path.join(realCurrent, ...tail.reverse()) : realCurrent);
-			} catch (ancestorError) {
-				const ancestorCode =
-					isRecord(ancestorError) && typeof ancestorError.code === "string" ? ancestorError.code : "";
-				if (ancestorCode !== "ENOENT" && ancestorCode !== "ENOTDIR") {
-					throw ancestorError;
-				}
-			}
-			const parent = path.dirname(current);
-			if (parent === current) {
-				return normalizeCanonicalPath(resolved);
-			}
-			tail.push(path.basename(current));
-			current = parent;
-		}
+	const target = path.isAbsolute(directory)
+		? directory
+		: baseCwd
+			? path.resolve(baseCwd, directory)
+			: path.resolve(directory);
+	const real = await realpath(target);
+	const info = await stat(real);
+	if (!info.isDirectory()) {
+		throw new Error("Antigravity profile path is not a directory.");
 	}
+	return normalizeCanonicalPath(real);
 }
 
 /**
- * Resolve one configured Antigravity role profile and fail closed if any two configured
- * roles share a canonical directory or normalized account fingerprint.
+ * Resolve one configured Antigravity role profile and fail closed if any configured
+ * role is malformed, cannot be resolved to an existing directory, or shares a
+ * canonical directory or normalized account fingerprint with another role.
  */
 export async function resolveAntigravityProfile(
 	rawProfiles: unknown,
@@ -161,39 +148,71 @@ export async function resolveAntigravityProfile(
 	const accounts = new Map<string, string>();
 
 	for (const key of keys) {
+		const roleLabel = safeRoleLabel(key);
 		const entry = rawProfiles[key];
-		if (!isRecord(entry)) continue;
-		if (typeof entry.directory === "string" && entry.directory.trim().length > 0) {
-			let canonicalDir: string;
-			try {
-				canonicalDir = await canonicalizeProfileDirectory(entry.directory, baseCwd);
-			} catch {
-				return {
-					ok: false,
-					error: `Cannot resolve Antigravity profile directory in agent.antigravityProfiles for role "${sanitizeText(key)}".`,
-				};
-			}
-			const existingDirOwner = directories.get(canonicalDir);
-			if (existingDirOwner !== undefined) {
-				return {
-					ok: false,
-					error: `Duplicate Antigravity profile directory in agent.antigravityProfiles for roles "${sanitizeText(existingDirOwner)}" and "${sanitizeText(key)}". Each role must bind its own profile directory and accountSha256.`,
-				};
-			}
-			directories.set(canonicalDir, key);
+		if (!isRecord(entry)) {
+			return {
+				ok: false,
+				error: `Invalid Antigravity profile binding in agent.antigravityProfiles for role "${roleLabel}". Each role must bind an existing profile directory and accountSha256.`,
+			};
 		}
-		if (typeof entry.accountSha256 === "string") {
-			const normalizedSha = entry.accountSha256.trim().toLowerCase();
-			if (ACCOUNT_SHA256_RE.test(normalizedSha)) {
-				const existingAccountOwner = accounts.get(normalizedSha);
-				if (existingAccountOwner !== undefined) {
-					return {
-						ok: false,
-						error: `Duplicate Antigravity accountSha256 in agent.antigravityProfiles for roles "${sanitizeText(existingAccountOwner)}" and "${sanitizeText(key)}". Each role must bind its own profile directory and accountSha256.`,
-					};
-				}
-				accounts.set(normalizedSha, key);
-			}
+		if (typeof entry.directory !== "string" || entry.directory.trim().length === 0) {
+			return {
+				ok: false,
+				error: `Invalid Antigravity profile directory in agent.antigravityProfiles for role "${roleLabel}". Each role must bind an existing profile directory and accountSha256.`,
+			};
+		}
+		let canonicalDir: string;
+		try {
+			canonicalDir = await canonicalizeProfileDirectory(entry.directory, baseCwd);
+		} catch {
+			return {
+				ok: false,
+				error: `Cannot resolve Antigravity profile directory in agent.antigravityProfiles for role "${roleLabel}".`,
+			};
+		}
+		const existingDirOwner = directories.get(canonicalDir);
+		if (existingDirOwner !== undefined) {
+			return {
+				ok: false,
+				error: `Duplicate Antigravity profile directory in agent.antigravityProfiles for roles "${safeRoleLabel(existingDirOwner)}" and "${roleLabel}". Each role must bind its own profile directory and accountSha256.`,
+			};
+		}
+		directories.set(canonicalDir, key);
+
+		if (typeof entry.accountSha256 !== "string") {
+			return {
+				ok: false,
+				error: `Invalid Antigravity accountSha256 in agent.antigravityProfiles for role "${roleLabel}". Each role must bind its own profile directory and accountSha256.`,
+			};
+		}
+		const normalizedSha = entry.accountSha256.trim().toLowerCase();
+		if (!ACCOUNT_SHA256_RE.test(normalizedSha)) {
+			return {
+				ok: false,
+				error: `Invalid Antigravity accountSha256 in agent.antigravityProfiles for role "${roleLabel}". Each role must bind its own profile directory and accountSha256.`,
+			};
+		}
+		const existingAccountOwner = accounts.get(normalizedSha);
+		if (existingAccountOwner !== undefined) {
+			return {
+				ok: false,
+				error: `Duplicate Antigravity accountSha256 in agent.antigravityProfiles for roles "${safeRoleLabel(existingAccountOwner)}" and "${roleLabel}". Each role must bind its own profile directory and accountSha256.`,
+			};
+		}
+		accounts.set(normalizedSha, key);
+
+		if (!path.isAbsolute(entry.directory)) {
+			return {
+				ok: false,
+				error: `Invalid Antigravity profile directory in agent.antigravityProfiles for role "${roleLabel}". Each role must bind an absolute profile directory and accountSha256.`,
+			};
+		}
+		if (!ACCOUNT_SHA256_RE.test(entry.accountSha256)) {
+			return {
+				ok: false,
+				error: `Invalid Antigravity accountSha256 in agent.antigravityProfiles for role "${roleLabel}". Each role must bind its own profile directory and accountSha256.`,
+			};
 		}
 	}
 
@@ -416,6 +435,11 @@ function nativeAcpStream(
 	};
 }
 
+export interface AntigravityTurnHooks {
+	terminateChild?: (child: ChildProcess, root: { killTree(): void } | null) => void;
+	exitConfirmTimeoutMs?: number;
+}
+
 interface AntigravityTurn {
 	binary: string;
 	cwd: string;
@@ -426,6 +450,34 @@ interface AntigravityTurn {
 	text: (chunk: string) => void;
 	status: (message: string) => void;
 	onReady?: (confirmedModel: string | undefined) => void;
+	hooks?: AntigravityTurnHooks;
+}
+
+/**
+ * Profile locks whose subprocess termination was not confirmed before cleanup timed out.
+ * Each lock remains held until its subprocess actually emits `exit`.
+ */
+const quarantinedProfileLocks = new Map<string, FileLockHandle>();
+
+function quarantineProfileLock(profileKey: string, lock: FileLockHandle, child: ChildProcess): void {
+	quarantinedProfileLocks.set(profileKey, lock);
+	let releasing = false;
+	const releaseQuarantined = () => {
+		if (releasing) return;
+		releasing = true;
+		void lock
+			.release()
+			.catch(() => {})
+			.finally(() => {
+				if (quarantinedProfileLocks.get(profileKey) === lock) {
+					quarantinedProfileLocks.delete(profileKey);
+				}
+			});
+	};
+	child.once("exit", releaseQuarantined);
+	if (child.exitCode !== null || child.signalCode !== null) {
+		releaseQuarantined();
+	}
 }
 
 /** Send a whole turn to agy, without starting a Veyyon agent or model client. */
@@ -439,6 +491,7 @@ export async function runAntigravityCliTurn({
 	text,
 	status,
 	onReady,
+	hooks,
 }: AntigravityTurn): Promise<number> {
 	if (!path.isAbsolute(profile.directory) || !ACCOUNT_SHA256_RE.test(profile.accountSha256) || !model) {
 		status("An Antigravity profile needs an absolute directory, an account fingerprint, and an exact model.");
@@ -470,56 +523,70 @@ export async function runAntigravityCliTurn({
 	}
 	if (signal.aborted) return EXIT_INTERRUPTED;
 
+	const canonicalProfileKey = normalizeCanonicalPath(profileDir);
+	if (quarantinedProfileLocks.has(canonicalProfileKey)) {
+		status("The selected Antigravity profile is already in use by another active turn. No retry was sent.");
+		return EXIT_FAILURE;
+	}
+
 	const lockTarget = path.join(stripWindowsExtendedLengthPathPrefix(profileDir), PROFILE_TURN_LOCK_NAME);
-	let locked: TryFileLockResult<number>;
+	let lock: FileLockHandle | null;
 	try {
-		locked = await tryWithFileLock(
-			lockTarget,
-			async () => {
-				if (signal.aborted) return EXIT_INTERRUPTED;
-				const logs = path.join(profileDir, "log");
-				let receiptsBefore: Set<string>;
-				try {
-					receiptsBefore = new Set(await nativeReceiptNames(logs));
-				} catch {
-					status("Cannot check Antigravity identity receipts in the selected profile.");
-					return EXIT_FAILURE;
-				}
-				if (signal.aborted) return EXIT_INTERRUPTED;
-				return await runLockedAntigravityCliTurn({
-					binary,
-					cwd,
-					prompt,
-					model,
-					profile,
-					profileDir,
-					logs,
-					receiptsBefore,
-					signal,
-					text,
-					status,
-					onReady,
-				});
-			},
-			{
-				queueContext: { site: "antigravity-profile-turn" },
-			},
-		);
+		lock = await tryAcquireFileLock(lockTarget, {
+			queueContext: { site: "antigravity-profile-turn" },
+		});
 	} catch {
 		status("Cannot acquire the exclusive lock for the selected Antigravity profile. No retry was sent.");
 		return EXIT_FAILURE;
 	}
-	if (!locked.acquired) {
+	if (lock === null) {
 		status("The selected Antigravity profile is already in use by another active turn. No retry was sent.");
 		return EXIT_FAILURE;
 	}
-	return locked.value;
+
+	let lockQuarantined = false;
+	try {
+		if (signal.aborted) return EXIT_INTERRUPTED;
+		const logs = path.join(profileDir, "log");
+		let receiptsBefore: Set<string>;
+		try {
+			receiptsBefore = new Set(await nativeReceiptNames(logs));
+		} catch {
+			status("Cannot check Antigravity identity receipts in the selected profile.");
+			return EXIT_FAILURE;
+		}
+		if (signal.aborted) return EXIT_INTERRUPTED;
+		return await runLockedAntigravityCliTurn({
+			binary,
+			cwd,
+			prompt,
+			model,
+			profile,
+			profileDir,
+			logs,
+			receiptsBefore,
+			signal,
+			text,
+			status,
+			onReady,
+			hooks,
+			onUnconfirmedExit: child => {
+				lockQuarantined = true;
+				quarantineProfileLock(canonicalProfileKey, lock, child);
+			},
+		});
+	} finally {
+		if (!lockQuarantined) {
+			await lock.release();
+		}
+	}
 }
 
 interface LockedAntigravityTurn extends AntigravityTurn {
 	profileDir: string;
 	logs: string;
 	receiptsBefore: Set<string>;
+	onUnconfirmedExit: (child: ChildProcess) => void;
 }
 
 async function runLockedAntigravityCliTurn({
@@ -535,6 +602,8 @@ async function runLockedAntigravityCliTurn({
 	text,
 	status,
 	onReady,
+	hooks,
+	onUnconfirmedExit,
 }: LockedAntigravityTurn): Promise<number> {
 	const { client, PROTOCOL_VERSION, RequestError, zSessionNotification } = acpRuntime.value;
 	const args = [
@@ -559,6 +628,12 @@ async function runLockedAntigravityCliTurn({
 	const root = child.pid === undefined ? null : processHandle(child.pid);
 	// A failed spawn still closes its pipes and rejects the pending ACP request.
 	child.on("error", () => {});
+	const exited = Promise.withResolvers<void>();
+	let childExited = child.pid === undefined;
+	child.once("exit", () => {
+		childExited = true;
+		exited.resolve();
+	});
 	const closed = Promise.withResolvers<void>();
 	child.once("close", () => closed.resolve());
 	let sessionId: string | undefined;
@@ -755,39 +830,64 @@ async function runLockedAntigravityCliTurn({
 		}
 		// If agy ignored cancellation, stop its owned tree before giving the root a chance
 		// to exit on EOF and leave its helpers behind.
-		const forced = signal.aborted && prompting;
-		if (!forced) {
-			connection.close();
-			child.stdin.end();
-		}
-		if (
-			forced ||
-			!(await settleWithin(
-				closed.promise.then(() => true),
-				1_000,
-				false,
-			))
-		) {
-			try {
-				if (root) root.killTree();
-				else if (child.pid !== undefined) status("Could not confirm Antigravity helper cleanup.");
-			} catch {
-				status("Could not confirm Antigravity helper cleanup.");
-			}
-			if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+		const exitConfirmTimeoutMs = hooks?.exitConfirmTimeoutMs ?? 1_000;
+		const isChildExited = () => childExited || child.exitCode !== null || child.signalCode !== null;
+		if (child.pid === undefined) {
 			connection.close();
 			child.stdin.destroy();
 			child.stdout.destroy();
+		} else {
+			const forced = signal.aborted && prompting;
+			if (!forced) {
+				connection.close();
+				child.stdin.end();
+			}
 			if (
+				forced ||
 				!(await settleWithin(
-					closed.promise.then(() => true),
-					1_000,
+					closed.promise.then(() => isChildExited()),
+					exitConfirmTimeoutMs,
 					false,
 				))
 			) {
-				status("Could not confirm the Antigravity subprocess exited.");
+				if (hooks?.terminateChild) {
+					try {
+						hooks.terminateChild(child, root);
+					} catch {
+						status("Could not confirm Antigravity helper cleanup.");
+					}
+				} else {
+					try {
+						if (root) root.killTree();
+						else status("Could not confirm Antigravity helper cleanup.");
+					} catch {
+						status("Could not confirm Antigravity helper cleanup.");
+					}
+					if (!isChildExited()) {
+						try {
+							child.kill("SIGKILL");
+						} catch {
+							// Exit confirmation below will fail closed and quarantine the lock.
+						}
+					}
+				}
+				connection.close();
+				child.stdin.destroy();
+				child.stdout.destroy();
+				const confirmed =
+					isChildExited() ||
+					(await settleWithin(
+						exited.promise.then(() => true),
+						exitConfirmTimeoutMs,
+						false,
+					)) ||
+					isChildExited();
+				if (!confirmed) {
+					status("Could not confirm the Antigravity subprocess exited.");
+					onUnconfirmedExit(child);
+				}
+				child.unref();
 			}
-			child.unref();
 		}
 	}
 }

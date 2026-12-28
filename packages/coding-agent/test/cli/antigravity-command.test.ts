@@ -1,7 +1,9 @@
 import { expect, it } from "bun:test";
+import type { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import * as path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { resolveAntigravityProfile, runAntigravityCliTurn } from "@veyyon/coding-agent/cli/antigravity-cli";
 import { runAntigravityTask } from "@veyyon/coding-agent/task/antigravity-executor";
 import { type Process, ProcessStatus } from "@veyyon/natives";
@@ -505,12 +507,32 @@ report({ atRest, afterPreflight, afterDirectLoad, validBinary, refusalCode });`,
 	expect(census.afterDirectLoad.some(file => /[\\/]zod[\\/]/.test(file))).toBe(true);
 }, 30_000);
 
+async function readTraceIfPresent(dir: string): Promise<string | null> {
+	try {
+		return await readFile(path.join(dir, "trace.txt"), "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+		throw error;
+	}
+}
+
+async function pathExists(target: string): Promise<boolean> {
+	try {
+		await stat(target);
+		return true;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+		throw error;
+	}
+}
+
 it("rejects duplicate agent.antigravityProfiles sharing a canonical directory or normalized accountSha256", async () => {
 	using scratch = TempDir.createSync("antigravity-profile-dedup-");
 	const dirA = scratch.join("profiles", "agy-a", "antigravity-acp");
 	const dirB = scratch.join("profiles", "agy-b", "antigravity-acp");
 	const linkToA = scratch.join("profiles", "agy-a-link");
-	const relativeSegmentsToA = path.join(dirA, "..", "antigravity-acp");
+	const relativeSegmentsToA = `${dirA}${path.sep}..${path.sep}antigravity-acp`;
+	expect(relativeSegmentsToA).toContain(`${path.sep}..${path.sep}`);
 	const relativePathToA = path.relative(scratch.path(), dirA);
 	await mkdir(dirA, { recursive: true });
 	await mkdir(dirB, { recursive: true });
@@ -578,6 +600,103 @@ it("rejects duplicate agent.antigravityProfiles sharing a canonical directory or
 	}
 });
 
+it("fails closed on malformed, nonexistent, or file-backed sibling agent.antigravityProfiles entries and redacts sensitive role keys", async () => {
+	using scratch = TempDir.createSync("antigravity-profile-validation-");
+	const dirA = scratch.join("profiles", "agy-a", "antigravity-acp");
+	const dirB = scratch.join("profiles", "agy-b", "antigravity-acp");
+	const missingDir = scratch.join("profiles", "missing", "antigravity-acp");
+	const regularFile = scratch.join("profiles", "not-a-dir");
+	await mkdir(dirA, { recursive: true });
+	await mkdir(dirB, { recursive: true });
+	await writeFile(regularFile, "regular-file");
+
+	const shaA = createHash("sha256").update("agy-a@fixture.invalid").digest("hex");
+	const shaB = createHash("sha256").update("agy-b@fixture.invalid").digest("hex");
+
+	const malformedSiblings: Array<[string, unknown]> = [
+		["null", null],
+		["number", 42],
+		["blank-string", ""],
+		["array", []],
+		["empty-object", {}],
+		["blank-directory", { directory: "   ", accountSha256: shaB }],
+		["numeric-directory", { directory: 123, accountSha256: shaB }],
+		["missing-account", { directory: dirB }],
+		["blank-account", { directory: dirB, accountSha256: "   " }],
+		["numeric-account", { directory: dirB, accountSha256: 999 }],
+		["invalid-account", { directory: dirB, accountSha256: "not-a-sha" }],
+		["nonexistent-directory", { directory: missingDir, accountSha256: shaB }],
+		["regular-file-directory", { directory: regularFile, accountSha256: shaB }],
+		["beneath-regular-file", { directory: path.join(regularFile, "antigravity-acp"), accountSha256: shaB }],
+		["relative-non-duplicate", { directory: path.relative(scratch.path(), dirB), accountSha256: shaB }],
+	];
+
+	for (const [label, sibling] of malformedSiblings) {
+		const resolved = await resolveAntigravityProfile(
+			{
+				"role-a": { directory: dirA, accountSha256: shaA },
+				"role-b": sibling,
+			},
+			"role-a",
+			scratch.path(),
+		);
+		expect(resolved.ok, label).toBe(false);
+		if (!resolved.ok) {
+			expect(resolved.error, label).not.toContain(shaA);
+			expect(resolved.error, label).not.toContain(shaB);
+		}
+	}
+
+	const emailDuplicateDir = await resolveAntigravityProfile(
+		{
+			"role-a": { directory: dirA, accountSha256: shaA },
+			"alice@example.com": { directory: dirA, accountSha256: shaB },
+		},
+		"role-a",
+		scratch.path(),
+	);
+	expect(emailDuplicateDir.ok).toBe(false);
+	if (!emailDuplicateDir.ok) {
+		expect(emailDuplicateDir.error).toContain("Duplicate Antigravity profile directory");
+		expect(emailDuplicateDir.error).toContain('"<redacted-role>"');
+		expect(emailDuplicateDir.error).not.toContain("alice@example.com");
+		expect(emailDuplicateDir.error).not.toContain("@example.com");
+	}
+
+	const emailDuplicateAccount = await resolveAntigravityProfile(
+		{
+			"role-a": { directory: dirA, accountSha256: shaA },
+			"bob@example.com": { directory: dirB, accountSha256: shaA },
+		},
+		"role-a",
+		scratch.path(),
+	);
+	expect(emailDuplicateAccount.ok).toBe(false);
+	if (!emailDuplicateAccount.ok) {
+		expect(emailDuplicateAccount.error).toContain("Duplicate Antigravity accountSha256");
+		expect(emailDuplicateAccount.error).toContain('"<redacted-role>"');
+		expect(emailDuplicateAccount.error).not.toContain("bob@example.com");
+		expect(emailDuplicateAccount.error).not.toContain("@example.com");
+	}
+
+	for (const sensitiveRole of ["C:\\Users\\secret\\profile", "/home/secret/profile"]) {
+		const pathRoleResult = await resolveAntigravityProfile(
+			{
+				"role-a": { directory: dirA, accountSha256: shaA },
+				[sensitiveRole]: { directory: missingDir, accountSha256: shaB },
+			},
+			"role-a",
+			scratch.path(),
+		);
+		expect(pathRoleResult.ok).toBe(false);
+		if (!pathRoleResult.ok) {
+			expect(pathRoleResult.error).toContain('"<redacted-role>"');
+			expect(pathRoleResult.error).not.toContain("secret");
+			expect(pathRoleResult.error).not.toContain(sensitiveRole);
+		}
+	}
+});
+
 it("fails closed when a concurrent turn targets the same Antigravity profile and unlocks on exit", async () => {
 	const prepared = await nativeFixture("cancel");
 	const { binary, cwd: cancelCwd, profile, cleanup } = prepared;
@@ -626,7 +745,7 @@ it("fails closed when a concurrent turn targets the same Antigravity profile and
 		expect(blockedCode).toBe(1);
 		expect(blockedText).toEqual([]);
 		expect(blockedStatuses.join("\n")).toContain("already in use by another active turn");
-		expect(await Bun.file(path.join(normalCwd, "trace.txt")).exists()).toBe(false);
+		expect(await readTraceIfPresent(normalCwd)).toBeNull();
 
 		// A distinct profile directory is not blocked by Turn 1's lock.
 		const otherCwd = path.join(path.dirname(cancelCwd), "other-profile");
@@ -663,7 +782,7 @@ it("fails closed when a concurrent turn targets the same Antigravity profile and
 		});
 		expect(afterCode).toBe(0);
 		expect(afterText.join("")).toBe("After lock release denied");
-		expect(await Bun.file(path.join(normalCwd, "trace.txt")).exists()).toBe(true);
+		expect(await readTraceIfPresent(normalCwd)).toContain("session/prompt");
 
 		// A failing turn also releases the profile lock cleanly.
 		const errorCwd = path.join(path.dirname(cancelCwd), "error");
@@ -693,6 +812,141 @@ it("fails closed when a concurrent turn targets the same Antigravity profile and
 		});
 		expect(recoveredCode).toBe(0);
 		expect(recoveredText.join("")).toBe("After error release denied");
+	} finally {
+		cleanup();
+	}
+}, 30_000);
+
+it("quarantines the profile lock when subprocess termination is unconfirmed and releases it once the child exits", async () => {
+	const prepared = await nativeFixture("cancel-stuck");
+	const { binary, cwd: stuckCwd, profile, cleanup } = prepared;
+	const normalCwd = path.join(path.dirname(stuckCwd), "normal");
+	const lockDir = path.join(profile.directory, ".veyyon-antigravity-turn.lock");
+	let stuckChild: ChildProcess | undefined;
+	try {
+		await mkdir(normalCwd, { recursive: true });
+		const ready = Promise.withResolvers<void>();
+		const firstAbort = new AbortController();
+		const firstStatuses: string[] = [];
+		const firstTurn = runAntigravityCliTurn({
+			binary,
+			cwd: stuckCwd,
+			profile,
+			model: "gemini-4-neon",
+			prompt: "Hold lock past unconfirmed kill",
+			signal: firstAbort.signal,
+			text: chunk => {
+				if (chunk.includes("ready to cancel")) ready.resolve();
+			},
+			status: message => firstStatuses.push(message),
+			hooks: {
+				exitConfirmTimeoutMs: 100,
+				terminateChild: child => {
+					stuckChild = child;
+					throw new Error("simulated killTree failure");
+				},
+			},
+		});
+
+		await ready.promise;
+		firstAbort.abort();
+		expect(await firstTurn).toBe(130);
+		expect(firstStatuses.join("\n")).toContain("Could not confirm Antigravity helper cleanup.");
+		expect(firstStatuses.join("\n")).toContain("Could not confirm the Antigravity subprocess exited.");
+		expect(stuckChild).toBeDefined();
+		expect(stuckChild!.exitCode).toBeNull();
+		expect(stuckChild!.signalCode).toBeNull();
+		expect(await pathExists(lockDir)).toBe(true);
+
+		// A second turn must stay blocked while the quarantined subprocess is still alive.
+		const blockedStatuses: string[] = [];
+		const blockedText: string[] = [];
+		const blockedCode = await runAntigravityCliTurn({
+			binary,
+			cwd: normalCwd,
+			profile,
+			model: "gemini-4-neon",
+			prompt: "Must stay blocked during quarantine",
+			signal: new AbortController().signal,
+			text: chunk => blockedText.push(chunk),
+			status: message => blockedStatuses.push(message),
+		});
+		expect(blockedCode).toBe(1);
+		expect(blockedText).toEqual([]);
+		expect(blockedStatuses.join("\n")).toContain("already in use by another active turn");
+		expect(await readTraceIfPresent(normalCwd)).toBeNull();
+
+		// Once the quarantined subprocess actually exits, the lock releases cleanly.
+		const exited = Promise.withResolvers<void>();
+		stuckChild!.once("exit", () => exited.resolve());
+		stuckChild!.kill("SIGKILL");
+		await exited.promise;
+
+		const releaseDeadline = Date.now() + 5_000;
+		while ((await pathExists(lockDir)) && Date.now() < releaseDeadline) {
+			await sleep(25);
+		}
+		expect(await pathExists(lockDir)).toBe(false);
+
+		const afterText: string[] = [];
+		const afterCode = await runAntigravityCliTurn({
+			binary,
+			cwd: normalCwd,
+			profile,
+			model: "gemini-4-neon",
+			prompt: "After quarantine exit",
+			signal: new AbortController().signal,
+			text: chunk => afterText.push(chunk),
+			status: () => {},
+		});
+		expect(afterCode).toBe(0);
+		expect(afterText.join("")).toBe("After quarantine exit denied");
+		expect(await readTraceIfPresent(normalCwd)).toContain("session/prompt");
+	} finally {
+		if (stuckChild && stuckChild.exitCode === null && stuckChild.signalCode === null) {
+			stuckChild.kill("SIGKILL");
+		}
+		cleanup();
+	}
+}, 30_000);
+
+it("releases the profile lock cleanly after an explicit timeout cleanup", async () => {
+	const prepared = await nativeFixture("cancel-forced");
+	const { binary, cwd: timeoutCwd, profile, cleanup } = prepared;
+	const normalCwd = path.join(path.dirname(timeoutCwd), "normal");
+	try {
+		await mkdir(normalCwd, { recursive: true });
+		const timedOut = await runAntigravityTask({
+			binary,
+			profile,
+			cwd: timeoutCwd,
+			agent: { name: "test-agent", source: "user", systemPrompt: "Use the fixture." },
+			model: "gemini-4-neon",
+			assignment: "Wait until timeout",
+			artifactsDir: timeoutCwd,
+			id: "TimeoutLockRelease",
+			index: 0,
+			maxRuntimeMs: 1_200,
+		});
+		expect(timedOut.aborted).toBe(true);
+		expect(timedOut.exitCode).toBe(130);
+		expect(timedOut.terminalOutcome).toBe("cancelled");
+		expect(timedOut.abortReason).toBe("Antigravity task timed out.");
+
+		const afterText: string[] = [];
+		const afterCode = await runAntigravityCliTurn({
+			binary,
+			cwd: normalCwd,
+			profile,
+			model: "gemini-4-neon",
+			prompt: "After timeout release",
+			signal: new AbortController().signal,
+			text: chunk => afterText.push(chunk),
+			status: () => {},
+		});
+		expect(afterCode).toBe(0);
+		expect(afterText.join("")).toBe("After timeout release denied");
+		expect(await readTraceIfPresent(normalCwd)).toContain("session/prompt");
 	} finally {
 		cleanup();
 	}

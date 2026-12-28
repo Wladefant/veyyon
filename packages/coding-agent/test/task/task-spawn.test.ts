@@ -460,7 +460,7 @@ describe("task spawn routing", () => {
 			let siblingProfile: { directory: string; accountSha256: string } | undefined;
 			if (scenario === "duplicate-dir") {
 				siblingProfile = {
-					directory: path.join(directory, "..", "antigravity-acp"),
+					directory: `${directory}${path.sep}..${path.sep}antigravity-acp`,
 					accountSha256: otherAccountSha256,
 				};
 			} else if (scenario === "duplicate-dir-symlink") {
