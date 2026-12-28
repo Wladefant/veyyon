@@ -940,6 +940,18 @@ describe("Cursor MCP argument decoding and replay normalization (Refs #107)", ()
 		// Oversized 64-bit null_value varint (2^32) whose low 32 bits are 0 must not truncate to null.
 		const oversizedNullVarint = new Uint8Array([0x08, 0x80, 0x80, 0x80, 0x80, 0x10]);
 		expect(decodeMcpArgValue(oversizedNullVarint)).toBe(new TextDecoder().decode(oversizedNullVarint));
+		// 65-bit varints (2^64, 10th byte = 0x02) must not wrap to 0 (false / null).
+		const overflow65BitBoolVarint = new Uint8Array([
+			0x20, 0x01, 0x20, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02,
+		]);
+		expect(decodeMcpArgValue(overflow65BitBoolVarint)).toBe(new TextDecoder().decode(overflow65BitBoolVarint));
+		const overflow65BitNullVarint = new Uint8Array([
+			0x20, 0x01, 0x08, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02,
+		]);
+		expect(decodeMcpArgValue(overflow65BitNullVarint)).toBe(new TextDecoder().decode(overflow65BitNullVarint));
+		// 33-bit length varint (2^32 + 1) for string_value must not truncate to 1 and return "a".
+		const truncated33BitStringLength = new Uint8Array([0x1a, 0x81, 0x80, 0x80, 0x80, 0x10, 0x61]);
+		expect(decodeMcpArgValue(truncated33BitStringLength)).toBe(new TextDecoder().decode(truncated33BitStringLength));
 	});
 
 	it("normalizes deeply nested JSON arrays without overflowing the call stack", () => {

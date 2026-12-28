@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import http2 from "node:http2";
 import { setImmediate as yieldToProtocolEvents } from "node:timers/promises";
 import { create, fromBinary, fromJson, type JsonValue, toBinary, toJson, type UnknownField } from "@bufbuild/protobuf";
-import { BinaryReader, BinaryWriter, WireType } from "@bufbuild/protobuf/wire";
+import { BinaryWriter, WireType } from "@bufbuild/protobuf/wire";
 import { ValueSchema } from "@bufbuild/protobuf/wkt";
 import type { McpToolDefinition } from "@veyyon/catalog/discovery/cursor-gen/agent_pb";
 import {
@@ -2290,10 +2290,74 @@ function isValidProtobufValueTag(value: Uint8Array): boolean {
 }
 
 const MAX_PROTOBUF_VALUE_DEPTH = 64;
+const MAX_PROTOBUF_FIELD_NUMBER = 536870911n; // 2^29 - 1
+
+interface WireCursor {
+	pos: number;
+}
 
 interface ProtobufValueState {
 	kindFieldNo: number;
 	value: JsonValue | undefined;
+}
+
+function readStrictVarint(bytes: Uint8Array, cursor: WireCursor): bigint {
+	let result = 0n;
+	let shift = 0n;
+	for (let i = 0; i < 10; i++) {
+		if (cursor.pos >= bytes.length) {
+			throw new Error("Unexpected EOF while reading protobuf varint");
+		}
+		const byte = bytes[cursor.pos++]!;
+		if (i === 9 && byte > 0x01) {
+			throw new Error("Protobuf varint exceeds 64 bits");
+		}
+		result |= BigInt(byte & 0x7f) << shift;
+		if ((byte & 0x80) === 0) {
+			return result;
+		}
+		shift += 7n;
+	}
+	throw new Error("Protobuf varint exceeds 10 bytes");
+}
+
+function readStrictTag(bytes: Uint8Array, cursor: WireCursor): [number, number] {
+	const tag = readStrictVarint(bytes, cursor);
+	const fieldNo = tag >> 3n;
+	const wireType = Number(tag & 0x7n);
+	if (fieldNo === 0n || fieldNo > MAX_PROTOBUF_FIELD_NUMBER) {
+		throw new Error(`Invalid protobuf tag ${tag}`);
+	}
+	return [Number(fieldNo), wireType];
+}
+
+function readStrictLength(bytes: Uint8Array, cursor: WireCursor): number {
+	const len = readStrictVarint(bytes, cursor);
+	const remaining = bytes.length - cursor.pos;
+	if (len > BigInt(remaining)) {
+		throw new Error(`Protobuf length ${len} exceeds remaining buffer (${remaining})`);
+	}
+	return Number(len);
+}
+
+function readStrictBytes(bytes: Uint8Array, cursor: WireCursor): Uint8Array {
+	const len = readStrictLength(bytes, cursor);
+	const slice = bytes.subarray(cursor.pos, cursor.pos + len);
+	cursor.pos += len;
+	return slice;
+}
+
+function readStrictString(bytes: Uint8Array, cursor: WireCursor): string {
+	return UTF8_STRICT_DECODER.decode(readStrictBytes(bytes, cursor));
+}
+
+function readStrictDouble(bytes: Uint8Array, cursor: WireCursor): number {
+	if (bytes.length - cursor.pos < 8) {
+		throw new Error("Unexpected EOF while reading protobuf double");
+	}
+	const value = new DataView(bytes.buffer, bytes.byteOffset + cursor.pos, 8).getFloat64(0, true);
+	cursor.pos += 8;
+	return value;
 }
 
 function decodeProtobufStruct(
@@ -2305,21 +2369,22 @@ function decodeProtobufStruct(
 		throw new Error("Protobuf Struct nesting depth exceeded");
 	}
 	const record: Record<string, JsonValue> = target ?? {};
-	const reader = new BinaryReader(bytes);
-	while (reader.pos < reader.len) {
-		const [fieldNo, wireType] = reader.tag();
+	const cursor: WireCursor = { pos: 0 };
+	while (cursor.pos < bytes.length) {
+		const [fieldNo, wireType] = readStrictTag(bytes, cursor);
 		if (fieldNo !== 1 || wireType !== WireType.LengthDelimited) {
 			throw new Error(`Invalid protobuf Struct field ${fieldNo} (wire type ${wireType})`);
 		}
-		const entryReader = new BinaryReader(reader.bytes());
+		const entryBytes = readStrictBytes(bytes, cursor);
+		const entryCursor: WireCursor = { pos: 0 };
 		let key = "";
 		const valueState: ProtobufValueState = { kindFieldNo: 0, value: undefined };
-		while (entryReader.pos < entryReader.len) {
-			const [entryFieldNo, entryWireType] = entryReader.tag();
+		while (entryCursor.pos < entryBytes.length) {
+			const [entryFieldNo, entryWireType] = readStrictTag(entryBytes, entryCursor);
 			if (entryFieldNo === 1 && entryWireType === WireType.LengthDelimited) {
-				key = entryReader.string(true);
+				key = readStrictString(entryBytes, entryCursor);
 			} else if (entryFieldNo === 2 && entryWireType === WireType.LengthDelimited) {
-				readProtobufValueFields(entryReader.bytes(), depth, valueState);
+				readProtobufValueFields(readStrictBytes(entryBytes, entryCursor), depth, valueState);
 			} else {
 				throw new Error(`Invalid protobuf Struct entry field ${entryFieldNo} (wire type ${entryWireType})`);
 			}
@@ -2338,13 +2403,13 @@ function decodeProtobufListValue(bytes: Uint8Array, depth: number, target?: Json
 		throw new Error("Protobuf ListValue nesting depth exceeded");
 	}
 	const list: JsonValue[] = target ?? [];
-	const reader = new BinaryReader(bytes);
-	while (reader.pos < reader.len) {
-		const [fieldNo, wireType] = reader.tag();
+	const cursor: WireCursor = { pos: 0 };
+	while (cursor.pos < bytes.length) {
+		const [fieldNo, wireType] = readStrictTag(bytes, cursor);
 		if (fieldNo !== 1 || wireType !== WireType.LengthDelimited) {
 			throw new Error(`Invalid protobuf ListValue field ${fieldNo} (wire type ${wireType})`);
 		}
-		list.push(decodeProtobufValue(reader.bytes(), depth) ?? null);
+		list.push(decodeProtobufValue(readStrictBytes(bytes, cursor), depth) ?? null);
 	}
 	return list;
 }
@@ -2353,15 +2418,15 @@ function readProtobufValueFields(bytes: Uint8Array, depth: number, state: Protob
 	if (depth > MAX_PROTOBUF_VALUE_DEPTH) {
 		throw new Error("Protobuf Value nesting depth exceeded");
 	}
-	const reader = new BinaryReader(bytes);
-	while (reader.pos < reader.len) {
-		const [fieldNo, wireType] = reader.tag();
+	const cursor: WireCursor = { pos: 0 };
+	while (cursor.pos < bytes.length) {
+		const [fieldNo, wireType] = readStrictTag(bytes, cursor);
 		switch (fieldNo) {
 			case 1: {
 				if (wireType !== WireType.Varint) {
 					throw new Error(`Invalid wire type ${wireType} for Value.null_value`);
 				}
-				const rawNull = BigInt(reader.uint64());
+				const rawNull = readStrictVarint(bytes, cursor);
 				if (rawNull !== 0n) {
 					throw new Error(`Invalid Value.null_value enum ${rawNull}`);
 				}
@@ -2373,7 +2438,7 @@ function readProtobufValueFields(bytes: Uint8Array, depth: number, state: Protob
 				if (wireType !== WireType.Bit64) {
 					throw new Error(`Invalid wire type ${wireType} for Value.number_value`);
 				}
-				const num = reader.double();
+				const num = readStrictDouble(bytes, cursor);
 				state.kindFieldNo = 2;
 				state.value = Number.isFinite(num) ? num : null;
 				break;
@@ -2383,14 +2448,14 @@ function readProtobufValueFields(bytes: Uint8Array, depth: number, state: Protob
 					throw new Error(`Invalid wire type ${wireType} for Value.string_value`);
 				}
 				state.kindFieldNo = 3;
-				state.value = reader.string(true);
+				state.value = readStrictString(bytes, cursor);
 				break;
 			}
 			case 4: {
 				if (wireType !== WireType.Varint) {
 					throw new Error(`Invalid wire type ${wireType} for Value.bool_value`);
 				}
-				const rawBool = BigInt(reader.uint64());
+				const rawBool = readStrictVarint(bytes, cursor);
 				if (rawBool !== 0n && rawBool !== 1n) {
 					throw new Error(`Invalid Value.bool_value varint ${rawBool}`);
 				}
@@ -2407,7 +2472,7 @@ function readProtobufValueFields(bytes: Uint8Array, depth: number, state: Protob
 						? (state.value as Record<string, JsonValue>)
 						: undefined;
 				state.kindFieldNo = 5;
-				state.value = decodeProtobufStruct(reader.bytes(), depth + 1, existing);
+				state.value = decodeProtobufStruct(readStrictBytes(bytes, cursor), depth + 1, existing);
 				break;
 			}
 			case 6: {
@@ -2416,7 +2481,7 @@ function readProtobufValueFields(bytes: Uint8Array, depth: number, state: Protob
 				}
 				const existing = state.kindFieldNo === 6 && Array.isArray(state.value) ? state.value : undefined;
 				state.kindFieldNo = 6;
-				state.value = decodeProtobufListValue(reader.bytes(), depth + 1, existing);
+				state.value = decodeProtobufListValue(readStrictBytes(bytes, cursor), depth + 1, existing);
 				break;
 			}
 			default:
