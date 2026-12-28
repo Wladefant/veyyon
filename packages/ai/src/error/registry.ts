@@ -191,7 +191,7 @@ export function classifySignal(signal: Signal, trace?: string[]): number {
 	let kinds = 0;
 	for (const rule of CLASSIFICATION_RULES) {
 		if (rule.structural && !rule.structural(signal)) continue;
-		if (rule.text && !rule.text(signal.text)) continue;
+		if (rule.text && !rule.text(signal.text, signal)) continue;
 		if (rule.structural === undefined && rule.text === undefined) continue;
 		kinds |= rule.flags;
 		trace?.push(rule.name);

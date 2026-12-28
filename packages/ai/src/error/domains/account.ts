@@ -28,7 +28,7 @@ export const quotaDomain: ErrorDomain = {
 			flags: Flag.UsageLimit,
 			name: "usage-limit-vocabulary",
 			why: "The quota vocabulary is the provider's own (usage_limit_reached, insufficient_quota, account rate limit), and it rotates a credential rather than retrying it.",
-			text: matchesUsageLimitText,
+			text: (text, signal) => matchesUsageLimitText(text, signal?.code),
 		},
 		{
 			flags: Flag.UsageLimit,
@@ -41,7 +41,8 @@ export const quotaDomain: ErrorDomain = {
 			name: "opaque-or-exhausted-429",
 			why: "A 429 whose body is opaque or names an exhausted quota is a wall, not a throttle: the structure decides and the prose only says which.",
 			structural: signal => signal.status === 429,
-			text: text => isOpaqueStatusBody(text) || parseRateLimitReason(text) === "QUOTA_EXHAUSTED",
+			text: (text, signal) =>
+				isOpaqueStatusBody(text) || parseRateLimitReason(text, signal?.code) === "QUOTA_EXHAUSTED",
 		},
 		{
 			flags: Flag.UsageLimit | Flag.ModelNotInPlan,

@@ -81,9 +81,11 @@ export class OpenAIHttpError extends ProviderHttpError {
 			const error = envelope.error;
 			if (typeof error === "object" && error !== null) {
 				const { message, code, type } = error as { message?: unknown; code?: unknown; type?: unknown };
+				const codeValue = typeof code === "string" && code.trim().length > 0 ? code : undefined;
+				const typeValue = typeof type === "string" && type.trim().length > 0 ? type : undefined;
 				return {
 					detail: typeof message === "string" && message.length > 0 ? message : bodyText,
-					code: typeof code === "string" ? code : typeof type === "string" ? type : undefined,
+					code: codeValue ?? typeValue,
 				};
 			}
 			if (typeof error === "string" && error.length > 0) {

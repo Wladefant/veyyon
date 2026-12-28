@@ -88,13 +88,15 @@ export function status(error: unknown): number | undefined {
 	return extractHttpStatusFromError(error);
 }
 
-/** The machine-readable code a provider sent, from `code` or the SDK's nested `error.code`. */
+/** The machine-readable code a provider sent, from `code` or the SDK's nested `error.code` / `error.type`. */
 function providerCode(link: unknown): string | undefined {
 	if (link === null || typeof link !== "object") return undefined;
-	const info = link as { code?: unknown; error?: { code?: unknown } | null };
-	if (typeof info.code === "string") return info.code;
-	const nested = info.error?.code;
-	return typeof nested === "string" ? nested : undefined;
+	const info = link as { code?: unknown; error?: { code?: unknown; type?: unknown } | null };
+	if (typeof info.code === "string" && info.code.trim().length > 0) return info.code;
+	const nestedCode = info.error?.code;
+	if (typeof nestedCode === "string" && nestedCode.trim().length > 0) return nestedCode;
+	const nestedType = info.error?.type;
+	return typeof nestedType === "string" && nestedType.trim().length > 0 ? nestedType : undefined;
 }
 
 function classifyText(
