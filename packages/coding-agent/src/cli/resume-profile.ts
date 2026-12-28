@@ -26,10 +26,10 @@ import { type Args, namesSessionFile, normalizeContinueSessionArgs, parseArgs } 
 /**
  * The session id or file the launch resumes or forks, as the launch parser reads `argv`.
  *
- * Undefined for a subcommand, a launch that resumes nothing, and a launch whose `--no-session` or
- * `--session-dir` takes precedence over the resume. `--fork` takes precedence over `--resume`, as it
- * does when the launch builds its session. An argv the parser rejects is also undefined here; the
- * launch reports the same error when it parses the argv itself.
+ * Undefined for a subcommand, a launch that resumes nothing, a launch whose `--session-dir` takes
+ * precedence over the resume, and a `--no-session` launch, which rejects the resume. `--fork` takes
+ * precedence over `--resume`, as it does when the launch builds its session. An argv the parser
+ * rejects is also undefined here; the launch reports the same error when it parses the argv itself.
  */
 export function resumedSessionArgument(argv: readonly string[]): string | undefined {
 	const resolved = resolveCliArgv([...argv]);
