@@ -1177,6 +1177,13 @@ describe("LiteLLM provider discovery", () => {
 								cache_creation_input_token_cost: "0o10",
 							},
 						},
+						{
+							model_group: "known-long-malformed",
+							model_info: {
+								supports_vision: false,
+								input_cost_per_token: `${"1".repeat(8000)}x`,
+							},
+						},
 					],
 				});
 			}
@@ -1214,5 +1221,6 @@ describe("LiteLLM provider discovery", () => {
 		expect(byId.get("unknown-non-decimal")).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
 		expect(byId.get("known-non-string-primitives")).toEqual(referenceCost);
 		expect(byId.get("scientific-with-non-decimal")).toEqual({ input: 5, output: 0, cacheRead: 0, cacheWrite: 0 });
+		expect(byId.get("known-long-malformed")).toEqual(referenceCost);
 	});
 });
