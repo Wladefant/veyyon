@@ -243,6 +243,7 @@ export class AsyncJobManager {
 		this.#suppressedDeliveries.delete(id);
 		const abortController = new AbortController();
 		const startTime = Date.now();
+		const settled = Promise.withResolvers<void>();
 		const job: AsyncJob = {
 			id,
 			type,
@@ -250,7 +251,7 @@ export class AsyncJobManager {
 			startTime,
 			label: producerSecretOwner?.redact(label) ?? label,
 			abortController,
-			promise: Promise.resolve(),
+			promise: settled.promise,
 			endsOnItsOwn: options?.endsOnItsOwn ?? JOB_ENDS_ON_ITS_OWN[type],
 			ownerId: options?.ownerId,
 			ownerScope: options?.ownerScope,
@@ -259,6 +260,7 @@ export class AsyncJobManager {
 			queued: options?.queued === true,
 			producerSecretOwner,
 		};
+		this.#jobs.set(id, job);
 
 		const reportProgress = async (text: string, details?: Record<string, unknown>): Promise<void> => {
 			const safeText = producerSecretOwner?.redact(text) ?? text;
@@ -277,7 +279,7 @@ export class AsyncJobManager {
 		const setStartupPhase = (phase: TaskStartupPhase): void => {
 			if (job.status === "running" && !abortController.signal.aborted) job.startupPhase = phase;
 		};
-		job.promise = (async () => {
+		void (async () => {
 			try {
 				const text = await (producerSecretOwner
 					? runWithProducerSecretOwner(producerSecretOwner, () =>
@@ -322,32 +324,35 @@ export class AsyncJobManager {
 					this.#enqueueDelivery(id, errorText);
 				}
 			} finally {
-				if (!this.#disposed && options?.onSettled) {
-					try {
-						await options.onSettled(job);
-					} catch (error) {
-						logger.warn("Async job settlement callback failed", {
-							jobId: id,
-							error: errorMessage(error),
-						});
+				try {
+					if (!this.#disposed && options?.onSettled) {
+						try {
+							await options.onSettled(job);
+						} catch (error) {
+							logger.warn("Async job settlement callback failed", {
+								jobId: id,
+								error: errorMessage(error),
+							});
+						}
 					}
-				}
-				if (!this.#disposed) {
-					this.#settledJobs.add(job);
-					if (
-						this.#jobs.get(id) === job &&
-						(job.status === "cancelled" ||
-							!this.isDeliverySuppressed(id) ||
-							this.#retentionMs > 0 ||
-							this.#released.has(id))
-					) {
-						this.#scheduleEviction(id);
+					if (!this.#disposed) {
+						this.#settledJobs.add(job);
+						if (
+							this.#jobs.get(id) === job &&
+							(job.status === "cancelled" ||
+								!this.isDeliverySuppressed(id) ||
+								this.#retentionMs > 0 ||
+								this.#released.has(id))
+						) {
+							this.#scheduleEviction(id);
+						}
 					}
+				} finally {
+					settled.resolve();
 				}
 			}
 		})();
 
-		this.#jobs.set(id, job);
 		return id;
 	}
 

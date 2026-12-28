@@ -1097,4 +1097,26 @@ describe("AsyncJobManager.evictCompletedJobs", () => {
 		expect(manager.getJob(jobId)).toBeUndefined();
 		await manager.dispose();
 	});
+
+	test("delivers error and evicts job when run throws synchronously", async () => {
+		const deliveries: Array<{ jobId: string; text: string }> = [];
+		const manager = new AsyncJobManager({
+			retentionMs: 10,
+			onJobComplete: async (jobId, text) => {
+				deliveries.push({ jobId, text });
+			},
+		});
+
+		const jobId = manager.register("task", "sync", () => {
+			throw new Error("boom");
+		});
+
+		await manager.waitForAll();
+		expect(await manager.drainDeliveries({ timeoutMs: 2_000 })).toBe(true);
+		expect(deliveries).toEqual([{ jobId, text: "boom" }]);
+
+		await sleep(35);
+		expect(manager.getJob(jobId)).toBeUndefined();
+		await manager.dispose();
+	});
 });
