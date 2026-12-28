@@ -12,10 +12,12 @@
  */
 import { afterEach, beforeAll, describe, expect, it } from "bun:test";
 import type { AuthStorage } from "@veyyon/ai/auth-storage";
-import { getOAuthProviders } from "@veyyon/ai/oauth";
+import { getOAuthProviders, registerOAuthProvider, unregisterOAuthProviders } from "@veyyon/ai/oauth";
 import { resetSettingsForTest, Settings } from "@veyyon/coding-agent/config/settings";
 import { OAuthSelectorComponent } from "@veyyon/coding-agent/modes/terminal/components/selectors/oauth-selector";
 import { initTheme } from "@veyyon/coding-agent/theme/theme";
+
+const TEST_OAUTH_SOURCE_ID = "oauth-selector-disabled-provider-test";
 
 beforeAll(async () => {
 	await initTheme();
@@ -62,6 +64,7 @@ describe("OAuthSelectorComponent", () => {
 
 	describe("disabledProviders", () => {
 		afterEach(() => {
+			unregisterOAuthProviders(TEST_OAUTH_SOURCE_ID);
 			resetSettingsForTest();
 		});
 
@@ -115,5 +118,54 @@ describe("OAuthSelectorComponent", () => {
 				.join("\n");
 			expect(rendered).not.toContain(alias.name);
 		});
+
+		for (const disabledEntries of [
+			["MyCustom", "MyCustomTarget"],
+			[" MyCustom ", " mycustomtarget "],
+		]) {
+			it(`hides mixed-case custom OAuth providers and storeCredentialsAs targets for ${JSON.stringify(disabledEntries)}`, async () => {
+				registerOAuthProvider({
+					id: "MyCustom",
+					name: "MyCustom OAuth",
+					sourceId: TEST_OAUTH_SOURCE_ID,
+					login: async () => "unused",
+				});
+				registerOAuthProvider({
+					id: "mycustom-device",
+					name: "MyCustom Device Alias",
+					storeCredentialsAs: "MyCustomTarget",
+					sourceId: TEST_OAUTH_SOURCE_ID,
+					login: async () => "unused",
+				});
+				registerOAuthProvider({
+					id: "EnabledCustom",
+					name: "EnabledCustom OAuth",
+					sourceId: TEST_OAUTH_SOURCE_ID,
+					login: async () => "unused",
+				});
+
+				resetSettingsForTest();
+				await Settings.init({ inMemory: true, overrides: { disabledProviders: disabledEntries } });
+
+				const renderQuery = (query: string) => {
+					const component = new OAuthSelectorComponent(
+						authStorage,
+						() => {},
+						() => {},
+					);
+					for (const char of query) {
+						component.handleInput(char);
+					}
+					return component
+						.render(80)
+						.map(line => Bun.stripANSI(line))
+						.join("\n");
+				};
+
+				expect(renderQuery("MyCustom")).not.toContain("MyCustom OAuth");
+				expect(renderQuery("mycustom-device")).not.toContain("MyCustom Device Alias");
+				expect(renderQuery("EnabledCustom")).toContain("EnabledCustom OAuth");
+			});
+		}
 	});
 });

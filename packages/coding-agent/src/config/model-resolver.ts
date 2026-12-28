@@ -1471,23 +1471,36 @@ function disabledProviderError(provider: string): ResolveCliModelResult {
 	};
 }
 
+function normalizeDisabledProviders(
+	providers: ReadonlySet<string> | readonly string[] | undefined,
+): ReadonlySet<string> {
+	const normalized = new Set<string>();
+	if (!providers) return normalized;
+	for (const name of providers) {
+		const id = name.trim().toLowerCase();
+		if (id.length > 0) normalized.add(id);
+	}
+	return normalized;
+}
+
 /** Resolve a single model from CLI flags. */
 export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult {
-	const disabled = new Set(Array.from(options.disabledProviders ?? [], name => name.toLowerCase()));
+	const disabled = normalizeDisabledProviders(options.disabledProviders);
 	if (!disabled.size || !options.cliModel) return matchCliModel(options);
 
 	// A provider pin takes precedence over a gateway's identically spelled flat id.
 	const selector = options.cliModel.trim();
 	const slash = selector.indexOf("/");
-	const pin = (options.cliProvider || (slash > 0 ? selector.slice(0, slash) : "")).trim().toLowerCase();
-	if (disabled.has(pin)) return disabledProviderError(pin);
+	const cliProvider = options.cliProvider?.trim();
+	const pin = (cliProvider || (slash > 0 ? selector.slice(0, slash) : "")).trim().toLowerCase();
+	if (pin.length > 0 && disabled.has(pin)) return disabledProviderError(pin);
 
 	const result = matchCliModel(options, disabled);
 	if (result.model) return result;
 
 	// Retry only for diagnostics, using the same suffix and fuzzy matching rules.
 	const provider = matchCliModel(options).model?.provider;
-	return provider && disabled.has(provider.toLowerCase()) ? disabledProviderError(provider) : result;
+	return provider && disabled.has(provider.trim().toLowerCase()) ? disabledProviderError(provider) : result;
 }
 
 function matchCliModel(options: CliModelOptions, disabled?: ReadonlySet<string>): ResolveCliModelResult {
@@ -1510,8 +1523,9 @@ function matchCliModel(options: CliModelOptions, disabled?: ReadonlySet<string>)
 		};
 	}
 
+	const enabled = (model: Model<Api>) => !disabled?.has(model.provider.trim().toLowerCase());
 	const named = resolveNamedProviderReference(cliProvider, cliModel, modelRegistry);
-	if (named) {
+	if (named && enabled(named)) {
 		return {
 			model: named,
 			selector: formatModelString(named),
@@ -1521,7 +1535,6 @@ function matchCliModel(options: CliModelOptions, disabled?: ReadonlySet<string>)
 		};
 	}
 
-	const enabled = (model: Model<Api>) => !disabled?.has(model.provider.toLowerCase());
 	const allModels = modelRegistry.getAll();
 	const availableModels = disabled ? allModels.filter(enabled) : allModels;
 	// Every "nothing matched" exit reads the classifier, never a hand-built
