@@ -658,6 +658,164 @@ export async function awaitCliCompletion(command: Promise<void>): Promise<void> 
 	}
 }
 
+export interface StdioDisconnectStream {
+	on(event: "error", listener: (error: unknown) => void): unknown;
+	off(event: "error", listener: (error: unknown) => void): unknown;
+}
+
+export interface StdioDisconnectProcess {
+	platform?: NodeJS.Platform;
+	exitCode?: number | string | null;
+	on(event: "SIGPIPE", listener: () => void): unknown;
+	off(event: "SIGPIPE", listener: () => void): unknown;
+	exit?(code?: number): never;
+}
+
+export interface StdioDisconnectOptions {
+	stdout?: StdioDisconnectStream;
+	proc?: StdioDisconnectProcess;
+	onDisconnect?: (reason: "EPIPE", error?: unknown) => void;
+	onUnhandledError?: (error: unknown) => void;
+}
+
+const disconnectedStdoutStreams = new WeakSet<object>();
+
+/** Whether `error` is a broken-pipe (`EPIPE`) failure from a closed downstream reader. */
+export function isBrokenPipeError(error: unknown): boolean {
+	if (error === null || typeof error !== "object") return false;
+	return (error as { code?: unknown }).code === "EPIPE";
+}
+
+/** Whether `stream` has already observed a broken-pipe disconnect. */
+export function isStdoutDisconnected(stream: object = process.stdout): boolean {
+	return disconnectedStdoutStreams.has(stream);
+}
+
+/**
+ * Whether an uncaught CLI rejection is a confirmed broken-stdout-pipe failure
+ * that should exit cleanly (`0`) rather than printing a fatal error.
+ *
+ * Unrelated `EPIPE` errors (such as writing to a subprocess stdin pipe on
+ * `fd: 9` while stdout is still open) return `false` so they still surface as
+ * fatal CLI errors.
+ */
+export function shouldIgnoreBrokenStdoutPipeError(error: unknown, stdout: object = process.stdout): boolean {
+	if (!isBrokenPipeError(error)) return false;
+	const errorFd = (error as { fd?: unknown }).fd;
+	if (typeof errorFd === "number") {
+		if (errorFd !== 1) return false;
+		return isStdoutDisconnected(stdout) || stdout === process.stdout || (stdout as { fd?: unknown }).fd === 1;
+	}
+	return isStdoutDisconnected(stdout);
+}
+
+export interface CliRejectionOptions {
+	stdout?: object;
+	stderr?: { write(chunk: string): unknown; isTTY?: boolean };
+	stack?: boolean;
+}
+
+/**
+ * Handle an uncaught rejection escaping `awaitCliCompletion(runCli(...))`.
+ * Returns `0` only for confirmed broken-stdout-pipe errors; all other
+ * rejections (including unrelated `EPIPE` errors on non-stdout pipes) format
+ * to stderr and return `EXIT_FAILURE`.
+ */
+export function handleCliRejection(err: unknown, options?: CliRejectionOptions): number {
+	const stdout = options?.stdout ?? process.stdout;
+	if (shouldIgnoreBrokenStdoutPipeError(err, stdout)) {
+		return 0;
+	}
+	const stderr = options?.stderr ?? process.stderr;
+	stderr.write(
+		formatCliFatal(err, {
+			stack: options?.stack ?? process.env.VEYYON_STACK === "1",
+			colors: stderr.isTTY === true,
+		}),
+	);
+	return EXIT_FAILURE;
+}
+
+/**
+ * Handle broken stdout pipes (`EPIPE`) so one-shot CLI runs exit cleanly when a
+ * downstream consumer closes early (e.g. `veyyon --help | head`).
+ *
+ * On POSIX, a no-op `SIGPIPE` listener is installed to suppress abrupt
+ * process-wide termination so the kernel delivers `EPIPE` to the specific
+ * failing stream/fd. Because `SIGPIPE` is process-wide (and can come from any
+ * broken pipe/socket, such as a subprocess stdin pipe), it never marks `stdout`
+ * disconnected or invokes `onDisconnect`; only `stdout`'s own `EPIPE` error
+ * confirms a stdout disconnect.
+ *
+ * Non-`EPIPE` stream errors are never swallowed: they are routed to `onUnhandledError`
+ * when supplied, or rethrown so they surface normally. Returns an idempotent dispose
+ * callback that detaches all registered listeners.
+ */
+export function registerStdioDisconnectHandling(options?: StdioDisconnectOptions): () => void {
+	const stdout: StdioDisconnectStream = options?.stdout ?? process.stdout;
+	const proc: StdioDisconnectProcess = options?.proc ?? process;
+	const onDisconnect =
+		options?.onDisconnect ??
+		(() => {
+			proc.exitCode = 0;
+			proc.exit?.(0);
+		});
+
+	let disconnected = false;
+	let disposed = false;
+	let sigpipeRegistered = false;
+
+	const triggerDisconnect = (error?: unknown): void => {
+		disconnectedStdoutStreams.add(stdout);
+		if (disconnected) return;
+		disconnected = true;
+		onDisconnect("EPIPE", error);
+	};
+
+	const handleStdoutError = (error: unknown): void => {
+		if (isBrokenPipeError(error)) {
+			triggerDisconnect(error);
+			return;
+		}
+		if (options?.onUnhandledError) {
+			options.onUnhandledError(error);
+			return;
+		}
+		throw error;
+	};
+
+	// Suppress default process-wide SIGPIPE termination on POSIX so the kernel
+	// surfaces EPIPE on the specific failing stream/fd. Never mark stdout
+	// disconnected here because SIGPIPE can originate from any pipe/socket.
+	const handleSigpipe = (): void => {};
+
+	stdout.on("error", handleStdoutError);
+
+	const platform = proc.platform ?? process.platform;
+	if (platform !== "win32") {
+		try {
+			proc.on("SIGPIPE", handleSigpipe);
+			sigpipeRegistered = true;
+		} catch {
+			// Platform or runtime does not support SIGPIPE listeners.
+		}
+	}
+
+	return () => {
+		if (disposed) return;
+		disposed = true;
+		stdout.off("error", handleStdoutError);
+		if (sigpipeRegistered) {
+			sigpipeRegistered = false;
+			try {
+				proc.off("SIGPIPE", handleSigpipe);
+			} catch {
+				// Ignore teardown errors when SIGPIPE removal is unsupported.
+			}
+		}
+	};
+}
+
 // Floating call instead of top-level await: TLA forces `--bytecode` (CJS
 // lowering) builds to fail, and the entrypoint needs nothing after this.
 // The catch mirrors what an unhandled TLA rejection produced: error report to
@@ -667,13 +825,10 @@ export async function awaitCliCompletion(command: Promise<void>): Promise<void> 
 // their entry with `import.meta.main === false`, so the worker-host dispatch
 // is admitted via `!Bun.isMainThread`.
 if (isProcessEntry || !Bun.isMainThread) {
+	if (isProcessEntry) {
+		registerStdioDisconnectHandling();
+	}
 	awaitCliCompletion(runCli(process.argv.slice(2))).catch((err: unknown) => {
-		process.stderr.write(
-			formatCliFatal(err, {
-				stack: process.env.VEYYON_STACK === "1",
-				colors: process.stderr.isTTY === true,
-			}),
-		);
-		process.exit(EXIT_FAILURE);
+		process.exit(handleCliRejection(err));
 	});
 }
