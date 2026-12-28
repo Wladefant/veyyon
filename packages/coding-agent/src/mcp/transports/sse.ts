@@ -4,6 +4,7 @@ import { FrameDiagnostics, isUnattributableError, rejectAllPending } from "../in
 import { JSON_RPC_POST_HEADERS, redactUrlForLog } from "../json-rpc";
 import { createMCPTimeout, getNeverAbortSignal, type MCPTimeoutOperation, resolveMCPTimeoutMs } from "../timeout";
 import type {
+	JsonRpcError,
 	JsonRpcMessage,
 	JsonRpcNotification,
 	JsonRpcRequest,
@@ -30,7 +31,9 @@ interface PendingLegacySseRequest {
 	abortHandler?: () => void;
 }
 
-function isValidLegacySseResponseEnvelope(envelope: Record<string, unknown>): boolean {
+type LegacySseResponseEnvelope = { jsonrpc: "2.0"; result: unknown } | { jsonrpc: "2.0"; error: JsonRpcError };
+
+function isValidLegacySseResponseEnvelope(envelope: Record<string, unknown>): envelope is LegacySseResponseEnvelope {
 	if (envelope.jsonrpc !== "2.0") return false;
 	const hasResult = Object.hasOwn(envelope, "result");
 	const hasError = Object.hasOwn(envelope, "error");
