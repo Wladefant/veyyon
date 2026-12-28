@@ -62,13 +62,20 @@ export function settingsOrNull(): Settings | null {
 }
 
 /**
- * The provider ids in `disabledProviders`, or none before settings are initialised.
+ * The normalized provider ids in `disabledProviders`, or none before settings are initialised.
  *
  * The model registry and the sign-in list both filter on this set, so a disabled provider stays out of the model
  * list and out of the login choices alike. An uninitialised process has disabled nothing.
  */
 export function disabledProviderIds(): ReadonlySet<string> {
-	return new Set(globalInstance?.get("disabledProviders"));
+	const disabled = globalInstance?.get("disabledProviders");
+	if (!disabled || disabled.length === 0) return new Set();
+	const normalized = new Set<string>();
+	for (const id of disabled) {
+		const trimmed = id.trim().toLowerCase();
+		if (trimmed.length > 0) normalized.add(trimmed);
+	}
+	return normalized;
 }
 
 /** The initialised store, or a throw naming `Settings.init()`. Never a default. */
