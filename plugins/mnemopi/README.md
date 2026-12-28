@@ -29,6 +29,62 @@ console.log(id, results[0]?.content);
 memory.close();
 ```
 
+## Shared episodes and architectural truths
+
+`memory.shared` is a library API on `Mnemopi`. Applications can share structured records through a bank's SQLite connection without an embedding service. The coding agent and MCP tools do not call this API. Ordinary `remember` and text `recall` keep their existing behavior.
+
+```ts
+import { Mnemopi } from "@veyyon/mnemopi";
+
+const memory = new Mnemopi({ dbPath: "./team.db", noEmbeddings: true });
+const createdAt = new Date().toISOString();
+memory.shared.recordEpisode({
+	id: "review-42", agentId: "reviewer", sessionId: "session-7", project: "editor",
+	summary: "Reviewed the cache policy.", decisions: ["Keep the cache local."],
+	files: ["src/cache.ts"], issueRefs: ["editor#42"], outcome: "accepted",
+	confidence: 0.9, createdAt, tags: ["storage"],
+});
+memory.shared.recordTruth({
+	id: "cache-1", project: "editor", subject: "cache", predicate: "scope", object: "local",
+	provenance: [{ kind: "file", ref: "src/cache.ts" }, { kind: "issue", ref: "editor#42" }],
+	status: "active", confidence: 0.9, createdAt, updatedAt: createdAt, tags: ["storage"],
+});
+const decisions = memory.shared.recallEpisodes({ project: "editor", tag: "storage", limit: 5 });
+const facts = memory.shared.queryTruths({ subject: "cache", issueRef: "editor#42" });
+const snapshot = memory.shared.exportJsonl();
+memory.close();
+```
+
+- Supply stable IDs per record kind, UTC timestamps in `Date.toISOString()` format and confidence from 0 to 1. Each provenance item has a `kind` of `file`, `symbol`, `issue`, `pr` or `agent` and a nonblank `ref`. Omit a truth's project for a bank-wide fact. Use a project filter for project-only recall.
+- You can edit a current local episode under the same ID while keeping its agent, session, project, creation time and predecessor. Once shared, revise it under a new ID with `supersedesId` pointing to the current episode in that project. An in-place edit conflicts with any peer that holds a different copy of that ID.
+- At most one truth can be active per project, subject and predicate. Update its evidence or confidence under the same ID with a later `updatedAt`. Replace a conflicting fact with `recordTruth(newFact, { supersedesId: oldId })`, or withdraw it with `retractTruth(id, updatedAt)`. Each transition must be newer than its predecessor.
+- Retrying a write is safe while its result still matches the stored record. A retraction retry must use the same timestamp. Retrying a replacement after its successor has itself been revised or retired can fail.
+- Both queries accept `project`, `tag`, `issueRef`, inclusive `since` and `minConfidence`, and `limit`. Matches are exact. Results rank by descending confidence, newest timestamp (episode creation or truth update), then ascending ID. Set `includeHistory: true` to see earlier revisions and withdrawals.
+
+### Snapshot format
+
+Pass the string from `exportJsonl()` to another bank's `shared.importJsonl(snapshot)`. The first line is `{"format":"veyyon.shared-memory","version":1,"episodes":1,"truths":1}` with the actual record counts. Each following line contains `{"kind":"episode","record":...}` or `{"kind":"truth","record":...}`. Export includes all history, sorted by kind then ID, with LF line endings. Share only banks whose contents the recipient may read.
+
+Imports accept either record order. Every link must have its target in the snapshot. Replaying the same snapshot makes no additional writes. For an active truth, a newer evidence update wins. Different updates at the same time conflict. Older active versions cannot revive a retired truth. If two banks independently retract the same truth and only the retraction times differ, both keep the later timestamp on import.
+
+Malformed input, conflicting identities and forks reject the entire batch, including unrelated records. For example, two different successors, two retractions with different evidence, or an evidence update at or after a peer's retraction all conflict. The error identifies the conflicting record. The library has no API to merge divergent histories or edit a retired truth. Retrying the same full snapshot will keep failing until the banks agree on that history.
+
+### Exchanging around a conflicted truth
+
+A truth can fork permanently, for example when one bank adds evidence and then retracts it while another retracts the original. To exchange everything else, have the sender leave out the truth named in the error:
+
+```ts
+const { jsonl, excludedTruthIds } = sender.shared.exportJsonlExcluding(["cache-1"]);
+receiver.shared.importJsonl(jsonl);
+```
+
+1. Call `exportJsonlExcluding` on the bank whose snapshot was rejected, with the truth ID from the error. An error that gives only a line number means the snapshot is malformed. Episode conflicts cannot be excluded.
+2. Import the result. If it names another truth, add that ID to the same list and export again from the sender.
+3. Repeat in the other direction. Each bank can only name truths it holds.
+4. Record `excludedTruthIds`. It lists every omitted truth, including all earlier and later revisions linked to a named one.
+
+Both banks keep their own copies of the omitted truths, and those copies stay different. The snapshot itself does not say that it is partial, and its header counts only the records it contains. Episodes are always exported in full. An unknown ID throws. `exportJsonl` and `importJsonl` are unchanged: a full snapshot with a conflict still imports nothing.
+
 ## Configuration
 
 `Mnemopi` accepts LLM and embedding options directly. `MNEMOPI_*` environment variables remain fallbacks/defaults when the matching constructor option is omitted.

@@ -19,7 +19,10 @@ import {
 	resolveEmbeddingProvider,
 	withMnemopiRuntimeOptions,
 } from "./runtime-options";
+import { SharedMemoryStore } from "./shared-memory";
 import { clampVeracity } from "./veracity";
+
+export type * from "./shared-memory-types";
 
 export interface MnemopiOptions {
 	readonly db?: Database;
@@ -404,6 +407,13 @@ export class Mnemopi {
 	readonly runtimeOptions?: ResolvedMnemopiRuntimeOptions;
 	#ownsDb: boolean;
 	#closed = false;
+	#shared?: SharedMemoryStore;
+
+	/** Initialize structured storage only when a caller opts into shared recall. */
+	get shared(): SharedMemoryStore {
+		this.#shared ??= new SharedMemoryStore(this.db);
+		return this.#shared;
+	}
 
 	constructor(options: MnemopiOptions = {}) {
 		this.sessionId = options.sessionId ?? options.session_id ?? "default";

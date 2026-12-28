@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `Mnemopi.shared` lets library callers recall project episodes and cited architectural facts, track replacements and retractions, and exchange versioned JSONL snapshots. `exportJsonlExcluding` leaves out named conflicted truths and their linked history, so the remaining records can still be exchanged. ([Refs #1853](https://github.com/Wladefant/veyyon/issues/1853))
+
 ### Fixed
 
 - The sanitizer extracts only explicitly base64-encoded data URIs, accepts MIME parameters, mixed-case schemes and wrapped payloads, and measures entropy per Unicode code point. ([Refs #107](https://github.com/Wladefant/veyyon/issues/107))
