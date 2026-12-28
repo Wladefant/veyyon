@@ -622,7 +622,9 @@ export class AgentSession {
 	}
 
 	readonly #compaction = new CompactionRuntime(this, {
-		emitSessionEvent: event => this.#events.send(event),
+		emitSessionEvent: (event, options) => this.#events.send(event, options),
+		forwardCompactionEndToExtensions: (event, signal) => this.#events.extensions.forward(event, signal),
+		emitCompactionEndToSubscribers: event => this.#events.emit(event),
 		promptGeneration: () => this.#promptGeneration,
 		scheduleAgentContinue: options => this.#continuations.scheduleContinue(options),
 		scheduleAutoContinuePrompt: generation => this.#continuations.scheduleAutoContinuePrompt(generation),
@@ -858,7 +860,11 @@ export class AgentSession {
 
 	/** Prompts in flight and the power assertion held while any runs. */
 	readonly #inFlight: TurnsInFlight;
-	#abortInProgress = false;
+	#abortInProgressCount = 0;
+
+	get #abortInProgress(): boolean {
+		return this.#abortInProgressCount > 0;
+	}
 	/**
 	 * Turns that ended while `abort()` was running. `abort()` clears `#abortInProgress` once the agent
 	 * loop is idle, which is before the turn's settle reads it, so the settle reads this instead.
@@ -3873,6 +3879,11 @@ export class AgentSession {
 		return this.#compaction.isCompacting;
 	}
 
+	/** Whether active compaction, pre-entry preparation, or a draining end-hook wait can be cancelled. */
+	get hasAbortableCompaction(): boolean {
+		return this.#compaction.hasAbortableCompaction;
+	}
+
 	/**
 	 * Whether idle-flush tasks, auto-continuations, or other short-lived
 	 * post-prompt work are pending.  True in the brief window after
@@ -3882,7 +3893,7 @@ export class AgentSession {
 	 * to avoid racing against the delivery turn.
 	 */
 	get hasPostPromptWork(): boolean {
-		return this.#postPrompt.pending;
+		return this.#postPrompt.pending || this.#compaction.isPreparing;
 	}
 
 	/** All messages including custom types like BashExecutionMessage */
@@ -4908,7 +4919,11 @@ export class AgentSession {
 		reason?: string;
 		/** Internal `/compact` startup keeps the manual-compaction marker alive while aborting the active turn. */
 		preserveCompaction?: boolean;
+		/** Optional cancellation/deadline signal for internal abort-drain waits (e.g. manual `/compact`). */
+		signal?: AbortSignal;
 	}): Promise<void> {
+		const signal = options?.signal;
+		signal?.throwIfAborted();
 		const userInterrupt = options?.reason === USER_INTERRUPT_LABEL;
 		this.#pendingAbortErrorId = userInterrupt ? AIError.create(AIError.Flag.UserInterrupt) : undefined;
 		if (userInterrupt) this.#advisorRoster.suppressAutoResume();
@@ -4919,7 +4934,22 @@ export class AgentSession {
 		// Session switch/compact paths disconnect first; explicit aborts should
 		// leave any queued steer/follow-up visible for the user rather than
 		// auto-starting a fresh turn during cleanup.
-		this.#abortInProgress = true;
+		this.#abortInProgressCount += 1;
+		let abortCleanedUp = false;
+		const finishAbort = (): void => {
+			if (abortCleanedUp) return;
+			abortCleanedUp = true;
+			// Prompt setup can outlive an abort. Clear its count before advancing
+			// the signal, even when abort cleanup failed.
+			this.#endInFlight(true);
+			if (!this.#isDisposed && !this.#turnsFencedForCancellation) this.#wakeAbortController = new AbortController();
+			this.#abortInProgressCount = Math.max(0, this.#abortInProgressCount - 1);
+			this.#drainStrandedQueuedMessages();
+		};
+		const onSignalAbort = (): void => {
+			finishAbort();
+		};
+		signal?.addEventListener("abort", onSignalAbort, { once: true });
 		try {
 			this.abortRetry();
 			this.#wakeAbortController.abort();
@@ -4945,9 +4975,11 @@ export class AgentSession {
 			this.#advisorRoster.cancelInFlight(options?.reason ?? "primary aborted");
 			const postPromptDrain = this.#continuations.cancel();
 			this.agent.abort(options?.reason);
-			await postPromptDrain;
-			await this.agent.waitForIdle();
-			await this.#goalRuntime.onTaskAborted({ reason: options?.goalReason ?? "interrupted" });
+			await untilAborted(signal, () => postPromptDrain);
+			await untilAborted(signal, () => this.agent.waitForIdle());
+			await untilAborted(signal, () =>
+				this.#goalRuntime.onTaskAborted({ reason: options?.goalReason ?? "interrupted" }),
+			);
 			this.#stopHook.reset();
 			this.#nextTurn.remove(message => message.customType === "session-stop-continuation");
 			// Safety net: if the agent loop aborted without producing an assistant
@@ -4968,12 +5000,8 @@ export class AgentSession {
 				this.#advisorRoster.preserveCard(card);
 			}
 		} finally {
-			// Prompt setup can outlive an abort. Clear its count before advancing
-			// the signal, even when abort cleanup failed.
-			this.#endInFlight(true);
-			if (!this.#isDisposed && !this.#turnsFencedForCancellation) this.#wakeAbortController = new AbortController();
-			this.#abortInProgress = false;
-			this.#drainStrandedQueuedMessages();
+			signal?.removeEventListener("abort", onSignalAbort);
+			finishAbort();
 		}
 	}
 
@@ -5201,14 +5229,16 @@ export class AgentSession {
 	 * Elide earlier tool results byte-identical to a newer one. Lossless and model-free, so any
 	 * compaction strategy may run it. Zero counts when nothing is redundant.
 	 */
-	async dedupeRedundantToolResults(): Promise<{
+	async dedupeRedundantToolResults(signal?: AbortSignal): Promise<{
 		toolResultsDropped: number;
 		tokensFreed: number;
 		artifactId?: string;
 	}> {
+		signal?.throwIfAborted();
 		// A following tool can start before the previous tool result reaches the branch.
-		await this.#persistence.drain();
-		return this.#rewrites.dedupeRedundantToolResults();
+		await untilAborted(signal, () => this.#persistence.drain());
+		signal?.throwIfAborted();
+		return this.#rewrites.dedupeRedundantToolResults(signal);
 	}
 
 	/**

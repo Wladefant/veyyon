@@ -299,11 +299,12 @@ export class HistoryRewrites {
 	 * copy stays live and every elided copy is recoverable from the artifact, so any compaction
 	 * strategy may run it. Zero counts when nothing is redundant.
 	 */
-	async dedupeRedundantToolResults(): Promise<{
+	async dedupeRedundantToolResults(signal?: AbortSignal): Promise<{
 		toolResultsDropped: number;
 		tokensFreed: number;
 		artifactId?: string;
 	}> {
+		signal?.throwIfAborted();
 		const host = this.#host;
 		const branchEntries = host.sessionStore.getBranch();
 		const config = host.withPlanProtection({
@@ -312,7 +313,7 @@ export class HistoryRewrites {
 		});
 		const regions = collectRedundantToolResultRegions(branchEntries, config);
 		if (regions.length === 0) return { toolResultsDropped: 0, tokensFreed: 0 };
-		const applied = await this.offloadAndApply(regions);
+		const applied = await this.offloadAndApply(regions, signal);
 		return {
 			toolResultsDropped: applied.toolResultsDropped,
 			tokensFreed: applied.tokensFreed,

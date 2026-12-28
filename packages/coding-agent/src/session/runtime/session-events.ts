@@ -71,15 +71,24 @@ export class SessionEvents {
 	/**
 	 * Forward `event` to the extension hooks, then deliver it to the subscribers. A `message_update`
 	 * reaches the subscribers first and joins the extension queue that keeps stream deltas in order;
-	 * an `agent_end` is held while a prompt is in flight (see {@link releaseHeldAgentEnd}).
+	 * `auto_compaction_start` reaches subscribers synchronously before extension hooks so a cancelled
+	 * or stalled hook cannot deliver start after end; an `agent_end` is held while a prompt is in
+	 * flight (see {@link releaseHeldAgentEnd}).
 	 */
-	async send(event: AgentSessionEvent): Promise<void> {
+	async send(event: AgentSessionEvent, options?: { signal?: AbortSignal }): Promise<void> {
 		if (event.type === "message_update") {
 			this.emit(event);
 			void this.extensions.enqueue(event);
 			return;
 		}
-		await this.extensions.forward(event);
+		if (options?.signal?.aborted) return;
+		if (event.type === "auto_compaction_start") {
+			this.emit(event);
+			await this.extensions.forward(event, options?.signal);
+			return;
+		}
+		await this.extensions.forward(event, options?.signal);
+		if (options?.signal?.aborted) return;
 		if (event.type === "agent_end" && this.#host.promptInFlight()) {
 			this.#heldAgentEnd = event;
 			return;

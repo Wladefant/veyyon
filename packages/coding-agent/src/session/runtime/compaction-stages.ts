@@ -136,18 +136,24 @@ export async function awaitPostCommitStage(
 	deadline: number,
 	stage: string,
 	run: () => Promise<void>,
-	options: { readonly alwaysDispatch?: boolean } = {},
+	options: {
+		readonly alwaysDispatch?: boolean;
+		readonly onTimeout?: () => void;
+		readonly onSettled?: () => void;
+	} = {},
 ): Promise<void> {
 	const alwaysDispatch = options.alwaysDispatch === true;
 	const remaining = deadline - performance.now();
 	if (!alwaysDispatch) {
 		if (operatorSignal.aborted) {
+			options.onSettled?.();
 			logger.warn(`Skipping post-commit compaction ${stage}: compaction was aborted`, {
 				sessionId,
 			});
 			return;
 		}
 		if (remaining <= 0) {
+			options.onSettled?.();
 			logger.warn(`Skipping post-commit compaction ${stage}: compaction deadline elapsed`, {
 				sessionId,
 			});
@@ -162,10 +168,14 @@ export async function awaitPostCommitStage(
 	} catch (error) {
 		pending = Promise.reject(error);
 	}
+	if (options.onSettled) {
+		pending = pending.finally(options.onSettled);
+	}
 	// Always observe late rejections so abandoning the await on abort/timeout never leaks an
 	// UnhandledPromiseRejection if the background hook/cleanup rejects afterwards.
 	void pending.catch(error => {
 		if (!waitEnded) return;
+		if (operatorSignal.aborted && error === operatorSignal.reason) return;
 		logger.warn(`Post-commit compaction ${stage} failed after compaction released wait`, {
 			sessionId,
 			error: errorMessage(error),
@@ -189,13 +199,62 @@ export async function awaitPostCommitStage(
 
 	const makeTimeoutError = () => new DOMException(`Compaction timed out during ${stage}`, "TimeoutError");
 	try {
-		await raceWithTimeout(pending, remaining, makeTimeoutError, { signal: operatorSignal });
+		await raceWithTimeout(pending, remaining, makeTimeoutError, {
+			signal: operatorSignal,
+			...(options.onTimeout ? { onTimeout: async () => options.onTimeout?.() } : {}),
+		});
 	} catch (error) {
 		logger.warn(`Post-commit compaction ${stage} did not finish`, {
 			sessionId,
 			aborted: operatorSignal.aborted,
 			timedOut: isTimeoutError(error),
 			error: errorMessage(error),
+		});
+	} finally {
+		waitEnded = true;
+	}
+}
+
+/**
+ * Dispatch `auto_compaction_start` synchronously and bound waiting on its listeners by the
+ * compaction abort signal and preparation deadline. Synchronous dispatch ensures subscribers
+ * receive `auto_compaction_start` as soon as `isCompacting` becomes true, and late listener
+ * completion or rejection after abort/timeout cannot emit out of order or leak unhandled rejections.
+ */
+export async function awaitAutoCompactionStart(
+	sessionId: string,
+	controller: AbortController,
+	deadline: number,
+	dispatch: () => Promise<void>,
+): Promise<void> {
+	const { signal } = controller;
+	signal.throwIfAborted();
+	const makeTimeoutError = () => new DOMException("Compaction timed out during auto_compaction_start", "TimeoutError");
+	const remaining = deadline - performance.now();
+	if (remaining <= 0) {
+		controller.abort(makeTimeoutError());
+		signal.throwIfAborted();
+	}
+	let waitEnded = false;
+	let pending: Promise<void>;
+	try {
+		pending = Promise.resolve(dispatch());
+	} catch (error) {
+		pending = Promise.reject(error);
+	}
+	void pending.catch(error => {
+		if (!waitEnded) return;
+		if (signal.aborted && error === signal.reason) return;
+		logger.warn("Compaction auto_compaction_start listener failed after compaction released wait", {
+			sessionId,
+			error: errorMessage(error),
+		});
+	});
+	try {
+		signal.throwIfAborted();
+		await raceWithTimeout(pending, remaining, makeTimeoutError, {
+			signal,
+			onTimeout: async () => controller.abort(makeTimeoutError()),
 		});
 	} finally {
 		waitEnded = true;

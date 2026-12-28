@@ -32,6 +32,7 @@ import type { Settings } from "../../config/settings";
 import type { ExtensionRunner } from "../../extensibility/extensions";
 import type { AgentSessionEvent } from "../agent-session-types";
 import {
+	awaitAutoCompactionStart,
 	awaitCompactionPreparation,
 	awaitPostCommitStage,
 	type CompactionStageBase,
@@ -40,6 +41,21 @@ import {
 } from "./compaction-stages";
 
 export type PortRemoteCompactionOutcome = "ported" | "aborted" | "timeout" | "skipped";
+
+/** The fields a compaction entry records, taken from a hook's or a summarizer's result. */
+export function compactionRecord(
+	source: Pick<CompactionResult, "summary" | "shortSummary" | "firstKeptEntryId" | "tokensBefore" | "details">,
+	preserveData: Record<string, unknown> | undefined,
+): CompactionResult {
+	return {
+		summary: source.summary,
+		shortSummary: source.shortSummary,
+		firstKeptEntryId: source.firstKeptEntryId,
+		tokensBefore: source.tokensBefore,
+		details: source.details,
+		preserveData,
+	};
+}
 
 /** What compaction commit and remote-port routines read from the session's public surface. */
 export interface CompactionCommitSession {
@@ -57,7 +73,7 @@ export interface CompactionCommitSession {
 
 /** What compaction commit and remote-port routines need beyond the session's public surface. */
 export interface CompactionCommitHost {
-	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
+	emitSessionEvent(event: AgentSessionEvent, options?: { signal?: AbortSignal }): Promise<void>;
 	providerSessionState(): Map<string, ProviderSessionState>;
 	effectiveServiceTier(model: Model): ServiceTier | undefined;
 	baseSystemPrompt(): string[];
@@ -260,16 +276,39 @@ export async function executeRemoteCompactionPort(
 		readonly reserveTokens: number | undefined;
 		readonly controller: AbortController;
 		readonly deadline: number;
+		readonly emitAutoCompactionEnd: (
+			event: Extract<AgentSessionEvent, { type: "auto_compaction_end" }>,
+		) => Promise<void>;
 	},
 ): Promise<PortRemoteCompactionOutcome> {
-	const { entry, source, apiKey, remote, activeProvider, action, reserveTokens, controller, deadline } = params;
+	const {
+		entry,
+		source,
+		apiKey,
+		remote,
+		activeProvider,
+		action,
+		reserveTokens,
+		controller,
+		deadline,
+		emitAutoCompactionEnd,
+	} = params;
 	const stageBase: CompactionStageBase = {
 		mode: "remote_port",
 		reason: "provider_switch",
 		signal: controller.signal,
 	};
+	let startDispatched = false;
 	try {
-		await host.emitSessionEvent({ type: "auto_compaction_start", reason: "provider_switch", action });
+		await runCompactionStage(session.sessionId, { ...stageBase, stage: "auto_compaction_start" }, () =>
+			awaitAutoCompactionStart(session.sessionId, controller, deadline, () => {
+				startDispatched = true;
+				return host.emitSessionEvent(
+					{ type: "auto_compaction_start", reason: "provider_switch", action },
+					{ signal: controller.signal },
+				);
+			}),
+		);
 		const summary = await runCompactionStage(session.sessionId, { ...stageBase, stage: "remote_port" }, () =>
 			awaitCompactionPreparation(controller, deadline, "remote compaction port", () =>
 				summarizeRemoteCompactionWindow(
@@ -312,7 +351,7 @@ export async function executeRemoteCompactionPort(
 			host.afterHistoryCompacted();
 			host.rebasePendingContextSnapshotAfterHistoryRewrite();
 		});
-		await host.emitSessionEvent({
+		await emitAutoCompactionEnd({
 			type: "auto_compaction_end",
 			action,
 			result: {
@@ -338,16 +377,18 @@ export async function executeRemoteCompactionPort(
 			timedOut,
 			error: errorMessage(error),
 		});
-		await host.emitSessionEvent({
-			type: "auto_compaction_end",
-			action,
-			result: undefined,
-			aborted,
-			willRetry: false,
-			errorMessage: aborted
-				? undefined
-				: `Could not summarize the ${remote.provider} compaction for ${activeProvider}: ${errorMessage(error)}`,
-		});
+		if (startDispatched) {
+			await emitAutoCompactionEnd({
+				type: "auto_compaction_end",
+				action,
+				result: undefined,
+				aborted,
+				willRetry: false,
+				errorMessage: aborted
+					? undefined
+					: `Could not summarize the ${remote.provider} compaction for ${activeProvider}: ${errorMessage(error)}`,
+			});
+		}
 		if (aborted) return "aborted";
 		if (timedOut) return "timeout";
 		return "skipped";

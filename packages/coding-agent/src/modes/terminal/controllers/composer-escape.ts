@@ -124,7 +124,7 @@ export class ComposerEscape {
 	#abortViewMaintenance(): boolean {
 		const viewSession = this.ctx.viewSession;
 		let aborted = false;
-		if (viewSession.isCompacting) {
+		if (viewSession.isCompacting || viewSession.hasAbortableCompaction) {
 			safeAbort("compaction", () => viewSession.abortCompaction());
 			aborted = true;
 		}
