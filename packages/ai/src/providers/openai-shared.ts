@@ -2,7 +2,7 @@ import type { Effort } from "@veyyon/catalog/effort";
 import { toFirepassWireModelId, toFireworksWireModelId } from "@veyyon/catalog/fireworks-model-id";
 import { isGlm52ReasoningEffortModelId } from "@veyyon/catalog/identity";
 import { getSupportedEfforts } from "@veyyon/catalog/model-thinking";
-import { emptyCost, inheritUsageCarryovers, scaleUsageCost } from "@veyyon/catalog/models";
+import { emptyCost, inheritUsageCarryovers, markAuthoritativeUsageCost, scaleUsageCost } from "@veyyon/catalog/models";
 import type {
 	OpenAICompat,
 	OpenAIReasoningDisableMode,
@@ -403,6 +403,55 @@ export function applyOpenAIResponsesServiceTierCost(
 	const served = typeof responseServiceTier === "string" ? responseServiceTier : (requestServiceTier ?? undefined);
 	const multiplier = getOpenAIResponsesServiceTierCostMultiplier(served);
 	scaleUsageCost(usage, multiplier);
+}
+
+/**
+ * Reconcile token-price estimates with OpenRouter's authoritative account charge.
+ *
+ * Scales the delivered attempt's component costs proportionally to match the
+ * reported charge (or assigns it to `input` when catalog pricing is zero or
+ * unavailable) while preserving any carried `usage.discarded?.cost` in
+ * `usage.cost.total`.
+ */
+export function applyOpenRouterReportedCost(model: Pick<Model, "provider">, usage: Usage, rawUsage: unknown): void {
+	if (model.provider !== "openrouter" || typeof rawUsage !== "object" || rawUsage === null) return;
+	const reportedCost = Reflect.get(rawUsage, "cost");
+	if (typeof reportedCost !== "number" || !Number.isFinite(reportedCost) || reportedCost < 0) return;
+
+	const normalizedCost = reportedCost === 0 ? 0 : reportedCost;
+	const estimatedAttemptCost = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;
+	const hasValidComponents =
+		usage.cost.input >= 0 && usage.cost.output >= 0 && usage.cost.cacheRead >= 0 && usage.cost.cacheWrite >= 0;
+	if (normalizedCost > 0 && hasValidComponents && Number.isFinite(estimatedAttemptCost) && estimatedAttemptCost > 0) {
+		const input = (usage.cost.input / estimatedAttemptCost) * normalizedCost;
+		const output = (usage.cost.output / estimatedAttemptCost) * normalizedCost;
+		const cacheRead = (usage.cost.cacheRead / estimatedAttemptCost) * normalizedCost;
+		const cacheWrite = (usage.cost.cacheWrite / estimatedAttemptCost) * normalizedCost;
+		if (
+			Number.isFinite(input) &&
+			Number.isFinite(output) &&
+			Number.isFinite(cacheRead) &&
+			Number.isFinite(cacheWrite)
+		) {
+			usage.cost.input = input;
+			usage.cost.output = output;
+			usage.cost.cacheRead = cacheRead;
+			usage.cost.cacheWrite = cacheWrite;
+		} else {
+			usage.cost.input = normalizedCost;
+			usage.cost.output = 0;
+			usage.cost.cacheRead = 0;
+			usage.cost.cacheWrite = 0;
+		}
+	} else {
+		// Keep legacy component-only aggregators additive when catalog pricing is unavailable.
+		usage.cost.input = normalizedCost;
+		usage.cost.output = 0;
+		usage.cost.cacheRead = 0;
+		usage.cost.cacheWrite = 0;
+	}
+	usage.cost.total = normalizedCost + (usage.discarded?.cost ?? 0);
+	markAuthoritativeUsageCost(usage);
 }
 
 export interface OpenAIUsageAccountingInput {
