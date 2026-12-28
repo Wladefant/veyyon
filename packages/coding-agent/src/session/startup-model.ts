@@ -97,6 +97,40 @@ function excludeDisabledProviders(models: readonly Model[], disabledProviders: R
 	return models.filter(model => !disabledProviders.has(model.provider.trim().toLowerCase()));
 }
 
+const UNMATCHED_MODEL_RESULT: ParsedModelResult = {
+	model: undefined,
+	thinkingLevel: undefined,
+	warning: undefined,
+	explicitThinkingLevel: false,
+};
+
+/**
+ * Return the disabled provider explicitly pinned by `pattern` (`<provider>/...`), if any.
+ *
+ * A provider pin takes precedence over a gateway's identically spelled flat model id (for example,
+ * `disabled/foo` must not silently match `gateway`'s `disabled/foo` when `disabled` is disabled,
+ * while `gateway/disabled/foo` pins `gateway` and still resolves).
+ */
+function disabledProviderPin(pattern: string, disabledProviders: ReadonlySet<string>): string | undefined {
+	if (disabledProviders.size === 0) return undefined;
+	const selector = pattern.trim();
+	const slash = selector.indexOf("/");
+	if (slash <= 0) return undefined;
+	const pin = selector.slice(0, slash).trim().toLowerCase();
+	return disabledProviders.has(pin) ? pin : undefined;
+}
+
+/** Parse a model pattern while rejecting explicit pins to disabled providers. */
+function parseEnabledModelPattern(
+	pattern: string,
+	availableModels: readonly Model[],
+	matchPreferences: ModelMatchPreferences,
+	disabledProviders: ReadonlySet<string>,
+): ParsedModelResult {
+	if (disabledProviderPin(pattern, disabledProviders)) return UNMATCHED_MODEL_RESULT;
+	return parseModelPattern(pattern, availableModels, matchPreferences);
+}
+
 /**
  * Best-effort preconnect to the model's API host. Bun's `fetch.preconnect` primes DNS + TCP +
  * TLS + H2 so the first real request reuses the warm connection. Errors are swallowed:
@@ -125,12 +159,13 @@ function installPatternFallbackChain(
 	laterPatterns: readonly string[],
 	availableModels: readonly Model[],
 	matchPreferences: ModelMatchPreferences,
+	disabledProviders: ReadonlySet<string>,
 ): string | undefined {
 	const primarySelector = formatModelSelectorValue(formatModelStringWithRouting(primary.model), primary.thinkingLevel);
 	const seenSelectors = new Set<string>([primarySelector]);
 	const fallbackSelectors: string[] = [];
 	for (const fallbackPattern of laterPatterns) {
-		const fallback = parseModelPattern(fallbackPattern, availableModels, matchPreferences);
+		const fallback = parseEnabledModelPattern(fallbackPattern, availableModels, matchPreferences, disabledProviders);
 		if (!fallback.model) continue;
 		const fallbackSelector = formatModelSelectorValue(
 			formatModelStringWithRouting(fallback.model),
@@ -459,14 +494,23 @@ export class StartupModelSelection {
 		// won't resolve against the static-only registry. Do a synchronous cache-aware discovery
 		// pass and retry before reporting failure. This mirrors the non-explicit fallback in
 		// `#resolveFallbackModel`.
-		if (!expandedModelPatterns.some(pattern => parseModelPattern(pattern, availableModels, matchPreferences).model)) {
+		if (
+			!expandedModelPatterns.some(
+				pattern => parseEnabledModelPattern(pattern, availableModels, matchPreferences, disabledProviders).model,
+			)
+		) {
 			await logger.time("resolveExplicitModelDiscovery", () => modelRegistry.refresh("online-if-uncached"));
 			availableModels = excludeDisabledProviders(modelRegistry.getAll(), disabledProviders);
 		}
 		for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
-			const primary = parseModelPattern(expandedModelPatterns[patternIndex], availableModels, matchPreferences);
+			const primary = parseEnabledModelPattern(
+				expandedModelPatterns[patternIndex],
+				availableModels,
+				matchPreferences,
+				disabledProviders,
+			);
 			if (!isMatched(primary)) continue;
-			const authFallback = await this.#authFallback(primary, availableModels, matchPreferences);
+			const authFallback = await this.#authFallback(primary, availableModels, matchPreferences, disabledProviders);
 			const selected = authFallback ?? primary;
 			if (authFallback === undefined && options.modelPatternFallbackChain) {
 				this.modelPatternFallbackKey = installPatternFallbackChain(
@@ -475,6 +519,7 @@ export class StartupModelSelection {
 					expandedModelPatterns.slice(patternIndex + 1),
 					availableModels,
 					matchPreferences,
+					disabledProviders,
 				);
 			}
 			if (selected.explicitThinkingLevel) {
@@ -488,6 +533,34 @@ export class StartupModelSelection {
 		// what sent a real investigation into model allowlists for a day (BACKLOG
 		// AUTH-FAILURE-BLAMES-MODEL-ID). The classification is `modelResolutionFailureMessage`,
 		// under test.
+		const allModels = modelRegistry.getAll();
+		const matchedDisabledProviders: string[] = [];
+		const seenDisabledProviders = new Set<string>();
+		const addDisabledProvider = (provider: string) => {
+			const normalized = provider.trim().toLowerCase();
+			if (!normalized || seenDisabledProviders.has(normalized)) return;
+			seenDisabledProviders.add(normalized);
+			matchedDisabledProviders.push(provider.trim());
+		};
+		if (disabledProviders.size > 0) {
+			for (const pattern of expandedModelPatterns) {
+				const pinned = disabledProviderPin(pattern, disabledProviders);
+				if (pinned) {
+					addDisabledProvider(pinned);
+					continue;
+				}
+				const unfiltered = parseModelPattern(pattern, allModels, matchPreferences);
+				if (unfiltered.model && disabledProviders.has(unfiltered.model.provider.trim().toLowerCase())) {
+					addDisabledProvider(unfiltered.model.provider);
+				}
+			}
+		}
+		const disabledRegistryProviders =
+			disabledProviders.size === 0
+				? []
+				: [...new Set(allModels.map(model => model.provider))].filter(provider =>
+						disabledProviders.has(provider.trim().toLowerCase()),
+					);
 		const failureView: ModelRegistryView =
 			disabledProviders.size === 0
 				? modelRegistry
@@ -497,7 +570,10 @@ export class StartupModelSelection {
 						getAvailable: () => excludeDisabledProviders(modelRegistry.getAvailable(), disabledProviders),
 						getError: () => modelRegistry.getError?.(),
 					};
-		this.#fallbackMessage = modelResolutionFailureMessage(this.#deferredPatterns, failureView);
+		this.#fallbackMessage = modelResolutionFailureMessage(this.#deferredPatterns, failureView, {
+			disabledProviders: disabledRegistryProviders,
+			matchedDisabledProviders,
+		});
 	}
 
 	/**
@@ -508,12 +584,18 @@ export class StartupModelSelection {
 		primary: MatchedModel,
 		availableModels: readonly Model[],
 		matchPreferences: ModelMatchPreferences,
+		disabledProviders: ReadonlySet<string>,
 	): Promise<MatchedModel | undefined> {
 		const { options, modelRegistry } = this.#inputs;
 		if (!options.modelPatternAuthFallback) return undefined;
 		const primaryKey = await modelRegistry.getApiKey(primary.model);
 		if (primaryKey === kNoAuth || isAuthenticated(primaryKey)) return undefined;
-		const fallback = parseModelPattern(options.modelPatternAuthFallback, availableModels, matchPreferences);
+		const fallback = parseEnabledModelPattern(
+			options.modelPatternAuthFallback,
+			availableModels,
+			matchPreferences,
+			disabledProviders,
+		);
 		if (!isMatched(fallback)) return undefined;
 		const fallbackKey = await modelRegistry.getApiKey(fallback.model);
 		return isAuthenticated(fallbackKey) ? fallback : undefined;

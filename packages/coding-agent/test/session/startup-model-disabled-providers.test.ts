@@ -108,8 +108,9 @@ describe("StartupModelSelection deferred disabled provider filtering", () => {
 		});
 
 		expect(selection.model).toBeUndefined();
-		expect(selection.fallbackMessage).toContain('Model "disabled-provider/target-model" not found');
+		expect(selection.fallbackMessage).toContain('Provider "disabled-provider" is disabled in settings');
 		expect(selection.fallbackMessage).not.toContain("auth-broker login disabled-provider");
+		expect(selection.fallbackMessage).not.toContain("not found");
 	});
 
 	test("normalizes mixed case and surrounding whitespace in disabledProviders", async () => {
@@ -258,8 +259,186 @@ describe("StartupModelSelection deferred disabled provider filtering", () => {
 		expect(blockedAfterDiscovery.selection.fallbackMessage).toBeDefined();
 	});
 
+	test("rejects disabled provider pins colliding with gateway flat IDs across primary, auth fallback, and retry chains", async () => {
+		const gatewayCollisionModels = [
+			makeModel("disabled", "foo"),
+			makeModel("gateway", "disabled/foo"),
+			makeModel("enabled", "first"),
+			makeModel("enabled", "last"),
+		];
+
+		// Primary pattern: `disabled/foo` must not silently select `gateway -> disabled/foo`,
+		// must not suppress discovery, and must report the disabled provider.
+		const blockedPrimary = await resolveDeferred({
+			modelPattern: "disabled/foo",
+			disabledProviders: ["disabled"],
+			registry: {
+				initialModels: [makeModel("disabled", "foo"), makeModel("gateway", "disabled/foo")],
+			},
+		});
+		expect(blockedPrimary.getRefreshCalls()).toBe(1);
+		expect(blockedPrimary.selection.model).toBeUndefined();
+		expect(blockedPrimary.selection.fallbackMessage).toContain('Provider "disabled" is disabled in settings');
+
+		// Positive control: `gateway/disabled/foo` pins the enabled gateway and resolves.
+		const explicitGateway = await resolveDeferred({
+			modelPattern: "gateway/disabled/foo",
+			disabledProviders: ["disabled"],
+			registry: {
+				initialModels: [makeModel("disabled", "foo"), makeModel("gateway", "disabled/foo")],
+			},
+		});
+		expect(explicitGateway.getRefreshCalls()).toBe(0);
+		expect(explicitGateway.selection.model?.provider).toBe("gateway");
+		expect(explicitGateway.selection.model?.id).toBe("disabled/foo");
+		expect(explicitGateway.selection.fallbackMessage).toBeUndefined();
+
+		// Auth fallback: `disabled/foo` must not fall back to `gateway -> disabled/foo`.
+		const blockedAuthFallback = await resolveDeferred({
+			modelPattern: "unauthed/primary",
+			modelPatternAuthFallback: "disabled/foo",
+			disabledProviders: ["disabled"],
+			registry: {
+				initialModels: [
+					makeModel("unauthed", "primary"),
+					makeModel("disabled", "foo"),
+					makeModel("gateway", "disabled/foo"),
+				],
+				apiKeys: {
+					unauthed: undefined,
+					disabled: "disabled-key",
+					gateway: "gateway-key",
+				},
+			},
+		});
+		expect(blockedAuthFallback.selection.model?.provider).toBe("unauthed");
+		expect(blockedAuthFallback.selection.model?.id).toBe("primary");
+
+		// Positive control for auth fallback: `gateway/disabled/foo` resolves when `gateway` is enabled.
+		const allowedAuthFallback = await resolveDeferred({
+			modelPattern: "unauthed/primary",
+			modelPatternAuthFallback: "gateway/disabled/foo",
+			disabledProviders: ["disabled"],
+			registry: {
+				initialModels: [
+					makeModel("unauthed", "primary"),
+					makeModel("disabled", "foo"),
+					makeModel("gateway", "disabled/foo"),
+				],
+				apiKeys: {
+					unauthed: undefined,
+					disabled: "disabled-key",
+					gateway: "gateway-key",
+				},
+			},
+		});
+		expect(allowedAuthFallback.selection.model?.provider).toBe("gateway");
+		expect(allowedAuthFallback.selection.model?.id).toBe("disabled/foo");
+
+		// Retry fallback chain: `disabled/foo` is omitted rather than matching `gateway -> disabled/foo`.
+		const blockedChain = await resolveDeferred({
+			modelPattern: "enabled/first,disabled/foo,enabled/last",
+			disabledProviders: ["disabled"],
+			modelPatternFallbackChain: true,
+			registry: {
+				initialModels: gatewayCollisionModels,
+			},
+		});
+		expect(blockedChain.selection.model?.provider).toBe("enabled");
+		expect(blockedChain.selection.model?.id).toBe("first");
+		expect(blockedChain.settings.get("retry.fallbackChains")["enabled/first"]).toEqual(["enabled/last"]);
+
+		// Positive control for retry fallback chain: `gateway/disabled/foo` is preserved.
+		const allowedChain = await resolveDeferred({
+			modelPattern: "enabled/first,disabled/foo,gateway/disabled/foo,enabled/last",
+			disabledProviders: ["disabled"],
+			modelPatternFallbackChain: true,
+			registry: {
+				initialModels: gatewayCollisionModels,
+			},
+		});
+		expect(allowedChain.settings.get("retry.fallbackChains")["enabled/first"]).toEqual([
+			"gateway/disabled/foo",
+			"enabled/last",
+		]);
+	});
+
+	test("reports disabled provider instead of blaming missing credentials on an unrelated provider", async () => {
+		const pinned = await resolveDeferred({
+			modelPattern: "disabled/target",
+			disabledProviders: ["disabled"],
+			registry: {
+				initialModels: [makeModel("disabled", "target"), makeModel("enabled", "other")],
+				apiKeys: {
+					disabled: "disabled-key",
+					enabled: undefined,
+				},
+			},
+		});
+		expect(pinned.selection.model).toBeUndefined();
+		expect(pinned.selection.fallbackMessage).toContain('Provider "disabled" is disabled in settings');
+		expect(pinned.selection.fallbackMessage).not.toContain("authentication failure");
+		expect(pinned.selection.fallbackMessage).not.toContain("auth-broker login");
+		expect(pinned.selection.fallbackMessage).not.toContain("enabled");
+
+		const bare = await resolveDeferred({
+			modelPattern: "only-on-disabled",
+			disabledProviders: ["disabled"],
+			registry: {
+				initialModels: [makeModel("disabled", "only-on-disabled"), makeModel("enabled", "other")],
+				apiKeys: {
+					disabled: "disabled-key",
+					enabled: undefined,
+				},
+			},
+		});
+		expect(bare.selection.model).toBeUndefined();
+		expect(bare.selection.fallbackMessage).toContain('Provider "disabled" is disabled in settings');
+		expect(bare.selection.fallbackMessage).not.toContain("authentication failure");
+		expect(bare.selection.fallbackMessage).not.toContain("auth-broker login");
+		expect(bare.selection.fallbackMessage).not.toContain("enabled");
+	});
+
+	test("reports disabled providers rather than an empty registry when every provider is disabled", async () => {
+		const pinnedAllDisabled = await resolveDeferred({
+			modelPattern: "disabled/target",
+			disabledProviders: ["disabled"],
+			registry: {
+				initialModels: [makeModel("disabled", "target")],
+			},
+		});
+		expect(pinnedAllDisabled.selection.model).toBeUndefined();
+		expect(pinnedAllDisabled.selection.fallbackMessage).toContain('Provider "disabled" is disabled in settings');
+		expect(pinnedAllDisabled.selection.fallbackMessage).not.toContain("registry is empty");
+
+		const unmatchedAllDisabled = await resolveDeferred({
+			modelPattern: "nonexistent-model",
+			disabledProviders: ["disabled"],
+			registry: {
+				initialModels: [makeModel("disabled", "target")],
+			},
+		});
+		expect(unmatchedAllDisabled.selection.model).toBeUndefined();
+		expect(unmatchedAllDisabled.selection.fallbackMessage).toContain("disabled in settings");
+		expect(unmatchedAllDisabled.selection.fallbackMessage).toContain("disabled");
+		expect(unmatchedAllDisabled.selection.fallbackMessage).not.toContain("registry is empty");
+	});
+
 	test("continues resolving enabled providers normally when disabledProviders is empty or unrelated", async () => {
-		const { selection, getRefreshCalls } = await resolveDeferred({
+		const emptyDisabled = await resolveDeferred({
+			modelPattern: "enabled-provider/target-model",
+			disabledProviders: [],
+			registry: {
+				initialModels: [makeModel("enabled-provider", "target-model")],
+			},
+		});
+
+		expect(emptyDisabled.getRefreshCalls()).toBe(0);
+		expect(emptyDisabled.selection.model?.provider).toBe("enabled-provider");
+		expect(emptyDisabled.selection.model?.id).toBe("target-model");
+		expect(emptyDisabled.selection.fallbackMessage).toBeUndefined();
+
+		const unrelatedDisabled = await resolveDeferred({
 			modelPattern: "enabled-provider/target-model",
 			disabledProviders: ["unrelated-provider"],
 			registry: {
@@ -267,9 +446,9 @@ describe("StartupModelSelection deferred disabled provider filtering", () => {
 			},
 		});
 
-		expect(getRefreshCalls()).toBe(0);
-		expect(selection.model?.provider).toBe("enabled-provider");
-		expect(selection.model?.id).toBe("target-model");
-		expect(selection.fallbackMessage).toBeUndefined();
+		expect(unrelatedDisabled.getRefreshCalls()).toBe(0);
+		expect(unrelatedDisabled.selection.model?.provider).toBe("enabled-provider");
+		expect(unrelatedDisabled.selection.model?.id).toBe("target-model");
+		expect(unrelatedDisabled.selection.fallbackMessage).toBeUndefined();
 	});
 });
