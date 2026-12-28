@@ -658,6 +658,111 @@ export async function awaitCliCompletion(command: Promise<void>): Promise<void> 
 	}
 }
 
+export interface StdioDisconnectStream {
+	on(event: "error", listener: (error: unknown) => void): unknown;
+	off(event: "error", listener: (error: unknown) => void): unknown;
+}
+
+export interface StdioDisconnectProcess {
+	platform?: NodeJS.Platform;
+	exitCode?: number | string | null;
+	on(event: "SIGPIPE", listener: () => void): unknown;
+	off(event: "SIGPIPE", listener: () => void): unknown;
+	exit?(code?: number): never;
+}
+
+export interface StdioDisconnectOptions {
+	stdout?: StdioDisconnectStream;
+	proc?: StdioDisconnectProcess;
+	onDisconnect?: (reason: "EPIPE" | "SIGPIPE", error?: unknown) => void;
+	onUnhandledError?: (error: unknown) => void;
+}
+
+const disconnectedStdoutStreams = new WeakSet<object>();
+
+/** Whether `error` is a broken-pipe (`EPIPE`) failure from a closed downstream reader. */
+export function isBrokenPipeError(error: unknown): boolean {
+	if (error === null || typeof error !== "object") return false;
+	return (error as { code?: unknown }).code === "EPIPE";
+}
+
+/** Whether `stream` has already observed a broken-pipe disconnect. */
+export function isStdoutDisconnected(stream: object = process.stdout): boolean {
+	return disconnectedStdoutStreams.has(stream);
+}
+
+/**
+ * Handle broken stdout pipes (`EPIPE` / `SIGPIPE`) so one-shot CLI runs exit cleanly
+ * when a downstream consumer closes early (e.g. `veyyon --help | head`).
+ *
+ * Non-`EPIPE` stream errors are never swallowed: they are routed to `onUnhandledError`
+ * when supplied, or rethrown so they surface normally. Returns an idempotent dispose
+ * callback that detaches all registered listeners.
+ */
+export function registerStdioDisconnectHandling(options?: StdioDisconnectOptions): () => void {
+	const stdout: StdioDisconnectStream = options?.stdout ?? process.stdout;
+	const proc: StdioDisconnectProcess = options?.proc ?? process;
+	const onDisconnect =
+		options?.onDisconnect ??
+		(() => {
+			proc.exitCode = 0;
+			proc.exit?.(0);
+		});
+
+	let disconnected = false;
+	let disposed = false;
+	let sigpipeRegistered = false;
+
+	const triggerDisconnect = (reason: "EPIPE" | "SIGPIPE", error?: unknown): void => {
+		disconnectedStdoutStreams.add(stdout);
+		if (disconnected) return;
+		disconnected = true;
+		onDisconnect(reason, error);
+	};
+
+	const handleStdoutError = (error: unknown): void => {
+		if (isBrokenPipeError(error)) {
+			triggerDisconnect("EPIPE", error);
+			return;
+		}
+		if (options?.onUnhandledError) {
+			options.onUnhandledError(error);
+			return;
+		}
+		throw error;
+	};
+
+	const handleSigpipe = (): void => {
+		triggerDisconnect("SIGPIPE");
+	};
+
+	stdout.on("error", handleStdoutError);
+
+	const platform = proc.platform ?? process.platform;
+	if (platform !== "win32") {
+		try {
+			proc.on("SIGPIPE", handleSigpipe);
+			sigpipeRegistered = true;
+		} catch {
+			// Platform or runtime does not support SIGPIPE listeners.
+		}
+	}
+
+	return () => {
+		if (disposed) return;
+		disposed = true;
+		stdout.off("error", handleStdoutError);
+		if (sigpipeRegistered) {
+			sigpipeRegistered = false;
+			try {
+				proc.off("SIGPIPE", handleSigpipe);
+			} catch {
+				// Ignore teardown errors when SIGPIPE removal is unsupported.
+			}
+		}
+	};
+}
+
 // Floating call instead of top-level await: TLA forces `--bytecode` (CJS
 // lowering) builds to fail, and the entrypoint needs nothing after this.
 // The catch mirrors what an unhandled TLA rejection produced: error report to
@@ -667,7 +772,13 @@ export async function awaitCliCompletion(command: Promise<void>): Promise<void> 
 // their entry with `import.meta.main === false`, so the worker-host dispatch
 // is admitted via `!Bun.isMainThread`.
 if (isProcessEntry || !Bun.isMainThread) {
+	if (isProcessEntry) {
+		registerStdioDisconnectHandling();
+	}
 	awaitCliCompletion(runCli(process.argv.slice(2))).catch((err: unknown) => {
+		if (isBrokenPipeError(err)) {
+			process.exit(0);
+		}
 		process.stderr.write(
 			formatCliFatal(err, {
 				stack: process.env.VEYYON_STACK === "1",
