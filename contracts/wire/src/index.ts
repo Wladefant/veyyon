@@ -17,6 +17,7 @@
 
 import type {
 	AnthropicFallbackContent,
+	AnthropicServerToolContent,
 	ImageContent as ModelImageContent,
 	RedactedThinkingContent as ModelRedactedThinkingContent,
 	TextContent as ModelTextContent,
@@ -64,12 +65,15 @@ export type ToolCallContent = Pick<ToolCall, "type" | "id" | "name" | "arguments
  */
 export type FallbackContent = Pick<AnthropicFallbackContent, "type" | "from" | "to">;
 
+export type ServerToolContent = Pick<AnthropicServerToolContent, "type" | "block">;
+
 export type AssistantContent =
 	| TextContent
 	| ThinkingContent
 	| RedactedThinkingContent
 	| ToolCallContent
 	| FallbackContent
+	| ServerToolContent
 	| ImageContent;
 
 /**

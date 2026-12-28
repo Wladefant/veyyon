@@ -84,6 +84,15 @@ const BLOCKS: { [K in Block["type"]]: Variant[] } = {
 			block: () => ({ type: "fallback", from: { model: "a" }, to: { model: "b" } }),
 		},
 	],
+	anthropicServerTool: [
+		{
+			label: "server tool",
+			block: id => ({
+				type: "anthropicServerTool",
+				block: { type: "server_tool_use", id: `srv_${id}`, name: "web_search", input: { query: id } },
+			}),
+		},
+	],
 };
 
 const VARIANTS = Object.values(BLOCKS).flat();

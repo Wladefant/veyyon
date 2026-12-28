@@ -11,7 +11,7 @@
  * `scope`, tool `strict`/`eager_input_streaming`, mid-conversation `system`
  * role) are first-class here instead of being patched in via casts.
  */
-import type { StopDetails } from "@veyyon/model/message";
+import type { AnthropicServerToolContent, StopDetails } from "@veyyon/model/message";
 import type { TokenTaskBudget } from "../types";
 
 // ─── Cache control ──────────────────────────────────────────────────────────
@@ -89,6 +89,8 @@ export type FallbackBlockParam = {
 	to: { model: string };
 };
 
+export type ServerToolBlockParam = AnthropicServerToolContent["block"];
+
 export type ContentBlockParam =
 	| TextBlockParam
 	| ImageBlockParam
@@ -96,7 +98,8 @@ export type ContentBlockParam =
 	| ToolResultBlockParam
 	| ThinkingBlockParam
 	| RedactedThinkingBlockParam
-	| FallbackBlockParam;
+	| FallbackBlockParam
+	| ServerToolBlockParam;
 
 /**
  * A single conversation turn.

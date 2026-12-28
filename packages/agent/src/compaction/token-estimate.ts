@@ -15,7 +15,7 @@
  */
 
 import type { AssistantMessage, ImageContent, TextContent, VideoContent } from "@veyyon/ai";
-import { stringifyJson } from "@veyyon/utils/json";
+import { stringifyJson, stringifyJsonSafe } from "@veyyon/utils/json";
 import { isRecord } from "@veyyon/utils/type-guards";
 import { countTokens } from "../tokenizer";
 import type { AgentMessage } from "../types";
@@ -235,6 +235,12 @@ function walkAssistant(
 				// Encrypted reasoning blob the provider still bills for on replay;
 				// excluded from the compaction floor for the same reason as above.
 				if (!options?.excludeEncryptedReasoning) sink(block.data);
+				break;
+			case "anthropicServerTool":
+				// Persisted server-tool blocks (`server_tool_use`, `web_search_tool_result`)
+				// are replayed verbatim on same-provider Anthropic turns and billed by the
+				// provider, so their serialized payload counts toward the estimate.
+				sink(stringifyJsonSafe(block.block));
 				break;
 		}
 	}

@@ -269,6 +269,10 @@ const ASSISTANT_BLOCKS: { [K in AssistantBlock["type"]]: Extract<AssistantBlock,
 	thinking: { type: "thinking", thinking: "reasoned" },
 	redactedThinking: { type: "redactedThinking", data: "REDACTED" },
 	fallback: { type: "fallback", from: { model: "sonnet" }, to: { model: "haiku" } },
+	anthropicServerTool: {
+		type: "anthropicServerTool",
+		block: { type: "server_tool_use", id: "srv-7", name: "web_search", input: { query: "q" } },
+	},
 	toolCall: { type: "toolCall", id: "call-7", name: "write", arguments: { path: "/b" } },
 	image: { type: "image", data: "SU1H", mimeType: "image/png" },
 };
@@ -280,6 +284,9 @@ const ASSISTANT_PARTS: { [K in AssistantBlock["type"]]: OtelPartShape[] } = {
 	// The fallback marker is an Anthropic routing boundary, not content a
 	// reader of the turn can act on, and it carries no text to export.
 	fallback: [],
+	// Persisted Anthropic server-tool blocks are provider-internal replay
+	// payloads and are omitted from generic OTel message parts.
+	anthropicServerTool: [],
 	toolCall: [{ type: "tool_call", id: "call-7", name: "write", arguments: { path: "/b" } }],
 	image: [{ type: "blob", modality: "image", mime_type: "image/png", content: "SU1H" }],
 };
@@ -325,7 +332,7 @@ describe("every content block kind reaches an exported turn or is a recorded omi
 				exportedParts(assistant([block])).length === 0 ? `assistant:${kind}` : undefined,
 			),
 		].filter((kind): kind is string => kind !== undefined);
-		expect(dropped).toEqual(["assistant:fallback"]);
+		expect(dropped).toEqual(["assistant:fallback", "assistant:anthropicServerTool"]);
 	});
 });
 

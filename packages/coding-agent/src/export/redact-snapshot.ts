@@ -178,6 +178,13 @@ function redactShareMessage(o: SecretObfuscator, message: AgentMessage): AgentMe
 								];
 							case "image":
 								return [{ ...block }];
+							case "anthropicServerTool":
+								return [
+									{
+										...block,
+										block: mapJsonStrings(block.block, text => o.obfuscate(text)),
+									},
+								];
 							default:
 								return block satisfies never;
 						}

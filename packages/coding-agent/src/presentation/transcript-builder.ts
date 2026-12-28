@@ -265,6 +265,8 @@ export function assistantSegments(
 			case "image":
 				segments.push({ kind: "image", mimeType: block.mimeType, altText: "Generated image" });
 				break;
+			case "anthropicServerTool":
+				break;
 			default: {
 				const exhaustive: never = block;
 				throw new Error(`Unhandled assistant content type: ${(exhaustive as { type: string }).type}`);

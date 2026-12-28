@@ -287,6 +287,8 @@ function snapshotAssistantContentBlock(block: AssistantContentBlock, mode: Snaps
 			return { ...block };
 		case "fallback":
 			return { ...block, from: { ...block.from }, to: { ...block.to } };
+		case "anthropicServerTool":
+			return mode === "delta" ? { ...block } : { ...block, block: structuredCloneJSON(block.block) };
 		case "toolCall":
 			return mode === "delta" ? { ...block } : { ...block, arguments: structuredCloneJSON(block.arguments) };
 		case "image":

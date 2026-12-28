@@ -6,6 +6,7 @@ import { captureRequestHeaders, resolvePromptCacheKey } from "../auth-gateway/ht
 import { gatewayResponseStream } from "../auth-gateway/response-stream";
 import * as AIError from "../error";
 import type {
+	AnthropicServerToolContent,
 	AssistantMessage,
 	AssistantMessageEventStream,
 	Message,
@@ -182,10 +183,86 @@ function walkUserContent(
 	return messages;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	if (!isRecord(value)) return false;
+	const proto = Object.getPrototypeOf(value);
+	return proto === Object.prototype || proto === null;
+}
+
+function isValidWebSearchResultItem(item: unknown): boolean {
+	return (
+		isPlainObject(item) &&
+		Object.hasOwn(item, "type") &&
+		item.type === "web_search_result" &&
+		Object.hasOwn(item, "url") &&
+		typeof item.url === "string" &&
+		Object.hasOwn(item, "title") &&
+		typeof item.title === "string" &&
+		Object.hasOwn(item, "encrypted_content") &&
+		typeof item.encrypted_content === "string"
+	);
+}
+
+function isValidWebSearchToolResultContent(content: unknown): boolean {
+	if (Array.isArray(content)) {
+		return content.every(isValidWebSearchResultItem);
+	}
+	return (
+		isPlainObject(content) &&
+		Object.hasOwn(content, "type") &&
+		content.type === "web_search_tool_result_error" &&
+		Object.hasOwn(content, "error_code") &&
+		typeof content.error_code === "string" &&
+		content.error_code.length > 0
+	);
+}
+
+function parseAnthropicServerToolBlock(block: Record<string, unknown>): AnthropicServerToolContent | undefined {
+	if (!Object.hasOwn(block, "type")) return undefined;
+	if (block.type === "server_tool_use") {
+		if (!Object.hasOwn(block, "id") || typeof block.id !== "string" || block.id.length === 0) return undefined;
+		if (!Object.hasOwn(block, "name") || typeof block.name !== "string" || block.name.length === 0) return undefined;
+		const hasInput = Object.hasOwn(block, "input");
+		if (hasInput && block.input !== undefined && block.input !== null && !isPlainObject(block.input)) {
+			return undefined;
+		}
+		return {
+			type: "anthropicServerTool",
+			block: {
+				...block,
+				type: "server_tool_use",
+				id: block.id,
+				name: block.name,
+				...(hasInput && block.input !== undefined ? { input: block.input as Record<string, unknown> | null } : {}),
+			},
+		};
+	}
+	if (block.type === "web_search_tool_result") {
+		if (
+			!Object.hasOwn(block, "tool_use_id") ||
+			typeof block.tool_use_id !== "string" ||
+			block.tool_use_id.length === 0
+		) {
+			return undefined;
+		}
+		if (!Object.hasOwn(block, "content") || !isValidWebSearchToolResultContent(block.content)) return undefined;
+		return {
+			type: "anthropicServerTool",
+			block: {
+				...block,
+				type: "web_search_tool_result",
+				tool_use_id: block.tool_use_id,
+				content: block.content,
+			},
+		};
+	}
+	return undefined;
+}
+
 function walkAssistantContent(
 	blocks: string | AnthropicAssistantContentBlock[],
-): (TextContent | ThinkingContent | RedactedThinkingContent | ToolCall)[] {
-	const out: (TextContent | ThinkingContent | RedactedThinkingContent | ToolCall)[] = [];
+): (TextContent | ThinkingContent | RedactedThinkingContent | AnthropicServerToolContent | ToolCall)[] {
+	const out: (TextContent | ThinkingContent | RedactedThinkingContent | AnthropicServerToolContent | ToolCall)[] = [];
 	if (typeof blocks === "string") {
 		if (blocks.length > 0) out.push({ type: "text", text: blocks });
 		return out;
@@ -213,7 +290,12 @@ function walkAssistantContent(
 				});
 				break;
 			default: {
-				// Unknown assistant variant (server_tool_use, mcp_tool_use, …).
+				const serverTool = isRecord(block) ? parseAnthropicServerToolBlock(block) : undefined;
+				if (serverTool) {
+					out.push(serverTool);
+					break;
+				}
+				// Unknown assistant variant (mcp_tool_use, malformed server_tool_use, …).
 				// Flatten to a text placeholder; warn once per unknown type.
 				const unknown = block as { type: string };
 				warnUnknownBlockType("assistant", unknown.type);
@@ -459,6 +541,9 @@ function encodeContentBlocks(message: AssistantMessage): Record<string, unknown>
 			case "redactedThinking":
 				blocks.push({ type: "redacted_thinking", data: c.data });
 				break;
+			case "anthropicServerTool":
+				blocks.push(c.block);
+				break;
 			case "toolCall":
 				blocks.push({ type: "tool_use", id: c.id, name: c.name, input: c.arguments ?? {} });
 				break;
@@ -564,6 +649,26 @@ export function encodeStream(
 			);
 		};
 
+		let nextContentIndexToInspect = 0;
+		const emitServerToolBlocksBefore = (message: AssistantMessage | undefined, beforeIndex: number) => {
+			if (!message) return;
+			const limit = Math.min(beforeIndex, message.content.length);
+			while (nextContentIndexToInspect < limit) {
+				const index = nextContentIndexToInspect++;
+				const content = message.content[index];
+				if (content?.type !== "anthropicServerTool") continue;
+				ensureStart(message);
+				out.enqueue(
+					sseFrame("content_block_start", {
+						type: "content_block_start",
+						index,
+						content_block: content.block,
+					}),
+				);
+				out.enqueue(sseFrame("content_block_stop", { type: "content_block_stop", index }));
+			}
+		};
+
 		const closeBlock = (index: number) => {
 			if (!open.has(index)) return;
 			out.enqueue(sseFrame("content_block_stop", { type: "content_block_stop", index }));
@@ -590,6 +695,7 @@ export function encodeStream(
 							ensureStart(ev.partial);
 							break;
 						case "text_start": {
+							emitServerToolBlocksBefore(ev.partial, ev.contentIndex);
 							ensureStart(ev.partial);
 							open.set(ev.contentIndex, { index: ev.contentIndex, kind: "text" });
 							out.enqueue(
@@ -614,6 +720,7 @@ export function encodeStream(
 							closeBlock(ev.contentIndex);
 							break;
 						case "thinking_start": {
+							emitServerToolBlocksBefore(ev.partial, ev.contentIndex);
 							ensureStart(ev.partial);
 							open.set(ev.contentIndex, { index: ev.contentIndex, kind: "thinking" });
 							out.enqueue(
@@ -649,6 +756,7 @@ export function encodeStream(
 							break;
 						}
 						case "toolcall_start": {
+							emitServerToolBlocksBefore(ev.partial, ev.contentIndex);
 							ensureStart(ev.partial);
 							const tc = ev.partial.content[ev.contentIndex] as ToolCall | undefined;
 							open.set(ev.contentIndex, { index: ev.contentIndex, kind: "tool_use" });
@@ -680,6 +788,7 @@ export function encodeStream(
 							break;
 						case "done": {
 							for (const idx of Array.from(open.keys())) closeBlock(idx);
+							emitServerToolBlocksBefore(ev.message, ev.message.content.length);
 							out.enqueue(
 								sseFrame("message_delta", {
 									type: "message_delta",
@@ -706,6 +815,7 @@ export function encodeStream(
 				// clients don't reject the response as a protocol error.
 				ensureStart(lastPartial);
 				for (const idx of Array.from(open.keys())) closeBlock(idx);
+				emitServerToolBlocksBefore(lastPartial, lastPartial?.content.length ?? 0);
 				out.enqueue(
 					sseFrame("message_delta", {
 						type: "message_delta",

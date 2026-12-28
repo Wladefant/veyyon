@@ -905,6 +905,11 @@ function replayAssistantBlock<TApi extends Api>(
 			return replay.thinkingOrphaned ? [] : replayThinking(replay, block, blockIndex);
 		case "redactedThinking":
 			return !replay.thinkingOrphaned && redactedThinkingSurvivesReplay(replay) ? block : [];
+		case "anthropicServerTool":
+			// Anthropic requires native server-tool calls and results to be
+			// replayed unchanged. They are meaningful only to the provider that
+			// produced them; every cross-provider target drops them.
+			return replay.isAnthropicReplay && replay.source.provider === replay.model.provider ? block : [];
 		case "fallback":
 			// Server-side-fallback boundary marker (Anthropic beta
 			// `server-side-fallback-2026-06-01`). Only the official

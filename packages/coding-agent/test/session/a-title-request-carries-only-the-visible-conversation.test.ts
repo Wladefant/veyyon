@@ -35,6 +35,12 @@ const ASSISTANT_BLOCKS: { [K in AssistantBlock["type"]]: Array<Extract<Assistant
 	],
 	redactedThinking: [{ type: "redactedThinking", data: HIDDEN }],
 	fallback: [{ type: "fallback", from: { model: HIDDEN }, to: { model: HIDDEN } }],
+	anthropicServerTool: [
+		{
+			type: "anthropicServerTool",
+			block: { type: "server_tool_use", id: "srv-1", name: "web_search", input: { query: HIDDEN } },
+		},
+	],
 	toolCall: [{ type: "toolCall", id: "call-1", name: "read", arguments: { path: HIDDEN } }],
 };
 
