@@ -12,6 +12,7 @@
  */
 import { ProviderHttpError } from "../classes";
 import { Flag } from "../flag";
+import { normalizeErrorCode } from "../rate-limit";
 import type { ErrorDomain, GatewayStructuralRule, GatewayVerdict, GatewayWordingRule } from "./types";
 
 const OVERFLOW_PATTERNS = [
@@ -236,8 +237,15 @@ export const toolChoiceDomain: ErrorDomain = {
 function providerHttpFlags(link: ProviderHttpError): number {
 	let flags = 0;
 	const { status, code } = link;
-	if (code === "usage_limit_reached" || code === "insufficient_quota") flags |= Flag.UsageLimit;
-	if (code === "overloaded_error" || code === "rate_limit_error") flags |= Flag.Transient;
+	const normalizedCode = normalizeErrorCode(code);
+	if (
+		normalizedCode === "usage_limit_reached" ||
+		normalizedCode === "insufficient_quota" ||
+		normalizedCode === "access_terminated_error"
+	) {
+		flags |= Flag.UsageLimit;
+	}
+	if (normalizedCode === "overloaded_error" || normalizedCode === "rate_limit_error") flags |= Flag.Transient;
 	if (status === 401 || status === 403) {
 		flags |= Flag.AuthFailed;
 	} else if (status === 429) {

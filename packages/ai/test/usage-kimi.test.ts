@@ -113,4 +113,48 @@ describe("kimiUsageProvider.fetchUsage", () => {
 		const { ctx } = ctxReturning({ usage: {}, limits: [] });
 		expect(await kimiUsageProvider.fetchUsage(oauthParams(), ctx)).toBeNull();
 	});
+
+	it("labels unnamed usage rows as Weekly limit and parses totalQuota separately", async () => {
+		const resetTime = "2026-07-21T07:43:35.355947Z";
+		const { ctx } = ctxReturning({
+			usage: { limit: "100", used: "28", remaining: "72", resetTime },
+			totalQuota: { limit: "500", used: "100", remaining: "400" },
+			limits: [
+				{ detail: { limit: "100", remaining: "100" }, window: { duration: 300, timeUnit: "TIME_UNIT_MINUTE" } },
+			],
+		});
+
+		const report = await kimiUsageProvider.fetchUsage(oauthParams(), ctx);
+		expect(report).not.toBeNull();
+		if (!report) return;
+
+		expect(report.limits).toHaveLength(3);
+		const [weekly, total, fiveHour] = report.limits;
+		expect(weekly.label).toBe("Weekly limit");
+		expect(weekly.amount.limit).toBe(100);
+		expect(weekly.amount.used).toBe(28);
+		expect(weekly.amount.remaining).toBe(72);
+		expect(weekly.window?.resetsAt).toBe(Date.parse(resetTime));
+
+		expect(total.label).toBe("Total quota");
+		expect(total.amount.limit).toBe(500);
+		expect(total.amount.used).toBe(100);
+		expect(total.amount.remaining).toBe(400);
+		expect(total.amount.usedFraction).toBeCloseTo(0.2, 10);
+
+		expect(fiveHour.label).toBe("5h limit");
+	});
+
+	it("cleanly ignores empty or non-record totalQuota values", async () => {
+		for (const totalQuota of [{}, null, "500"]) {
+			const { ctx } = ctxReturning({
+				usage: { limit: "100", remaining: "100" },
+				totalQuota,
+			});
+			const report = await kimiUsageProvider.fetchUsage(oauthParams(), ctx);
+			expect(report).not.toBeNull();
+			expect(report?.limits).toHaveLength(1);
+			expect(report?.limits[0].label).toBe("Weekly limit");
+		}
+	});
 });

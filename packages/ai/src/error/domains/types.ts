@@ -71,7 +71,7 @@ export interface ClassificationRule {
 	/** The failure this rule was added for, and why prose decides it when it does. */
 	readonly why: string;
 	readonly structural?: (signal: Signal) => boolean;
-	readonly text?: (text: string) => boolean;
+	readonly text?: (text: string, signal?: Signal) => boolean;
 }
 
 /**

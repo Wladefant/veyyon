@@ -45,6 +45,225 @@ const CN_QUOTA_EXHAUSTED_PATTERN =
 
 const INSUFFICIENT_BALANCE_PATTERN = /insufficient.?balance/i;
 const SPEND_LIMIT_PATTERN = /spend(?:ing)?[\s_-]?(?:limit|cap(?![a-z]))/i;
+// Kimi Code returns HTTP 403 with `type: "access_terminated_error"` when a
+// subscription's monthly usage pool is exhausted. Keep text matching restricted
+// to structured error-code/type positions (JSON fields, formatted stream/API error
+// headers, explicit `code=`/`type=` annotations, or bare/leading tokens) and
+// defer to any conflicting non-empty structured error code so prose like
+// `Invalid value for model: 'access_terminated_error'` cannot trigger rotation.
+const ACCESS_TERMINATED_ERROR_CODE = "access_terminated_error";
+const JSON_ERROR_FIELD_PATTERN = /\\?"(code|type)\\?"\s*:\s*\\?"([^"\\]*)\\?"/gi;
+const HEADER_PREFIX_WORD_PATTERN = /^[\w./-]+$/;
+const PAREN_ERROR_TYPE_PATTERN = /\b(?:(?:stream|api)[ \t]+)?error[ \t]*\([ \t]*([^\s)]+)[ \t]*\)[ \t]*:/gi;
+const EXPLICIT_ERROR_CODE_PATTERN =
+	/(?:^|[\s(,;])(?:error\s+code\s+|(?:error[._-])?(?:code|type)\s*=\s*)(["']?)([^"'\s,;)\]}:]+)\1/gi;
+const LEADING_API_ERROR_PREFIX_PATTERN = /^(?:[\w.-]+\s+){0,6}api\s+error$/;
+const TRAILING_HTTP_STATUS_PATTERN = /\(\s*\d{3}\s*\)$|(?:^|\s)\d{3}$/;
+const HTTP_STATUS_DIGITS_PATTERN = /^\d{3}$/;
+
+/** Normalize a machine-readable provider error code, returning `undefined` when absent or blank. */
+export function normalizeErrorCode(code: string | undefined): string | undefined {
+	const normalized = code?.trim().toLowerCase();
+	return normalized && normalized.length > 0 ? normalized : undefined;
+}
+
+interface ParsedJsonErrorEnvelope {
+	readonly code: string | undefined;
+	readonly type: string | undefined;
+	readonly message: string | undefined;
+}
+
+function tryParseJsonErrorEnvelope(text: string): ParsedJsonErrorEnvelope | undefined {
+	const braceIndex = text.indexOf("{");
+	if (braceIndex === -1) return undefined;
+	const candidate = text.slice(braceIndex).trim();
+	if (!candidate.endsWith("}")) return undefined;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(candidate);
+	} catch {
+		return undefined;
+	}
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+	const record = parsed as Record<string, unknown>;
+	const nested = record.error;
+	const source =
+		typeof nested === "object" && nested !== null && !Array.isArray(nested)
+			? (nested as Record<string, unknown>)
+			: record;
+	const code = typeof source.code === "string" ? normalizeErrorCode(source.code) : undefined;
+	const type = typeof source.type === "string" ? normalizeErrorCode(source.type) : undefined;
+	const message =
+		typeof source.message === "string"
+			? source.message
+			: typeof record.message === "string"
+				? record.message
+				: undefined;
+	return { code, type, message };
+}
+
+function scanJsonErrorFields(text: string): boolean | undefined {
+	let firstCode: string | undefined;
+	let firstType: string | undefined;
+	JSON_ERROR_FIELD_PATTERN.lastIndex = 0;
+	for (let match = JSON_ERROR_FIELD_PATTERN.exec(text); match !== null; match = JSON_ERROR_FIELD_PATTERN.exec(text)) {
+		const field = match[1].toLowerCase();
+		const value = normalizeErrorCode(match[2]);
+		if (value === undefined) continue;
+		if (field === "code") {
+			if (HTTP_STATUS_DIGITS_PATTERN.test(value)) continue;
+			firstCode ??= value;
+		} else {
+			if (value === "error") continue;
+			firstType ??= value;
+		}
+	}
+	if (firstCode !== undefined) return firstCode === ACCESS_TERMINATED_ERROR_CODE;
+	if (firstType !== undefined) return firstType === ACCESS_TERMINATED_ERROR_CODE;
+	return undefined;
+}
+
+/**
+ * Extract the error type from an authoritative leading error header such as
+ * `Anthropic stream error (invalid_request_error): ...` or `API error (access_terminated_error): ...`.
+ * Uses linear string scanning (no overlapping regex quantifiers) and ignores 3-digit HTTP status
+ * codes like `(403)` / `(429)` so callers fall through to the response body.
+ */
+function extractLeadingErrorHeaderType(text: string): string | undefined {
+	const trimmed = text.trimStart();
+	const openParen = trimmed.indexOf("(");
+	if (openParen <= 0) return undefined;
+
+	const rawPrefix = trimmed.slice(0, openParen);
+	if (rawPrefix.includes("\n") || rawPrefix.includes("\r")) return undefined;
+
+	const prefix = rawPrefix.trimEnd();
+	if (prefix.length === 0 || prefix.length > 160) return undefined;
+	const words = prefix.split(/\s+/);
+	if (words.length === 0 || words.length > 8) return undefined;
+	if (words[words.length - 1].toLowerCase() !== "error") return undefined;
+	for (const word of words) {
+		if (!HEADER_PREFIX_WORD_PATTERN.test(word)) return undefined;
+	}
+
+	const closeParen = trimmed.indexOf(")", openParen + 1);
+	if (closeParen === -1) return undefined;
+
+	let cursor = closeParen + 1;
+	while (cursor < trimmed.length && (trimmed[cursor] === " " || trimmed[cursor] === "\t")) {
+		cursor += 1;
+	}
+	if (trimmed[cursor] !== ":") return undefined;
+
+	const token = normalizeErrorCode(trimmed.slice(openParen + 1, closeParen));
+	if (token === undefined || /\s/.test(token) || HTTP_STATUS_DIGITS_PATTERN.test(token)) {
+		return undefined;
+	}
+	return token;
+}
+
+function matchesLeadingAccessTerminated(trimmed: string): boolean {
+	const lower = trimmed.toLowerCase();
+	const idx = lower.indexOf(ACCESS_TERMINATED_ERROR_CODE);
+	if (idx === -1) return false;
+
+	const after = lower.slice(idx + ACCESS_TERMINATED_ERROR_CODE.length).trimStart();
+	if (after.length > 0 && !after.startsWith(":")) return false;
+
+	if (idx === 0) return true;
+
+	const rawPrefix = lower.slice(0, idx);
+	const lastChar = rawPrefix[rawPrefix.length - 1];
+	if (lastChar !== ":" && lastChar !== "-" && lastChar !== "–" && !/\s/.test(lastChar)) {
+		return false;
+	}
+
+	const withoutSeparator = rawPrefix
+		.trimEnd()
+		.replace(/[:\-–]$/, "")
+		.trimEnd();
+	if (withoutSeparator.length === 0) return true;
+
+	const withoutStatus = withoutSeparator.replace(TRAILING_HTTP_STATUS_PATTERN, "").trimEnd();
+	if (withoutStatus.length === 0 || withoutStatus === "http" || withoutStatus === "error") {
+		return true;
+	}
+	return LEADING_API_ERROR_PREFIX_PATTERN.test(withoutStatus);
+}
+
+function matchesUnstructuredAccessTerminated(text: string): boolean {
+	const trimmed = text.trim();
+	if (trimmed.length === 0) return false;
+
+	const leadingHeaderType = extractLeadingErrorHeaderType(trimmed);
+	if (leadingHeaderType !== undefined) {
+		return leadingHeaderType === ACCESS_TERMINATED_ERROR_CODE;
+	}
+
+	if (trimmed.includes("(") && trimmed.includes(")") && trimmed.includes(":")) {
+		PAREN_ERROR_TYPE_PATTERN.lastIndex = 0;
+		for (
+			let parenMatch = PAREN_ERROR_TYPE_PATTERN.exec(trimmed);
+			parenMatch !== null;
+			parenMatch = PAREN_ERROR_TYPE_PATTERN.exec(trimmed)
+		) {
+			const token = normalizeErrorCode(parenMatch[1]);
+			if (token === undefined || HTTP_STATUS_DIGITS_PATTERN.test(token)) continue;
+			return token === ACCESS_TERMINATED_ERROR_CODE;
+		}
+	}
+
+	let firstExplicitCode: string | undefined;
+	EXPLICIT_ERROR_CODE_PATTERN.lastIndex = 0;
+	for (
+		let match = EXPLICIT_ERROR_CODE_PATTERN.exec(trimmed);
+		match !== null;
+		match = EXPLICIT_ERROR_CODE_PATTERN.exec(trimmed)
+	) {
+		const value = normalizeErrorCode(match[2]);
+		if (value === undefined || value === "error" || HTTP_STATUS_DIGITS_PATTERN.test(value)) continue;
+		firstExplicitCode = value;
+		break;
+	}
+	if (firstExplicitCode !== undefined) {
+		return firstExplicitCode === ACCESS_TERMINATED_ERROR_CODE;
+	}
+
+	return matchesLeadingAccessTerminated(trimmed);
+}
+
+/**
+ * Whether an error identifies Kimi's `access_terminated_error` quota termination.
+ * A conflicting non-empty structured error code/type (passed in `structuredCode`,
+ * carried in an authoritative leading stream/API error header, or present in a JSON
+ * error envelope) always wins and returns `false`.
+ */
+function matchesAccessTerminatedError(errorMessage: string, structuredCode?: string): boolean {
+	const normalizedCode = normalizeErrorCode(structuredCode);
+	if (normalizedCode !== undefined) {
+		return normalizedCode === ACCESS_TERMINATED_ERROR_CODE;
+	}
+
+	const leadingHeaderType = extractLeadingErrorHeaderType(errorMessage);
+	if (leadingHeaderType !== undefined) {
+		return leadingHeaderType === ACCESS_TERMINATED_ERROR_CODE;
+	}
+
+	const envelope = tryParseJsonErrorEnvelope(errorMessage);
+	if (envelope !== undefined) {
+		const effectiveCode =
+			envelope.code !== undefined && !HTTP_STATUS_DIGITS_PATTERN.test(envelope.code) ? envelope.code : undefined;
+		const effectiveType = envelope.type !== undefined && envelope.type !== "error" ? envelope.type : undefined;
+		if (effectiveCode !== undefined) return effectiveCode === ACCESS_TERMINATED_ERROR_CODE;
+		if (effectiveType !== undefined) return effectiveType === ACCESS_TERMINATED_ERROR_CODE;
+		return envelope.message !== undefined && matchesUnstructuredAccessTerminated(envelope.message);
+	}
+
+	const jsonFieldVerdict = scanJsonErrorFields(errorMessage);
+	if (jsonFieldVerdict !== undefined) return jsonFieldVerdict;
+
+	return matchesUnstructuredAccessTerminated(errorMessage);
+}
 // A 429 whose `x-ratelimit-limit` or `x-ratelimit-limit-*` header reports 0
 // (e.g. Mistral `x-ratelimit-limit-req-minute: 0` for a model the plan does not
 // cover) is an entitlement wall, not a window: no wait or replay can succeed.
@@ -99,7 +318,7 @@ const SERVER_ERROR_STATUS_PATTERN = /(?<!\d)(?:500|502|504)(?!\d)/;
  * exhausted (e.g. check quota)" body, map to MODEL_CAPACITY (transient, short wait).
  * "quota exceeded" / "quota will reset" map to QUOTA_EXHAUSTED (long wait, switch account).
  */
-export function parseRateLimitReason(errorMessage: string): RateLimitReason {
+export function parseRateLimitReason(errorMessage: string, structuredCode?: string): RateLimitReason {
 	const lowerWithStatus = errorMessage.toLowerCase();
 	const lower = lowerWithStatus.replace(RESOURCE_EXHAUSTED_STATUS_PATTERN, "");
 	const hasResourceExhaustedStatus = lower !== lowerWithStatus;
@@ -115,7 +334,8 @@ export function parseRateLimitReason(errorMessage: string): RateLimitReason {
 		lower.includes("quota will reset") ||
 		lower.includes("exhausted your capacity") ||
 		ZERO_ALLOWANCE_PATTERN.test(errorMessage) ||
-		SPEND_LIMIT_PATTERN.test(errorMessage)
+		SPEND_LIMIT_PATTERN.test(errorMessage) ||
+		matchesAccessTerminatedError(errorMessage, structuredCode)
 	) {
 		return "QUOTA_EXHAUSTED";
 	}
@@ -224,12 +444,13 @@ export function isOpaqueStatusBody(message: string): boolean {
  * flag accessor). `flags.ts` consumes this to populate `Flag.UsageLimit`, and
  * {@link isUsageLimitOutcome} uses it for the account-rotation decision.
  */
-export function matchesUsageLimitText(errorMessage: string): boolean {
+export function matchesUsageLimitText(errorMessage: string, structuredCode?: string): boolean {
 	return (
 		CN_QUOTA_EXHAUSTED_PATTERN.test(errorMessage) ||
 		USAGE_LIMIT_PATTERN.test(errorMessage) ||
 		SPEND_LIMIT_PATTERN.test(errorMessage) ||
 		ACCOUNT_RATE_LIMIT_PATTERN.test(errorMessage) ||
-		ZERO_ALLOWANCE_PATTERN.test(errorMessage)
+		ZERO_ALLOWANCE_PATTERN.test(errorMessage) ||
+		matchesAccessTerminatedError(errorMessage, structuredCode)
 	);
 }
