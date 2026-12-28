@@ -71,6 +71,7 @@
 - Defer committing streamed tool calls in `withEmptyCompletionRetry` on `toolcall_start` or empty/missing-argument `toolcall_end` markers so stalled or empty-stop incomplete calls retry instead of surfacing empty arguments, while preserving valid zero-arg and non-delta tool calls ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Retry Cloud Code Assist Gemini turns whose only output was a discarded planning leak instead of treating the dropped leak as delivered content ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi c1b8070ef575).
 - Expose active per-scope credential quota blocks across in-memory and persisted stores while excluding plan restrictions and reconciled predictions ([Refs #611](https://github.com/Wladefant/veyyon/issues/611)).
+- Preserve the Anthropic prompt-cache breakpoint for the preceding real assistant turn instead of spending it on the synthetic trailing `Continue.` pad, while keeping user-authored `Continue.` turns cacheable ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 51fe5c935cf3).
 - Send the runtime-resolved Codex client version in OpenAI Codex Responses requests so GPT-6.3 Astra and newer Codex SKUs are not gated behind a stale client version ([Refs #1428](https://github.com/Wladefant/veyyon/issues/1428)).
 
 ## [1.12.5] - 2026-12-03

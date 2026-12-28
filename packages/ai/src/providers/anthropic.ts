@@ -3742,7 +3742,11 @@ function applyCacheControlToLastTextBlock(
 	return false;
 }
 
-function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?: AnthropicCacheControl): void {
+function applyPromptCaching(
+	params: MessageCreateParamsStreaming,
+	cacheControl?: AnthropicCacheControl,
+	options?: { hasTrailingAssistantPad?: boolean },
+): void {
 	if (!cacheControl) return;
 
 	const MAX_CACHE_BREAKPOINTS = 4;
@@ -3764,8 +3768,21 @@ function applyPromptCaching(params: MessageCreateParamsStreaming, cacheControl?:
 	}
 	if (cacheBreakpointsUsed >= MAX_CACHE_BREAKPOINTS) return;
 
-	const start = isCCLayout ? Math.max(0, params.messages.length - 1) : Math.max(0, params.messages.length - 2);
-	for (let i = params.messages.length - 1; i >= start; i--) {
+	// `convertAnthropicMessages` appends a synthetic trailing `Continue.` pad
+	// after a trailing assistant because Anthropic rejects assistant-prefill
+	// endings. It is absent from the next normal turn, so caching it wastes a
+	// scarce breakpoint; anchor the cache window on the preceding real assistant
+	// instead while leaving user-authored `"Continue."` turns untouched.
+	const trailingIndex = params.messages.length - 1;
+	const hasTrailingAssistantPad =
+		options?.hasTrailingAssistantPad === true &&
+		trailingIndex > 0 &&
+		params.messages[trailingIndex]?.role === "user" &&
+		params.messages[trailingIndex - 1]?.role === "assistant";
+	const messageEnd = hasTrailingAssistantPad ? trailingIndex - 1 : trailingIndex;
+	const messageWindowSize = isCCLayout ? 1 : 2;
+	const start = Math.max(0, messageEnd - messageWindowSize + 1);
+	for (let i = messageEnd; i >= start; i--) {
 		if (cacheBreakpointsUsed >= MAX_CACHE_BREAKPOINTS) break;
 		const message = params.messages[i];
 		if (!message) continue;
@@ -4266,13 +4283,20 @@ function buildParams(
 	const modelMaxTokens = model.maxTokens ?? CLAUDE_CODE_MAX_OUTPUT_TOKENS;
 	const maxOutputTokens = isOAuthToken ? Math.min(CLAUDE_CODE_MAX_OUTPUT_TOKENS, modelMaxTokens) : modelMaxTokens;
 
+	const { messages: convertedMessages, hasTrailingAssistantPad } = convertAnthropicMessagesWithMeta(
+		context.messages,
+		effectiveModel,
+		isOAuthToken,
+		{
+			serverSideFallbackEnabled: !!options?.fallbacks?.length,
+		},
+	);
+
 	// Build params in the canonical field order: model → messages → system → tools →
 	// metadata → max_tokens → thinking → context_management → output_config → stream.
 	const params: MessageCreateParamsStreaming = {
 		model: options?.requestModelId ?? model.requestModelId ?? model.id,
-		messages: convertAnthropicMessages(context.messages, effectiveModel, isOAuthToken, {
-			serverSideFallbackEnabled: !!options?.fallbacks?.length,
-		}),
+		messages: convertedMessages,
 		...(systemBlocks && { system: systemBlocks }),
 		...(tools !== undefined && { tools }),
 		...(metadata && { metadata }),
@@ -4296,7 +4320,7 @@ function buildParams(
 
 	disableThinkingIfToolChoiceForced(params, model);
 	ensureMaxTokensForThinking(params, maxOutputTokens);
-	applyPromptCaching(params, cacheControl);
+	applyPromptCaching(params, cacheControl, { hasTrailingAssistantPad });
 	enforceCacheControlLimit(params, 4);
 	normalizeCacheControlTtlOrdering(params);
 
@@ -4629,7 +4653,7 @@ function upgradeMidConversationSystemMessages(
 	}
 }
 
-function repairAdjacentAnthropicAssistantMessages(params: AnthropicMessageParam[]): void {
+function repairAdjacentAnthropicAssistantMessages(params: AnthropicMessageParam[]): boolean {
 	// Dropped empty user/developer turns can leave two assistant params adjacent;
 	// the API rejects consecutive assistant messages. Repair with the same neutral
 	// nudge used for trailing-assistant prefill below.
@@ -4640,24 +4664,22 @@ function repairAdjacentAnthropicAssistantMessages(params: AnthropicMessageParam[
 	}
 	if (params.length > 0 && params[params.length - 1]?.role === "assistant") {
 		params.push({ role: "user", content: "Continue." });
+		return true;
 	}
+	return false;
 }
 
-/**
- * Serialize veyyon {@link Message}s to Anthropic wire messages.
- *
- * `opts.serverSideFallbackEnabled` — when the CURRENT request itself
- * opts into the server-side-fallback beta chain. Only then may a persisted
- * `fallback` content block from a prior turn be replayed on the wire;
- * otherwise the block is dropped to avoid a 400 on non-fallback requests
- * that don't send the beta.
- */
-export function convertAnthropicMessages(
+type ConvertedAnthropicMessages = {
+	messages: AnthropicMessageParam[];
+	hasTrailingAssistantPad: boolean;
+};
+
+function convertAnthropicMessagesWithMeta(
 	messages: Message[],
 	model: Model<"anthropic-messages">,
 	isOAuthToken: boolean,
 	opts?: { serverSideFallbackEnabled?: boolean },
-): AnthropicMessageParam[] {
+): ConvertedAnthropicMessages {
 	// Indices of params emitted from `developer` messages. After the main pass,
 	// the ones whose placement satisfies Anthropic's mid-conversation rules are
 	// upgraded from the `user` role to the authoritative `system` role.
@@ -4689,9 +4711,27 @@ export function convertAnthropicMessages(
 	}
 
 	upgradeMidConversationSystemMessages(params, developerParamIndices, model);
-	repairAdjacentAnthropicAssistantMessages(params);
+	const hasTrailingAssistantPad = repairAdjacentAnthropicAssistantMessages(params);
 
-	return params;
+	return { messages: params, hasTrailingAssistantPad };
+}
+
+/**
+ * Serialize veyyon {@link Message}s to Anthropic wire messages.
+ *
+ * `opts.serverSideFallbackEnabled` — when the CURRENT request itself
+ * opts into the server-side-fallback beta chain. Only then may a persisted
+ * `fallback` content block from a prior turn be replayed on the wire;
+ * otherwise the block is dropped to avoid a 400 on non-fallback requests
+ * that don't send the beta.
+ */
+export function convertAnthropicMessages(
+	messages: Message[],
+	model: Model<"anthropic-messages">,
+	isOAuthToken: boolean,
+	opts?: { serverSideFallbackEnabled?: boolean },
+): AnthropicMessageParam[] {
+	return convertAnthropicMessagesWithMeta(messages, model, isOAuthToken, opts).messages;
 }
 
 function convertTools(

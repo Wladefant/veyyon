@@ -261,3 +261,102 @@ describe("Anthropic cache breakpoints as a conversation grows", () => {
 		}
 	});
 });
+
+function textAssistantTurn(text: string, timestamp: number): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [{ type: "text", text }],
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: MODEL.id,
+		usage: emptyUsage(),
+		stopReason: "stop",
+		timestamp,
+	};
+}
+
+describe("Anthropic cache breakpoint preservation before synthetic Continue pad", () => {
+	for (const [layoutName, isOAuth, expectedCacheControl] of [
+		["API-key layout", false, { type: "ephemeral" }],
+		["Claude Code layout", true, { type: "ephemeral", ttl: "1h" }],
+	] as const) {
+		it(`${layoutName}: anchors on the real assistant turn instead of the synthetic trailing Continue pad`, async () => {
+			const payload = await capturePayload(
+				{
+					systemPrompt: ["stable harness", "volatile project footer", "active repo context"],
+					messages: [
+						{ role: "user", content: "Explain the cache layout", timestamp: 1 },
+						textAssistantTurn("Real assistant answer", 2),
+					],
+				},
+				isOAuth,
+			);
+
+			expect(payload.system?.filter(block => block.cache_control != null)).toHaveLength(3);
+			expect(payload.messages).toHaveLength(3);
+			expect(payload.messages?.[1]?.role).toBe("assistant");
+			const assistantContent = payload.messages?.[1]?.content;
+			expect(Array.isArray(assistantContent)).toBe(true);
+			expect(Array.isArray(assistantContent) ? assistantContent[0]?.cache_control : undefined).toEqual(
+				expectedCacheControl,
+			);
+			expect(payload.messages?.[2]).toEqual({ role: "user", content: "Continue." });
+			expect(messageMarkers(payload)).toEqual([{ message: 1, block: 0 }]);
+			expect(totalMarkers(payload)).toBe(4);
+		});
+
+		it(`${layoutName}: preserves the breakpoint on a real user-authored Continue message`, async () => {
+			for (const userContent of ["Continue.", [{ type: "text" as const, text: "Continue." }]]) {
+				const payload = await capturePayload(
+					{
+						systemPrompt: ["stable harness", "volatile project footer", "active repo context"],
+						messages: [
+							{ role: "user", content: "Write part one", timestamp: 1 },
+							textAssistantTurn("Part one", 2),
+							{ role: "user", content: userContent, timestamp: 3 },
+						],
+					},
+					isOAuth,
+				);
+
+				expect(payload.messages).toHaveLength(3);
+				expect(messageMarkers(payload)).toEqual([{ message: 2, block: 0 }]);
+				const lastContent = payload.messages?.[2]?.content;
+				expect(lastContent).toEqual([{ type: "text", text: "Continue.", cache_control: expectedCacheControl }]);
+				expect(totalMarkers(payload)).toBe(4);
+			}
+		});
+	}
+
+	it("anchors on the real assistant turn when a dropped empty user message triggers the synthetic pad", async () => {
+		const payload = await capturePayload(
+			{
+				systemPrompt: ["stable harness", "volatile project footer", "active repo context"],
+				messages: [
+					{ role: "user", content: "Start", timestamp: 1 },
+					textAssistantTurn("Partial answer", 2),
+					{ role: "user", content: [{ type: "text", text: "" }], timestamp: 3 },
+				],
+			},
+			false,
+		);
+
+		expect(payload.messages).toHaveLength(3);
+		expect(messageMarkers(payload)).toEqual([{ message: 1, block: 0 }]);
+		expect(payload.messages?.[2]).toEqual({ role: "user", content: "Continue." });
+	});
+
+	it("anchors on the sole assistant turn in a short padded conversation", async () => {
+		const payload = await capturePayload(
+			{
+				systemPrompt: ["stable harness"],
+				messages: [textAssistantTurn("Only assistant turn", 1)],
+			},
+			false,
+		);
+
+		expect(payload.messages).toHaveLength(2);
+		expect(messageMarkers(payload)).toEqual([{ message: 0, block: 0 }]);
+		expect(payload.messages?.[1]).toEqual({ role: "user", content: "Continue." });
+	});
+});
