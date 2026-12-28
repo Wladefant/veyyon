@@ -440,6 +440,7 @@ export function resolveRequestCost<TApi extends Api>(model: Model<TApi>, usage: 
 }
 
 export function calculateCost<TApi extends Api>(model: Model<TApi>, usage: Usage): Usage["cost"] {
+	authoritativeUsageCosts.delete(usage.cost);
 	const cost = resolveRequestCost(model, usage) ?? ZERO_MODEL_COST;
 	const orchestration = usage.orchestration;
 
@@ -521,15 +522,26 @@ export function discardAttemptUsage<TApi extends Api>(model: Model<TApi>, discar
 	return next;
 }
 
+const authoritativeUsageCosts = new WeakSet<Usage["cost"]>();
+
+/**
+ * Mark `usage.cost` as authoritatively priced by the provider (including a
+ * genuine `$0` charge), so {@link discardAttemptUsage} preserves
+ * `usage.cost.total` instead of recomputing a catalog estimate on retry.
+ */
+export function markAuthoritativeUsageCost(usage: Usage): void {
+	authoritativeUsageCosts.add(usage.cost);
+}
+
 /**
  * What a discarded attempt cost. An attempt its provider already priced keeps
- * that number, so a service-tier multiplier the provider applied is not
- * recomputed away; an attempt that died before pricing is priced here at the
- * model that served it. A zero for a free or unpriced model is a real zero and
- * pricing it again changes nothing.
+ * that number, so a service-tier multiplier or authoritative `$0` charge the
+ * provider applied is not recomputed away; an attempt that died before pricing
+ * is priced here at the model that served it. A zero for a free or unpriced
+ * model is a real zero and pricing it again changes nothing.
  */
 function discardedAttemptCost<TApi extends Api>(model: Model<TApi>, discarded: Usage): number {
-	if (discarded.cost.total !== 0) return discarded.cost.total;
+	if (discarded.cost.total !== 0 || authoritativeUsageCosts.has(discarded.cost)) return discarded.cost.total;
 	return calculateCost(model, { ...discarded, cost: emptyCost() }).total;
 }
 

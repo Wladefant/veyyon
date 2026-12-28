@@ -2,7 +2,7 @@ import type { Effort } from "@veyyon/catalog/effort";
 import { toFirepassWireModelId, toFireworksWireModelId } from "@veyyon/catalog/fireworks-model-id";
 import { isGlm52ReasoningEffortModelId } from "@veyyon/catalog/identity";
 import { getSupportedEfforts } from "@veyyon/catalog/model-thinking";
-import { emptyCost, inheritUsageCarryovers, scaleUsageCost } from "@veyyon/catalog/models";
+import { emptyCost, inheritUsageCarryovers, markAuthoritativeUsageCost, scaleUsageCost } from "@veyyon/catalog/models";
 import type {
 	OpenAICompat,
 	OpenAIReasoningDisableMode,
@@ -420,12 +420,29 @@ export function applyOpenRouterReportedCost(model: Pick<Model, "provider">, usag
 
 	const normalizedCost = reportedCost === 0 ? 0 : reportedCost;
 	const estimatedAttemptCost = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;
-	if (normalizedCost > 0 && Number.isFinite(estimatedAttemptCost) && estimatedAttemptCost > 0) {
-		const scale = normalizedCost / estimatedAttemptCost;
-		usage.cost.input *= scale;
-		usage.cost.output *= scale;
-		usage.cost.cacheRead *= scale;
-		usage.cost.cacheWrite *= scale;
+	const hasValidComponents =
+		usage.cost.input >= 0 && usage.cost.output >= 0 && usage.cost.cacheRead >= 0 && usage.cost.cacheWrite >= 0;
+	if (normalizedCost > 0 && hasValidComponents && Number.isFinite(estimatedAttemptCost) && estimatedAttemptCost > 0) {
+		const input = (usage.cost.input / estimatedAttemptCost) * normalizedCost;
+		const output = (usage.cost.output / estimatedAttemptCost) * normalizedCost;
+		const cacheRead = (usage.cost.cacheRead / estimatedAttemptCost) * normalizedCost;
+		const cacheWrite = (usage.cost.cacheWrite / estimatedAttemptCost) * normalizedCost;
+		if (
+			Number.isFinite(input) &&
+			Number.isFinite(output) &&
+			Number.isFinite(cacheRead) &&
+			Number.isFinite(cacheWrite)
+		) {
+			usage.cost.input = input;
+			usage.cost.output = output;
+			usage.cost.cacheRead = cacheRead;
+			usage.cost.cacheWrite = cacheWrite;
+		} else {
+			usage.cost.input = normalizedCost;
+			usage.cost.output = 0;
+			usage.cost.cacheRead = 0;
+			usage.cost.cacheWrite = 0;
+		}
 	} else {
 		// Keep legacy component-only aggregators additive when catalog pricing is unavailable.
 		usage.cost.input = normalizedCost;
@@ -434,6 +451,7 @@ export function applyOpenRouterReportedCost(model: Pick<Model, "provider">, usag
 		usage.cost.cacheWrite = 0;
 	}
 	usage.cost.total = normalizedCost + (usage.discarded?.cost ?? 0);
+	markAuthoritativeUsageCost(usage);
 }
 
 export interface OpenAIUsageAccountingInput {

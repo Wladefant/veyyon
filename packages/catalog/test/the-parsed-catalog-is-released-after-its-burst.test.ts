@@ -60,6 +60,7 @@ const NOT_READERS = [
 	"getModelPricing",
 	"hasBillableCost",
 	"inheritUsageCarryovers",
+	"markAuthoritativeUsageCost",
 	"modelsAreEqual",
 	"onBundledCatalogRelease",
 	"recomputeCostTotal",

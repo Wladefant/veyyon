@@ -229,4 +229,86 @@ describe("OpenRouter reported usage cost reconciliation", () => {
 				result.usage.cost.cacheWrite,
 		).toBeCloseTo(0.73, 12);
 	});
+
+	it("preserves an authoritative zero-billed OpenRouter attempt across empty-completion retries", async () => {
+		let attempt = 0;
+		const fetchImpl: FetchImpl = () => {
+			attempt += 1;
+			if (attempt === 1) {
+				return Promise.resolve(
+					sseResponse([
+						{
+							id: "gen-openrouter-empty",
+							object: "chat.completion.chunk",
+							created: 0,
+							model: OPENROUTER_MODEL.id,
+							choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+							usage: {
+								prompt_tokens: 1_000_000,
+								completion_tokens: 0,
+								total_tokens: 1_000_000,
+								cost: 0,
+							},
+						},
+						"[DONE]",
+					]),
+				);
+			}
+			return Promise.resolve(
+				sseResponse([
+					{
+						id: "gen-openrouter-retry",
+						object: "chat.completion.chunk",
+						created: 0,
+						model: OPENROUTER_MODEL.id,
+						choices: [{ index: 0, delta: { content: "pong" } }],
+					},
+					{
+						id: "gen-openrouter-retry",
+						object: "chat.completion.chunk",
+						created: 0,
+						model: OPENROUTER_MODEL.id,
+						choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+						usage: {
+							prompt_tokens: 1_000_000,
+							completion_tokens: 100_000,
+							total_tokens: 1_100_000,
+							cost: 0.42,
+						},
+					},
+					"[DONE]",
+				]),
+			);
+		};
+
+		const result = await streamOpenAICompletions(OPENROUTER_MODEL, baseContext(), {
+			apiKey: "test-key",
+			fetch: fetchImpl,
+			providerRetryWait: async () => {},
+		}).result();
+
+		expect(attempt).toBe(2);
+		expect(result.stopReason).toBe("stop");
+		expect(result.usage.discarded?.attempts).toBe(1);
+		expect(result.usage.discarded?.input).toBe(1_000_000);
+		expect(result.usage.discarded?.cost).toBe(0);
+		expect(result.usage.cost.total).toBe(0.42);
+	});
+
+	it("scales subnormal estimated cost components without overflowing to Infinity or NaN", () => {
+		const usage = usageWithTokens({ input: 1 });
+		usage.cost = { input: 1e-320, output: 0, cacheRead: 0, cacheWrite: 0, total: 1e-320 };
+
+		applyOpenRouterReportedCost(OPENROUTER_MODEL, usage, { cost: 0.42 });
+
+		expect([usage.cost.input, usage.cost.output, usage.cost.cacheRead, usage.cost.cacheWrite]).toEqual([
+			0.42, 0, 0, 0,
+		]);
+		expect(Number.isFinite(usage.cost.input)).toBe(true);
+		expect(Number.isFinite(usage.cost.output)).toBe(true);
+		expect(Number.isFinite(usage.cost.cacheRead)).toBe(true);
+		expect(Number.isFinite(usage.cost.cacheWrite)).toBe(true);
+		expect(usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite).toBe(0.42);
+		expect(usage.cost.total).toBe(0.42);
+	});
 });
