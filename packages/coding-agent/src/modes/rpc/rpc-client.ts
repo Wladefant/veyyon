@@ -61,6 +61,12 @@ export interface RpcClientOptions {
 	args?: string[];
 	/** Custom tools owned by the embedding host and exposed over the RPC transport */
 	customTools?: RpcClientCustomTool[];
+	/**
+	 * Maximum milliseconds to wait for a stopped worker process to exit before
+	 * escalating termination and releasing subsequent restarts. Defaults to 5000 ms;
+	 * non-finite, non-positive, or values exceeding 2_147_483_647 ms fall back to the default.
+	 */
+	reapTimeoutMs?: number;
 }
 
 export type ModelInfo = Pick<Model, "provider" | "id" | "contextWindow" | "reasoning" | "thinking">;
@@ -196,8 +202,30 @@ function normalizeToolResult<TDetails>(result: RpcClientToolResult<TDetails>): A
 // RPC Client
 // ============================================================================
 
+/**
+ * Default upper bound (in ms) on how long {@link RpcClient} waits for a stopped
+ * worker process to exit before escalating termination and releasing restart.
+ */
+const REAP_TIMEOUT_MS = 5_000;
+
+/**
+ * Maximum safe 32-bit signed delay (in ms) accepted by `setTimeout` without
+ * overflowing to an immediate tick.
+ */
+const MAX_REAP_TIMEOUT_MS = 2_147_483_647;
+
+function resolveReapTimeoutMs(raw: number | undefined): number {
+	if (typeof raw === "number" && Number.isFinite(raw) && raw > 0 && raw <= MAX_REAP_TIMEOUT_MS) {
+		return Math.ceil(raw);
+	}
+	return REAP_TIMEOUT_MS;
+}
+
 export class RpcClient {
 	#process: ptree.ChildProcess | null = null;
+	#reaping: Promise<void> | null = null;
+	#startingVersion: number | null = null;
+	#lifecycleVersion = 0;
 	#eventListeners: RpcEventListener[] = [];
 	#sessionEventListeners: RpcSessionEventListener[] = [];
 	#agentLifecycleListeners = new Set<RpcAgentLifecycleListener>();
@@ -219,121 +247,155 @@ export class RpcClient {
 	/**
 	 * Start the RPC agent process.
 	 *
-	 * Safe to call again after {@link stop} on the same instance: a fresh
-	 * {@link AbortController} is minted for each start, and any failure after
+	 * Safe to call again after {@link stop} on the same instance: awaits any
+	 * in-flight worker reaping (bounded by `reapTimeoutMs`, defaulting to
+	 * {@link REAP_TIMEOUT_MS}, releasing restart even if escalation throws or the
+	 * worker fails to settle within the bound) before spawning a replacement,
+	 * mints a fresh {@link AbortController} for each start, and any failure after
 	 * the child spawn kills the child and clears internal state so callers may
 	 * retry without leaking processes.
 	 */
 	async start(): Promise<void> {
-		if (this.#process) {
+		if (this.#process || this.#startingVersion !== null) {
 			throw new Error("Client already started");
 		}
 
-		// Mint a fresh controller so a previous stop()'s abort does not
-		// short-circuit the new stdout reader (issue #4079).
-		this.#abortController = new AbortController();
-
-		const cliPath = this.options.cliPath ?? "dist/cli.js";
-		const args = ["--mode", "rpc"];
-
-		if (this.options.provider) {
-			args.push("--provider", this.options.provider);
-		}
-		if (this.options.model) {
-			args.push("--model", this.options.model);
-		}
-		if (this.options.sessionDir) {
-			args.push("--session-dir", this.options.sessionDir);
-		}
-		if (this.options.args) {
-			args.push(...this.options.args);
-		}
-
-		const child = ptree.spawn(["bun", cliPath, ...args], {
-			cwd: this.options.cwd,
-			env: { ...Bun.env, ...this.options.env },
-			stdin: "pipe",
-			onSpawnPid: primarySessionCpuAdoption(),
-		});
-		this.#process = child;
-
-		// Wait for the "ready" signal or process exit
-		const { promise: readyPromise, resolve: readyResolve, reject: readyReject } = Promise.withResolvers<void>();
-		let readySettled = false;
-
-		// Process lines in background, intercepting the ready signal
-		const lines = readJsonl(child.stdout, this.#abortController.signal);
-		void (async () => {
-			for await (const line of lines) {
-				if (!readySettled && isRecord(line) && line.type === "ready") {
-					readySettled = true;
-					readyResolve();
-					continue;
-				}
-				this.#handleLine(line);
-			}
-			// Stream ended without the ready signal — the child exited or is
-			// exiting. Defer to the exit handler below: ptree resolves
-			// `exited` only after stderr is fully drained (nonzero exits), so
-			// rejecting here would snapshot a partial stderr tail and lose
-			// the actual startup error.
-			if (readySettled) return;
-			await child.exited.catch(() => {});
-			if (!readySettled) {
-				readySettled = true;
-				readyReject(new Error(`Agent process exited before ready. Stderr: ${child.peekStderr()}`));
-			}
-		})().catch((err: Error) => {
-			if (!readySettled) {
-				readySettled = true;
-				readyReject(err);
-			}
-		});
-
-		// Also race against process exit (in case stdout closes before we read it)
-		void child.exited.then(
-			(exitCode: number) => {
-				if (readySettled) return;
-				readySettled = true;
-				readyReject(new Error(`Agent process exited with code ${exitCode}. Stderr: ${child.peekStderr()}`));
-			},
-			(err: Error) => {
-				// Killed or reaped without an exit code (e.g. stop() during
-				// startup); surface it instead of leaking an unhandled rejection.
-				if (readySettled) return;
-				readySettled = true;
-				readyReject(new Error(`Agent process exited before ready. Stderr: ${child.peekStderr()}`, { cause: err }));
-			},
-		);
-
-		// Timeout to prevent hanging forever
-		const readyTimeout = startTimeout(30000, () => {
-			if (readySettled) return;
-			readySettled = true;
-			readyReject(new Error(`Timeout waiting for agent to become ready. Stderr: ${child.peekStderr()}`));
-		});
+		const startVersion = ++this.#lifecycleVersion;
+		this.#startingVersion = startVersion;
 
 		try {
-			await readyPromise;
-			if (this.#customTools.length > 0) {
-				await this.setCustomTools(this.#customTools);
+			while (this.#reaping) {
+				await this.#reaping;
 			}
-		} catch (err) {
-			// Startup failed after we spawned the child. Kill it and clear
-			// state so the caller (or a retry via start() again) does not
-			// leak the abandoned process (issue #4079).
+
+			if (this.#lifecycleVersion !== startVersion) {
+				throw new Error("Client stopped while starting");
+			}
+
+			if (this.#process) {
+				throw new Error("Client already started");
+			}
+
+			// Mint a fresh controller so a previous stop()'s abort does not
+			// short-circuit the new stdout reader (issue #4079).
+			const abortController = new AbortController();
+			this.#abortController = abortController;
+
+			const cliPath = this.options.cliPath ?? "dist/cli.js";
+			const args = ["--mode", "rpc"];
+
+			if (this.options.provider) {
+				args.push("--provider", this.options.provider);
+			}
+			if (this.options.model) {
+				args.push("--model", this.options.model);
+			}
+			if (this.options.sessionDir) {
+				args.push("--session-dir", this.options.sessionDir);
+			}
+			if (this.options.args) {
+				args.push(...this.options.args);
+			}
+
+			const child = ptree.spawn(["bun", cliPath, ...args], {
+				cwd: this.options.cwd,
+				env: { ...Bun.env, ...this.options.env },
+				stdin: "pipe",
+				onSpawnPid: primarySessionCpuAdoption(),
+			});
+			this.#process = child;
+
+			// Wait for the "ready" signal or process exit
+			const { promise: readyPromise, resolve: readyResolve, reject: readyReject } = Promise.withResolvers<void>();
+			let readySettled = false;
+
+			// Process lines in background, intercepting the ready signal
+			const lines = readJsonl(child.stdout, abortController.signal);
+			void (async () => {
+				for await (const line of lines) {
+					if (!readySettled && isRecord(line) && line.type === "ready") {
+						readySettled = true;
+						readyResolve();
+						continue;
+					}
+					this.#handleLine(line);
+				}
+				// Stream ended without the ready signal — the child exited or is
+				// exiting. Defer to the exit handler below: ptree resolves
+				// `exited` only after stderr is fully drained (nonzero exits), so
+				// rejecting here would snapshot a partial stderr tail and lose
+				// the actual startup error.
+				if (readySettled) return;
+				await child.exited.catch(() => {});
+				if (!readySettled) {
+					readySettled = true;
+					readyReject(new Error(`Agent process exited before ready. Stderr: ${child.peekStderr()}`));
+				}
+			})().catch((err: Error) => {
+				if (!readySettled) {
+					readySettled = true;
+					readyReject(err);
+				}
+			});
+
+			// Also race against process exit (in case stdout closes before we read it)
+			void child.exited.then(
+				(exitCode: number) => {
+					if (readySettled) return;
+					readySettled = true;
+					readyReject(new Error(`Agent process exited with code ${exitCode}. Stderr: ${child.peekStderr()}`));
+				},
+				(err: Error) => {
+					// Killed or reaped without an exit code (e.g. stop() during
+					// startup); surface it instead of leaking an unhandled rejection.
+					if (readySettled) return;
+					readySettled = true;
+					readyReject(
+						new Error(`Agent process exited before ready. Stderr: ${child.peekStderr()}`, { cause: err }),
+					);
+				},
+			);
+
+			// Timeout to prevent hanging forever
+			const readyTimeout = startTimeout(30000, () => {
+				if (readySettled) return;
+				readySettled = true;
+				readyReject(new Error(`Timeout waiting for agent to become ready. Stderr: ${child.peekStderr()}`));
+			});
+
 			try {
-				child.kill();
-			} catch {
-				// best-effort cleanup
+				await readyPromise;
+				if (this.#lifecycleVersion !== startVersion) {
+					throw new Error("Client stopped while starting");
+				}
+				if (this.#customTools.length > 0) {
+					await this.setCustomTools(this.#customTools);
+					if (this.#lifecycleVersion !== startVersion) {
+						throw new Error("Client stopped while starting");
+					}
+				}
+			} catch (err) {
+				// Startup failed after we spawned the child. Kill it and clear
+				// state so the caller (or a retry via start() again) does not
+				// leak the abandoned process (issue #4079).
+				if (this.#process === child) {
+					this.#process = null;
+					this.#trackReaping(child);
+				}
+				try {
+					child.kill();
+				} catch {
+					// best-effort cleanup
+				}
+				abortController.abort();
+				throw err;
+			} finally {
+				clearTimeout(readyTimeout);
 			}
-			this.#abortController.abort();
-			if (this.#process === child) {
-				this.#process = null;
-			}
-			throw err;
 		} finally {
-			clearTimeout(readyTimeout);
+			if (this.#startingVersion === startVersion) {
+				this.#startingVersion = null;
+			}
 		}
 	}
 
@@ -341,16 +403,71 @@ export class RpcClient {
 	 * Stop the RPC agent process.
 	 */
 	stop() {
+		this.#lifecycleVersion++;
+		this.#startingVersion = null;
 		if (!this.#process) return;
 
-		this.#process.kill();
-		this.#abortController.abort();
+		const child = this.#process;
+		const abortController = this.#abortController;
+		const pendingHostToolCalls = Array.from(this.#pendingHostToolCalls.values());
 		this.#process = null;
 		this.#pendingRequests.clear();
-		for (const pendingCall of this.#pendingHostToolCalls.values()) {
+		this.#pendingHostToolCalls.clear();
+
+		// Register reaping and terminate the worker before invoking any abort
+		// listeners so a reentrant start() observes #reaping immediately and a
+		// throwing abort listener cannot skip child.kill().
+		this.#trackReaping(child);
+		try {
+			child.kill();
+		} catch {
+			// best-effort cleanup
+		}
+		abortController.abort();
+		for (const pendingCall of pendingHostToolCalls) {
 			pendingCall.controller.abort();
 		}
-		this.#pendingHostToolCalls.clear();
+	}
+
+	/**
+	 * Track a stopping worker's exit so subsequent restarts wait for reaping.
+	 *
+	 * Reaping wait is bounded by `reapTimeoutMs` (default {@link REAP_TIMEOUT_MS};
+	 * non-finite, non-positive, or out-of-range values fall back to {@link REAP_TIMEOUT_MS}):
+	 * if `child.exited` does not settle within the bound, we attempt best-effort
+	 * immediate escalation (`child.kill(undefined, -1)`) and release restart even
+	 * if escalation throws or the worker still fails to settle.
+	 */
+	#trackReaping(child: ptree.ChildProcess): void {
+		const previous = this.#reaping;
+		const reapTimeoutMs = resolveReapTimeoutMs(this.options.reapTimeoutMs);
+		const childExited = child.exited.then(
+			() => undefined,
+			() => undefined,
+		);
+		const waitChild = async (): Promise<void> => {
+			const { promise: timeoutPromise, resolve: onTimeout } = Promise.withResolvers<void>();
+			const reapTimeout = startTimeout(reapTimeoutMs, () => {
+				try {
+					child.kill(undefined, -1);
+				} catch {
+					// best-effort escalation; still release the bounded wait below
+				}
+				onTimeout();
+			});
+			try {
+				await Promise.race([childExited, timeoutPromise]);
+			} finally {
+				clearTimeout(reapTimeout);
+			}
+		};
+		const current = waitChild();
+		const reaping = (previous ? Promise.all([previous, current]).then(() => undefined) : current).finally(() => {
+			if (this.#reaping === reaping) {
+				this.#reaping = null;
+			}
+		});
+		this.#reaping = reaping;
 	}
 
 	/**
