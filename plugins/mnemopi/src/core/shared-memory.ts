@@ -11,7 +11,13 @@ import {
 	text,
 	timestamp,
 } from "./shared-memory-jsonl";
-import type { ArchitecturalTruthTriple, EpisodeQuery, EpisodicMemoryRecord, TruthQuery } from "./shared-memory-types";
+import type {
+	ArchitecturalTruthTriple,
+	EpisodeQuery,
+	EpisodicMemoryRecord,
+	SelectiveExport,
+	TruthQuery,
+} from "./shared-memory-types";
 
 // The canonical payload is also the wire record. Generated columns keep search
 // indexes and uniqueness constraints in sync without rewriting JSON in SQLite.
@@ -240,12 +246,40 @@ export class SharedMemoryStore {
 	}
 
 	exportJsonl(): string {
-		const read = (table: Table) =>
+		return this.#db.transaction(() => this.#encode([]))();
+	}
+
+	/**
+	 * Export without the named truths and every revision linked to them, so that
+	 * the rest can still be exchanged while banks disagree. The bank is unchanged.
+	 */
+	exportJsonlExcluding(truthIds: readonly string[]): SelectiveExport {
+		return this.#db.transaction(() => {
+			for (const id of truthIds) if (!this.#truth(text(id))) throw recordConflict(id, "Unknown truth ID");
+			// Follow successor links both ways: a partial chain would not import.
+			const excludedTruthIds = this.#db
+				.query<{ id: string }, [string]>(`WITH RECURSIVE linked(id) AS (
+					SELECT value FROM json_each(?)
+					UNION
+					SELECT other.id FROM linked
+					JOIN architectural_truths named ON named.id = linked.id
+					JOIN architectural_truths other ON other.id = named.successor_id OR other.successor_id = named.id
+				) SELECT id FROM linked ORDER BY id`)
+				.all(JSON.stringify(truthIds))
+				.map(row => row.id);
+			return { jsonl: this.#encode(excludedTruthIds), excludedTruthIds };
+		})();
+	}
+
+	#encode(excludedTruthIds: readonly string[]): string {
+		const read = (table: Table, excluded: readonly string[]) =>
 			this.#db
-				.query<Payload, []>(`SELECT payload FROM ${table} ORDER BY id`)
-				.all()
+				.query<Payload, [string]>(
+					`SELECT payload FROM ${table} WHERE id NOT IN (SELECT value FROM json_each(?)) ORDER BY id`,
+				)
+				.all(JSON.stringify(excluded))
 				.map(row => row.payload);
-		return this.#db.transaction(() => encodeSnapshot(read("shared_episodes"), read("architectural_truths")))();
+		return encodeSnapshot(read("shared_episodes", []), read("architectural_truths", excludedTruthIds));
 	}
 
 	importJsonl(source: string): void {

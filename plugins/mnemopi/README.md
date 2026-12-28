@@ -67,7 +67,23 @@ Pass the string from `exportJsonl()` to another bank's `shared.importJsonl(snaps
 
 Imports accept either record order. Every link must have its target in the snapshot. Replaying the same snapshot makes no additional writes. For an active truth, a newer evidence update wins. Different updates at the same time conflict. Older active versions cannot revive a retired truth. If two banks independently retract the same truth and only the retraction times differ, both keep the later timestamp on import.
 
-Malformed input, conflicting identities and forks reject the entire batch, including unrelated records. For example, two different successors, two retractions with different evidence, or an evidence update at or after a peer's retraction all conflict. The error identifies the conflicting record. The library has no API to merge divergent histories or edit a retired truth. Retrying the same snapshot will keep failing until the banks agree on that history.
+Malformed input, conflicting identities and forks reject the entire batch, including unrelated records. For example, two different successors, two retractions with different evidence, or an evidence update at or after a peer's retraction all conflict. The error identifies the conflicting record. The library has no API to merge divergent histories or edit a retired truth. Retrying the same full snapshot will keep failing until the banks agree on that history.
+
+### Exchanging around a conflicted truth
+
+A truth can fork permanently, for example when one bank adds evidence and then retracts it while another retracts the original. To exchange everything else, have the sender leave out the truth named in the error:
+
+```ts
+const { jsonl, excludedTruthIds } = sender.shared.exportJsonlExcluding(["cache-1"]);
+receiver.shared.importJsonl(jsonl);
+```
+
+1. Call `exportJsonlExcluding` on the bank whose snapshot was rejected, with the truth ID from the error. An error that gives only a line number means the snapshot is malformed. Episode conflicts cannot be excluded.
+2. Import the result. If it names another truth, add that ID to the same list and export again from the sender.
+3. Repeat in the other direction. Each bank can only name truths it holds.
+4. Record `excludedTruthIds`. It lists every omitted truth, including all earlier and later revisions linked to a named one.
+
+Both banks keep their own copies of the omitted truths, and those copies stay different. The snapshot itself does not say that it is partial, and its header counts only the records it contains. Episodes are always exported in full. An unknown ID throws. `exportJsonl` and `importJsonl` are unchanged: a full snapshot with a conflict still imports nothing.
 
 ## Configuration
 

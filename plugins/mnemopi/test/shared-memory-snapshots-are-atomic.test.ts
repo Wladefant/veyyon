@@ -327,4 +327,78 @@ describe("versioned shared memory JSONL", () => {
 			expect(store.exportJsonl()).toBe(before);
 		}
 	});
+
+	it("exchanges everything else in both directions once a forked truth is excluded", () => {
+		using left = new Database(":memory:");
+		using right = new Database(":memory:");
+		const a = new SharedMemoryStore(left);
+		const b = new SharedMemoryStore(right);
+		a.recordTruth(truth());
+		b.importJsonl(a.exportJsonl());
+		const revised = { confidence: 0.4, updatedAt: NEXT };
+		a.recordTruth(truth(revised));
+		a.retractTruth("t1", LAST);
+		b.retractTruth("t1", LAST);
+		const local = truth({ id: "a", subject: "queue" });
+		const remote = truth({ id: "b", subject: "storage" });
+		a.recordTruth(local);
+		b.recordTruth(remote);
+		a.recordEpisode(episode({ id: "left" }));
+		b.recordEpisode(episode({ id: "right" }));
+		const fullA = a.exportJsonl();
+		const fullB = b.exportJsonl();
+		expect(() => a.importJsonl(fullB)).toThrow(/"t1"/);
+		expect(() => b.importJsonl(fullA)).toThrow(/"t1"/);
+		expect(a.exportJsonl()).toBe(fullA);
+		expect(b.exportJsonl()).toBe(fullB);
+
+		const fromA = a.exportJsonlExcluding(["t1"]);
+		const fromB = b.exportJsonlExcluding(["t1"]);
+		for (const { jsonl, excludedTruthIds } of [fromA, fromB]) {
+			expect(excludedTruthIds).toEqual(["t1"]);
+			expect(JSON.parse(jsonl.split("\n")[0])).toEqual({ ...header, episodes: 1, truths: 1 });
+		}
+		// Excluding only reads the sender.
+		expect(a.exportJsonl()).toBe(fullA);
+		expect(b.exportJsonl()).toBe(fullB);
+
+		a.importJsonl(fromB.jsonl);
+		b.importJsonl(fromA.jsonl);
+		for (const store of [a, b]) {
+			expect(store.queryTruths()).toEqual([local, remote]);
+			expect(store.recallEpisodes().map(row => row.id)).toEqual(["left", "right"]);
+		}
+		const history = { subject: "cache", includeHistory: true };
+		expect(a.queryTruths(history)).toEqual([truth({ ...revised, status: "retracted", updatedAt: LAST })]);
+		expect(b.queryTruths(history)).toEqual([truth({ status: "retracted", updatedAt: LAST })]);
+		expect(a.exportJsonlExcluding(["t1"]).jsonl).toBe(b.exportJsonlExcluding(["t1"]).jsonl);
+	});
+
+	it("omits the whole revision chain whichever of its records is named", () => {
+		using db = new Database(":memory:");
+		using peer = new Database(":memory:");
+		const store = new SharedMemoryStore(db);
+		const receiver = new SharedMemoryStore(peer);
+		store.recordTruth(truth());
+		store.recordTruth(replacement(), { supersedesId: "t1" });
+		const newest = truth({ id: "t3", object: "shared", createdAt: LAST, updatedAt: LAST });
+		store.recordTruth(newest, { supersedesId: "t2" });
+		const unrelated = truth({ id: "other", subject: "queue" });
+		store.recordTruth(unrelated);
+		store.recordEpisode(episode());
+		for (const named of [["t1"], ["t2"], ["t3"], ["t3", "t1", "t3"]]) {
+			const { jsonl, excludedTruthIds } = store.exportJsonlExcluding(named);
+			expect(excludedTruthIds).toEqual(["t1", "t2", "t3"]);
+			const parsed = parseSnapshot(jsonl);
+			expect([...parsed.truths.keys()]).toEqual(["other"]);
+			expect([...parsed.episodes.keys()]).toEqual(["e1"]);
+		}
+		receiver.importJsonl(store.exportJsonlExcluding(["t2"]).jsonl);
+		expect(receiver.queryTruths({ includeHistory: true })).toEqual([unrelated]);
+		expect(store.exportJsonlExcluding(["other"]).excludedTruthIds).toEqual(["other"]);
+		expect(store.exportJsonlExcluding([])).toEqual({ jsonl: store.exportJsonl(), excludedTruthIds: [] });
+		for (const unknown of ["missing", "e1"]) {
+			expect(() => store.exportJsonlExcluding(["t1", unknown])).toThrow(`Unknown truth ID (record ID "${unknown}")`);
+		}
+	});
 });

@@ -36,6 +36,13 @@ export interface ArchitecturalTruthTriple {
 	readonly tags?: readonly string[];
 }
 
+export interface SelectiveExport {
+	/** A version 1 snapshot whose header counts only the records it contains. */
+	readonly jsonl: string;
+	/** Every truth left out, including linked revisions, in ascending ID order. */
+	readonly excludedTruthIds: readonly string[];
+}
+
 interface SharedQuery {
 	readonly project?: string;
 	readonly tag?: string;

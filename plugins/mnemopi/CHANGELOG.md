@@ -6,7 +6,7 @@
 
 ### Added
 
-- `Mnemopi.shared` lets library callers recall project episodes and cited architectural facts, track replacements and retractions, and exchange versioned JSONL snapshots. ([Refs #1853](https://github.com/Wladefant/veyyon/issues/1853))
+- `Mnemopi.shared` lets library callers recall project episodes and cited architectural facts, track replacements and retractions, and exchange versioned JSONL snapshots. `exportJsonlExcluding` leaves out named conflicted truths and their linked history, so the remaining records can still be exchanged. ([Refs #1853](https://github.com/Wladefant/veyyon/issues/1853))
 
 ### Fixed
 
