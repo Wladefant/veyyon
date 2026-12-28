@@ -91,11 +91,15 @@ export const STREAM_PARSE_TRUNCATION_PATTERN =
 	/unterminated string|unexpected end of json input|unexpected end of data|unexpected eof|end of file|eof while parsing|truncated/i;
 /**
  * Persisted diagnostic form of {@link STREAM_PARSE_TRUNCATION_PATTERN}: recognizes explicit
- * stream JSON/EOF parser diagnostics in raw strings (`errorMessage`, `stopDetails.explanation`)
- * without matching broad prose such as bare `"truncated"` or `"end of file"`.
+ * stream JSON/SSE parse diagnostics in raw strings (`errorMessage`, `stopDetails.explanation`)
+ * without matching broad prose (`"truncated"`, `"end of file"`), unrelated file/credential EOF
+ * messages (`"unexpected EOF in credentials file"`), or HTTP/auth/terminal error prefixes.
+ *
+ * Anchored at the start of the string (allowing only explicit JS/SSE/stream parser prefixes) and
+ * free of nested or overlapping quantifiers so matching stays strictly linear-time.
  */
 export const STREAM_PARSE_DIAGNOSTIC_PATTERN =
-	/(?:json parse error:\s*(?:unterminated string|unexpected end of json input|unexpected end of data|unexpected eof|end of file|eof while parsing|truncated)|json\.parse:\s*(?:unterminated string|unexpected end of data)|unexpected end of json input|unexpected eof|eof while parsing)/i;
+	/^\s*(?:(?:syntaxerror|(?:stream|sse) parse error|failed to parse (?:stream|sse|json)(?: (?:event|chunk|data|payload|response))?):\s*)?(?:json parse error:\s*(?:unterminated string|unexpected end of json input|unexpected end of data|unexpected eof|end of file|eof while parsing|truncated)|json\.parse:\s*(?:unterminated string|unexpected end of data|end of data)|unexpected end of json input\b|unterminated string in json\b|unexpected eof(?:\s*$|\s+(?:(?:(?:while|in) (?:parsing|reading|decoding) |in )(?:json|sse|stream|response|chunk|event)\b|while parsing (?:a )?(?:json|value|string|object|array|list|number)\b|at (?:line|position) \d+))|eof while parsing(?:\s*$|\s+(?:(?:a (?:value|string|object|array|list|number|key|json)|an (?:object|array)|json|sse|stream|response|chunk|event)\b|at (?:line|position) \d+)))/i;
 /** `stream event order`: the envelope's events did not arrive in the order the protocol states. */
 export const STREAM_EVENT_ORDER_PATTERN = /stream event order|before message_start/i;
 const STREAM_CORRUPTION_EXTRA_PATTERN = /bad record mac|stream error.*received from peer|(?<![\w-])1302(?![\w-])/i;

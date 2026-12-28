@@ -407,8 +407,14 @@ export function isContextOverflow(message: ContextOverflowMessage, contextWindow
 
 /** Transient stream corruption where the response was truncated mid-JSON. */
 export function isTransientStreamParseError(error: unknown): boolean {
-	if (typeof error === "string") return STREAM_PARSE_DIAGNOSTIC_PATTERN.test(error);
-	return error instanceof Error && STREAM_PARSE_TRUNCATION_PATTERN.test(error.message);
+	if (typeof error === "string") {
+		const trimmed = error.trim();
+		if (!trimmed || !STREAM_PARSE_DIAGNOSTIC_PATTERN.test(trimmed)) return false;
+		return status({ message: trimmed }) === undefined;
+	}
+	if (!(error instanceof Error) || !STREAM_PARSE_TRUNCATION_PATTERN.test(error.message)) return false;
+	const httpStatus = status(error);
+	return httpStatus === undefined || httpStatus < 400 || httpStatus >= 500;
 }
 
 /** Any malformed stream-envelope error (prefix-tagged or out-of-order events). */
