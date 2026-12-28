@@ -94,10 +94,10 @@ import { calculateCost } from "@veyyon/catalog/models";
 import { CURSOR_API_ENDPOINT } from "@veyyon/catalog/provider-endpoints";
 import { clampLow, logger } from "@veyyon/utils";
 import { $env } from "@veyyon/utils/env";
-import { parseJsonWithRepair, parseStreamingJson, parseStreamingJsonThrottled } from "@veyyon/utils/json-parse";
+import { parseStreamingJson, parseStreamingJsonThrottled } from "@veyyon/utils/json-parse";
 import { redactDiagnosticLine } from "@veyyon/utils/logger";
 import { sanitizeText } from "@veyyon/utils/sanitize-text";
-import { errorMessage, toError } from "@veyyon/utils/type-guards";
+import { errorMessage, getOwnProperty, isRecord, setSafeProperty, toError } from "@veyyon/utils/type-guards";
 import * as AIError from "../error";
 import type {
 	Api,
@@ -396,12 +396,12 @@ function decodeMcpArgsForLog(args?: Record<string, unknown>): Record<string, unk
 	for (const [key, value] of Object.entries(args)) {
 		const bytes = extractLogBytes(value);
 		if (bytes) {
-			decoded[key] = decodeMcpArgValue(bytes);
+			setSafeProperty(decoded, key, decodeMcpArgValue(bytes));
 			mutated = true;
 			continue;
 		}
 		const normalizedValue = decodeLogData(value);
-		decoded[key] = normalizedValue;
+		setSafeProperty(decoded, key, normalizedValue);
 		if (normalizedValue !== value) {
 			mutated = true;
 		}
@@ -442,7 +442,7 @@ function decodeLogData(value: unknown): unknown {
 			continue;
 		}
 		const normalizedEntry = decodeLogData(entry);
-		decoded[key] = normalizedEntry;
+		setSafeProperty(decoded, key, normalizedEntry);
 		if (normalizedEntry !== entry) {
 			mutated = true;
 		}
@@ -965,7 +965,10 @@ class CursorTurn {
 		// finished streaming.
 		for (const open of openToolCallBlocks(output)) {
 			const partial = open[kStreamingPartialJson];
-			if (partial) open.arguments = parseStreamingJson(partial);
+			if (partial) {
+				const parsed = parseStreamingJson(partial);
+				open.arguments = open[kStreamingBlockKind] === "mcp" ? normalizeCursorMcpArguments(parsed) : parsed;
+			}
 			clearStreamingPartialJson(open);
 			stream.push({
 				type: "toolcall_end",
@@ -2245,32 +2248,411 @@ async function applyToolResultHandler(
 	return updated ?? toolResult;
 }
 
-function parseToolArgsJson(text: string): unknown {
+const UTF8_STRICT_DECODER = new TextDecoder("utf-8", { fatal: true });
+const PROTOBUF_UTF8_STRICT_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function parseStrictJsonString(text: string): unknown {
 	const trimmed = text.trim();
 	if (!trimmed) {
 		return text;
 	}
 	try {
-		return parseJsonWithRepair<unknown>(trimmed);
+		const parsed = JSON.parse(trimmed) as unknown;
+		if (typeof parsed === "number" && !Number.isFinite(parsed)) {
+			return text;
+		}
+		return parsed;
 	} catch {
 		return text;
 	}
 }
 
-function decodeMcpArgValue(value: Uint8Array): unknown {
-	try {
-		const parsedValue = fromBinary(ValueSchema, value);
-		const jsonValue = toJson(ValueSchema, parsedValue) as JsonValue;
-		if (typeof jsonValue === "string") {
-			return parseToolArgsJson(jsonValue);
-		}
-		return jsonValue;
-	} catch {
-		// Probing whether the bytes are a protobuf Value. Servers also send plain
-		// text here, which is what the decode below handles.
+function parseWrappedJsonString(text: string): unknown {
+	const first = text.trimStart()[0];
+	return first === "{" || first === "[" || first === '"' ? parseStrictJsonString(text) : text;
+}
+
+function isValidProtobufValueTag(value: Uint8Array): boolean {
+	if (value.length === 0) return false;
+	switch (value[0]) {
+		case 0x08: // field 1: null_value (varint 0)
+			return value.length >= 2 && value[1] === 0x00;
+		case 0x11: // field 2: number_value (fixed64 double)
+			return value.length >= 9;
+		case 0x1a: // field 3: string_value (length-delimited)
+		case 0x2a: // field 5: struct_value (length-delimited)
+		case 0x32: // field 6: list_value (length-delimited)
+			return value.length >= 2;
+		case 0x20: // field 4: bool_value (varint 0 or 1)
+			return value.length >= 2 && (value[1] === 0x00 || value[1] === 0x01);
+		default:
+			return false;
 	}
-	const text = new TextDecoder().decode(value);
-	return parseToolArgsJson(text);
+}
+
+const MAX_PROTOBUF_VALUE_DEPTH = 64;
+const MAX_PROTOBUF_FIELD_NUMBER = 536870911n; // 2^29 - 1
+
+interface WireCursor {
+	pos: number;
+}
+
+interface ProtobufValueState {
+	kindFieldNo: number;
+	value: JsonValue | undefined;
+}
+
+function readStrictVarint(bytes: Uint8Array, cursor: WireCursor): bigint {
+	let result = 0n;
+	let shift = 0n;
+	for (let i = 0; i < 10; i++) {
+		if (cursor.pos >= bytes.length) {
+			throw new Error("Unexpected EOF while reading protobuf varint");
+		}
+		const byte = bytes[cursor.pos++]!;
+		if (i === 9 && byte > 0x01) {
+			throw new Error("Protobuf varint exceeds 64 bits");
+		}
+		result |= BigInt(byte & 0x7f) << shift;
+		if ((byte & 0x80) === 0) {
+			return result;
+		}
+		shift += 7n;
+	}
+	throw new Error("Protobuf varint exceeds 10 bytes");
+}
+
+function readStrictTag(bytes: Uint8Array, cursor: WireCursor): [number, number] {
+	const tag = readStrictVarint(bytes, cursor);
+	const fieldNo = tag >> 3n;
+	const wireType = Number(tag & 0x7n);
+	if (fieldNo === 0n || fieldNo > MAX_PROTOBUF_FIELD_NUMBER) {
+		throw new Error(`Invalid protobuf tag ${tag}`);
+	}
+	return [Number(fieldNo), wireType];
+}
+
+function readStrictLength(bytes: Uint8Array, cursor: WireCursor): number {
+	const len = readStrictVarint(bytes, cursor);
+	const remaining = bytes.length - cursor.pos;
+	if (len > BigInt(remaining)) {
+		throw new Error(`Protobuf length ${len} exceeds remaining buffer (${remaining})`);
+	}
+	return Number(len);
+}
+
+function readStrictBytes(bytes: Uint8Array, cursor: WireCursor): Uint8Array {
+	const len = readStrictLength(bytes, cursor);
+	const slice = bytes.subarray(cursor.pos, cursor.pos + len);
+	cursor.pos += len;
+	return slice;
+}
+
+function readStrictString(bytes: Uint8Array, cursor: WireCursor): string {
+	return PROTOBUF_UTF8_STRICT_DECODER.decode(readStrictBytes(bytes, cursor));
+}
+
+function readStrictDouble(bytes: Uint8Array, cursor: WireCursor): number {
+	if (bytes.length - cursor.pos < 8) {
+		throw new Error("Unexpected EOF while reading protobuf double");
+	}
+	const value = new DataView(bytes.buffer, bytes.byteOffset + cursor.pos, 8).getFloat64(0, true);
+	cursor.pos += 8;
+	return value;
+}
+
+function decodeProtobufStruct(
+	bytes: Uint8Array,
+	depth: number,
+	target?: Record<string, JsonValue>,
+): Record<string, JsonValue> {
+	if (depth > MAX_PROTOBUF_VALUE_DEPTH) {
+		throw new Error("Protobuf Struct nesting depth exceeded");
+	}
+	const record: Record<string, JsonValue> = target ?? {};
+	const cursor: WireCursor = { pos: 0 };
+	while (cursor.pos < bytes.length) {
+		const [fieldNo, wireType] = readStrictTag(bytes, cursor);
+		if (fieldNo !== 1 || wireType !== WireType.LengthDelimited) {
+			throw new Error(`Invalid protobuf Struct field ${fieldNo} (wire type ${wireType})`);
+		}
+		const entryBytes = readStrictBytes(bytes, cursor);
+		const entryCursor: WireCursor = { pos: 0 };
+		let key = "";
+		const valueState: ProtobufValueState = { kindFieldNo: 0, value: undefined };
+		while (entryCursor.pos < entryBytes.length) {
+			const [entryFieldNo, entryWireType] = readStrictTag(entryBytes, entryCursor);
+			if (entryFieldNo === 1 && entryWireType === WireType.LengthDelimited) {
+				key = readStrictString(entryBytes, entryCursor);
+			} else if (entryFieldNo === 2 && entryWireType === WireType.LengthDelimited) {
+				readProtobufValueFields(readStrictBytes(entryBytes, entryCursor), depth, valueState);
+			} else {
+				throw new Error(`Invalid protobuf Struct entry field ${entryFieldNo} (wire type ${entryWireType})`);
+			}
+		}
+		if (valueState.kindFieldNo !== 0 && valueState.value !== undefined) {
+			setSafeProperty(record, key, valueState.value);
+		} else if (Object.hasOwn(record, key)) {
+			Reflect.deleteProperty(record, key);
+		}
+	}
+	return record;
+}
+
+function decodeProtobufListValue(bytes: Uint8Array, depth: number, target?: JsonValue[]): JsonValue[] {
+	if (depth > MAX_PROTOBUF_VALUE_DEPTH) {
+		throw new Error("Protobuf ListValue nesting depth exceeded");
+	}
+	const list: JsonValue[] = target ?? [];
+	const cursor: WireCursor = { pos: 0 };
+	while (cursor.pos < bytes.length) {
+		const [fieldNo, wireType] = readStrictTag(bytes, cursor);
+		if (fieldNo !== 1 || wireType !== WireType.LengthDelimited) {
+			throw new Error(`Invalid protobuf ListValue field ${fieldNo} (wire type ${wireType})`);
+		}
+		list.push(decodeProtobufValue(readStrictBytes(bytes, cursor), depth) ?? null);
+	}
+	return list;
+}
+
+function readProtobufValueFields(bytes: Uint8Array, depth: number, state: ProtobufValueState): void {
+	if (depth > MAX_PROTOBUF_VALUE_DEPTH) {
+		throw new Error("Protobuf Value nesting depth exceeded");
+	}
+	const cursor: WireCursor = { pos: 0 };
+	while (cursor.pos < bytes.length) {
+		const [fieldNo, wireType] = readStrictTag(bytes, cursor);
+		switch (fieldNo) {
+			case 1: {
+				if (wireType !== WireType.Varint) {
+					throw new Error(`Invalid wire type ${wireType} for Value.null_value`);
+				}
+				const rawNull = readStrictVarint(bytes, cursor);
+				if (rawNull !== 0n) {
+					throw new Error(`Invalid Value.null_value enum ${rawNull}`);
+				}
+				state.kindFieldNo = 1;
+				state.value = null;
+				break;
+			}
+			case 2: {
+				if (wireType !== WireType.Bit64) {
+					throw new Error(`Invalid wire type ${wireType} for Value.number_value`);
+				}
+				const num = readStrictDouble(bytes, cursor);
+				state.kindFieldNo = 2;
+				state.value = Number.isFinite(num) ? num : null;
+				break;
+			}
+			case 3: {
+				if (wireType !== WireType.LengthDelimited) {
+					throw new Error(`Invalid wire type ${wireType} for Value.string_value`);
+				}
+				state.kindFieldNo = 3;
+				state.value = readStrictString(bytes, cursor);
+				break;
+			}
+			case 4: {
+				if (wireType !== WireType.Varint) {
+					throw new Error(`Invalid wire type ${wireType} for Value.bool_value`);
+				}
+				const rawBool = readStrictVarint(bytes, cursor);
+				if (rawBool !== 0n && rawBool !== 1n) {
+					throw new Error(`Invalid Value.bool_value varint ${rawBool}`);
+				}
+				state.kindFieldNo = 4;
+				state.value = rawBool === 1n;
+				break;
+			}
+			case 5: {
+				if (wireType !== WireType.LengthDelimited) {
+					throw new Error(`Invalid wire type ${wireType} for Value.struct_value`);
+				}
+				const existing =
+					state.kindFieldNo === 5 && isRecord(state.value)
+						? (state.value as Record<string, JsonValue>)
+						: undefined;
+				state.kindFieldNo = 5;
+				state.value = decodeProtobufStruct(readStrictBytes(bytes, cursor), depth + 1, existing);
+				break;
+			}
+			case 6: {
+				if (wireType !== WireType.LengthDelimited) {
+					throw new Error(`Invalid wire type ${wireType} for Value.list_value`);
+				}
+				const existing = state.kindFieldNo === 6 && Array.isArray(state.value) ? state.value : undefined;
+				state.kindFieldNo = 6;
+				state.value = decodeProtobufListValue(readStrictBytes(bytes, cursor), depth + 1, existing);
+				break;
+			}
+			default:
+				throw new Error(`Unknown protobuf Value field ${fieldNo}`);
+		}
+	}
+}
+
+function decodeProtobufValue(bytes: Uint8Array, depth = 0): JsonValue | undefined {
+	const state: ProtobufValueState = { kindFieldNo: 0, value: undefined };
+	readProtobufValueFields(bytes, depth, state);
+	return state.kindFieldNo === 0 ? undefined : state.value;
+}
+
+type NormalizeFrame =
+	| {
+			kind: "array";
+			source: unknown[];
+			target: JsonValue[];
+			index: number;
+	  }
+	| {
+			kind: "object";
+			source: Record<string, unknown>;
+			target: Record<string, JsonValue>;
+			keys: string[];
+			index: number;
+	  };
+
+function normalizeCursorMcpArgument(value: unknown, seen: Set<object>): JsonValue | undefined {
+	if (value === null || typeof value === "string" || typeof value === "boolean") return value;
+	if (typeof value === "number") return Number.isFinite(value) ? value : null;
+	if (typeof value !== "object" || seen.has(value)) return undefined;
+
+	let root: JsonValue;
+	const stack: NormalizeFrame[] = [];
+	if (Array.isArray(value)) {
+		const target: JsonValue[] = new Array(value.length);
+		root = target;
+		seen.add(value);
+		stack.push({ kind: "array", source: value, target, index: 0 });
+	} else if (isRecord(value)) {
+		const target: Record<string, JsonValue> = {};
+		root = target;
+		seen.add(value);
+		stack.push({ kind: "object", source: value, target, keys: Object.keys(value), index: 0 });
+	} else {
+		return undefined;
+	}
+
+	try {
+		while (stack.length > 0) {
+			const frame = stack[stack.length - 1]!;
+			if (frame.kind === "array") {
+				if (frame.index >= frame.source.length) {
+					seen.delete(frame.source);
+					stack.pop();
+					continue;
+				}
+				const idx = frame.index++;
+				const item = frame.source[idx];
+				if (item === null || typeof item === "string" || typeof item === "boolean") {
+					frame.target[idx] = item;
+				} else if (typeof item === "number") {
+					frame.target[idx] = Number.isFinite(item) ? item : null;
+				} else if (typeof item !== "object" || seen.has(item)) {
+					frame.target[idx] = null;
+				} else if (Array.isArray(item)) {
+					const child: JsonValue[] = new Array(item.length);
+					frame.target[idx] = child;
+					seen.add(item);
+					stack.push({ kind: "array", source: item, target: child, index: 0 });
+				} else if (isRecord(item)) {
+					const child: Record<string, JsonValue> = {};
+					frame.target[idx] = child;
+					seen.add(item);
+					stack.push({ kind: "object", source: item, target: child, keys: Object.keys(item), index: 0 });
+				} else {
+					frame.target[idx] = null;
+				}
+			} else {
+				if (frame.index >= frame.keys.length) {
+					seen.delete(frame.source);
+					stack.pop();
+					continue;
+				}
+				const key = frame.keys[frame.index++]!;
+				const item = frame.source[key];
+				if (item === null || typeof item === "string" || typeof item === "boolean") {
+					setSafeProperty(frame.target, key, item);
+				} else if (typeof item === "number") {
+					setSafeProperty(frame.target, key, Number.isFinite(item) ? item : null);
+				} else if (typeof item !== "object" || seen.has(item)) {
+					// Omit non-JSON values and circular references.
+				} else if (Array.isArray(item)) {
+					const child: JsonValue[] = new Array(item.length);
+					setSafeProperty(frame.target, key, child);
+					seen.add(item);
+					stack.push({ kind: "array", source: item, target: child, index: 0 });
+				} else if (isRecord(item)) {
+					const child: Record<string, JsonValue> = {};
+					setSafeProperty(frame.target, key, child);
+					seen.add(item);
+					stack.push({ kind: "object", source: item, target: child, keys: Object.keys(item), index: 0 });
+				}
+			}
+		}
+	} finally {
+		for (const frame of stack) {
+			seen.delete(frame.source);
+		}
+	}
+
+	return root;
+}
+
+/**
+ * Normalize an MCP argument map to JSON-safe values before streaming persistence or replay.
+ * Non-finite numbers become `null`, non-JSON object members (`bigint`, `undefined`,
+ * functions, symbols, circular references) are omitted, and unsupported array elements
+ * become `null` to preserve array positions.
+ */
+export function normalizeCursorMcpArguments(args: Record<string, unknown>): Record<string, JsonValue> {
+	const normalized: Record<string, JsonValue> = {};
+	const seen = new Set<object>([args]);
+	for (const name in args) {
+		if (!Object.hasOwn(args, name)) continue;
+		const normalizedValue = normalizeCursorMcpArgument(args[name], seen);
+		if (normalizedValue !== undefined) setSafeProperty(normalized, name, normalizedValue);
+	}
+	return normalized;
+}
+
+/** Exported for tests: decodes one Cursor MCP argument byte payload from JSON or protobuf Value. */
+export function decodeMcpArgValue(value: Uint8Array): unknown {
+	if (value.length === 0) return "";
+	let utf8Text: string | undefined;
+	try {
+		utf8Text = UTF8_STRICT_DECODER.decode(value);
+	} catch {
+		// Invalid UTF-8 cannot be plain JSON text; probe protobuf Value below.
+	}
+	if (utf8Text !== undefined) {
+		const trimmed = utf8Text.trim();
+		if (trimmed.length > 0) {
+			try {
+				const parsed = JSON.parse(trimmed) as unknown;
+				if (!(typeof parsed === "number" && !Number.isFinite(parsed))) {
+					return parsed;
+				}
+			} catch {
+				// Not strict JSON; try protobuf Value before falling back to raw text.
+			}
+		}
+	}
+	if (isValidProtobufValueTag(value)) {
+		try {
+			const decodedValue = decodeProtobufValue(value);
+			if (decodedValue !== undefined) {
+				if (typeof decodedValue === "string") {
+					return parseWrappedJsonString(decodedValue);
+				}
+				return decodedValue;
+			}
+		} catch {
+			// Probing whether the bytes are a protobuf Value. Servers also send plain
+			// text here, which is what the decode below handles.
+		}
+	}
+	return utf8Text ?? new TextDecoder().decode(value);
 }
 
 /**
@@ -2291,28 +2673,26 @@ function markCursorExecDispatched(toolCallId: string, output: AssistantMessage):
 	}
 }
 
-function decodeMcpArgsMap(args?: Record<string, Uint8Array>): Record<string, unknown> | undefined {
+function decodeMcpArgsMap(args?: Record<string, Uint8Array>): Record<string, JsonValue> | undefined {
 	if (!args) {
 		return undefined;
 	}
 	const decoded: Record<string, unknown> = {};
 	for (const [key, value] of Object.entries(args)) {
-		decoded[key] = decodeMcpArgValue(value);
+		setSafeProperty(decoded, key, decodeMcpArgValue(value));
 	}
-	return decoded;
+	return normalizeCursorMcpArguments(decoded);
 }
 
-function decodeMcpCall(args: {
+/** Exported for tests: decodes a Cursor exec-channel MCP call and normalizes its arguments. */
+export function decodeMcpCall(args: {
 	name: string;
 	args: Record<string, Uint8Array>;
 	toolCallId: string;
 	providerIdentifier: string;
 	toolName: string;
 }): CursorMcpCall {
-	const decodedArgs: Record<string, unknown> = {};
-	for (const [key, value] of Object.entries(args.args ?? {})) {
-		decodedArgs[key] = decodeMcpArgValue(value);
-	}
+	const decodedArgs = decodeMcpArgsMap(args.args ?? {}) ?? {};
 	return {
 		name: args.name,
 		providerIdentifier: args.providerIdentifier,
@@ -2457,14 +2837,19 @@ export function mergeCursorMcpToolCallArgs(
 	streamed: Record<string, unknown> | undefined,
 	completion: Record<string, unknown> | undefined,
 ): Record<string, unknown> {
-	const merged: Record<string, unknown> = { ...(streamed ?? {}) };
+	const merged: Record<string, unknown> = {};
+	if (streamed) {
+		for (const [key, value] of Object.entries(streamed)) {
+			setSafeProperty(merged, key, value);
+		}
+	}
 	if (!completion) return merged;
 	for (const [key, completionValue] of Object.entries(completion)) {
-		const streamedValue = merged[key];
+		const streamedValue = getOwnProperty(merged, key);
 		if (typeof completionValue === "string" && streamedValue !== null && typeof streamedValue === "object") {
 			continue;
 		}
-		merged[key] = completionValue;
+		setSafeProperty(merged, key, completionValue);
 	}
 	return merged;
 }
@@ -2795,7 +3180,9 @@ function completedToolCallArgs(
 		const partial = target[kStreamingPartialJson];
 		const streamed = partial ? parseStreamingJson(partial) : target.arguments;
 		const decodedArgs = decodeMcpArgsMap(toolCall ? mcpToolCallOf(toolCall)?.args?.args : undefined);
-		return mergeCursorMcpToolCallArgs(streamed as Record<string, unknown> | undefined, decodedArgs);
+		return normalizeCursorMcpArguments(
+			mergeCursorMcpToolCallArgs(streamed as Record<string, unknown> | undefined, decodedArgs),
+		);
 	}
 	return kind === "todo" && toolCall ? (buildTodoArgs(toolCall) ?? undefined) : undefined;
 }
