@@ -295,6 +295,72 @@ describe("OpenRouter reported usage cost reconciliation", () => {
 		expect(result.usage.cost.total).toBe(0.42);
 	});
 
+	it("preserves a positive OpenRouter charge on a zero-token empty completion across retries", async () => {
+		let attempt = 0;
+		const fetchImpl: FetchImpl = () => {
+			attempt += 1;
+			if (attempt === 1) {
+				return Promise.resolve(
+					sseResponse([
+						{
+							id: "gen-openrouter-zero-token-charge",
+							object: "chat.completion.chunk",
+							created: 0,
+							model: OPENROUTER_MODEL.id,
+							choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+							usage: {
+								prompt_tokens: 0,
+								completion_tokens: 0,
+								total_tokens: 0,
+								cost: 0.12,
+							},
+						},
+						"[DONE]",
+					]),
+				);
+			}
+			return Promise.resolve(
+				sseResponse([
+					{
+						id: "gen-openrouter-retry",
+						object: "chat.completion.chunk",
+						created: 0,
+						model: OPENROUTER_MODEL.id,
+						choices: [{ index: 0, delta: { content: "pong" } }],
+					},
+					{
+						id: "gen-openrouter-retry",
+						object: "chat.completion.chunk",
+						created: 0,
+						model: OPENROUTER_MODEL.id,
+						choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+						usage: {
+							prompt_tokens: 1_000_000,
+							completion_tokens: 100_000,
+							total_tokens: 1_100_000,
+							cost: 0.42,
+						},
+					},
+					"[DONE]",
+				]),
+			);
+		};
+
+		const result = await streamOpenAICompletions(OPENROUTER_MODEL, baseContext(), {
+			apiKey: "test-key",
+			fetch: fetchImpl,
+			providerRetryWait: async () => {},
+		}).result();
+
+		expect(attempt).toBe(2);
+		expect(result.stopReason).toBe("stop");
+		expect(result.usage.discarded?.attempts).toBe(1);
+		expect(result.usage.discarded?.input).toBe(0);
+		expect(result.usage.discarded?.output).toBe(0);
+		expect(result.usage.discarded?.cost).toBe(0.12);
+		expect(result.usage.cost.total).toBe(0.54);
+	});
+
 	it("scales subnormal estimated cost components without overflowing to Infinity or NaN", () => {
 		const usage = usageWithTokens({ input: 1 });
 		usage.cost = { input: 1e-320, output: 0, cacheRead: 0, cacheWrite: 0, total: 1e-320 };

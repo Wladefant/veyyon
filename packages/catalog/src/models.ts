@@ -508,10 +508,11 @@ export function scaleUsageCost(usage: Usage, multiplier: number): void {
 export function discardAttemptUsage<TApi extends Api>(model: Model<TApi>, discarded: Usage, next: Usage): Usage {
 	const billed = discarded.input + discarded.output + discarded.cacheRead + discarded.cacheWrite;
 	const carried = discarded.discarded;
-	if (billed === 0 && carried === undefined) return next;
+	const hasPositiveCost = discarded.cost.total - (carried?.cost ?? 0) > 0;
+	if (billed === 0 && !hasPositiveCost && carried === undefined) return next;
 	next.discarded ??= { attempts: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
 	const bucket = next.discarded;
-	if (billed > 0) bucket.attempts += 1;
+	if (billed > 0 || hasPositiveCost) bucket.attempts += 1;
 	bucket.attempts += carried?.attempts ?? 0;
 	bucket.input += discarded.input + (carried?.input ?? 0);
 	bucket.output += discarded.output + (carried?.output ?? 0);
