@@ -616,16 +616,20 @@ export class PluginManager {
 
 	/**
 	 * Upgrade every npm- and git-installed plugin recorded in `plugins/package.json`.
-	 * Local path dependencies and linked plugins are skipped, and per-plugin failures
-	 * are logged and returned so remaining plugins still upgrade while callers can
-	 * surface failures explicitly.
+	 * Local path dependencies, linked plugins, and unsupported dependency specifiers
+	 * are skipped, and per-plugin failures are logged and returned so remaining
+	 * plugins still upgrade while callers can surface failures explicitly.
 	 */
 	async upgradeAll(options: { force?: boolean } = {}): Promise<PluginUpgradeAllReport> {
 		const deps = await readDeps(getPluginsPackageJson());
 		const upgraded: PluginUpgradeAllEntry[] = [];
 		const failed: PluginUpgradeFailure[] = [];
 		for (const [name, recorded] of Object.entries(deps)) {
-			if (typeof recorded === "string" && isLocalDependencySpec(recorded)) {
+			if (typeof recorded !== "string") {
+				continue;
+			}
+			const resolvedSource = resolveUpgradeSource(name, recorded);
+			if (resolvedSource.kind === "local" || resolvedSource.kind === "unsupported") {
 				continue;
 			}
 			try {

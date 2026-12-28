@@ -13,6 +13,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { runPluginCommand } from "@veyyon/coding-agent/cli/plugin-cli";
+import { PluginManager } from "@veyyon/coding-agent/extensibility/plugins";
 import { initTheme } from "@veyyon/coding-agent/theme/theme";
 import * as piUtils from "@veyyon/utils";
 import { removeWithRetries } from "@veyyon/utils";
@@ -578,6 +579,107 @@ describe("plugin upgrade handles marketplace, npm, and git plugins", () => {
 			scope: "user",
 		});
 		expect(parsed.failed[0]?.error.length).toBeGreaterThan(0);
+	});
+
+	test("upgrade-all records missing marketplace catalog errors, continues upgrading other plugins, and exits non-zero", async () => {
+		const [officialMkt] = await seedMarketplaces([
+			{ name: "official", plugins: [{ name: "hello", version: "1.0.0" }] },
+		]);
+		await runPluginCommand({ action: "install", args: ["hello@official"], flags: { scope: "user" } });
+		await fs.rm(officialMkt.catalogPath, { force: true });
+
+		// Text mode: must fail non-zero and must NOT report "All plugins are up to date."
+		out = [];
+		err = [];
+		await expect(runPluginCommand({ action: "upgrade", args: [], flags: {} })).rejects.toThrow("process.exit(1)");
+		expect(out.join("\n")).not.toContain("All plugins are up to date.");
+		expect(err.join("\n")).toContain("hello@official (user): failed");
+		expect(err.join("\n")).toContain("not on disk");
+
+		// JSON mode: failed is non-empty and exits 1.
+		out = [];
+		err = [];
+		await expect(runPluginCommand({ action: "upgrade", args: [], flags: { json: true } })).rejects.toThrow(
+			"process.exit(1)",
+		);
+		const missingOnly = JSON.parse(out.join("\n")) as {
+			marketplace: unknown[];
+			npm: unknown[];
+			failed: Array<{ source: string; name: string; scope?: string; error: string }>;
+		};
+		expect(missingOnly.marketplace).toEqual([]);
+		expect(missingOnly.npm).toEqual([]);
+		expect(missingOnly.failed).toHaveLength(1);
+		expect(missingOnly.failed[0]).toMatchObject({
+			source: "marketplace",
+			name: "hello@official",
+			scope: "user",
+		});
+		expect(missingOnly.failed[0]?.error).toContain("not on disk");
+
+		// With a second healthy marketplace plugin installed, the healthy plugin still upgrades while
+		// the unreadable catalog failure is recorded in failed.
+		const [officialAgain, healthyMkt] = await seedMarketplaces([
+			{ name: "official", plugins: [{ name: "hello", version: "1.0.0" }] },
+			{ name: "healthy", plugins: [{ name: "good", version: "1.0.0" }] },
+		]);
+		await runPluginCommand({ action: "install", args: ["good@healthy"], flags: { scope: "user" } });
+		await writeMarketplacePlugin(healthyMkt.srcDir, "good", "1.2.0");
+		await writeMarketplaceCatalog(healthyMkt, [{ name: "good", version: "1.2.0" }]);
+		await fs.rm(officialAgain.catalogPath, { force: true });
+
+		out = [];
+		err = [];
+		await expect(runPluginCommand({ action: "upgrade", args: [], flags: { json: true } })).rejects.toThrow(
+			"process.exit(1)",
+		);
+		const mixed = JSON.parse(out.join("\n")) as {
+			marketplace: Array<{ pluginId: string; scope: string; from: string; to: string }>;
+			npm: unknown[];
+			failed: Array<{ source: string; name: string; scope?: string; error: string }>;
+		};
+		expect(mixed.marketplace).toEqual([{ pluginId: "good@healthy", scope: "user", from: "1.0.0", to: "1.2.0" }]);
+		expect(mixed.failed).toHaveLength(1);
+		expect(mixed.failed[0]).toMatchObject({
+			source: "marketplace",
+			name: "hello@official",
+			scope: "user",
+		});
+		expect(mixed.failed[0]?.error).toContain("not on disk");
+	});
+
+	test("upgrade-all skips unsupported dependency specifiers while named upgrade still rejects them", async () => {
+		await fs.writeFile(
+			pluginsPkgJson,
+			JSON.stringify(
+				{ name: "veyyon-plugins", private: true, dependencies: { alias: "npm:other-pkg@^1.0.0" } },
+				null,
+				2,
+			),
+		);
+		const spawned: string[][] = [];
+		mockBunSpawn(cmd => {
+			spawned.push([...cmd]);
+			return { pid: 1, stdout: emptyStream(), stderr: emptyStream(), exited: Promise.resolve(0) } as Subprocess;
+		});
+
+		const manager = new PluginManager(tmpRoot);
+		const report = await manager.upgradeAll();
+		expect(report).toEqual({ upgraded: [], failed: [] });
+		await expect(manager.upgrade("alias")).rejects.toThrow(/unsupported dependency specifier/);
+
+		out = [];
+		err = [];
+		await runPluginCommand({ action: "upgrade", args: [], flags: { json: true } });
+		expect(JSON.parse(out.join("\n"))).toEqual({ marketplace: [], npm: [], failed: [] });
+
+		out = [];
+		err = [];
+		await expect(runPluginCommand({ action: "upgrade", args: ["alias"], flags: {} })).rejects.toThrow(
+			"process.exit(1)",
+		);
+		expect(err.join("\n")).toContain("unsupported dependency specifier");
+		expect(spawned).toEqual([]);
 	});
 
 	test("upgrade-all reports up to date when no plugins are installed", async () => {

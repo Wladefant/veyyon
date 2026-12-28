@@ -142,4 +142,73 @@ describe("A plugin that could not be upgraded is reported", () => {
 		expect(warnings.filter(w => w.message.includes("Plugin upgrade failed"))).toEqual([]);
 		expect(results).toHaveLength(2);
 	});
+
+	test("reports missing marketplace catalog errors in upgradeAllPluginsWithReport while upgrading healthy marketplaces", async () => {
+		const brokenSrc = path.join(tempDir, "src-broken");
+		const healthySrc = path.join(tempDir, "src-healthy");
+		const writePlugin = async (root: string, name: string, version: string): Promise<void> => {
+			const pluginDir = path.join(root, "plugins", name);
+			await fs.mkdir(path.join(pluginDir, ".claude-plugin"), { recursive: true });
+			await fs.writeFile(
+				path.join(pluginDir, "package.json"),
+				JSON.stringify({ name, version, veyyon: { extensions: [] } }),
+			);
+			await fs.writeFile(path.join(pluginDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name, version }));
+		};
+		const writeCatalog = async (
+			root: string,
+			mktName: string,
+			pluginName: string,
+			version: string,
+		): Promise<void> => {
+			await fs.mkdir(path.join(root, ".claude-plugin"), { recursive: true });
+			await fs.writeFile(
+				path.join(root, ".claude-plugin", "marketplace.json"),
+				JSON.stringify({
+					name: mktName,
+					owner: { name: "Test", email: "test@example.com" },
+					plugins: [{ name: pluginName, source: `./plugins/${pluginName}`, version }],
+				}),
+			);
+		};
+
+		await writePlugin(brokenSrc, "hello", "1.0.0");
+		await writeCatalog(brokenSrc, "official", "hello", "1.0.0");
+		await writePlugin(healthySrc, "good", "1.0.0");
+		await writeCatalog(healthySrc, "healthy", "good", "1.0.0");
+
+		const manager = makeManager();
+		const officialEntry = await manager.addMarketplace(brokenSrc);
+		const healthyEntry = await manager.addMarketplace(healthySrc);
+		await manager.installPlugin("hello", "official");
+		await manager.installPlugin("good", "healthy");
+
+		// Delete official's cached catalog while bumping healthy's plugin version.
+		await fs.rm(officialEntry.catalogPath, { force: true });
+		await writePlugin(healthySrc, "good", "1.5.0");
+		await writeCatalog(healthySrc, "healthy", "good", "1.5.0");
+		await fs.writeFile(
+			healthyEntry.catalogPath,
+			JSON.stringify({
+				name: "healthy",
+				owner: { name: "Test", email: "test@example.com" },
+				plugins: [{ name: "good", source: "./plugins/good", version: "1.5.0" }],
+			}),
+		);
+
+		const report = await manager.upgradeAllPluginsWithReport();
+
+		expect(report.upgraded).toEqual([{ pluginId: "good@healthy", scope: "user", from: "1.0.0", to: "1.5.0" }]);
+		expect(report.failed).toHaveLength(1);
+		expect(report.failed[0]).toMatchObject({
+			pluginId: "hello@official",
+			scope: "user",
+			from: "1.0.0",
+		});
+		expect(report.failed[0]?.error).toContain("not on disk");
+
+		const reported = warnings.filter(w => w.message.includes("could not be checked for upgrades"));
+		expect(reported).toHaveLength(1);
+		expect(reported[0]?.fields.pluginId).toBe("hello@official");
+	});
 });
