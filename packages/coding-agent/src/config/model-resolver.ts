@@ -1524,6 +1524,9 @@ function matchCliModel(options: CliModelOptions, disabled?: ReadonlySet<string>)
 	const enabled = (model: Model<Api>) => !disabled?.has(model.provider.toLowerCase());
 	const allModels = modelRegistry.getAll();
 	const availableModels = disabled ? allModels.filter(enabled) : allModels;
+	const disabledRegistryProviders = disabled
+		? [...new Set(allModels.map(model => model.provider))].filter(provider => disabled.has(provider.toLowerCase()))
+		: [];
 	// Every "nothing matched" exit reads the classifier, never a hand-built
 	// sentence: an empty registry or one without usable credentials is an auth
 	// failure, and a `Model "x" not found` here blamed the id for it whenever the
@@ -1543,7 +1546,9 @@ function matchCliModel(options: CliModelOptions, disabled?: ReadonlySet<string>)
 			model: undefined,
 			selector: undefined,
 			warning: undefined,
-			error: modelResolutionFailureMessage([cliProvider ? `${cliProvider}/${cliModel}` : cliModel], failureView),
+			error: modelResolutionFailureMessage([cliProvider ? `${cliProvider}/${cliModel}` : cliModel], failureView, {
+				disabledProviders: disabledRegistryProviders,
+			}),
 		};
 	}
 

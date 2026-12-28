@@ -46,11 +46,17 @@ export interface ModelResolutionContext {
 	readonly availableModelIds: readonly string[];
 	/** A registry load/discovery error, when one was recorded. */
 	readonly registryError?: string;
+	/** Known registry providers excluded by `disabledProviders` in settings. */
+	readonly disabledProviders?: readonly string[];
+	/** Disabled providers that directly matched or were pinned by `requested`. */
+	readonly matchedDisabledProviders?: readonly string[];
 }
 
 export type ModelResolutionFailureKind =
 	/** The registry itself failed to load. Nothing about the id can be concluded. */
 	| "registry-error"
+	/** The requested model targets a disabled provider, or every known provider is disabled. */
+	| "provider-disabled"
 	/** The registry is empty for a non-error reason. */
 	| "empty-registry"
 	/** Models exist, none has usable credentials. An AUTH failure, not an id failure. */
@@ -122,13 +128,24 @@ export function findNearMatches(pattern: string, ids: readonly string[], limit =
 	return scored.slice(0, limit).map(entry => entry.id);
 }
 
+function formatDisabledProvidersMessage(disabledProviders: readonly string[]): string {
+	if (disabledProviders.length === 1) {
+		return `Provider "${disabledProviders[0]}" is disabled in settings. Enable it or choose a different provider.`;
+	}
+	const listed = disabledProviders.map(provider => `"${provider}"`).join(", ");
+	return `Providers ${listed} are disabled in settings. Enable one or choose a different provider.`;
+}
+
 /**
  * Classify a resolution failure and produce the operator-facing sentence.
  *
  * The ordering of the checks is the contract. A registry error outranks
  * everything, because with a broken registry no claim about the id is
- * supportable. Credential state outranks id matching, because "not found" is
- * only true when there was something to search.
+ * supportable. Disabled providers outrank empty-registry and credential checks,
+ * because hiding disabled providers must not blame missing credentials on an
+ * unrelated provider or claim the registry is empty. Credential state outranks
+ * id matching, because "not found" is only true when there was something to
+ * search.
  */
 export function describeModelResolutionFailure(context: ModelResolutionContext): ModelResolutionFailure {
 	const requested = describeRequested(context.requested);
@@ -144,7 +161,27 @@ export function describeModelResolutionFailure(context: ModelResolutionContext):
 		};
 	}
 
+	const matchedDisabledProviders = context.matchedDisabledProviders ?? [];
+	if (matchedDisabledProviders.length > 0) {
+		return {
+			kind: "provider-disabled",
+			message: formatDisabledProvidersMessage(matchedDisabledProviders),
+			nearMatches: [],
+		};
+	}
+
 	if (context.providers.length === 0) {
+		const disabledProviders = context.disabledProviders ?? [];
+		if (disabledProviders.length > 0) {
+			return {
+				kind: "provider-disabled",
+				message:
+					`No enabled providers are available: all ${disabledProviders.length} known provider(s) ` +
+					`(${disabledProviders.join(", ")}) are disabled in settings, so ${requested} could not be resolved. ` +
+					"Enable a provider in settings or choose a different provider.",
+				nearMatches: [],
+			};
+		}
 		return {
 			kind: "empty-registry",
 			message:
@@ -223,6 +260,13 @@ export interface ModelRegistryView {
 	getError?(): { readonly message: string } | undefined;
 }
 
+export interface ModelResolutionFailureOptions {
+	/** Known registry providers excluded by `disabledProviders` in settings. */
+	readonly disabledProviders?: readonly string[];
+	/** Disabled providers that directly matched or were pinned by the requested patterns. */
+	readonly matchedDisabledProviders?: readonly string[];
+}
+
 /**
  * The operator-facing sentence for a resolution failure, read straight off a
  * registry.
@@ -233,7 +277,11 @@ export interface ModelRegistryView {
  * five. Taking the registry here also keeps the `provider/id` projection in one
  * place instead of repeating it per call site.
  */
-export function modelResolutionFailureMessage(requested: readonly string[], registry: ModelRegistryView): string {
+export function modelResolutionFailureMessage(
+	requested: readonly string[],
+	registry: ModelRegistryView,
+	options?: ModelResolutionFailureOptions,
+): string {
 	const qualify = (entry: { provider: string; id: string }) => `${entry.provider}/${entry.id}`;
 	return describeModelResolutionFailure({
 		requested,
@@ -241,6 +289,8 @@ export function modelResolutionFailureMessage(requested: readonly string[], regi
 		allModelIds: () => registry.getAll().map(qualify),
 		availableModelIds: registry.getAvailable().map(qualify),
 		registryError: registry.getError?.()?.message,
+		disabledProviders: options?.disabledProviders,
+		matchedDisabledProviders: options?.matchedDisabledProviders,
 	}).message;
 }
 

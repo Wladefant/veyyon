@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import type { Model } from "@veyyon/ai";
 import { buildModel } from "@veyyon/catalog/build";
 import { resolveCliModel } from "@veyyon/coding-agent/config/model-resolver";
 
@@ -58,5 +59,55 @@ describe("CLI disabled providers", () => {
 		const result = resolveCliModel({ cliModel: "missing", modelRegistry, disabledProviders: ["disabled"] });
 		expect(result.disabledProvider).toBeUndefined();
 		expect(result.error).toBeDefined();
+	});
+
+	test("reports all known providers disabled instead of empty registry or missing credentials", () => {
+		const disabledOnlyModels = [model("disabled", "target")];
+		const disabledOnlyRegistry = {
+			getAll: () => disabledOnlyModels,
+			getProviderModels: (provider: string) =>
+				disabledOnlyModels.filter(entry => entry.provider === provider.toLowerCase()),
+		};
+
+		const result = resolveCliModel({
+			cliModel: "nonexistent",
+			modelRegistry: disabledOnlyRegistry,
+			disabledProviders: ["disabled"],
+		});
+
+		expect(result.model).toBeUndefined();
+		expect(result.disabledProvider).toBeUndefined();
+		expect(result.error).toContain("No enabled providers are available: all 1 known provider(s) (disabled)");
+		expect(result.error).toContain("disabled in settings");
+		expect(result.error).not.toContain("registry is empty");
+		expect(result.error).not.toContain("usable credentials");
+		expect(result.error).not.toContain("authentication failure");
+	});
+
+	test("reports disabled provider instead of missing credentials when disabled is authenticated and enabled is unauthenticated", () => {
+		const disabledTarget = model("disabled", "target");
+		const enabledOther = model("enabled", "other");
+		const authSplitModels = [disabledTarget, enabledOther];
+		const authSplitRegistry = {
+			getAll: () => authSplitModels,
+			getAvailable: () => [disabledTarget],
+			hasConfiguredAuth: (entry: Model) => entry.provider === "disabled",
+			getProviderModels: (provider: string) =>
+				authSplitModels.filter(entry => entry.provider === provider.toLowerCase()),
+		};
+
+		for (const cliModel of ["disabled/target", "target"]) {
+			const result = resolveCliModel({
+				cliModel,
+				modelRegistry: authSplitRegistry,
+				disabledProviders: ["disabled"],
+			});
+
+			expect(result.model).toBeUndefined();
+			expect(result.disabledProvider).toBe("disabled");
+			expect(result.error).toContain('Provider "disabled" is disabled in settings');
+			expect(result.error).not.toContain("usable credentials");
+			expect(result.error).not.toContain("authentication failure");
+		}
 	});
 });

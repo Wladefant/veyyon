@@ -116,6 +116,50 @@ describe("a credential failure is never reported as an unknown model id", () => 
 	});
 });
 
+describe("disabled providers are reported as disabled, never as missing credentials or an empty registry", () => {
+	it("reports a matched disabled provider instead of blaming unauthenticated enabled providers", () => {
+		const failure = describeModelResolutionFailure({
+			requested: ["disabled/target"],
+			providers: ["enabled"],
+			allModelIds: () => ["enabled/other"],
+			availableModelIds: [],
+			disabledProviders: ["disabled"],
+			matchedDisabledProviders: ["disabled"],
+		});
+		expect(failure.kind).toBe("provider-disabled");
+		expect(failure.message).toContain('Provider "disabled" is disabled in settings');
+		expect(failure.message).not.toContain("authentication failure");
+		expect(failure.message).not.toContain("enabled");
+	});
+
+	it("reports multiple matched disabled providers clearly", () => {
+		const failure = describeModelResolutionFailure({
+			requested: ["disabled-a/foo", "disabled-b/bar"],
+			providers: ["enabled"],
+			allModelIds: () => ["enabled/other"],
+			availableModelIds: ["enabled/other"],
+			disabledProviders: ["disabled-a", "disabled-b"],
+			matchedDisabledProviders: ["disabled-a", "disabled-b"],
+		});
+		expect(failure.kind).toBe("provider-disabled");
+		expect(failure.message).toContain('Providers "disabled-a", "disabled-b" are disabled in settings');
+	});
+
+	it("reports all providers disabled instead of claiming the registry is empty", () => {
+		const failure = describeModelResolutionFailure({
+			requested: ["nonexistent"],
+			providers: [],
+			allModelIds: () => [],
+			availableModelIds: [],
+			disabledProviders: ["disabled"],
+		});
+		expect(failure.kind).toBe("provider-disabled");
+		expect(failure.message).toContain("disabled in settings");
+		expect(failure.message).toContain("disabled");
+		expect(failure.message).not.toContain("registry is empty");
+	});
+});
+
 describe("a correct id with an unauthenticated provider is not called unknown", () => {
 	/**
 	 * The id names a real model and the operator simply has no credential for that

@@ -214,7 +214,9 @@ disabledProviders:
   - groq
 ```
 
-Provider IDs are matched verbatim. Disable `google` to hide the Google Gemini API provider; the OAuth-backed Google providers `google-gemini-cli` and `google-antigravity` are separate IDs and must be disabled individually. Disable `ollama`, `llama.cpp`, or `lm-studio` to stop local discovery for that engine.
+In `ModelRegistry` and discovery/login filtering, provider IDs are matched verbatim, so use canonical provider IDs. Disable `google` to hide the Google Gemini API provider; the OAuth-backed Google providers `google-gemini-cli` and `google-antigravity` are separate IDs and must be disabled individually. Disable `ollama`, `llama.cpp`, or `lm-studio` to stop local discovery for that engine.
+
+CLI `--model` resolution matches `disabledProviders` case-insensitively, and deferred startup `--model` / agent pattern resolution trims whitespace and matches provider IDs case-insensitively. When a provider is disabled, an explicit `<disabled>/...` pin is blocked even if an enabled gateway exposes a flat model ID `<disabled>/...`; use an explicit gateway-qualified pin (`<gateway>/<disabled>/...`) to resolve that model through the enabled gateway.
 
 `disabledProviders` applies uniformly to:
 
