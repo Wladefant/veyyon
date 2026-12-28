@@ -657,9 +657,10 @@ export async function createTools(session: ToolSession, toolNames?: string[]): P
 	const goalEnabled = session.settings.get("goal.enabled");
 	// An EXPLICIT whitelist gets widened with the tools its entries imply (see
 	// `./loading/policy`). With no whitelist there is nothing to widen: the default path below
-	// enumerates every built-in and filters it by permission instead.
+	// enumerates every built-in and filters it by permission instead. An empty whitelist is still
+	// a whitelist: only an omitted one selects the defaults.
 	let requestedTools =
-		toolNames && toolNames.length > 0
+		toolNames !== undefined
 			? augmentRequestedToolNames(normalizeToolNames(toolNames), {
 					goalEnabled,
 					astEditEnabled: session.settings.get("astEdit.enabled"),
