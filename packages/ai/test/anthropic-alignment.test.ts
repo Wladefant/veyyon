@@ -538,9 +538,9 @@ describe("Anthropic request fingerprint alignment", () => {
 			{ isOAuth: false },
 		)) as { messages?: Array<{ role: string; content: string | Array<{ type: string; cache_control?: unknown }> }> };
 
-		// The thinking-only assistant turn sits inside the trailing two-message
-		// cache window (the Continue. pad is appended after it) but must not get
-		// a breakpoint — Anthropic rejects cache_control on thinking blocks.
+		// The thinking-only assistant cannot accept cache_control, so the
+		// preceding real user turn gets the fallback breakpoint. The synthetic
+		// trailing Continue. pad must never consume it.
 		const assistant = payload.messages?.find(message => message.role === "assistant");
 		expect(assistant).toBeDefined();
 		const assistantContent = assistant?.content;
@@ -548,11 +548,12 @@ describe("Anthropic request fingerprint alignment", () => {
 		for (const block of (assistantContent ?? []) as Array<{ type: string; cache_control?: unknown }>) {
 			expect(block.cache_control).toBeUndefined();
 		}
+		const user = payload.messages?.[0];
+		const userContent = user?.content;
+		expect(Array.isArray(userContent)).toBe(true);
+		expect(Array.isArray(userContent) ? userContent[0]?.cache_control : undefined).toBeDefined();
 		const last = payload.messages?.at(-1);
-		expect(last).toBeDefined();
-		const lastContent = last?.content;
-		expect(Array.isArray(lastContent)).toBe(true);
-		expect((lastContent as Array<{ cache_control?: unknown }>)[0]?.cache_control).toBeDefined();
+		expect(last?.content).toBe("Continue.");
 	});
 
 	it("keeps the effort beta but omits the retired system-role beta on API-key requests", async () => {
