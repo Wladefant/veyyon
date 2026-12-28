@@ -2361,8 +2361,9 @@ function readProtobufValueFields(bytes: Uint8Array, depth: number, state: Protob
 				if (wireType !== WireType.Varint) {
 					throw new Error(`Invalid wire type ${wireType} for Value.null_value`);
 				}
-				if (reader.int32() !== 0) {
-					throw new Error("Invalid Value.null_value enum");
+				const rawNull = BigInt(reader.uint64());
+				if (rawNull !== 0n) {
+					throw new Error(`Invalid Value.null_value enum ${rawNull}`);
 				}
 				state.kindFieldNo = 1;
 				state.value = null;
@@ -2389,12 +2390,12 @@ function readProtobufValueFields(bytes: Uint8Array, depth: number, state: Protob
 				if (wireType !== WireType.Varint) {
 					throw new Error(`Invalid wire type ${wireType} for Value.bool_value`);
 				}
-				const rawBool = reader.uint32();
-				if (rawBool !== 0 && rawBool !== 1) {
+				const rawBool = BigInt(reader.uint64());
+				if (rawBool !== 0n && rawBool !== 1n) {
 					throw new Error(`Invalid Value.bool_value varint ${rawBool}`);
 				}
 				state.kindFieldNo = 4;
-				state.value = rawBool === 1;
+				state.value = rawBool === 1n;
 				break;
 			}
 			case 5: {

@@ -932,6 +932,14 @@ describe("Cursor MCP argument decoding and replay normalization (Refs #107)", ()
 		// Invalid bool_value varint (2) after a valid bool_value is rejected and falls back to text.
 		const invalidBoolVarint = new Uint8Array([0x20, 0x01, 0x20, 0x02]);
 		expect(decodeMcpArgValue(invalidBoolVarint)).toBe(new TextDecoder().decode(invalidBoolVarint));
+		// Oversized 64-bit varints whose low 32 bits are 1 (2^32 + 1) or 0 (2^32) must not truncate to true/false.
+		const oversizedBoolTrueVarint = new Uint8Array([0x20, 0x01, 0x20, 0x81, 0x80, 0x80, 0x80, 0x10]);
+		expect(decodeMcpArgValue(oversizedBoolTrueVarint)).toBe(new TextDecoder().decode(oversizedBoolTrueVarint));
+		const oversizedBoolFalseVarint = new Uint8Array([0x20, 0x01, 0x20, 0x80, 0x80, 0x80, 0x80, 0x10]);
+		expect(decodeMcpArgValue(oversizedBoolFalseVarint)).toBe(new TextDecoder().decode(oversizedBoolFalseVarint));
+		// Oversized 64-bit null_value varint (2^32) whose low 32 bits are 0 must not truncate to null.
+		const oversizedNullVarint = new Uint8Array([0x08, 0x80, 0x80, 0x80, 0x80, 0x10]);
+		expect(decodeMcpArgValue(oversizedNullVarint)).toBe(new TextDecoder().decode(oversizedNullVarint));
 	});
 
 	it("normalizes deeply nested JSON arrays without overflowing the call stack", () => {
