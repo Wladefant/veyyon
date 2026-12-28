@@ -45,6 +45,40 @@ function baseOptions(id: string, asyncJobManager: AsyncJobManager, settings = Se
 	};
 }
 
+class BackoffDrainJobManager extends AsyncJobManager {
+	#pendingDeliveries = true;
+	#drainCalls = 0;
+	#readyToSucceed = false;
+	#onSuccess?: () => void;
+
+	constructor() {
+		super({ onJobComplete: async () => {} });
+	}
+
+	get drainCalls(): number {
+		return this.#drainCalls;
+	}
+
+	allowDrainSuccess(onSuccess?: () => void): void {
+		this.#onSuccess = onSuccess;
+		this.#readyToSucceed = true;
+	}
+
+	override hasPendingDeliveries(): boolean {
+		return this.#pendingDeliveries;
+	}
+
+	override async drainDeliveries(): Promise<boolean> {
+		this.#drainCalls += 1;
+		if (this.#readyToSucceed) {
+			this.#pendingDeliveries = false;
+			this.#onSuccess?.();
+			return true;
+		}
+		return false;
+	}
+}
+
 describe("runSubprocess owner async jobs before yield reminders", () => {
 	const managers: AsyncJobManager[] = [];
 
@@ -299,6 +333,165 @@ describe("runSubprocess owner async jobs before yield reminders", () => {
 		} finally {
 			launchGate.resolve("stopped");
 			otherOwnerGate.resolve("done");
+		}
+	});
+
+	it("backs off instead of busy-looping when drainDeliveries returns false and exits cleanly once delivery succeeds", async () => {
+		const id = "agent-owner-delivery-backoff-succeeds";
+		const firstPromptDone = Promise.withResolvers<void>();
+		let sessionEmit: Parameters<Parameters<typeof createMockSessionHandle>[0]>[0]["emit"] | undefined;
+		let sessionPushTurn: Parameters<Parameters<typeof createMockSessionHandle>[0]>[0]["pushTurn"] | undefined;
+
+		const manager = new BackoffDrainJobManager();
+		managers.push(manager);
+
+		const handle = createMockSessionHandle(
+			({ promptIndex, emit, pushTurn }) => {
+				sessionEmit = emit;
+				sessionPushTurn = pushTurn;
+				if (promptIndex === 1) {
+					pushTurn(createAssistantStopMessage("Waiting for retried delivery."));
+					firstPromptDone.resolve();
+				}
+			},
+			{ model: ANTHROPIC_MODEL },
+		);
+		mockCreateAgentSession(handle.session);
+
+		const runPromise = runSubprocess(baseOptions(id, manager));
+		try {
+			await firstPromptDone.promise;
+			await delay(220);
+
+			// Bounded retry cadence (~100ms delay): must not spin thousands of times in a tight loop.
+			expect(manager.drainCalls).toBeGreaterThanOrEqual(1);
+			expect(manager.drainCalls).toBeLessThanOrEqual(6);
+			expect(handle.prompts).toHaveLength(1);
+
+			manager.allowDrainSuccess(() => {
+				sessionPushTurn?.(
+					createAssistantToolCallMessage("yield", "tool-yield-after-backoff", {
+						result: { data: { recovered: true } },
+					}),
+				);
+				sessionEmit?.(yieldSuccessEvent({ recovered: true }, "tool-yield-after-backoff"));
+			});
+
+			const result = await runPromise;
+
+			expect(handle.prompts).toHaveLength(1);
+			expect(result.exitCode).toBe(0);
+			expect(result.aborted).toBe(false);
+			expect(JSON.parse(result.output)).toEqual({ recovered: true });
+		} finally {
+			manager.allowDrainSuccess();
+			await runPromise.catch(() => {});
+		}
+	});
+
+	it("backs off instead of busy-looping when drainDeliveries returns false and exits cleanly on abort", async () => {
+		const id = "agent-owner-delivery-backoff-abort";
+		const firstPromptDone = Promise.withResolvers<void>();
+		const controller = new AbortController();
+
+		const manager = new BackoffDrainJobManager();
+		managers.push(manager);
+
+		const handle = createMockSessionHandle(
+			({ promptIndex, pushTurn }) => {
+				if (promptIndex === 1) {
+					pushTurn(createAssistantStopMessage("Waiting for retried delivery."));
+					firstPromptDone.resolve();
+				}
+			},
+			{ model: ANTHROPIC_MODEL },
+		);
+		mockCreateAgentSession(handle.session);
+
+		const runPromise = runSubprocess({
+			...baseOptions(id, manager),
+			signal: controller.signal,
+		});
+		try {
+			await firstPromptDone.promise;
+			await delay(220);
+
+			expect(manager.drainCalls).toBeGreaterThanOrEqual(1);
+			expect(manager.drainCalls).toBeLessThanOrEqual(6);
+			expect(handle.prompts).toHaveLength(1);
+
+			const abortStartedAt = Date.now();
+			controller.abort("caller cancelled during delivery backoff");
+			const result = await runPromise;
+
+			expect(Date.now() - abortStartedAt).toBeLessThan(500);
+			expect(handle.prompts).toHaveLength(1);
+			expect(result.aborted).toBe(true);
+			expect(result.exitCode).toBe(1);
+		} finally {
+			controller.abort("cleanup");
+			manager.allowDrainSuccess();
+			await runPromise.catch(() => {});
+		}
+	});
+
+	it("exits waitForOwnerAsyncJobs promptly on mid-wait budgetStop and drives the forced final yield", async () => {
+		const id = "agent-owner-job-midwait-budget-stop";
+		const firstPromptDone = Promise.withResolvers<void>();
+		const ownerJobGate = Promise.withResolvers<string>();
+		let sessionPushTurn: Parameters<Parameters<typeof createMockSessionHandle>[0]>[0]["pushTurn"] | undefined;
+
+		const manager = new AsyncJobManager({
+			onJobComplete: async () => {},
+		});
+		managers.push(manager);
+
+		const handle = createMockSessionHandle(
+			({ promptIndex, emit, pushTurn }) => {
+				sessionPushTurn = pushTurn;
+				if (promptIndex === 1) {
+					manager.register("bash", "long background job", () => ownerJobGate.promise, { ownerId: id });
+					// Soft request budget 2 -> stop threshold is 3. Stop at 2 so waitForOwnerAsyncJobs is entered.
+					pushTurn(createAssistantStopMessage("exploring 1"));
+					pushTurn(createAssistantStopMessage("exploring 2"));
+					firstPromptDone.resolve();
+					return;
+				}
+				pushTurn(
+					createAssistantToolCallMessage("yield", "tool-midwait-budget-yield", {
+						result: { data: { partialMidWait: true } },
+					}),
+				);
+				emit(yieldSuccessEvent({ partialMidWait: true }, "tool-midwait-budget-yield"));
+			},
+			{ model: ANTHROPIC_MODEL },
+		);
+		mockCreateAgentSession(handle.session);
+
+		const settings = Settings.isolated({ "agent.softRequestBudget": 2 });
+		const runPromise = runSubprocess(baseOptions(id, manager, settings));
+		try {
+			await firstPromptDone.promise;
+			await delay(30);
+			// Currently blocked inside waitForOwnerAsyncJobs on the unresolved background job.
+			expect(handle.prompts).toHaveLength(1);
+
+			const budgetStopAt = Date.now();
+			// 3rd assistant turn crosses the 1.5x stop threshold mid-wait.
+			sessionPushTurn?.(createAssistantStopMessage("exploring 3", "aborted"));
+
+			const result = await runPromise;
+
+			expect(Date.now() - budgetStopAt).toBeLessThan(500);
+			expect(handle.prompts).toHaveLength(2);
+			expect(handle.prompts[1]?.text).toMatch(/request budget/);
+			expect(handle.prompts[1]?.options?.toolChoice).toEqual({ type: "tool", name: "yield" });
+			expect(result.exitCode).toBe(0);
+			expect(result.aborted).toBe(false);
+			expect(JSON.parse(result.output)).toEqual({ partialMidWait: true });
+		} finally {
+			ownerJobGate.resolve("late completion");
+			await runPromise.catch(() => {});
 		}
 	});
 });

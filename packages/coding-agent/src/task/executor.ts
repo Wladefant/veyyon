@@ -954,6 +954,7 @@ interface DriveOutcome {
 
 const MAX_YIELD_RETRIES = 3;
 const OWNER_ASYNC_JOB_RECHECK_MS = 1_000;
+const OWNER_ASYNC_DELIVERY_RETRY_WAIT_MS = 100;
 
 /** One driven run: the session, its monitor, and the awaiter bound to the monitor's abort signal. */
 interface YieldDrive {
@@ -983,9 +984,41 @@ function getPendingOwnerAsyncJobs(
 		.filter(job => !asyncJobManager.isDeliverySuppressed(job.id) && job.endsOnItsOwn);
 }
 
-async function waitForOwnerAsyncJobChange(drive: YieldDrive, pendingJobs: readonly AsyncJob[]): Promise<void> {
+interface OwnerAsyncJobWatcher {
+	watch: (jobs: readonly AsyncJob[]) => void;
+	setWake: (wake: (() => void) | null) => void;
+}
+
+function createOwnerAsyncJobWatcher(): OwnerAsyncJobWatcher {
+	const watchedPromises = new WeakSet<Promise<unknown>>();
+	let wakeCurrentWaiter: (() => void) | null = null;
+	const onSettle = (): void => {
+		wakeCurrentWaiter?.();
+	};
+	return {
+		watch(jobs) {
+			for (const job of jobs) {
+				if (watchedPromises.has(job.promise)) continue;
+				watchedPromises.add(job.promise);
+				void job.promise.then(onSettle, onSettle);
+			}
+		},
+		setWake(wake) {
+			wakeCurrentWaiter = wake;
+		},
+	};
+}
+
+async function waitForOwnerAsyncJobChange(
+	drive: YieldDrive,
+	pendingJobs: readonly AsyncJob[],
+	watcher: OwnerAsyncJobWatcher,
+	timeoutMs = OWNER_ASYNC_JOB_RECHECK_MS,
+): Promise<void> {
 	const { session, monitor } = drive;
 	const abortSignal = monitor.abortSignal;
+	if (abortSignal.aborted || monitor.yieldCalled() || monitor.budgetStopRequested()) return;
+
 	const { promise, resolve } = Promise.withResolvers<void>();
 	let settled = false;
 	const wake = (): void => {
@@ -993,7 +1026,7 @@ async function waitForOwnerAsyncJobChange(drive: YieldDrive, pendingJobs: readon
 		settled = true;
 		resolve();
 	};
-	const timer = setTimeout(wake, OWNER_ASYNC_JOB_RECHECK_MS);
+	const timer = setTimeout(wake, timeoutMs);
 	timer.unref();
 	const unsubscribe = session.subscribe(event => {
 		if (event.type === "agent_start" || monitor.yieldCalled() || monitor.budgetStopRequested()) {
@@ -1001,8 +1034,9 @@ async function waitForOwnerAsyncJobChange(drive: YieldDrive, pendingJobs: readon
 		}
 	});
 	abortSignal.addEventListener("abort", wake, { once: true });
-	for (const job of pendingJobs) {
-		void job.promise.then(wake, wake);
+	if (pendingJobs.length > 0) {
+		watcher.setWake(wake);
+		watcher.watch(pendingJobs);
 	}
 	if (abortSignal.aborted || monitor.yieldCalled() || monitor.budgetStopRequested()) {
 		wake();
@@ -1010,9 +1044,41 @@ async function waitForOwnerAsyncJobChange(drive: YieldDrive, pendingJobs: readon
 	try {
 		await promise;
 	} finally {
+		if (pendingJobs.length > 0) {
+			watcher.setWake(null);
+		}
 		clearTimeout(timer);
 		unsubscribe();
 		abortSignal.removeEventListener("abort", wake);
+	}
+}
+
+async function awaitOwnerDeliveryDrain(drive: YieldDrive, drainPromise: Promise<boolean>): Promise<boolean> {
+	const { session, monitor } = drive;
+	const abortSignal = monitor.abortSignal;
+	if (abortSignal.aborted) throw new ToolAbortError();
+	if (monitor.yieldCalled() || monitor.budgetStopRequested()) return false;
+
+	const { promise: stopPromise, resolve: resolveStop } = Promise.withResolvers<false>();
+	let settled = false;
+	const stop = (): void => {
+		if (settled) return;
+		settled = true;
+		resolveStop(false);
+	};
+	const unsubscribe = session.subscribe(() => {
+		if (monitor.yieldCalled() || monitor.budgetStopRequested()) {
+			stop();
+		}
+	});
+	if (monitor.yieldCalled() || monitor.budgetStopRequested()) {
+		stop();
+	}
+	try {
+		return await drive.awaitAbortable(Promise.race([drainPromise, stopPromise]));
+	} finally {
+		settled = true;
+		unsubscribe();
 	}
 }
 
@@ -1027,6 +1093,7 @@ async function waitForOwnerAsyncJobs(drive: YieldDrive): Promise<void> {
 	if (!asyncJobManager || !ownerId) return;
 	const ownerFilter = { ownerId };
 	const abortSignal = monitor.abortSignal;
+	const watcher = createOwnerAsyncJobWatcher();
 
 	while (!monitor.yieldCalled() && !abortSignal.aborted && !monitor.budgetStopRequested()) {
 		const pendingJobs = getPendingOwnerAsyncJobs(asyncJobManager, ownerId);
@@ -1034,11 +1101,21 @@ async function waitForOwnerAsyncJobs(drive: YieldDrive): Promise<void> {
 		if (pendingJobs.length === 0 && !pendingDeliveries) return;
 
 		if (pendingJobs.length > 0) {
-			await waitForOwnerAsyncJobChange(drive, pendingJobs);
+			await waitForOwnerAsyncJobChange(drive, pendingJobs, watcher);
 		} else {
-			await drive.awaitAbortable(
+			const drained = await awaitOwnerDeliveryDrain(
+				drive,
 				asyncJobManager.drainDeliveries({ filter: ownerFilter, timeoutMs: OWNER_ASYNC_JOB_RECHECK_MS }),
 			);
+			if (monitor.yieldCalled() || abortSignal.aborted || monitor.budgetStopRequested()) return;
+			if (!drained && asyncJobManager.hasPendingDeliveries(ownerFilter)) {
+				await waitForOwnerAsyncJobChange(
+					drive,
+					getPendingOwnerAsyncJobs(asyncJobManager, ownerId),
+					watcher,
+					OWNER_ASYNC_DELIVERY_RETRY_WAIT_MS,
+				);
+			}
 		}
 
 		if (monitor.yieldCalled() || abortSignal.aborted || monitor.budgetStopRequested()) return;
