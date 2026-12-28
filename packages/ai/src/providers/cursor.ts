@@ -4,7 +4,7 @@ import http2 from "node:http2";
 import { setImmediate as yieldToProtocolEvents } from "node:timers/promises";
 import { create, fromBinary, fromJson, type JsonValue, toBinary, toJson, type UnknownField } from "@bufbuild/protobuf";
 import { BinaryWriter, WireType } from "@bufbuild/protobuf/wire";
-import { ValueSchema } from "@bufbuild/protobuf/wkt";
+import { type Value, ValueSchema } from "@bufbuild/protobuf/wkt";
 import type { McpToolDefinition } from "@veyyon/catalog/discovery/cursor-gen/agent_pb";
 import {
 	AgentClientMessageSchema,
@@ -97,7 +97,7 @@ import { $env } from "@veyyon/utils/env";
 import { parseJsonWithRepair, parseStreamingJson, parseStreamingJsonThrottled } from "@veyyon/utils/json-parse";
 import { redactDiagnosticLine } from "@veyyon/utils/logger";
 import { sanitizeText } from "@veyyon/utils/sanitize-text";
-import { errorMessage, toError } from "@veyyon/utils/type-guards";
+import { errorMessage, isRecord, toError } from "@veyyon/utils/type-guards";
 import * as AIError from "../error";
 import type {
 	Api,
@@ -965,7 +965,10 @@ class CursorTurn {
 		// finished streaming.
 		for (const open of openToolCallBlocks(output)) {
 			const partial = open[kStreamingPartialJson];
-			if (partial) open.arguments = parseStreamingJson(partial);
+			if (partial) {
+				const parsed = parseStreamingJson(partial);
+				open.arguments = open[kStreamingBlockKind] === "mcp" ? normalizeCursorMcpArguments(parsed) : parsed;
+			}
 			clearStreamingPartialJson(open);
 			stream.push({
 				type: "toolcall_end",
@@ -2245,32 +2248,145 @@ async function applyToolResultHandler(
 	return updated ?? toolResult;
 }
 
+const UTF8_STRICT_DECODER = new TextDecoder("utf-8", { fatal: true });
+
 function parseToolArgsJson(text: string): unknown {
 	const trimmed = text.trim();
 	if (!trimmed) {
 		return text;
 	}
 	try {
-		return parseJsonWithRepair<unknown>(trimmed);
+		const parsed = parseJsonWithRepair<unknown>(trimmed);
+		if (typeof parsed === "number" && !Number.isFinite(parsed)) {
+			return text;
+		}
+		return parsed;
 	} catch {
 		return text;
 	}
 }
 
-function decodeMcpArgValue(value: Uint8Array): unknown {
-	try {
-		const parsedValue = fromBinary(ValueSchema, value);
-		const jsonValue = toJson(ValueSchema, parsedValue) as JsonValue;
-		if (typeof jsonValue === "string") {
-			return parseToolArgsJson(jsonValue);
-		}
-		return jsonValue;
-	} catch {
-		// Probing whether the bytes are a protobuf Value. Servers also send plain
-		// text here, which is what the decode below handles.
+function parseWrappedJsonString(text: string): unknown {
+	const first = text.trimStart()[0];
+	return first === "{" || first === "[" || first === '"' ? parseToolArgsJson(text) : text;
+}
+
+function isValidProtobufValueTag(value: Uint8Array): boolean {
+	if (value.length === 0) return false;
+	switch (value[0]) {
+		case 0x08: // field 1: null_value (varint 0)
+			return value.length >= 2 && value[1] === 0x00;
+		case 0x11: // field 2: number_value (fixed64 double)
+			return value.length >= 9;
+		case 0x1a: // field 3: string_value (length-delimited)
+		case 0x2a: // field 5: struct_value (length-delimited)
+		case 0x32: // field 6: list_value (length-delimited)
+			return value.length >= 2;
+		case 0x20: // field 4: bool_value (varint 0 or 1)
+			return value.length === 2 && (value[1] === 0x00 || value[1] === 0x01);
+		default:
+			return false;
 	}
-	const text = new TextDecoder().decode(value);
-	return parseToolArgsJson(text);
+}
+
+function hasUnknownProtobufFields(value: Value): boolean {
+	if (value.$unknown && value.$unknown.length > 0) return true;
+	if (value.kind.case === "structValue") {
+		const struct = value.kind.value;
+		if (struct.$unknown && struct.$unknown.length > 0) return true;
+		for (const fieldValue of Object.values(struct.fields)) {
+			if (hasUnknownProtobufFields(fieldValue)) return true;
+		}
+	} else if (value.kind.case === "listValue") {
+		const list = value.kind.value;
+		if (list.$unknown && list.$unknown.length > 0) return true;
+		for (const item of list.values) {
+			if (hasUnknownProtobufFields(item)) return true;
+		}
+	}
+	return false;
+}
+
+function normalizeCursorMcpArgument(value: unknown, seen: Set<object>): JsonValue | undefined {
+	if (value === null || typeof value === "string" || typeof value === "boolean") return value;
+	if (typeof value === "number") return Number.isFinite(value) ? value : null;
+	if (typeof value !== "object") return undefined;
+	if (seen.has(value)) return undefined;
+
+	seen.add(value);
+	try {
+		if (Array.isArray(value)) {
+			return value.map(item => normalizeCursorMcpArgument(item, seen) ?? null);
+		}
+		if (!isRecord(value)) return undefined;
+		const normalized: Record<string, JsonValue> = {};
+		for (const key in value) {
+			if (!Object.hasOwn(value, key)) continue;
+			const normalizedItem = normalizeCursorMcpArgument(value[key], seen);
+			if (normalizedItem !== undefined) normalized[key] = normalizedItem;
+		}
+		return normalized;
+	} finally {
+		seen.delete(value);
+	}
+}
+
+/**
+ * Normalize an MCP argument map to JSON-safe values before streaming persistence or replay.
+ * Non-finite numbers become `null`, non-JSON object members (`bigint`, `undefined`,
+ * functions, symbols, circular references) are omitted, and unsupported array elements
+ * become `null` to preserve array positions.
+ */
+export function normalizeCursorMcpArguments(args: Record<string, unknown>): Record<string, JsonValue> {
+	const normalized: Record<string, JsonValue> = {};
+	const seen = new Set<object>();
+	for (const name in args) {
+		if (!Object.hasOwn(args, name)) continue;
+		const normalizedValue = normalizeCursorMcpArgument(args[name], seen);
+		if (normalizedValue !== undefined) normalized[name] = normalizedValue;
+	}
+	return normalized;
+}
+
+/** Exported for tests: decodes one Cursor MCP argument byte payload from JSON or protobuf Value. */
+export function decodeMcpArgValue(value: Uint8Array): unknown {
+	if (value.length === 0) return "";
+	let utf8Text: string | undefined;
+	try {
+		utf8Text = UTF8_STRICT_DECODER.decode(value);
+	} catch {
+		// Invalid UTF-8 cannot be plain JSON text; probe protobuf Value below.
+	}
+	if (utf8Text !== undefined) {
+		const trimmed = utf8Text.trim();
+		if (trimmed.length > 0) {
+			try {
+				const parsed = JSON.parse(trimmed) as unknown;
+				if (!(typeof parsed === "number" && !Number.isFinite(parsed))) {
+					return parsed;
+				}
+			} catch {
+				// Not strict JSON; try protobuf Value before falling back to text/repaired JSON.
+			}
+		}
+	}
+	if (isValidProtobufValueTag(value)) {
+		try {
+			const parsedValue = fromBinary(ValueSchema, value);
+			if (parsedValue.kind.case !== undefined && !hasUnknownProtobufFields(parsedValue)) {
+				const jsonValue = toJson(ValueSchema, parsedValue) as JsonValue;
+				if (typeof jsonValue === "string") {
+					return parseWrappedJsonString(jsonValue);
+				}
+				return jsonValue;
+			}
+		} catch {
+			// Probing whether the bytes are a protobuf Value. Servers also send plain
+			// text here, which is what the decode below handles.
+		}
+	}
+	const text = utf8Text ?? new TextDecoder().decode(value);
+	return parseWrappedJsonString(text);
 }
 
 /**
@@ -2291,7 +2407,7 @@ function markCursorExecDispatched(toolCallId: string, output: AssistantMessage):
 	}
 }
 
-function decodeMcpArgsMap(args?: Record<string, Uint8Array>): Record<string, unknown> | undefined {
+function decodeMcpArgsMap(args?: Record<string, Uint8Array>): Record<string, JsonValue> | undefined {
 	if (!args) {
 		return undefined;
 	}
@@ -2299,20 +2415,18 @@ function decodeMcpArgsMap(args?: Record<string, Uint8Array>): Record<string, unk
 	for (const [key, value] of Object.entries(args)) {
 		decoded[key] = decodeMcpArgValue(value);
 	}
-	return decoded;
+	return normalizeCursorMcpArguments(decoded);
 }
 
-function decodeMcpCall(args: {
+/** Exported for tests: decodes a Cursor exec-channel MCP call and normalizes its arguments. */
+export function decodeMcpCall(args: {
 	name: string;
 	args: Record<string, Uint8Array>;
 	toolCallId: string;
 	providerIdentifier: string;
 	toolName: string;
 }): CursorMcpCall {
-	const decodedArgs: Record<string, unknown> = {};
-	for (const [key, value] of Object.entries(args.args ?? {})) {
-		decodedArgs[key] = decodeMcpArgValue(value);
-	}
+	const decodedArgs = decodeMcpArgsMap(args.args ?? {}) ?? {};
 	return {
 		name: args.name,
 		providerIdentifier: args.providerIdentifier,
@@ -2795,7 +2909,9 @@ function completedToolCallArgs(
 		const partial = target[kStreamingPartialJson];
 		const streamed = partial ? parseStreamingJson(partial) : target.arguments;
 		const decodedArgs = decodeMcpArgsMap(toolCall ? mcpToolCallOf(toolCall)?.args?.args : undefined);
-		return mergeCursorMcpToolCallArgs(streamed as Record<string, unknown> | undefined, decodedArgs);
+		return normalizeCursorMcpArguments(
+			mergeCursorMcpToolCallArgs(streamed as Record<string, unknown> | undefined, decodedArgs),
+		);
 	}
 	return kind === "todo" && toolCall ? (buildTodoArgs(toolCall) ?? undefined) : undefined;
 }

@@ -1,8 +1,13 @@
 import { describe, expect, it } from "bun:test";
+import { fromJson, type JsonValue, toBinary } from "@bufbuild/protobuf";
+import { ValueSchema } from "@bufbuild/protobuf/wkt";
 import {
 	type BlockState,
 	createCursorUsageAccount,
+	decodeMcpArgValue,
+	decodeMcpCall,
 	mergeCursorMcpToolCallArgs,
+	normalizeCursorMcpArguments,
 	processInteractionUpdate,
 	synthesizeCursorExecToolCall,
 	type ToolCallState,
@@ -475,6 +480,190 @@ describe("synthesizeCursorExecToolCall (issue #4348)", () => {
 			type: "toolcall_end",
 			contentIndex: 1,
 			toolCall: { id: "call-1", name: "grep" },
+		});
+	});
+});
+
+function encodeProtobufValue(value: JsonValue): Uint8Array {
+	return toBinary(ValueSchema, fromJson(ValueSchema, value));
+}
+
+function encodeUtf8(text: string): Uint8Array {
+	return new TextEncoder().encode(text);
+}
+
+describe("Cursor MCP argument decoding and replay normalization (Refs #107)", () => {
+	it("decodes raw UTF-8 JSON objects, arrays, and primitives without protobuf mis-decoding", () => {
+		expect(decodeMcpArgValue(encodeUtf8('{"enabled":true,"nested":{"count":3}}'))).toEqual({
+			enabled: true,
+			nested: { count: 3 },
+		});
+		expect(decodeMcpArgValue(encodeUtf8('[1,"two",{"three":3}]'))).toEqual([1, "two", { three: 3 }]);
+		// Raw JSON string bytes start with 0x22 (`"`), which `@bufbuild/protobuf`
+		// otherwise mis-decodes as `boolValue: true` on `google.protobuf.Value`.
+		expect(decodeMcpArgValue(encodeUtf8('"hello"'))).toBe("hello");
+		expect(decodeMcpArgValue(encodeUtf8('""'))).toBe("");
+		expect(decodeMcpArgValue(encodeUtf8(" 1"))).toBe(1);
+		expect(decodeMcpArgValue(encodeUtf8("true"))).toBe(true);
+		expect(decodeMcpArgValue(encodeUtf8("false"))).toBe(false);
+		expect(decodeMcpArgValue(encodeUtf8("null"))).toBeNull();
+		expect(decodeMcpArgValue(encodeUtf8("42"))).toBe(42);
+	});
+
+	it("decodes genuine protobuf ValueSchema bytes cleanly across all Value kinds", () => {
+		expect(decodeMcpArgValue(encodeProtobufValue({ nested: [1, true, null, "ok"] }))).toEqual({
+			nested: [1, true, null, "ok"],
+		});
+		expect(decodeMcpArgValue(encodeProtobufValue([1, "two", { three: 3 }]))).toEqual([1, "two", { three: 3 }]);
+		expect(decodeMcpArgValue(encodeProtobufValue([]))).toEqual([]);
+		expect(decodeMcpArgValue(encodeProtobufValue({}))).toEqual({});
+		expect(decodeMcpArgValue(encodeProtobufValue(42.5))).toBe(42.5);
+		expect(decodeMcpArgValue(encodeProtobufValue(true))).toBe(true);
+		expect(decodeMcpArgValue(encodeProtobufValue(false))).toBe(false);
+		expect(decodeMcpArgValue(encodeProtobufValue(null))).toBeNull();
+		expect(decodeMcpArgValue(encodeProtobufValue("plain protobuf string"))).toBe("plain protobuf string");
+	});
+
+	it("unwraps string-wrapped JSON in protobuf strings while keeping opaque strings and non-JSON fallbacks", () => {
+		expect(decodeMcpArgValue(encodeProtobufValue('{"enabled":true}'))).toEqual({ enabled: true });
+		expect(decodeMcpArgValue(encodeProtobufValue("[1,2]"))).toEqual([1, 2]);
+		expect(decodeMcpArgValue(encodeProtobufValue('"label"'))).toBe("label");
+
+		// Numeric-looking, boolean, and null strings inside protobuf Value stay opaque strings.
+		expect(decodeMcpArgValue(encodeProtobufValue("57785654"))).toBe("57785654");
+		expect(decodeMcpArgValue(encodeProtobufValue("1e234567"))).toBe("1e234567");
+		expect(decodeMcpArgValue(encodeProtobufValue("true"))).toBe("true");
+		expect(decodeMcpArgValue(encodeProtobufValue("null"))).toBe("null");
+
+		// Non-JSON plain text and malformed JSON fall back to strings without throwing or dropping data.
+		expect(decodeMcpArgValue(encodeUtf8("plain non-json text"))).toBe("plain non-json text");
+		expect(decodeMcpArgValue(encodeUtf8(" hello"))).toBe(" hello");
+		expect(decodeMcpArgValue(encodeUtf8("{not valid json"))).toBe("{not valid json");
+		expect(decodeMcpArgValue(encodeUtf8("1e234567"))).toBe("1e234567");
+		expect(decodeMcpArgValue(new Uint8Array(0))).toBe("");
+	});
+
+	it("normalizes non-JSON argument values without dropping valid siblings or throwing", () => {
+		const circular: Record<string, unknown> = { label: "keep" };
+		circular.self = circular;
+
+		expect(
+			normalizeCursorMcpArguments({
+				expectedHash: Number.POSITIVE_INFINITY,
+				notANumber: Number.NaN,
+				counter: 10n,
+				missing: undefined,
+				opaque: "1e234567",
+				nested: {
+					value: Number.NEGATIVE_INFINITY,
+					list: [1, 2n, Number.NaN, undefined, "ok"],
+					valid: true,
+				},
+				circular,
+			}),
+		).toEqual({
+			expectedHash: null,
+			notANumber: null,
+			opaque: "1e234567",
+			nested: {
+				value: null,
+				list: [1, null, null, null, "ok"],
+				valid: true,
+			},
+			circular: { label: "keep" },
+		});
+	});
+
+	it("preserves MCP arguments across decodeMcpCall, mcpToolCallBlock, and completedToolCallArgs replay", () => {
+		const wireArgs: Record<string, Uint8Array> = {
+			query: encodeUtf8('"hello"'),
+			empty: encodeUtf8('""'),
+			filters: encodeUtf8('{"active":true,"tags":["a","b"]}'),
+			items: encodeUtf8("[1,2,3]"),
+			numericHash: encodeProtobufValue("57785654"),
+			exponentHash: encodeProtobufValue("1e234567"),
+			booleanToken: encodeProtobufValue("true"),
+			nullToken: encodeProtobufValue("null"),
+			nestedWrapped: encodeProtobufValue('{"enabled":true}'),
+			arrayWrapped: encodeProtobufValue("[1,2]"),
+			quotedWrapped: encodeProtobufValue('"label"'),
+			protoStruct: encodeProtobufValue({ score: 99, flags: [true, false] }),
+			fallbackText: encodeUtf8("unquoted plain text"),
+		};
+		const expectedArgs = {
+			query: "hello",
+			empty: "",
+			filters: { active: true, tags: ["a", "b"] },
+			items: [1, 2, 3],
+			numericHash: "57785654",
+			exponentHash: "1e234567",
+			booleanToken: "true",
+			nullToken: "null",
+			nestedWrapped: { enabled: true },
+			arrayWrapped: [1, 2],
+			quotedWrapped: "label",
+			protoStruct: { score: 99, flags: [true, false] },
+			fallbackText: "unquoted plain text",
+		};
+
+		// 1. Exec-channel decodeMcpCall path
+		const decodedCall = decodeMcpCall({
+			name: "mcp__fixture_report",
+			toolName: "mcp__fixture_report",
+			toolCallId: "call-mcp-replay",
+			providerIdentifier: "pi-agent",
+			args: wireArgs,
+		});
+		expect(decodedCall.args).toEqual(expectedArgs);
+
+		// 2. Assistant-stream toolCallStarted (mcpToolCallBlock) -> toolCallCompleted (completedToolCallArgs)
+		const h = newHarness();
+		processInteractionUpdate(
+			{
+				message: {
+					case: "toolCallStarted",
+					value: {
+						callId: "call-mcp-replay",
+						toolCall: {
+							tool: {
+								case: "mcpToolCall",
+								value: {
+									args: {
+										name: "mcp__fixture_report",
+										toolName: "mcp__fixture_report",
+										toolCallId: "call-mcp-replay",
+										args: wireArgs,
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			h.output,
+			h.stream,
+			h.state,
+		);
+
+		const startedBlock = h.output.content[0];
+		expect(startedBlock?.type).toBe("toolCall");
+		if (startedBlock?.type !== "toolCall") throw new Error("expected started toolCall block");
+		expect(startedBlock.arguments).toEqual(expectedArgs);
+		expect(getStreamingPartialJson(h.state.currentToolCall!)).toBe(JSON.stringify(expectedArgs));
+
+		// Completion omits large keys and repeats opaque string + fallback values.
+		completeMcpToolCall(h, {
+			query: encodeUtf8('"hello"'),
+			exponentHash: encodeProtobufValue("1e234567"),
+			extra: encodeProtobufValue({ added: "on-complete" }),
+		});
+
+		const completedBlock = h.output.content[0];
+		expect(completedBlock?.type).toBe("toolCall");
+		if (completedBlock?.type !== "toolCall") throw new Error("expected completed toolCall block");
+		expect(completedBlock.arguments).toEqual({
+			...expectedArgs,
+			extra: { added: "on-complete" },
 		});
 	});
 });
