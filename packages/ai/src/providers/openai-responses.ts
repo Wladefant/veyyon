@@ -347,15 +347,91 @@ function buildOpenAIResponsesChainedParams(
 	return { params };
 }
 
+const STALE_PREVIOUS_RESPONSE_CODES = new Set(["previous_response_not_found", "codex_previous_response_stale"]);
+
+const STALE_PREVIOUS_RESPONSE_GENERIC_CODES = new Set([
+	"invalid_request_error",
+	"invalid_request",
+	"invalid_value",
+	"unsupported_parameter",
+	"unknown_parameter",
+	"not_found",
+	"not_found_error",
+	"bad_request",
+	"bad_request_error",
+]);
+
+const STALE_PREVIOUS_RESPONSE_PARAM_CODES = new Set([
+	"invalid_value",
+	"unsupported_parameter",
+	"unknown_parameter",
+	"not_found",
+	"not_found_error",
+]);
+
+const STALE_PREVIOUS_RESPONSE_AFTER_PATTERN =
+	/(?<!\b(?:in|from)\s+)(?<!\b(?:in|from)\s+the\s+)\bprevious[ _]?response(?:_id|\s+id)?\b['"`]?(?:\s+(?:anchor|parameter|value|with|id|is|was|were|has|have|been|may|might|could|cannot|no|longer|be|or|['"`][^\s'"]+['"`]|resp_[a-z0-9_-]+))*[\s:'"`]*\b(?:not[ _]?found|not\s+be\s+found|not\s+supported|unsupported|invalid|expired|stale)\b/i;
+
+const STALE_PREVIOUS_RESPONSE_BEFORE_PATTERN =
+	/\b(?:not[ _]?found|not\s+find|not\s+supported|unsupported|invalid|expired|stale)\b(?:\s+(?:the|a|parameter|value|field|argument|id|for|of|with))*[\s:'"`]*\bprevious[ _]?response(?:_id|\s+id)?\b/i;
+
+function extractStructuredOpenAIResponsesErrorParam(error: Error): string | undefined {
+	const direct = normalizeErrorCode((error as { param?: unknown }).param);
+	if (direct) return direct;
+	const nested = normalizeErrorCode((error as { error?: { param?: unknown } | null }).error?.param);
+	if (nested) return nested;
+	if (error instanceof OpenAIHttpError) {
+		const bodyJson = error.captured.bodyJson;
+		if (typeof bodyJson === "object" && bodyJson !== null) {
+			const envelope = bodyJson as { param?: unknown; error?: { param?: unknown } | null };
+			return normalizeErrorCode(envelope.error?.param) ?? normalizeErrorCode(envelope.param);
+		}
+	}
+	return undefined;
+}
+
+function extractOpenAIResponsesErrorDetail(error: Error, structuredCode: string | undefined): string {
+	if (error instanceof OpenAIHttpError) {
+		const { detail } = OpenAIHttpError.parseEnvelope(error.captured.bodyJson, error.captured.bodyText);
+		if (detail !== undefined && detail.trim().length > 0) {
+			return detail;
+		}
+	}
+	const message = error.message;
+	const withoutErrorCodePrefix = message.replace(/^Error\s+Code\s+[^\s:]+\s*:\s*/i, "");
+	if (withoutErrorCodePrefix !== message) {
+		return withoutErrorCodePrefix;
+	}
+	if (structuredCode !== undefined && message.slice(0, structuredCode.length).toLowerCase() === structuredCode) {
+		const rest = message.slice(structuredCode.length);
+		if (/^\s*:\s*/.test(rest)) {
+			return rest.replace(/^\s*:\s*/, "");
+		}
+	}
+	return message.replace(/^(?:\d{3}\s+|unknown\s*:\s*)/i, "");
+}
+
 function isOpenAIResponsesStalePreviousResponseError(error: unknown): boolean {
 	if (!(error instanceof Error)) return false;
-	if ((error as { code?: string }).code === "previous_response_not_found") return true;
-	// "unsupported" covers endpoints that reject the parameter outright
-	// (e.g. "Unsupported parameter: previous_response_id").
-	return (
-		/previous[ _]?response/i.test(error.message) &&
-		/not[ _]?found|invalid|expired|stale|unsupported/i.test(error.message)
-	);
+	const structuredCode = extractStructuredOpenAIResponsesErrorCode(error)?.toLowerCase();
+	if (structuredCode !== undefined) {
+		if (STALE_PREVIOUS_RESPONSE_CODES.has(structuredCode)) return true;
+		if (!STALE_PREVIOUS_RESPONSE_GENERIC_CODES.has(structuredCode)) return false;
+	}
+	const structuredParam = extractStructuredOpenAIResponsesErrorParam(error)?.toLowerCase();
+	if (structuredParam !== undefined) {
+		if (structuredParam !== "previous_response_id") return false;
+		if (structuredCode !== undefined && STALE_PREVIOUS_RESPONSE_PARAM_CODES.has(structuredCode)) {
+			return true;
+		}
+	}
+	// Message-based fallback for generic or unstructured errors (e.g.
+	// "Previous response with id '...' not found", "Invalid 'previous_response_id'",
+	// or "Unsupported parameter: previous_response_id"). Strip transport/code
+	// prefixes first so an unrelated code like `invalid_value` cannot match as
+	// message text.
+	const detail = extractOpenAIResponsesErrorDetail(error, structuredCode);
+	return STALE_PREVIOUS_RESPONSE_AFTER_PATTERN.test(detail) || STALE_PREVIOUS_RESPONSE_BEFORE_PATTERN.test(detail);
 }
 
 const INVALID_PROMPT_MESSAGE_CODE_PATTERN =
