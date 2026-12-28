@@ -106,7 +106,7 @@ function referencePlaceholder(block: Exclude<InputBlockUnion, { text: string }>,
 				hasFileId: typeof block.file_id === "string",
 			});
 		}
-		return `[image: ${stringOrUndefined(block.image_url) || stringOrUndefined(block.file_id) || "?"}]`;
+		return `[image: ${stringOrUndefined(block.image_url) ?? stringOrUndefined(block.file_id) ?? "?"}]`;
 	}
 	if (!warnedFileNotSupported) {
 		warnedFileNotSupported = true;
@@ -116,9 +116,9 @@ function referencePlaceholder(block: Exclude<InputBlockUnion, { text: string }>,
 		});
 	}
 	const fileRef =
-		stringOrUndefined(block.file_id) ||
-		stringOrUndefined(block.filename) ||
-		(includeFileUrl ? stringOrUndefined(block.file_url) : undefined) ||
+		stringOrUndefined(block.file_id) ??
+		stringOrUndefined(block.filename) ??
+		(includeFileUrl ? stringOrUndefined(block.file_url) : undefined) ??
 		"?";
 	return `[file: ${fileRef}]`;
 }

@@ -210,6 +210,38 @@ describe("openai-responses parseRequest multimodal function_call_output", () => 
 		expect(toolResult.content).toEqual([{ type: "text", text: "[file: https://example.org/a]" }]);
 	});
 
+	it("preserves nullish placeholder fallback when input_file or input_image fields are empty strings", () => {
+		const parsed = parseRequest({
+			model: "gpt-5",
+			input: [
+				{
+					role: "user",
+					content: [{ type: "input_file", file_id: "", filename: "report.pdf" }],
+				},
+				{
+					role: "user",
+					content: [{ type: "input_image", image_url: "", file_id: "file_1" }],
+				},
+			],
+		});
+		const fileMessage = parsed.context.messages[0];
+		if (fileMessage?.role !== "user") throw new Error("expected a user message");
+		expect(fileMessage.content).toBe("[file: ]");
+
+		const imageMessage = parsed.context.messages[1];
+		if (imageMessage?.role !== "user") throw new Error("expected a user message");
+		expect(imageMessage.content).toBe("[image: ]");
+
+		const toolResult = parseSingleToolResult([
+			{ type: "input_file", file_id: "", filename: "report.pdf" },
+			{ type: "input_image", image_url: "", file_id: "file_1" },
+		]);
+		expect(toolResult.content).toEqual([
+			{ type: "text", text: "[file: ]" },
+			{ type: "text", text: "[image: ]" },
+		]);
+	});
+
 	it("normalizes empty, omitted, or unrepresentable array outputs to an empty text block", () => {
 		expect(parseSingleToolResult([]).content).toEqual([{ type: "text", text: "" }]);
 		expect(parseSingleToolResult(undefined).content).toEqual([{ type: "text", text: "" }]);
