@@ -104,6 +104,16 @@ export interface GoogleSharedStreamOptions extends StreamOptions {
 	hideThinkingSummary?: boolean;
 	/** Gemini/Vertex serving tier (`flex`/`priority`); other values are omitted. */
 	serviceTier?: ServiceTier;
+	/**
+	 * Resource name of a context cache the caller created, e.g. `cachedContents/{id}` or, on Vertex,
+	 * `projects/{project}/locations/{location}/cachedContents/{id}`. Trimmed; a blank name is ignored.
+	 *
+	 * The cache must already hold the system instruction, tools and tool config. Google rejects a
+	 * request that sets them next to a cache, so `context.systemPrompt`, `context.tools` and
+	 * `toolChoice` are not sent when this is set. The caller also owns creating, refreshing and
+	 * deleting the cache, and matching it to the model, project and location.
+	 */
+	cachedContent?: string;
 }
 
 /**
@@ -992,10 +1002,17 @@ export function buildGoogleGenerateContentParams<T extends "google-generative-ai
 
 	const generationConfig = buildGoogleBaseGenerationConfig(options);
 
+	const cachedContent = options.cachedContent?.trim();
+	// Both backends answer 400 when a cached request also sets any of these: the cache owns them.
+	const systemInstruction =
+		!cachedContent && systemPrompts.length > 0 ? { parts: systemPrompts.map(text => ({ text })) } : undefined;
+	const tools = !cachedContent && context.tools?.length ? convertTools(context.tools, model) : undefined;
+
 	const config: GenerateContentConfig = {
 		...(Object.keys(generationConfig).length > 0 && generationConfig),
-		...(systemPrompts.length > 0 && { systemInstruction: { parts: systemPrompts.map(text => ({ text })) } }),
-		...(context.tools && context.tools.length > 0 && { tools: convertTools(context.tools, model) }),
+		...(systemInstruction && { systemInstruction }),
+		...(tools && { tools }),
+		...(cachedContent && { cachedContent }),
 	};
 
 	// Gemini API (google-generative-ai) reads the tier from the request body;
@@ -1006,7 +1023,7 @@ export function buildGoogleGenerateContentParams<T extends "google-generative-ai
 		config.serviceTier = options.serviceTier;
 	}
 
-	if (context.tools && context.tools.length > 0 && options.toolChoice) {
+	if (tools && options.toolChoice) {
 		const toolConfig = buildGoogleToolConfig(options.toolChoice);
 		if (toolConfig) {
 			config.toolConfig = toolConfig;

@@ -5,6 +5,7 @@
 ### Added
 
 - Add opt-in `compactAdvertisedSchema` and `compactAdvertisedToolSchema` helpers at `@veyyon/ai/utils/schema/advertised` for safe advertised-schema compaction adapted to ArkType and Veyyon provider constraints without altering the default wire path, barrel module reach, or runtime validation ([Refs #697](https://github.com/Wladefant/veyyon/issues/697)).
+- Add a `cachedContent` option to the `google-generative-ai` and `google-vertex` providers that references a caller-owned context cache and leaves out the system instruction, tools, and tool config the cache already holds ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 2d81721e6d00).
 - Add opt-in `compat.base64SkipThoughtSignature` support to send Google's `skip_thought_signature_validator` bypass sentinel base64-encoded for gateways that decode `thoughtSignature` as base64 and reject the raw literal with HTTP 400 ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 8a4a370cfc80).
 - Wire W3C `traceparent`/`tracestate` propagation and single-shot `request.complete` wide events across `startAuthGateway`, `startAuthBroker`, and `AuthBrokerClient` ([Refs #979](https://github.com/Wladefant/veyyon/issues/979)).
 
