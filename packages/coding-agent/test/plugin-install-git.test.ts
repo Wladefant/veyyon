@@ -19,6 +19,8 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { PluginManager } from "@veyyon/coding-agent/extensibility/plugins/manager";
+import * as runtimeConfigModule from "@veyyon/kernel/loader/plugins/runtime-config";
+import type { PluginRuntimeConfig, PluginRuntimeState } from "@veyyon/kernel/loader/plugins/types";
 import * as piUtils from "@veyyon/utils";
 import { removeWithRetries } from "@veyyon/utils";
 import type { Subprocess } from "bun";
@@ -667,13 +669,37 @@ describe("PluginManager.install with git sources", () => {
 		expect(lock.plugins["@acme/search"]).toEqual({ version: "1.4.0", enabledFeatures: ["web"], enabled: true });
 	});
 
-	test("refuses to upgrade plugins that are missing or backed by a local path", async () => {
+	test("refuses to upgrade plugins that are missing, backed by local paths, or use unsupported specifiers", async () => {
+		const spawnedCommands: string[][] = [];
+		mockBunSpawn((cmd: string[]) => {
+			spawnedCommands.push([...cmd]);
+			return { pid: 1, stdout: emptyStream(), stderr: emptyStream(), exited: Promise.resolve(0) } as Subprocess;
+		});
+
 		await expect(new PluginManager(tmpRoot).upgrade("ida-mcp")).rejects.toThrow(/ida-mcp is not installed/);
+
+		const localSpecs: Record<string, string> = {
+			"local-dev": "../local-dev",
+			"rel-dot": "./local",
+			"abs-posix": "/opt/local-plugin",
+			"home-local": "~/local-plugin",
+			"win-backslash": "C:\\dev\\local-plugin",
+			"win-slash": "C:/dev/local-plugin",
+			"file-dep": "file:../local-dep",
+			"link-dep": "link:../local-dep",
+			"workspace-dep": "workspace:*",
+			"portal-dep": "portal:../local-dep",
+		};
+		const unsupportedSpecs: Record<string, string> = {
+			"aliased-dep": "npm:other-pkg@^1.0.0",
+			"tarball-dep": "https://example.com/releases/pkg-1.0.0.tgz",
+			"bare-subpath": "sub/local-pkg",
+		};
 
 		await fs.writeFile(
 			pluginsPkgJson,
 			JSON.stringify(
-				{ name: "veyyon-plugins", private: true, dependencies: { "local-dep": "file:../local-dep" } },
+				{ name: "veyyon-plugins", private: true, dependencies: { ...localSpecs, ...unsupportedSpecs } },
 				null,
 				2,
 			),
@@ -688,6 +714,165 @@ describe("PluginManager.install with git sources", () => {
 
 		const mgr = new PluginManager(tmpRoot);
 		await expect(mgr.upgrade("linked-dev")).rejects.toThrow(/linked from a local path/);
-		await expect(mgr.upgrade("local-dep")).rejects.toThrow(/installed from a local path/);
+
+		for (const name of Object.keys(localSpecs)) {
+			await expect(mgr.upgrade(name)).rejects.toThrow(/installed from a local path/);
+		}
+		for (const name of Object.keys(unsupportedSpecs)) {
+			await expect(mgr.upgrade(name)).rejects.toThrow(/unsupported dependency specifier/);
+		}
+
+		expect(spawnedCommands).toEqual([]);
+	});
+
+	test("preserves disabled state atomically in one lockfile commit and rolls back when saving fails", async () => {
+		const lockfilePath = path.join(tmpRoot, "veyyon-plugins.lock.json");
+		await fs.writeFile(
+			pluginsPkgJson,
+			JSON.stringify(
+				{ name: "veyyon-plugins", private: true, dependencies: { "ida-mcp": "github:HexRaysSA/ida-mcp#latest" } },
+				null,
+				2,
+			),
+		);
+		const seedDir = path.join(pluginsNodeModules, "ida-mcp");
+		await fs.mkdir(seedDir, { recursive: true });
+		await fs.writeFile(path.join(seedDir, "package.json"), JSON.stringify({ name: "ida-mcp", version: "1.0.0" }));
+		await fs.writeFile(
+			lockfilePath,
+			JSON.stringify({
+				plugins: { "ida-mcp": { version: "1.0.0", enabledFeatures: ["disasm"], enabled: false } },
+				settings: {},
+			}),
+		);
+		const cacheDir = path.join(tmpRoot, "bun-cache");
+		await fs.mkdir(cacheDir);
+
+		const realWriteRuntimeConfig = runtimeConfigModule.writePluginRuntimeConfig;
+		const writtenStates: Array<PluginRuntimeState | undefined> = [];
+		let failWrite = false;
+		vi.spyOn(runtimeConfigModule, "writePluginRuntimeConfig").mockImplementation(
+			async (targetPath: string, config: PluginRuntimeConfig) => {
+				writtenStates.push(config.plugins["ida-mcp"] ? { ...config.plugins["ida-mcp"] } : undefined);
+				if (failWrite) {
+					throw new Error("simulated lockfile write failure");
+				}
+				return realWriteRuntimeConfig(targetPath, config);
+			},
+		);
+
+		mockBunSpawn((cmd: string[]) => {
+			const stdout = cmd[1] === "pm" ? textStream(`${cacheDir}\n`) : emptyStream();
+			const prepare =
+				cmd[1] === "update"
+					? fs.writeFile(
+							path.join(seedDir, "package.json"),
+							JSON.stringify({
+								name: "ida-mcp",
+								version: "2.0.0",
+								veyyon: { features: { disasm: {} } },
+							}),
+						)
+					: Promise.resolve();
+			return { pid: 1, stdout, stderr: emptyStream(), exited: prepare.then(() => 0) } as Subprocess;
+		});
+
+		const mgr = new PluginManager(tmpRoot);
+
+		// First: fail the runtime config write — rollback restores v1.0.0 and enabled: false stays intact.
+		failWrite = true;
+		await expect(mgr.upgrade("ida-mcp")).rejects.toThrow("simulated lockfile write failure");
+		expect(writtenStates).toEqual([{ version: "2.0.0", enabledFeatures: ["disasm"], enabled: false }]);
+
+		const rolledBackPkg = JSON.parse(await fs.readFile(path.join(seedDir, "package.json"), "utf8")) as {
+			version: string;
+		};
+		expect(rolledBackPkg.version).toBe("1.0.0");
+		const lockAfterFailure = JSON.parse(await fs.readFile(lockfilePath, "utf8")) as PluginRuntimeConfig;
+		expect(lockAfterFailure.plugins["ida-mcp"]).toEqual({
+			version: "1.0.0",
+			enabledFeatures: ["disasm"],
+			enabled: false,
+		});
+		const listedAfterFailure = await mgr.list();
+		expect(listedAfterFailure.find(p => p.name === "ida-mcp")?.enabled).toBe(false);
+
+		// Second: allow the write — exactly one atomic write commits enabled: false directly (no enabled: true write).
+		writtenStates.length = 0;
+		failWrite = false;
+		const { plugin } = await mgr.upgrade("ida-mcp");
+		expect(plugin.version).toBe("2.0.0");
+		expect(plugin.enabled).toBe(false);
+		expect(writtenStates).toEqual([{ version: "2.0.0", enabledFeatures: ["disasm"], enabled: false }]);
+	});
+
+	test("filters explicit enabledFeatures to [] when upgraded manifest omits features, while null stays null", async () => {
+		const lockfilePath = path.join(tmpRoot, "veyyon-plugins.lock.json");
+		await fs.writeFile(
+			pluginsPkgJson,
+			JSON.stringify(
+				{
+					name: "veyyon-plugins",
+					private: true,
+					dependencies: {
+						"@acme/explicit": "^1.0.0",
+						"@acme/defaults": "^1.0.0",
+					},
+				},
+				null,
+				2,
+			),
+		);
+		const explicitDir = path.join(pluginsNodeModules, "@acme", "explicit");
+		const defaultsDir = path.join(pluginsNodeModules, "@acme", "defaults");
+		await fs.mkdir(explicitDir, { recursive: true });
+		await fs.mkdir(defaultsDir, { recursive: true });
+		await fs.writeFile(
+			path.join(explicitDir, "package.json"),
+			JSON.stringify({
+				name: "@acme/explicit",
+				version: "1.0.0",
+				veyyon: { features: { legacy: {} } },
+			}),
+		);
+		await fs.writeFile(
+			path.join(defaultsDir, "package.json"),
+			JSON.stringify({
+				name: "@acme/defaults",
+				version: "1.0.0",
+				veyyon: { features: { legacy: {} } },
+			}),
+		);
+		await fs.writeFile(
+			lockfilePath,
+			JSON.stringify({
+				plugins: {
+					"@acme/explicit": { version: "1.0.0", enabledFeatures: ["legacy"], enabled: true },
+					"@acme/defaults": { version: "1.0.0", enabledFeatures: null, enabled: true },
+				},
+				settings: {},
+			}),
+		);
+
+		mockBunSpawn((cmd: string[]) => {
+			const targetDir = cmd[2] === "@acme/explicit" ? explicitDir : defaultsDir;
+			const targetName = cmd[2] === "@acme/explicit" ? "@acme/explicit" : "@acme/defaults";
+			const prepare = fs.writeFile(
+				path.join(targetDir, "package.json"),
+				JSON.stringify({ name: targetName, version: "2.0.0", veyyon: {} }),
+			);
+			return { pid: 1, stdout: emptyStream(), stderr: emptyStream(), exited: prepare.then(() => 0) } as Subprocess;
+		});
+
+		const mgr = new PluginManager(tmpRoot);
+		const explicitUpgrade = await mgr.upgrade("@acme/explicit");
+		expect(explicitUpgrade.plugin.enabledFeatures).toEqual([]);
+
+		const defaultsUpgrade = await mgr.upgrade("@acme/defaults");
+		expect(defaultsUpgrade.plugin.enabledFeatures).toBeNull();
+
+		const lock = JSON.parse(await fs.readFile(lockfilePath, "utf8")) as PluginRuntimeConfig;
+		expect(lock.plugins["@acme/explicit"]).toEqual({ version: "2.0.0", enabledFeatures: [], enabled: true });
+		expect(lock.plugins["@acme/defaults"]).toEqual({ version: "2.0.0", enabledFeatures: null, enabled: true });
 	});
 });

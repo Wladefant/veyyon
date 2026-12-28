@@ -100,6 +100,26 @@ interface InstalledLocation {
 	readonly inProject: boolean;
 }
 
+export interface MarketplaceUpgradeEntry {
+	readonly pluginId: string;
+	readonly scope: "user" | "project";
+	readonly from: string;
+	readonly to: string;
+}
+
+export interface MarketplaceUpgradeFailure {
+	readonly pluginId: string;
+	readonly scope: "user" | "project";
+	readonly from: string;
+	readonly to: string;
+	readonly error: string;
+}
+
+export interface MarketplaceUpgradeAllReport {
+	readonly upgraded: MarketplaceUpgradeEntry[];
+	readonly failed: MarketplaceUpgradeFailure[];
+}
+
 // ── Manager ──────────────────────────────────────────────────────────────────
 
 export class MarketplaceManager {
@@ -639,19 +659,18 @@ export class MarketplaceManager {
 
 	// Upgrade every (pluginId, scope) pair that checkForUpdates reports as outdated.
 	// Only stale scopes are touched; a current user install is not re-installed when only
-	// the project scope is stale. Per-entry failures are skipped so partial success is
-	// still returned, and each skip is reported: the returned list only names what
-	// succeeded, so a plugin that never upgrades is otherwise invisible.
-	async upgradeAllPlugins(): Promise<
-		Array<{ pluginId: string; scope: "user" | "project"; from: string; to: string }>
-	> {
+	// the project scope is stale. Per-entry failures are collected and logged so remaining
+	// plugins still upgrade and CLI callers can report failures and exit non-zero.
+	async upgradeAllPluginsWithReport(): Promise<MarketplaceUpgradeAllReport> {
 		const updates = await this.checkForUpdates();
-		const results: Array<{ pluginId: string; scope: "user" | "project"; from: string; to: string }> = [];
+		const upgraded: MarketplaceUpgradeEntry[] = [];
+		const failed: MarketplaceUpgradeFailure[] = [];
 		for (const update of updates) {
 			try {
 				const entry = await this.upgradePlugin(update.pluginId, update.scope);
-				results.push({ pluginId: update.pluginId, scope: update.scope, from: update.from, to: entry.version });
+				upgraded.push({ pluginId: update.pluginId, scope: update.scope, from: update.from, to: entry.version });
 			} catch (error) {
+				const message = errorMessage(error);
 				logger.warn(
 					`Plugin ${update.pluginId} could not be upgraded, so version ${update.from} stays installed. ` +
 						`Fix: run \`veyyon plugin upgrade ${update.pluginId}\` to retry, or ` +
@@ -661,12 +680,24 @@ export class MarketplaceManager {
 						scope: update.scope,
 						from: update.from,
 						to: update.to,
-						error: errorMessage(error),
+						error: message,
 					},
 				);
+				failed.push({
+					pluginId: update.pluginId,
+					scope: update.scope,
+					from: update.from,
+					to: update.to,
+					error: message,
+				});
 			}
 		}
-		return results;
+		return { upgraded, failed };
+	}
+
+	async upgradeAllPlugins(): Promise<MarketplaceUpgradeEntry[]> {
+		const { upgraded } = await this.upgradeAllPluginsWithReport();
+		return upgraded;
 	}
 
 	// ── Private helpers ───────────────────────────────────────────────────────

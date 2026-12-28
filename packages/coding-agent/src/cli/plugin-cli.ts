@@ -7,8 +7,17 @@
 import { parsePluginId } from "@veyyon/kernel/loader/plugins/plugin-id";
 import { APP_NAME, attachFaultSink, errorMessage, getProjectDir } from "@veyyon/utils";
 import chalk from "chalk";
-import { PluginManager, parseSettingValue, validateSetting } from "../extensibility/plugins";
-import { createMarketplaceManager, type MarketplaceManager } from "../extensibility/plugins/marketplace";
+import {
+	PluginManager,
+	type PluginUpgradeAllEntry,
+	parseSettingValue,
+	validateSetting,
+} from "../extensibility/plugins";
+import {
+	createMarketplaceManager,
+	type MarketplaceManager,
+	type MarketplaceUpgradeEntry,
+} from "../extensibility/plugins/marketplace";
 import { theme } from "../theme/theme-binding";
 
 // =============================================================================
@@ -281,6 +290,7 @@ async function handleUpgrade(
 		}
 	}
 
+	let hasUpgradeFailures = false;
 	try {
 		if (pluginId) {
 			if (flags.scope) {
@@ -319,20 +329,46 @@ async function handleUpgrade(
 					),
 				);
 			}
-			const marketplaceResults = await manager.upgradeAllPlugins();
-			const npmResults = await pluginManager.upgradeAll({ force: flags.force });
+			const failures: Array<{
+				source: "marketplace" | "npm";
+				name: string;
+				scope?: "user" | "project";
+				error: string;
+			}> = [];
+			let marketplaceResults: MarketplaceUpgradeEntry[] = [];
+			try {
+				const marketplaceReport = await manager.upgradeAllPluginsWithReport();
+				marketplaceResults = marketplaceReport.upgraded;
+				for (const f of marketplaceReport.failed) {
+					failures.push({ source: "marketplace", name: f.pluginId, scope: f.scope, error: f.error });
+				}
+			} catch (err) {
+				failures.push({ source: "marketplace", name: "marketplace", error: errorMessage(err) });
+			}
+			let npmResults: PluginUpgradeAllEntry[] = [];
+			try {
+				const npmReport = await pluginManager.upgradeAll({ force: flags.force });
+				npmResults = npmReport.upgraded;
+				for (const f of npmReport.failed) {
+					failures.push({ source: "npm", name: f.name, error: f.error });
+				}
+			} catch (err) {
+				failures.push({ source: "npm", name: "npm", error: errorMessage(err) });
+			}
+
 			if (flags.json) {
 				console.log(
 					JSON.stringify(
 						{
 							marketplace: marketplaceResults,
 							npm: npmResults.map(r => ({ name: r.name, from: r.from ?? null, to: r.to })),
+							failed: failures,
 						},
 						null,
 						2,
 					),
 				);
-			} else if (marketplaceResults.length === 0 && npmResults.length === 0) {
+			} else if (marketplaceResults.length === 0 && npmResults.length === 0 && failures.length === 0) {
 				console.log("All plugins are up to date.");
 			} else {
 				for (const r of marketplaceResults) {
@@ -345,10 +381,20 @@ async function handleUpgrade(
 						console.log(chalk.green(`  ${r.name}: ${r.from ?? "unknown"} -> ${r.to}`));
 					}
 				}
+				for (const f of failures) {
+					const label = f.scope ? `${f.name} (${f.scope})` : f.name;
+					console.error(chalk.red(`  ${label}: failed (${f.error})`));
+				}
+			}
+			if (failures.length > 0) {
+				hasUpgradeFailures = true;
 			}
 		}
 	} catch (err) {
 		console.error(chalk.red(`Failed to upgrade: ${errorMessage(err)}`));
+		process.exit(1);
+	}
+	if (hasUpgradeFailures) {
 		process.exit(1);
 	}
 }

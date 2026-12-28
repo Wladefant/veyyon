@@ -356,6 +356,7 @@ describe("plugin upgrade handles marketplace, npm, and git plugins", () => {
 						"@acme/npm-plug": "^1.0.0",
 						"git-plug": "github:acme/git-plug#main",
 						"local-dep": "file:../local-dep",
+						"local-rel": "../local-rel",
 					},
 				},
 				null,
@@ -420,7 +421,163 @@ describe("plugin upgrade handles marketplace, npm, and git plugins", () => {
 				{ name: "@acme/npm-plug", from: "1.0.0", to: "1.3.0" },
 				{ name: "git-plug", from: "0.5.0", to: "0.6.0" },
 			],
+			failed: [],
 		});
+	});
+
+	test("upgrade-all reports failing npm/git upgrades in text and --json, attempts remaining upgrades, and exits non-zero", async () => {
+		await fs.writeFile(
+			pluginsPkgJson,
+			JSON.stringify(
+				{
+					name: "veyyon-plugins",
+					private: true,
+					dependencies: {
+						"broken-plug": "^1.0.0",
+						"@acme/good-plug": "^1.0.0",
+					},
+				},
+				null,
+				2,
+			),
+		);
+		const brokenDir = path.join(pluginsNodeModules, "broken-plug");
+		const goodDir = path.join(pluginsNodeModules, "@acme", "good-plug");
+		await fs.mkdir(brokenDir, { recursive: true });
+		await fs.mkdir(goodDir, { recursive: true });
+		await fs.writeFile(
+			path.join(brokenDir, "package.json"),
+			JSON.stringify({ name: "broken-plug", version: "1.0.0" }),
+		);
+		await fs.writeFile(
+			path.join(goodDir, "package.json"),
+			JSON.stringify({ name: "@acme/good-plug", version: "1.0.0" }),
+		);
+
+		mockBunSpawn(cmd => {
+			if (cmd[1] === "install" && cmd[2] === "broken-plug") {
+				return {
+					pid: 1,
+					stdout: emptyStream(),
+					stderr: textStream("registry 503 unavailable"),
+					exited: Promise.resolve(1),
+				} as Subprocess;
+			}
+			if (cmd[1] === "install" && cmd[2] === "@acme/good-plug") {
+				const prepare = fs.writeFile(
+					path.join(goodDir, "package.json"),
+					JSON.stringify({ name: "@acme/good-plug", version: "1.4.0" }),
+				);
+				return {
+					pid: 1,
+					stdout: emptyStream(),
+					stderr: emptyStream(),
+					exited: prepare.then(() => 0),
+				} as Subprocess;
+			}
+			return { pid: 1, stdout: emptyStream(), stderr: emptyStream(), exited: Promise.resolve(0) } as Subprocess;
+		});
+
+		// Text mode: prints healthy upgrade + failure, never "All plugins are up to date.", exits 1.
+		out = [];
+		err = [];
+		await expect(runPluginCommand({ action: "upgrade", args: [], flags: {} })).rejects.toThrow("process.exit(1)");
+		expect(out.join("\n")).toContain("@acme/good-plug: 1.0.0 -> 1.4.0");
+		expect(out.join("\n")).not.toContain("All plugins are up to date.");
+		expect(err.join("\n")).toContain("broken-plug: failed");
+		expect(err.join("\n")).toContain("registry 503 unavailable");
+
+		// Reset good-plug to 1.0.0 and verify --json mode reports both successes and failures and exits 1.
+		await fs.writeFile(
+			path.join(goodDir, "package.json"),
+			JSON.stringify({ name: "@acme/good-plug", version: "1.0.0" }),
+		);
+		out = [];
+		err = [];
+		await expect(runPluginCommand({ action: "upgrade", args: [], flags: { json: true } })).rejects.toThrow(
+			"process.exit(1)",
+		);
+		const parsed = JSON.parse(out.join("\n")) as {
+			marketplace: unknown[];
+			npm: Array<{ name: string; from: string | null; to: string }>;
+			failed: Array<{ source: string; name: string; error: string }>;
+		};
+		expect(parsed.marketplace).toEqual([]);
+		expect(parsed.npm).toEqual([{ name: "@acme/good-plug", from: "1.0.0", to: "1.4.0" }]);
+		expect(parsed.failed).toHaveLength(1);
+		expect(parsed.failed[0]?.source).toBe("npm");
+		expect(parsed.failed[0]?.name).toBe("broken-plug");
+		expect(parsed.failed[0]?.error).toContain("registry 503 unavailable");
+
+		// When the only installed plugin fails (0 succeeded, 1 failed), text mode still exits 1 and never says up to date.
+		await fs.writeFile(
+			pluginsPkgJson,
+			JSON.stringify({ name: "veyyon-plugins", private: true, dependencies: { "broken-plug": "^1.0.0" } }, null, 2),
+		);
+		out = [];
+		err = [];
+		await expect(runPluginCommand({ action: "upgrade", args: [], flags: {} })).rejects.toThrow("process.exit(1)");
+		expect(out.join("\n")).not.toContain("All plugins are up to date.");
+		expect(err.join("\n")).toContain("broken-plug: failed");
+	});
+
+	test("upgrade-all reports marketplace failures alongside npm upgrades and exits non-zero", async () => {
+		const [mkt] = await seedMarketplaces([{ name: "official", plugins: [{ name: "broken", version: "1.0.0" }] }]);
+		await runPluginCommand({ action: "install", args: ["broken@official"], flags: { scope: "user" } });
+		// Bump catalog version but delete the plugin source directory so the marketplace upgrade fails.
+		await writeMarketplaceCatalog(mkt, [{ name: "broken", version: "2.0.0" }]);
+		await fs.rm(path.join(mkt.srcDir, "plugins", "broken"), { recursive: true, force: true });
+
+		await fs.writeFile(
+			pluginsPkgJson,
+			JSON.stringify(
+				{ name: "veyyon-plugins", private: true, dependencies: { "@acme/healthy": "^1.0.0" } },
+				null,
+				2,
+			),
+		);
+		const healthyDir = path.join(pluginsNodeModules, "@acme", "healthy");
+		await fs.mkdir(healthyDir, { recursive: true });
+		await fs.writeFile(
+			path.join(healthyDir, "package.json"),
+			JSON.stringify({ name: "@acme/healthy", version: "1.0.0" }),
+		);
+
+		mockBunSpawn(cmd => {
+			if (cmd[1] === "install" && cmd[2] === "@acme/healthy") {
+				const prepare = fs.writeFile(
+					path.join(healthyDir, "package.json"),
+					JSON.stringify({ name: "@acme/healthy", version: "1.2.0" }),
+				);
+				return {
+					pid: 1,
+					stdout: emptyStream(),
+					stderr: emptyStream(),
+					exited: prepare.then(() => 0),
+				} as Subprocess;
+			}
+			return { pid: 1, stdout: emptyStream(), stderr: emptyStream(), exited: Promise.resolve(0) } as Subprocess;
+		});
+
+		out = [];
+		err = [];
+		await expect(runPluginCommand({ action: "upgrade", args: [], flags: { json: true } })).rejects.toThrow(
+			"process.exit(1)",
+		);
+		const parsed = JSON.parse(out.join("\n")) as {
+			marketplace: unknown[];
+			npm: Array<{ name: string; from: string | null; to: string }>;
+			failed: Array<{ source: string; name: string; scope?: string; error: string }>;
+		};
+		expect(parsed.marketplace).toEqual([]);
+		expect(parsed.npm).toEqual([{ name: "@acme/healthy", from: "1.0.0", to: "1.2.0" }]);
+		expect(parsed.failed).toHaveLength(1);
+		expect(parsed.failed[0]).toMatchObject({
+			source: "marketplace",
+			name: "broken@official",
+			scope: "user",
+		});
+		expect(parsed.failed[0]?.error.length).toBeGreaterThan(0);
 	});
 
 	test("upgrade-all reports up to date when no plugins are installed", async () => {
