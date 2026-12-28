@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { Agent, type StreamFn } from "@veyyon/agent-core";
 import * as compactionModule from "@veyyon/agent-core/compaction";
 import {
@@ -82,6 +83,7 @@ describe("manual compact cancellation releases in-progress state", () => {
 		const sessionManager = SessionManager.create(tempDir.path(), tempDir.path(), storage);
 
 		let resolvedRunner = extensionRunner;
+		const inFlightExtensionDispatches: Promise<unknown>[] = [];
 		if (!resolvedRunner && extensionFactories && extensionFactories.length > 0) {
 			const runtime = new ExtensionRuntime();
 			const eventBus = new EventBus();
@@ -90,8 +92,21 @@ describe("manual compact cancellation releases in-progress state", () => {
 					loadExtensionFromFactory(factory, tempDir.path(), eventBus, runtime, `test-ext-${index + 1}`),
 				),
 			);
-			resolvedRunner = new RealExtensionRunner(loaded, runtime, tempDir.path(), sessionManager, modelRegistry);
+			const runner = new RealExtensionRunner(loaded, runtime, tempDir.path(), sessionManager, modelRegistry);
+			const realEmit = runner.emit.bind(runner);
+			vi.spyOn(runner, "emit").mockImplementation((event, signal) => {
+				const pending = realEmit(event, signal);
+				inFlightExtensionDispatches.push(pending.catch(() => undefined));
+				return pending;
+			});
+			resolvedRunner = runner;
 		}
+		const waitForExtensionDispatches = async (): Promise<void> => {
+			while (inFlightExtensionDispatches.length > 0) {
+				await within(Promise.all(inFlightExtensionDispatches.splice(0)), "in-flight extension dispatches settle");
+			}
+			await delay(0);
+		};
 
 		const bundled = requireBundledModel("anthropic", "claude-sonnet-4-5");
 		const model = { ...bundled, contextWindow: 200_000, maxTokens: 64_000 };
@@ -128,7 +143,7 @@ describe("manual compact cancellation releases in-progress state", () => {
 			extensionRunner: resolvedRunner,
 		});
 		activeSessions.push(session);
-		return { session, sessionManager, modelRegistry };
+		return { session, sessionManager, modelRegistry, waitForExtensionDispatches };
 	}
 
 	function createComposerEscape(session: AgentSession): {
@@ -1216,22 +1231,27 @@ describe("manual compact cancellation releases in-progress state", () => {
 			pendingReleases.push(ext1Release);
 			const ext2Events: string[] = [];
 
-			const { session } = await createCompactionFixture(undefined, undefined, undefined, [
-				pi => {
-					pi.on("auto_compaction_start", async () => {
-						ext1Entered.resolve();
-						await ext1Release.promise;
-					});
-				},
-				pi => {
-					pi.on("auto_compaction_start", async () => {
-						ext2Events.push("auto_compaction_start");
-					});
-					pi.on("auto_compaction_end", async () => {
-						ext2Events.push("auto_compaction_end");
-					});
-				},
-			]);
+			const { session, waitForExtensionDispatches } = await createCompactionFixture(
+				undefined,
+				undefined,
+				undefined,
+				[
+					pi => {
+						pi.on("auto_compaction_start", async () => {
+							ext1Entered.resolve();
+							await ext1Release.promise;
+						});
+					},
+					pi => {
+						pi.on("auto_compaction_start", async () => {
+							ext2Events.push("auto_compaction_start");
+						});
+						pi.on("auto_compaction_end", async () => {
+							ext2Events.push("auto_compaction_end");
+						});
+					},
+				],
+			);
 
 			const subscriberEvents: string[] = [];
 			session.subscribe(event => {
@@ -1263,10 +1283,9 @@ describe("manual compact cancellation releases in-progress state", () => {
 				expect(subscriberEvents).toEqual(["auto_compaction_start", "auto_compaction_end"]);
 
 				// Resolve extension 1 after abort/timeout: extension 2 must NEVER observe late start after end.
+				if (trigger === "timeout") vi.useRealTimers();
 				ext1Release.resolve();
-				const flushed = Promise.withResolvers<void>();
-				queueMicrotask(() => queueMicrotask(() => flushed.resolve()));
-				await flushed.promise;
+				await waitForExtensionDispatches();
 
 				expect(ext2Events).toEqual(["auto_compaction_end"]);
 				expect(subscriberEvents).toEqual(["auto_compaction_start", "auto_compaction_end"]);
@@ -1287,22 +1306,27 @@ describe("manual compact cancellation releases in-progress state", () => {
 		let ext1EndCalls = 0;
 		const ext2EndSummaries: Array<string | undefined> = [];
 
-		const { session, sessionManager } = await createCompactionFixture(undefined, undefined, undefined, [
-			pi => {
-				pi.on("auto_compaction_end", async () => {
-					ext1EndCalls += 1;
-					if (ext1EndCalls === 1) {
-						pass1EndEntered.resolve();
-						await pass1EndRelease.promise;
-					}
-				});
-			},
-			pi => {
-				pi.on("auto_compaction_end", async event => {
-					ext2EndSummaries.push(event.result?.summary);
-				});
-			},
-		]);
+		const { session, sessionManager, waitForExtensionDispatches } = await createCompactionFixture(
+			undefined,
+			undefined,
+			undefined,
+			[
+				pi => {
+					pi.on("auto_compaction_end", async () => {
+						ext1EndCalls += 1;
+						if (ext1EndCalls === 1) {
+							pass1EndEntered.resolve();
+							await pass1EndRelease.promise;
+						}
+					});
+				},
+				pi => {
+					pi.on("auto_compaction_end", async event => {
+						ext2EndSummaries.push(event.result?.summary);
+					});
+				},
+			],
+		);
 
 		let summaryIndex = 0;
 		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
@@ -1366,9 +1390,7 @@ describe("manual compact cancellation releases in-progress state", () => {
 
 			// Resolving pass 1's stalled extension 1 must NOT deliver pass 1's stale end to extension 2.
 			pass1EndRelease.resolve();
-			const flushed = Promise.withResolvers<void>();
-			queueMicrotask(() => queueMicrotask(() => flushed.resolve()));
-			await flushed.promise;
+			await waitForExtensionDispatches();
 
 			expect(ext2EndSummaries).toEqual(["SUMMARY_2"]);
 			expect(subscriberEvents).toEqual([
@@ -1430,19 +1452,24 @@ describe("manual compact cancellation releases in-progress state", () => {
 		const endRelease = Promise.withResolvers<void>();
 		pendingReleases.push(endRelease);
 		let ext2EndCount = 0;
-		const { session: drainSession } = await createCompactionFixture(undefined, undefined, undefined, [
-			pi => {
-				pi.on("auto_compaction_end", async () => {
-					endEntered.resolve();
-					await endRelease.promise;
-				});
-			},
-			pi => {
-				pi.on("auto_compaction_end", async () => {
-					ext2EndCount += 1;
-				});
-			},
-		]);
+		const { session: drainSession, waitForExtensionDispatches } = await createCompactionFixture(
+			undefined,
+			undefined,
+			undefined,
+			[
+				pi => {
+					pi.on("auto_compaction_end", async () => {
+						endEntered.resolve();
+						await endRelease.promise;
+					});
+				},
+				pi => {
+					pi.on("auto_compaction_end", async () => {
+						ext2EndCount += 1;
+					});
+				},
+			],
+		);
 		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
 			summary: "ESCAPE_DRAIN_SUMMARY",
 			shortSummary: undefined,
@@ -1463,9 +1490,7 @@ describe("manual compact cancellation releases in-progress state", () => {
 		expect(drainCounters).toEqual({ treeOpens: 0, userMessageOpens: 0, draftDiscards: 0 });
 
 		endRelease.resolve();
-		const flushed = Promise.withResolvers<void>();
-		queueMicrotask(() => queueMicrotask(() => flushed.resolve()));
-		await flushed.promise;
+		await waitForExtensionDispatches();
 		expect(ext2EndCount).toBe(0);
 	});
 
@@ -1479,7 +1504,7 @@ describe("manual compact cancellation releases in-progress state", () => {
 		let pass = 0;
 		const ext2Events: string[] = [];
 
-		const { session } = await createCompactionFixture(
+		const { session, waitForExtensionDispatches } = await createCompactionFixture(
 			undefined,
 			undefined,
 			undefined,
@@ -1548,9 +1573,7 @@ describe("manual compact cancellation releases in-progress state", () => {
 		expect(session.isCompacting).toBe(false);
 		expect(session.hasAbortableCompaction).toBe(false);
 		startRelease.resolve();
-		const flush2 = Promise.withResolvers<void>();
-		queueMicrotask(() => queueMicrotask(() => flush2.resolve()));
-		await flush2.promise;
+		await waitForExtensionDispatches();
 		expect(subscriberEvents).toEqual([
 			{ type: "auto_compaction_start" },
 			{ type: "auto_compaction_end", skipped: undefined, aborted: true },
@@ -1573,9 +1596,208 @@ describe("manual compact cancellation releases in-progress state", () => {
 		await within(pass3, "guard-suppressed pass 3 exits after Escape");
 		expect(session.hasAbortableCompaction).toBe(false);
 		endRelease.resolve();
-		const flush3 = Promise.withResolvers<void>();
-		queueMicrotask(() => queueMicrotask(() => flush3.resolve()));
-		await flush3.promise;
+		await waitForExtensionDispatches();
 		expect(ext2Events).toEqual(["p3:start"]);
+	});
+
+	it("does not schedule an overflow retry when a failed overflow pass is cancelled during its draining auto_compaction_end hook", async () => {
+		const endEntered = Promise.withResolvers<void>();
+		const endRelease = Promise.withResolvers<void>();
+		pendingReleases.push(endRelease);
+		let ext2EndCount = 0;
+
+		const { session, waitForExtensionDispatches } = await createCompactionFixture(
+			undefined,
+			undefined,
+			undefined,
+			[
+				pi => {
+					pi.on("auto_compaction_end", async () => {
+						endEntered.resolve();
+						await endRelease.promise;
+					});
+				},
+				pi => {
+					pi.on("auto_compaction_end", async () => {
+						ext2EndCount += 1;
+					});
+				},
+			],
+			{ "compaction.enabled": true, "compaction.autoContinue": true, "contextPromotion.enabled": false },
+		);
+
+		vi.spyOn(compactionModule, "compact").mockRejectedValueOnce(new Error("overflow summary failed"));
+		// Context fits the overflow retry bar so without cancellation propagation, failed recovery would schedule a retry.
+		vi.spyOn(session, "getContextUsage").mockReturnValue({
+			tokens: 100_000,
+			contextWindow: 200_000,
+			percent: 50,
+		});
+		let continueCalls = 0;
+		let promptCalls = 0;
+		vi.spyOn(session.agent, "continue").mockImplementation(async () => {
+			continueCalls += 1;
+		});
+		vi.spyOn(session.agent, "prompt").mockImplementation(async () => {
+			promptCalls += 1;
+		});
+
+		const endEvents: Array<{ aborted: boolean; willRetry: boolean; errorMessage?: string }> = [];
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_end") {
+				endEvents.push({
+					aborted: event.aborted,
+					willRetry: event.willRetry,
+					errorMessage: event.errorMessage,
+				});
+			}
+		});
+
+		const overflowAssistant = {
+			role: "assistant" as const,
+			content: [{ type: "text" as const, text: "" }],
+			api: "anthropic-messages" as const,
+			provider: "anthropic" as const,
+			model: "claude-sonnet-4-5",
+			stopReason: "error" as const,
+			errorMessage: "prompt is too long: 250000 tokens > 200000 maximum",
+			usage: { ...emptyUsage(), input: 250_000, totalTokens: 250_000 },
+			timestamp: Date.now(),
+		};
+		session.agent.emitExternalEvent({ type: "message_end", message: overflowAssistant });
+		session.agent.emitExternalEvent({ type: "agent_end", messages: [overflowAssistant] });
+
+		await within(endEntered.promise, "failed overflow auto_compaction_end entered");
+		expect(session.isCompacting).toBe(false);
+		expect(session.hasAbortableCompaction).toBe(true);
+
+		session.abortCompaction();
+		await within(session.waitForIdle(), "failed overflow pass settles after cancel");
+		expect(session.hasAbortableCompaction).toBe(false);
+
+		// Wait past the 100ms overflow retry scheduling timer to prove no retry fires.
+		await delay(150);
+		endRelease.resolve();
+		await waitForExtensionDispatches();
+
+		expect(continueCalls).toBe(0);
+		expect(promptCalls).toBe(0);
+		expect(ext2EndCount).toBe(0);
+		expect(endEvents).toEqual([
+			{
+				aborted: false,
+				willRetry: false,
+				errorMessage: "Context overflow recovery failed: anthropic/claude-sonnet-4-5: overflow summary failed",
+			},
+		]);
+	});
+
+	it("does not run threshold elision or auto-continuation when a failed threshold pass is cancelled during its draining auto_compaction_end hook", async () => {
+		const endEntered = Promise.withResolvers<void>();
+		const endRelease = Promise.withResolvers<void>();
+		pendingReleases.push(endRelease);
+		let ext2EndCount = 0;
+
+		const { session, waitForExtensionDispatches } = await createCompactionFixture(
+			undefined,
+			undefined,
+			undefined,
+			[
+				pi => {
+					pi.on("auto_compaction_end", async () => {
+						endEntered.resolve();
+						await endRelease.promise;
+					});
+				},
+				pi => {
+					pi.on("auto_compaction_end", async () => {
+						ext2EndCount += 1;
+					});
+				},
+			],
+			{
+				"compaction.enabled": true,
+				"compaction.autoContinue": true,
+				"compaction.threshold": "100000",
+				"contextPromotion.enabled": false,
+			},
+		);
+
+		vi.spyOn(compactionModule, "compact").mockRejectedValueOnce(new Error("threshold summary failed"));
+		let shakeCalls = 0;
+		let dropImagesCalls = 0;
+		let promptCalls = 0;
+		let continueCalls = 0;
+		vi.spyOn(session, "shake").mockImplementation(async () => {
+			shakeCalls += 1;
+			return { toolResultsDropped: 1, blocksDropped: 0, tokensFreed: 120_000, artifactId: undefined };
+		});
+		vi.spyOn(session, "dropImages").mockImplementation(async () => {
+			dropImagesCalls += 1;
+			return { removed: 0 };
+		});
+		vi.spyOn(session.agent, "prompt").mockImplementation(async () => {
+			promptCalls += 1;
+		});
+		vi.spyOn(session.agent, "continue").mockImplementation(async () => {
+			continueCalls += 1;
+		});
+		// Stay above the 80k recovery band before shake so without cancellation propagation, failed recovery
+		// would run shake("elide") to restore headroom and then schedule the auto-continue prompt.
+		vi.spyOn(session, "getContextUsage").mockImplementation(() => ({
+			tokens: shakeCalls > 0 ? 50_000 : 190_000,
+			contextWindow: 200_000,
+			percent: shakeCalls > 0 ? 25 : 95,
+		}));
+
+		const endEvents: Array<{ aborted: boolean; willRetry: boolean; errorMessage?: string }> = [];
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_end") {
+				endEvents.push({
+					aborted: event.aborted,
+					willRetry: event.willRetry,
+					errorMessage: event.errorMessage,
+				});
+			}
+		});
+
+		const highUsageAssistant = {
+			role: "assistant" as const,
+			content: [{ type: "text" as const, text: "high usage reply" }],
+			api: "anthropic-messages" as const,
+			provider: "anthropic" as const,
+			model: "claude-sonnet-4-5",
+			stopReason: "stop" as const,
+			usage: { ...emptyUsage(), input: 190_000, output: 1_000, totalTokens: 191_000 },
+			timestamp: Date.now(),
+		};
+		session.agent.emitExternalEvent({ type: "message_end", message: highUsageAssistant });
+		session.agent.emitExternalEvent({ type: "agent_end", messages: [highUsageAssistant] });
+
+		await within(endEntered.promise, "failed threshold auto_compaction_end entered");
+		expect(session.isCompacting).toBe(false);
+		expect(session.hasAbortableCompaction).toBe(true);
+
+		session.abortCompaction();
+		await within(session.waitForIdle(), "failed threshold pass settles after cancel");
+		expect(session.hasAbortableCompaction).toBe(false);
+
+		// Wait past any continuation scheduling timer to prove neither elision nor auto-continuation runs.
+		await delay(150);
+		endRelease.resolve();
+		await waitForExtensionDispatches();
+
+		expect(shakeCalls).toBe(0);
+		expect(dropImagesCalls).toBe(0);
+		expect(promptCalls).toBe(0);
+		expect(continueCalls).toBe(0);
+		expect(ext2EndCount).toBe(0);
+		expect(endEvents).toEqual([
+			{
+				aborted: false,
+				willRetry: false,
+				errorMessage: "Auto-compaction failed: anthropic/claude-sonnet-4-5: threshold summary failed",
+			},
+		]);
 	});
 });

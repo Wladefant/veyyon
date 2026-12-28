@@ -149,8 +149,8 @@ export class CompactionRuntime {
 	#preCompactionAbortController: AbortController | undefined = undefined;
 	/** The automatic pass in flight, including a provider-switch port. */
 	#autoCompactionAbortController: AbortController | undefined = undefined;
-	/** Controllers whose `auto_compaction_end` hook wait is still actively draining after `isCompacting` cleared. */
-	readonly #drainingAbortControllers = new Set<AbortController>();
+	/** Active draining `auto_compaction_end` hook controllers mapped to their owning compaction controller. */
+	readonly #drainingAbortControllers = new Map<AbortController, AbortController>();
 	/** Controllers for in-flight `auto_compaction_end` extension dispatches, aborted on cancel or a newer pass. */
 	readonly #inFlightEndHookControllers = new Set<AbortController>();
 	readonly #guard: AutoCompactionGuard;
@@ -194,9 +194,8 @@ export class CompactionRuntime {
 	}
 
 	#abortEndHooks(): void {
-		for (const controller of this.#inFlightEndHookControllers) {
-			controller.abort();
-		}
+		for (const owner of this.#drainingAbortControllers.values()) owner.abort();
+		for (const controller of this.#inFlightEndHookControllers) controller.abort();
 	}
 
 	/**
@@ -939,7 +938,7 @@ export class CompactionRuntime {
 		const drainController = new AbortController();
 		const waitSignal = controller.signal.aborted ? controller.signal : drainController.signal;
 		this.#inFlightEndHookControllers.add(drainController);
-		this.#drainingAbortControllers.add(drainController);
+		this.#drainingAbortControllers.set(drainController, controller);
 		const hookWait = awaitPostCommitStage(
 			this.#session.sessionId,
 			waitSignal,
