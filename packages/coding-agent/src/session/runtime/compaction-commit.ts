@@ -269,7 +269,11 @@ export async function executeRemoteCompactionPort(
 		signal: controller.signal,
 	};
 	try {
-		await host.emitSessionEvent({ type: "auto_compaction_start", reason: "provider_switch", action });
+		await runCompactionStage(session.sessionId, { ...stageBase, stage: "auto_compaction_start" }, () =>
+			awaitCompactionPreparation(controller, deadline, "auto_compaction_start", () =>
+				host.emitSessionEvent({ type: "auto_compaction_start", reason: "provider_switch", action }),
+			),
+		);
 		const summary = await runCompactionStage(session.sessionId, { ...stageBase, stage: "remote_port" }, () =>
 			awaitCompactionPreparation(controller, deadline, "remote compaction port", () =>
 				summarizeRemoteCompactionWindow(

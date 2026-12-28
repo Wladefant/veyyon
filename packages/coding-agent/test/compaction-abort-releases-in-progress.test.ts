@@ -3,7 +3,11 @@ import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@veyyon/agent-core";
 import * as compactionModule from "@veyyon/agent-core/compaction";
-import { CompactionCancelledError } from "@veyyon/agent-core/compaction";
+import {
+	CompactionCancelledError,
+	REMOTE_COMPACTION_PRESERVE_KEY,
+	type RemoteCompactionPreserveData,
+} from "@veyyon/agent-core/compaction";
 import { AuthStorage } from "@veyyon/ai/auth-storage";
 import { emptyUsage } from "@veyyon/catalog/models";
 import { ModelRegistry } from "@veyyon/coding-agent/config/model-registry";
@@ -95,7 +99,7 @@ describe("manual compact cancellation releases in-progress state", () => {
 			extensionRunner,
 		});
 		activeSessions.push(session);
-		return { session, sessionManager };
+		return { session, sessionManager, modelRegistry };
 	}
 
 	it("rejects promptly, clears isCompacting, ignores late completion, and allows retry when provider compact ignores AbortSignal", async () => {
@@ -541,4 +545,343 @@ describe("manual compact cancellation releases in-progress state", () => {
 			hookRelease.resolve();
 		}
 	});
+
+	it.each(["abort", "timeout"] as const)(
+		"exits promptly and clears isCompacting when manual compact abort_drain stalls on %s",
+		async trigger => {
+			const { session, sessionManager } = await createCompactionFixture();
+			const stageLogs: Array<{ message: string; context: Record<string, unknown> }> = [];
+			vi.spyOn(logger, "info").mockImplementation((message, context) => {
+				if (message === "Compaction stage started" || message === "Compaction stage finished") {
+					stageLogs.push({ message, context: context ? { ...context } : {} });
+				}
+			});
+			const enteredAbort = Promise.withResolvers<void>();
+			const releaseAbort = Promise.withResolvers<void>();
+			pendingReleases.push(releaseAbort);
+			vi.spyOn(session, "abort").mockImplementationOnce(async () => {
+				enteredAbort.resolve();
+				await releaseAbort.promise;
+				throw new Error("late abort_drain rejection after wait released");
+			});
+
+			const unhandledRejections: unknown[] = [];
+			const onUnhandledRejection = (reason: unknown): void => {
+				unhandledRejections.push(reason);
+			};
+			process.on("unhandledRejection", onUnhandledRejection);
+			if (trigger === "timeout") vi.useFakeTimers();
+			try {
+				const compactPromise = session.compact();
+				await enteredAbort.promise;
+				expect(session.isCompacting).toBe(true);
+
+				if (trigger === "abort") {
+					session.abortCompaction();
+				} else {
+					vi.advanceTimersByTime(8 * 60_000);
+				}
+
+				const rejection = await compactPromise.then(
+					() => undefined,
+					error => error,
+				);
+				if (trigger === "abort") {
+					expect(rejection).toBeInstanceOf(CompactionCancelledError);
+				} else {
+					expect(rejection).toMatchObject({
+						name: "TimeoutError",
+						message: "Compaction timed out during abort drain",
+					});
+				}
+				expect(session.isCompacting).toBe(false);
+				expect(stageLogs.some(entry => entry.context.stage === "prepare")).toBe(false);
+				expect(
+					stageLogs.find(
+						entry => entry.message === "Compaction stage finished" && entry.context.stage === "abort_drain",
+					)?.context.outcome,
+				).toBe(trigger === "abort" ? "cancelled" : "timeout");
+				expect(sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
+
+				releaseAbort.resolve();
+				const flushed = Promise.withResolvers<void>();
+				queueMicrotask(() => flushed.resolve());
+				await flushed.promise;
+				expect(unhandledRejections).toEqual([]);
+			} finally {
+				if (trigger === "timeout") vi.useRealTimers();
+				process.off("unhandledRejection", onUnhandledRejection);
+				releaseAbort.resolve();
+			}
+		},
+	);
+
+	it.each(["abort", "timeout"] as const)(
+		"forwards AbortSignal into Tier-0 dedupeRedundantToolResults and releases isCompacting and .jsonl.lock on %s",
+		async trigger => {
+			const storage = new FileSessionStorage();
+			const { session, sessionManager } = await createCompactionFixture(undefined, storage);
+			const duplicateBody = "DEDUP_REDUNDANT_LINE\n".repeat(400);
+			for (let i = 0; i < 2; i++) {
+				sessionManager.appendMessage({ role: "user", content: `run ${i}`, timestamp: Date.now() });
+				sessionManager.appendMessage({
+					role: "assistant",
+					content: [
+						{ type: "toolCall", id: `call-dup-${i}`, name: "bash", arguments: { command: "cat dup.log" } },
+					],
+					api: "anthropic-messages",
+					provider: "anthropic",
+					model: "claude-sonnet-4-5",
+					stopReason: "toolUse",
+					usage: USAGE,
+					timestamp: Date.now(),
+				});
+				sessionManager.appendMessage({
+					role: "toolResult",
+					toolCallId: `call-dup-${i}`,
+					toolName: "bash",
+					content: [{ type: "text", text: duplicateBody }],
+					isError: false,
+					timestamp: Date.now(),
+				});
+			}
+			sessionManager.appendMessage({ role: "user", content: "follow up", timestamp: Date.now() });
+			await sessionManager.flush();
+			const journal = sessionManager.getSessionFile()!;
+			const before = await fsp.readFile(journal, "utf8");
+
+			const stageLogs: Array<{ message: string; context: Record<string, unknown> }> = [];
+			vi.spyOn(logger, "info").mockImplementation((message, context) => {
+				if (message === "Compaction stage started" || message === "Compaction stage finished") {
+					stageLogs.push({ message, context: context ? { ...context } : {} });
+				}
+			});
+
+			let receivedSignal: AbortSignal | undefined;
+			const realDedupe = session.dedupeRedundantToolResults.bind(session);
+			vi.spyOn(session, "dedupeRedundantToolResults").mockImplementationOnce(signal => {
+				receivedSignal = signal;
+				return realDedupe(signal);
+			});
+
+			const enteredRewrite = Promise.withResolvers<void>();
+			const releaseRewrite = Promise.withResolvers<void>();
+			pendingReleases.push(releaseRewrite);
+			const realRewrite = storage.rewriteTailAtomic.bind(storage);
+			vi.spyOn(storage, "rewriteTailAtomic").mockImplementationOnce(async (...args) => {
+				enteredRewrite.resolve();
+				await releaseRewrite.promise;
+				await realRewrite(...args);
+			});
+
+			const autoEnded = Promise.withResolvers<{ aborted: boolean; errorMessage?: string }>();
+			let startCount = 0;
+			session.subscribe(event => {
+				if (event.type === "auto_compaction_start") startCount += 1;
+				if (event.type === "auto_compaction_end") autoEnded.resolve(event);
+			});
+
+			if (trigger === "timeout") vi.useFakeTimers();
+			try {
+				const highUsageAssistant = {
+					role: "assistant" as const,
+					content: [{ type: "text" as const, text: "high usage reply" }],
+					api: "anthropic-messages" as const,
+					provider: "anthropic" as const,
+					model: "claude-sonnet-4-5",
+					stopReason: "stop" as const,
+					usage: { ...emptyUsage(), input: 190_000, output: 1_000, totalTokens: 191_000 },
+					timestamp: Date.now(),
+				};
+				session.agent.emitExternalEvent({ type: "message_end", message: highUsageAssistant });
+				session.agent.emitExternalEvent({ type: "agent_end", messages: [highUsageAssistant] });
+
+				await enteredRewrite.promise;
+				expect(receivedSignal).toBeInstanceOf(AbortSignal);
+				expect(receivedSignal?.aborted).toBe(false);
+				expect(session.isCompacting).toBe(true);
+				expect((await fsp.stat(`${journal}.lock`)).isDirectory()).toBe(true);
+
+				if (trigger === "abort") {
+					session.abortCompaction();
+				} else {
+					vi.advanceTimersByTime(8 * 60_000);
+				}
+				expect(receivedSignal?.aborted).toBe(true);
+				releaseRewrite.resolve();
+
+				const endEvent = await autoEnded.promise;
+				await session.waitForIdle();
+				expect(session.isCompacting).toBe(false);
+				expect(startCount).toBe(0);
+				if (trigger === "abort") {
+					expect(endEvent).toMatchObject({ aborted: true });
+				} else {
+					expect(endEvent).toMatchObject({
+						aborted: false,
+						errorMessage: expect.stringContaining("Compaction timed out during dedupe"),
+					});
+				}
+				expect(
+					stageLogs.find(
+						entry => entry.message === "Compaction stage finished" && entry.context.stage === "dedupe",
+					)?.context.outcome,
+				).toBe(trigger === "abort" ? "cancelled" : "timeout");
+				expect(await fsp.stat(`${journal}.lock`).catch((error: NodeJS.ErrnoException) => error.code)).toBe(
+					"ENOENT",
+				);
+				const after = await fsp.readFile(journal, "utf8");
+				expect(after.startsWith(before)).toBe(true);
+				expect(after).not.toContain("[shaken ");
+				const liveDupes = sessionManager
+					.getBranch()
+					.filter(
+						entry =>
+							entry.type === "message" &&
+							entry.message.role === "toolResult" &&
+							entry.message.content.some(block => block.type === "text" && block.text === duplicateBody),
+					);
+				expect(liveDupes).toHaveLength(2);
+			} finally {
+				if (trigger === "timeout") vi.useRealTimers();
+				releaseRewrite.resolve();
+			}
+		},
+	);
+
+	it.each(["abort", "timeout"] as const)(
+		"exits promptly and clears isCompacting when remote-port getApiKey stalls on %s",
+		async trigger => {
+			const { session, sessionManager, modelRegistry } = await createCompactionFixture();
+			const minting = requireBundledModel("openai", "gpt-5.1");
+			const keptId = sessionManager.appendMessage({ role: "user", content: "kept turn", timestamp: Date.now() });
+			const remoteWindow: RemoteCompactionPreserveData = {
+				version: 1,
+				provider: minting.provider,
+				api: minting.api,
+				model: minting.id,
+				window: [{ id: "cmp_001", type: "compaction", encrypted_content: "gAAAAABp-stalled-key-fixture" }],
+				compactedAt: "2025-01-01T00:02:00Z",
+			};
+			sessionManager.appendCompaction("", undefined, keptId, 100_000, undefined, false, {
+				[REMOTE_COMPACTION_PRESERVE_KEY]: remoteWindow,
+			});
+
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<string | undefined>();
+			pendingReleases.push({
+				promise: release.promise.then(() => undefined),
+				resolve: () => release.resolve(undefined),
+				reject: release.reject,
+			});
+			vi.spyOn(modelRegistry, "getApiKey").mockImplementationOnce(async () => {
+				entered.resolve();
+				return await release.promise;
+			});
+
+			let startCount = 0;
+			session.subscribe(event => {
+				if (event.type === "auto_compaction_start") startCount += 1;
+			});
+
+			if (trigger === "timeout") vi.useFakeTimers();
+			try {
+				const running = session.runIdleCompaction();
+				await entered.promise;
+				expect(session.isCompacting).toBe(true);
+
+				if (trigger === "abort") {
+					session.abortCompaction();
+				} else {
+					vi.advanceTimersByTime(8 * 60_000);
+				}
+
+				await running;
+				expect(session.isCompacting).toBe(false);
+				expect(startCount).toBe(0);
+				expect(sessionManager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(1);
+
+				release.resolve("late-api-key");
+				const flushed = Promise.withResolvers<void>();
+				queueMicrotask(() => flushed.resolve());
+				await flushed.promise;
+				expect(sessionManager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(1);
+			} finally {
+				if (trigger === "timeout") vi.useRealTimers();
+				release.resolve(undefined);
+			}
+		},
+	);
+
+	it.each(["abort", "timeout"] as const)(
+		"exits promptly and clears isCompacting when an auto_compaction_start listener stalls on %s",
+		async trigger => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			pendingReleases.push(release);
+			const extensionRunner = {
+				hasHandlers: (eventType: string) => eventType === "auto_compaction_start",
+				emit: async (event: { type: string }) => {
+					if (event.type !== "auto_compaction_start") return undefined;
+					entered.resolve();
+					await release.promise;
+					throw new Error("late auto_compaction_start rejection after wait released");
+				},
+			} as unknown as ExtensionRunner;
+
+			const { session, sessionManager } = await createCompactionFixture(extensionRunner);
+			const stageLogs: Array<{ message: string; context: Record<string, unknown> }> = [];
+			vi.spyOn(logger, "info").mockImplementation((message, context) => {
+				if (message === "Compaction stage started" || message === "Compaction stage finished") {
+					stageLogs.push({ message, context: context ? { ...context } : {} });
+				}
+			});
+			const autoEnded = Promise.withResolvers<{ aborted: boolean; errorMessage?: string }>();
+			session.subscribe(event => {
+				if (event.type === "auto_compaction_end") autoEnded.resolve(event);
+			});
+
+			const unhandledRejections: unknown[] = [];
+			const onUnhandledRejection = (reason: unknown): void => {
+				unhandledRejections.push(reason);
+			};
+			process.on("unhandledRejection", onUnhandledRejection);
+			if (trigger === "timeout") vi.useFakeTimers();
+			try {
+				const running = session.runIdleCompaction();
+				await entered.promise;
+				expect(session.isCompacting).toBe(true);
+
+				if (trigger === "abort") {
+					session.abortCompaction();
+				} else {
+					vi.advanceTimersByTime(8 * 60_000);
+				}
+
+				await running;
+				expect(session.isCompacting).toBe(false);
+				const endEvent = await autoEnded.promise;
+				if (trigger === "abort") {
+					expect(endEvent).toMatchObject({ aborted: true });
+				} else {
+					expect(endEvent).toMatchObject({
+						aborted: false,
+						errorMessage: "Auto-compaction failed: Compaction timed out during auto_compaction_start",
+					});
+				}
+				expect(stageLogs.some(entry => entry.context.stage === "prepare")).toBe(false);
+				expect(sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
+
+				release.resolve();
+				const flushed = Promise.withResolvers<void>();
+				queueMicrotask(() => flushed.resolve());
+				await flushed.promise;
+				expect(unhandledRejections).toEqual([]);
+			} finally {
+				if (trigger === "timeout") vi.useRealTimers();
+				process.off("unhandledRejection", onUnhandledRejection);
+				release.resolve();
+			}
+		},
+	);
 });

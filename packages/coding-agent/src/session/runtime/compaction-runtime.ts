@@ -68,6 +68,7 @@ import {
 	createPostCommitDeadline,
 	DEAD_END_WARNING_REWRITE_TIMEOUT_MS,
 	runCompactionStage,
+	withCompactionDeadlineAbort,
 } from "./compaction-stages";
 import {
 	CompactionSummarizer,
@@ -91,7 +92,9 @@ const RESTATED_BLOCK_TYPES: ReadonlySet<string> = new Set([
 
 /** What {@link CompactionRuntime} reads from the session's public surface. */
 export interface CompactionSession extends CompactionSummarizerSession, CompactionRecoverySession {
-	dedupeRedundantToolResults(): Promise<{ toolResultsDropped: number; tokensFreed: number; artifactId?: string }>;
+	dedupeRedundantToolResults(
+		signal?: AbortSignal,
+	): Promise<{ toolResultsDropped: number; tokensFreed: number; artifactId?: string }>;
 	buildDisplaySessionContext(): SessionContext;
 	abort(options?: { goalReason?: GoalAbortReason; reason?: string; preserveCompaction?: boolean }): Promise<void>;
 	/** Prune search-activated tools after history compaction that were not called in `messages`. */
@@ -213,9 +216,17 @@ export class CompactionRuntime {
 				{
 					...stageBase,
 					stage: "abort_drain",
-					classifyOutcome: () => (compactionAbortController.signal.aborted ? "cancelled" : "ok"),
+					classifyOutcome: () =>
+						compactionAbortController.signal.aborted
+							? isTimeoutError(compactionAbortController.signal.reason)
+								? "timeout"
+								: "cancelled"
+							: "ok",
 				},
-				() => this.#session.abort({ goalReason: "internal", preserveCompaction: true }),
+				() =>
+					awaitCompactionPreparation(compactionAbortController, deadline, "abort drain", () =>
+						this.#session.abort({ goalReason: "internal", preserveCompaction: true }),
+					),
 			);
 			if (compactionAbortController.signal.aborted) {
 				throw new CompactionCancelledError();
@@ -374,8 +385,7 @@ export class CompactionRuntime {
 		const remote = entry ? getRemoteCompactionPreserveData(entry.preserveData) : undefined;
 		if (!entry || !remote || remoteCompactionReplayableBy(entry.preserveData, model.provider)) return "skipped";
 		const source = this.#session.modelRegistry.find(remote.provider, remote.model);
-		const apiKey = source ? await this.#session.modelRegistry.getApiKey(source, this.#session.sessionId) : undefined;
-		if (!source || !apiKey) {
+		if (!source) {
 			logger.warn("Server-side compaction cannot be ported: the model that minted it is unavailable", {
 				compactionId: entry.id,
 				mintedBy: `${remote.provider}/${remote.model}`,
@@ -391,6 +401,28 @@ export class CompactionRuntime {
 		this.#autoCompactionAbortController = controller;
 		this.#host.phaseChanged();
 		try {
+			const apiKey = await runCompactionStage(
+				this.#session.sessionId,
+				{
+					mode: "remote_port",
+					reason: "provider_switch",
+					stage: "credential_lookup",
+					signal: controller.signal,
+					classifyOutcome: value => (value ? "ok" : "skipped"),
+				},
+				() =>
+					awaitCompactionPreparation(controller, deadline, "remote compaction credential lookup", () =>
+						this.#session.modelRegistry.getApiKey(source, this.#session.sessionId),
+					),
+			);
+			if (!apiKey) {
+				logger.warn("Server-side compaction cannot be ported: the model that minted it is unavailable", {
+					compactionId: entry.id,
+					mintedBy: `${remote.provider}/${remote.model}`,
+					activeProvider: model.provider,
+				});
+				return "skipped";
+			}
 			return await executeRemoteCompactionPort(this.#session, this.#host, {
 				entry,
 				source,
@@ -402,6 +434,23 @@ export class CompactionRuntime {
 				controller,
 				deadline,
 			});
+		} catch (error) {
+			const timedOut =
+				isTimeoutError(error) || (controller.signal.aborted && isTimeoutError(controller.signal.reason));
+			const aborted = !timedOut && (controller.signal.aborted || error instanceof CompactionCancelledError);
+			if (aborted || timedOut) {
+				logger.warn("Server-side compaction credential lookup did not finish", {
+					sessionId: this.#session.sessionId,
+					compactionId: entry.id,
+					mintedBy: `${remote.provider}/${remote.model}`,
+					activeProvider: model.provider,
+					aborted,
+					timedOut,
+					error: errorMessage(error),
+				});
+				return aborted ? "aborted" : "timeout";
+			}
+			throw error;
 		} finally {
 			if (this.#autoCompactionAbortController === controller) {
 				this.#autoCompactionAbortController = undefined;
@@ -451,27 +500,6 @@ export class CompactionRuntime {
 		const suppressContinuation = options.suppressContinuation === true;
 		const shouldAutoContinue =
 			!suppressContinuation && options.autoContinue !== false && compactionSettings.autoContinue !== false;
-		// Tier-0 lossless pass, ahead of every strategy. Before an LLM compaction
-		// ever touches history under pressure, drop
-		// tool-results that are byte-identical to a newer copy (a re-read of an
-		// unchanged file, a re-run of the same command). This is recall-preserving
-		// (the newest copy stays live; elided copies recover via the offload
-		// artifact) and LLM-free, so it costs nothing to run first and shrinks
-		// whatever the strategy dispatch below has to process. Skipped for `idle`,
-		// which runs its own scheduling and is not a pressure trigger. When the
-		// dedup alone brings a `threshold` trigger back under the bar, the whole
-		// compaction is unnecessary — return early and keep the un-compacted
-		// (merely deduped) history. `overflow`/`incomplete` are recovery paths the
-		// caller needs fully resolved, so they always fall through to the body.
-		if (reason !== "idle") {
-			const deduped = await this.#session.dedupeRedundantToolResults();
-			if (deduped.toolResultsDropped > 0) {
-				if (this.#host.promptGeneration() !== generation) return COMPACTION_CHECK_NONE;
-				if (reason === "threshold" && !this.#recovery.thresholdStillTrips(compactionSettings)) {
-					return COMPACTION_CHECK_NONE;
-				}
-			}
-		}
 		const action = resolveCompactionEngineAction(compactionSettings.strategy);
 		// Abort any older auto-compaction before installing this run's controller.
 		this.#autoCompactionAbortController?.abort();
@@ -488,11 +516,56 @@ export class CompactionRuntime {
 		let preparation: CompactionPreparation | undefined;
 
 		try {
+			// Tier-0 lossless pass, ahead of every strategy. Before an LLM compaction
+			// ever touches history under pressure, drop
+			// tool-results that are byte-identical to a newer copy (a re-read of an
+			// unchanged file, a re-run of the same command). This is recall-preserving
+			// (the newest copy stays live; elided copies recover via the offload
+			// artifact) and LLM-free, so it costs nothing to run first and shrinks
+			// whatever the strategy dispatch below has to process. Skipped for `idle`,
+			// which runs its own scheduling and is not a pressure trigger. When the
+			// dedup alone brings a `threshold` trigger back under the bar, the whole
+			// compaction is unnecessary — return early and keep the un-compacted
+			// (merely deduped) history. `overflow`/`incomplete` are recovery paths the
+			// caller needs fully resolved, so they always fall through to the body.
+			if (reason !== "idle") {
+				const deduped = await runCompactionStage(
+					this.#session.sessionId,
+					{
+						...stageBase,
+						stage: "dedupe",
+						classifyOutcome: value =>
+							autoCompactionSignal.aborted
+								? isTimeoutError(autoCompactionSignal.reason)
+									? "timeout"
+									: "cancelled"
+								: value.toolResultsDropped > 0
+									? "ok"
+									: "skipped",
+					},
+					() =>
+						withCompactionDeadlineAbort(autoCompactionAbortController, deadline, "dedupe", () =>
+							this.#session.dedupeRedundantToolResults(autoCompactionSignal),
+						),
+				);
+				autoCompactionSignal.throwIfAborted();
+				if (deduped.toolResultsDropped > 0) {
+					if (this.#host.promptGeneration() !== generation) return COMPACTION_CHECK_NONE;
+					if (reason === "threshold" && !this.#recovery.thresholdStillTrips(compactionSettings)) {
+						return COMPACTION_CHECK_NONE;
+					}
+				}
+			}
+
 			// Emit start after the controller is installed so isCompacting is already true
 			// for any listener and for input routed during this emit's event-loop yield.
 			// A message typed as the compaction loader appears must land in the compaction
 			// queue, not the core steering queue.
-			await this.#host.emitSessionEvent({ type: "auto_compaction_start", reason, action });
+			await runCompactionStage(this.#session.sessionId, { ...stageBase, stage: "auto_compaction_start" }, () =>
+				awaitCompactionPreparation(autoCompactionAbortController, deadline, "auto_compaction_start", () =>
+					this.#host.emitSessionEvent({ type: "auto_compaction_start", reason, action }),
+				),
+			);
 
 			const availableModels = this.#session.model ? this.#session.modelRegistry.getAvailable() : [];
 			if (!this.#session.model || availableModels.length === 0) {

@@ -5201,14 +5201,16 @@ export class AgentSession {
 	 * Elide earlier tool results byte-identical to a newer one. Lossless and model-free, so any
 	 * compaction strategy may run it. Zero counts when nothing is redundant.
 	 */
-	async dedupeRedundantToolResults(): Promise<{
+	async dedupeRedundantToolResults(signal?: AbortSignal): Promise<{
 		toolResultsDropped: number;
 		tokensFreed: number;
 		artifactId?: string;
 	}> {
+		signal?.throwIfAborted();
 		// A following tool can start before the previous tool result reaches the branch.
-		await this.#persistence.drain();
-		return this.#rewrites.dedupeRedundantToolResults();
+		await untilAborted(signal, () => this.#persistence.drain());
+		signal?.throwIfAborted();
+		return this.#rewrites.dedupeRedundantToolResults(signal);
 	}
 
 	/**
