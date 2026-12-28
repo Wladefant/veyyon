@@ -2283,7 +2283,7 @@ function isValidProtobufValueTag(value: Uint8Array): boolean {
 		case 0x32: // field 6: list_value (length-delimited)
 			return value.length >= 2;
 		case 0x20: // field 4: bool_value (varint 0 or 1)
-			return value.length === 2 && (value[1] === 0x00 || value[1] === 0x01);
+			return value.length >= 2 && (value[1] === 0x00 || value[1] === 0x01);
 		default:
 			return false;
 	}
@@ -2389,8 +2389,12 @@ function readProtobufValueFields(bytes: Uint8Array, depth: number, state: Protob
 				if (wireType !== WireType.Varint) {
 					throw new Error(`Invalid wire type ${wireType} for Value.bool_value`);
 				}
+				const rawBool = reader.uint32();
+				if (rawBool !== 0 && rawBool !== 1) {
+					throw new Error(`Invalid Value.bool_value varint ${rawBool}`);
+				}
 				state.kindFieldNo = 4;
-				state.value = reader.bool();
+				state.value = rawBool === 1;
 				break;
 			}
 			case 5: {
@@ -2426,28 +2430,106 @@ function decodeProtobufValue(bytes: Uint8Array, depth = 0): JsonValue | undefine
 	return state.kindFieldNo === 0 ? undefined : state.value;
 }
 
+type NormalizeFrame =
+	| {
+			kind: "array";
+			source: unknown[];
+			target: JsonValue[];
+			index: number;
+	  }
+	| {
+			kind: "object";
+			source: Record<string, unknown>;
+			target: Record<string, JsonValue>;
+			keys: string[];
+			index: number;
+	  };
+
 function normalizeCursorMcpArgument(value: unknown, seen: Set<object>): JsonValue | undefined {
 	if (value === null || typeof value === "string" || typeof value === "boolean") return value;
 	if (typeof value === "number") return Number.isFinite(value) ? value : null;
-	if (typeof value !== "object") return undefined;
-	if (seen.has(value)) return undefined;
+	if (typeof value !== "object" || seen.has(value)) return undefined;
 
-	seen.add(value);
-	try {
-		if (Array.isArray(value)) {
-			return value.map(item => normalizeCursorMcpArgument(item, seen) ?? null);
-		}
-		if (!isRecord(value)) return undefined;
-		const normalized: Record<string, JsonValue> = {};
-		for (const key in value) {
-			if (!Object.hasOwn(value, key)) continue;
-			const normalizedItem = normalizeCursorMcpArgument(value[key], seen);
-			if (normalizedItem !== undefined) setSafeProperty(normalized, key, normalizedItem);
-		}
-		return normalized;
-	} finally {
-		seen.delete(value);
+	let root: JsonValue;
+	const stack: NormalizeFrame[] = [];
+	if (Array.isArray(value)) {
+		const target: JsonValue[] = new Array(value.length);
+		root = target;
+		seen.add(value);
+		stack.push({ kind: "array", source: value, target, index: 0 });
+	} else if (isRecord(value)) {
+		const target: Record<string, JsonValue> = {};
+		root = target;
+		seen.add(value);
+		stack.push({ kind: "object", source: value, target, keys: Object.keys(value), index: 0 });
+	} else {
+		return undefined;
 	}
+
+	try {
+		while (stack.length > 0) {
+			const frame = stack[stack.length - 1]!;
+			if (frame.kind === "array") {
+				if (frame.index >= frame.source.length) {
+					seen.delete(frame.source);
+					stack.pop();
+					continue;
+				}
+				const idx = frame.index++;
+				const item = frame.source[idx];
+				if (item === null || typeof item === "string" || typeof item === "boolean") {
+					frame.target[idx] = item;
+				} else if (typeof item === "number") {
+					frame.target[idx] = Number.isFinite(item) ? item : null;
+				} else if (typeof item !== "object" || seen.has(item)) {
+					frame.target[idx] = null;
+				} else if (Array.isArray(item)) {
+					const child: JsonValue[] = new Array(item.length);
+					frame.target[idx] = child;
+					seen.add(item);
+					stack.push({ kind: "array", source: item, target: child, index: 0 });
+				} else if (isRecord(item)) {
+					const child: Record<string, JsonValue> = {};
+					frame.target[idx] = child;
+					seen.add(item);
+					stack.push({ kind: "object", source: item, target: child, keys: Object.keys(item), index: 0 });
+				} else {
+					frame.target[idx] = null;
+				}
+			} else {
+				if (frame.index >= frame.keys.length) {
+					seen.delete(frame.source);
+					stack.pop();
+					continue;
+				}
+				const key = frame.keys[frame.index++]!;
+				const item = frame.source[key];
+				if (item === null || typeof item === "string" || typeof item === "boolean") {
+					setSafeProperty(frame.target, key, item);
+				} else if (typeof item === "number") {
+					setSafeProperty(frame.target, key, Number.isFinite(item) ? item : null);
+				} else if (typeof item !== "object" || seen.has(item)) {
+					// Omit non-JSON values and circular references.
+				} else if (Array.isArray(item)) {
+					const child: JsonValue[] = new Array(item.length);
+					setSafeProperty(frame.target, key, child);
+					seen.add(item);
+					stack.push({ kind: "array", source: item, target: child, index: 0 });
+				} else if (isRecord(item)) {
+					const child: Record<string, JsonValue> = {};
+					setSafeProperty(frame.target, key, child);
+					seen.add(item);
+					stack.push({ kind: "object", source: item, target: child, keys: Object.keys(item), index: 0 });
+				}
+			}
+		}
+	} finally {
+		for (const frame of stack) {
+			seen.delete(frame.source);
+		}
+	}
+
+	return root;
 }
 
 /**

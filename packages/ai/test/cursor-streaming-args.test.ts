@@ -922,4 +922,36 @@ describe("Cursor MCP argument decoding and replay normalization (Refs #107)", ()
 			protoBrace: "{foo:1}",
 		});
 	});
+
+	it("decodes multi-tag protobuf Value starting with bool_value using last-one-wins semantics", () => {
+		// 20 01 = field 4 (bool_value) = true; 1A 02 6F 6B = field 3 (string_value) = "ok".
+		const multiTagBytes = new Uint8Array([0x20, 0x01, 0x1a, 0x02, 0x6f, 0x6b]);
+		expect(decodeMcpArgValue(multiTagBytes)).toBe("ok");
+		// Valid UTF-8 JSON " 1" (0x20 0x31) still decodes as JSON number 1 first.
+		expect(decodeMcpArgValue(encodeUtf8(" 1"))).toBe(1);
+		// Invalid bool_value varint (2) after a valid bool_value is rejected and falls back to text.
+		const invalidBoolVarint = new Uint8Array([0x20, 0x01, 0x20, 0x02]);
+		expect(decodeMcpArgValue(invalidBoolVarint)).toBe(new TextDecoder().decode(invalidBoolVarint));
+	});
+
+	it("normalizes deeply nested JSON arrays without overflowing the call stack", () => {
+		const depth = 30_000;
+		const deeplyNestedJson = `${"[".repeat(depth)}0${"]".repeat(depth)}`;
+		const decodedCall = decodeMcpCall({
+			name: "mcp__deep_json",
+			toolName: "mcp__deep_json",
+			toolCallId: "call-deep-json",
+			providerIdentifier: "pi-agent",
+			args: {
+				payload: encodeUtf8(deeplyNestedJson),
+			},
+		});
+
+		let cursor: unknown = decodedCall.args.payload;
+		for (let i = 0; i < depth; i++) {
+			expect(Array.isArray(cursor)).toBe(true);
+			cursor = (cursor as unknown[])[0];
+		}
+		expect(cursor).toBe(0);
+	});
 });
