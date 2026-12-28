@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
-import { isProviderRetryableError, ProviderHttpError, retryResponse } from "@veyyon/ai/error";
-import { isUsageLimit } from "@veyyon/ai/error/flags";
+import { type ApiKeyResolveContext, withAuth } from "@veyyon/ai/auth-retry";
+import { isAuthRetryableError, isProviderRetryableError, ProviderHttpError, retryResponse } from "@veyyon/ai/error";
+import { classify, isUsageLimit, recover } from "@veyyon/ai/error/flags";
 import {
 	calculateRateLimitBackoffMs,
 	formatZeroAllowanceNotice,
@@ -9,7 +10,7 @@ import {
 	type RateLimitReason,
 } from "@veyyon/ai/error/rate-limit";
 import type { FetchImpl } from "@veyyon/ai/types";
-import { OpenAIHttpError, postOpenAIStream } from "@veyyon/ai/utils/openai-http";
+import { captureOpenAIHttpError, OpenAIHttpError, postOpenAIStream } from "@veyyon/ai/utils/openai-http";
 import { getZeroRateLimitHeader } from "@veyyon/ai/utils/retry-after";
 
 describe("parseRateLimitReason", () => {
@@ -244,6 +245,77 @@ describe("isUsageLimit", () => {
 		expect(isUsageLimit(new ProviderHttpError("Generic provider failure", 429, { code: "rate_limit_error" }))).toBe(
 			false,
 		);
+		expect(isUsageLimit(new ProviderHttpError("Access terminated", 403, { code: "access_terminated_error" }))).toBe(
+			true,
+		);
+	});
+
+	it("classifies Kimi access_terminated_error as QUOTA_EXHAUSTED and rotates directly on 403", async () => {
+		const fullError =
+			'{"error":{"message":"You\'ve reached your monthly usage limit for this billing cycle. Your quota will be refreshed in the next cycle. To continue now, purchase extra usage or upgrade your plan: https://www.kimi.com/membership/subscription?tab=quota","type":"access_terminated_error"}}';
+		expect(parseRateLimitReason(fullError)).toBe("QUOTA_EXHAUSTED");
+		expect(isUsageLimit({ status: 403, message: fullError })).toBe(true);
+		const fullHttpError = new ProviderHttpError(fullError, 403, { code: "access_terminated_error" });
+		expect(isUsageLimit(fullHttpError)).toBe(true);
+		expect(isAuthRetryableError(fullHttpError)).toBe(true);
+		expect(isProviderRetryableError(fullHttpError)).toBe(false);
+		expect(recover(classify(fullHttpError), "credential")).toEqual({ action: "rotate-credential" });
+
+		const bareError = '{"error":{"type":"access_terminated_error"}}';
+		expect(parseRateLimitReason(bareError)).toBe("QUOTA_EXHAUSTED");
+		expect(isUsageLimit({ status: 403, message: bareError })).toBe(true);
+		const bareHttpError = new ProviderHttpError(bareError, 403);
+		expect(isUsageLimit(bareHttpError)).toBe(true);
+		expect(isAuthRetryableError(bareHttpError)).toBe(true);
+		expect(isProviderRetryableError(bareHttpError)).toBe(false);
+		expect(recover(classify(bareHttpError), "credential")).toEqual({ action: "rotate-credential" });
+
+		// Structured OpenAI-wire 403 where detail omits the error type token but code carries it.
+		const structured403 = await captureOpenAIHttpError(
+			new Response(JSON.stringify({ error: { message: "Access terminated", type: "access_terminated_error" } }), {
+				status: 403,
+				headers: { "content-type": "application/json" },
+			}),
+		);
+		expect(structured403.code).toBe("access_terminated_error");
+		expect(isUsageLimit(structured403)).toBe(true);
+		expect(isAuthRetryableError(structured403)).toBe(true);
+		expect(isProviderRetryableError(structured403)).toBe(false);
+		expect(recover(classify(structured403), "credential")).toEqual({ action: "rotate-credential" });
+
+		// End-to-end withAuth rotation skips refresh-same (lastChance: false) and rotates straight to a sibling.
+		const seenContexts: ApiKeyResolveContext[] = [];
+		const attemptedKeys: string[] = [];
+		const result = await withAuth(
+			ctx => {
+				seenContexts.push(ctx);
+				if (ctx.error === undefined) return "kimi-account-1";
+				return ctx.lastChance ? "kimi-account-2" : "kimi-account-1-refreshed";
+			},
+			async key => {
+				attemptedKeys.push(key);
+				if (key === "kimi-account-1") throw structured403;
+				return "ok";
+			},
+		);
+		expect(result).toBe("ok");
+		expect(attemptedKeys).toEqual(["kimi-account-1", "kimi-account-2"]);
+		expect(seenContexts.map(ctx => ctx.lastChance)).toEqual([false, true]);
+
+		// Negative controls: unrelated 403s and partial token substrings must not rotate as usage limits.
+		const forbidden403 = new ProviderHttpError("403 Forbidden", 403);
+		expect(isUsageLimit(forbidden403)).toBe(false);
+		expect(isAuthRetryableError(forbidden403)).toBe(false);
+		expect(parseRateLimitReason(forbidden403.message)).toBe("UNKNOWN");
+
+		const permission403 = new ProviderHttpError("Access denied", 403, { code: "permission_error" });
+		expect(isUsageLimit(permission403)).toBe(false);
+		expect(isAuthRetryableError(permission403)).toBe(false);
+
+		expect(isUsageLimit("access_terminated")).toBe(false);
+		expect(parseRateLimitReason("access_terminated")).toBe("UNKNOWN");
+		expect(isUsageLimit("my_access_terminated_error_handler")).toBe(false);
+		expect(parseRateLimitReason("my_access_terminated_error_handler")).toBe("UNKNOWN");
 	});
 });
 

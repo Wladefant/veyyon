@@ -45,6 +45,10 @@ const CN_QUOTA_EXHAUSTED_PATTERN =
 
 const INSUFFICIENT_BALANCE_PATTERN = /insufficient.?balance/i;
 const SPEND_LIMIT_PATTERN = /spend(?:ing)?[\s_-]?(?:limit|cap(?![a-z]))/i;
+// Kimi Code returns HTTP 403 with `type: "access_terminated_error"` when a
+// subscription's monthly usage pool is exhausted. Word boundaries keep the
+// match restricted to the machine error code rather than unrelated prose.
+const ACCESS_TERMINATED_ERROR_PATTERN = /\baccess_terminated_error\b/i;
 // A 429 whose `x-ratelimit-limit` or `x-ratelimit-limit-*` header reports 0
 // (e.g. Mistral `x-ratelimit-limit-req-minute: 0` for a model the plan does not
 // cover) is an entitlement wall, not a window: no wait or replay can succeed.
@@ -115,7 +119,8 @@ export function parseRateLimitReason(errorMessage: string): RateLimitReason {
 		lower.includes("quota will reset") ||
 		lower.includes("exhausted your capacity") ||
 		ZERO_ALLOWANCE_PATTERN.test(errorMessage) ||
-		SPEND_LIMIT_PATTERN.test(errorMessage)
+		SPEND_LIMIT_PATTERN.test(errorMessage) ||
+		ACCESS_TERMINATED_ERROR_PATTERN.test(errorMessage)
 	) {
 		return "QUOTA_EXHAUSTED";
 	}
@@ -230,6 +235,7 @@ export function matchesUsageLimitText(errorMessage: string): boolean {
 		USAGE_LIMIT_PATTERN.test(errorMessage) ||
 		SPEND_LIMIT_PATTERN.test(errorMessage) ||
 		ACCOUNT_RATE_LIMIT_PATTERN.test(errorMessage) ||
-		ZERO_ALLOWANCE_PATTERN.test(errorMessage)
+		ZERO_ALLOWANCE_PATTERN.test(errorMessage) ||
+		ACCESS_TERMINATED_ERROR_PATTERN.test(errorMessage)
 	);
 }

@@ -236,7 +236,9 @@ export const toolChoiceDomain: ErrorDomain = {
 function providerHttpFlags(link: ProviderHttpError): number {
 	let flags = 0;
 	const { status, code } = link;
-	if (code === "usage_limit_reached" || code === "insufficient_quota") flags |= Flag.UsageLimit;
+	if (code === "usage_limit_reached" || code === "insufficient_quota" || code === "access_terminated_error") {
+		flags |= Flag.UsageLimit;
+	}
 	if (code === "overloaded_error" || code === "rate_limit_error") flags |= Flag.Transient;
 	if (status === 401 || status === 403) {
 		flags |= Flag.AuthFailed;

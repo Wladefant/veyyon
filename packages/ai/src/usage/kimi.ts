@@ -28,6 +28,7 @@ const USAGE_PATH = "usages";
 interface KimiUsagePayload {
 	usage?: unknown;
 	limits?: unknown;
+	totalQuota?: unknown;
 }
 
 type KimiUsageRow = {
@@ -207,8 +208,13 @@ function parseUsagePayload(payload: unknown, nowMs: number): { rows: KimiUsageRo
 	const rows: KimiUsageRow[] = [];
 
 	if (isRecord(data.usage)) {
-		const summary = buildUsageRow(data.usage, "Total quota", nowMs);
+		const summary = buildUsageRow(data.usage, "Weekly limit", nowMs);
 		if (summary) rows.push(summary);
+	}
+
+	if (isRecord(data.totalQuota)) {
+		const total = buildUsageRow(data.totalQuota, "Total quota", nowMs);
+		if (total) rows.push(total);
 	}
 
 	if (Array.isArray(data.limits)) {
