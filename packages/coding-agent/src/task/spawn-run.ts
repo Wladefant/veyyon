@@ -12,7 +12,11 @@ import { directoryExists, errorMessage, getSessionsDir, isRecord, logger, prompt
 import { formatBytes, formatDuration } from "@veyyon/utils/format";
 import { ORPHAN_AGENT_TRANSCRIPT_PREFIX, sessionFileName } from "@veyyon/utils/session-file";
 import type { ToolSession } from "..";
-import { type AntigravityProfile, isAntigravityExecutablePath } from "../cli/antigravity-cli";
+import {
+	type AntigravityProfile,
+	isAntigravityExecutablePath,
+	resolveAntigravityProfile,
+} from "../cli/antigravity-cli";
 import type { LocalProtocolOptions } from "../internal-urls";
 import { mcpManagerInstance } from "../mcp/manager-instance";
 import { DEFAULT_PLAN_FILE_URL } from "../plan-mode/plan-file-url";
@@ -384,25 +388,22 @@ async function prepareSpawn(
 		}
 		// Only a user role can use a profile binding. Project agents can shadow user
 		// names, so checking the name alone would let a project choose an account.
-		const profile = session.settings.layerValue("profile", ["agent", "antigravityProfiles", agent.name]);
-		if (
-			agent.source !== "user" ||
-			!isRecord(profile) ||
-			typeof profile.directory !== "string" ||
-			!path.isAbsolute(profile.directory) ||
-			typeof profile.accountSha256 !== "string" ||
-			!/^[a-f0-9]{64}$/.test(profile.accountSha256)
-		) {
+		const profiles = session.settings.layerValue("profile", ["agent", "antigravityProfiles"]);
+		if (agent.source !== "user") {
 			return spawnRefusal(
 				"Antigravity tasks require a user role with an explicit directory and accountSha256 in the profile's agent.antigravityProfiles.",
 				projectAgentsDir,
 				0,
 			);
 		}
+		const resolvedProfile = await resolveAntigravityProfile(profiles, agent.name, session.cwd);
+		if (!resolvedProfile.ok) {
+			return spawnRefusal(resolvedProfile.error, projectAgentsDir, 0);
+		}
 		antigravity = {
 			binary: configured,
 			model: agent.antigravityModel,
-			profile: { directory: profile.directory, accountSha256: profile.accountSha256 },
+			profile: resolvedProfile.profile,
 		};
 		model = { modelOverride: agent.antigravityModel };
 	} else {
