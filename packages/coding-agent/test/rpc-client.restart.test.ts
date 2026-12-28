@@ -430,4 +430,61 @@ describe("RpcClient worker reaping on restart", () => {
 			process.off("unhandledRejection", onUnhandled);
 		}
 	});
+
+	for (const [label, invalidTimeoutMs] of [
+		["NaN", Number.NaN],
+		["-1", -1],
+		["0", 0],
+		["Infinity", Number.POSITIVE_INFINITY],
+		["2_147_483_648", 2_147_483_648],
+	] as const) {
+		test(`invalid reapTimeoutMs (${label}) falls back to default and waits for worker exit without early escalation`, async () => {
+			const children: ControlledChild[] = [];
+			const timeline: string[] = [];
+			const firstChildKillGracefulMs: Array<number | undefined> = [];
+			vi.spyOn(ptree, "spawn").mockImplementation(<In extends TestStdin>() => {
+				const index = children.length;
+				timeline.push(`spawn ${index}`);
+				const controlled = createControlledRpcChild(
+					index === 0
+						? {
+								onKill: (_reason, gracefulMs) => {
+									firstChildKillGracefulMs.push(gracefulMs);
+									timeline.push(gracefulMs === -1 ? `escalate ${index}` : `kill ${index}`);
+								},
+							}
+						: undefined,
+				);
+				children.push(controlled);
+				return controlled.child as unknown as ChildProcess<In>;
+			});
+
+			using client = new RpcClient({ cliPath: MOCK_AGENT, reapTimeoutMs: invalidTimeoutMs });
+			await client.start();
+			expect(children.length).toBe(1);
+
+			client.stop();
+			expect(firstChildKillGracefulMs).toEqual([undefined]);
+
+			const restart = client.start();
+
+			// Wait ~75ms before resolving exit: an unvalidated timeout would fire
+			// immediately (~1ms) and escalate or respawn before the child exits.
+			await delay(75);
+			expect(children.length).toBe(1);
+			expect(firstChildKillGracefulMs).toEqual([undefined]);
+			expect(timeline).toEqual(["spawn 0", "kill 0"]);
+
+			timeline.push("exit 0");
+			children[0].exited.resolve(0);
+			await restart;
+
+			expect(children.length).toBe(2);
+			expect(firstChildKillGracefulMs).toEqual([undefined]);
+			expect(timeline).toEqual(["spawn 0", "kill 0", "exit 0", "spawn 1"]);
+
+			client.stop();
+			children[1].exited.resolve(0);
+		});
+	}
 });

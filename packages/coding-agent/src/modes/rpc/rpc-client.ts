@@ -63,7 +63,8 @@ export interface RpcClientOptions {
 	customTools?: RpcClientCustomTool[];
 	/**
 	 * Maximum milliseconds to wait for a stopped worker process to exit before
-	 * escalating termination and releasing subsequent restarts. Defaults to 5000 ms.
+	 * escalating termination and releasing subsequent restarts. Defaults to 5000 ms;
+	 * non-finite, non-positive, or values exceeding 2_147_483_647 ms fall back to the default.
 	 */
 	reapTimeoutMs?: number;
 }
@@ -206,6 +207,19 @@ function normalizeToolResult<TDetails>(result: RpcClientToolResult<TDetails>): A
  * worker process to exit before escalating termination and releasing restart.
  */
 const REAP_TIMEOUT_MS = 5_000;
+
+/**
+ * Maximum safe 32-bit signed delay (in ms) accepted by `setTimeout` without
+ * overflowing to an immediate tick.
+ */
+const MAX_REAP_TIMEOUT_MS = 2_147_483_647;
+
+function resolveReapTimeoutMs(raw: number | undefined): number {
+	if (typeof raw === "number" && Number.isFinite(raw) && raw > 0 && raw <= MAX_REAP_TIMEOUT_MS) {
+		return Math.ceil(raw);
+	}
+	return REAP_TIMEOUT_MS;
+}
 
 export class RpcClient {
 	#process: ptree.ChildProcess | null = null;
@@ -418,14 +432,15 @@ export class RpcClient {
 	/**
 	 * Track a stopping worker's exit so subsequent restarts wait for reaping.
 	 *
-	 * Reaping wait is bounded by `reapTimeoutMs` (default {@link REAP_TIMEOUT_MS}):
+	 * Reaping wait is bounded by `reapTimeoutMs` (default {@link REAP_TIMEOUT_MS};
+	 * non-finite, non-positive, or out-of-range values fall back to {@link REAP_TIMEOUT_MS}):
 	 * if `child.exited` does not settle within the bound, we attempt best-effort
 	 * immediate escalation (`child.kill(undefined, -1)`) and release restart even
 	 * if escalation throws or the worker still fails to settle.
 	 */
 	#trackReaping(child: ptree.ChildProcess): void {
 		const previous = this.#reaping;
-		const reapTimeoutMs = this.options.reapTimeoutMs ?? REAP_TIMEOUT_MS;
+		const reapTimeoutMs = resolveReapTimeoutMs(this.options.reapTimeoutMs);
 		const childExited = child.exited.then(
 			() => undefined,
 			() => undefined,
