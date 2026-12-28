@@ -360,7 +360,7 @@ export class TodoRuntime {
 		}
 	}
 
-	/** True once a `todo` result landed this session. Gates the prewalk trigger:
+	/** True once a successful `todo` result landed this session. Gates the prewalk trigger:
 	 *  the model-switch fires at the first edit/write AFTER a list exists. */
 	get sawTodoTool(): boolean {
 		return this.#prewalkSeen;

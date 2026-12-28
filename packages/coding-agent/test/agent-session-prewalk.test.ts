@@ -234,6 +234,85 @@ describe("AgentSession prewalk", () => {
 		expect(session.model?.id).toBe(target.id);
 	});
 
+	it("a failed todo call keeps prewalk armed on the starting model; the next successful todo opens the gate", async () => {
+		// WHY: the gate means "a todo list exists". It used to open on any `todo` result, so a call that
+		// errored handed the rest of the run to the target model with no list to work from. Covers a
+		// throwing `todo` alone and beside an edit in the same turn; it does not cover a failed edit.
+		const primary = modelOrThrow("claude-sonnet-4-5");
+		const target = modelOrThrow("claude-sonnet-4-6");
+		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+
+		let todoCalls = 0;
+		const failingThenWorkingTodo: AgentTool<typeof todoToolSchema, undefined> = {
+			...todoTool,
+			async execute() {
+				todoCalls++;
+				if (todoCalls <= 2) throw new Error("invalid todo operation");
+				return { content: [{ type: "text", text: "listed" }], details: undefined };
+			},
+		};
+		// Turn 1: todo fails. Turn 2: write, gate still closed. Turn 3: todo fails beside a write, gate
+		// still closed. Turn 4: todo succeeds, which opens the gate without switching. Turn 5: write, switch.
+		const mock = createMockModel({
+			responses: [
+				toolCall("t1", "todo"),
+				toolCall("t2", "write"),
+				{
+					content: [
+						{ type: "toolCall", id: "t3-todo", name: "todo", arguments: {} },
+						{ type: "toolCall", id: "t3-write", name: "write", arguments: {} },
+					],
+					stopReason: "toolUse",
+				},
+				toolCall("t4", "todo"),
+				toolCall("t5", "write"),
+				{ content: ["done"] },
+			],
+		});
+		const requested: string[] = [];
+		const tools = [writeTool as AgentTool, failingThenWorkingTodo as AgentTool];
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: {
+				model: primary,
+				systemPrompt: ["Test"],
+				tools,
+				messages: [],
+				thinkingLevel: Effort.Medium,
+			},
+			convertToLlm,
+			streamFn: (model, context, options) => {
+				requested.push(`${model.provider}/${model.id}`);
+				return mock.stream(model, context, options);
+			},
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			modelRegistry,
+			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
+			prewalk: { target },
+		});
+
+		await session.prompt("do the task");
+
+		const todoErrors = agent.state.messages.flatMap(message =>
+			message.role === "toolResult" && message.toolName === "todo" ? [message.isError] : [],
+		);
+		expect(todoErrors).toEqual([true, true, false]);
+		expect(requested).toEqual([
+			`${primary.provider}/${primary.id}`,
+			`${primary.provider}/${primary.id}`,
+			`${primary.provider}/${primary.id}`,
+			`${primary.provider}/${primary.id}`,
+			`${primary.provider}/${primary.id}`,
+			`${target.provider}/${target.id}`,
+		]);
+		expect(session.model?.id).toBe(target.id);
+		expect(session.getPrewalkState()).toBeUndefined();
+	});
+
 	it("forces a continuation when the plan nudge gets a text-only reply, instead of silently ending the run", async () => {
 		// Regression: the agent loop treats a turn with zero tool calls as a
 		// natural stop boundary and ends the session with no further prompting.
