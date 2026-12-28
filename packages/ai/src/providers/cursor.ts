@@ -94,10 +94,10 @@ import { calculateCost } from "@veyyon/catalog/models";
 import { CURSOR_API_ENDPOINT } from "@veyyon/catalog/provider-endpoints";
 import { clampLow, logger } from "@veyyon/utils";
 import { $env } from "@veyyon/utils/env";
-import { parseJsonWithRepair, parseStreamingJson, parseStreamingJsonThrottled } from "@veyyon/utils/json-parse";
+import { parseStreamingJson, parseStreamingJsonThrottled } from "@veyyon/utils/json-parse";
 import { redactDiagnosticLine } from "@veyyon/utils/logger";
 import { sanitizeText } from "@veyyon/utils/sanitize-text";
-import { errorMessage, isRecord, toError } from "@veyyon/utils/type-guards";
+import { errorMessage, getOwnProperty, isRecord, setSafeProperty, toError } from "@veyyon/utils/type-guards";
 import * as AIError from "../error";
 import type {
 	Api,
@@ -396,12 +396,12 @@ function decodeMcpArgsForLog(args?: Record<string, unknown>): Record<string, unk
 	for (const [key, value] of Object.entries(args)) {
 		const bytes = extractLogBytes(value);
 		if (bytes) {
-			decoded[key] = decodeMcpArgValue(bytes);
+			setSafeProperty(decoded, key, decodeMcpArgValue(bytes));
 			mutated = true;
 			continue;
 		}
 		const normalizedValue = decodeLogData(value);
-		decoded[key] = normalizedValue;
+		setSafeProperty(decoded, key, normalizedValue);
 		if (normalizedValue !== value) {
 			mutated = true;
 		}
@@ -442,7 +442,7 @@ function decodeLogData(value: unknown): unknown {
 			continue;
 		}
 		const normalizedEntry = decodeLogData(entry);
-		decoded[key] = normalizedEntry;
+		setSafeProperty(decoded, key, normalizedEntry);
 		if (normalizedEntry !== entry) {
 			mutated = true;
 		}
@@ -2250,13 +2250,13 @@ async function applyToolResultHandler(
 
 const UTF8_STRICT_DECODER = new TextDecoder("utf-8", { fatal: true });
 
-function parseToolArgsJson(text: string): unknown {
+function parseStrictJsonString(text: string): unknown {
 	const trimmed = text.trim();
 	if (!trimmed) {
 		return text;
 	}
 	try {
-		const parsed = parseJsonWithRepair<unknown>(trimmed);
+		const parsed = JSON.parse(trimmed) as unknown;
 		if (typeof parsed === "number" && !Number.isFinite(parsed)) {
 			return text;
 		}
@@ -2268,7 +2268,7 @@ function parseToolArgsJson(text: string): unknown {
 
 function parseWrappedJsonString(text: string): unknown {
 	const first = text.trimStart()[0];
-	return first === "{" || first === "[" || first === '"' ? parseToolArgsJson(text) : text;
+	return first === "{" || first === "[" || first === '"' ? parseStrictJsonString(text) : text;
 }
 
 function isValidProtobufValueTag(value: Uint8Array): boolean {
@@ -2307,6 +2307,33 @@ function hasUnknownProtobufFields(value: Value): boolean {
 	return false;
 }
 
+function protobufValueToJsonValue(value: Value): JsonValue | undefined {
+	switch (value.kind.case) {
+		case "nullValue":
+			return null;
+		case "numberValue":
+			return Number.isFinite(value.kind.value) ? value.kind.value : null;
+		case "stringValue":
+			return value.kind.value;
+		case "boolValue":
+			return value.kind.value;
+		case "structValue": {
+			const record: Record<string, JsonValue> = {};
+			for (const [key, fieldValue] of Object.entries(value.kind.value.fields)) {
+				const converted = protobufValueToJsonValue(fieldValue);
+				if (converted !== undefined) {
+					setSafeProperty(record, key, converted);
+				}
+			}
+			return record;
+		}
+		case "listValue":
+			return value.kind.value.values.map(item => protobufValueToJsonValue(item) ?? null);
+		case undefined:
+			return undefined;
+	}
+}
+
 function normalizeCursorMcpArgument(value: unknown, seen: Set<object>): JsonValue | undefined {
 	if (value === null || typeof value === "string" || typeof value === "boolean") return value;
 	if (typeof value === "number") return Number.isFinite(value) ? value : null;
@@ -2323,7 +2350,7 @@ function normalizeCursorMcpArgument(value: unknown, seen: Set<object>): JsonValu
 		for (const key in value) {
 			if (!Object.hasOwn(value, key)) continue;
 			const normalizedItem = normalizeCursorMcpArgument(value[key], seen);
-			if (normalizedItem !== undefined) normalized[key] = normalizedItem;
+			if (normalizedItem !== undefined) setSafeProperty(normalized, key, normalizedItem);
 		}
 		return normalized;
 	} finally {
@@ -2339,11 +2366,11 @@ function normalizeCursorMcpArgument(value: unknown, seen: Set<object>): JsonValu
  */
 export function normalizeCursorMcpArguments(args: Record<string, unknown>): Record<string, JsonValue> {
 	const normalized: Record<string, JsonValue> = {};
-	const seen = new Set<object>();
+	const seen = new Set<object>([args]);
 	for (const name in args) {
 		if (!Object.hasOwn(args, name)) continue;
 		const normalizedValue = normalizeCursorMcpArgument(args[name], seen);
-		if (normalizedValue !== undefined) normalized[name] = normalizedValue;
+		if (normalizedValue !== undefined) setSafeProperty(normalized, name, normalizedValue);
 	}
 	return normalized;
 }
@@ -2366,7 +2393,7 @@ export function decodeMcpArgValue(value: Uint8Array): unknown {
 					return parsed;
 				}
 			} catch {
-				// Not strict JSON; try protobuf Value before falling back to text/repaired JSON.
+				// Not strict JSON; try protobuf Value before falling back to raw text.
 			}
 		}
 	}
@@ -2374,19 +2401,18 @@ export function decodeMcpArgValue(value: Uint8Array): unknown {
 		try {
 			const parsedValue = fromBinary(ValueSchema, value);
 			if (parsedValue.kind.case !== undefined && !hasUnknownProtobufFields(parsedValue)) {
-				const jsonValue = toJson(ValueSchema, parsedValue) as JsonValue;
-				if (typeof jsonValue === "string") {
-					return parseWrappedJsonString(jsonValue);
+				const decodedValue = protobufValueToJsonValue(parsedValue);
+				if (typeof decodedValue === "string") {
+					return parseWrappedJsonString(decodedValue);
 				}
-				return jsonValue;
+				return decodedValue;
 			}
 		} catch {
 			// Probing whether the bytes are a protobuf Value. Servers also send plain
 			// text here, which is what the decode below handles.
 		}
 	}
-	const text = utf8Text ?? new TextDecoder().decode(value);
-	return parseWrappedJsonString(text);
+	return utf8Text ?? new TextDecoder().decode(value);
 }
 
 /**
@@ -2413,7 +2439,7 @@ function decodeMcpArgsMap(args?: Record<string, Uint8Array>): Record<string, Jso
 	}
 	const decoded: Record<string, unknown> = {};
 	for (const [key, value] of Object.entries(args)) {
-		decoded[key] = decodeMcpArgValue(value);
+		setSafeProperty(decoded, key, decodeMcpArgValue(value));
 	}
 	return normalizeCursorMcpArguments(decoded);
 }
@@ -2571,14 +2597,19 @@ export function mergeCursorMcpToolCallArgs(
 	streamed: Record<string, unknown> | undefined,
 	completion: Record<string, unknown> | undefined,
 ): Record<string, unknown> {
-	const merged: Record<string, unknown> = { ...(streamed ?? {}) };
+	const merged: Record<string, unknown> = {};
+	if (streamed) {
+		for (const [key, value] of Object.entries(streamed)) {
+			setSafeProperty(merged, key, value);
+		}
+	}
 	if (!completion) return merged;
 	for (const [key, completionValue] of Object.entries(completion)) {
-		const streamedValue = merged[key];
+		const streamedValue = getOwnProperty(merged, key);
 		if (typeof completionValue === "string" && streamedValue !== null && typeof streamedValue === "object") {
 			continue;
 		}
-		merged[key] = completionValue;
+		setSafeProperty(merged, key, completionValue);
 	}
 	return merged;
 }

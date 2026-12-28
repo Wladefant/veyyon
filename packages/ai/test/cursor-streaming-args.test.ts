@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { fromJson, type JsonValue, toBinary } from "@bufbuild/protobuf";
-import { ValueSchema } from "@bufbuild/protobuf/wkt";
+import { create, fromJson, type JsonValue, toBinary } from "@bufbuild/protobuf";
+import { ListValueSchema, StructSchema, ValueSchema } from "@bufbuild/protobuf/wkt";
 import {
 	type BlockState,
 	createCursorUsageAccount,
@@ -16,6 +16,7 @@ import type { AssistantMessage, AssistantMessageEvent, Model } from "@veyyon/ai/
 import { getStreamingPartialJson } from "@veyyon/ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@veyyon/ai/utils/event-stream";
 import { emptyUsage } from "@veyyon/catalog/models";
+import { setSafeProperty } from "@veyyon/utils/type-guards";
 
 /** Cursor publishes no pricing, so the zeros here are what a real Cursor model carries. */
 function cursorUsageModel(): Model<"cursor-agent"> {
@@ -664,6 +665,174 @@ describe("Cursor MCP argument decoding and replay normalization (Refs #107)", ()
 		expect(completedBlock.arguments).toEqual({
 			...expectedArgs,
 			extra: { added: "on-complete" },
+		});
+	});
+
+	it("preserves __proto__ and constructor as own data properties without mutating prototypes", () => {
+		const rawPayload = '{"__proto__":{"flag":true},"constructor":"ok"}';
+		const parsedInput = JSON.parse(rawPayload) as Record<string, unknown>;
+
+		// 1. Direct normalizeCursorMcpArguments on top-level and nested __proto__ / constructor keys
+		const normalized = normalizeCursorMcpArguments(parsedInput);
+		expect(Object.getPrototypeOf(normalized)).toBe(Object.prototype);
+		expect("flag" in Object.getPrototypeOf(normalized)).toBe(false);
+		expect(Object.hasOwn(normalized, "__proto__")).toBe(true);
+		expect(Object.hasOwn(normalized, "constructor")).toBe(true);
+		expect(JSON.stringify(normalized)).toBe(rawPayload);
+
+		// 2. decodeMcpCall with both top-level __proto__ map key and nested __proto__ JSON value
+		const wireArgs: Record<string, Uint8Array> = {};
+		setSafeProperty(wireArgs, "__proto__", encodeUtf8('{"flag":true}'));
+		setSafeProperty(wireArgs, "constructor", encodeUtf8('"ok"'));
+		setSafeProperty(wireArgs, "nested", encodeUtf8(rawPayload));
+
+		const decodedCall = decodeMcpCall({
+			name: "mcp__proto_safe",
+			toolName: "mcp__proto_safe",
+			toolCallId: "call-proto-safe",
+			providerIdentifier: "pi-agent",
+			args: wireArgs,
+		});
+		const decoded = decodedCall.args;
+		expect(Object.getPrototypeOf(decoded)).toBe(Object.prototype);
+		expect("flag" in Object.getPrototypeOf(decoded)).toBe(false);
+		expect(Object.hasOwn(decoded, "__proto__")).toBe(true);
+		expect(Object.hasOwn(decoded, "constructor")).toBe(true);
+		expect(JSON.stringify(decoded)).toBe(`{"__proto__":{"flag":true},"constructor":"ok","nested":${rawPayload}}`);
+
+		const nestedDecoded = decoded.nested as Record<string, unknown>;
+		expect(Object.getPrototypeOf(nestedDecoded)).toBe(Object.prototype);
+		expect("flag" in Object.getPrototypeOf(nestedDecoded)).toBe(false);
+		expect(Object.hasOwn(nestedDecoded, "__proto__")).toBe(true);
+		expect(JSON.stringify(nestedDecoded)).toBe(rawPayload);
+
+		// 3. mergeCursorMcpToolCallArgs preserves __proto__ on both object and string completion keys
+		const mergedObject = mergeCursorMcpToolCallArgs({ kept: 1 }, parsedInput);
+		expect(Object.getPrototypeOf(mergedObject)).toBe(Object.prototype);
+		expect("flag" in Object.getPrototypeOf(mergedObject)).toBe(false);
+		expect(Object.hasOwn(mergedObject, "__proto__")).toBe(true);
+		expect(JSON.stringify(mergedObject)).toBe(`{"kept":1,"__proto__":{"flag":true},"constructor":"ok"}`);
+
+		const completionStringProto: Record<string, unknown> = {};
+		setSafeProperty(completionStringProto, "__proto__", "literal-value");
+		const mergedString = mergeCursorMcpToolCallArgs({ kept: 1 }, completionStringProto);
+		expect(Object.getPrototypeOf(mergedString)).toBe(Object.prototype);
+		expect(Object.hasOwn(mergedString, "__proto__")).toBe(true);
+		expect(JSON.stringify(mergedString)).toBe('{"kept":1,"__proto__":"literal-value"}');
+	});
+
+	it("omits a root self-reference in normalizeCursorMcpArguments without duplicating the root object", () => {
+		const root: Record<string, unknown> = { label: "keep", nested: { count: 2 } };
+		root.self = root;
+
+		const normalized = normalizeCursorMcpArguments(root);
+		expect(normalized).toEqual({ label: "keep", nested: { count: 2 } });
+		expect(Object.hasOwn(normalized, "self")).toBe(false);
+	});
+
+	it("normalizes top-level and nested non-finite protobuf numberValue payloads to null", () => {
+		const encodeProtoNumber = (n: number): Uint8Array =>
+			toBinary(ValueSchema, create(ValueSchema, { kind: { case: "numberValue", value: n } }));
+
+		expect(decodeMcpArgValue(encodeProtoNumber(Number.NaN))).toBeNull();
+		expect(decodeMcpArgValue(encodeProtoNumber(Number.POSITIVE_INFINITY))).toBeNull();
+		expect(decodeMcpArgValue(encodeProtoNumber(Number.NEGATIVE_INFINITY))).toBeNull();
+
+		const nestedStructBytes = toBinary(
+			ValueSchema,
+			create(ValueSchema, {
+				kind: {
+					case: "structValue",
+					value: create(StructSchema, {
+						fields: {
+							nan: create(ValueSchema, { kind: { case: "numberValue", value: Number.NaN } }),
+							posInf: create(ValueSchema, {
+								kind: { case: "numberValue", value: Number.POSITIVE_INFINITY },
+							}),
+							negInf: create(ValueSchema, {
+								kind: { case: "numberValue", value: Number.NEGATIVE_INFINITY },
+							}),
+							finite: create(ValueSchema, { kind: { case: "numberValue", value: 3.5 } }),
+							list: create(ValueSchema, {
+								kind: {
+									case: "listValue",
+									value: create(ListValueSchema, {
+										values: [
+											create(ValueSchema, { kind: { case: "numberValue", value: Number.NaN } }),
+											create(ValueSchema, {
+												kind: { case: "numberValue", value: Number.POSITIVE_INFINITY },
+											}),
+											create(ValueSchema, {
+												kind: { case: "numberValue", value: Number.NEGATIVE_INFINITY },
+											}),
+											create(ValueSchema, { kind: { case: "numberValue", value: 7 } }),
+										],
+									}),
+								},
+							}),
+						},
+					}),
+				},
+			}),
+		);
+
+		expect(decodeMcpArgValue(nestedStructBytes)).toEqual({
+			nan: null,
+			posInf: null,
+			negInf: null,
+			finite: 3.5,
+			list: [null, null, null, 7],
+		});
+
+		const decodedCall = decodeMcpCall({
+			name: "mcp__numbers",
+			toolName: "mcp__numbers",
+			toolCallId: "call-proto-nonfinite",
+			providerIdentifier: "pi-agent",
+			args: {
+				topNan: encodeProtoNumber(Number.NaN),
+				topInf: encodeProtoNumber(Number.POSITIVE_INFINITY),
+				topNegInf: encodeProtoNumber(Number.NEGATIVE_INFINITY),
+				nested: nestedStructBytes,
+			},
+		});
+		expect(decodedCall.args).toEqual({
+			topNan: null,
+			topInf: null,
+			topNegInf: null,
+			nested: {
+				nan: null,
+				posInf: null,
+				negInf: null,
+				finite: 3.5,
+				list: [null, null, null, 7],
+			},
+		});
+	});
+
+	it("keeps non-JSON text like [hello] and {foo:1} as strings instead of repairing into structured values", () => {
+		expect(decodeMcpArgValue(encodeUtf8("[hello]"))).toBe("[hello]");
+		expect(decodeMcpArgValue(encodeUtf8("{foo:1}"))).toBe("{foo:1}");
+		expect(decodeMcpArgValue(encodeProtobufValue("[hello]"))).toBe("[hello]");
+		expect(decodeMcpArgValue(encodeProtobufValue("{foo:1}"))).toBe("{foo:1}");
+
+		const decodedCall = decodeMcpCall({
+			name: "mcp__text_args",
+			toolName: "mcp__text_args",
+			toolCallId: "call-non-json-text",
+			providerIdentifier: "pi-agent",
+			args: {
+				rawBracket: encodeUtf8("[hello]"),
+				rawBrace: encodeUtf8("{foo:1}"),
+				protoBracket: encodeProtobufValue("[hello]"),
+				protoBrace: encodeProtobufValue("{foo:1}"),
+			},
+		});
+		expect(decodedCall.args).toEqual({
+			rawBracket: "[hello]",
+			rawBrace: "{foo:1}",
+			protoBracket: "[hello]",
+			protoBrace: "{foo:1}",
 		});
 	});
 });
