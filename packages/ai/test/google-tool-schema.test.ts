@@ -689,6 +689,79 @@ describe("normalizeSchemaForGoogle parity with python-genai process_schema", () 
 		expect(sanitized).toEqual({ type: "integer" });
 	});
 
+	it("preserves string negated enums and ordinary positive string enums", () => {
+		expect(normalizeSchemaForGoogle({ type: "string", enum: ["a", "b"] })).toEqual({
+			type: "string",
+			enum: ["a", "b"],
+		});
+		expect(normalizeSchemaForGoogle({ type: "string", not: { enum: ["a", "b"] } })).toEqual({
+			type: "string",
+			not: { type: "string", enum: ["a", "b"] },
+		});
+		expect(
+			normalizeSchemaForGoogle({
+				type: "string",
+				not: { type: "string", enum: ["a"], default: { enum: [1] } },
+			}),
+		).toEqual({
+			type: "string",
+			not: { type: "string", enum: ["a"], default: { enum: [1] } },
+		});
+	});
+
+	it("drops negations whose non-string enums cannot be represented", () => {
+		expect(normalizeSchemaForGoogle({ not: { enum: [1] } })).toEqual({});
+		expect(normalizeSchemaForGoogle({ type: "integer", not: { enum: [1, 2] } })).toEqual({
+			type: "integer",
+		});
+		expect(normalizeSchemaForGoogle({ not: { enum: [] } })).toEqual({});
+		expect(normalizeSchemaForGoogle({ not: { const: 1 } })).toEqual({});
+		expect(
+			normalizeSchemaForGoogle({
+				not: { type: "object", properties: { value: { enum: [1] } } },
+			}),
+		).toEqual({});
+		expect(normalizeSchemaForGoogle({ not: { any_of: [{ const: 1 }] } })).toEqual({});
+	});
+
+	it("preserves negated enum semantics inside object properties, items, and anyOf", () => {
+		expect(
+			normalizeSchemaForGoogle({
+				type: "object",
+				properties: {
+					allowed: { type: "string", enum: ["a", "b"] },
+					excludedLabel: { type: "string", not: { enum: ["a", "b"] } },
+					excludedCode: { type: "integer", not: { enum: [1, 2] } },
+					codes: {
+						type: "array",
+						items: { type: "integer", not: { enum: [1, 2] } },
+					},
+					choice: {
+						anyOf: [
+							{ type: "integer", not: { enum: [1, 2] } },
+							{ type: "string", not: { enum: ["a", "b"] } },
+						],
+					},
+				},
+			}),
+		).toEqual({
+			type: "object",
+			properties: {
+				allowed: { type: "string", enum: ["a", "b"] },
+				excludedLabel: { type: "string", not: { type: "string", enum: ["a", "b"] } },
+				excludedCode: { type: "integer" },
+				codes: {
+					type: "array",
+					items: { type: "integer" },
+				},
+				choice: {
+					anyOf: [{ type: "integer" }, { type: "string", not: { type: "string", enum: ["a", "b"] } }],
+				},
+			},
+			propertyOrdering: ["allowed", "excludedLabel", "excludedCode", "codes", "choice"],
+		});
+	});
+
 	// Mirrors python-genai test_schema.py::test_process_schema_order_properties_propagates_into_defs
 	it("propagates auto propertyOrdering into inlined $defs targets", () => {
 		const schema = {

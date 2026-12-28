@@ -86,6 +86,70 @@ const SUBSCHEMA_ARRAY_KEYS: Record<string, true> = {
 	prefixItems: true,
 };
 
+type SchemaChildKind = "schema" | "map";
+
+/** Classify only JSON Schema-valued children; instance payloads remain opaque. */
+function classifySchemaChild(key: string, value: unknown): SchemaChildKind | undefined {
+	const normalizedKey = SNAKE_TO_CAMEL_RENAMES.get(key) ?? key;
+	if (SCHEMA_MAP_KEYWORDS.has(normalizedKey)) return isRecord(value) ? "map" : undefined;
+	if (
+		Object.hasOwn(SUBSCHEMA_VALUE_KEYS, normalizedKey) ||
+		normalizedKey === "additionalItems" ||
+		Object.hasOwn(SUBSCHEMA_ARRAY_KEYS, normalizedKey)
+	) {
+		return "schema";
+	}
+	return undefined;
+}
+
+/**
+ * Whether `value` contains an `enum` or `const` that Google's string-only enum
+ * field cannot represent. When such a constraint sits inside `not`, dropping
+ * only the enum would widen the negated subschema and tighten/invert the
+ * negation, so the enclosing `not` must be omitted instead.
+ */
+function hasUnrepresentableGoogleEnumConstraint(
+	value: unknown,
+	insideSchemaMap = false,
+	seen = new Set<object>(),
+): boolean {
+	if (Array.isArray(value)) {
+		if (seen.has(value)) return false;
+		seen.add(value);
+		return value.some(entry => hasUnrepresentableGoogleEnumConstraint(entry, false, seen));
+	}
+	if (!isRecord(value)) return false;
+	if (seen.has(value)) return false;
+	seen.add(value);
+
+	if (insideSchemaMap) {
+		for (const key in value) {
+			if (Object.hasOwn(value, key) && hasUnrepresentableGoogleEnumConstraint(value[key], false, seen)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	if (
+		Array.isArray(value.enum) &&
+		(value.enum.length === 0 || value.enum.some(enumValue => typeof enumValue !== "string"))
+	) {
+		return true;
+	}
+	if (Object.hasOwn(value, "const") && typeof value.const !== "string") return true;
+
+	for (const key in value) {
+		if (!Object.hasOwn(value, key)) continue;
+		const child = value[key];
+		const childKind = classifySchemaChild(key, child);
+		if (childKind && hasUnrepresentableGoogleEnumConstraint(child, childKind === "map", seen)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 interface ResidualIncompatibilityChecks {
 	typeArray: boolean;
 	typeNull: boolean;
@@ -329,6 +393,14 @@ function normalizeSchemaObjectNode(value: JsonObject, options: NormalizeSchemaWa
 		if (options.stripNullableKeyword && key === "nullable") continue;
 		if (combiner === undefined && key === "const") {
 			constValue = entry;
+			continue;
+		}
+		if (
+			options.stringEnumsOnly &&
+			!options.insideSchemaMap &&
+			key === "not" &&
+			hasUnrepresentableGoogleEnumConstraint(entry)
+		) {
 			continue;
 		}
 		// This keyword accepts boolean flags. A property with the same name goes through normalizeSchemaMap.
