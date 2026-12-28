@@ -3,8 +3,8 @@ import * as fs from "node:fs/promises";
 import http2 from "node:http2";
 import { setImmediate as yieldToProtocolEvents } from "node:timers/promises";
 import { create, fromBinary, fromJson, type JsonValue, toBinary, toJson, type UnknownField } from "@bufbuild/protobuf";
-import { BinaryWriter, WireType } from "@bufbuild/protobuf/wire";
-import { type Value, ValueSchema } from "@bufbuild/protobuf/wkt";
+import { BinaryReader, BinaryWriter, WireType } from "@bufbuild/protobuf/wire";
+import { ValueSchema } from "@bufbuild/protobuf/wkt";
 import type { McpToolDefinition } from "@veyyon/catalog/discovery/cursor-gen/agent_pb";
 import {
 	AgentClientMessageSchema,
@@ -2289,49 +2289,141 @@ function isValidProtobufValueTag(value: Uint8Array): boolean {
 	}
 }
 
-function hasUnknownProtobufFields(value: Value): boolean {
-	if (value.$unknown && value.$unknown.length > 0) return true;
-	if (value.kind.case === "structValue") {
-		const struct = value.kind.value;
-		if (struct.$unknown && struct.$unknown.length > 0) return true;
-		for (const fieldValue of Object.values(struct.fields)) {
-			if (hasUnknownProtobufFields(fieldValue)) return true;
-		}
-	} else if (value.kind.case === "listValue") {
-		const list = value.kind.value;
-		if (list.$unknown && list.$unknown.length > 0) return true;
-		for (const item of list.values) {
-			if (hasUnknownProtobufFields(item)) return true;
-		}
-	}
-	return false;
+const MAX_PROTOBUF_VALUE_DEPTH = 64;
+
+interface ProtobufValueState {
+	kindFieldNo: number;
+	value: JsonValue | undefined;
 }
 
-function protobufValueToJsonValue(value: Value): JsonValue | undefined {
-	switch (value.kind.case) {
-		case "nullValue":
-			return null;
-		case "numberValue":
-			return Number.isFinite(value.kind.value) ? value.kind.value : null;
-		case "stringValue":
-			return value.kind.value;
-		case "boolValue":
-			return value.kind.value;
-		case "structValue": {
-			const record: Record<string, JsonValue> = {};
-			for (const [key, fieldValue] of Object.entries(value.kind.value.fields)) {
-				const converted = protobufValueToJsonValue(fieldValue);
-				if (converted !== undefined) {
-					setSafeProperty(record, key, converted);
-				}
-			}
-			return record;
-		}
-		case "listValue":
-			return value.kind.value.values.map(item => protobufValueToJsonValue(item) ?? null);
-		case undefined:
-			return undefined;
+function decodeProtobufStruct(
+	bytes: Uint8Array,
+	depth: number,
+	target?: Record<string, JsonValue>,
+): Record<string, JsonValue> {
+	if (depth > MAX_PROTOBUF_VALUE_DEPTH) {
+		throw new Error("Protobuf Struct nesting depth exceeded");
 	}
+	const record: Record<string, JsonValue> = target ?? {};
+	const reader = new BinaryReader(bytes);
+	while (reader.pos < reader.len) {
+		const [fieldNo, wireType] = reader.tag();
+		if (fieldNo !== 1 || wireType !== WireType.LengthDelimited) {
+			throw new Error(`Invalid protobuf Struct field ${fieldNo} (wire type ${wireType})`);
+		}
+		const entryReader = new BinaryReader(reader.bytes());
+		let key = "";
+		const valueState: ProtobufValueState = { kindFieldNo: 0, value: undefined };
+		while (entryReader.pos < entryReader.len) {
+			const [entryFieldNo, entryWireType] = entryReader.tag();
+			if (entryFieldNo === 1 && entryWireType === WireType.LengthDelimited) {
+				key = entryReader.string(true);
+			} else if (entryFieldNo === 2 && entryWireType === WireType.LengthDelimited) {
+				readProtobufValueFields(entryReader.bytes(), depth, valueState);
+			} else {
+				throw new Error(`Invalid protobuf Struct entry field ${entryFieldNo} (wire type ${entryWireType})`);
+			}
+		}
+		if (valueState.kindFieldNo !== 0 && valueState.value !== undefined) {
+			setSafeProperty(record, key, valueState.value);
+		} else if (Object.hasOwn(record, key)) {
+			Reflect.deleteProperty(record, key);
+		}
+	}
+	return record;
+}
+
+function decodeProtobufListValue(bytes: Uint8Array, depth: number, target?: JsonValue[]): JsonValue[] {
+	if (depth > MAX_PROTOBUF_VALUE_DEPTH) {
+		throw new Error("Protobuf ListValue nesting depth exceeded");
+	}
+	const list: JsonValue[] = target ?? [];
+	const reader = new BinaryReader(bytes);
+	while (reader.pos < reader.len) {
+		const [fieldNo, wireType] = reader.tag();
+		if (fieldNo !== 1 || wireType !== WireType.LengthDelimited) {
+			throw new Error(`Invalid protobuf ListValue field ${fieldNo} (wire type ${wireType})`);
+		}
+		list.push(decodeProtobufValue(reader.bytes(), depth) ?? null);
+	}
+	return list;
+}
+
+function readProtobufValueFields(bytes: Uint8Array, depth: number, state: ProtobufValueState): void {
+	if (depth > MAX_PROTOBUF_VALUE_DEPTH) {
+		throw new Error("Protobuf Value nesting depth exceeded");
+	}
+	const reader = new BinaryReader(bytes);
+	while (reader.pos < reader.len) {
+		const [fieldNo, wireType] = reader.tag();
+		switch (fieldNo) {
+			case 1: {
+				if (wireType !== WireType.Varint) {
+					throw new Error(`Invalid wire type ${wireType} for Value.null_value`);
+				}
+				if (reader.int32() !== 0) {
+					throw new Error("Invalid Value.null_value enum");
+				}
+				state.kindFieldNo = 1;
+				state.value = null;
+				break;
+			}
+			case 2: {
+				if (wireType !== WireType.Bit64) {
+					throw new Error(`Invalid wire type ${wireType} for Value.number_value`);
+				}
+				const num = reader.double();
+				state.kindFieldNo = 2;
+				state.value = Number.isFinite(num) ? num : null;
+				break;
+			}
+			case 3: {
+				if (wireType !== WireType.LengthDelimited) {
+					throw new Error(`Invalid wire type ${wireType} for Value.string_value`);
+				}
+				state.kindFieldNo = 3;
+				state.value = reader.string(true);
+				break;
+			}
+			case 4: {
+				if (wireType !== WireType.Varint) {
+					throw new Error(`Invalid wire type ${wireType} for Value.bool_value`);
+				}
+				state.kindFieldNo = 4;
+				state.value = reader.bool();
+				break;
+			}
+			case 5: {
+				if (wireType !== WireType.LengthDelimited) {
+					throw new Error(`Invalid wire type ${wireType} for Value.struct_value`);
+				}
+				const existing =
+					state.kindFieldNo === 5 && isRecord(state.value)
+						? (state.value as Record<string, JsonValue>)
+						: undefined;
+				state.kindFieldNo = 5;
+				state.value = decodeProtobufStruct(reader.bytes(), depth + 1, existing);
+				break;
+			}
+			case 6: {
+				if (wireType !== WireType.LengthDelimited) {
+					throw new Error(`Invalid wire type ${wireType} for Value.list_value`);
+				}
+				const existing = state.kindFieldNo === 6 && Array.isArray(state.value) ? state.value : undefined;
+				state.kindFieldNo = 6;
+				state.value = decodeProtobufListValue(reader.bytes(), depth + 1, existing);
+				break;
+			}
+			default:
+				throw new Error(`Unknown protobuf Value field ${fieldNo}`);
+		}
+	}
+}
+
+function decodeProtobufValue(bytes: Uint8Array, depth = 0): JsonValue | undefined {
+	const state: ProtobufValueState = { kindFieldNo: 0, value: undefined };
+	readProtobufValueFields(bytes, depth, state);
+	return state.kindFieldNo === 0 ? undefined : state.value;
 }
 
 function normalizeCursorMcpArgument(value: unknown, seen: Set<object>): JsonValue | undefined {
@@ -2399,9 +2491,8 @@ export function decodeMcpArgValue(value: Uint8Array): unknown {
 	}
 	if (isValidProtobufValueTag(value)) {
 		try {
-			const parsedValue = fromBinary(ValueSchema, value);
-			if (parsedValue.kind.case !== undefined && !hasUnknownProtobufFields(parsedValue)) {
-				const decodedValue = protobufValueToJsonValue(parsedValue);
+			const decodedValue = decodeProtobufValue(value);
+			if (decodedValue !== undefined) {
 				if (typeof decodedValue === "string") {
 					return parseWrappedJsonString(decodedValue);
 				}

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { create, fromJson, type JsonValue, toBinary } from "@bufbuild/protobuf";
+import { BinaryWriter, WireType } from "@bufbuild/protobuf/wire";
 import { ListValueSchema, StructSchema, ValueSchema } from "@bufbuild/protobuf/wkt";
 import {
 	type BlockState,
@@ -16,7 +17,7 @@ import type { AssistantMessage, AssistantMessageEvent, Model } from "@veyyon/ai/
 import { getStreamingPartialJson } from "@veyyon/ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@veyyon/ai/utils/event-stream";
 import { emptyUsage } from "@veyyon/catalog/models";
-import { setSafeProperty } from "@veyyon/utils/type-guards";
+import { getOwnProperty, setSafeProperty } from "@veyyon/utils/type-guards";
 
 /** Cursor publishes no pricing, so the zeros here are what a real Cursor model carries. */
 function cursorUsageModel(): Model<"cursor-agent"> {
@@ -719,6 +720,92 @@ describe("Cursor MCP argument decoding and replay normalization (Refs #107)", ()
 		expect(Object.getPrototypeOf(mergedString)).toBe(Object.prototype);
 		expect(Object.hasOwn(mergedString, "__proto__")).toBe(true);
 		expect(JSON.stringify(mergedString)).toBe('{"kept":1,"__proto__":"literal-value"}');
+	});
+
+	it("preserves __proto__ and constructor from genuine protobuf Value.structValue wire bytes", () => {
+		const encodeStructEntry = (key: string, valueBytes: Uint8Array): Uint8Array =>
+			new BinaryWriter()
+				.tag(1, WireType.LengthDelimited)
+				.string(key)
+				.tag(2, WireType.LengthDelimited)
+				.bytes(valueBytes)
+				.finish();
+
+		const encodeStructValue = (entries: Uint8Array[]): Uint8Array => {
+			const structWriter = new BinaryWriter();
+			for (const entry of entries) {
+				structWriter.tag(1, WireType.LengthDelimited).bytes(entry);
+			}
+			return new BinaryWriter().tag(5, WireType.LengthDelimited).bytes(structWriter.finish()).finish();
+		};
+
+		const boolTrueValue = new BinaryWriter().tag(4, WireType.Varint).bool(true).finish();
+		const stringOkValue = new BinaryWriter().tag(3, WireType.LengthDelimited).string("ok").finish();
+		const nestedFlagStructValue = encodeStructValue([encodeStructEntry("flag", boolTrueValue)]);
+		const protoStructValueBytes = encodeStructValue([
+			encodeStructEntry("__proto__", nestedFlagStructValue),
+			encodeStructEntry("constructor", stringOkValue),
+		]);
+
+		const decoded = decodeMcpArgValue(protoStructValueBytes) as Record<string, unknown>;
+		expect(Object.getPrototypeOf(decoded)).toBe(Object.prototype);
+		expect("flag" in Object.getPrototypeOf(decoded)).toBe(false);
+		expect(Object.hasOwn(decoded, "__proto__")).toBe(true);
+		expect(Object.hasOwn(decoded, "constructor")).toBe(true);
+		expect(getOwnProperty(decoded, "__proto__")).toEqual({ flag: true });
+		expect(getOwnProperty(decoded, "constructor")).toBe("ok");
+		expect(JSON.stringify(decoded)).toBe('{"__proto__":{"flag":true},"constructor":"ok"}');
+
+		const decodedCall = decodeMcpCall({
+			name: "mcp__proto_wire",
+			toolName: "mcp__proto_wire",
+			toolCallId: "call-proto-wire",
+			providerIdentifier: "pi-agent",
+			args: { payload: protoStructValueBytes },
+		});
+		const callPayload = decodedCall.args.payload as Record<string, unknown>;
+		expect(Object.getPrototypeOf(callPayload)).toBe(Object.prototype);
+		expect("flag" in Object.getPrototypeOf(callPayload)).toBe(false);
+		expect(Object.hasOwn(callPayload, "__proto__")).toBe(true);
+		expect(Object.hasOwn(callPayload, "constructor")).toBe(true);
+		expect(JSON.stringify(callPayload)).toBe('{"__proto__":{"flag":true},"constructor":"ok"}');
+	});
+
+	it("rejects malformed, unknown-field, truncated, and over-nested protobuf Value payloads cleanly", () => {
+		// Unknown field 9 inside a top-level Value alongside valid string_value
+		const unknownFieldBytes = new BinaryWriter()
+			.tag(3, WireType.LengthDelimited)
+			.string("ok")
+			.tag(9, WireType.Varint)
+			.uint32(1)
+			.finish();
+		expect(typeof decodeMcpArgValue(unknownFieldBytes)).toBe("string");
+		expect(decodeMcpArgValue(unknownFieldBytes)).not.toBe("ok");
+
+		// Unknown field inside nested Struct entry
+		const badStructEntry = new BinaryWriter()
+			.tag(1, WireType.LengthDelimited)
+			.string("a")
+			.tag(3, WireType.Varint)
+			.uint32(7)
+			.finish();
+		const badStructBytes = new BinaryWriter()
+			.tag(5, WireType.LengthDelimited)
+			.bytes(new BinaryWriter().tag(1, WireType.LengthDelimited).bytes(badStructEntry).finish())
+			.finish();
+		expect(typeof decodeMcpArgValue(badStructBytes)).toBe("string");
+
+		// Truncated string_value length-delimited payload (claims 10 bytes, only 2 present)
+		const truncatedBytes = new Uint8Array([0x1a, 0x0a, 0x61, 0x62]);
+		expect(decodeMcpArgValue(truncatedBytes)).toBe(new TextDecoder().decode(truncatedBytes));
+
+		// Deeply nested ListValue exceeding recursion guard falls back without throwing
+		let nestedListBytes = new BinaryWriter().tag(1, WireType.Varint).int32(0).finish();
+		for (let i = 0; i < 70; i++) {
+			const listBytes = new BinaryWriter().tag(1, WireType.LengthDelimited).bytes(nestedListBytes).finish();
+			nestedListBytes = new BinaryWriter().tag(6, WireType.LengthDelimited).bytes(listBytes).finish();
+		}
+		expect(typeof decodeMcpArgValue(nestedListBytes)).toBe("string");
 	});
 
 	it("omits a root self-reference in normalizeCursorMcpArguments without duplicating the root object", () => {
