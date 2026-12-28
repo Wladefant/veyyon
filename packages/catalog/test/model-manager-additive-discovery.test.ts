@@ -523,4 +523,216 @@ describe("ModelManager additiveOnly runtime discovery invariants", () => {
 			maxTokens: 16_384,
 		});
 	});
+
+	test("sanitizes cached overlay metadata when a newly static model is introduced while preserving same-fingerprint dynamic overrides", async () => {
+		const cacheDbPath = await makeTempDbPath("veyyon-additive-newly-static-");
+		const overlayModel = makeSpec("static-updated", {
+			name: "Overlay",
+			contextWindow: 1,
+			maxTokens: 1,
+		});
+		const dynamicOther = makeSpec("other", {
+			name: "Other Dynamic",
+			contextWindow: 64_000,
+		});
+
+		const seeded = await resolveProviderModels(
+			{
+				providerId: PROVIDER_ID,
+				cacheDbPath,
+				staticModels: [],
+				modelsDev: {
+					additiveOnly: true,
+					fetch: async () => [overlayModel],
+					map: payload => payload,
+				},
+				fetchDynamicModels: async () => [dynamicOther],
+			},
+			"online",
+		);
+		expect(seeded.models.find(model => model.id === "static-updated")).toMatchObject({
+			name: "Overlay",
+			contextWindow: 1,
+		});
+
+		const curatedStatic = makeSpec("static-updated", {
+			name: "Curated",
+			contextWindow: 100_000,
+			maxTokens: 16_384,
+		});
+
+		const offlineRead = await resolveProviderModels(
+			{
+				providerId: PROVIDER_ID,
+				cacheDbPath,
+				staticModels: [curatedStatic],
+				modelsDev: {
+					additiveOnly: true,
+					fetch: async () => [overlayModel],
+					map: payload => payload,
+				},
+				fetchDynamicModels: async () => [dynamicOther],
+			},
+			"offline",
+		);
+		expect(offlineRead.models.map(model => model.id)).toEqual(["static-updated", "other"]);
+		expect(offlineRead.models.find(model => model.id === "static-updated")).toMatchObject({
+			name: "Curated",
+			contextWindow: 100_000,
+			maxTokens: 16_384,
+		});
+
+		const failedOnlineRead = await resolveProviderModels(
+			{
+				providerId: PROVIDER_ID,
+				cacheDbPath,
+				staticModels: [curatedStatic],
+				modelsDev: {
+					additiveOnly: true,
+					fetch: async () => [overlayModel],
+					map: payload => payload,
+				},
+				fetchDynamicModels: async () => null,
+			},
+			"online",
+		);
+		expect(failedOnlineRead.stale).toBe(true);
+		expect(failedOnlineRead.models.map(model => model.id)).toEqual(["static-updated", "other"]);
+		expect(failedOnlineRead.models.find(model => model.id === "static-updated")).toMatchObject({
+			name: "Curated",
+			contextWindow: 100_000,
+			maxTokens: 16_384,
+		});
+
+		const persistedAfterFailure = readModelCache<"openai-completions">(PROVIDER_ID, 60_000, Date.now, cacheDbPath);
+		expect(persistedAfterFailure?.models.find(model => model.id === "static-updated")).toMatchObject({
+			name: "Curated",
+			contextWindow: 100_000,
+			maxTokens: 16_384,
+		});
+
+		const dynamicOverride = makeSpec("static-updated", {
+			name: "Dynamic Live Update",
+			contextWindow: 256_000,
+			maxTokens: 32_768,
+		});
+		let dynamicCalls = 0;
+		const liveOptions = {
+			providerId: PROVIDER_ID,
+			cacheDbPath,
+			staticModels: [curatedStatic],
+			modelsDev: {
+				additiveOnly: true,
+				fetch: async () => [overlayModel],
+				map: (payload: TestSpec[]) => payload,
+			},
+			fetchDynamicModels: async () => {
+				dynamicCalls++;
+				return [dynamicOverride, dynamicOther];
+			},
+		};
+
+		const liveRead = await resolveProviderModels(liveOptions, "online");
+		expect(liveRead.stale).toBe(false);
+		expect(liveRead.models.find(model => model.id === "static-updated")).toMatchObject({
+			name: "Dynamic Live Update",
+			contextWindow: 256_000,
+			maxTokens: 32_768,
+		});
+
+		const cachedRead = await resolveProviderModels(liveOptions, "online-if-uncached");
+		expect(dynamicCalls).toBe(1);
+		expect(cachedRead.stale).toBe(false);
+		expect(cachedRead.models.find(model => model.id === "static-updated")).toMatchObject({
+			name: "Dynamic Live Update",
+			contextWindow: 256_000,
+			maxTokens: 32_768,
+		});
+
+		const failingSameFingerprintOptions = {
+			...liveOptions,
+			fetchDynamicModels: async () => null,
+		};
+		const firstFailedSameFingerprint = await resolveProviderModels(failingSameFingerprintOptions, "online");
+		expect(firstFailedSameFingerprint.stale).toBe(true);
+		expect(firstFailedSameFingerprint.models.find(model => model.id === "static-updated")).toMatchObject({
+			name: "Dynamic Live Update",
+			contextWindow: 256_000,
+			maxTokens: 32_768,
+		});
+
+		const secondFailedSameFingerprint = await resolveProviderModels(failingSameFingerprintOptions, "online");
+		expect(secondFailedSameFingerprint.stale).toBe(true);
+		expect(secondFailedSameFingerprint.models.find(model => model.id === "static-updated")).toMatchObject({
+			name: "Dynamic Live Update",
+			contextWindow: 256_000,
+			maxTokens: 32_768,
+		});
+	});
+
+	test("sanitizes legacy authoritative overlay caches on online-if-uncached when no dynamic fetcher is configured", async () => {
+		const cacheDbPath = await makeTempDbPath("veyyon-additive-auth-no-fetcher-");
+		const staticModel = makeSpec("static-model", {
+			name: "Static Curated",
+			contextWindow: 100_000,
+			maxTokens: 16_384,
+		});
+		const legacyOverlayOverride = makeSpec("static-model", {
+			name: "Legacy Overlay Override",
+			contextWindow: 500,
+			maxTokens: 256,
+		});
+		const overlayExtra = makeSpec("overlay-extra", {
+			name: "Overlay Extra",
+		});
+
+		const seeded = await resolveProviderModels(
+			{
+				providerId: PROVIDER_ID,
+				cacheDbPath,
+				staticModels: [staticModel],
+				dynamicModelsAuthoritative: true,
+				modelsDev: {
+					fetch: async () => [legacyOverlayOverride, overlayExtra],
+					map: payload => payload,
+				},
+			},
+			"online",
+		);
+		expect(seeded.models.find(model => model.id === "static-model")).toMatchObject({
+			name: "Legacy Overlay Override",
+			contextWindow: 500,
+		});
+
+		let additiveOverlayFetches = 0;
+		const resolved = await resolveProviderModels(
+			{
+				providerId: PROVIDER_ID,
+				cacheDbPath,
+				staticModels: [staticModel],
+				dynamicModelsAuthoritative: true,
+				modelsDev: {
+					additiveOnly: true,
+					fetch: async () => {
+						additiveOverlayFetches++;
+						return [];
+					},
+					map: payload => payload,
+				},
+			},
+			"online-if-uncached",
+		);
+
+		expect(additiveOverlayFetches).toBe(0);
+		expect(resolved.stale).toBe(false);
+		expect(resolved.models.map(model => model.id)).toEqual(["static-model", "overlay-extra"]);
+		expect(resolved.models.find(model => model.id === "static-model")).toMatchObject({
+			name: "Static Curated",
+			contextWindow: 100_000,
+			maxTokens: 16_384,
+		});
+		expect(resolved.models.find(model => model.id === "overlay-extra")).toMatchObject({
+			name: "Overlay Extra",
+		});
+	});
 });

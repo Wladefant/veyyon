@@ -232,7 +232,9 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	) {
 		const cachedModels = passModelList<TApi>(cache.models);
 		const resolvedModels =
-			additiveStaticModelIds && legacyAdditiveFingerprintMatches && !dynamicModelsAuthoritative
+			additiveStaticModelIds &&
+			legacyAdditiveFingerprintMatches &&
+			!(dynamicModelsAuthoritative && hasDynamicFetcher)
 				? mergeDynamicModels(
 						staticModels,
 						cachedModels.filter(model => !additiveStaticModelIds.has(model.id)),
@@ -262,11 +264,12 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				options.dropCachedModelIdsOnStaticMismatch,
 			);
 	// Additive shared-catalog rows may only introduce IDs. Strip static-id rows
-	// from overlay-only caches or legacy caches written before additive mode was
-	// enabled, while preserving legitimate dynamic overrides stored in additive
-	// caches for providers with a dynamic fetcher.
+	// from overlay-only caches, legacy caches written before additive mode was
+	// enabled, or caches written against a different static catalog fingerprint,
+	// while preserving legitimate dynamic overrides stored in same-fingerprint
+	// additive caches for providers with a dynamic fetcher.
 	const cacheModels =
-		additiveStaticModelIds && shouldSanitizeAdditiveCache(hasDynamicFetcher, cache?.staticFingerprint)
+		additiveStaticModelIds && shouldSanitizeAdditiveCache(hasDynamicFetcher, cacheFingerprintMatches)
 			? preparedCacheModels.filter(model => !additiveStaticModelIds.has(model.id))
 			: preparedCacheModels;
 	const dynamicModels = fetchedDynamicModels?.models ?? [];
@@ -338,8 +341,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				options.dropCachedModelIdsOnStaticMismatch,
 			);
 			const latestCacheModels =
-				additiveStaticModelIds &&
-				shouldSanitizeAdditiveCache(hasDynamicFetcher, effectiveLatestCache?.staticFingerprint)
+				additiveStaticModelIds && shouldSanitizeAdditiveCache(hasDynamicFetcher, latestCacheFingerprintMatches)
 					? preparedLatestCacheModels.filter(model => !additiveStaticModelIds.has(model.id))
 					: preparedLatestCacheModels;
 			const fallbackSnapshotModels = collapseBuiltModelVariants(
@@ -495,16 +497,8 @@ function prepareCacheModelsForStaticMismatch<TApi extends Api>(
 	return sanitizedModels;
 }
 
-function isCacheWrittenAdditiveOnly(staticFingerprint: string | undefined): boolean {
-	if (!staticFingerprint) {
-		return false;
-	}
-	const overlay = staticFingerprint.split(":")[2];
-	return overlay === "additive" || overlay === "enrich-additive";
-}
-
-function shouldSanitizeAdditiveCache(hasDynamicFetcher: boolean, cacheStaticFingerprint: string | undefined): boolean {
-	return !hasDynamicFetcher || !isCacheWrittenAdditiveOnly(cacheStaticFingerprint);
+function shouldSanitizeAdditiveCache(hasDynamicFetcher: boolean, cacheFingerprintMatches: boolean): boolean {
+	return !hasDynamicFetcher || !cacheFingerprintMatches;
 }
 
 function mergeDynamicModels<TApi extends Api>(
