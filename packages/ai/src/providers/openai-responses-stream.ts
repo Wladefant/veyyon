@@ -692,19 +692,47 @@ function responsesFailureMessage(
 	return "Unknown error (no error details in response)";
 }
 
+function normalizeResponsesErrorField(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const trimmed = value.trim();
+	return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function extractResponsesErrorCode(error: { code?: unknown; type?: unknown } | null | undefined): string | undefined {
+	return normalizeResponsesErrorField(error?.code) ?? normalizeResponsesErrorField(error?.type);
+}
+
+function extractResponsesErrorParam(error: unknown): string | undefined {
+	if (typeof error !== "object" || error === null) return undefined;
+	return normalizeResponsesErrorField((error as { param?: unknown }).param);
+}
+
 /** The error a Responses `error` event reports. */
 function responsesErrorEventError(event: ResponsesEvent<"error">, provider: string): AIError.ProviderResponseError {
-	// Error events carry either a nested `error` object or the code/message
+	// Error events carry either a nested `error` object or the code/message/param
 	// fields inline, depending on the backend.
 	const errorEvent = event as {
-		error?: { code?: unknown; message?: unknown };
+		error?: { code?: unknown; type?: unknown; param?: unknown; message?: unknown };
 		code?: unknown;
+		param?: unknown;
 		message?: unknown;
 	};
 	const err = errorEvent.error ?? errorEvent;
-	const code = err.code ?? "unknown";
-	const message = err.message ?? "no message";
-	return new AIError.ProviderResponseError(`Error Code ${code}: ${message}`, { provider, kind: "output" });
+	const code = err.code ?? errorEvent.code ?? "unknown";
+	const message = err.message ?? errorEvent.message ?? "no message";
+	// Do not fall back to `errorEvent.type`, which is the SSE event discriminant ("error").
+	const structuredCode =
+		normalizeResponsesErrorField(errorEvent.error?.code) ??
+		normalizeResponsesErrorField(errorEvent.code) ??
+		normalizeResponsesErrorField(errorEvent.error?.type);
+	const structuredParam =
+		normalizeResponsesErrorField(errorEvent.error?.param) ?? normalizeResponsesErrorField(errorEvent.param);
+	return new AIError.ProviderResponseError(`Error Code ${code}: ${message}`, {
+		provider,
+		kind: "output",
+		code: structuredCode,
+		param: structuredParam,
+	});
 }
 
 /** The authoritative final arguments of a function call: its `.done` arguments, the item's own, or the streamed buffer. */
@@ -787,7 +815,12 @@ class ResponsesStreamDecoder<TApi extends Api> {
 					(event.response as ResponsesStatusDetailsView | undefined)?.status_details?.error;
 				throw new AIError.ProviderResponseError(
 					responsesFailureMessage(error, event.response?.incomplete_details?.reason),
-					{ provider: this.#model.provider, kind: "output" },
+					{
+						provider: this.#model.provider,
+						kind: "output",
+						code: extractResponsesErrorCode(error),
+						param: extractResponsesErrorParam(error),
+					},
 				);
 			}
 			default: {
@@ -1151,13 +1184,15 @@ class ResponsesStreamDecoder<TApi extends Api> {
 		output.stopReason = mapOpenAIResponsesStopReason(response?.status);
 		if (response?.status === "failed" || response?.status === "cancelled") {
 			const statusDetails = (response as ResponsesStatusDetailsView).status_details;
+			const error = response.error ?? statusDetails?.error;
 			throw new AIError.ProviderResponseError(
-				responsesFailureMessage(
-					response.error ?? statusDetails?.error,
-					response.incomplete_details?.reason,
-					statusDetails?.reason,
-				),
-				{ provider: model.provider, kind: "output" },
+				responsesFailureMessage(error, response.incomplete_details?.reason, statusDetails?.reason),
+				{
+					provider: model.provider,
+					kind: "output",
+					code: extractResponsesErrorCode(error),
+					param: extractResponsesErrorParam(error),
+				},
 			);
 		}
 		if (response?.status === "incomplete" && response.incomplete_details?.reason === "content_filter") {

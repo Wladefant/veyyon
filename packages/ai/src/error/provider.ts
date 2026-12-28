@@ -21,6 +21,10 @@ export type ProviderResponseErrorKind =
 export interface ProviderResponseErrorOptions {
 	provider?: string;
 	kind?: ProviderResponseErrorKind;
+	/** Machine-readable provider error code, when the response or stream event carried one. */
+	code?: string;
+	/** Structured request parameter name reported by the provider error, when present. */
+	param?: string;
 	cause?: unknown;
 }
 
@@ -60,12 +64,16 @@ export const PROVIDER_RESPONSE_RETRYABLE: Record<ProviderResponseErrorKind, bool
 export class ProviderResponseError extends Error {
 	readonly provider: string | undefined;
 	readonly kind: ProviderResponseErrorKind;
+	readonly code: string | undefined;
+	readonly param: string | undefined;
 
 	constructor(message: string, options: ProviderResponseErrorOptions = {}) {
 		super(message, options.cause === undefined ? undefined : { cause: options.cause });
 		this.name = "ProviderResponseError";
 		this.provider = options.provider;
 		this.kind = options.kind ?? "output";
+		this.code = options.code;
+		this.param = options.param;
 		// A safety filter block is terminal and intentionally non-retryable.
 		if (this.kind === "content-blocked") attach(this, create(Flag.ContentBlocked));
 		else if (this.kind === "empty-body" || this.kind === "empty-output")

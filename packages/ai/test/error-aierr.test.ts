@@ -102,6 +102,17 @@ describe("AIError.classify — structural provider errors", () => {
 		const err = new AIError.ProviderResponseError("upstream error", { provider: "google", kind: "output" });
 		expect(AIError.retriable(AIError.classify(err))).toBe(false);
 	});
+
+	it("preserves structured code and param on ProviderResponseError", () => {
+		const err = new AIError.ProviderResponseError("Error Code invalid_value: Invalid value", {
+			provider: "openai",
+			kind: "output",
+			code: "invalid_value",
+			param: "previous_response_id",
+		});
+		expect(err.code).toBe("invalid_value");
+		expect(err.param).toBe("previous_response_id");
+	});
 });
 
 describe("AIError.finalize", () => {
@@ -150,5 +161,51 @@ describe("aierr flag helpers", () => {
 	it("treats transient and usageLimit ids as retryable", () => {
 		expect(AIError.retriable(AIError.create(AIError.Flag.Transient))).toBe(true);
 		expect(AIError.retriable(AIError.create(AIError.Flag.UsageLimit))).toBe(true);
+	});
+});
+
+describe("OpenAIHttpError.parseEnvelope", () => {
+	it("preserves top-level code alongside message on flat compat envelopes", () => {
+		expect(
+			AIError.OpenAIHttpError.parseEnvelope(
+				{ code: "invalid_prompt", message: "Blocked" },
+				'{"code":"invalid_prompt"}',
+			),
+		).toEqual({
+			detail: "Blocked",
+			code: "invalid_prompt",
+		});
+	});
+
+	it("preserves top-level code on string-error and code-only envelopes", () => {
+		expect(AIError.OpenAIHttpError.parseEnvelope({ error: "Blocked", code: "invalid_prompt" }, undefined)).toEqual({
+			detail: "Blocked",
+			code: "invalid_prompt",
+		});
+		expect(AIError.OpenAIHttpError.parseEnvelope({ code: "invalid_prompt" }, '{"code":"invalid_prompt"}')).toEqual({
+			detail: '{"code":"invalid_prompt"}',
+			code: "invalid_prompt",
+		});
+	});
+
+	it("prefers error.code over top-level code and type fallbacks, ignoring blank codes", () => {
+		expect(
+			AIError.OpenAIHttpError.parseEnvelope(
+				{ error: { code: "invalid_value", type: "invalid_request_error", message: "Bad field" }, code: "ignored" },
+				undefined,
+			),
+		).toEqual({
+			detail: "Bad field",
+			code: "invalid_value",
+		});
+		expect(
+			AIError.OpenAIHttpError.parseEnvelope(
+				{ error: { code: "   ", type: "invalid_request_error", message: "Blocked" }, code: "invalid_prompt" },
+				undefined,
+			),
+		).toEqual({
+			detail: "Blocked",
+			code: "invalid_prompt",
+		});
 	});
 });

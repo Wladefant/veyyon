@@ -347,15 +347,124 @@ function buildOpenAIResponsesChainedParams(
 	return { params };
 }
 
+const STALE_PREVIOUS_RESPONSE_CODES = new Set(["previous_response_not_found", "codex_previous_response_stale"]);
+
+const STALE_PREVIOUS_RESPONSE_GENERIC_CODES = new Set([
+	"invalid_request_error",
+	"invalid_request",
+	"invalid_value",
+	"unsupported_parameter",
+	"unknown_parameter",
+	"not_found",
+	"not_found_error",
+	"bad_request",
+	"bad_request_error",
+]);
+
+const STALE_PREVIOUS_RESPONSE_PARAM_CODES = new Set([
+	"invalid_value",
+	"unsupported_parameter",
+	"unknown_parameter",
+	"not_found",
+	"not_found_error",
+]);
+
+const STALE_PREVIOUS_RESPONSE_AFTER_PATTERN =
+	/(?<!\b(?:in|from)\s+)(?<!\b(?:in|from)\s+the\s+)\bprevious[ _]?response(?:_id|\s+id)?\b['"`]?(?:[\s,]+(?:anchor|parameter|param|value|field|argument|with|id|provided|supplied|given|specified|passed|sent|referenced|requested|you|that|which|is|was|were|has|have|been|may|might|could|cannot|no|longer|be|or|['"`][^\s'"]+['"`]|resp_[a-z0-9_-]+))*[\s:'"`]*\b(?:not[ _]?found|not\s+be\s+found|not\s+supported|unsupported|invalid|expired|stale|no\s+longer\s+valid|not\s+valid|does\s+not\s+exist)\b/i;
+
+const STALE_PREVIOUS_RESPONSE_BEFORE_PATTERN =
+	/\b(?:not[ _]?found|not\s+find|not\s+supported|unsupported|invalid|expired|stale)\b(?:\s+(?:the|a|an|provided|supplied|given|specified|passed|sent|referenced|requested|parameter|param|value|field|argument|id|for|of|with))*[\s:'"`]*\bprevious[ _]?response(?:_id|\s+id)?\b/i;
+
+function extractStructuredOpenAIResponsesErrorParam(error: Error): string | undefined {
+	if (error instanceof AIError.ProviderResponseError) {
+		const providerParam = normalizeErrorCode(error.param);
+		if (providerParam) return providerParam;
+	}
+	const direct = normalizeErrorCode((error as { param?: unknown }).param);
+	if (direct) return direct;
+	const nested = normalizeErrorCode((error as { error?: { param?: unknown } | null }).error?.param);
+	if (nested) return nested;
+	if (error instanceof OpenAIHttpError) {
+		const bodyJson = error.captured.bodyJson;
+		if (typeof bodyJson === "object" && bodyJson !== null) {
+			const envelope = bodyJson as { param?: unknown; error?: { param?: unknown } | null };
+			return normalizeErrorCode(envelope.error?.param) ?? normalizeErrorCode(envelope.param);
+		}
+	}
+	return undefined;
+}
+
+function extractOpenAIResponsesErrorDetail(error: Error, structuredCode: string | undefined): string {
+	if (error instanceof OpenAIHttpError) {
+		const { detail } = OpenAIHttpError.parseEnvelope(error.captured.bodyJson, error.captured.bodyText);
+		if (detail !== undefined && detail.trim().length > 0) {
+			return detail;
+		}
+	}
+	const message = error.message;
+	const withoutErrorCodePrefix = message.replace(/^Error\s+Code\s+[^\s:]+\s*:\s*/i, "");
+	if (withoutErrorCodePrefix !== message) {
+		return withoutErrorCodePrefix;
+	}
+	if (structuredCode !== undefined && message.slice(0, structuredCode.length).toLowerCase() === structuredCode) {
+		const rest = message.slice(structuredCode.length);
+		if (/^\s*:\s*/.test(rest)) {
+			return rest.replace(/^\s*:\s*/, "");
+		}
+	}
+	return message.replace(/^(?:\d{3}\s+|unknown\s*:\s*)/i, "");
+}
+
 function isOpenAIResponsesStalePreviousResponseError(error: unknown): boolean {
 	if (!(error instanceof Error)) return false;
-	if ((error as { code?: string }).code === "previous_response_not_found") return true;
-	// "unsupported" covers endpoints that reject the parameter outright
-	// (e.g. "Unsupported parameter: previous_response_id").
-	return (
-		/previous[ _]?response/i.test(error.message) &&
-		/not[ _]?found|invalid|expired|stale|unsupported/i.test(error.message)
-	);
+	const structuredCode = extractStructuredOpenAIResponsesErrorCode(error)?.toLowerCase();
+	if (structuredCode !== undefined) {
+		if (STALE_PREVIOUS_RESPONSE_CODES.has(structuredCode)) return true;
+		if (!STALE_PREVIOUS_RESPONSE_GENERIC_CODES.has(structuredCode)) return false;
+	}
+	const structuredParam = extractStructuredOpenAIResponsesErrorParam(error)?.toLowerCase();
+	if (structuredParam !== undefined) {
+		if (structuredParam !== "previous_response_id") return false;
+		if (structuredCode !== undefined && STALE_PREVIOUS_RESPONSE_PARAM_CODES.has(structuredCode)) {
+			return true;
+		}
+	}
+	// Message-based fallback for generic or unstructured errors (e.g.
+	// "Previous response with id '...' not found", "Invalid 'previous_response_id'",
+	// or "Unsupported parameter: previous_response_id"). Strip transport/code
+	// prefixes first so an unrelated code like `invalid_value` cannot match as
+	// message text.
+	const detail = extractOpenAIResponsesErrorDetail(error, structuredCode);
+	return STALE_PREVIOUS_RESPONSE_AFTER_PATTERN.test(detail) || STALE_PREVIOUS_RESPONSE_BEFORE_PATTERN.test(detail);
+}
+
+const INVALID_PROMPT_MESSAGE_CODE_PATTERN =
+	/(?:^\s*(?:\d{3}\s+)?(?:error\s+code\s+)?invalid_prompt\s*:|(?:^|[\s,{([])["']?code["']?\s*[:=]\s*["']?invalid_prompt["']?(?=$|[\s,})\];]))/i;
+
+function normalizeErrorCode(code: unknown): string | undefined {
+	if (typeof code !== "string") return undefined;
+	const trimmed = code.trim();
+	return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function extractStructuredOpenAIResponsesErrorCode(error: Error): string | undefined {
+	const direct = normalizeErrorCode((error as { code?: unknown }).code);
+	if (direct) return direct;
+	const nested = normalizeErrorCode((error as { error?: { code?: unknown } | null }).error?.code);
+	if (nested) return nested;
+	if (error instanceof OpenAIHttpError) {
+		return normalizeErrorCode(OpenAIHttpError.parseEnvelope(error.captured.bodyJson, undefined).code);
+	}
+	return undefined;
+}
+
+function isOpenAIResponsesInvalidPromptError(error: unknown): boolean {
+	if (!(error instanceof Error)) return false;
+	const structuredCode = extractStructuredOpenAIResponsesErrorCode(error);
+	if (structuredCode !== undefined) {
+		return structuredCode.toLowerCase() === "invalid_prompt";
+	}
+	return INVALID_PROMPT_MESSAGE_CODE_PATTERN.test(error.message);
 }
 
 function registerOpenAIResponsesChainStaleFailure(chain: OpenAIResponsesChainState, error: unknown): void {
@@ -550,6 +659,7 @@ class OpenAIResponsesStreamRun {
 	/** Set once a rejection dropped strict tools; every later rebuild of this call keeps them off. */
 	#strictToolsDisabled = false;
 	#encryptedReasoningRetryAvailable = true;
+	#chainReplayAvailable = true;
 	readonly #attemptState: OpenAIResponsesAttemptState;
 	readonly #preparedRequests = new WeakMap<
 		OpenAIResponsesSamplingParams,
@@ -797,18 +907,26 @@ class OpenAIResponsesStreamRun {
 			);
 			return this.#chainAttempt(built.params, built.strictToolsApplied);
 		}
-		return this.#replayAttempt(plan, error);
+		const replayAttempt = this.#tryReplayAttempt(plan, error);
+		if (replayAttempt) return replayAttempt;
+		throw error;
 	}
 
 	/**
-	 * The server rejected the chain baseline: reset it, count the failure (or disable chaining
-	 * outright on Zero Data Retention), and replay the full transcript. The replay carries no
-	 * `previous_response_id`, so this rung cannot repeat. Rethrows `error` for any other rejection.
+	 * The server rejected a chained request (stale `previous_response_id`, Zero Data Retention,
+	 * or a blocked stateful `invalid_prompt`): reset the chain baseline and replay the full
+	 * transcript once without `previous_response_id`. Returns undefined for any other rejection
+	 * or once the single replay has already been used.
 	 */
-	#replayAttempt(plan: OpenAIResponsesRequestPlan, error: unknown): OpenAIResponsesAttempt {
+	#tryReplayAttempt(plan: OpenAIResponsesRequestPlan, error: unknown): OpenAIResponsesAttempt | undefined {
 		const chain = this.#chainState;
-		if (!chain || !this.#sentPreviousResponseId || this.#abortTracker.requestSignal.aborted) {
-			throw error;
+		if (
+			!this.#chainReplayAvailable ||
+			!chain ||
+			!this.#sentPreviousResponseId ||
+			this.#abortTracker.requestSignal.aborted
+		) {
+			return undefined;
 		}
 		const zdrRejection =
 			error instanceof Error &&
@@ -818,9 +936,17 @@ class OpenAIResponsesStreamRun {
 			markOpenAIResponsesChainZeroDataRetention(chain, error);
 		} else if (isOpenAIResponsesStalePreviousResponseError(error)) {
 			registerOpenAIResponsesChainStaleFailure(chain, error);
+		} else if (isOpenAIResponsesInvalidPromptError(error)) {
+			resetOpenAIResponsesChainState(chain);
+			logger.debug("OpenAI responses stateful prompt blocked (invalid_prompt); retrying with full transcript", {
+				provider: this.model.provider,
+				model: this.model.id,
+				error: errorMessage(error),
+			});
 		} else {
-			throw error;
+			return undefined;
 		}
+		this.#chainReplayAvailable = false;
 		this.#sentPreviousResponseId = undefined;
 		const { params, strictToolsApplied } = buildParams(
 			this.model,
@@ -833,9 +959,10 @@ class OpenAIResponsesStreamRun {
 			this.#attemptState.dropEncryptedReasoning,
 		);
 		// Only ZDR forces `store: false` (the org never persists responses). A
-		// non-ZDR stale baseline is transient, so keep storing: the full-context
-		// retry must be chainable next turn, and the consecutive stale-failure
-		// breaker only trips when each retry stores and the next turn re-chains.
+		// non-ZDR stale baseline or blocked stateful prompt is turn-specific, so
+		// keep storing: the full-context retry must be chainable next turn, and
+		// the consecutive stale-failure breaker only trips when each retry stores
+		// and the next turn re-chains.
 		params.store = !zdrRejection;
 		return { params, chained: { params }, strictToolsApplied };
 	}
@@ -975,22 +1102,23 @@ class OpenAIResponsesStreamRun {
 				const failure = abortTracker.getLocalAbortReason() ?? error;
 				const replaySafe =
 					!sawReplayUnsafe && !abortTracker.requestSignal.aborted && !abortTracker.wasCallerAbort();
-				// An in-stream refusal of replayed encrypted reasoning, before any output.
-				const encryptedReasoningRetryAttempt = replaySafe
-					? this.#retryWithoutEncryptedReasoning(plan, attempt, failure)
+				// An in-stream refusal of replayed encrypted reasoning or a rejected
+				// chained request (e.g. `invalid_prompt`), before any replay-unsafe output.
+				const immediateRetryAttempt = replaySafe
+					? (this.#retryWithoutEncryptedReasoning(plan, attempt, failure) ?? this.#tryReplayAttempt(plan, failure))
 					: undefined;
 				const canRetryTransient =
 					replaySafe &&
 					retryAttempt < OPENAI_RESPONSES_MAX_TRANSIENT_STREAM_RETRIES &&
 					isRetryableOpenAIResponsesStreamFailure(failure);
-				if (!encryptedReasoningRetryAttempt && !canRetryTransient) {
+				if (!immediateRetryAttempt && !canRetryTransient) {
 					forwardEvents();
 					throw failure;
 				}
 				this.#resetOutputForRetry();
-				if (encryptedReasoningRetryAttempt) {
+				if (immediateRetryAttempt) {
 					if (abortTracker.wasCallerAbort()) throw new AIError.RequestAbortError();
-					const reopened = await this.#open(plan, encryptedReasoningRetryAttempt);
+					const reopened = await this.#open(plan, immediateRetryAttempt);
 					handle = reopened.handle;
 					attempt = reopened.attempt;
 					continue;
