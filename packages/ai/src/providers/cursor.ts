@@ -2249,6 +2249,7 @@ async function applyToolResultHandler(
 }
 
 const UTF8_STRICT_DECODER = new TextDecoder("utf-8", { fatal: true });
+const PROTOBUF_UTF8_STRICT_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 function parseStrictJsonString(text: string): unknown {
 	const trimmed = text.trim();
@@ -2348,7 +2349,7 @@ function readStrictBytes(bytes: Uint8Array, cursor: WireCursor): Uint8Array {
 }
 
 function readStrictString(bytes: Uint8Array, cursor: WireCursor): string {
-	return UTF8_STRICT_DECODER.decode(readStrictBytes(bytes, cursor));
+	return PROTOBUF_UTF8_STRICT_DECODER.decode(readStrictBytes(bytes, cursor));
 }
 
 function readStrictDouble(bytes: Uint8Array, cursor: WireCursor): number {

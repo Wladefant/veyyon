@@ -974,4 +974,31 @@ describe("Cursor MCP argument decoding and replay normalization (Refs #107)", ()
 		}
 		expect(cursor).toBe(0);
 	});
+
+	it("preserves leading U+FEFF (BOM) in protobuf strings and struct map keys", () => {
+		const bomStringBytes = new Uint8Array([0x1a, 0x04, 0xef, 0xbb, 0xbf, 0x61]);
+		expect(decodeMcpArgValue(bomStringBytes)).toBe("\uFEFFa");
+
+		const structWithBomKeys = toBinary(
+			ValueSchema,
+			create(ValueSchema, {
+				kind: {
+					case: "structValue",
+					value: create(StructSchema, {
+						fields: {
+							a: create(ValueSchema, { kind: { case: "stringValue", value: "plain" } }),
+							"\uFEFFa": create(ValueSchema, { kind: { case: "stringValue", value: "\uFEFFbom" } }),
+						},
+					}),
+				},
+			}),
+		);
+		const decoded = decodeMcpArgValue(structWithBomKeys) as Record<string, unknown>;
+		expect(Object.hasOwn(decoded, "a")).toBe(true);
+		expect(Object.hasOwn(decoded, "\uFEFFa")).toBe(true);
+		expect(decoded).toEqual({
+			a: "plain",
+			"\uFEFFa": "\uFEFFbom",
+		});
+	});
 });
