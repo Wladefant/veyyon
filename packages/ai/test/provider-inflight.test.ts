@@ -22,6 +22,7 @@ let limiterRoot: string | undefined;
 afterEach(async () => {
 	clearCustomApis();
 	configureProviderMaxInFlightRequests(undefined);
+	__providerInFlightForTesting.setTestHooks(undefined);
 	__providerInFlightForTesting.setRoot(undefined);
 	if (limiterRoot !== undefined) {
 		await fs.rm(limiterRoot, { recursive: true, force: true });
@@ -166,6 +167,157 @@ describe("provider in-flight request limits", () => {
 					entry.path === leasePath,
 			),
 		).toBe(true);
+	});
+
+	test("does not recreate a released lease when a stalled heartbeat and queued beat settle after flush timeout", async () => {
+		registerMockApi();
+		const providerDir = limiterDir("tests");
+		const firstStarted = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<void>();
+		const heartbeatStarted = Promise.withResolvers<void>();
+		const releaseHeartbeat = Promise.withResolvers<void>();
+		let callIndex = 0;
+		let heartbeatWrites = 0;
+		let stalledWriteFinished = false;
+		let acquiredLease: { path: string; beat: () => Promise<void> } | undefined;
+
+		__providerInFlightForTesting.setTestHooks({
+			heartbeatFlushTimeoutMs: 25,
+			onLeaseAcquired(lease) {
+				if (acquiredLease === undefined) acquiredLease = lease;
+			},
+			async writeHeartbeatInfo(_dir, _token, defaultWrite) {
+				heartbeatWrites++;
+				if (heartbeatWrites === 1) {
+					heartbeatStarted.resolve();
+					await releaseHeartbeat.promise;
+				}
+				await defaultWrite();
+				if (heartbeatWrites === 1) stalledWriteFinished = true;
+			},
+		});
+
+		const mock = createMockModel({
+			provider: "tests",
+			handler: async () => {
+				callIndex++;
+				if (callIndex === 1) {
+					firstStarted.resolve();
+					await releaseFirst.promise;
+				}
+				return { content: [`reply ${callIndex}`] };
+			},
+		});
+
+		const first = streamSimple(mock.model, context(), { maxInFlightRequests: { tests: 1 } });
+		const firstResult = first.result();
+		await firstStarted.promise;
+
+		expect(acquiredLease).toBeDefined();
+		const firstBeat = acquiredLease!.beat();
+		await heartbeatStarted.promise;
+		// Queue a second heartbeat behind the stalled one before release starts.
+		const secondBeat = acquiredLease!.beat();
+
+		releaseFirst.resolve();
+		const firstMessage = await firstResult;
+		expect(firstMessage.content).toEqual([{ type: "text", text: "reply 1" }]);
+
+		// Flush timed out and release removed the lease directory before the request finished.
+		const entriesAfterRelease = await fs.readdir(providerDir, { withFileTypes: true });
+		expect(entriesAfterRelease.filter(entry => entry.isDirectory())).toHaveLength(0);
+
+		// Now unblock the stalled heartbeat; its late atomic write recreates the directory
+		// momentarily, post-write cleanup must remove it, and the queued second beat must not run.
+		releaseHeartbeat.resolve();
+		await Promise.all([firstBeat, secondBeat]);
+
+		expect(stalledWriteFinished).toBe(true);
+		expect(heartbeatWrites).toBe(1);
+		const entriesAfterStalledBeat = await fs.readdir(providerDir, { withFileTypes: true });
+		expect(entriesAfterStalledBeat.filter(entry => entry.isDirectory())).toHaveLength(0);
+
+		// A subsequent request with limit 1 must acquire the permit immediately instead of
+		// waiting 30s for a recreated lease to go stale.
+		__providerInFlightForTesting.setTestHooks(undefined);
+		const second = streamSimple(mock.model, context(), { maxInFlightRequests: { tests: 1 } });
+		const secondMessage = await Promise.race([
+			second.result(),
+			delay(2_000).then(() => {
+				throw new Error("Timed out waiting for subsequent request to acquire permit");
+			}),
+		]);
+		expect(secondMessage.content).toEqual([{ type: "text", text: "reply 2" }]);
+		expect(mock.calls).toHaveLength(2);
+	});
+
+	test("cleans up a lease directory left behind when a stalled heartbeat fails after flush timeout", async () => {
+		registerMockApi();
+		const providerDir = limiterDir("tests");
+		const firstStarted = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<void>();
+		const heartbeatStarted = Promise.withResolvers<void>();
+		const releaseHeartbeat = Promise.withResolvers<void>();
+		let callIndex = 0;
+		let heartbeatWrites = 0;
+		let acquiredLease: { path: string; beat: () => Promise<void> } | undefined;
+
+		__providerInFlightForTesting.setTestHooks({
+			heartbeatFlushTimeoutMs: 25,
+			onLeaseAcquired(lease) {
+				if (acquiredLease === undefined) acquiredLease = lease;
+			},
+			async writeHeartbeatInfo(dir) {
+				heartbeatWrites++;
+				if (heartbeatWrites === 1) {
+					heartbeatStarted.resolve();
+					await releaseHeartbeat.promise;
+					await fs.mkdir(dir, { recursive: true });
+					throw new Error("late heartbeat write failed after mkdir");
+				}
+			},
+		});
+
+		const mock = createMockModel({
+			provider: "tests",
+			handler: async () => {
+				callIndex++;
+				if (callIndex === 1) {
+					firstStarted.resolve();
+					await releaseFirst.promise;
+				}
+				return { content: [`reply ${callIndex}`] };
+			},
+		});
+
+		const first = streamSimple(mock.model, context(), { maxInFlightRequests: { tests: 1 } });
+		const firstResult = first.result();
+		await firstStarted.promise;
+
+		const firstBeat = acquiredLease!.beat();
+		await heartbeatStarted.promise;
+		const secondBeat = acquiredLease!.beat();
+
+		releaseFirst.resolve();
+		await firstResult;
+
+		releaseHeartbeat.resolve();
+		await Promise.all([firstBeat, secondBeat]);
+
+		expect(heartbeatWrites).toBe(1);
+		const entriesAfterFailure = await fs.readdir(providerDir, { withFileTypes: true });
+		expect(entriesAfterFailure.filter(entry => entry.isDirectory())).toHaveLength(0);
+
+		__providerInFlightForTesting.setTestHooks(undefined);
+		const second = streamSimple(mock.model, context(), { maxInFlightRequests: { tests: 1 } });
+		const secondMessage = await Promise.race([
+			second.result(),
+			delay(2_000).then(() => {
+				throw new Error("Timed out waiting for subsequent request to acquire permit");
+			}),
+		]);
+		expect(secondMessage.content).toEqual([{ type: "text", text: "reply 2" }]);
+		expect(mock.calls).toHaveLength(2);
 	});
 
 	test("times out a stalled lease removal, announces the leak, and still wakes waiters", async () => {
