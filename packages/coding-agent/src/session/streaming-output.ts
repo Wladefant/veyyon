@@ -490,12 +490,59 @@ export const MIDDLE_ELISION_MAX_BYTES =
 	) + 2;
 
 /**
+ * `window`, or the bytes of `content` up to `maxBytes` when a line too long for the byte budget left
+ * the window with nothing but blank lines, LF or CRLF. The cut spans the same budget and reaches into
+ * that line. When it reaches no character of it, the window keeps only its whole lines, and none at
+ * all if the long line is the outermost one: a line is never counted as kept when nothing of it was.
+ */
+function recoverLongLine(
+	window: TruncationResult,
+	side: "head" | "tail",
+	content: string,
+	maxBytes: number,
+): TruncationResult {
+	if (window.truncatedBy !== "bytes" || /[^\r\n]/.test(window.content)) return window;
+	const lines = window.outputLines ?? 0;
+	const bytes = window.outputBytes ?? 0;
+	// `truncateTail` counts a partial last line even when the cut kept no character of it.
+	if (window.lastLinePartial) {
+		return bytes === 0 ? { ...window, outputLines: 0, lastLinePartial: false } : window;
+	}
+	const cut = side === "head" ? truncateHeadBytes(content, maxBytes) : truncateTailBytes(content, maxBytes);
+	// Past the whole blank lines, the cut must reach past the line break (`\n`, or `\r\n` before a
+	// trailing tail window) into the oversized line itself; otherwise no character of that line fit.
+	let sepBytes = 0;
+	if (lines > 0) {
+		const isCrlfTailSep =
+			side === "tail" &&
+			content.length > window.content.length + 1 &&
+			content[content.length - window.content.length - 2] === "\r";
+		sepBytes = isCrlfTailSep ? 2 : 1;
+	}
+	if (cut.bytes > bytes + sepBytes) {
+		return {
+			...window,
+			content: cut.text,
+			outputLines: countNewlines(cut.text) + 1,
+			outputBytes: cut.bytes,
+			lastLinePartial: true,
+			firstLineExceedsLimit: false,
+		};
+	}
+	return window;
+}
+
+/**
  * Truncate content keeping a head window and a tail window, eliding the middle.
  *
  * The combined output is `<head>\n<marker>\n<tail>` when truncation is needed.
  * `maxHeadBytes` defaults to `floor(maxBytes / 2)`; the tail receives the
  * remainder. Falls back to `truncateTail` / `truncateHead` if either side's
- * budget is empty or the content already fits.
+ * budget is empty. A side whose window a too-long line leaves without text keeps
+ * the bytes of its budget from that line, cut on a character boundary; the other
+ * side keeps whole lines. A side that keeps no line at all is left out together
+ * with its line break. The windows never overlap: content over the byte budget is
+ * longer than both together, and content over the line budget has a line in neither.
  */
 export function truncateMiddle(content: string, options: TruncationOptions = {}): TruncationResult {
 	const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
@@ -520,30 +567,39 @@ export function truncateMiddle(content: string, options: TruncationOptions = {})
 		return truncateHead(content, { maxBytes: headBytes, maxLines: headLines });
 	}
 
-	const head = truncateHead(content, { maxBytes: headBytes, maxLines: headLines });
-	const tail = truncateTail(content, { maxBytes: tailBytes, maxLines: tailLines });
+	const head = recoverLongLine(
+		truncateHead(content, { maxBytes: headBytes, maxLines: headLines }),
+		"head",
+		content,
+		headBytes,
+	);
+	const tail = recoverLongLine(
+		truncateTail(content, { maxBytes: tailBytes, maxLines: tailLines }),
+		"tail",
+		content,
+		tailBytes,
+	);
 
 	const headLinesKept = head.outputLines ?? 0;
 	const tailLinesKept = tail.outputLines ?? 0;
 	const headBytesKept = head.outputBytes ?? Buffer.byteLength(head.content, "utf-8");
 	const tailBytesKept = tail.outputBytes ?? Buffer.byteLength(tail.content, "utf-8");
 
-	// Head unusable (first line exceeds budget) → tail-only.
-	if (headLinesKept === 0 || head.firstLineExceedsLimit) return tail;
-	// Tail unusable → head-only.
-	if (tailLinesKept === 0) return head;
-	// A partial tail counts as a line even when most of its bytes are missing.
-	if (!tail.lastLinePartial && headLinesKept + tailLinesKept >= totalLines) {
+	// A partial line counts as a line even when most of its bytes are missing.
+	if (!head.lastLinePartial && !tail.lastLinePartial && headLinesKept + tailLinesKept >= totalLines) {
 		return noTruncResult(content, totalLines, totalBytes);
 	}
 
-	const elidedLines = totalLines - headLinesKept - tailLinesKept;
+	// Both windows count a line they each keep a part of, so the kept counts can exceed the total.
+	const elidedLines = Math.max(0, totalLines - headLinesKept - tailLinesKept);
 	// `totalBytes - headBytesKept - tailBytesKept` includes newline separators
 	// between the kept windows and the elided region; close enough for a notice.
 	const elidedBytes = Math.max(0, totalBytes - headBytesKept - tailBytesKept);
 	const marker = formatMiddleElisionMarker(elidedLines, elidedBytes);
-	const composed = `${head.content}\n${marker}\n${tail.content}`;
-	const markerBytes = Buffer.byteLength(marker, "utf-8");
+	// A kept empty line still gets its line break; a side that kept no line gets none.
+	const before = headLinesKept > 0 ? `${head.content}\n` : "";
+	const after = tailLinesKept > 0 ? `\n${tail.content}` : "";
+	const composed = `${before}${marker}${after}`;
 
 	return {
 		content: composed,
@@ -552,7 +608,7 @@ export function truncateMiddle(content: string, options: TruncationOptions = {})
 		totalLines,
 		totalBytes,
 		outputLines: headLinesKept + tailLinesKept + 1,
-		outputBytes: headBytesKept + tailBytesKept + markerBytes + 2,
+		outputBytes: Buffer.byteLength(composed, "utf-8"),
 		elidedLines,
 		elidedBytes,
 		headLines: headLinesKept,
