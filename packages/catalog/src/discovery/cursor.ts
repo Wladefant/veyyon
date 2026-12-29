@@ -22,6 +22,14 @@ const CURSOR_GET_USABLE_MODELS_PATH = "/agent.v1.AgentService/GetUsableModels";
 const CURSOR_MULTIMODAL_ID_PATTERN = /claude|gemini|gpt-|codex/;
 
 /**
+ * Versioned Cursor Grok families (`cursor-grok-4.5-*`, `cursor-grok-4.6-*`)
+ * are reasoning models whose `GetUsableModels` rows can omit `thinkingDetails`
+ * and have no bundled `models.json` reference. Non-versioned text models such
+ * as `grok-code-fast-2` stay outside this pattern.
+ */
+const CURSOR_GROK_REASONING_ID_PATTERN = /^cursor-grok-\d/i;
+
+/**
  * One model as `GetUsableModels` describes it.
  *
  * Read field by field. The schemas this file declared typed every field `unknown` and coerced
@@ -339,7 +347,8 @@ function normalizeCursorModel(
 	const tierBaseId = stripEffortTierSuffix(id);
 	const exactReference = references.get(id);
 	const reference = exactReference ?? (tierBaseId !== undefined ? references.get(tierBaseId) : undefined);
-	const reasoning = Boolean(details.thinkingDetails) || reference?.reasoning === true;
+	const reasoning =
+		Boolean(details.thinkingDetails) || reference?.reasoning === true || CURSOR_GROK_REASONING_ID_PATTERN.test(id);
 
 	// Limits never come from the bundled reference. A bundled cursor row is a row THIS provider
 	// published, so its window is whatever a discovery run assumed rather than anything Cursor

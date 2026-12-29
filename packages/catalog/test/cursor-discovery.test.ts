@@ -289,4 +289,23 @@ describe("fetchCursorUsableModels", () => {
 			}),
 		]);
 	});
+
+	it("marks versioned Cursor Grok models as reasoning without thinkingDetails or bundled references", async () => {
+		const response = create(GetUsableModelsResponseSchema, {
+			models: [
+				create(ModelDetailsSchema, { modelId: "cursor-grok-4.5-medium" }),
+				create(ModelDetailsSchema, { modelId: "cursor-grok-4.6-high" }),
+				create(ModelDetailsSchema, { modelId: "grok-code-fast-2" }),
+			],
+		});
+		const grokBaseUrl = await startCursorDiscoveryServer(toBinary(GetUsableModelsResponseSchema, response));
+
+		const models = await fetchCursorUsableModels({ apiKey: "test-token", baseUrl: grokBaseUrl, timeoutMs: 1_000 });
+		expect(models).not.toBeNull();
+		const byId = new Map((models ?? []).map(model => [model.id, model]));
+
+		expect(byId.get("cursor-grok-4.5-medium")?.reasoning).toBe(true);
+		expect(byId.get("cursor-grok-4.6-high")?.reasoning).toBe(true);
+		expect(byId.get("grok-code-fast-2")?.reasoning).toBe(false);
+	});
 });

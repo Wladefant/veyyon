@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- Cursor discovery marks versioned `cursor-grok-<version>` models as reasoning-capable even when `GetUsableModels` omits `thinkingDetails` and no bundled reference exists ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 466f769cc85a).
 - Scope the background Codex client version npm refresh fetch timeout through `withScopedTimeoutSignal` from `@veyyon/utils/scoped-timeout` so the backing timer is cancelled as soon as the refresh settles ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Fold per-tier `gemini-3.8-flash-{low,medium,high}` Cloud Code Assist deployments into the `gemini-3.8-flash` `google-level` family and align the `step-5-preview` StepFun static seed input modalities (`text`, `image`, `video`) with the bundled catalog ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Classify Gemini 4 named tiers (`neon`, `carbon`, `hydrogen`, `helium`) alongside `argon` and supply live-tier Cloud Code Assist `google-level` variant-collapse families so discovered SKUs route with `thinkingLevel` instead of falling back to `thinkingBudget` ([Refs #1284](https://github.com/Wladefant/veyyon/issues/1284)).
