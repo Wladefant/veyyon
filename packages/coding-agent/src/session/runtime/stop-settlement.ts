@@ -19,6 +19,7 @@ import {
 	mayContinueAtSettle,
 	type SettleContinuationState,
 } from "@veyyon/kernel/session/settle-continuation";
+import type { ToolChoiceQueue } from "@veyyon/kernel/session/tool-choice-queue";
 import { logger } from "@veyyon/utils";
 import type { GoalModeState } from "../../goals/state";
 import type { FinalizeReminders } from "./finalize-reminders";
@@ -49,6 +50,7 @@ export interface StopSettlementHost {
 	>;
 	readonly planMode: Pick<PlanModeRuntime, "enforceDecisionAtSettle">;
 	readonly todo: Pick<TodoRuntime, "checkCompletionAtSettle">;
+	readonly toolChoices: Pick<ToolChoiceQueue, "consumeLastServedLabel">;
 	readonly ownedJobs: Pick<OwnedAsyncJobs, "hasPendingWake">;
 	readonly stopHook: Pick<SessionStopHook, "run">;
 	/** Read at every settle: whether an active goal pre-empts the stop with a compaction check. */
@@ -242,26 +244,33 @@ export class StopSettlement {
 		// auto-continue prompt, queued-message drain, or the pause preventing a compaction loop.
 		if (compactionResult.continuationScheduled || compactionResult.automaticContinuationBlocked) return true;
 		// A capped empty stop still has stopReason "stop" (or "toolUse" without tool calls);
-		// rewind, plan-mode, and todo reminders must not restart it after recovery has declared
-		// the turn terminal.
+		// stop-time reminders must not restart it after recovery has declared the turn terminal.
 		const stopped = msg.stopReason !== "error" && emptyStopOutcome !== "terminal";
-		if (stopped && mayContinueAtSettle("rewind-checkpoint", settleState) && host.finalize.rewindBeforeYield()) {
-			return true;
+		if (!stopped) {
+			// Consume any served tool-choice label even though todo reconciliation is skipped, so a
+			// `user-force` label from this turn cannot leak onto the next ordinary turn.
+			host.toolChoices.consumeLastServedLabel();
+		} else {
+			if (mayContinueAtSettle("rewind-checkpoint", settleState) && host.finalize.rewindBeforeYield()) {
+				return true;
+			}
+			if (
+				mayContinueAtSettle("plan-mode-decision", settleState) &&
+				(await host.planMode.enforceDecisionAtSettle())
+			) {
+				return true;
+			}
+			// Called unconditionally at a normal stop: its first statement consumes the served tool-choice
+			// label, and skipping that leaks a `user-force` label onto the next turn. The hold is a
+			// parameter.
+			if (await host.todo.checkCompletionAtSettle(settleState)) return true;
 		}
-		if (
-			stopped &&
-			mayContinueAtSettle("plan-mode-decision", settleState) &&
-			(await host.planMode.enforceDecisionAtSettle())
-		) {
-			return true;
-		}
-		// Called unconditionally at a stop: its first statement consumes the served tool-choice label,
-		// and skipping that leaks a `user-force` label onto the next turn. The hold is a parameter.
-		if (stopped && (await host.todo.checkCompletionAtSettle(settleState))) return true;
 		// A pending async wake means this settle is a scheduling pause, not the terminal stop: the
 		// async-result delivery continues the loop and the real stop settles later, so the
 		// session_stop hook pass waits until the session is fully idle.
 		if (host.ownedJobs.hasPendingWake()) return true;
+		// A capped empty stop must not be revived by post-edit verification or code-review reminders.
+		if (emptyStopOutcome === "terminal") return false;
 		// Gated BEFORE the enforcer runs: it drains the ledger's one reminder as it reads it, so
 		// deferring from inside would spend the reminder it meant to keep.
 		if (mayContinueAtSettle("verification-evidence", settleState) && host.finalize.verificationBeforeFinalize()) {

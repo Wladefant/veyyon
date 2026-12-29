@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { Agent, type AgentMessage } from "@veyyon/agent-core";
+import { Agent, type AgentMessage, type AgentTool } from "@veyyon/agent-core";
 import type { AssistantMessage } from "@veyyon/ai";
 import { AuthStorage } from "@veyyon/ai/auth-storage";
 import { createMockModel, type MockModel, type MockResponse } from "@veyyon/ai/providers/mock";
@@ -18,8 +18,13 @@ import {
 	type StopRetriesAgent,
 } from "@veyyon/coding-agent/session/runtime/stop-retries";
 import { StopSettlement } from "@veyyon/coding-agent/session/runtime/stop-settlement";
+import {
+	CODE_REVIEW_REMINDER_TYPE,
+	VERIFICATION_EVIDENCE_REMINDER_TYPE,
+} from "@veyyon/coding-agent/session/verification-evidence-ledger";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { TempDir } from "@veyyon/utils";
+import { type } from "arktype";
 
 class ContextAgent implements StopRetriesAgent {
 	readonly state: { messages: AgentMessage[] } = { messages: [] };
@@ -61,12 +66,20 @@ interface SettlementHarness {
 	rewindReturn: boolean;
 	planModeReturn: boolean;
 	todoReturn: boolean;
+	verificationReturn: boolean;
+	codeReviewReturn: boolean;
+	pendingWake: boolean;
+	servedToolChoiceLabel: string | undefined;
 }
 
 function createSettlementHarness(options?: {
 	rewindReturn?: boolean;
 	planModeReturn?: boolean;
 	todoReturn?: boolean;
+	verificationReturn?: boolean;
+	codeReviewReturn?: boolean;
+	pendingWake?: boolean;
+	servedToolChoiceLabel?: string;
 }): SettlementHarness {
 	const agent = new ContextAgent();
 	const store = SessionManager.inMemory("/repo");
@@ -103,6 +116,10 @@ function createSettlementHarness(options?: {
 		rewindReturn: options?.rewindReturn ?? false,
 		planModeReturn: options?.planModeReturn ?? false,
 		todoReturn: options?.todoReturn ?? false,
+		verificationReturn: options?.verificationReturn ?? false,
+		codeReviewReturn: options?.codeReviewReturn ?? false,
+		pendingWake: options?.pendingWake ?? false,
+		servedToolChoiceLabel: options?.servedToolChoiceLabel,
 	};
 
 	const settlement = new StopSettlement({
@@ -133,11 +150,11 @@ function createSettlementHarness(options?: {
 			},
 			verificationBeforeFinalize: () => {
 				calls.push("verification");
-				return false;
+				return state.verificationReturn;
 			},
 			codeReviewBeforeFinalize: () => {
 				calls.push("code-review");
-				return false;
+				return state.codeReviewReturn;
 			},
 		},
 		planMode: {
@@ -152,8 +169,16 @@ function createSettlementHarness(options?: {
 				return state.todoReturn;
 			},
 		},
+		toolChoices: {
+			consumeLastServedLabel: () => {
+				calls.push("consume-tool-choice-label");
+				const label = state.servedToolChoiceLabel;
+				state.servedToolChoiceLabel = undefined;
+				return label;
+			},
+		},
 		ownedJobs: {
-			hasPendingWake: () => false,
+			hasPendingWake: () => state.pendingWake,
 		},
 		stopHook: {
 			run: async () => {
@@ -194,6 +219,47 @@ function createSettlementHarness(options?: {
 		set todoReturn(value: boolean) {
 			state.todoReturn = value;
 		},
+		get verificationReturn() {
+			return state.verificationReturn;
+		},
+		set verificationReturn(value: boolean) {
+			state.verificationReturn = value;
+		},
+		get codeReviewReturn() {
+			return state.codeReviewReturn;
+		},
+		set codeReviewReturn(value: boolean) {
+			state.codeReviewReturn = value;
+		},
+		get pendingWake() {
+			return state.pendingWake;
+		},
+		set pendingWake(value: boolean) {
+			state.pendingWake = value;
+		},
+		get servedToolChoiceLabel() {
+			return state.servedToolChoiceLabel;
+		},
+		set servedToolChoiceLabel(value: string | undefined) {
+			state.servedToolChoiceLabel = value;
+		},
+	};
+}
+
+function stubWriteTool(tempDir: TempDir): AgentTool {
+	return {
+		name: "write",
+		label: "write",
+		description: "Write a file",
+		parameters: type({ path: "string", content: "string" }),
+		execute: async (_toolCallId, params) => {
+			const filePath =
+				typeof params === "object" && params !== null && "path" in params ? String(params.path) : "a.ts";
+			return {
+				content: [{ type: "text", text: "written" }],
+				details: { resolvedPath: path.join(tempDir.path(), filePath) },
+			};
+		},
 	};
 }
 
@@ -209,6 +275,7 @@ const activeHarnesses: SessionHarness[] = [];
 async function createSessionHarness(
 	responses: MockResponse[],
 	settingsOverrides: Partial<Record<SettingPath, unknown>> = {},
+	createTools?: (tempDir: TempDir) => AgentTool[],
 ): Promise<SessionHarness> {
 	const tempDir = TempDir.createSync("@veyyon-empty-stop-cap-");
 	const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
@@ -227,17 +294,21 @@ async function createSessionHarness(
 	});
 	settings.setDefaultModel(`${mock.provider}/${mock.id}`);
 
+	const tools = createTools ? createTools(tempDir) : [];
+	const toolRegistry = new Map<string, AgentTool>(tools.map(tool => [tool.name, tool]));
 	const sessionManager = SessionManager.inMemory(tempDir.path());
+	let sessionRef: AgentSession | undefined;
 	const agent = new Agent({
 		getApiKey: () => "test-key",
 		initialState: {
 			model: mock,
 			systemPrompt: ["Test"],
-			tools: [],
+			tools,
 			messages: [],
 		},
 		convertToLlm,
 		streamFn: mock.stream,
+		getToolChoice: () => sessionRef?.nextToolChoiceDirective(),
 	});
 
 	const session = new AgentSession({
@@ -245,8 +316,9 @@ async function createSessionHarness(
 		sessionManager,
 		settings,
 		modelRegistry,
-		toolRegistry: new Map(),
+		toolRegistry,
 	});
+	sessionRef = session;
 	const harness = { session, authStorage, tempDir, mock };
 	activeHarnesses.push(harness);
 	return harness;
@@ -263,7 +335,7 @@ function emptyStop(): MockResponse {
 async function expectPromptCompletes(prompt: Promise<boolean>): Promise<void> {
 	await Promise.race([
 		prompt,
-		delay(1_000).then(() => {
+		delay(4_000).then(() => {
 			throw new Error("Expected session prompt to settle after empty-stop retry cap");
 		}),
 	]);
@@ -313,12 +385,15 @@ describe("StopRetries.onEmptyStop outcomes", () => {
 
 describe("StopSettlement empty-stop cap gating", () => {
 	it.each(["stop", "toolUse"] as const)(
-		"skips rewind, plan-mode, and todo settle reminders once %s empty-stop retries hit the cap, while running session_stop",
+		"skips rewind, plan-mode, todo, verification, and code-review settle reminders once %s empty-stop retries hit the cap, consumes served forced-tool label, and runs session_stop",
 		async stopReason => {
 			const h = createSettlementHarness({
 				rewindReturn: true,
 				planModeReturn: true,
 				todoReturn: true,
+				verificationReturn: true,
+				codeReviewReturn: true,
+				servedToolChoiceLabel: "user-force",
 			});
 
 			for (let attempt = 1; attempt <= EMPTY_STOP_MAX_RETRIES; attempt++) {
@@ -327,6 +402,7 @@ describe("StopSettlement empty-stop cap gating", () => {
 				await h.settlement.run([retryMsg]);
 			}
 			expect(h.calls).toEqual(["empty-stop-retry", "empty-stop-retry", "empty-stop-retry"]);
+			expect(h.servedToolChoiceLabel).toBe("user-force");
 
 			h.calls.length = 0;
 			const cappedMsg = assistant([], stopReason);
@@ -335,14 +411,32 @@ describe("StopSettlement empty-stop cap gating", () => {
 
 			expect(h.scheduled).toBe(EMPTY_STOP_MAX_RETRIES);
 			expect(h.caps).toHaveLength(1);
-			expect(h.calls).not.toContain("rewind");
-			expect(h.calls).not.toContain("plan-mode");
-			expect(h.calls).not.toContain("todo");
-			expect(h.calls).toContain("session-stop");
+			expect(h.servedToolChoiceLabel).toBeUndefined();
+			expect(h.calls).toEqual(["consume-tool-choice-label", "session-stop"]);
 		},
 	);
 
-	it("still runs rewind, plan-mode, and todo settle reminders for normal non-empty stop turns", async () => {
+	it("preserves pending-wake deferral on a capped empty stop while still skipping finalization reminders", async () => {
+		const h = createSettlementHarness({
+			verificationReturn: true,
+			codeReviewReturn: true,
+			pendingWake: true,
+			servedToolChoiceLabel: "user-force",
+		});
+
+		for (let attempt = 0; attempt <= EMPTY_STOP_MAX_RETRIES; attempt++) {
+			const msg = assistant([], "stop");
+			h.agent.appendMessage(msg);
+			await h.settlement.run([msg]);
+		}
+
+		expect(h.servedToolChoiceLabel).toBeUndefined();
+		expect(h.calls).not.toContain("verification");
+		expect(h.calls).not.toContain("code-review");
+		expect(h.calls).not.toContain("session-stop");
+	});
+
+	it("still runs rewind, plan-mode, todo, verification, and code-review settle reminders for normal non-empty stop turns", async () => {
 		const rewindHarness = createSettlementHarness({ rewindReturn: true, planModeReturn: true, todoReturn: true });
 		const normalRewind = assistant([{ type: "text", text: "Finished work." }], "stop");
 		await rewindHarness.settlement.run([normalRewind]);
@@ -357,10 +451,25 @@ describe("StopSettlement empty-stop cap gating", () => {
 		const normalTodo = assistant([{ type: "text", text: "Finished step." }], "stop");
 		await todoHarness.settlement.run([normalTodo]);
 		expect(todoHarness.calls).toEqual(["rewind", "plan-mode", "todo"]);
+
+		const verifyHarness = createSettlementHarness({ verificationReturn: true, codeReviewReturn: true });
+		const normalVerify = assistant([{ type: "text", text: "Finished editing." }], "stop");
+		await verifyHarness.settlement.run([normalVerify]);
+		expect(verifyHarness.calls).toEqual(["rewind", "plan-mode", "todo", "verification"]);
+
+		const reviewHarness = createSettlementHarness({ verificationReturn: false, codeReviewReturn: true });
+		const normalReview = assistant([{ type: "text", text: "Finished editing." }], "stop");
+		await reviewHarness.settlement.run([normalReview]);
+		expect(reviewHarness.calls).toEqual(["rewind", "plan-mode", "todo", "verification", "code-review"]);
 	});
 
 	it("runs settle reminders again on a later non-empty stop after a prior capped empty-stop cycle", async () => {
-		const h = createSettlementHarness({ rewindReturn: false, planModeReturn: false, todoReturn: true });
+		const h = createSettlementHarness({
+			rewindReturn: false,
+			planModeReturn: false,
+			todoReturn: true,
+			verificationReturn: true,
+		});
 
 		for (let attempt = 0; attempt <= EMPTY_STOP_MAX_RETRIES; attempt++) {
 			const msg = assistant([], "stop");
@@ -368,15 +477,22 @@ describe("StopSettlement empty-stop cap gating", () => {
 			await h.settlement.run([msg]);
 		}
 		expect(h.calls).not.toContain("todo");
+		expect(h.calls).not.toContain("verification");
 
 		h.calls.length = 0;
 		const recovered = assistant([{ type: "text", text: "Resumed normally." }], "stop");
 		await h.settlement.run([recovered]);
 		expect(h.calls).toEqual(["rewind", "plan-mode", "todo"]);
+
+		h.calls.length = 0;
+		h.todoReturn = false;
+		const recoveredVerify = assistant([{ type: "text", text: "Ready to finalize." }], "stop");
+		await h.settlement.run([recoveredVerify]);
+		expect(h.calls).toEqual(["rewind", "plan-mode", "todo", "verification"]);
 	});
 });
 
-describe("AgentSession empty-stop cap and todo settle reminders", () => {
+describe("AgentSession empty-stop cap, finalization reminders, and forced-tool label cleanup", () => {
 	it("does not revive capped empty responses through pending todo reminders", async () => {
 		const { session, mock } = await createSessionHarness([
 			emptyStop(),
@@ -426,6 +542,130 @@ describe("AgentSession empty-stop cap and todo settle reminders", () => {
 		await session.waitForIdle();
 
 		expect(mock.calls).toHaveLength(2);
+		expect(todoReminders).toHaveLength(1);
+	});
+
+	it.each([
+		["verify", VERIFICATION_EVIDENCE_REMINDER_TYPE],
+		["review", CODE_REVIEW_REMINDER_TYPE],
+	] as const)(
+		"skips edit.afterEdit=%s finalization reminder after capped empty stops",
+		async (afterEdit, reminderType) => {
+			const writeCall: MockResponse = {
+				content: [
+					{
+						type: "toolCall",
+						id: "call-write-1",
+						name: "write",
+						arguments: { path: "a.ts", content: "export const x = 1;\n" },
+					},
+				],
+				stopReason: "toolUse",
+			};
+
+			const { session, mock } = await createSessionHarness(
+				[
+					writeCall,
+					emptyStop(),
+					emptyStop(),
+					emptyStop(),
+					emptyStop(),
+					{ content: ["Should never be scheduled by finalization reminder."], stopReason: "stop" },
+				],
+				{ "edit.afterEdit": afterEdit, "todo.enabled": false },
+				tempDir => [stubWriteTool(tempDir)],
+			);
+			const retryEnds: Array<Extract<AgentSessionEvent, { type: "auto_retry_end" }>> = [];
+			session.subscribe(event => {
+				if (event.type === "auto_retry_end") retryEnds.push(event);
+			});
+
+			await expectPromptCompletes(session.prompt("edit a.ts"));
+			await session.waitForIdle();
+
+			expect(mock.calls).toHaveLength(5);
+			expect(retryEnds).toEqual([expect.objectContaining({ success: false, attempt: 3 })]);
+			expect(
+				session.agent.state.messages.some(
+					message => message.role === "custom" && message.customType === reminderType,
+				),
+			).toBe(false);
+		},
+	);
+
+	it.each([
+		["verify", VERIFICATION_EVIDENCE_REMINDER_TYPE],
+		["review", CODE_REVIEW_REMINDER_TYPE],
+	] as const)(
+		"still runs edit.afterEdit=%s finalization reminder for a normal non-empty stop turn",
+		async (afterEdit, reminderType) => {
+			const writeCall: MockResponse = {
+				content: [
+					{
+						type: "toolCall",
+						id: "call-write-1",
+						name: "write",
+						arguments: { path: "a.ts", content: "export const x = 1;\n" },
+					},
+				],
+				stopReason: "toolUse",
+			};
+
+			const { session, mock } = await createSessionHarness(
+				[
+					writeCall,
+					{ content: ["Finished the edit."], stopReason: "stop" },
+					{ content: ["Checked the edit."], stopReason: "stop" },
+				],
+				{ "edit.afterEdit": afterEdit, "todo.enabled": false },
+				tempDir => [stubWriteTool(tempDir)],
+			);
+
+			await expectPromptCompletes(session.prompt("edit a.ts"));
+			await session.waitForIdle();
+
+			expect(mock.calls).toHaveLength(3);
+			expect(
+				session.agent.state.messages.some(
+					message => message.role === "custom" && message.customType === reminderType,
+				),
+			).toBe(true);
+		},
+	);
+
+	it("consumes a served user-force label on a capped empty stop so the next ordinary turn still emits its todo reminder", async () => {
+		const { session, mock } = await createSessionHarness([
+			emptyStop(),
+			emptyStop(),
+			emptyStop(),
+			emptyStop(),
+			{ content: ["Stopped before finishing the task."], stopReason: "stop" },
+			{ content: ["Continuing the task now."], stopReason: "stop" },
+		]);
+		session.setTodoPhases([
+			{ name: "Work", tasks: [{ content: "Finish the pending change", status: "in_progress" }] },
+		]);
+		session.toolChoiceQueue.pushOnce("required", { label: "user-force" });
+
+		const retryEnds: Array<Extract<AgentSessionEvent, { type: "auto_retry_end" }>> = [];
+		const todoReminders: Array<Extract<AgentSessionEvent, { type: "todo_reminder" }>> = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_end") retryEnds.push(event);
+			if (event.type === "todo_reminder") todoReminders.push(event);
+		});
+
+		await expectPromptCompletes(session.prompt("run the forced tool"));
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(4);
+		expect(mock.calls[0]?.options?.toolChoice).toBe("required");
+		expect(retryEnds).toEqual([expect.objectContaining({ success: false, attempt: 3 })]);
+		expect(todoReminders).toEqual([]);
+
+		await expectPromptCompletes(session.prompt("continue with ordinary work"));
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(6);
 		expect(todoReminders).toHaveLength(1);
 	});
 });
