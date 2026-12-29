@@ -603,6 +603,9 @@ export function applyHarnessToolAllowlist(
  *      never silently activate a same-named hidden custom tool.
  *   3. MERGE the MCP selection (only when discovery is on): non-MCP requests keep their order,
  *      then the persisted selection, or persisted ∪ defaults for a branch that never recorded one.
+ *      Persisted and default selections still honor stage 2's `defaultInactive` gate, so a
+ *      restored or default entry cannot silently activate a hidden/defaultInactive tool unless
+ *      the caller's explicit whitelist names it.
  *   4. APPEND `alwaysInclude` — custom and extension tools that bypass the whitelist entirely.
  *      MCP names are skipped here when discovery is on, because stage 3 owns them.
  *   5. HIDE non-essential discoverable tools under `all`. See
@@ -616,15 +619,15 @@ export function resolveInitialActiveToolNames(inputs: InitialActiveToolNamesInpu
 			: undefined;
 	const hasExplicitToolNames = explicitToolNames !== undefined;
 	const explicitToolNameSet = new Set(explicitToolNames ?? []);
+	const isActiveAllowed = (name: string): boolean =>
+		!inputs.defaultInactiveToolNames.has(name) || explicitToolNameSet.has(name);
 
 	// 1 + 2.
 	const requestedActiveToolNames = inputs.requestedToolNames.slice();
 	if (inputs.goalEnabled && inputs.hasRegistryTool(TOOL.goal) && !requestedActiveToolNames.includes(TOOL.goal)) {
 		requestedActiveToolNames.push(TOOL.goal);
 	}
-	const initialRequestedActiveToolNames = requestedActiveToolNames.filter(
-		name => !inputs.defaultInactiveToolNames.has(name) || explicitToolNameSet.has(name),
-	);
+	const initialRequestedActiveToolNames = requestedActiveToolNames.filter(isActiveAllowed);
 	const explicitlyRequestedMCPToolNames = hasExplicitToolNames
 		? initialRequestedActiveToolNames.filter(isMCPToolNamePrefix)
 		: [];
@@ -636,12 +639,15 @@ export function resolveInitialActiveToolNames(inputs: InitialActiveToolNamesInpu
 	if (inputs.mcpDiscoveryEnabled) {
 		// Normalized, NOT filtered through the discoverable-MCP index: built-in activations are
 		// persisted under this same key for back-compat (see stage 5's `restored` input), so a
-		// built-in name here is legitimate and must survive.
+		// built-in name here is legitimate and must survive, while hidden/defaultInactive tools
+		// stay out unless explicitly named in `explicitToolNames`.
 		const restoredSelectedMCPToolNames = inputs.persistedSelectedMCPToolNames
 			.map(normalizeToolName)
-			.filter(inputs.hasRegistryTool);
+			.filter(name => inputs.hasRegistryTool(name) && isActiveAllowed(name));
 		defaultSelectedMCPToolNames = Array.from(
-			new Set(inputs.discoveryDefaultServerToolNames.concat(explicitlyRequestedMCPToolNames)),
+			new Set(
+				inputs.discoveryDefaultServerToolNames.filter(isActiveAllowed).concat(explicitlyRequestedMCPToolNames),
+			),
 		);
 		initialSelectedMCPToolNames = inputs.hasPersistedMCPToolSelection
 			? restoredSelectedMCPToolNames
@@ -671,7 +677,7 @@ export function resolveInitialActiveToolNames(inputs: InitialActiveToolNamesInpu
 			explicitlyRequested: explicitToolNameSet,
 			// Back-compat: persisted activations live under selectedMCPToolNames today (built-in
 			// activation persistence is a follow-up). MCP names won't collide with built-in names.
-			restored: new Set(inputs.persistedSelectedMCPToolNames.map(normalizeToolName)),
+			restored: new Set(inputs.persistedSelectedMCPToolNames.map(normalizeToolName).filter(isActiveAllowed)),
 			forceActive: inputs.forceActiveToolNames,
 		});
 	}

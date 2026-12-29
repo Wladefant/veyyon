@@ -10,6 +10,7 @@ import type { ToolDefinition } from "@veyyon/coding-agent/extensibility/extensio
 import { createAgentSession, type ExtensionFactory } from "@veyyon/coding-agent/sdk";
 import type { CreateAgentSessionOptions } from "@veyyon/coding-agent/session/factory-options";
 import { VIBE_TOOL_NAMES } from "@veyyon/coding-agent/tools/agent/vibe";
+import { resolveInitialActiveToolNames } from "@veyyon/coding-agent/tools/core/loading/policy";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { removeSyncWithRetries, Snowflake } from "@veyyon/utils";
 import { type } from "arktype";
@@ -300,6 +301,131 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		} finally {
 			await explicitYieldSession.dispose();
 		}
+	});
+
+	it("does not let persisted discovery selections reactivate hidden tools unless toolNames lists them", async () => {
+		const hiddenGoalSessionManager = SessionManager.inMemory();
+		hiddenGoalSessionManager.appendMCPToolSelection(["goal", "mcp__demo__active"]);
+		const hiddenGoalDir = makeTempDir();
+		const { session: hiddenGoalSession } = await createAgentSession({
+			...baseOptions(hiddenGoalDir),
+			sessionManager: hiddenGoalSessionManager,
+			settings: Settings.isolated({ "tools.discoveryMode": "all" }),
+			customTools: [flaggedCustomTool("goal", { hidden: true }), flaggedCustomTool("mcp__demo__active", {})],
+			toolNames: ["read"],
+		});
+		try {
+			expect(hiddenGoalSession.getAllToolNames()).toEqual(expect.arrayContaining(["goal", "mcp__demo__active"]));
+			expect(hiddenGoalSession.getActiveToolNames()).not.toContain("goal");
+			expect(hiddenGoalSession.getActiveToolNames()).toEqual(expect.arrayContaining(["read", "mcp__demo__active"]));
+		} finally {
+			await hiddenGoalSession.dispose();
+		}
+
+		const hiddenMcpSessionManager = SessionManager.inMemory();
+		hiddenMcpSessionManager.appendMCPToolSelection(["mcp__demo__example", "mcp__demo__active"]);
+		const hiddenMcpDir = makeTempDir();
+		const { session: hiddenMcpSession } = await createAgentSession({
+			...baseOptions(hiddenMcpDir),
+			sessionManager: hiddenMcpSessionManager,
+			settings: Settings.isolated({ "tools.discoveryMode": "all" }),
+			customTools: [
+				flaggedCustomTool("mcp__demo__example", { hidden: true }),
+				flaggedCustomTool("mcp__demo__active", {}),
+			],
+			toolNames: ["read"],
+		});
+		try {
+			expect(hiddenMcpSession.getAllToolNames()).toEqual(
+				expect.arrayContaining(["mcp__demo__example", "mcp__demo__active"]),
+			);
+			expect(hiddenMcpSession.getActiveToolNames()).not.toContain("mcp__demo__example");
+			expect(hiddenMcpSession.getActiveToolNames()).toEqual(expect.arrayContaining(["read", "mcp__demo__active"]));
+		} finally {
+			await hiddenMcpSession.dispose();
+		}
+
+		const explicitPersistedSessionManager = SessionManager.inMemory();
+		explicitPersistedSessionManager.appendMCPToolSelection(["goal", "mcp__demo__example"]);
+		const explicitPersistedDir = makeTempDir();
+		const { session: explicitPersistedSession } = await createAgentSession({
+			...baseOptions(explicitPersistedDir),
+			sessionManager: explicitPersistedSessionManager,
+			settings: Settings.isolated({ "tools.discoveryMode": "all" }),
+			customTools: [
+				flaggedCustomTool("goal", { hidden: true }),
+				flaggedCustomTool("mcp__demo__example", { hidden: true }),
+			],
+			toolNames: ["read", "goal", "mcp__demo__example"],
+		});
+		try {
+			expect(explicitPersistedSession.getActiveToolNames()).toEqual(
+				expect.arrayContaining(["read", "goal", "mcp__demo__example"]),
+			);
+		} finally {
+			await explicitPersistedSession.dispose();
+		}
+	});
+
+	it("filters defaultInactive tools out of persisted and default discovery selections in resolveInitialActiveToolNames", () => {
+		const registry = new Set(["read", "goal", "mcp__demo__example", "mcp__demo__active"]);
+		const basePolicy = {
+			requestedToolNames: ["read"],
+			goalEnabled: false,
+			hasRegistryTool: (name: string) => registry.has(name),
+			mcpDiscoveryEnabled: true,
+			discoveryDefaultServerToolNames: [] as string[],
+			alwaysIncludeToolNames: [] as string[],
+			effectiveDiscoveryMode: "mcp-only" as const,
+			loadModeOf: () => undefined,
+			essentialToolNames: ["read"],
+			forceActiveToolNames: new Set<string>(),
+			harnessToolAllowlist: undefined,
+		};
+
+		const persistedGoal = resolveInitialActiveToolNames({
+			...basePolicy,
+			goalEnabled: true,
+			explicitToolNames: ["read"],
+			defaultInactiveToolNames: new Set(["goal"]),
+			persistedSelectedMCPToolNames: ["goal"],
+			hasPersistedMCPToolSelection: true,
+		});
+		expect(persistedGoal.initialToolNames).toEqual(["read"]);
+		expect(persistedGoal.initialSelectedMCPToolNames).toEqual([]);
+
+		const persistedHiddenMcp = resolveInitialActiveToolNames({
+			...basePolicy,
+			explicitToolNames: ["read"],
+			defaultInactiveToolNames: new Set(["mcp__demo__example"]),
+			persistedSelectedMCPToolNames: ["mcp__demo__example", "mcp__demo__active"],
+			hasPersistedMCPToolSelection: true,
+		});
+		expect(persistedHiddenMcp.initialToolNames).toEqual(["read", "mcp__demo__active"]);
+		expect(persistedHiddenMcp.initialSelectedMCPToolNames).toEqual(["mcp__demo__active"]);
+
+		const defaultServerHiddenMcp = resolveInitialActiveToolNames({
+			...basePolicy,
+			explicitToolNames: ["read"],
+			defaultInactiveToolNames: new Set(["mcp__demo__example"]),
+			discoveryDefaultServerToolNames: ["mcp__demo__example", "mcp__demo__active"],
+			persistedSelectedMCPToolNames: [],
+			hasPersistedMCPToolSelection: false,
+		});
+		expect(defaultServerHiddenMcp.defaultSelectedMCPToolNames).toEqual(["mcp__demo__active"]);
+		expect(defaultServerHiddenMcp.initialSelectedMCPToolNames).toEqual(["mcp__demo__active"]);
+		expect(defaultServerHiddenMcp.initialToolNames).toEqual(["read", "mcp__demo__active"]);
+
+		const explicitHidden = resolveInitialActiveToolNames({
+			...basePolicy,
+			explicitToolNames: ["read", "goal", "mcp__demo__example"],
+			requestedToolNames: ["read", "goal", "mcp__demo__example"],
+			defaultInactiveToolNames: new Set(["goal", "mcp__demo__example"]),
+			persistedSelectedMCPToolNames: ["goal", "mcp__demo__example"],
+			hasPersistedMCPToolSelection: true,
+		});
+		expect(explicitHidden.initialSelectedMCPToolNames).toEqual(["goal", "mcp__demo__example"]);
+		expect(explicitHidden.initialToolNames).toEqual(["read", "goal", "mcp__demo__example"]);
 	});
 
 	it("activates a mixed-case hidden custom tool when toolNames names it verbatim", async () => {
