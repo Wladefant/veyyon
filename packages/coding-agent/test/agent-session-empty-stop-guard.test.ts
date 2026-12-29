@@ -2,14 +2,16 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { Agent, type AgentMessage, type AgentTool } from "@veyyon/agent-core";
-import { type StopReason, z } from "@veyyon/ai";
+import { type AssistantMessage, type StopReason, z } from "@veyyon/ai";
 import { AuthStorage } from "@veyyon/ai/auth-storage";
 import { createMockModel, type MockModel, type MockResponse } from "@veyyon/ai/providers/mock";
+import { AssistantMessageEventStream } from "@veyyon/ai/utils/event-stream";
 import { AutoLearnController } from "@veyyon/coding-agent/autolearn/controller";
 import { ModelRegistry } from "@veyyon/coding-agent/config/model-registry";
 import { type SettingPath, Settings } from "@veyyon/coding-agent/config/settings";
 import type { ExtensionRunner } from "@veyyon/coding-agent/extensibility/extensions/runner";
 import { AgentSession } from "@veyyon/coding-agent/session/agent-session";
+import { isEmptyAssistantStop } from "@veyyon/coding-agent/session/agent-session-message-shapes";
 import type { AgentSessionEvent } from "@veyyon/coding-agent/session/agent-session-types";
 import { convertToLlm } from "@veyyon/coding-agent/session/messages";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
@@ -846,4 +848,104 @@ describe("AgentSession empty stop retry cap cleanup", () => {
 			expect(reminderMessages(session.agent.state.messages)).toHaveLength(0);
 		});
 	}
+});
+
+/**
+ * WHY: a native image response can arrive with no text and no tool call. The
+ * empty-stop rule did not recognise `image`, so it discarded the finished image
+ * and asked the model for the same work again.
+ *
+ * The class: a block that carries model output is never read as an empty turn.
+ * `OUTPUT_BLOCKS` is keyed by the block types of `AssistantMessage["content"]`, so
+ * a new one fails type checking until it records a decision here.
+ *
+ * What this does NOT catch: a provider that drops the image before the turn is
+ * assembled.
+ */
+type AssistantBlock = AssistantMessage["content"][number];
+
+const IMAGE_BLOCK = { type: "image", data: "aGk=", mimeType: "image/png" } as const satisfies AssistantBlock;
+
+const OUTPUT_BLOCKS: Record<AssistantBlock["type"], { output: AssistantBlock[]; nothing: AssistantBlock[] }> = {
+	text: { output: [{ type: "text", text: "done" }], nothing: [{ type: "text", text: " \n" }] },
+	thinking: {
+		output: [{ type: "thinking", thinking: "", thinkingSignature: "signature" }],
+		nothing: [{ type: "thinking", thinking: "unsigned reasoning" }],
+	},
+	redactedThinking: {
+		output: [{ type: "redactedThinking", data: "opaque" }],
+		nothing: [{ type: "redactedThinking", data: "" }],
+	},
+	fallback: {
+		output: [],
+		nothing: [{ type: "fallback", from: { model: "primary" }, to: { model: "secondary" } }],
+	},
+	toolCall: { output: [{ type: "toolCall", id: "call", name: "record", arguments: {} }], nothing: [] },
+	image: { output: [IMAGE_BLOCK], nothing: [] },
+};
+
+function isEmptyTurn(content: AssistantBlock[], stopReason: StopReason): boolean {
+	return isEmptyAssistantStop({
+		role: "assistant",
+		content,
+		api: "mock",
+		provider: "mock",
+		model: "mock-model",
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason,
+		timestamp: 0,
+	});
+}
+
+describe("AgentSession empty stop block classification", () => {
+	for (const [type, { output, nothing }] of Object.entries(OUTPUT_BLOCKS)) {
+		it(`classifies a turn whose only block is ${type}`, () => {
+			for (const block of output) {
+				expect(isEmptyTurn([block], "stop")).toBe(false);
+				// A toolUse stop needs a tool call to anchor the tool result that follows it.
+				expect(isEmptyTurn([block], "toolUse")).toBe(type !== "toolCall");
+			}
+			for (const block of nothing) {
+				expect(isEmptyTurn([block], "stop")).toBe(true);
+				expect(isEmptyTurn([block], "toolUse")).toBe(true);
+			}
+		});
+	}
+
+	it("keeps an image-only reply instead of asking for it again", async () => {
+		const { session, mock } = await createHarness([
+			recordCall("image", "call-record-image"),
+			emptyStop(),
+			{ content: ["asked again"], stopReason: "stop" },
+		]);
+		// The scripted model has no image block, so its second reply gains one here.
+		session.agent.streamFn = async (model, context, options) => {
+			const scripted = mock.stream(model, context, options);
+			if (mock.calls.length !== 2) return scripted;
+			const message = await scripted.result();
+			message.content.push(IMAGE_BLOCK);
+			const stream = new AssistantMessageEventStream();
+			stream.push({ type: "start", partial: message });
+			stream.push({ type: "image_end", contentIndex: 0, content: IMAGE_BLOCK, partial: message });
+			stream.push({ type: "done", reason: "stop", message });
+			return stream;
+		};
+
+		await session.prompt("draw it");
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(2);
+		expect(reminderMessages(session.agent.state.messages)).toHaveLength(0);
+		for (const messages of [session.agent.state.messages, branchMessages(session)]) {
+			const last = messages.at(-1);
+			expect(last?.role === "assistant" && last.content.map(block => block.type)).toEqual(["image"]);
+		}
+	});
 });
