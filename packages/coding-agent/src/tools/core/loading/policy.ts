@@ -488,17 +488,41 @@ export interface SessionToolNamesInputs {
 }
 
 /**
+ * Normalize explicit caller-supplied tool names against the completed registry.
+ *
+ * Exact registry keys win before case/alias normalization, so mixed-case custom or extension
+ * tool names (e.g. `MyTool`) still resolve when named verbatim while uppercase built-ins and
+ * legacy aliases (e.g. `SEARCH`, `grep`) continue to normalize to their canonical key.
+ * Preserves first-seen order and deduplicates.
+ */
+function resolveExplicitRegistryToolNames(
+	names: readonly string[],
+	hasRegistryTool: (name: string) => boolean,
+): string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const name of names) {
+		const resolved = hasRegistryTool(name) ? name : normalizeToolName(name);
+		if (seen.has(resolved)) continue;
+		seen.add(resolved);
+		out.push(resolved);
+	}
+	return out;
+}
+
+/**
  * The names a session asks to start with, restricted to the completed registry.
  *
- * Without an explicit list that is every registry name. An explicit list is normalized and gains
- * `yield` when the session requires it, because the spawned agent's prompts demand a `yield` call to
- * terminate, and the auto-learn built-ins `createTools` built, because their guidance and nudges
- * point at tools the model must be able to call. Both are activations, not requests: the raw list,
- * not this one, decides what is exempt from discovery-all hiding.
+ * Without an explicit list that is every registry name. An explicit list matches exact registry
+ * keys before falling back to case/alias normalization, then gains `yield` when the session
+ * requires it, because the spawned agent's prompts demand a `yield` call to terminate, and the
+ * auto-learn built-ins `createTools` built, because their guidance and nudges point at tools the
+ * model must be able to call. Both are activations, not requests: the raw list, not this one,
+ * decides what opts into `defaultInactive` tools and what is exempt from discovery-all hiding.
  */
 export function resolveRequestedToolNames(inputs: SessionToolNamesInputs): string[] {
 	if (inputs.toolNames === undefined) return inputs.registryToolNames.slice();
-	const requested = normalizeToolNames(inputs.toolNames);
+	const requested = resolveExplicitRegistryToolNames(inputs.toolNames, inputs.hasRegistryTool);
 	const forced: string[] = inputs.requireYieldTool ? [TOOL.yield] : [];
 	for (const name of [TOOL.manage_skill, TOOL.learn]) {
 		if (inputs.builtInToolNames.includes(name)) forced.push(name);
@@ -514,7 +538,7 @@ export function resolveRequestedToolNames(inputs: SessionToolNamesInputs): strin
 // ─────────────────────────────────────────────────────────────────────────────
 
 export interface InitialActiveToolNamesInputs {
-	/** `options.toolNames` normalized (with `yield`/auto-learn already forced in), or undefined. */
+	/** Caller-supplied `options.toolNames` (without `yield`/auto-learn forced in), or undefined. */
 	explicitToolNames: readonly string[] | undefined;
 	/** The requested names filtered to those the completed registry actually holds. */
 	requestedToolNames: readonly string[];
@@ -574,8 +598,9 @@ export function applyHarnessToolAllowlist(
  * against the set the previous one produced.
  *
  *   1. APPEND `goal` when goal support is enabled and the completed registry contains it.
- *   2. DROP `hidden` and `defaultInactive` custom and extension tools — unless the caller passed
- *      an explicit whitelist, in which case naming one IS the opt-in.
+ *   2. DROP `hidden` and `defaultInactive` custom and extension tools — unless the caller's
+ *      explicit whitelist actually names them, so implicit additions like `goal` or `yield`
+ *      never silently activate a same-named hidden custom tool.
  *   3. MERGE the MCP selection (only when discovery is on): non-MCP requests keep their order,
  *      then the persisted selection, or persisted ∪ defaults for a branch that never recorded one.
  *   4. APPEND `alwaysInclude` — custom and extension tools that bypass the whitelist entirely.
@@ -585,18 +610,23 @@ export function applyHarnessToolAllowlist(
  *   6. RESTRICT to the harness profile's allowlist, if the active model has one.
  */
 export function resolveInitialActiveToolNames(inputs: InitialActiveToolNamesInputs): InitialActiveToolNames {
-	const hasExplicitToolNames = inputs.explicitToolNames !== undefined;
+	const explicitToolNames =
+		inputs.explicitToolNames !== undefined
+			? resolveExplicitRegistryToolNames(inputs.explicitToolNames, inputs.hasRegistryTool)
+			: undefined;
+	const hasExplicitToolNames = explicitToolNames !== undefined;
+	const explicitToolNameSet = new Set(explicitToolNames ?? []);
 
 	// 1 + 2.
 	const requestedActiveToolNames = inputs.requestedToolNames.slice();
 	if (inputs.goalEnabled && inputs.hasRegistryTool(TOOL.goal) && !requestedActiveToolNames.includes(TOOL.goal)) {
 		requestedActiveToolNames.push(TOOL.goal);
 	}
-	const initialRequestedActiveToolNames = hasExplicitToolNames
-		? requestedActiveToolNames
-		: requestedActiveToolNames.filter(name => !inputs.defaultInactiveToolNames.has(name));
+	const initialRequestedActiveToolNames = requestedActiveToolNames.filter(
+		name => !inputs.defaultInactiveToolNames.has(name) || explicitToolNameSet.has(name),
+	);
 	const explicitlyRequestedMCPToolNames = hasExplicitToolNames
-		? requestedActiveToolNames.filter(isMCPToolNamePrefix)
+		? initialRequestedActiveToolNames.filter(isMCPToolNamePrefix)
 		: [];
 
 	// 3.
@@ -638,7 +668,7 @@ export function resolveInitialActiveToolNames(inputs: InitialActiveToolNamesInpu
 		initialToolNames = filterInitialToolsForDiscoveryAll(initialToolNames, {
 			loadModeOf: inputs.loadModeOf,
 			essentialNames: new Set(inputs.essentialToolNames),
-			explicitlyRequested: new Set(inputs.explicitToolNames ?? []),
+			explicitlyRequested: explicitToolNameSet,
 			// Back-compat: persisted activations live under selectedMCPToolNames today (built-in
 			// activation persistence is a follow-up). MCP names won't collide with built-in names.
 			restored: new Set(inputs.persistedSelectedMCPToolNames.map(normalizeToolName)),

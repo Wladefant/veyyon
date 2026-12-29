@@ -107,7 +107,7 @@ import {
 	type ToolSession,
 } from "./tools";
 import { createVibeModeTools } from "./tools/agent/manifest";
-import { normalizeToolNames, TOOL } from "./tools/core/builtin-names";
+import { TOOL } from "./tools/core/builtin-names";
 import { ToolContextStore } from "./tools/core/context";
 import {
 	type InitialActiveToolNames,
@@ -1353,12 +1353,22 @@ class SessionStartup {
 		this.#discoveryDefaultServers = new Set(
 			settings.get("mcp.discoveryDefaultServers").flatMap(serverName => serverName.trim() || []),
 		);
-		const registered = this.#sdkTools.concat(this.#registeredTools).map(tool => tool.definition);
-		const defaultInactiveToolNames = new Set(
-			registered.filter(tool => tool.defaultInactive || tool.hidden).map(tool => tool.name),
+		// Match registry insertion order (`#registeredTools`, then `#sdkTools`) so the winning
+		// definition per tool name decides `defaultInactive` vs `alwaysInclude`.
+		const effectiveDefinitions = new Map(
+			this.#registeredTools.concat(this.#sdkTools).map(tool => [tool.definition.name, tool.definition]),
 		);
+		const defaultInactiveToolNames = new Set<string>();
+		const alwaysIncludeToolNames: string[] = [];
+		for (const [name, definition] of effectiveDefinitions) {
+			if (definition.defaultInactive || definition.hidden) {
+				defaultInactiveToolNames.add(name);
+			} else {
+				alwaysIncludeToolNames.push(name);
+			}
+		}
 		this.#initialTools = resolveInitialActiveToolNames({
-			explicitToolNames: options.toolNames ? normalizeToolNames(options.toolNames) : undefined,
+			explicitToolNames: options.toolNames,
 			requestedToolNames,
 			goalEnabled: settings.get("goal.enabled"),
 			defaultInactiveToolNames,
@@ -1367,7 +1377,7 @@ class SessionStartup {
 			discoveryDefaultServerToolNames: toolDiscovery.defaultServerToolNames(this.#discoveryDefaultServers),
 			persistedSelectedMCPToolNames: this.#restoredContext.selectedMCPToolNames,
 			hasPersistedMCPToolSelection: this.#restoredContext.hasPersistedMCPToolSelection,
-			alwaysIncludeToolNames: registered.map(tool => tool.name).filter(name => !defaultInactiveToolNames.has(name)),
+			alwaysIncludeToolNames,
 			effectiveDiscoveryMode: toolDiscovery.mode,
 			loadModeOf: name => toolRegistry.get(name)?.loadMode,
 			essentialToolNames: computeEssentialBuiltinNames(settings),

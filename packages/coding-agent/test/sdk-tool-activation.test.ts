@@ -247,6 +247,135 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		});
 	}
 
+	it("does not implicitly activate hidden custom goal or yield tools when toolNames does not list them", async () => {
+		const goalDir = makeTempDir();
+		const { session: implicitGoalSession } = await createAgentSession({
+			...baseOptions(goalDir),
+			customTools: [flaggedCustomTool("goal", { hidden: true })],
+			toolNames: [],
+		});
+		try {
+			expect(implicitGoalSession.getAllToolNames()).toContain("goal");
+			expect(implicitGoalSession.getActiveToolNames()).not.toContain("goal");
+		} finally {
+			await implicitGoalSession.dispose();
+		}
+
+		const explicitGoalDir = makeTempDir();
+		const { session: explicitGoalSession } = await createAgentSession({
+			...baseOptions(explicitGoalDir),
+			customTools: [flaggedCustomTool("goal", { hidden: true })],
+			toolNames: ["goal"],
+		});
+		try {
+			expect(explicitGoalSession.getActiveToolNames()).toContain("goal");
+		} finally {
+			await explicitGoalSession.dispose();
+		}
+
+		const yieldDir = makeTempDir();
+		const { session: implicitYieldSession } = await createAgentSession({
+			...baseOptions(yieldDir),
+			customTools: [flaggedCustomTool("yield", { hidden: true })],
+			requireYieldTool: true,
+			toolNames: ["read"],
+		});
+		try {
+			expect(implicitYieldSession.getAllToolNames()).toContain("yield");
+			expect(implicitYieldSession.getActiveToolNames()).toContain("read");
+			expect(implicitYieldSession.getActiveToolNames()).not.toContain("yield");
+		} finally {
+			await implicitYieldSession.dispose();
+		}
+
+		const explicitYieldDir = makeTempDir();
+		const { session: explicitYieldSession } = await createAgentSession({
+			...baseOptions(explicitYieldDir),
+			customTools: [flaggedCustomTool("yield", { hidden: true })],
+			requireYieldTool: true,
+			toolNames: ["read", "yield"],
+		});
+		try {
+			expect(explicitYieldSession.getActiveToolNames()).toEqual(expect.arrayContaining(["read", "yield"]));
+		} finally {
+			await explicitYieldSession.dispose();
+		}
+	});
+
+	it("activates a mixed-case hidden custom tool when toolNames names it verbatim", async () => {
+		const inactiveDir = makeTempDir();
+		const { session: inactiveSession } = await createAgentSession({
+			...baseOptions(inactiveDir),
+			customTools: [flaggedCustomTool("MyTool", { hidden: true })],
+		});
+		try {
+			expect(inactiveSession.getAllToolNames()).toContain("MyTool");
+			expect(inactiveSession.getActiveToolNames()).not.toContain("MyTool");
+		} finally {
+			await inactiveSession.dispose();
+		}
+
+		const activeDir = makeTempDir();
+		const { session: activeSession } = await createAgentSession({
+			...baseOptions(activeDir),
+			customTools: [flaggedCustomTool("MyTool", { hidden: true })],
+			toolNames: ["MyTool", "SEARCH"],
+		});
+		try {
+			expect(activeSession.getActiveToolNames()).toEqual(expect.arrayContaining(["MyTool", "search"]));
+		} finally {
+			await activeSession.dispose();
+		}
+	});
+
+	it("uses the winning registry definition when an SDK tool shadows a hidden extension tool", async () => {
+		const hiddenExtension: ExtensionFactory = pi => {
+			pi.registerTool(flaggedDefinition("example", { hidden: true }));
+		};
+		const activeExtension: ExtensionFactory = pi => {
+			pi.registerTool(flaggedDefinition("example", {}));
+		};
+
+		const defaultDir = makeTempDir();
+		const { session: defaultSession } = await createAgentSession({
+			...baseOptions(defaultDir),
+			extensions: [hiddenExtension],
+			customTools: [flaggedCustomTool("example", {})],
+		});
+		try {
+			expect(defaultSession.getAllToolNames()).toContain("example");
+			expect(defaultSession.getActiveToolNames()).toContain("example");
+		} finally {
+			await defaultSession.dispose();
+		}
+
+		const filteredDir = makeTempDir();
+		const { session: filteredSession } = await createAgentSession({
+			...baseOptions(filteredDir),
+			extensions: [hiddenExtension],
+			customTools: [flaggedCustomTool("example", {})],
+			toolNames: ["read"],
+		});
+		try {
+			expect(filteredSession.getActiveToolNames()).toEqual(expect.arrayContaining(["read", "example"]));
+		} finally {
+			await filteredSession.dispose();
+		}
+
+		const hiddenSdkDir = makeTempDir();
+		const { session: hiddenSdkSession } = await createAgentSession({
+			...baseOptions(hiddenSdkDir),
+			extensions: [activeExtension],
+			customTools: [flaggedCustomTool("example", { hidden: true })],
+		});
+		try {
+			expect(hiddenSdkSession.getAllToolNames()).toContain("example");
+			expect(hiddenSdkSession.getActiveToolNames()).not.toContain("example");
+		} finally {
+			await hiddenSdkSession.dispose();
+		}
+	});
+
 	it("activates the yield tool when requireYieldTool is set and toolNames is explicit", async () => {
 		// Regression for #1408: plan-mode agents pass an explicit `toolNames` list
 		// (e.g. `["read", "search", "lsp", "web_search"]`). Without this
