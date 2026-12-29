@@ -1620,7 +1620,8 @@ export class AgentSession {
 				emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 				waitForPersistence: message => this.#persistence.waitFor(message),
 				todoGateOpen: toolResults => {
-					if (toolResults.some(result => result.toolName === TOOL.todo)) this.#todo.noteTodoToolResult();
+					if (toolResults.some(result => result.toolName === TOOL.todo && !result.isError))
+						this.#todo.noteTodoToolResult();
 					return this.#todo.sawTodoTool || !this.#toolRegistry.has(TOOL.todo);
 				},
 				getActiveToolNames: () => this.getActiveToolNames(),
