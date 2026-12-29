@@ -9,10 +9,15 @@ import { describe, expect, it, vi } from "bun:test";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { Args } from "@veyyon/coding-agent/cli/args";
+import { type Args, parseArgs } from "@veyyon/coding-agent/cli/args";
 import type { Settings } from "@veyyon/coding-agent/config/settings";
 import * as pluginDiscovery from "@veyyon/coding-agent/discovery/helpers";
-import { createSessionManager, SessionResolutionError, startPluginPreload, writeStartupNotice } from "@veyyon/coding-agent/main";
+import {
+	createSessionManager,
+	SessionResolutionError,
+	startPluginPreload,
+	writeStartupNotice,
+} from "@veyyon/coding-agent/main";
 import * as sessionListingModule from "@veyyon/kernel/session/session-listing";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
 
@@ -146,7 +151,6 @@ describe("createSessionManager — missing session (#2084)", () => {
 		}
 	});
 
-
 	it("rejects --resume with unknown id instead of falling back to latest persisted session", async () => {
 		const cwd = await fsp.mkdtemp(path.join(os.tmpdir(), "veyyon-resume-unknown-id-"));
 		const sessionDir = path.join(cwd, "sessions");
@@ -219,6 +223,43 @@ describe("createSessionManager — missing session (#2084)", () => {
 			message: "--fork requires session persistence",
 			hint: undefined,
 		});
+	});
+
+	// Without the guard, `--no-session` won over a resume source and opened an empty session, losing
+	// the requested history silently. The argv goes through the launch parser, so every spelling is
+	// covered as typed; the resume source is rejected before any session lookup.
+	it.each([
+		{ argv: ["--resume"], message: "--resume requires session persistence" },
+		{ argv: ["--resume", "019ea530"], message: "--resume requires session persistence" },
+		{ argv: ["--resume", "/sessions/previous.jsonl"], message: "--resume requires session persistence" },
+		{ argv: ["--continue"], message: "--continue requires session persistence" },
+		{ argv: ["--continue", "hello there"], message: "--continue requires session persistence" },
+		{
+			argv: ["--continue", "019ea530-ffff-7000-8000-000000000000"],
+			message: "--resume requires session persistence",
+		},
+	])("rejects $argv combined with --no-session in either order", async ({ argv, message }) => {
+		for (const combined of [
+			["--no-session", ...argv],
+			[...argv, "--no-session"],
+		]) {
+			const caught = await createSessionManager(parseArgs(combined), "/current/project", stubSettings).catch(
+				(error: unknown) => error,
+			);
+			expect(caught).toBeInstanceOf(SessionResolutionError);
+			expect(caught).toMatchObject({ message, hint: undefined });
+		}
+	});
+
+	it("starts an in-memory session for --no-session without a resume source, even with autoResume on", async () => {
+		const manager = await createSessionManager(
+			parseArgs(["--no-session", "hello there"]),
+			"/current/project",
+			autoResumeSettings,
+		);
+		expect(manager).toBeInstanceOf(SessionManager);
+		expect(manager?.getSessionFile()).toBeUndefined();
+		expect(manager?.getEntries()).toEqual([]);
 	});
 });
 

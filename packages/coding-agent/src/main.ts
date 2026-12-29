@@ -1063,10 +1063,17 @@ export async function createSessionManager(
 	if (parsed.fork) {
 		return await forkSessionArgument(parsed, parsed.fork, cwd);
 	}
+	normalizeContinueSessionArgs(parsed);
 	if (parsed.noSession) {
+		// An in-memory session cannot continue a stored one: fail instead of silently dropping its history.
+		if (parsed.resume !== undefined) {
+			throw new SessionResolutionError("--resume requires session persistence");
+		}
+		if (parsed.continue) {
+			throw new SessionResolutionError("--continue requires session persistence");
+		}
 		return SessionManager.inMemory();
 	}
-	normalizeContinueSessionArgs(parsed);
 	if (typeof parsed.resume === "string") {
 		return await resumeSessionArgument(parsed, parsed.resume, cwd, askToMoveSession);
 	}
@@ -1870,8 +1877,8 @@ interface RootLaunch extends LaunchMode {
 /**
  * Create session manager based on CLI flags. SessionResolutionError signals a
  * user-facing failure (unknown --resume/--fork id, non-interactive move
- * prompt, --fork with --no-session): print + exit cleanly instead of letting
- * it surface as `[Uncaught Exception]` (see issue #2084).
+ * prompt, --fork/--resume/--continue with --no-session): print + exit cleanly
+ * instead of letting it surface as `[Uncaught Exception]` (see issue #2084).
  */
 async function openLaunchSessionManager(
 	parsedArgs: Args,

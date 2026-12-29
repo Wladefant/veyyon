@@ -390,7 +390,7 @@ When session manager is created with `SessionManager.inMemory()` (`--no-session`
 - `/export` fails with `Cannot export in-memory session to HTML` (propagated to command error UI). The default `/share` still works: the snapshot is built from live entries. A custom share script fails, since it receives an HTML export.
 - `/fork` fails because `SessionManager.fork()` requires persistence.
 - `/dump` still works because it serializes in-memory agent state.
-- CLI resume/continue semantics are bypassed if `--no-session` is set, because manager creation returns in-memory immediately.
+- `--resume` and `--continue`, with or without a session id, fail at startup with `Error: --resume requires session persistence` or `Error: --continue requires session persistence`. `--continue <id>` reports the `--resume` form, since it is normalized to `--resume <id>`.
 
 ## Known implementation caveats (as of current code)
 
