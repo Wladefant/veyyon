@@ -248,8 +248,10 @@ export interface CustomTool<TParams extends TSchema = TSchema, TDetails = any> {
 	description: string;
 	/** Parameter schema (arktype, TypeBox, or legacy formats). */
 	parameters: TParams;
-	/** If true, tool is excluded unless explicitly listed in --tools or agent's tools field */
+	/** If true, tool is excluded unless explicitly listed in --tools or agent's tools field. Implies `defaultInactive`. */
 	hidden?: boolean;
+	/** If true, tool is registered but not in the initial active set unless explicitly listed. */
+	defaultInactive?: boolean;
 	/** If true, tool may stage deferred changes that require explicit resolve/discard. */
 	deferrable?: boolean;
 	/** MCP server name for discovery/search metadata when this tool fronts an MCP server. */

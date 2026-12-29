@@ -107,7 +107,7 @@ import {
 	type ToolSession,
 } from "./tools";
 import { createVibeModeTools } from "./tools/agent/manifest";
-import { normalizeToolNames, TOOL } from "./tools/core/builtin-names";
+import { TOOL } from "./tools/core/builtin-names";
 import { ToolContextStore } from "./tools/core/context";
 import {
 	type InitialActiveToolNames,
@@ -1332,7 +1332,8 @@ class SessionStartup {
 	 * inputs into the active set. `explicitToolNames` is the raw `options.toolNames`, not the list
 	 * `resolveRequestedToolNames` widened: the yield and auto-learn names it adds are activations, not
 	 * requests, and must not exempt a tool from discovery-all hiding. Custom and extension-registered
-	 * tools are always included whatever the `toolNames` filter.
+	 * tools are included whatever the `toolNames` filter, except a `hidden` or `defaultInactive` one,
+	 * which is active only when `toolNames` lists it.
 	 */
 	#resolveInitialTools(): void {
 		const options = this.#options;
@@ -1352,21 +1353,31 @@ class SessionStartup {
 		this.#discoveryDefaultServers = new Set(
 			settings.get("mcp.discoveryDefaultServers").flatMap(serverName => serverName.trim() || []),
 		);
-		const registered = this.#registeredTools.map(tool => tool.definition);
+		// Match registry insertion order (`#registeredTools`, then `#sdkTools`) so the winning
+		// definition per tool name decides `defaultInactive` vs `alwaysInclude`.
+		const effectiveDefinitions = new Map(
+			this.#registeredTools.concat(this.#sdkTools).map(tool => [tool.definition.name, tool.definition]),
+		);
+		const defaultInactiveToolNames = new Set<string>();
+		const alwaysIncludeToolNames: string[] = [];
+		for (const [name, definition] of effectiveDefinitions) {
+			if (definition.defaultInactive || definition.hidden) {
+				defaultInactiveToolNames.add(name);
+			} else {
+				alwaysIncludeToolNames.push(name);
+			}
+		}
 		this.#initialTools = resolveInitialActiveToolNames({
-			explicitToolNames: options.toolNames ? normalizeToolNames(options.toolNames) : undefined,
+			explicitToolNames: options.toolNames,
 			requestedToolNames,
 			goalEnabled: settings.get("goal.enabled"),
-			defaultInactiveToolNames: new Set(registered.filter(tool => tool.defaultInactive).map(tool => tool.name)),
+			defaultInactiveToolNames,
 			hasRegistryTool,
 			mcpDiscoveryEnabled: toolDiscovery.enabled,
 			discoveryDefaultServerToolNames: toolDiscovery.defaultServerToolNames(this.#discoveryDefaultServers),
 			persistedSelectedMCPToolNames: this.#restoredContext.selectedMCPToolNames,
 			hasPersistedMCPToolSelection: this.#restoredContext.hasPersistedMCPToolSelection,
-			alwaysIncludeToolNames: [
-				...this.#sdkTools.map(tool => tool.definition.name),
-				...registered.filter(tool => !tool.defaultInactive).map(tool => tool.name),
-			],
+			alwaysIncludeToolNames,
 			effectiveDiscoveryMode: toolDiscovery.mode,
 			loadModeOf: name => toolRegistry.get(name)?.loadMode,
 			essentialToolNames: computeEssentialBuiltinNames(settings),
