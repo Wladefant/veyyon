@@ -61,6 +61,7 @@ class RecordingHost implements CustomMessagesHost {
 			this.normalized.add(copy);
 			return copy;
 		},
+		describeImages: async (): Promise<CustomMessage | undefined> => undefined,
 	};
 	readonly nextTurn = {
 		queue: (message: CustomMessage, startTurn: boolean): void => {

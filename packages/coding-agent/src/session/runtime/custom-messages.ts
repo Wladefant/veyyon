@@ -15,6 +15,7 @@
  *   file without a turn.
  */
 import { type Agent, AgentBusyError, type AgentMessage } from "@veyyon/agent-core";
+import type { ImageContent, TextContent, VideoContent } from "@veyyon/ai";
 import type { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { contentText } from "@veyyon/utils/content-text";
 import type { PromptOptions } from "../agent-session-types";
@@ -56,8 +57,8 @@ export type CustomMessageFields<T> = Pick<
 
 /** What {@link CustomMessages} needs from the session that holds it. */
 export interface CustomMessagesHost {
-	/** Normalizes the images a message carries for the active model. */
-	readonly images: Pick<ImageAttachments, "normalizeMessage">;
+	/** Normalizes the images a message carries for the active model and describes them for text-only models. */
+	readonly images: Pick<ImageAttachments, "normalizeMessage" | "describeImages">;
 	/** The hidden messages held for the next turn. */
 	readonly nextTurn: Pick<NextTurnMessages, "queue">;
 	/** The steer and follow-up queues and the drain that starts a turn on them. */
@@ -82,6 +83,8 @@ export interface CustomMessagesHost {
 	): Promise<void>;
 	/** The hidden notices a magic keyword in `text` adds to the turn that carries it. */
 	keywordNotices(text: string): CustomMessage[];
+	/** The active abort signal for cancelling in-flight prompt preparation (e.g. vision fallback). */
+	abortSignal?(): AbortSignal | undefined;
 }
 
 /**
@@ -91,6 +94,41 @@ export interface CustomMessagesHost {
 function withQueueChipText<T>(details: T | undefined, queueChipText: string): T {
 	const base = details && typeof details === "object" ? (details as Record<string, unknown>) : {};
 	return { ...base, __queueChipText: queueChipText } as T;
+}
+
+/** Whether `message` is a user-invoked skill prompt. */
+function isUserInvokedSkillPrompt(message: Pick<CustomMessage, "customType" | "attribution">): boolean {
+	return message.customType === SKILL_PROMPT_MESSAGE_TYPE && message.attribution === "user";
+}
+
+/** Image parts carried by `message`, in order. */
+function messageImages(message: Pick<CustomMessage, "content">): ImageContent[] {
+	if (!Array.isArray(message.content)) return [];
+	return message.content.filter((part): part is ImageContent => part.type === "image");
+}
+
+/**
+ * Append vision-description text blocks to a skill message so `one-at-a-time` steer/follow-up
+ * queues never dequeue a bare description notice without its skill prompt, and idle `send()`
+ * with `triggerTurn: true` submits both atomically without persisting an orphan notice if turn
+ * setup aborts or throws.
+ */
+function withEmbeddedDescription<T>(
+	message: CustomMessage<T>,
+	descriptionNotice: CustomMessage | undefined,
+): CustomMessage<T> {
+	if (!descriptionNotice) return message;
+	const descriptionParts: TextContent[] =
+		typeof descriptionNotice.content === "string"
+			? [{ type: "text", text: descriptionNotice.content }]
+			: descriptionNotice.content.filter((part): part is TextContent => part.type === "text");
+	if (descriptionParts.length === 0) return message;
+	const baseParts: (TextContent | ImageContent | VideoContent)[] =
+		typeof message.content === "string" ? [{ type: "text", text: message.content }] : [...message.content];
+	return {
+		...message,
+		content: [...baseParts, ...descriptionParts],
+	};
 }
 
 /** A custom message as steer/follow-up delivery queues it, without starting a turn. */
@@ -143,14 +181,24 @@ export class CustomMessages {
 			attribution: normalizedPayload.attribution,
 			timestamp: Date.now(),
 		};
+		const hasSkillImages = isUserInvokedSkillPrompt(appMessage) && messageImages(appMessage).length > 0;
+		const signal = hasSkillImages ? host.abortSignal?.() : undefined;
+		if (hasSkillImages && signal?.aborted) return false;
 		const normalizedAppMessage = await host.images.normalizeMessage(appMessage);
+		if (hasSkillImages && signal?.aborted) return false;
+		const descriptionNotice = hasSkillImages
+			? await this.#describeSkillImages(normalizedAppMessage, signal)
+			: undefined;
+		if (hasSkillImages && signal?.aborted) return false;
 		if (host.isStreaming()) {
 			if (options?.deliverAs === "nextTurn") {
+				if (descriptionNotice) host.nextTurn.queue(descriptionNotice, false);
 				host.nextTurn.queue(normalizedAppMessage, options?.triggerTurn ?? false);
 				return false;
 			}
 
-			host.queue.enqueue(normalizedAppMessage, options?.deliverAs === "followUp" ? "followUp" : "steer");
+			const mode = options?.deliverAs === "followUp" ? "followUp" : "steer";
+			host.queue.enqueue(withEmbeddedDescription(normalizedAppMessage, descriptionNotice), mode);
 			host.queue.scheduleDrain();
 			return false;
 		}
@@ -158,27 +206,31 @@ export class CustomMessages {
 		if (options?.deliverAs === "nextTurn") {
 			if (options?.triggerTurn) {
 				if (host.defersAgentInitiatedTurns()) {
+					if (descriptionNotice) host.nextTurn.queue(descriptionNotice, false);
 					host.nextTurn.queue(normalizedAppMessage, false);
 					return false;
 				}
-				await host.promptAgentInitiated(normalizedAppMessage, {
+				await host.promptAgentInitiated(withEmbeddedDescription(normalizedAppMessage, descriptionNotice), {
 					acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
 				});
 				return true;
 			}
+			if (descriptionNotice) this.append(descriptionNotice);
 			this.append(normalizedAppMessage);
 			return false;
 		}
 
 		if (options?.triggerTurn) {
 			if (host.defersAgentInitiatedTurns()) {
+				if (descriptionNotice) host.nextTurn.queue(descriptionNotice, false);
 				host.nextTurn.queue(normalizedAppMessage, false);
 				return false;
 			}
-			await host.promptAgentInitiated(normalizedAppMessage);
+			await host.promptAgentInitiated(withEmbeddedDescription(normalizedAppMessage, descriptionNotice));
 			return true;
 		}
 
+		if (descriptionNotice) this.append(descriptionNotice);
 		this.append(normalizedAppMessage);
 		return false;
 	}
@@ -209,18 +261,60 @@ export class CustomMessages {
 			if (!options.streamingBehavior) {
 				throw new AgentBusyError();
 			}
+			const queued = queuedCustomMessage(message, options.queueChipText);
+			const hasSkillImages = isUserInvokedSkillPrompt(queued) && messageImages(queued).length > 0;
+			const signal = hasSkillImages ? host.abortSignal?.() : undefined;
+			if (hasSkillImages && signal?.aborted) return;
+			const normalizedMessage = await host.images.normalizeMessage(queued);
+			if (hasSkillImages && signal?.aborted) return;
+			const descriptionNotice = hasSkillImages
+				? await this.#describeSkillImages(normalizedMessage, signal)
+				: undefined;
+			if (hasSkillImages && signal?.aborted) return;
 			// The keyword notices are text, so they carry no image to normalize.
 			for (const notice of keywordNotices)
 				host.queue.enqueue(queuedCustomMessage(notice), options.streamingBehavior);
-			host.queue.enqueue(
-				await host.images.normalizeMessage(queuedCustomMessage(message, options.queueChipText)),
-				options.streamingBehavior,
-			);
+			host.queue.enqueue(withEmbeddedDescription(normalizedMessage, descriptionNotice), options.streamingBehavior);
 			return;
 		}
 		if (host.isStreaming()) {
 			if (!options?.streamingBehavior) {
 				throw new AgentBusyError();
+			}
+			const customMessage: CustomMessage<T> = {
+				role: "custom",
+				customType: message.customType,
+				content: message.content,
+				display: message.display,
+				details: message.details,
+				attribution: message.attribution ?? "agent",
+				timestamp: Date.now(),
+			};
+			if (isUserInvokedSkillPrompt(customMessage) && messageImages(customMessage).length > 0) {
+				const signal = host.abortSignal?.();
+				if (signal?.aborted) return;
+				const preparedMessage = await host.images.normalizeMessage(customMessage);
+				if (signal?.aborted) return;
+				const descriptionNotice = await this.#describeSkillImages(preparedMessage, signal);
+				if (signal?.aborted) return;
+				if (!host.isStreaming()) {
+					const prependMessages = descriptionNotice ? [...keywordNotices, descriptionNotice] : keywordNotices;
+					await host.promptWithMessage(preparedMessage, textContent, {
+						...options,
+						prependMessages: prependMessages.length > 0 ? prependMessages : undefined,
+					});
+					return;
+				}
+				for (const notice of keywordNotices) {
+					await this.send(notice, { deliverAs: options.streamingBehavior });
+				}
+				const queuedWithChip =
+					options.queueChipText !== undefined
+						? { ...preparedMessage, details: withQueueChipText(preparedMessage.details, options.queueChipText) }
+						: preparedMessage;
+				host.queue.enqueue(withEmbeddedDescription(queuedWithChip, descriptionNotice), options.streamingBehavior);
+				host.queue.scheduleDrain();
+				return;
 			}
 			for (const notice of keywordNotices) {
 				await this.send(notice, { deliverAs: options.streamingBehavior });
@@ -242,10 +336,27 @@ export class CustomMessages {
 			timestamp: Date.now(),
 		};
 
-		await host.promptWithMessage(customMessage, textContent, {
+		const hasSkillImages = isUserInvokedSkillPrompt(customMessage) && messageImages(customMessage).length > 0;
+		const signal = hasSkillImages ? host.abortSignal?.() : undefined;
+		if (hasSkillImages && signal?.aborted) return;
+		const preparedMessage = hasSkillImages ? await host.images.normalizeMessage(customMessage) : customMessage;
+		if (hasSkillImages && signal?.aborted) return;
+		const descriptionNotice = hasSkillImages ? await this.#describeSkillImages(preparedMessage, signal) : undefined;
+		if (hasSkillImages && signal?.aborted) return;
+		const prependMessages = descriptionNotice ? [...keywordNotices, descriptionNotice] : keywordNotices;
+
+		await host.promptWithMessage(preparedMessage, textContent, {
 			...options,
-			prependMessages: keywordNotices.length > 0 ? keywordNotices : undefined,
+			prependMessages: prependMessages.length > 0 ? prependMessages : undefined,
 		});
+	}
+
+	/** Describe normalized images in a user-invoked skill prompt before delivery. */
+	async #describeSkillImages(message: CustomMessage, signal?: AbortSignal): Promise<CustomMessage | undefined> {
+		if (!isUserInvokedSkillPrompt(message)) return undefined;
+		const images = messageImages(message);
+		if (images.length === 0) return undefined;
+		return this.#host.images.describeImages(images, signal);
 	}
 
 	/** Append `message` to the model's context and the session file without starting a turn. */

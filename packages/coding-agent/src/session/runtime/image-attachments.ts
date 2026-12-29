@@ -7,7 +7,7 @@
  * {@link ImageAttachmentsHost}.
  */
 import type { AgentMessage, AgentTelemetryConfig } from "@veyyon/agent-core";
-import type { ImageContent, Model, TextContent } from "@veyyon/ai";
+import type { completeSimple, ImageContent, Model, TextContent } from "@veyyon/ai";
 import { errorMessage, logger } from "@veyyon/utils";
 import { formatModelString } from "../../config/model-resolver";
 import type { Settings } from "../../config/settings";
@@ -31,6 +31,8 @@ export interface ImageAttachmentsHost {
 	telemetry(): AgentTelemetryConfig | undefined;
 	/** The provider-facing session id the vision request is keyed by. */
 	sessionId(): string;
+	/** Optional test seam overriding the underlying completion call used by the vision fallback. */
+	readonly completeImpl?: typeof completeSimple;
 }
 
 /** An image a tool can address, numbered within the message it arrived in. */
@@ -86,7 +88,7 @@ export class ImageAttachments {
 		return {
 			content,
 			images: normalizedImages,
-			imageDescriptionNotice: await this.#describe(normalizedImages),
+			imageDescriptionNotice: await this.describeImages(normalizedImages),
 		};
 	}
 
@@ -112,7 +114,8 @@ export class ImageAttachments {
 	 * carrying one `<image path="local://…">…</image>` block per image. `undefined` when the active
 	 * model accepts images, the feature is off, or no description could be produced. Never throws.
 	 */
-	async #describe(normalizedImages: ImageContent[]): Promise<CustomMessage | undefined> {
+	async describeImages(normalizedImages: ImageContent[], signal?: AbortSignal): Promise<CustomMessage | undefined> {
+		if (normalizedImages.length === 0 || signal?.aborted) return undefined;
 		const model = this.#host.model();
 		const settings = this.#host.settings;
 		if (
@@ -125,22 +128,27 @@ export class ImageAttachments {
 		}
 		let blocks: TextContent[];
 		try {
-			blocks = await describeAttachedImagesForTextModel(normalizedImages, {
-				activeModel: model,
-				modelRegistry: this.#host.modelRegistry,
-				settings,
-				localProtocolOptions: this.#host.localProtocol,
-				activeModelString: formatModelString(model),
-				telemetryConfig: this.#host.telemetry(),
-				sessionId: this.#host.sessionId(),
-			});
+			blocks = await describeAttachedImagesForTextModel(
+				normalizedImages,
+				{
+					activeModel: model,
+					modelRegistry: this.#host.modelRegistry,
+					settings,
+					localProtocolOptions: this.#host.localProtocol,
+					activeModelString: formatModelString(model),
+					telemetryConfig: this.#host.telemetry(),
+					sessionId: this.#host.sessionId(),
+					...(this.#host.completeImpl ? { completeImpl: this.#host.completeImpl } : {}),
+				},
+				signal,
+			);
 		} catch (err) {
 			logger.warn("image attachment vision fallback failed; image left undescribed", {
 				error: errorMessage(err),
 			});
 			return undefined;
 		}
-		if (blocks.length === 0) {
+		if (signal?.aborted || blocks.length === 0) {
 			return undefined;
 		}
 		return {
