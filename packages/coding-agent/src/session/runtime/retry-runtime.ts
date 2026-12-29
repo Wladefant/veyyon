@@ -32,6 +32,21 @@ import { RetryFallback, type RetryFallbackSession } from "./retry-fallback";
 import { RetryRecoveryLedger } from "./retry-recovery-ledger";
 import { GENERIC_ABORT_MAX_RETRIES, type RetryAttempt, type RetryEntryOptions, RetryRouting } from "./retry-routing";
 
+const OPENROUTER_THINKING_STREAM_CLOSE_RE = /server_error:\s*stream closed with reason:\s*error/i;
+
+/**
+ * OpenRouter can repeatedly close Gemini streams at the reasoning-to-payload
+ * transition. One retry covers a transient edge failure; the normal ten-retry
+ * budget would otherwise re-run the same expensive reasoning cycle unchanged.
+ */
+function isOpenRouterThinkingStreamClose(message: AssistantMessage): boolean {
+	return (
+		message.provider === "openrouter" &&
+		OPENROUTER_THINKING_STREAM_CLOSE_RE.test(message.errorMessage ?? "") &&
+		message.content.some(block => block.type === "thinking" && block.thinking.trim().length > 0)
+	);
+}
+
 /** What {@link RetryRuntime} reads from the session's public surface. */
 export interface RetrySession extends RetryFallbackSession {
 	readonly operatorNotices: OperatorNotices;
@@ -369,6 +384,7 @@ export class RetryRuntime {
 
 		const originalError = message.errorMessage || "Unknown error";
 		const id = this.#classifier.classify(message);
+		const maxRetries = isOpenRouterThinkingStreamClose(message) ? Math.min(policy.maxRetries, 1) : policy.maxRetries;
 		const staleReplay = AIError.is(id, AIError.Flag.StaleResponsesItem);
 		const discardDraft = this.#classifier.canRestartSocketResetDraft(message);
 		const attempt: RetryAttempt = {
@@ -382,7 +398,7 @@ export class RetryRuntime {
 			// (every rotation sets switchedCredential and skips it), so without
 			// this last resort a provider-wide usage cap never fails over to the
 			// configured chain.
-			budgetExhausted: this.#attempt > policy.maxRetries || this.#genericAbortStreak > GENERIC_ABORT_MAX_RETRIES,
+			budgetExhausted: this.#attempt > maxRetries || this.#genericAbortStreak > GENERIC_ABORT_MAX_RETRIES,
 			classifierRefusal: isProviderRefusalMessage(message),
 			modelNotInPlan: AIError.is(id, AIError.Flag.ModelNotInPlan),
 			options: discardDraft ? { ...options, allowModelFallback: false } : options,
@@ -410,7 +426,7 @@ export class RetryRuntime {
 				attempt: attemptNumber,
 				kind: AIError.stringify(id),
 				policySource: describeRetryPolicySource(policy),
-				maxAttempts: policy.maxRetries,
+				maxAttempts: maxRetries,
 				delayMs: attempt.delayMs,
 				selection: unrecoverable ? "surface" : attempt.switchedModel ? "fallback" : "same-selector",
 			});
@@ -439,7 +455,7 @@ export class RetryRuntime {
 		await this.#host.emitSessionEvent({
 			type: "auto_retry_start",
 			attempt: this.#attempt,
-			maxAttempts: policy.maxRetries,
+			maxAttempts: maxRetries,
 			policySource: describeRetryPolicySource(policy),
 			delayMs: attempt.delayMs,
 			errorMessage: attempt.quotaMessage

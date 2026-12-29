@@ -1564,4 +1564,270 @@ describe("AgentSession retry delay cap", () => {
 		expect(last.stopReason).toBe("stop");
 		expect(last.content).toContainEqual({ type: "text", text: "recovered after default 502 retry budget" });
 	});
+
+	it("caps repeated OpenRouter stream closes after streamed thinking at one retry", async () => {
+		const model = requireBundledModel("openrouter", "~google/gemini-flash-latest");
+		authStorage.setRuntimeApiKey("openrouter", "openrouter-test-key");
+
+		const mock = createMockModel({
+			provider: "openrouter",
+			responses: [
+				{
+					content: [{ type: "thinking", thinking: "reasoning attempt 1" }],
+					stopReason: "error",
+					errorMessage: "server_error: stream closed with reason: error",
+				},
+				{
+					content: [{ type: "thinking", thinking: "reasoning attempt 2" }],
+					stopReason: "error",
+					errorMessage: "server_error: stream closed with reason: error",
+				},
+				{ content: ["must remain unused"] },
+			],
+		});
+		const agent = new Agent({
+			getApiKey: requestedModel => `${requestedModel.provider}-test-key`,
+			initialState: {
+				model,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
+			},
+			streamFn: (requestedModel, context, options) => mock.stream(requestedModel, context, options),
+		});
+
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.baseDelayMs": 5,
+			"retry.maxRetries": 10,
+			"retry.modelFallback": false,
+		});
+		settings.setDefaultModel(`${model.provider}/${model.id}`);
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+		});
+
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		const retryStartEvents: AutoRetryStartEvent[] = [];
+		const retryEndEvents: AutoRetryEndEvent[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") retryStartEvents.push(event);
+			if (event.type === "auto_retry_end") retryEndEvents.push(event);
+		});
+
+		await session.prompt("Trigger OpenRouter reasoning transition failure");
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(2);
+		expect(retryStartEvents).toHaveLength(1);
+		expect(retryStartEvents[0]).toMatchObject({ attempt: 1, maxAttempts: 1 });
+		expect(retryEndEvents).toHaveLength(1);
+		expect(retryEndEvents[0]).toMatchObject({ success: false, attempt: 1 });
+		expect(lastAssistant(session).errorMessage).toBe("server_error: stream closed with reason: error");
+		expect(session.isRetrying).toBe(false);
+	});
+
+	it("performs zero retries for OpenRouter thinking stream closes when retry.maxRetries is 0", async () => {
+		const model = requireBundledModel("openrouter", "~google/gemini-flash-latest");
+		authStorage.setRuntimeApiKey("openrouter", "openrouter-test-key");
+
+		const mock = createMockModel({
+			provider: "openrouter",
+			responses: [
+				{
+					content: [{ type: "thinking", thinking: "reasoning attempt 1" }],
+					stopReason: "error",
+					errorMessage: "server_error: stream closed with reason: error",
+				},
+				{ content: ["must remain unused"] },
+			],
+		});
+		const agent = new Agent({
+			getApiKey: requestedModel => `${requestedModel.provider}-test-key`,
+			initialState: {
+				model,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
+			},
+			streamFn: (requestedModel, context, options) => mock.stream(requestedModel, context, options),
+		});
+
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.baseDelayMs": 5,
+			"retry.maxRetries": 0,
+			"retry.modelFallback": false,
+		});
+		settings.setDefaultModel(`${model.provider}/${model.id}`);
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+		});
+
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		const retryStartEvents: AutoRetryStartEvent[] = [];
+		const retryEndEvents: AutoRetryEndEvent[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") retryStartEvents.push(event);
+			if (event.type === "auto_retry_end") retryEndEvents.push(event);
+		});
+
+		await session.prompt("Trigger OpenRouter reasoning transition failure with zero budget");
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(1);
+		expect(retryStartEvents).toHaveLength(0);
+		expect(retryEndEvents).toHaveLength(1);
+		expect(retryEndEvents[0]).toMatchObject({ success: false, attempt: 0 });
+		expect(lastAssistant(session).errorMessage).toBe("server_error: stream closed with reason: error");
+		expect(session.isRetrying).toBe(false);
+	});
+
+	it.each([
+		{ label: "whitespace-only thinking", content: [{ type: "thinking" as const, thinking: "   \n\t  " }] },
+		{ label: "no thinking content", content: [] },
+	])("preserves full retry.maxRetries for OpenRouter stream closes with $label", async ({ content }) => {
+		const model = requireBundledModel("openrouter", "~google/gemini-flash-latest");
+		authStorage.setRuntimeApiKey("openrouter", "openrouter-test-key");
+
+		const mock = createMockModel({
+			provider: "openrouter",
+			responses: [
+				{
+					content,
+					stopReason: "error",
+					errorMessage: "server_error: stream closed with reason: error",
+				},
+				{
+					content,
+					stopReason: "error",
+					errorMessage: "server_error: stream closed with reason: error",
+				},
+				{
+					content,
+					stopReason: "error",
+					errorMessage: "server_error: stream closed with reason: error",
+				},
+				{ content: ["recovered on third retry"] },
+			],
+		});
+		const agent = new Agent({
+			getApiKey: requestedModel => `${requestedModel.provider}-test-key`,
+			initialState: {
+				model,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
+			},
+			streamFn: (requestedModel, context, options) => mock.stream(requestedModel, context, options),
+		});
+
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.baseDelayMs": 5,
+			"retry.maxRetries": 3,
+			"retry.modelFallback": false,
+		});
+		settings.setDefaultModel(`${model.provider}/${model.id}`);
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+		});
+
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		const retryStartEvents: AutoRetryStartEvent[] = [];
+		const retryEndEvents: AutoRetryEndEvent[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") retryStartEvents.push(event);
+			if (event.type === "auto_retry_end") retryEndEvents.push(event);
+		});
+
+		await session.prompt("Trigger OpenRouter stream close without non-empty thinking");
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(4);
+		expect(retryStartEvents).toHaveLength(3);
+		expect(retryStartEvents.map(event => event.maxAttempts)).toEqual([3, 3, 3]);
+		expect(retryEndEvents).toHaveLength(1);
+		expect(retryEndEvents[0]).toMatchObject({ success: true, attempt: 3 });
+		expect(lastAssistant(session).stopReason).toBe("stop");
+		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "recovered on third retry" });
+	});
+
+	it("preserves full retry.maxRetries for non-OpenRouter stream closes after streamed thinking", async () => {
+		const model = requireBundledModel("anthropic", "claude-sonnet-4-5");
+
+		const mock = createMockModel({
+			provider: "anthropic",
+			responses: [
+				{
+					content: [{ type: "thinking", thinking: "reasoning attempt 1" }],
+					stopReason: "error",
+					errorMessage: "server_error: stream closed with reason: error",
+				},
+				{
+					content: [{ type: "thinking", thinking: "reasoning attempt 2" }],
+					stopReason: "error",
+					errorMessage: "server_error: stream closed with reason: error",
+				},
+				{
+					content: [{ type: "thinking", thinking: "reasoning attempt 3" }],
+					stopReason: "error",
+					errorMessage: "server_error: stream closed with reason: error",
+				},
+				{ content: ["recovered on third retry"] },
+			],
+		});
+		const agent = new Agent({
+			getApiKey: requestedModel => `${requestedModel.provider}-test-key`,
+			initialState: {
+				model,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
+			},
+			streamFn: (requestedModel, context, options) => mock.stream(requestedModel, context, options),
+		});
+
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.baseDelayMs": 5,
+			"retry.maxRetries": 3,
+			"retry.modelFallback": false,
+		});
+		settings.setDefaultModel(`${model.provider}/${model.id}`);
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+		});
+
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		const retryStartEvents: AutoRetryStartEvent[] = [];
+		const retryEndEvents: AutoRetryEndEvent[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") retryStartEvents.push(event);
+			if (event.type === "auto_retry_end") retryEndEvents.push(event);
+		});
+
+		await session.prompt("Trigger non-OpenRouter thinking stream close");
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(4);
+		expect(retryStartEvents).toHaveLength(3);
+		expect(retryStartEvents.map(event => event.maxAttempts)).toEqual([3, 3, 3]);
+		expect(retryEndEvents).toHaveLength(1);
+		expect(retryEndEvents[0]).toMatchObject({ success: true, attempt: 3 });
+		expect(lastAssistant(session).stopReason).toBe("stop");
+		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "recovered on third retry" });
+	});
 });
