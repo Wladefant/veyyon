@@ -15,6 +15,7 @@
  *   file without a turn.
  */
 import { type Agent, AgentBusyError, type AgentMessage } from "@veyyon/agent-core";
+import type { ImageContent } from "@veyyon/ai";
 import type { SessionManager } from "@veyyon/kernel/session/session-manager";
 import { contentText } from "@veyyon/utils/content-text";
 import type { PromptOptions } from "../agent-session-types";
@@ -56,8 +57,8 @@ export type CustomMessageFields<T> = Pick<
 
 /** What {@link CustomMessages} needs from the session that holds it. */
 export interface CustomMessagesHost {
-	/** Normalizes the images a message carries for the active model. */
-	readonly images: Pick<ImageAttachments, "normalizeMessage">;
+	/** Normalizes the images a message carries for the active model and describes them for text-only models. */
+	readonly images: Pick<ImageAttachments, "normalizeMessage" | "describeImages">;
 	/** The hidden messages held for the next turn. */
 	readonly nextTurn: Pick<NextTurnMessages, "queue">;
 	/** The steer and follow-up queues and the drain that starts a turn on them. */
@@ -91,6 +92,17 @@ export interface CustomMessagesHost {
 function withQueueChipText<T>(details: T | undefined, queueChipText: string): T {
 	const base = details && typeof details === "object" ? (details as Record<string, unknown>) : {};
 	return { ...base, __queueChipText: queueChipText } as T;
+}
+
+/** Whether `message` is a user-invoked skill prompt. */
+function isUserInvokedSkillPrompt(message: Pick<CustomMessage, "customType" | "attribution">): boolean {
+	return message.customType === SKILL_PROMPT_MESSAGE_TYPE && message.attribution === "user";
+}
+
+/** Image parts carried by `message`, in order. */
+function messageImages(message: Pick<CustomMessage, "content">): ImageContent[] {
+	if (!Array.isArray(message.content)) return [];
+	return message.content.filter((part): part is ImageContent => part.type === "image");
 }
 
 /** A custom message as steer/follow-up delivery queues it, without starting a turn. */
@@ -144,13 +156,17 @@ export class CustomMessages {
 			timestamp: Date.now(),
 		};
 		const normalizedAppMessage = await host.images.normalizeMessage(appMessage);
+		const descriptionNotice = await this.#describeSkillImages(normalizedAppMessage);
 		if (host.isStreaming()) {
 			if (options?.deliverAs === "nextTurn") {
+				if (descriptionNotice) host.nextTurn.queue(descriptionNotice, false);
 				host.nextTurn.queue(normalizedAppMessage, options?.triggerTurn ?? false);
 				return false;
 			}
 
-			host.queue.enqueue(normalizedAppMessage, options?.deliverAs === "followUp" ? "followUp" : "steer");
+			const mode = options?.deliverAs === "followUp" ? "followUp" : "steer";
+			if (descriptionNotice) host.queue.enqueue(descriptionNotice, mode);
+			host.queue.enqueue(normalizedAppMessage, mode);
 			host.queue.scheduleDrain();
 			return false;
 		}
@@ -158,27 +174,33 @@ export class CustomMessages {
 		if (options?.deliverAs === "nextTurn") {
 			if (options?.triggerTurn) {
 				if (host.defersAgentInitiatedTurns()) {
+					if (descriptionNotice) host.nextTurn.queue(descriptionNotice, false);
 					host.nextTurn.queue(normalizedAppMessage, false);
 					return false;
 				}
+				if (descriptionNotice) this.append(descriptionNotice);
 				await host.promptAgentInitiated(normalizedAppMessage, {
 					acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
 				});
 				return true;
 			}
+			if (descriptionNotice) this.append(descriptionNotice);
 			this.append(normalizedAppMessage);
 			return false;
 		}
 
 		if (options?.triggerTurn) {
 			if (host.defersAgentInitiatedTurns()) {
+				if (descriptionNotice) host.nextTurn.queue(descriptionNotice, false);
 				host.nextTurn.queue(normalizedAppMessage, false);
 				return false;
 			}
+			if (descriptionNotice) this.append(descriptionNotice);
 			await host.promptAgentInitiated(normalizedAppMessage);
 			return true;
 		}
 
+		if (descriptionNotice) this.append(descriptionNotice);
 		this.append(normalizedAppMessage);
 		return false;
 	}
@@ -209,13 +231,13 @@ export class CustomMessages {
 			if (!options.streamingBehavior) {
 				throw new AgentBusyError();
 			}
+			const normalizedMessage = await host.images.normalizeMessage(queuedCustomMessage(message, options.queueChipText));
+			const descriptionNotice = await this.#describeSkillImages(normalizedMessage);
 			// The keyword notices are text, so they carry no image to normalize.
 			for (const notice of keywordNotices)
 				host.queue.enqueue(queuedCustomMessage(notice), options.streamingBehavior);
-			host.queue.enqueue(
-				await host.images.normalizeMessage(queuedCustomMessage(message, options.queueChipText)),
-				options.streamingBehavior,
-			);
+			if (descriptionNotice) host.queue.enqueue(descriptionNotice, options.streamingBehavior);
+			host.queue.enqueue(normalizedMessage, options.streamingBehavior);
 			return;
 		}
 		if (host.isStreaming()) {
@@ -242,10 +264,23 @@ export class CustomMessages {
 			timestamp: Date.now(),
 		};
 
-		await host.promptWithMessage(customMessage, textContent, {
+		const hasSkillImages = isUserInvokedSkillPrompt(customMessage) && messageImages(customMessage).length > 0;
+		const preparedMessage = hasSkillImages ? await host.images.normalizeMessage(customMessage) : customMessage;
+		const descriptionNotice = hasSkillImages ? await this.#describeSkillImages(preparedMessage) : undefined;
+		const prependMessages = descriptionNotice ? [...keywordNotices, descriptionNotice] : keywordNotices;
+
+		await host.promptWithMessage(preparedMessage, textContent, {
 			...options,
-			prependMessages: keywordNotices.length > 0 ? keywordNotices : undefined,
+			prependMessages: prependMessages.length > 0 ? prependMessages : undefined,
 		});
+	}
+
+	/** Describe normalized images in a user-invoked skill prompt before delivery. */
+	async #describeSkillImages(message: CustomMessage): Promise<CustomMessage | undefined> {
+		if (!isUserInvokedSkillPrompt(message)) return undefined;
+		const images = messageImages(message);
+		if (images.length === 0) return undefined;
+		return this.#host.images.describeImages(images);
 	}
 
 	/** Append `message` to the model's context and the session file without starting a turn. */
