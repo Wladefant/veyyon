@@ -916,6 +916,126 @@ describe("truncateMiddle", () => {
 			expect(tail).toBe("end");
 		});
 
+		// A CRLF blank line holds a `\r`, so a window of blank lines is not always zero bytes.
+		test("keeps the start of a giant line that blank lines precede, for LF and CRLF alike", () => {
+			for (const eol of ["\n", "\r\n"]) {
+				for (const blank of [eol, eol + eol]) {
+					const { result, head, tail } = windowsOf(`${blank}${"A".repeat(200)}${eol}end`, 40);
+					expect(head).toBe(blank + "A".repeat(20 - blank.length));
+					expect(tail).toBe("end");
+					expect(result.elidedLines).toBe(0);
+				}
+			}
+		});
+
+		test("keeps the end of a giant line that blank lines follow, for LF and CRLF alike", () => {
+			for (const eol of ["\n", "\r\n"]) {
+				for (const blank of [eol, eol + eol]) {
+					const { result, head, tail } = windowsOf(`start${eol}${"A".repeat(200)}${blank}`, 40);
+					expect(head).toBe(`start${eol}`.slice(0, -1));
+					expect(tail).toBe("A".repeat(20 - blank.length) + blank);
+					expect(result.elidedLines).toBe(0);
+				}
+			}
+		});
+
+		test("counts no line and adds no blank line when neither window fits a character", () => {
+			for (let maxBytes = 2; maxBytes <= 6; maxBytes++) {
+				expect(truncateMiddle("😀".repeat(10), { maxBytes })).toMatchObject({
+					content: "[…40B elided…]",
+					truncatedBy: "middle",
+					headLines: 0,
+					tailLines: 0,
+					elidedLines: 1,
+					elidedBytes: 40,
+					outputLines: 1,
+					outputBytes: byteLength("[…40B elided…]"),
+					lastLinePartial: false,
+				});
+			}
+		});
+
+		test("leaves out only the side that fits no character", () => {
+			const content = "😀".repeat(10);
+			expect(truncateMiddle(content, { maxBytes: 7 })).toMatchObject({
+				content: "[…36B elided…]\n😀",
+				headLines: 0,
+				tailLines: 1,
+				elidedLines: 0,
+				outputLines: 2,
+				outputBytes: byteLength("[…36B elided…]\n😀"),
+			});
+			expect(truncateMiddle(content, { maxBytes: 7, maxHeadBytes: 4 })).toMatchObject({
+				content: "😀\n[…36B elided…]",
+				headLines: 1,
+				tailLines: 0,
+				elidedLines: 0,
+				outputLines: 2,
+				outputBytes: byteLength("😀\n[…36B elided…]"),
+			});
+		});
+
+		test("still counts a kept empty line when no character of the giant line beside it fits", () => {
+			expect(truncateMiddle(`\n${"😀".repeat(10)}\n`, { maxBytes: 4 })).toMatchObject({
+				content: "\n[…42B elided…]\n",
+				headLines: 1,
+				tailLines: 1,
+				elidedLines: 1,
+				outputLines: 3,
+				lastLinePartial: false,
+			});
+		});
+
+		test("does not count a CRLF line terminator alone as a kept character of an oversized line", () => {
+			// Neither side fits a 4-byte emoji past the CRLF line break: keep only the empty CRLF lines.
+			expect(truncateMiddle(`\r\n${"😀".repeat(10)}\r\n`, { maxBytes: 10 })).toMatchObject({
+				content: "\r\n[…43B elided…]\n",
+				headLines: 1,
+				tailLines: 1,
+				elidedLines: 1,
+				outputLines: 3,
+				lastLinePartial: false,
+			});
+			// Trailing CRLF blank lines with a tail budget that only reaches the giant line's `\r\n`.
+			expect(truncateMiddle(`start\r\n${"😀".repeat(10)}\r\n`, { maxBytes: 12, maxHeadBytes: 7 })).toMatchObject({
+				content: "start\r\n[…43B elided…]\n",
+				headLines: 1,
+				tailLines: 1,
+				elidedLines: 1,
+				outputLines: 3,
+				lastLinePartial: false,
+			});
+			expect(truncateMiddle(`start\r\n${"😀".repeat(10)}\r\n\r\n`, { maxBytes: 14, maxHeadBytes: 7 })).toMatchObject(
+				{
+					content: "start\r\n[…43B elided…]\n\r\n",
+					headLines: 1,
+					tailLines: 2,
+					elidedLines: 1,
+					outputLines: 4,
+					lastLinePartial: false,
+				},
+			);
+			// Adding one more byte to the tail budget lets one emoji fit past `\r\n`.
+			const recovered = windowsOf(`start\r\n${"😀".repeat(10)}\r\n`, 13, { maxHeadBytes: 7 });
+			expect(recovered.head).toBe("start\r");
+			expect(recovered.tail).toBe("😀\r\n");
+			expect(recovered.result.elidedLines).toBe(0);
+		});
+
+		test("recovers both ends of a giant line wrapped in CRLF empty lines", () => {
+			const { result, head, tail } = windowsOf(`\r\n${"A".repeat(200)}\r\n`, 40);
+			expect(head).toBe(`\r\n${"A".repeat(18)}`);
+			expect(tail).toBe(`${"A".repeat(18)}\r\n`);
+			expect(result.elidedLines).toBe(0);
+		});
+
+		test("does not cut content whose blank lines all fit the two windows", () => {
+			const content = "\n".repeat(5);
+			const result = truncateMiddle(content, { maxBytes: 4 });
+			expect(result.truncated).toBeFalsy();
+			expect(result.content).toBe(content);
+		});
+
 		test("keeps both ends of a single giant line", () => {
 			const content = Array.from({ length: 100 }, (_, i) => String(i).padStart(4, "0")).join("");
 			const { result, head, tail } = windowsOf(content, 40);

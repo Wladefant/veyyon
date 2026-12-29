@@ -1,12 +1,6 @@
 import type { AgentToolUpdateCallback } from "@veyyon/agent-core";
 // Owners, not the `@veyyon/utils` barrel: 3 modules against 74.
-import {
-	type ByteTruncationResult,
-	capTextBytes,
-	dropFrontBytes,
-	truncateHeadBytes,
-	truncateTailBytes,
-} from "@veyyon/utils/byte-truncate";
+import { capTextBytes, dropFrontBytes, truncateHeadBytes, truncateTailBytes } from "@veyyon/utils/byte-truncate";
 import { clampLow } from "@veyyon/utils/math";
 import { sanitizeText, splitTrailingPartialEscape } from "@veyyon/utils/sanitize-text";
 
@@ -496,23 +490,46 @@ export const MIDDLE_ELISION_MAX_BYTES =
 	) + 2;
 
 /**
- * Whether a line too long for the byte budget left a line-based window with no text: that line is
- * the outermost one, or only an empty line stands outside it (output ending in a newline).
+ * `window`, or the bytes of `content` up to `maxBytes` when a line too long for the byte budget left
+ * the window with nothing but blank lines, LF or CRLF. The cut spans the same budget and reaches into
+ * that line. When it reaches no character of it, the window keeps only its whole lines, and none at
+ * all if the long line is the outermost one: a line is never counted as kept when nothing of it was.
  */
-function isEmptiedByLongLine(window: TruncationResult): boolean {
-	return window.outputBytes === 0 && window.truncatedBy === "bytes";
-}
-
-/** `window` keeping the bytes of `cut`, which ends or starts inside a line, instead of whole lines. */
-function withByteWindow(window: TruncationResult, cut: ByteTruncationResult): TruncationResult {
-	return {
-		...window,
-		content: cut.text,
-		outputLines: countNewlines(cut.text) + 1,
-		outputBytes: cut.bytes,
-		lastLinePartial: true,
-		firstLineExceedsLimit: false,
-	};
+function recoverLongLine(
+	window: TruncationResult,
+	side: "head" | "tail",
+	content: string,
+	maxBytes: number,
+): TruncationResult {
+	if (window.truncatedBy !== "bytes" || /[^\r\n]/.test(window.content)) return window;
+	const lines = window.outputLines ?? 0;
+	const bytes = window.outputBytes ?? 0;
+	// `truncateTail` counts a partial last line even when the cut kept no character of it.
+	if (window.lastLinePartial) {
+		return bytes === 0 ? { ...window, outputLines: 0, lastLinePartial: false } : window;
+	}
+	const cut = side === "head" ? truncateHeadBytes(content, maxBytes) : truncateTailBytes(content, maxBytes);
+	// Past the whole blank lines, the cut must reach past the line break (`\n`, or `\r\n` before a
+	// trailing tail window) into the oversized line itself; otherwise no character of that line fit.
+	let sepBytes = 0;
+	if (lines > 0) {
+		const isCrlfTailSep =
+			side === "tail" &&
+			content.length > window.content.length + 1 &&
+			content[content.length - window.content.length - 2] === "\r";
+		sepBytes = isCrlfTailSep ? 2 : 1;
+	}
+	if (cut.bytes > bytes + sepBytes) {
+		return {
+			...window,
+			content: cut.text,
+			outputLines: countNewlines(cut.text) + 1,
+			outputBytes: cut.bytes,
+			lastLinePartial: true,
+			firstLineExceedsLimit: false,
+		};
+	}
+	return window;
 }
 
 /**
@@ -521,9 +538,10 @@ function withByteWindow(window: TruncationResult, cut: ByteTruncationResult): Tr
  * The combined output is `<head>\n<marker>\n<tail>` when truncation is needed.
  * `maxHeadBytes` defaults to `floor(maxBytes / 2)`; the tail receives the
  * remainder. Falls back to `truncateTail` / `truncateHead` if either side's
- * budget is empty. A side whose window a too-long line leaves empty keeps the
- * bytes of its budget from that line, cut on a character boundary; the other side
- * keeps whole lines. The windows never overlap: content over the byte budget is
+ * budget is empty. A side whose window a too-long line leaves without text keeps
+ * the bytes of its budget from that line, cut on a character boundary; the other
+ * side keeps whole lines. A side that keeps no line at all is left out together
+ * with its line break. The windows never overlap: content over the byte budget is
  * longer than both together, and content over the line budget has a line in neither.
  */
 export function truncateMiddle(content: string, options: TruncationOptions = {}): TruncationResult {
@@ -549,10 +567,18 @@ export function truncateMiddle(content: string, options: TruncationOptions = {})
 		return truncateHead(content, { maxBytes: headBytes, maxLines: headLines });
 	}
 
-	let head = truncateHead(content, { maxBytes: headBytes, maxLines: headLines });
-	if (isEmptiedByLongLine(head)) head = withByteWindow(head, truncateHeadBytes(content, headBytes));
-	let tail = truncateTail(content, { maxBytes: tailBytes, maxLines: tailLines });
-	if (isEmptiedByLongLine(tail)) tail = withByteWindow(tail, truncateTailBytes(content, tailBytes));
+	const head = recoverLongLine(
+		truncateHead(content, { maxBytes: headBytes, maxLines: headLines }),
+		"head",
+		content,
+		headBytes,
+	);
+	const tail = recoverLongLine(
+		truncateTail(content, { maxBytes: tailBytes, maxLines: tailLines }),
+		"tail",
+		content,
+		tailBytes,
+	);
 
 	const headLinesKept = head.outputLines ?? 0;
 	const tailLinesKept = tail.outputLines ?? 0;
@@ -570,8 +596,10 @@ export function truncateMiddle(content: string, options: TruncationOptions = {})
 	// between the kept windows and the elided region; close enough for a notice.
 	const elidedBytes = Math.max(0, totalBytes - headBytesKept - tailBytesKept);
 	const marker = formatMiddleElisionMarker(elidedLines, elidedBytes);
-	const composed = `${head.content}\n${marker}\n${tail.content}`;
-	const markerBytes = Buffer.byteLength(marker, "utf-8");
+	// A kept empty line still gets its line break; a side that kept no line gets none.
+	const before = headLinesKept > 0 ? `${head.content}\n` : "";
+	const after = tailLinesKept > 0 ? `\n${tail.content}` : "";
+	const composed = `${before}${marker}${after}`;
 
 	return {
 		content: composed,
@@ -580,7 +608,7 @@ export function truncateMiddle(content: string, options: TruncationOptions = {})
 		totalLines,
 		totalBytes,
 		outputLines: headLinesKept + tailLinesKept + 1,
-		outputBytes: headBytesKept + tailBytesKept + markerBytes + 2,
+		outputBytes: Buffer.byteLength(composed, "utf-8"),
 		elidedLines,
 		elidedBytes,
 		headLines: headLinesKept,
