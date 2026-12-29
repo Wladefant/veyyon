@@ -26,6 +26,7 @@
 
 ### Fixed
 
+- Treat a non-positive `maxDelayMs` in `fetchWithRetry` as no cap on retry waits, and export `resolveMaxRetryDelayMs` for retry ladders that run outside it ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 6cd48aca7437).
 - Bound the scan-scoped Windows ACL verifier shutdown wait in `@veyyon/utils/windows-acl` through `raceWithTimeout` instead of an inline `Promise.race` timeout arm so the shutdown timer is cancelled when the verifier exits ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Add `normalizeWindowsDriveLetter` in `@veyyon/utils/path` to canonicalize lowercase Windows drive prefixes (`c:\...`, `c:/...`, `c:`) to uppercase and normalize `getProjectDir`/`setProjectDir` on Windows ([Refs #1041](https://github.com/Wladefant/veyyon/issues/1041)).
 - The runtime module resolver honors package entry points through symlinks and Windows path case differences while preserving nested dependency versions ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).

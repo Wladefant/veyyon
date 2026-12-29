@@ -2,7 +2,7 @@
  * Settings-aware stream wrapper shared by the main agent (sdk.ts) and the
  * advisor agents (`AdvisorRoster`).
  *
- * verbosity, stream watchdog budgets, per-provider in-flight caps, and the loop
+ * verbosity, stream watchdog budgets, the retry-delay cap, per-provider in-flight caps, and the loop
  * guard out of `Settings`
  * per request, layering them onto whatever options the caller passed. Before
  * this helper existed, advisor turns called bare `streamSimple` while the main
@@ -59,6 +59,7 @@ export function createSettingsAwareStreamFn(settings: Settings, base: StreamFn =
 			textVerbosity: streamOptions?.textVerbosity ?? textVerbosity,
 			streamFirstEventTimeoutMs: streamOptions?.streamFirstEventTimeoutMs ?? streamFirstEventTimeoutMs,
 			streamIdleTimeoutMs: streamOptions?.streamIdleTimeoutMs ?? streamIdleTimeoutMs,
+			maxRetryDelayMs: streamOptions?.maxRetryDelayMs ?? settings.get("retry.maxDelayMs"),
 			maxInFlightRequests: validateProviderMaxInFlightRequests(
 				streamOptions?.maxInFlightRequests ?? settings.get("providers.maxInFlightRequests"),
 			),

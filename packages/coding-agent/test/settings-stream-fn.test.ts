@@ -1,7 +1,7 @@
 /**
  * Contract: `createSettingsAwareStreamFn` layers session provider settings
  * (`providers.openrouterVariant`, `providers.antigravityEndpoint`,
- * `providers.stream*TimeoutSeconds`, `providers.maxInFlightRequests`,
+ * `providers.stream*TimeoutSeconds`, `retry.maxDelayMs`, `providers.maxInFlightRequests`,
  * `model.loopGuard.*`, `textVerbosity` for Responses-family requests)
  * options win — the same wiring the main agent and the advisor agent share so
  * OpenRouter sticky-routing / response caching behaves the same on advisor turns
@@ -113,6 +113,37 @@ describe("createSettingsAwareStreamFn", () => {
 		expect(calls[0]?.options?.streamIdleTimeoutMs).toBe(300_000);
 		expect(calls[1]?.options?.streamFirstEventTimeoutMs).toBe(15_000);
 		expect(calls[1]?.options?.streamIdleTimeoutMs).toBe(10_000);
+	});
+
+	for (const maxDelayMs of [120_000, 0, -1]) {
+		it(`forwards retry.maxDelayMs ${maxDelayMs} as the provider retry cap`, () => {
+			const settings = Settings.isolated({ "retry.maxDelayMs": maxDelayMs });
+			const { fn: base, calls } = captureBase();
+
+			createSettingsAwareStreamFn(settings, base)(stubModel, stubContext, undefined);
+
+			expect(calls[0]?.options?.maxRetryDelayMs).toBe(maxDelayMs);
+		});
+	}
+
+	it("forwards the declared retry.maxDelayMs default when nothing is configured", () => {
+		const settings = Settings.isolated({});
+		const { fn: base, calls } = captureBase();
+
+		createSettingsAwareStreamFn(settings, base)(stubModel, stubContext, undefined);
+
+		expect(calls[0]?.options?.maxRetryDelayMs).toBe(300_000);
+	});
+
+	it("keeps a caller's retry cap over retry.maxDelayMs, including a zero that disables it", () => {
+		const settings = Settings.isolated({ "retry.maxDelayMs": 120_000 });
+		const { fn: base, calls } = captureBase();
+		const wrapped = createSettingsAwareStreamFn(settings, base);
+
+		wrapped(stubModel, stubContext, { maxRetryDelayMs: 5_000 });
+		wrapped(stubModel, stubContext, { maxRetryDelayMs: 0 });
+
+		expect(calls.map(call => call.options?.maxRetryDelayMs)).toEqual([5_000, 0]);
 	});
 
 	it("treats the default openrouterVariant as absent so the base call carries no variant", () => {

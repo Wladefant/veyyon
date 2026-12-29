@@ -11,6 +11,7 @@ import {
 	RESET_EPOCH_MS_MIN,
 	RESET_EPOCH_S_MIN,
 	resetHeaderTargetMs,
+	resolveMaxRetryDelayMs,
 } from "@veyyon/utils/fetch-retry";
 
 describe("fetchWithRetry", () => {
@@ -154,6 +155,30 @@ describe("fetchWithRetry", () => {
 		expect(await response.text()).toBe("slow down");
 		expect(attempt).toBe(1);
 	});
+
+	for (const maxDelayMs of [0, -1]) {
+		it(`honours a server hint and the backoff schedule when maxDelayMs is ${maxDelayMs}`, async () => {
+			let attempt = 0;
+			const customFetch = async () => {
+				attempt += 1;
+				if (attempt === 1) return new Response("", { status: 429, headers: { "retry-after-ms": "15" } });
+				return new Response("", { status: attempt === 2 ? 503 : 200 });
+			};
+			const startedAt = performance.now();
+
+			const response = await fetchWithRetry("https://example.invalid/uncapped", {
+				fetch: customFetch,
+				defaultDelayMs: 15,
+				maxAttempts: 3,
+				maxDelayMs,
+			});
+
+			expect(response.status).toBe(200);
+			expect(attempt).toBe(3);
+			// Both waits are real: a cap read as zero would refuse the hint and skip the backoff.
+			expect(performance.now() - startedAt).toBeGreaterThanOrEqual(25);
+		});
+	}
 
 	it("rotates the URL per attempt when given a function", async () => {
 		const urls: string[] = [];
@@ -594,5 +619,23 @@ describe("retryability predicates", () => {
 	 */
 	it("states transport facts and no retry decision", () => {
 		expect("isRetryableError" in fetchRetry).toBe(false);
+	});
+});
+
+describe("resolveMaxRetryDelayMs", () => {
+	it("reads absent and NaN as the default, a positive value as itself and a non-positive one as no cap", () => {
+		const uncapped = 2_147_483_647;
+		const cases: Array<[number | null | undefined, number]> = [
+			[undefined, 60_000],
+			[null, 60_000],
+			[Number.NaN, 60_000],
+			[1, 1],
+			[300_000, 300_000],
+			[0, uncapped],
+			[-1, uncapped],
+			[Number.NEGATIVE_INFINITY, uncapped],
+			[Number.POSITIVE_INFINITY, uncapped],
+		];
+		for (const [input, expected] of cases) expect(resolveMaxRetryDelayMs(input)).toBe(expected);
 	});
 });
