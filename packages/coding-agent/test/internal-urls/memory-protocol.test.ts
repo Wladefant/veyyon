@@ -643,4 +643,36 @@ describe("MemoryProtocolHandler — hindsight (Refs #107)", () => {
 			await expect(router.resolve(`memory://${id}`, { settings: {} as never })).rejects.toThrow(TypeError);
 		});
 	});
+
+	it("rejects undefined memory.backend from context.settings instead of falling back to another session's mnemopi memory", async () => {
+		await withMnemopiSession(async ({ state }) => {
+			const id = state.rememberInScope("Mnemopi secret that must not leak when memory.backend is undefined.", {
+				importance: 0.9,
+			});
+			expect(id).toBeTruthy();
+
+			const router = InternalUrlRouter.instance();
+			await expect(
+				router.resolve(`memory://${id}`, {
+					settings: { get: () => undefined },
+				}),
+			).rejects.toThrow(TypeError);
+		});
+	});
+
+	it("rejects null memory.backend from context.settings instead of falling back to another session's mnemopi memory", async () => {
+		await withMnemopiSession(async ({ state }) => {
+			const id = state.rememberInScope("Mnemopi secret that must not leak when memory.backend is null.", {
+				importance: 0.9,
+			});
+			expect(id).toBeTruthy();
+
+			const router = InternalUrlRouter.instance();
+			await expect(
+				router.resolve(`memory://${id}`, {
+					settings: { get: () => null },
+				}),
+			).rejects.toThrow(TypeError);
+		});
+	});
 });

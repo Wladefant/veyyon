@@ -162,7 +162,10 @@ function memoryBackendFromContext(context?: ResolveContext): string | undefined 
 	if (context?.settings == null) return undefined;
 	const settings = context.settings as Settings;
 	const backend = settings.get("memory.backend");
-	return typeof backend === "string" ? backend : undefined;
+	if (typeof backend !== "string") {
+		throw new TypeError("Expected string memory.backend setting");
+	}
+	return backend;
 }
 
 /**
