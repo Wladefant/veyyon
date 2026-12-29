@@ -276,7 +276,10 @@ interface PendingWritethrough {
 	dst: string;
 	content: string;
 	changeType: FileChangeType;
-	onCommitted?: () => Promise<void> | void;
+}
+
+interface RunLspWritethroughOptions {
+	contentAlreadyWritten?: boolean;
 }
 
 interface LspWritethroughBatchRequest {
@@ -480,12 +483,16 @@ async function runLspWritethrough(
 		signal: AbortSignal;
 	},
 	onCommitted?: () => Promise<void> | void,
+	runOptions?: RunLspWritethroughOptions,
 ): Promise<FileDiagnosticsResult | undefined> {
 	const { enableFormat, enableDiagnostics } = options;
+	const contentAlreadyWritten = runOptions?.contentAlreadyWritten ?? false;
 
 	let finalContent = content;
 	const writeContent = (value: string) => commitFileContentAtomic(dst, value, signal);
-	const commitWrite = lazy(() => writeContent(finalContent));
+	const commitWrite = lazy(() =>
+		contentAlreadyWritten && finalContent === content ? Promise.resolve() : writeContent(finalContent),
+	);
 	let committedHookCalled = false;
 	const runOnCommitted = async (): Promise<void> => {
 		if (committedHookCalled) return;
@@ -552,10 +559,10 @@ async function runLspWritethrough(
 		await untilAborted(operationSignal, async () => {
 			if (useCustomFormatter) {
 				// Custom linters (e.g. Biome CLI) require on-disk input.
-				await writeContent(content);
+				if (!contentAlreadyWritten) await writeContent(content);
 				finalContent = await formatContent(dst, content, cwd, customLinterServers, operationSignal);
 				formatter = finalContent !== content ? FileFormatResult.FORMATTED : FileFormatResult.UNCHANGED;
-				await writeContent(finalContent);
+				await commitWrite.value;
 				await notifyWriteCommitted(operationSignal);
 				await syncFileContent(dst, finalContent, cwd, lspServers, operationSignal);
 			} else {
@@ -665,7 +672,8 @@ async function flushWritethroughBatch(
 			entry.changeType,
 			signal,
 			deferredInner,
-			entry.onCommitted,
+			undefined,
+			{ contentAlreadyWritten: true },
 		);
 		bundle?.finalize(diag);
 		results.push(diag);
@@ -713,18 +721,35 @@ export function createLspWritethrough(cwd: string, options?: WritethroughOptions
 			return diagnostics;
 		}
 
-		const state = getOrCreateWritethroughBatch(batch.id, resolvedOptions);
-		state.entries.set(dst, {
-			dst,
-			content,
-			changeType,
-			onCommitted: batch.flush ? effectiveOnCommitted : undefined,
-		});
-
-		if (!batch.flush) {
+		try {
 			await writethroughNoop(dst, content, signal, undefined, undefined, effectiveOnCommitted);
-			return undefined;
+		} catch (error) {
+			if (batch.flush) {
+				const pending = writethroughBatches.get(batch.id);
+				if (pending) {
+					writethroughBatches.delete(batch.id);
+					try {
+						await flushWritethroughBatch(
+							Array.from(pending.entries.values()),
+							cwd,
+							pending.options,
+							signal,
+							getDeferred,
+						);
+					} catch (flushError) {
+						logger.warn("Failed to flush pending LSP batch after final write failure", {
+							batchId: batch.id,
+							error: errorMessage(flushError),
+						});
+					}
+				}
+			}
+			throw error;
 		}
+
+		const state = getOrCreateWritethroughBatch(batch.id, resolvedOptions);
+		state.entries.set(dst, { dst, content, changeType });
+		if (!batch.flush) return undefined;
 
 		writethroughBatches.delete(batch.id);
 		return flushWritethroughBatch(Array.from(state.entries.values()), cwd, state.options, signal, getDeferred);

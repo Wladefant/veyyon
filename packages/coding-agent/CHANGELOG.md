@@ -37,6 +37,7 @@
 
 ### Fixed
 
+- Flush already-written pending LSP batch entries without re-writing them to disk when a final batched write fails, preserving the original write error ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 40e09c9491ba).
 - Deduplicate in-flight topic replenishment reservations against already-running roster workers by bound worker, run, or ticket identity so multi-worker lanes (`targetCount >= 2`) replenish immediately when a worker completes ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Enforce per-subscription unresolved `${ENV}` placeholder rejection in `MCPManager.#startConfiguredEvents` (exempting only canonical `events.subscriptions[N].webhook.secretRef`, anchored in `discovery/builtin.ts` and resolved fail-closed in `#subscribeWebhook`) so broken event subscriptions fail closed without sending event RPCs or disabling the MCP server, its tools, disabled `events`, or healthy sibling subscriptions ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Open async follow-up artifact writes (`async-delivery.ts`) and plugin manifest/lockfile/override reads (`extensibility/plugins/loader.ts`) through blocking Node.js file APIs instead of non-blocking `Bun.write`/`Bun.file` opens so leased files wait instead of failing with `EAGAIN` ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
