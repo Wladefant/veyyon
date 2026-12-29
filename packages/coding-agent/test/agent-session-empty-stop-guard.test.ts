@@ -881,7 +881,13 @@ const OUTPUT_BLOCKS: Record<AssistantBlock["type"], { output: AssistantBlock[]; 
 		nothing: [{ type: "fallback", from: { model: "primary" }, to: { model: "secondary" } }],
 	},
 	toolCall: { output: [{ type: "toolCall", id: "call", name: "record", arguments: {} }], nothing: [] },
-	image: { output: [IMAGE_BLOCK], nothing: [] },
+	image: {
+		output: [IMAGE_BLOCK],
+		nothing: [
+			{ type: "image", data: "", mimeType: "image/png" },
+			{ type: "image", data: " \t\n", mimeType: "image/png" },
+		],
+	},
 };
 
 function isEmptyTurn(content: AssistantBlock[], stopReason: StopReason): boolean {

@@ -58,7 +58,7 @@ export function isEmptyAssistantStop(assistantMessage: AssistantMessage): boolea
 	for (const content of assistantMessage.content) {
 		if (content.type === "toolCall") return false;
 		if (stopReason === "toolUse") continue;
-		if (content.type === "image") return false;
+		if (content.type === "image" && typeof content.data === "string" && content.data.trim().length > 0) return false;
 		if (content.type === "text" && NON_WHITESPACE_RE.test(content.text)) return false;
 		if (
 			content.type === "thinking" &&
