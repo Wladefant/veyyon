@@ -5,6 +5,7 @@
  * request uses and the one refresh allowed in flight, and reaches the session only through
  * {@link ReplanTitleRefreshHost}. A title the user set is never replaced.
  */
+import { randomUUID } from "node:crypto";
 import type { AgentMessage } from "@veyyon/agent-core";
 import type { Api, Model } from "@veyyon/ai";
 import type { SessionTitleSource } from "@veyyon/kernel/session/session-entries";
@@ -13,8 +14,9 @@ import { errorMessage, logger } from "@veyyon/utils";
 import type { ModelRegistry } from "../../config/model-registry";
 import type { Settings } from "../../config/settings";
 import { formatTitleConversationContext, type TitleConversationTurn } from "../../tiny/message-preproc";
-import { generateSessionTitle } from "../../utils/title-generator";
+import { autoTitleDisabled, generateSessionTitle } from "../../utils/title-generator";
 import { titleConversationTurnFromMessage } from "../agent-session-message-shapes";
+import { buildSessionMetadata } from "../agent-session-provider-request";
 import type { SessionNameTrigger } from "../agent-session-types";
 
 /** Conversation turns, newest last, the refreshed title is generated from. */
@@ -23,7 +25,6 @@ const CONTEXT_TURN_LIMIT = 6;
 /** The agent slice the refresh reads. `Agent` satisfies this structurally. */
 export interface ReplanTitleAgent {
 	readonly state: { readonly messages: readonly AgentMessage[] };
-	metadataForProvider(provider: string): Record<string, unknown> | undefined;
 }
 
 /** The session log slice that holds the title. `SessionManager` satisfies this. */
@@ -48,6 +49,8 @@ export interface ReplanTitleRefreshHost {
 export class ReplanTitleRefresh {
 	readonly #host: ReplanTitleRefreshHost;
 	#inFlight: Promise<void> | undefined;
+	#titleProviderSessionParentId: string | undefined;
+	#titleProviderSessionId: string | undefined;
 	/**
 	 * Resolved `TITLE_SYSTEM.md` override applied to every automatic session-title generation path,
 	 * or undefined when the bundled prompt is in effect.
@@ -60,21 +63,24 @@ export class ReplanTitleRefresh {
 	}
 
 	/**
-	 * Start a title refresh from the latest conversation turns, unless one is already running, the
-	 * setting is off, the user named the session, or there is no conversation to title.
+	 * Start a title refresh from the latest conversation turns, unless one is already running,
+	 * auto-titling is disabled, the setting is off, the user named the session, or there is no
+	 * conversation to title.
 	 */
 	schedule(): void {
 		if (this.#inFlight) return;
+		if (autoTitleDisabled()) return;
 		const { settings, sessionStore } = this.#host;
 		if (!settings.get("title.refreshOnReplan")) return;
 		if (sessionStore.titleSource === "user") return;
 		const context = this.#conversationContext();
 		if (!context) return;
-		const sessionId = sessionStore.getSessionId();
-		const refresh = this.#refresh(context, sessionId)
+		const parentSessionId = sessionStore.getSessionId();
+		const titleSessionId = this.#resolveTitleProviderSessionId(parentSessionId);
+		const refresh = this.#refresh(context, parentSessionId, titleSessionId)
 			.catch(err => {
 				logger.warn("title-generator: replan refresh failed", {
-					sessionId,
+					sessionId: parentSessionId,
 					error: errorMessage(err),
 				});
 			})
@@ -82,6 +88,14 @@ export class ReplanTitleRefresh {
 				if (this.#inFlight === refresh) this.#inFlight = undefined;
 			});
 		this.#inFlight = refresh;
+	}
+
+	#resolveTitleProviderSessionId(parentSessionId: string): string {
+		if (this.#titleProviderSessionParentId !== parentSessionId || !this.#titleProviderSessionId) {
+			this.#titleProviderSessionParentId = parentSessionId;
+			this.#titleProviderSessionId = randomUUID();
+		}
+		return this.#titleProviderSessionId;
 	}
 
 	#conversationContext(): string {
@@ -97,15 +111,15 @@ export class ReplanTitleRefresh {
 		return formatTitleConversationContext(turns);
 	}
 
-	async #refresh(context: string, sessionId: string): Promise<void> {
+	async #refresh(context: string, parentSessionId: string, titleSessionId: string): Promise<void> {
 		const host = this.#host;
 		const title = await generateSessionTitle(
 			context,
 			host.modelRegistry,
 			host.settings,
-			sessionId,
+			titleSessionId,
 			host.model(),
-			provider => host.agent.metadataForProvider(provider),
+			provider => buildSessionMetadata(titleSessionId, provider, host.modelRegistry.authStorage),
 			this.systemPrompt,
 			text => host.obfuscateProviderText(text),
 			host.sideComplete,
@@ -113,7 +127,7 @@ export class ReplanTitleRefresh {
 		if (!title) return;
 		const { settings, sessionStore } = host;
 		// The session may have moved on while the title was generated.
-		if (sessionStore.getSessionId() !== sessionId) return;
+		if (sessionStore.getSessionId() !== parentSessionId) return;
 		if (!settings.get("title.refreshOnReplan")) return;
 		if (sessionStore.titleSource === "user") return;
 		await sessionStore.setSessionName(title, "auto", "replan");
