@@ -54,12 +54,15 @@ interface HarnessOptions {
 	activeModel: Model<"openai-responses">;
 	streaming?: boolean;
 	descriptionText?: string;
+	onVisionCall?: (info: { modelId: string; signal: AbortSignal | undefined }) => Promise<void> | void;
 }
 
 class RecordingSessionHost implements CustomMessagesHost {
 	streaming: boolean;
+	abortController = new AbortController();
+	drains = 0;
 	readonly deliveries: Delivery[] = [];
-	readonly visionCalls: Array<{ modelId: string }> = [];
+	readonly visionCalls: Array<{ modelId: string; signal: AbortSignal | undefined }> = [];
 	readonly normalizedMessages = new Set<AgentMessage>();
 	readonly images: Pick<ImageAttachments, "normalizeMessage" | "describeImages">;
 
@@ -72,7 +75,9 @@ class RecordingSessionHost implements CustomMessagesHost {
 		enqueue: (message: AgentMessage, mode: "steer" | "followUp"): void => {
 			this.deliveries.push({ route: mode, message });
 		},
-		scheduleDrain: (): void => {},
+		scheduleDrain: (): void => {
+			this.drains++;
+		},
 	};
 	readonly agent = {
 		appendMessage: (message: AgentMessage): void => {
@@ -86,8 +91,24 @@ class RecordingSessionHost implements CustomMessagesHost {
 	constructor(options: HarnessOptions) {
 		this.streaming = options.streaming ?? false;
 		const descriptionText = options.descriptionText ?? "A solid red square.";
-		const completeImpl: typeof completeSimple = async (model): Promise<AssistantMessage> => {
-			this.visionCalls.push({ modelId: model.id });
+		const completeImpl: typeof completeSimple = async (model, _context, streamOptions): Promise<AssistantMessage> => {
+			const call = { modelId: model.id, signal: streamOptions?.signal };
+			this.visionCalls.push(call);
+			if (options.onVisionCall) {
+				await options.onVisionCall(call);
+			}
+			if (streamOptions?.signal?.aborted) {
+				return {
+					role: "assistant",
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					usage: { ...emptyUsage(), input: 0, output: 0, totalTokens: 0 },
+					stopReason: "aborted",
+					timestamp: Date.now(),
+					content: [],
+				};
+			}
 			return {
 				role: "assistant",
 				api: model.api,
@@ -123,7 +144,7 @@ class RecordingSessionHost implements CustomMessagesHost {
 				this.normalizedMessages.add(normalized);
 				return normalized;
 			},
-			describeImages: images => attachments.describeImages(images),
+			describeImages: (images, signal) => attachments.describeImages(images, signal),
 		};
 	}
 
@@ -135,6 +156,9 @@ class RecordingSessionHost implements CustomMessagesHost {
 	}
 	defersAgentInitiatedTurns(): boolean {
 		return false;
+	}
+	abortSignal(): AbortSignal {
+		return this.abortController.signal;
 	}
 	async promptAgentInitiated(message: CustomMessage): Promise<void> {
 		this.deliveries.push({ route: "turn", message });
@@ -198,6 +222,21 @@ function expectHiddenImageDescription(message: AgentMessage, expectedSnippet: st
 	expect(text).toContain(expectedSnippet);
 }
 
+function expectEmbeddedImageDescription(message: AgentMessage, expectedSnippet: string): void {
+	expect(message.role).toBe("custom");
+	if (message.role !== "custom" || !Array.isArray(message.content)) {
+		throw new Error("expected custom message with array content");
+	}
+	expect(message.customType).toBe(SKILL_PROMPT_MESSAGE_TYPE);
+	const images = message.content.filter((part): part is ImageContent => part.type === "image");
+	expect(images).toHaveLength(1);
+	const textParts = message.content.filter((part): part is TextContent => part.type === "text");
+	expect(textParts[0]?.text).toBe("Expanded skill. Describe the pasted image.");
+	const combinedText = textParts.map(part => part.text).join("\n");
+	expect(combinedText).toContain('path="local://');
+	expect(combinedText).toContain(expectedSnippet);
+}
+
 describe("CustomMessages skill image description", () => {
 	let artifactsDir: string;
 
@@ -219,7 +258,7 @@ describe("CustomMessages skill image description", () => {
 
 		await customMessages.prompt(makeSkillPrompt({ details: { name: "review", args: "ultrathink inspect" } }));
 
-		expect(host.visionCalls).toEqual([{ modelId: VISION_MODEL.id }]);
+		expect(host.visionCalls.map(c => c.modelId)).toEqual([VISION_MODEL.id]);
 		expect(host.deliveries).toHaveLength(1);
 		const delivery = host.deliveries[0];
 		expect(delivery.route).toBe("prompt");
@@ -239,7 +278,7 @@ describe("CustomMessages skill image description", () => {
 		expectHiddenImageDescription(delivery.prepend![1]!, "A red square icon.");
 	});
 
-	it("enqueues hidden description notice ahead of normalized skill message for queueOnly delivery", async () => {
+	it("embeds vision description into a single queued skill entry for queueOnly delivery so one-at-a-time queues never split it", async () => {
 		const host = new RecordingSessionHost({
 			artifactsDir,
 			activeModel: TEXT_ONLY_MODEL,
@@ -253,22 +292,26 @@ describe("CustomMessages skill image description", () => {
 			queueChipText: "/review queue",
 		});
 
-		expect(host.visionCalls).toEqual([{ modelId: VISION_MODEL.id }]);
-		expect(host.deliveries.map(d => d.route)).toEqual(["followUp", "followUp", "followUp"]);
+		expect(host.visionCalls.map(c => c.modelId)).toEqual([VISION_MODEL.id]);
+		expect(host.deliveries.map(d => d.route)).toEqual(["followUp", "followUp"]);
 
-		const [keywordNotice, descriptionNotice, skillMessage] = host.deliveries;
+		const [keywordNotice, skillMessage] = host.deliveries;
 		expect(keywordNotice.message).toMatchObject({ customType: "ultrathink-notice" });
-		expectHiddenImageDescription(descriptionNotice.message, "Queued screenshot.");
-		expect(host.normalizedMessages.has(skillMessage.message)).toBe(true);
 		expect(skillMessage.message).toMatchObject({
 			role: "custom",
 			customType: SKILL_PROMPT_MESSAGE_TYPE,
 			details: { name: "review", args: "ultrathink queue", __queueChipText: "/review queue" },
 		});
+		expectEmbeddedImageDescription(skillMessage.message, "Queued screenshot.");
+		expect(
+			host.deliveries.some(
+				d => d.message.role === "custom" && d.message.customType === IMAGE_ATTACHMENT_DESCRIPTION_TYPE,
+			),
+		).toBe(false);
 	});
 
 	it.each(["steer", "followUp"] as const)(
-		"enqueues hidden description notice ahead of normalized skill message when streaming as %s",
+		"embeds vision description into a single queued skill entry when streaming as %s so one-at-a-time never delivers a bare description",
 		async behavior => {
 			const host = new RecordingSessionHost({
 				artifactsDir,
@@ -283,19 +326,168 @@ describe("CustomMessages skill image description", () => {
 				queueChipText: `/review ${behavior}`,
 			});
 
-			expect(host.visionCalls).toEqual([{ modelId: VISION_MODEL.id }]);
-			expect(host.deliveries.map(d => d.route)).toEqual([behavior, behavior]);
+			expect(host.visionCalls.map(c => c.modelId)).toEqual([VISION_MODEL.id]);
+			expect(host.deliveries.map(d => d.route)).toEqual([behavior]);
+			expect(host.drains).toBe(1);
 
-			const [descriptionNotice, skillMessage] = host.deliveries;
-			expectHiddenImageDescription(descriptionNotice.message, `Streaming ${behavior} image.`);
-			expect(host.normalizedMessages.has(skillMessage.message)).toBe(true);
+			const [skillMessage] = host.deliveries;
 			expect(skillMessage.message).toMatchObject({
 				role: "custom",
 				customType: SKILL_PROMPT_MESSAGE_TYPE,
 				details: { name: "review", args: "describe", __queueChipText: `/review ${behavior}` },
 			});
+			expectEmbeddedImageDescription(skillMessage.message, `Streaming ${behavior} image.`);
 		},
 	);
+
+	it("starts an idle turn when a streaming session becomes idle while vision description is pending", async () => {
+		const visionStarted = Promise.withResolvers<void>();
+		const allowVisionFinish = Promise.withResolvers<void>();
+		const host = new RecordingSessionHost({
+			artifactsDir,
+			activeModel: TEXT_ONLY_MODEL,
+			streaming: true,
+			descriptionText: "Finished while streaming ended.",
+			onVisionCall: async () => {
+				visionStarted.resolve();
+				await allowVisionFinish.promise;
+			},
+		});
+		const customMessages = new CustomMessages(host);
+
+		const pendingPrompt = customMessages.prompt(
+			makeSkillPrompt({ details: { name: "review", args: "ultrathink go" } }),
+			{
+				streamingBehavior: "followUp",
+				queueChipText: "/review go",
+			},
+		);
+
+		await visionStarted.promise;
+		// Active turn finishes before vision completion resolves.
+		host.streaming = false;
+		allowVisionFinish.resolve();
+		await pendingPrompt;
+
+		expect(host.visionCalls.map(c => c.modelId)).toEqual([VISION_MODEL.id]);
+		expect(host.deliveries).toHaveLength(1);
+		const delivery = host.deliveries[0];
+		expect(delivery.route).toBe("prompt");
+		if (delivery.route !== "prompt") throw new Error("expected idle prompt route");
+		expect(host.normalizedMessages.has(delivery.message)).toBe(true);
+		expect(delivery.message).toMatchObject({
+			role: "custom",
+			customType: SKILL_PROMPT_MESSAGE_TYPE,
+			details: { name: "review", args: "ultrathink go" },
+		});
+		expect(delivery.prepend).toHaveLength(2);
+		expect(delivery.prepend?.[0]).toMatchObject({ customType: "ultrathink-notice" });
+		expectHiddenImageDescription(delivery.prepend![1]!, "Finished while streaming ended.");
+	});
+
+	it("cancels pending vision completion and starts no turn when aborted during idle prompt()", async () => {
+		const visionStarted = Promise.withResolvers<void>();
+		const visionReleased = Promise.withResolvers<void>();
+		let observedSignal: AbortSignal | undefined;
+		const host = new RecordingSessionHost({
+			artifactsDir,
+			activeModel: TEXT_ONLY_MODEL,
+			streaming: false,
+			onVisionCall: async ({ signal }) => {
+				observedSignal = signal;
+				visionStarted.resolve();
+				if (signal && !signal.aborted) {
+					signal.addEventListener("abort", () => visionReleased.resolve(), { once: true });
+				} else {
+					visionReleased.resolve();
+				}
+				await visionReleased.promise;
+			},
+		});
+		const customMessages = new CustomMessages(host);
+
+		const pendingPrompt = customMessages.prompt(makeSkillPrompt());
+		await visionStarted.promise;
+
+		// Abort the session and rotate the controller as AgentSession.abort() does.
+		host.abortController.abort("user interrupt");
+		host.abortController = new AbortController();
+
+		await pendingPrompt;
+
+		expect(observedSignal).toBeDefined();
+		expect(observedSignal?.aborted).toBe(true);
+		expect(host.deliveries).toEqual([]);
+	});
+
+	it("cancels pending vision completion and delivers nothing when aborted during streaming prompt()", async () => {
+		const visionStarted = Promise.withResolvers<void>();
+		const visionReleased = Promise.withResolvers<void>();
+		let observedSignal: AbortSignal | undefined;
+		const host = new RecordingSessionHost({
+			artifactsDir,
+			activeModel: TEXT_ONLY_MODEL,
+			streaming: true,
+			onVisionCall: async ({ signal }) => {
+				observedSignal = signal;
+				visionStarted.resolve();
+				if (signal && !signal.aborted) {
+					signal.addEventListener("abort", () => visionReleased.resolve(), { once: true });
+				} else {
+					visionReleased.resolve();
+				}
+				await visionReleased.promise;
+			},
+		});
+		const customMessages = new CustomMessages(host);
+
+		const pendingPrompt = customMessages.prompt(makeSkillPrompt(), {
+			streamingBehavior: "steer",
+			queueChipText: "/review aborted",
+		});
+		await visionStarted.promise;
+
+		host.abortController.abort("user interrupt");
+		host.streaming = false;
+		host.abortController = new AbortController();
+
+		await pendingPrompt;
+
+		expect(observedSignal?.aborted).toBe(true);
+		expect(host.deliveries).toEqual([]);
+	});
+
+	it("handles direct image-bearing send() across streaming queue, idle turn, and idle append", async () => {
+		const host = new RecordingSessionHost({
+			artifactsDir,
+			activeModel: TEXT_ONLY_MODEL,
+			streaming: true,
+			descriptionText: "Direct send screenshot.",
+		});
+		const customMessages = new CustomMessages(host);
+
+		// Streaming steer: embedded in a single queued entry.
+		expect(await customMessages.send(makeSkillPrompt(), { deliverAs: "steer", queueChipText: "/review steer" })).toBe(
+			false,
+		);
+		expect(host.deliveries.map(d => d.route)).toEqual(["steer"]);
+		expectEmbeddedImageDescription(host.deliveries[0].message, "Direct send screenshot.");
+
+		// Idle with triggerTurn: hidden description appended, then turn started.
+		host.deliveries.length = 0;
+		host.streaming = false;
+		expect(await customMessages.send(makeSkillPrompt(), { triggerTurn: true })).toBe(true);
+		expect(host.deliveries.map(d => d.route)).toEqual(["context", "turn"]);
+		expectHiddenImageDescription(host.deliveries[0].message, "Direct send screenshot.");
+		expect(host.normalizedMessages.has(host.deliveries[1].message)).toBe(true);
+
+		// Idle without triggerTurn: hidden description + skill message appended to context.
+		host.deliveries.length = 0;
+		expect(await customMessages.send(makeSkillPrompt())).toBe(false);
+		expect(host.deliveries.map(d => d.route)).toEqual(["context", "context"]);
+		expectHiddenImageDescription(host.deliveries[0].message, "Direct send screenshot.");
+		expect(host.normalizedMessages.has(host.deliveries[1].message)).toBe(true);
+	});
 
 	it("emits no companion notice for non-skill custom messages or agent-attributed skill messages", async () => {
 		const host = new RecordingSessionHost({

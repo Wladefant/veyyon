@@ -2125,6 +2125,7 @@ export class AgentSession {
 			promptAgentInitiated: (message, options) => this.#promptAgentInitiatedMessage(message, options),
 			promptWithMessage: (message, text, options) => this.#promptWithMessage(message, text, options),
 			keywordNotices: text => createMagicKeywordNotices(this, text),
+			abortSignal: () => this.#wakeAbortController.signal,
 		});
 		this.#sessionSwitch = this.#createSessionSwitch();
 		this.#sessionBranch = this.#createSessionBranch();

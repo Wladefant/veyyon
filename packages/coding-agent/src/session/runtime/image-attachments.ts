@@ -114,8 +114,8 @@ export class ImageAttachments {
 	 * carrying one `<image path="local://…">…</image>` block per image. `undefined` when the active
 	 * model accepts images, the feature is off, or no description could be produced. Never throws.
 	 */
-	async describeImages(normalizedImages: ImageContent[]): Promise<CustomMessage | undefined> {
-		if (normalizedImages.length === 0) return undefined;
+	async describeImages(normalizedImages: ImageContent[], signal?: AbortSignal): Promise<CustomMessage | undefined> {
+		if (normalizedImages.length === 0 || signal?.aborted) return undefined;
 		const model = this.#host.model();
 		const settings = this.#host.settings;
 		if (
@@ -128,23 +128,27 @@ export class ImageAttachments {
 		}
 		let blocks: TextContent[];
 		try {
-			blocks = await describeAttachedImagesForTextModel(normalizedImages, {
-				activeModel: model,
-				modelRegistry: this.#host.modelRegistry,
-				settings,
-				localProtocolOptions: this.#host.localProtocol,
-				activeModelString: formatModelString(model),
-				telemetryConfig: this.#host.telemetry(),
-				sessionId: this.#host.sessionId(),
-				...(this.#host.completeImpl ? { completeImpl: this.#host.completeImpl } : {}),
-			});
+			blocks = await describeAttachedImagesForTextModel(
+				normalizedImages,
+				{
+					activeModel: model,
+					modelRegistry: this.#host.modelRegistry,
+					settings,
+					localProtocolOptions: this.#host.localProtocol,
+					activeModelString: formatModelString(model),
+					telemetryConfig: this.#host.telemetry(),
+					sessionId: this.#host.sessionId(),
+					...(this.#host.completeImpl ? { completeImpl: this.#host.completeImpl } : {}),
+				},
+				signal,
+			);
 		} catch (err) {
 			logger.warn("image attachment vision fallback failed; image left undescribed", {
 				error: errorMessage(err),
 			});
 			return undefined;
 		}
-		if (blocks.length === 0) {
+		if (signal?.aborted || blocks.length === 0) {
 			return undefined;
 		}
 		return {
