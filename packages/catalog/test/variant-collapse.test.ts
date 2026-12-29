@@ -9,7 +9,7 @@ import { stripThinkingVariantToken } from "@veyyon/catalog/identity/family";
 import { resolveProviderModels } from "@veyyon/catalog/model-manager";
 import { resolveReasoningSelection, resolveWireModelId } from "@veyyon/catalog/model-thinking";
 import { getBundledModel } from "@veyyon/catalog/models";
-import { ANTIGRAVITY_PRIMARY_ENDPOINT } from "@veyyon/catalog/provider-endpoints";
+import { ANTIGRAVITY_PRIMARY_ENDPOINT, CURSOR_API_ENDPOINT } from "@veyyon/catalog/provider-endpoints";
 import { googleGeminiCliModelManagerOptions } from "@veyyon/catalog/provider-models/google";
 import type { ModelSpec } from "@veyyon/catalog/types";
 import {
@@ -861,7 +861,7 @@ describe("Cursor GPT-5.6 tier routing", () => {
 			name: id,
 			api: "cursor-agent",
 			provider: "cursor",
-			baseUrl: "https://api2.cursor.sh",
+			baseUrl: CURSOR_API_ENDPOINT,
 			// Live GetUsableModels marks these reasoning:false; the effort route
 			// must still promote the collapsed family to reasoning.
 			reasoning: false,
@@ -872,50 +872,58 @@ describe("Cursor GPT-5.6 tier routing", () => {
 		};
 	}
 
-	const VARIANTS = [
-		["luna", "GPT-5.6 Luna"],
-		["sol", "GPT-5.6 Sol"],
-		["terra", "GPT-5.6 Terra"],
+	const EXPECTED_GPT_56_FAMILY_IDS = [
+		"gpt-5.6-luna",
+		"gpt-5.6-luna-fast",
+		"gpt-5.6-sol",
+		"gpt-5.6-sol-fast",
+		"gpt-5.6-terra",
+		"gpt-5.6-terra-fast",
 	] as const;
+	const EXPECTED_GPT_56_NAMES: Readonly<Record<string, string>> = {
+		"gpt-5.6-luna": "GPT-5.6 Luna",
+		"gpt-5.6-luna-fast": "GPT-5.6 Luna Fast",
+		"gpt-5.6-sol": "GPT-5.6 Sol",
+		"gpt-5.6-sol-fast": "GPT-5.6 Sol Fast",
+		"gpt-5.6-terra": "GPT-5.6 Terra",
+		"gpt-5.6-terra-fast": "GPT-5.6 Terra Fast",
+	};
+	const GPT_56_FAMILIES = CURSOR_VARIANT_COLLAPSE_TABLE.families.filter(family => family.id.startsWith("gpt-5.6"));
 	const TIERS = ["none", "low", "medium", "high", "xhigh", "max"] as const;
 	const EFFORTS: readonly Effort[] = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max];
-	const RAW_SIBLINGS = VARIANTS.flatMap(([variant]) =>
-		TIERS.flatMap(tier => [`gpt-5.6-${variant}-${tier}`, `gpt-5.6-${variant}-${tier}-fast`]),
-	);
+	const laneParts = (familyId: string): { base: string; suffix: "" | "-fast" } =>
+		familyId.endsWith("-fast")
+			? { base: familyId.slice(0, -"-fast".length), suffix: "-fast" }
+			: { base: familyId, suffix: "" };
+	const RAW_SIBLINGS = GPT_56_FAMILIES.flatMap(family => {
+		const { base, suffix } = laneParts(family.id);
+		return TIERS.map(tier => `${base}-${tier}${suffix}`);
+	});
 
 	it("collapses the 36 effort siblings into six logical models split by the -fast lane", () => {
+		expect(GPT_56_FAMILIES.map(family => family.id).sort()).toEqual([...EXPECTED_GPT_56_FAMILY_IDS]);
 		expect(RAW_SIBLINGS).toHaveLength(36);
 		const collapsed = collapseEffortVariants(RAW_SIBLINGS.map(cursorMemberSpec), CURSOR_VARIANT_COLLAPSE_TABLE);
-		expect(collapsed.map(model => model.id).sort()).toEqual([
-			"gpt-5.6-luna",
-			"gpt-5.6-luna-fast",
-			"gpt-5.6-sol",
-			"gpt-5.6-sol-fast",
-			"gpt-5.6-terra",
-			"gpt-5.6-terra-fast",
-		]);
+		expect(collapsed.map(model => model.id).sort()).toEqual([...EXPECTED_GPT_56_FAMILY_IDS]);
 
-		for (const [variant, displayName] of VARIANTS) {
-			for (const suffix of ["", "-fast"] as const) {
-				const base = `gpt-5.6-${variant}`;
-				const logicalId = `${base}${suffix}`;
-				const entry = collapsed.find(model => model.id === logicalId);
-				if (!entry) throw new Error(`${logicalId} did not collapse`);
-				expect(entry.name).toBe(`${displayName}${suffix ? " Fast" : ""}`);
-				expect(entry.reasoning).toBe(true);
-				expect(entry.requestModelId).toBe(`${base}-none${suffix}`);
-				expect(entry.thinking?.mode).toBe("effort");
-				expect(entry.thinking?.efforts).toEqual(EFFORTS);
-				expect(entry.thinking?.requiresEffort).toBeUndefined();
-				expect(entry.thinking?.effortRouting).toEqual({
-					off: `${base}-none${suffix}`,
-					[Effort.Low]: `${base}-low${suffix}`,
-					[Effort.Medium]: `${base}-medium${suffix}`,
-					[Effort.High]: `${base}-high${suffix}`,
-					[Effort.XHigh]: `${base}-xhigh${suffix}`,
-					[Effort.Max]: `${base}-max${suffix}`,
-				});
-			}
+		for (const family of GPT_56_FAMILIES) {
+			const { base, suffix } = laneParts(family.id);
+			const entry = collapsed.find(model => model.id === family.id);
+			if (!entry) throw new Error(`${family.id} did not collapse`);
+			expect(entry.name).toBe(EXPECTED_GPT_56_NAMES[family.id]);
+			expect(entry.reasoning).toBe(true);
+			expect(entry.requestModelId).toBe(`${base}-none${suffix}`);
+			expect(entry.thinking?.mode).toBe("effort");
+			expect(entry.thinking?.efforts).toEqual(EFFORTS);
+			expect(entry.thinking?.requiresEffort).toBeUndefined();
+			expect(entry.thinking?.effortRouting).toEqual({
+				off: `${base}-none${suffix}`,
+				[Effort.Low]: `${base}-low${suffix}`,
+				[Effort.Medium]: `${base}-medium${suffix}`,
+				[Effort.High]: `${base}-high${suffix}`,
+				[Effort.XHigh]: `${base}-xhigh${suffix}`,
+				[Effort.Max]: `${base}-max${suffix}`,
+			});
 		}
 	});
 
@@ -927,35 +935,30 @@ describe("Cursor GPT-5.6 tier routing", () => {
 			return buildModel(found);
 		};
 
-		for (const [variant] of VARIANTS) {
-			for (const suffix of ["", "-fast"] as const) {
-				const base = `gpt-5.6-${variant}`;
-				const built = model(`${base}${suffix}`);
-				// `-none` / `-none-fast` is the thinking-off tier; efforts route 1:1 per lane.
-				expect(resolveWireModelId(built, undefined)).toBe(`${base}-none${suffix}`);
-				expect(resolveWireModelId(built, Effort.Low)).toBe(`${base}-low${suffix}`);
-				expect(resolveWireModelId(built, Effort.Medium)).toBe(`${base}-medium${suffix}`);
-				expect(resolveWireModelId(built, Effort.High)).toBe(`${base}-high${suffix}`);
-				expect(resolveWireModelId(built, Effort.XHigh)).toBe(`${base}-xhigh${suffix}`);
-				expect(resolveWireModelId(built, Effort.Max)).toBe(`${base}-max${suffix}`);
-			}
+		for (const family of GPT_56_FAMILIES) {
+			const { base, suffix } = laneParts(family.id);
+			const built = model(family.id);
+			// `-none` / `-none-fast` is the thinking-off tier; efforts route 1:1 per lane.
+			expect(resolveWireModelId(built, undefined)).toBe(`${base}-none${suffix}`);
+			expect(resolveWireModelId(built, Effort.Low)).toBe(`${base}-low${suffix}`);
+			expect(resolveWireModelId(built, Effort.Medium)).toBe(`${base}-medium${suffix}`);
+			expect(resolveWireModelId(built, Effort.High)).toBe(`${base}-high${suffix}`);
+			expect(resolveWireModelId(built, Effort.XHigh)).toBe(`${base}-xhigh${suffix}`);
+			expect(resolveWireModelId(built, Effort.Max)).toBe(`${base}-max${suffix}`);
 		}
 	});
 
 	it("resolves aliases back to each standard and -fast lane", () => {
-		for (const [variant] of VARIANTS) {
-			for (const suffix of ["", "-fast"] as const) {
-				const base = `gpt-5.6-${variant}`;
-				const logicalId = `${base}${suffix}`;
-				const expectedSources = TIERS.map(tier => `${base}-${tier}${suffix}`);
-				for (const wireId of expectedSources) {
-					expect(resolveVariantAlias("cursor", wireId)).toBe(logicalId);
-					const bareHit = resolveBareVariantAlias(wireId);
-					expect(bareHit?.id).toBe(logicalId);
-					expect(bareHit?.providers).toEqual(["cursor"]);
-				}
-				expect(getVariantAliasSources("cursor", logicalId)).toEqual(expectedSources);
+		for (const family of GPT_56_FAMILIES) {
+			const { base, suffix } = laneParts(family.id);
+			const expectedSources = TIERS.map(tier => `${base}-${tier}${suffix}`);
+			for (const wireId of expectedSources) {
+				expect(resolveVariantAlias("cursor", wireId)).toBe(family.id);
+				const bareHit = resolveBareVariantAlias(wireId);
+				expect(bareHit?.id).toBe(family.id);
+				expect(bareHit?.providers).toEqual(["cursor"]);
 			}
+			expect(getVariantAliasSources("cursor", family.id)).toEqual(expectedSources);
 		}
 	});
 });
