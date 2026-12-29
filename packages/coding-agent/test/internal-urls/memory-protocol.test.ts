@@ -611,4 +611,24 @@ describe("MemoryProtocolHandler — hindsight (Refs #107)", () => {
 			expect(resource.content).toContain("Mnemopi entry still readable by mnemopi caller.");
 		});
 	});
+
+	it("propagates errors from context.settings.get instead of falling back to another session's mnemopi memory", async () => {
+		await withMnemopiSession(async ({ state }) => {
+			const id = state.rememberInScope("Mnemopi secret that must not leak when settings.get throws.", {
+				importance: 0.9,
+			});
+			expect(id).toBeTruthy();
+
+			const router = InternalUrlRouter.instance();
+			await expect(
+				router.resolve(`memory://${id}`, {
+					settings: {
+						get() {
+							throw new Error("Settings unavailable");
+						},
+					},
+				}),
+			).rejects.toThrow("Settings unavailable");
+		});
+	});
 });
