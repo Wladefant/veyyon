@@ -224,6 +224,28 @@ describe("a union with nullable data", () => {
 				expect(call(parameters, { payload: raw })).toEqual({ payload: { count: 1, keep: null, also: null } });
 			}
 		});
+
+		it(`counts lost nulls on each reference to a shared object under ${keyword}`, () => {
+			const count = { type: "number" };
+			const keep = { type: ["string", "null"] };
+			const withKeep = closed({ count, keep });
+			const withoutKeep = closed({ count });
+			const parameters = {
+				type: "object",
+				properties: {
+					payload: {
+						[keyword]: [closed({ x: withKeep, y: withoutKeep }), closed({ x: withKeep, y: withKeep })],
+					},
+				},
+				required: ["payload"],
+			};
+			const shared = { count: "1", keep: null, junk: null };
+			const input = { x: shared, y: shared };
+			expect(call(parameters, { payload: input })).toEqual({
+				payload: { x: { count: 1, keep: null }, y: { count: 1, keep: null } },
+			});
+			expect(shared).toEqual({ count: "1", keep: null, junk: null });
+		});
 	}
 
 	it("keeps a required null over an earlier branch that would omit it as its own optional null", () => {

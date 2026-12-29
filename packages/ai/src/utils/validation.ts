@@ -862,14 +862,18 @@ function countLostEntries(before: unknown, after: unknown, seen: Set<object>): n
 		return parsed === undefined ? 0 : countLostEntries(parsed, after, seen);
 	}
 	if (typeof before !== "object" || seen.has(before)) return 0;
-	seen.add(before);
 	const source = before as Record<string, unknown>;
 	const target = after as Record<string, unknown>;
-	let lost = 0;
-	for (const key of Object.keys(source)) {
-		lost += Object.hasOwn(target, key) ? countLostEntries(source[key], target[key], seen) : 1;
+	seen.add(source);
+	try {
+		let lost = 0;
+		for (const key of Object.keys(source)) {
+			lost += Object.hasOwn(target, key) ? countLostEntries(source[key], target[key], seen) : 1;
+		}
+		return lost;
+	} finally {
+		seen.delete(source);
 	}
-	return lost;
 }
 
 /** The object or array `text` encodes as strict JSON, else `undefined`. */

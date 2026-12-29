@@ -180,8 +180,8 @@ const RFC6901_ARRAY_INDEX = /^(?:0|[1-9]\d*)$/;
 
 /**
  * Resolve a `#/path/to/node` pointer against the root schema. Returns `undefined` for external/unsupported refs and
- * for a token that is not an own key (or a valid RFC 6901 array index), so `#/__proto__` and `#/anyOf/length` never
- * resolve to inherited or non-element members.
+ * for a token that is not an own key (or an own RFC 6901 array element), so `#/__proto__`, `#/anyOf/length`, and
+ * sparse-array holes never resolve to inherited or non-element members.
  */
 export function resolveLocalRef(root: unknown, ref: string): unknown | undefined {
 	if (ref === "#") return root;
@@ -192,7 +192,7 @@ export function resolveLocalRef(root: unknown, ref: string): unknown | undefined
 		if (Array.isArray(current)) {
 			if (!RFC6901_ARRAY_INDEX.test(token)) return undefined;
 			const index = Number(token);
-			if (index >= current.length) return undefined;
+			if (index >= current.length || !Object.hasOwn(current, index)) return undefined;
 			current = current[index];
 			continue;
 		}

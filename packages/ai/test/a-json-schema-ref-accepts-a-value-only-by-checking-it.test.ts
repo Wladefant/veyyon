@@ -44,6 +44,23 @@ describe("a $ref to a member no schema author wrote", () => {
 		}
 	}
 
+	for (const [kind, value] of Object.entries(VALUES)) {
+		it(`#/$defs/choices/0 on a sparse array with inherited [true] does not accept ${kind}`, () => {
+			const choices = Object.setPrototypeOf(new Array(1), [true]) as unknown[];
+			const result = validateJsonSchemaValue({ $ref: "#/$defs/choices/0", $defs: { choices } }, value);
+			expect(result.success).toBe(false);
+			expect(result.issues).toEqual([
+				{ path: [], message: "unresolved reference #/$defs/choices/0", keyword: "$ref" },
+			]);
+		});
+	}
+
+	it("still resolves an own array element by index", () => {
+		const schema = { $ref: "#/$defs/choices/0", $defs: { choices: [{ type: "string" }] } };
+		expect(isJsonSchemaValueValid(schema, "s")).toBe(true);
+		expect(isJsonSchemaValueValid(schema, 1)).toBe(false);
+	});
+
 	it("still resolves a definition whose own name matches an inherited member", () => {
 		const schema: unknown = JSON.parse('{"$ref":"#/$defs/__proto__","$defs":{"__proto__":{"type":"string"}}}');
 		expect(isJsonSchemaValueValid(schema, "s")).toBe(true);
