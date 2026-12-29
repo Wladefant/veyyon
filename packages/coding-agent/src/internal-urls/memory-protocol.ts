@@ -158,6 +158,16 @@ function mnemopiSessionStatesFromRegistry(): MnemopiSessionState[] {
 	return states;
 }
 
+function memoryBackendFromContext(context?: ResolveContext): string | undefined {
+	if (context?.settings == null) return undefined;
+	const settings = context.settings as Settings;
+	const backend = settings.get("memory.backend");
+	if (typeof backend !== "string") {
+		throw new TypeError("Expected string memory.backend setting");
+	}
+	return backend;
+}
+
 /**
  * Look up a mnemopi memory row by id across every live session's scoped banks.
  * First hit wins; returns `null` when the id is not stored anywhere in scope.
@@ -253,9 +263,10 @@ export class MemoryProtocolHandler implements ProtocolHandler {
 
 		// Non-root memory identifiers are looked up by the selected structured backend.
 		if (namespace !== MEMORY_NAMESPACE) {
-			const settings = context?.settings as Settings | undefined;
-			if (settings?.get("memory.backend") === "basic-memory") {
+			const backend = memoryBackendFromContext(context);
+			if (backend === "basic-memory") {
 				if (!context?.cwd) throw new Error("Basic Memory URL reads require the calling session cwd.");
+				const settings = context.settings as Settings;
 				const identifier = resolveBasicMemoryIdentifier(url, namespace);
 				const content = await readBasicMemoryNote(settings, context.cwd, identifier, context.signal);
 				return {
@@ -267,6 +278,23 @@ export class MemoryProtocolHandler implements ProtocolHandler {
 				};
 			}
 			const mnemopiStates = mnemopiSessionStatesFromRegistry();
+			const hindsightActive =
+				backend === "hindsight" ||
+				(backend === undefined &&
+					mnemopiStates.length === 0 &&
+					AgentRegistry.global()
+						.list()
+						.some(ref => ref.session?.getHindsightSessionState?.()));
+			if (hindsightActive) {
+				// Hindsight keeps memories server-side and exposes no
+				// `memory://<id>` addressing, yet the shared `recall` tool
+				// description still steers a follow-up `read memory://<id>`.
+				// Return a corrective pointer so that stray read self-corrects in
+				// one turn instead of derailing on the generic namespace error.
+				throw new Error(
+					"Hindsight memories are not addressable via memory://. Recall results are final — use `recall` to search or `reflect` to synthesize. `read memory://<id>` is only available with memory.backend=mnemopi.",
+				);
+			}
 			if (mnemopiStates.length === 0) {
 				throw new Error(
 					`Unknown memory namespace: ${namespace}. Supported: ${MEMORY_NAMESPACE} (file-backed memory summary), or a mnemopi memory id when memory.backend=mnemopi is active.`,
