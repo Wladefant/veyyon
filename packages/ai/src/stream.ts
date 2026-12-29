@@ -174,7 +174,8 @@ function healLeakedThinking(model: Model<Api>, inner: AssistantMessageEventStrea
 
 type ProviderInFlightLease = {
 	path: string;
-	heartbeat: NodeJS.Timeout;
+	stopHeartbeat: () => void;
+	markFlushTimedOut: () => void;
 	flushHeartbeat: () => Promise<void>;
 	/** Run one heartbeat now and wait for it, so a test does not have to wait for the interval. */
 	touchHeartbeat: () => Promise<void>;
@@ -188,11 +189,27 @@ type ProviderInFlightLeaseInfo = {
 type ProviderInFlightStaleLock = { token: string } | { mtimeMs: number };
 type ProviderInFlightLockIdentity = { dev: number; ino: number; birthtimeMs: number };
 
+type ProviderInFlightReleaseOptions = {
+	heartbeatFlushTimeoutMs?: number;
+	releaseTimeoutMs?: number;
+	removeLeaseDir?: (leasePath: string) => Promise<void>;
+};
+
+type ProviderInFlightTestHooks = {
+	heartbeatFlushTimeoutMs?: number;
+	releaseTimeoutMs?: number;
+	onLeaseAcquired?: (lease: { path: string; beat: () => Promise<void> }) => void;
+	writeHeartbeatInfo?: (dir: string, token: string, defaultWrite: () => Promise<void>) => Promise<void>;
+	writeWakeup?: (dir: string, defaultWrite: () => Promise<void>) => Promise<void>;
+};
+
 const PROVIDER_INFLIGHT_LOCK_RETRIES = 3;
 const PROVIDER_INFLIGHT_LOCK_STALE_MS = 10_000;
 const PROVIDER_INFLIGHT_LEASE_STALE_MS = 30_000;
 const PROVIDER_INFLIGHT_HEARTBEAT_MS = 5_000;
 const PROVIDER_INFLIGHT_SIGNAL_FALLBACK_MS = 250;
+const PROVIDER_INFLIGHT_HEARTBEAT_FLUSH_TIMEOUT_MS = 1_000;
+const PROVIDER_INFLIGHT_RELEASE_TIMEOUT_MS = 5_000;
 /**
  * Consecutive heartbeat write failures that mean this lease WILL be treated as dead.
  *
@@ -207,6 +224,7 @@ const PROVIDER_INFLIGHT_HEARTBEAT_FAILURES_BEFORE_STALE = Math.ceil(
 );
 
 let providerInFlightRootOverride: string | undefined;
+let providerInFlightTestHooks: ProviderInFlightTestHooks | undefined;
 
 function providerInFlightRoot(): string {
 	if (providerInFlightRootOverride) return providerInFlightRootOverride;
@@ -502,6 +520,8 @@ async function tryAcquireProviderInFlightLease(
 			await removeProviderInFlightLeaseDir(leaseDir).catch(() => {});
 			throw error;
 		}
+		let heartbeatStopped = false;
+		let heartbeatFlushTimedOut = false;
 		let heartbeatFlush = Promise.resolve();
 		// A heartbeat that keeps failing lets the lease age past PROVIDER_INFLIGHT_LEASE_STALE_MS, after which
 		// another process treats this in-flight request as dead and proceeds: the concurrency guard fails OPEN
@@ -511,52 +531,96 @@ async function tryAcquireProviderInFlightLease(
 		// single transient write failure is normal and the next beat repairs it.
 		let consecutiveFailures = 0;
 		let reportedStaleRisk = false;
-		const touchHeartbeat = (): Promise<void> => {
-			heartbeatFlush = heartbeatFlush
-				.then(
-					() => writeProviderInFlightInfo(leaseDir, token),
-					() => writeProviderInFlightInfo(leaseDir, token),
-				)
-				.then(
-					() => {
-						if (reportedStaleRisk) {
-							logger.warn("Provider in-flight lease heartbeat recovered", {
-								provider,
-								lease: leaseDir,
-								missedBeats: consecutiveFailures,
-							});
-						}
-						consecutiveFailures = 0;
-						reportedStaleRisk = false;
-					},
-					(error: unknown) => {
-						consecutiveFailures++;
-						if (consecutiveFailures < PROVIDER_INFLIGHT_HEARTBEAT_FAILURES_BEFORE_STALE || reportedStaleRisk) {
-							return;
-						}
-						reportedStaleRisk = true;
-						logger.warn(
-							"Provider in-flight lease heartbeat keeps failing; another process may treat this request as dead and exceed the in-flight limit",
-							{
-								provider,
-								lease: leaseDir,
-								missedBeats: consecutiveFailures,
-								staleAfterMs: PROVIDER_INFLIGHT_LEASE_STALE_MS,
-								error: errorMessage(error),
-							},
-						);
+
+		const cleanupRecreatedLeaseDir = async (): Promise<void> => {
+			let existed = true;
+			try {
+				await fs.lstat(leaseDir);
+			} catch (error) {
+				if (isEnoent(error)) existed = false;
+			}
+			if (!existed) return;
+			try {
+				await removeProviderInFlightLeaseDir(leaseDir);
+			} catch (error) {
+				reportProviderInFlightLeaseLeak(leaseDir, "late heartbeat cleanup", error);
+			}
+			await signalProviderInFlightWaitersInDir(path.dirname(leaseDir));
+		};
+
+		const writeHeartbeat = async (): Promise<void> => {
+			if (heartbeatStopped) return;
+			const defaultWrite = () => writeProviderInFlightInfo(leaseDir, token);
+			const customWrite = providerInFlightTestHooks?.writeHeartbeatInfo;
+			try {
+				if (customWrite) {
+					await customWrite(leaseDir, token, defaultWrite);
+				} else {
+					await defaultWrite();
+				}
+			} catch (error) {
+				if (heartbeatFlushTimedOut) {
+					await cleanupRecreatedLeaseDir();
+				}
+				if (heartbeatStopped) return;
+				consecutiveFailures++;
+				if (consecutiveFailures < PROVIDER_INFLIGHT_HEARTBEAT_FAILURES_BEFORE_STALE || reportedStaleRisk) {
+					return;
+				}
+				reportedStaleRisk = true;
+				logger.warn(
+					"Provider in-flight lease heartbeat keeps failing; another process may treat this request as dead and exceed the in-flight limit",
+					{
+						provider,
+						lease: leaseDir,
+						missedBeats: consecutiveFailures,
+						staleAfterMs: PROVIDER_INFLIGHT_LEASE_STALE_MS,
+						error: errorMessage(error),
 					},
 				);
+				return;
+			}
+			if (heartbeatFlushTimedOut) {
+				await cleanupRecreatedLeaseDir();
+				return;
+			}
+			if (heartbeatStopped) return;
+			if (reportedStaleRisk) {
+				logger.warn("Provider in-flight lease heartbeat recovered", {
+					provider,
+					lease: leaseDir,
+					missedBeats: consecutiveFailures,
+				});
+			}
+			consecutiveFailures = 0;
+			reportedStaleRisk = false;
+		};
+
+		const touchHeartbeat = (): Promise<void> => {
+			if (heartbeatStopped) return heartbeatFlush;
+			const runIfActive = (): Promise<void> => (heartbeatStopped ? Promise.resolve() : writeHeartbeat());
+			heartbeatFlush = heartbeatFlush.then(runIfActive, runIfActive);
 			return heartbeatFlush;
 		};
 		const heartbeat = setInterval(touchHeartbeat, PROVIDER_INFLIGHT_HEARTBEAT_MS);
 		heartbeat.unref?.();
-		return {
+		const lease: ProviderInFlightLease = {
 			path: leaseDir,
-			heartbeat,
+			stopHeartbeat: () => {
+				heartbeatStopped = true;
+				clearInterval(heartbeat);
+			},
+			markFlushTimedOut: () => {
+				heartbeatFlushTimedOut = true;
+			},
 			flushHeartbeat: () => heartbeatFlush,
 			touchHeartbeat: () => touchHeartbeat(),
 		};
+		providerInFlightTestHooks?.onLeaseAcquired?.({
+			path: lease.path,
+			beat: () => lease.touchHeartbeat(),
+		});
+		return lease;
 	} finally {
 		await releaseLock();
 	}
@@ -565,7 +629,15 @@ async function tryAcquireProviderInFlightLease(
 async function signalProviderInFlightWaitersInDir(dir: string): Promise<void> {
 	try {
 		await fs.mkdir(dir, { recursive: true });
-		await Bun.write(path.join(dir, ".wakeup"), String(Date.now()));
+		const defaultWrite = async (): Promise<void> => {
+			await Bun.write(path.join(dir, ".wakeup"), String(Date.now()));
+		};
+		const customWrite = providerInFlightTestHooks?.writeWakeup;
+		if (customWrite) {
+			await customWrite(dir, defaultWrite);
+		} else {
+			await defaultWrite();
+		}
 	} catch (error) {
 		// Waiters have a fallback timer, so a dropped wakeup is not fatal, but it is
 		// not free either: every queued request for this provider then waits out
@@ -654,22 +726,74 @@ async function removeProviderInFlightLeaseDir(leasePath: string): Promise<void> 
 // rather than recomputing it from the current root. A release that lands after
 // the in-flight root has been repointed (only the test seam does that) must not
 // write `.wakeup` into an unrelated provider directory.
-async function releaseProviderInFlightLease(lease: ProviderInFlightLease): Promise<void> {
-	clearInterval(lease.heartbeat);
-	await lease.flushHeartbeat();
+async function releaseProviderInFlightLease(
+	lease: ProviderInFlightLease,
+	options?: ProviderInFlightReleaseOptions,
+): Promise<void> {
+	lease.stopHeartbeat();
+	const heartbeatFlushTimeoutMs =
+		options?.heartbeatFlushTimeoutMs ??
+		providerInFlightTestHooks?.heartbeatFlushTimeoutMs ??
+		PROVIDER_INFLIGHT_HEARTBEAT_FLUSH_TIMEOUT_MS;
+	const releaseTimeoutMs =
+		options?.releaseTimeoutMs ?? providerInFlightTestHooks?.releaseTimeoutMs ?? PROVIDER_INFLIGHT_RELEASE_TIMEOUT_MS;
+	const removeLeaseDir = options?.removeLeaseDir ?? removeProviderInFlightLeaseDir;
+
+	const flushTimeout = Promise.withResolvers<"timeout">();
+	const flushTimer = setTimeout(() => flushTimeout.resolve("timeout"), heartbeatFlushTimeoutMs);
+	flushTimer.unref?.();
 	try {
-		await removeProviderInFlightLeaseDir(lease.path);
+		const outcome = await Promise.race([
+			lease.flushHeartbeat().then(
+				() => "flushed" as const,
+				() => "flushed" as const,
+			),
+			flushTimeout.promise,
+		]);
+		if (outcome === "timeout") {
+			lease.markFlushTimedOut();
+			logger.warn("Provider in-flight heartbeat flush timed out; forcing lease cleanup", { path: lease.path });
+		}
+	} finally {
+		clearTimeout(flushTimer);
+	}
+
+	const releaseTimeout = Promise.withResolvers<never>();
+	const releaseTimer = setTimeout(
+		() => releaseTimeout.reject(new Error("Provider in-flight lease cleanup timed out")),
+		releaseTimeoutMs,
+	);
+	releaseTimer.unref?.();
+	try {
+		await Promise.race([removeLeaseDir(lease.path), releaseTimeout.promise]);
 	} catch (error) {
-		// Never rethrow. This runs from the `finally` in `withProviderInFlightLimit`, where a throw
-		// REPLACES whatever the request was already reporting: a provider's real failure became an
-		// `EACCES` about a temp directory, and a successful stream had the throw swallowed silently
-		// because `outer` was already ended. Both outcomes destroyed the information that mattered.
+		// Never rethrow. A failed or timed-out removal must not replace the
+		// provider's own result or error with a temp-directory failure; announce
+		// the leak so the operator sees it instead.
 		reportProviderInFlightLeaseLeak(lease.path, "own lease", error);
+	} finally {
+		clearTimeout(releaseTimer);
 	}
 	// Signalled even when the removal failed. Waiters are woken by the `.wakeup` write, not by the
 	// directory disappearing, and a waiter that is never woken pays the fallback timer on top of a
-	// slot it may not get anyway.
-	await signalProviderInFlightWaitersInDir(path.dirname(lease.path));
+	// slot it may not get anyway. Bound the wakeup write so a notification-file stall cannot keep
+	// a completed provider request open indefinitely.
+	const wakeupTimeout = Promise.withResolvers<"timeout">();
+	const wakeupTimer = setTimeout(() => wakeupTimeout.resolve("timeout"), releaseTimeoutMs);
+	wakeupTimer.unref?.();
+	try {
+		const outcome = await Promise.race([
+			signalProviderInFlightWaitersInDir(path.dirname(lease.path)).then(() => "signaled" as const),
+			wakeupTimeout.promise,
+		]);
+		if (outcome === "timeout") {
+			logger.warn("Provider in-flight wakeup signal timed out; queued requests will wait for the fallback timer", {
+				dir: path.dirname(lease.path),
+			});
+		}
+	} finally {
+		clearTimeout(wakeupTimer);
+	}
 }
 
 async function acquireProviderInFlightSlot(
@@ -696,6 +820,9 @@ export const __providerInFlightForTesting = {
 	acquireLock: acquireProviderInFlightLock,
 	setRoot(root: string | undefined): void {
 		providerInFlightRootOverride = root;
+	},
+	setTestHooks(hooks: ProviderInFlightTestHooks | undefined): void {
+		providerInFlightTestHooks = hooks;
 	},
 	providerDir(provider: string): string {
 		return providerInFlightDir(provider);
@@ -724,6 +851,21 @@ export const __providerInFlightForTesting = {
 			beat: () => lease.touchHeartbeat(),
 			release: () => releaseProviderInFlightLease(lease),
 		};
+	},
+	async releaseLease(
+		lease: { path: string; flushHeartbeat?: () => Promise<void> },
+		options?: ProviderInFlightReleaseOptions,
+	): Promise<void> {
+		await releaseProviderInFlightLease(
+			{
+				path: lease.path,
+				stopHeartbeat: () => {},
+				markFlushTimedOut: () => {},
+				flushHeartbeat: lease.flushHeartbeat ?? (() => Promise.resolve()),
+				touchHeartbeat: () => Promise.resolve(),
+			},
+			options,
+		);
 	},
 	async captureLockDirRelease(provider: string): Promise<(() => Promise<void>) | null> {
 		const lockDir = providerInFlightLockDir(provider);
@@ -754,11 +896,11 @@ function withProviderInFlightLimit<TOptions extends Pick<StreamOptions, "signal"
 	const outer = new AssistantMessageEventStream();
 	void (async () => {
 		let release: (() => Promise<void>) | undefined;
-		let released = false;
-		const releaseOnce = async () => {
-			if (!release || released) return;
-			released = true;
-			await release();
+		let releasePromise: Promise<void> | undefined;
+		const releaseOnce = (): Promise<void> => {
+			if (!release) return Promise.resolve();
+			releasePromise ??= release();
+			return releasePromise;
 		};
 		try {
 			const startedWaitingAt = Date.now();
@@ -770,17 +912,36 @@ function withProviderInFlightLimit<TOptions extends Pick<StreamOptions, "signal"
 				throw options.signal.reason ?? new AIError.RequestAbortError("Provider request aborted before dispatch");
 			}
 			const inner = healLeakedThinking(model, dispatch());
-			try {
-				for await (const event of inner) {
-					outer.push(event);
-					if (outer.done) return;
+			let terminalEvent: AssistantMessageEvent | undefined;
+			for await (const event of inner) {
+				if (event.type === "done" || event.type === "error") {
+					terminalEvent = event;
+					continue;
 				}
-				if (!outer.done) outer.end(await inner.result());
-			} finally {
-				await releaseOnce();
+				outer.push(event);
+				if (outer.done) {
+					await releaseOnce();
+					return;
+				}
+			}
+			const result = await inner.result();
+			// Releasing the permit is part of request completion. Publishing the
+			// result first lets an immediate follow-up turn contend with its own
+			// still-live lease, which is particularly costly on Windows.
+			await releaseOnce();
+			if (!outer.done) {
+				if (terminalEvent) outer.push(terminalEvent);
+				else outer.end(result);
 			}
 		} catch (error) {
-			await releaseOnce();
+			try {
+				await releaseOnce();
+			} catch (releaseError) {
+				logger.warn("Provider in-flight permit release failed", {
+					provider: model.provider,
+					error: errorMessage(releaseError),
+				});
+			}
 			if (!outer.done) outer.fail(error);
 		}
 	})();
