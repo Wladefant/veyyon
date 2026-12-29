@@ -43,19 +43,62 @@ export interface JsonSchemaValidationResult {
 }
 
 /**
+ * Per-pass memo of boolean validation outcomes keyed by `(schemaNode, value)`.
+ * Callers must create a fresh cache for each top-level validation or repair pass so
+ * mutations between calls can never observe stale results.
+ */
+export interface JsonSchemaValidityCache {
+	objects: WeakMap<object, WeakMap<object, boolean>>;
+	primitives: WeakMap<object, Map<unknown, boolean>>;
+}
+
+export function createJsonSchemaValidityCache(): JsonSchemaValidityCache {
+	return {
+		objects: new WeakMap(),
+		primitives: new WeakMap(),
+	};
+}
+
+function getCachedValidity(cache: JsonSchemaValidityCache, schema: object, value: unknown): boolean | undefined {
+	if (value !== null && typeof value === "object") {
+		return cache.objects.get(schema)?.get(value);
+	}
+	return cache.primitives.get(schema)?.get(value);
+}
+
+function setCachedValidity(cache: JsonSchemaValidityCache, schema: object, value: unknown, valid: boolean): void {
+	if (value !== null && typeof value === "object") {
+		let byObject = cache.objects.get(schema);
+		if (!byObject) {
+			byObject = new WeakMap();
+			cache.objects.set(schema, byObject);
+		}
+		byObject.set(value, valid);
+		return;
+	}
+	let byPrimitive = cache.primitives.get(schema);
+	if (!byPrimitive) {
+		byPrimitive = new Map();
+		cache.primitives.set(schema, byPrimitive);
+	}
+	byPrimitive.set(value, valid);
+}
+
+/**
  * Cycle bookkeeping for recursive `$ref` schemas. We track pairs of (resolved
  * ref, value identity) rather than refs alone: returning `true` for every
  * nested occurrence of a ref previously allowed recursive schemas to silently
- * validate values they should have rejected. For primitive values we fall back
- * to a depth counter capped at MAX_REF_DEPTH so a self-referential schema can
- * still bottom out without infinite recursion.
+ * validate values they should have rejected. `activeRefs` holds the refs being
+ * followed at each instance depth: a ref that comes back at the same depth has
+ * consumed nothing of the value, so it can never decide anything about it.
  */
 interface ValidationContext {
 	root: unknown;
+	activeRefs: Set<string>;
 	seenPairs: Set<string>;
 	objectIds: WeakMap<object, number>;
 	nextObjectId: number;
-	refDepth: number;
+	validityCache?: JsonSchemaValidityCache;
 }
 
 /** The instance path of the node being validated; a step pushes a key before descending and pops it after. */
@@ -65,8 +108,6 @@ interface IssueOptions {
 	expectedTypes?: string[];
 	keyword?: string;
 }
-
-const MAX_REF_DEPTH = 64;
 
 /** Module-level guard so the unevaluatedItems/unevaluatedProperties warning fires once per process. */
 let seenUnevaluatedWarning = false;
@@ -177,15 +218,29 @@ function decodePointerToken(token: string): string {
 	return token.replace(/~1/g, "/").replace(/~0/g, "~");
 }
 
-/** Resolve a `#/path/to/node` pointer against the root schema. Returns `undefined` for external/unsupported refs. */
-function resolveLocalRef(root: unknown, ref: string): unknown | undefined {
+/** RFC 6901 array index token: `"0"` or a positive base-10 integer with no leading zero. */
+const RFC6901_ARRAY_INDEX = /^(?:0|[1-9]\d*)$/;
+
+/**
+ * Resolve a `#/path/to/node` pointer against the root schema. Returns `undefined` for external/unsupported refs and
+ * for a token that is not an own key (or an own RFC 6901 array element), so `#/__proto__`, `#/anyOf/length`, and
+ * sparse-array holes never resolve to inherited or non-element members.
+ */
+export function resolveLocalRef(root: unknown, ref: string): unknown | undefined {
 	if (ref === "#") return root;
 	if (!ref.startsWith("#/")) return undefined;
 	let current: unknown = root;
 	for (const rawToken of ref.slice(2).split("/")) {
 		const token = decodePointerToken(rawToken);
-		if (!isRecord(current) && !Array.isArray(current)) return undefined;
-		current = (current as Record<string, unknown>)[token];
+		if (Array.isArray(current)) {
+			if (!RFC6901_ARRAY_INDEX.test(token)) return undefined;
+			const index = Number(token);
+			if (index >= current.length || !Object.hasOwn(current, index)) return undefined;
+			current = current[index];
+			continue;
+		}
+		if (!isRecord(current) || !Object.hasOwn(current, token)) return undefined;
+		current = current[token];
 	}
 	return current;
 }
@@ -224,6 +279,24 @@ function validateSchemaNode(
 		pushIssue(issues, path, "schema must be an object or boolean", { keyword: "schema" });
 		return false;
 	}
+	const cache = ctx.validityCache;
+	const canCache = cache !== undefined && ctx.activeRefs.size === 0 && ctx.seenPairs.size === 0;
+	if (canCache) {
+		const cached = getCachedValidity(cache, schema, value);
+		if (cached !== undefined) return cached;
+	}
+	const valid = validateSchemaRecord(schema, value, path, ctx, issues);
+	if (canCache) setCachedValidity(cache, schema, value, valid);
+	return valid;
+}
+
+function validateSchemaRecord(
+	schema: Record<string, unknown>,
+	value: unknown,
+	path: InstancePath,
+	ctx: ValidationContext,
+	issues: JsonSchemaValidationIssue[],
+): boolean {
 	if (typeof schema.$ref === "string") return validateRef(schema.$ref, value, path, ctx, issues);
 	if (value === null && schema.nullable === true) return true;
 	if (!validateType(schema, value, path, issues)) return false;
@@ -235,10 +308,10 @@ function validateSchemaNode(
 }
 
 /**
- * Follow a `$ref`. For object/array values the cycle key is (ref, value identity), so the same
- * schema applied to a different value still recurses and only an exact (schema, value) repeat
- * short-circuits as a true cycle. For primitives a depth counter lets self-referential schemas
- * without a base case terminate.
+ * Follow a `$ref`. The same ref already being followed at the same instance depth is an unproductive
+ * cycle (`Loop: { $ref: "#/$defs/Loop" }`) and rejects the value. The same ref met again at a deeper
+ * step is ordinary recursion, unless the value itself is circular: then the (ref, value identity)
+ * pair repeats, and the check already in progress decides it.
  */
 function validateRef(
 	ref: string,
@@ -252,21 +325,20 @@ function validateRef(
 		pushIssue(issues, path, `unresolved reference ${ref}`, { keyword: "$ref" });
 		return false;
 	}
-	if (value !== null && typeof value === "object") {
-		const pairKey = `${ref}:${getValueIdentity(ctx, value)}`;
-		if (ctx.seenPairs.has(pairKey)) return true;
-		ctx.seenPairs.add(pairKey);
-		const valid = validateSchemaNode(resolved, value, path, ctx, issues);
-		ctx.seenPairs.delete(pairKey);
-		return valid;
-	}
-	if (ctx.refDepth >= MAX_REF_DEPTH) {
-		pushIssue(issues, path, "reference depth exceeded", { keyword: "$ref" });
+	const activeKey = `${path.length}:${ref}`;
+	if (ctx.activeRefs.has(activeKey)) {
+		pushIssue(issues, path, `circular reference ${ref}`, { keyword: "$ref" });
 		return false;
 	}
-	ctx.refDepth += 1;
+	const pairKey = value !== null && typeof value === "object" ? `${ref}:${getValueIdentity(ctx, value)}` : undefined;
+	if (pairKey !== undefined) {
+		if (ctx.seenPairs.has(pairKey)) return true;
+		ctx.seenPairs.add(pairKey);
+	}
+	ctx.activeRefs.add(activeKey);
 	const valid = validateSchemaNode(resolved, value, path, ctx, issues);
-	ctx.refDepth -= 1;
+	ctx.activeRefs.delete(activeKey);
+	if (pairKey !== undefined) ctx.seenPairs.delete(pairKey);
 	return valid;
 }
 
@@ -848,19 +920,37 @@ function validateNumberKeywords(
 	return valid;
 }
 
-export function validateJsonSchemaValue(schema: unknown, value: unknown): JsonSchemaValidationResult {
+/** Validates `value` against `schema`; local `$ref`s resolve against `root`, the document `schema` was taken from. */
+export function validateJsonSchemaValue(
+	schema: unknown,
+	value: unknown,
+	root: unknown = schema,
+): JsonSchemaValidationResult {
 	const issues: JsonSchemaValidationIssue[] = [];
 	const ctx: ValidationContext = {
-		root: schema,
+		root,
+		activeRefs: new Set(),
 		seenPairs: new Set(),
 		objectIds: new WeakMap(),
 		nextObjectId: 0,
-		refDepth: 0,
 	};
 	const success = validateSchemaNode(schema, value, [], ctx, issues);
 	return { success, issues };
 }
 
-export function isJsonSchemaValueValid(schema: unknown, value: unknown): boolean {
-	return validateJsonSchemaValue(schema, value).success;
+export function isJsonSchemaValueValid(
+	schema: unknown,
+	value: unknown,
+	root: unknown = schema,
+	validityCache?: JsonSchemaValidityCache,
+): boolean {
+	const ctx: ValidationContext = {
+		root,
+		activeRefs: new Set(),
+		seenPairs: new Set(),
+		objectIds: new WeakMap(),
+		nextObjectId: 0,
+		validityCache,
+	};
+	return validateSchemaNode(schema, value, [], ctx, []);
 }

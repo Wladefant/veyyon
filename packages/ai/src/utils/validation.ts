@@ -32,9 +32,12 @@ import * as AIError from "../error";
 import type { Tool, ToolCall } from "../types";
 import { upgradeJsonSchemaTo202012 } from "./schema/draft";
 import {
+	createJsonSchemaValidityCache,
 	isJsonSchemaValueValid,
 	type JsonSchemaValidationIssue,
+	type JsonSchemaValidityCache,
 	matchesJsonSchemaType,
+	resolveLocalRef,
 	validateJsonSchemaValue,
 } from "./schema/json-schema-validator";
 import { stamp } from "./schema/stamps";
@@ -624,7 +627,9 @@ function deleteAtSegment(node: unknown, segments: string[], depth: number): unkn
  */
 type SchemaValueRewrite<C> = (schema: unknown, value: unknown, context: C) => unknown;
 
-type SchemaUnionRewrite<C> = (branches: unknown[], value: unknown, context: C) => unknown;
+type SchemaUnionKeyword = "anyOf" | "oneOf";
+
+type SchemaUnionRewrite<C> = (branches: unknown[], value: unknown, context: C, keyword: SchemaUnionKeyword) => unknown;
 
 const EMPTY_LIST: readonly unknown[] = [];
 
@@ -687,11 +692,11 @@ function rewriteThroughCombinators<C>(
 	context: C,
 ): unknown {
 	if (Array.isArray(schema.anyOf)) {
-		const rewritten = rewriteUnion(schema.anyOf, value, context);
+		const rewritten = rewriteUnion(schema.anyOf, value, context, "anyOf");
 		if (rewritten !== value) return rewritten;
 	}
 	if (Array.isArray(schema.oneOf)) {
-		const rewritten = rewriteUnion(schema.oneOf, value, context);
+		const rewritten = rewriteUnion(schema.oneOf, value, context, "oneOf");
 		if (rewritten !== value) return rewritten;
 	}
 	if (!Array.isArray(schema.allOf)) return value;
@@ -700,14 +705,38 @@ function rewriteThroughCombinators<C>(
 	return next;
 }
 
+/** Where a placeholder rewrite stands in the argument tree and the schema. */
+interface PlaceholderScope {
+	/** The value is the argument object itself. */
+	isRoot: boolean;
+	/** The document local `$ref`s resolve against. */
+	root: unknown;
+	/**
+	 * The enclosing union branch is still a guess, so undeclared null keys stay:
+	 * another branch may require them.
+	 */
+	speculative: boolean;
+	/** Union rewrites already computed in this pass, shared by every nested scope. */
+	unions: UnionRewriteMemo;
+	/** Per-pass memo of boolean schema checks, avoiding quadratic re-validation on nested unions. */
+	validityCache: JsonSchemaValidityCache;
+}
+
+/**
+ * Union rewrites by branch list, then value, one map per `isRoot` / `speculative`
+ * mode. A union is rewritten under several modes and each descends into the
+ * unions nested in its branches, so without the memo the work multiplies at
+ * every level.
+ */
+type UnionRewriteMemo = Map<string, Map<unknown[], Map<unknown, unknown>>>;
+
 /**
  * Strips "no value" placeholders LLMs emit on optional properties (null,
  * `"null"`, and an empty string the property schema rejects), substitutes the
  * declared default for a nullish required property, and parses a numeric
- * string where a number-typed node expects one. `isRoot` marks the argument
- * object itself.
+ * string where a number-typed node expects one.
  */
-function normalizeOptionalNullsForSchema(schema: unknown, value: unknown, isRoot: boolean): unknown {
+function normalizeOptionalNullsForSchema(schema: unknown, value: unknown, scope: PlaceholderScope): unknown {
 	if (value === null || value === undefined) return value;
 	if (schema === null || typeof schema !== "object") return value;
 	const schemaObject = schema as Record<string, unknown>;
@@ -717,14 +746,17 @@ function normalizeOptionalNullsForSchema(schema: unknown, value: unknown, isRoot
 		value,
 		normalizeOptionalNullsInUnion,
 		normalizeOptionalNullsForSchema,
-		isRoot,
+		scope,
 	);
 	if (combined !== value) return combined;
 
 	if (Array.isArray(value)) {
 		const itemSchema = schemaObject.items;
 		if (!isRecord(itemSchema)) return value;
-		return rewriteArrayItems(EMPTY_LIST, itemSchema, value, normalizeOptionalNullsForSchema, false);
+		return rewriteArrayItems(EMPTY_LIST, itemSchema, value, normalizeOptionalNullsForSchema, {
+			...scope,
+			isRoot: false,
+		});
 	}
 
 	// Coerce string → number/integer when the schema branch declares those types.
@@ -742,13 +774,12 @@ function normalizeOptionalNullsForSchema(schema: unknown, value: unknown, isRoot
 		schemaObject,
 		properties as Record<string, unknown>,
 		value as Record<string, unknown>,
-		isRoot,
+		scope,
 	);
 }
 
 /**
- * Rewrites `value` under the first union branch whose rewrite that branch
- * accepts, else under the first branch whose rewrite changed it.
+ * Rewrites `value` under the first union branch that accepts its rewrite.
  *
  * A value some branch already accepts is returned untouched: these passes
  * rescue values that would otherwise FAIL validation, and a passing value is
@@ -759,19 +790,199 @@ function normalizeOptionalNullsForSchema(schema: unknown, value: unknown, isRoot
  * type and losing data outright ("007" -> 7). The intended coercion target,
  * `number | null` receiving "123", matches NEITHER branch raw, so the guard
  * leaves it to the rewrite.
+ *
+ * Every branch starts from the same `value`, and the stages run from the least
+ * to the most invasive: a rewrite that keeps undeclared null keys, that rewrite
+ * with its repair finished, then a repaired rewrite that drops those keys. A
+ * stage tries every branch, and among the rewrites their own branches accept it
+ * takes the one that loses the fewest entries of `value`, the earliest on a
+ * tie, so a closed branch cannot discard a null another branch requires. Only a
+ * value cleanup would change under some branch goes past the first stage; any
+ * other value keeps to the later passes. When no branch accepts any rewrite,
+ * the first one that changed `value` stands, for the later passes and the error
+ * echo.
  */
-function normalizeOptionalNullsInUnion(branches: unknown[], value: unknown, isRoot: boolean): unknown {
+function normalizeOptionalNullsInUnion(
+	branches: unknown[],
+	value: unknown,
+	scope: PlaceholderScope,
+	keyword: SchemaUnionKeyword,
+): unknown {
+	const mode = `${keyword}:${scope.isRoot}:${scope.speculative}`;
+	const byBranches: Map<unknown[], Map<unknown, unknown>> = scope.unions.get(mode) ?? new Map();
+	scope.unions.set(mode, byBranches);
+	const byValue: Map<unknown, unknown> = byBranches.get(branches) ?? new Map();
+	byBranches.set(branches, byValue);
+	if (byValue.has(value)) return byValue.get(value);
+	const rewritten = rewriteUnionPlaceholders(branches, value, scope, keyword);
+	byValue.set(value, rewritten);
+	return rewritten;
+}
+
+/** Whether `value` satisfies `branches` under `keyword`: at least one for `anyOf`, exactly one for `oneOf`. */
+function unionAcceptsValue(
+	branches: readonly unknown[],
+	value: unknown,
+	root: unknown,
+	keyword: SchemaUnionKeyword,
+	validityCache: JsonSchemaValidityCache,
+): boolean {
+	let matches = 0;
 	for (const branch of branches) {
-		if (isJsonSchemaValueValid(branch, value)) return value;
+		if (!isJsonSchemaValueValid(branch, value, root, validityCache)) continue;
+		if (keyword === "anyOf") return true;
+		matches += 1;
+		if (matches > 1) return false;
 	}
-	let candidate = value;
-	for (const branch of branches) {
-		const normalized = normalizeOptionalNullsForSchema(branch, value, isRoot);
-		if (normalized === value) continue;
-		if (isJsonSchemaValueValid(branch, normalized)) return normalized;
-		if (candidate === value) candidate = normalized;
+	return matches === 1;
+}
+
+/**
+ * Whether `candidate`, already known to satisfy `branches[matchedIndex]`, satisfies the full union
+ * under `keyword`. For `anyOf` one match suffices; for `oneOf` no other branch may also accept it.
+ */
+function unionAcceptsMatchedBranch(
+	branches: readonly unknown[],
+	matchedIndex: number,
+	candidate: unknown,
+	root: unknown,
+	keyword: SchemaUnionKeyword,
+	validityCache: JsonSchemaValidityCache,
+): boolean {
+	if (keyword === "anyOf") return true;
+	for (let i = 0; i < branches.length; i += 1) {
+		if (i !== matchedIndex && isJsonSchemaValueValid(branches[i], candidate, root, validityCache)) return false;
 	}
-	return candidate;
+	return true;
+}
+
+function rewriteUnionPlaceholders(
+	branches: unknown[],
+	value: unknown,
+	scope: PlaceholderScope,
+	keyword: SchemaUnionKeyword,
+): unknown {
+	const { root, validityCache } = scope;
+	if (unionAcceptsValue(branches, value, root, keyword, validityCache)) return value;
+	const speculative: PlaceholderScope = { ...scope, speculative: true };
+	const candidates = branches.map(branch => normalizeOptionalNullsForSchema(branch, value, speculative));
+	const accepted = candidates.filter(
+		(candidate, i) =>
+			candidate !== value &&
+			isJsonSchemaValueValid(branches[i], candidate, root, validityCache) &&
+			unionAcceptsMatchedBranch(branches, i, candidate, root, keyword, validityCache),
+	);
+	if (accepted.length > 0) return leastLossyRewrite(value, accepted);
+
+	const cleanup: PlaceholderScope = { ...scope, isRoot: false, speculative: false };
+	if (branches.every(branch => normalizeOptionalNullsForSchema(branch, value, cleanup) === value)) return value;
+	const repaired = repairUnionCandidates(branches, candidates, speculative, keyword);
+	if (repaired.length > 0) return leastLossyRewrite(value, repaired);
+
+	let rewrites = candidates;
+	if (!scope.speculative) {
+		rewrites = branches.map(branch => normalizeOptionalNullsForSchema(branch, value, scope));
+		const cleaned = repairUnionCandidates(branches, rewrites, scope, keyword);
+		if (cleaned.length > 0) return leastLossyRewrite(value, cleaned);
+	}
+	return rewrites.find(rewrite => rewrite !== value) ?? value;
+}
+
+/** The first of `rewrites` that loses the fewest entries of `value`. */
+function leastLossyRewrite(value: unknown, rewrites: readonly unknown[]): unknown {
+	let best = rewrites[0];
+	if (rewrites.length === 1) return best;
+	let bestLoss = Number.POSITIVE_INFINITY;
+	for (const rewrite of rewrites) {
+		const loss = countLostEntries(value, rewrite, new Set());
+		if (loss >= bestLoss) continue;
+		best = rewrite;
+		bestLoss = loss;
+	}
+	return best;
+}
+
+/**
+ * How many keys of `before` are gone from `after`, plus how many of its nulls
+ * a default replaced. A string `after` holds parsed is compared as the
+ * container it encodes. `seen` stops the walk on circular arguments.
+ */
+function countLostEntries(before: unknown, after: unknown, seen: Set<object>): number {
+	if (before === after) return 0;
+	if (before === null) return 1;
+	if (after === null || typeof after !== "object") return 0;
+	if (typeof before === "string") {
+		const parsed = tryParseJsonContainer(before);
+		return parsed === undefined ? 0 : countLostEntries(parsed, after, seen);
+	}
+	if (typeof before !== "object" || seen.has(before)) return 0;
+	const source = before as Record<string, unknown>;
+	const target = after as Record<string, unknown>;
+	seen.add(source);
+	try {
+		let lost = 0;
+		for (const key of Object.keys(source)) {
+			lost += Object.hasOwn(target, key) ? countLostEntries(source[key], target[key], seen) : 1;
+		}
+		return lost;
+	} finally {
+		seen.delete(source);
+	}
+}
+
+/** The object or array `text` encodes as strict JSON, else `undefined`. */
+function tryParseJsonContainer(text: string): object | undefined {
+	try {
+		const parsed: unknown = JSON.parse(text);
+		return parsed !== null && typeof parsed === "object" ? parsed : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** The candidates that satisfy their own branch and the enclosing union once repaired, in branch order. */
+function repairUnionCandidates(
+	branches: readonly unknown[],
+	candidates: readonly unknown[],
+	scope: PlaceholderScope,
+	keyword: SchemaUnionKeyword,
+): unknown[] {
+	const accepted: unknown[] = [];
+	for (let i = 0; i < candidates.length; i += 1) {
+		const repaired = repairUnionCandidate(branches[i], candidates[i], scope);
+		if (repaired === undefined) continue;
+		if (unionAcceptsMatchedBranch(branches, i, repaired, scope.root, keyword, scope.validityCache))
+			accepted.push(repaired);
+	}
+	return accepted;
+}
+
+/**
+ * Finishes the repair of one union candidate against its own branch, or returns
+ * `undefined` when the branch still rejects it. The passes that follow see only
+ * one value for the whole union, so a candidate that also needs an enum trim or
+ * a string parsed must be completed here. Only strings are coerced: dropping
+ * keys, stringifying and wrapping would let a guessed branch lose or reshape
+ * data another branch accepts.
+ */
+function repairUnionCandidate(branch: unknown, candidate: unknown, scope: PlaceholderScope): unknown | undefined {
+	if (candidate === null || typeof candidate !== "object") return undefined;
+	const { root, validityCache } = scope;
+	let current: unknown = candidate;
+	for (let pass = 0; pass <= MAX_COERCION_PASSES; pass += 1) {
+		current = normalizeEnumStringWhitespace(branch, current, { root, refs: NO_REFS, validityCache });
+		const result = validateJsonSchemaValue(branch, current, root);
+		if (result.success) return current;
+		const issues: FlatIssue[] = [];
+		for (const issue of flattenJsonSchemaIssues(result.issues)) {
+			if (issue.keyword !== "type" || typeof getValueAtPointer(current, issue.instancePath) !== "string") continue;
+			issues.push({ ...issue, unionBranch: true });
+		}
+		const coercion = coerceArgsFromIssues(current, issues);
+		if (!coercion.changed) return undefined;
+		current = normalizeOptionalNullsForSchema(branch, coercion.value, scope);
+	}
+	return undefined;
 }
 
 /** The property rewrite that leaves the property as it is. */
@@ -783,13 +994,13 @@ function normalizeOptionalNullProperties(
 	schema: Record<string, unknown>,
 	properties: Record<string, unknown>,
 	value: Record<string, unknown>,
-	isRoot: boolean,
+	scope: PlaceholderScope,
 ): Record<string, unknown> {
 	const required: readonly unknown[] = Array.isArray(schema.required) ? schema.required : EMPTY_LIST;
 	let next = value;
 	for (const key of Object.keys(properties)) {
-		if (!(key in next)) continue;
-		const replacement = optionalNullPropertyReplacement(properties[key], next[key], required, key);
+		if (!Object.hasOwn(next, key)) continue;
+		const replacement = optionalNullPropertyReplacement(properties[key], next[key], required, key, scope);
 		if (replacement === PROPERTY_UNCHANGED) continue;
 		if (next === value) next = { ...value };
 		if (replacement === PROPERTY_OMITTED) delete next[key];
@@ -800,7 +1011,8 @@ function normalizeOptionalNullProperties(
 	// `preserveUnknownRootFields` pass re-attaches root extras so callers can
 	// observe (and reject) hallucinated fields. Stripping here would erase the
 	// field before that snapshot, hiding the rejection signal.
-	if (isRoot || schema.additionalProperties !== false) return next;
+	// They also stay while the enclosing union branch is a guess.
+	if (scope.isRoot || scope.speculative || schema.additionalProperties !== false) return next;
 	return dropUndeclaredNullKeys(properties, next, value);
 }
 
@@ -817,19 +1029,20 @@ function optionalNullPropertyReplacement(
 	current: unknown,
 	required: readonly unknown[],
 	key: string,
+	scope: PlaceholderScope,
 ): unknown {
 	const nullish = current === null || current === "null";
 	if (
 		(nullish || current === "") &&
 		!required.includes(key) &&
-		(nullish || !isJsonSchemaValueValid(propertySchema, current))
+		(nullish || !isJsonSchemaValueValid(propertySchema, current, scope.root, scope.validityCache))
 	) {
 		return PROPERTY_OMITTED;
 	}
 	if (nullish && typeof propertySchema === "object" && propertySchema !== null && "default" in propertySchema) {
 		return structuredCloneJSON(propertySchema.default);
 	}
-	const normalized = normalizeOptionalNullsForSchema(propertySchema, current, false);
+	const normalized = normalizeOptionalNullsForSchema(propertySchema, current, { ...scope, isRoot: false });
 	return normalized === current ? PROPERTY_UNCHANGED : normalized;
 }
 
@@ -857,26 +1070,11 @@ function dropUndeclaredNullKeys(
 	return out;
 }
 
-function decodeJsonPointerToken(token: string): string {
-	return token.replace(/~1/g, "/").replace(/~0/g, "~");
-}
-
-function resolveLocalJsonSchemaRef(root: unknown, ref: string): unknown | undefined {
-	if (ref === "#") return root;
-	if (!ref.startsWith("#/")) return undefined;
-	let current: unknown = root;
-	for (const rawToken of ref.slice(2).split("/")) {
-		const token = decodeJsonPointerToken(rawToken);
-		if (current === null || typeof current !== "object") return undefined;
-		current = (current as Record<string, unknown>)[token];
-	}
-	return current;
-}
-
-/** The schema a `$ref` resolves against, and the refs already followed on the current path. */
+/** The schema a `$ref` resolves against, the refs already followed on the current path, and the pass cache. */
 interface SchemaRefScope {
 	root: unknown;
 	refs: ReadonlySet<string>;
+	validityCache: JsonSchemaValidityCache;
 }
 
 const NO_REFS: ReadonlySet<string> = new Set();
@@ -920,33 +1118,35 @@ function normalizeEnumStringWhitespace(schema: unknown, value: unknown, scope: S
 
 function normalizeEnumStringsThroughRef(ref: string, value: unknown, scope: SchemaRefScope): unknown {
 	if (scope.refs.has(ref)) return value;
-	const resolved = resolveLocalJsonSchemaRef(scope.root, ref);
+	const resolved = resolveLocalRef(scope.root, ref);
 	if (resolved === undefined) return value;
-	return normalizeEnumStringWhitespace(resolved, value, { root: scope.root, refs: new Set(scope.refs).add(ref) });
+	return normalizeEnumStringWhitespace(resolved, value, { ...scope, refs: new Set(scope.refs).add(ref) });
 }
 
-/** Rewrites `value` under the first union branch that accepts the rewrite, unless a branch accepts it already. */
-function normalizeEnumStringsInUnion(branches: unknown[], value: unknown, scope: SchemaRefScope): unknown {
-	for (const branch of branches) {
-		if (enumBranchAccepts(branch, value, scope)) return value;
-	}
-	for (const branch of branches) {
+/**
+ * Rewrites `value` under the first union branch whose rewrite satisfies the full union under
+ * `keyword`, unless the union already accepts `value`.
+ */
+function normalizeEnumStringsInUnion(
+	branches: unknown[],
+	value: unknown,
+	scope: SchemaRefScope,
+	keyword: SchemaUnionKeyword,
+): unknown {
+	const { root, validityCache } = scope;
+	if (unionAcceptsValue(branches, value, root, keyword, validityCache)) return value;
+	for (let i = 0; i < branches.length; i += 1) {
+		const branch = branches[i];
 		const normalized = normalizeEnumStringWhitespace(branch, value, scope);
-		if (normalized !== value && enumBranchAccepts(branch, normalized, scope)) return normalized;
-	}
-	return value;
-}
-
-/** Validates `candidate` against `branch`, resolving a `$ref` branch not yet followed on this path. */
-function enumBranchAccepts(branch: unknown, candidate: unknown, scope: SchemaRefScope): boolean {
-	if (branch !== null && typeof branch === "object") {
-		const ref = (branch as Record<string, unknown>).$ref;
-		if (typeof ref === "string" && !scope.refs.has(ref)) {
-			const resolved = resolveLocalJsonSchemaRef(scope.root, ref);
-			if (resolved !== undefined) return isJsonSchemaValueValid(resolved, candidate);
+		if (
+			normalized !== value &&
+			isJsonSchemaValueValid(branch, normalized, root, validityCache) &&
+			unionAcceptsMatchedBranch(branches, i, normalized, root, keyword, validityCache)
+		) {
+			return normalized;
 		}
 	}
-	return isJsonSchemaValueValid(branch, candidate);
+	return value;
 }
 
 function trimEnumString(schema: Record<string, unknown>, value: string): string {
@@ -1222,9 +1422,13 @@ function schemaNodeAcceptsArray(schema: unknown): schema is Record<string, unkno
 	return typeDeclares((schema as Record<string, unknown>).type, "array");
 }
 
-function parsedArrayMatchesArrayBranch(schema: Record<string, unknown>, value: unknown[]): boolean {
+function parsedArrayMatchesArrayBranch(
+	schema: Record<string, unknown>,
+	value: unknown[],
+	validityCache: JsonSchemaValidityCache,
+): boolean {
 	if (schemaNodeAcceptsArray(schema)) {
-		return isJsonSchemaValueValid(schema, value);
+		return isJsonSchemaValueValid(schema, value, schema, validityCache);
 	}
 
 	for (const key of ["anyOf", "oneOf"] as const) {
@@ -1233,7 +1437,7 @@ function parsedArrayMatchesArrayBranch(schema: Record<string, unknown>, value: u
 		const branchList: unknown[] = branches;
 		for (const branch of branchList) {
 			if (!schemaNodeAcceptsArray(branch)) continue;
-			if (isJsonSchemaValueValid(branch, value)) return true;
+			if (isJsonSchemaValueValid(branch, value, branch, validityCache)) return true;
 		}
 	}
 	return false;
@@ -1254,26 +1458,30 @@ function parsedArrayMatchesArrayBranch(schema: Record<string, unknown>, value: u
  * Conservative: array-shaped strings like `"[1]"` stay on the string branch
  * when the array branch is `string[]`.
  */
-function normalizeStringEncodedArrayUnions(schema: unknown, value: unknown): unknown {
+function normalizeStringEncodedArrayUnions(
+	schema: unknown,
+	value: unknown,
+	validityCache: JsonSchemaValidityCache,
+): unknown {
 	if (value === null || value === undefined) return value;
 	if (schema === null || typeof schema !== "object") return value;
 	const schemaObject = schema as Record<string, unknown>;
 
 	if (typeof value === "string" && schemaAcceptsStringAndArray(schemaObject)) {
-		return parseStringEncodedArray(schemaObject, value);
+		return parseStringEncodedArray(schemaObject, value, validityCache);
 	}
 	const combined = rewriteThroughCombinators(
 		schemaObject,
 		value,
 		parseStringEncodedArraysInUnion,
 		normalizeStringEncodedArrayUnions,
-		undefined,
+		validityCache,
 	);
 	if (combined !== value) return combined;
 	if (Array.isArray(value)) {
 		const itemSchema = schemaObject.items;
 		if (!isRecord(itemSchema)) return value;
-		return rewriteArrayItems(EMPTY_LIST, itemSchema, value, normalizeStringEncodedArrayUnions, undefined);
+		return rewriteArrayItems(EMPTY_LIST, itemSchema, value, normalizeStringEncodedArrayUnions, validityCache);
 	}
 	if (schemaObject.type !== "object" || typeof value !== "object") return value;
 	const properties = schemaObject.properties;
@@ -1282,7 +1490,7 @@ function normalizeStringEncodedArrayUnions(schema: unknown, value: unknown): unk
 		properties as Record<string, unknown>,
 		value as Record<string, unknown>,
 		normalizeStringEncodedArrayUnions,
-		undefined,
+		validityCache,
 	);
 }
 
@@ -1291,16 +1499,24 @@ function normalizeStringEncodedArrayUnions(schema: unknown, value: unknown): unk
  * raw value already passes: a JSON-array string is a valid string, so unlike
  * the other union rewrites a branch accepting `value` does not stop the rewrite.
  */
-function parseStringEncodedArraysInUnion(branches: unknown[], value: unknown): unknown {
+function parseStringEncodedArraysInUnion(
+	branches: unknown[],
+	value: unknown,
+	validityCache: JsonSchemaValidityCache,
+): unknown {
 	for (const branch of branches) {
-		const rewritten = normalizeStringEncodedArrayUnions(branch, value);
-		if (rewritten !== value && isJsonSchemaValueValid(branch, rewritten)) return rewritten;
+		const rewritten = normalizeStringEncodedArrayUnions(branch, value, validityCache);
+		if (rewritten !== value && isJsonSchemaValueValid(branch, rewritten, branch, validityCache)) return rewritten;
 	}
 	return value;
 }
 
 /** The array a JSON-array-shaped `value` encodes, when the array branch of `schema` accepts it; else `value`. */
-function parseStringEncodedArray(schema: Record<string, unknown>, value: string): unknown {
+function parseStringEncodedArray(
+	schema: Record<string, unknown>,
+	value: string,
+	validityCache: JsonSchemaValidityCache,
+): unknown {
 	const trimmed = value.trim();
 	if (!trimmed.startsWith("[")) return value;
 	let parsed: unknown;
@@ -1315,7 +1531,7 @@ function parseStringEncodedArray(schema: Record<string, unknown>, value: string)
 	// branch-match check; otherwise an `array<object>` branch fails to validate
 	// and the value silently stays on the string branch.
 	const candidate = normalizeDoubleEncodedKeys(parsed, 0) as unknown[];
-	return parsedArrayMatchesArrayBranch(schema, candidate) ? candidate : value;
+	return parsedArrayMatchesArrayBranch(schema, candidate, validityCache) ? candidate : value;
 }
 
 /**
@@ -1998,7 +2214,11 @@ function annotateIssuesWithAcceptedValues(json: unknown, messages: readonly stri
 }
 
 /** One pre-validation rewrite of the arguments; returns `value` itself when nothing changed. */
-type SchemaNormalizationPass = (json: Record<string, unknown>, value: unknown) => unknown;
+type SchemaNormalizationPass = (
+	json: Record<string, unknown>,
+	value: unknown,
+	validityCache: JsonSchemaValidityCache,
+) => unknown;
 
 /**
  * The schema-directed normalizations that precede every validation attempt,
@@ -2015,8 +2235,16 @@ const SCHEMA_NORMALIZATION_PASSES: readonly SchemaNormalizationPass[] = [
 	// strings only when their property schema rejects the explicit value, and
 	// substitute defaults. Handles LLM outputting placeholders for "no value"
 	// even when validation would otherwise pass.
-	(json, value) => normalizeOptionalNullsForSchema(json, value, true),
-	(json, value) => normalizeEnumStringWhitespace(json, value, { root: json, refs: NO_REFS }),
+	(json, value, validityCache) =>
+		normalizeOptionalNullsForSchema(json, value, {
+			isRoot: true,
+			root: json,
+			speculative: false,
+			unions: new Map(),
+			validityCache,
+		}),
+	(json, value, validityCache) =>
+		normalizeEnumStringWhitespace(json, value, { root: json, refs: NO_REFS, validityCache }),
 	// Strip trailing whitespace from string values on well-known
 	// identifier-like property names (paths, URLs, titles). Some models tack
 	// a newline onto a short-identifier arg from stream artifacts; downstream
@@ -2042,8 +2270,9 @@ const SCHEMA_NORMALIZATION_PASSES: readonly SchemaNormalizationPass[] = [
  * JSON-string container and expose fields the earlier run could not reach.
  */
 function normalizeArgsForSchema(json: Record<string, unknown>, args: unknown): unknown {
+	const validityCache = createJsonSchemaValidityCache();
 	let value = args;
-	for (const pass of SCHEMA_NORMALIZATION_PASSES) value = pass(json, value);
+	for (const pass of SCHEMA_NORMALIZATION_PASSES) value = pass(json, value, validityCache);
 	return value;
 }
 
@@ -2149,6 +2378,8 @@ function runCoercionPasses(
 	let changed = false;
 	for (let pass = 0; pass < MAX_COERCION_PASSES; pass += 1) {
 		if (result.success) break;
+		const cleaned = dropRejectedRootNulls(ctx, normalizedArgs, result.flatIssues);
+		if (cleaned !== undefined) return { args: cleaned.value, result: cleaned, changed: true };
 		const coercion = coerceArgsFromIssues(normalizedArgs, result.flatIssues);
 		if (!coercion.changed) break;
 
@@ -2165,4 +2396,30 @@ function runCoercionPasses(
 		result = validateContext(ctx, normalizedArgs);
 	}
 	return { args: normalizedArgs, result, changed };
+}
+
+/**
+ * Drops undeclared root nulls the validator has already rejected, returning the
+ * result only when that alone makes the call valid. The normalization passes
+ * keep those keys, and the issue-driven repair would delete every key the first
+ * branch of a root union does not declare, including a null a later branch
+ * requires.
+ */
+function dropRejectedRootNulls(
+	ctx: ValidationContext,
+	args: unknown,
+	issues: readonly FlatIssue[],
+): { success: true; value: unknown } | undefined {
+	if (!issues.some(issue => issue.keyword === "unrecognized")) return undefined;
+	const { json } = ctx;
+	const cleaned = normalizeOptionalNullsForSchema(json, args, {
+		isRoot: false,
+		root: json,
+		speculative: false,
+		unions: new Map(),
+		validityCache: createJsonSchemaValidityCache(),
+	});
+	if (cleaned === args) return undefined;
+	const result = validateContext(ctx, cleaned);
+	return result.success ? result : undefined;
 }

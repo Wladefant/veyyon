@@ -14,6 +14,8 @@
 
 ### Fixed
 
+- Preserve nullable tool-argument data across union branches: a repair takes the accepting branch that loses the fewest entries, and nested unions no longer multiply the work ([Refs #107](https://github.com/Wladefant/veyyon/issues/107), oh-my-pi 2a597f9f8918).
+- A local `$ref` in a tool schema no longer accepts any value by resolving to an inherited member such as `#/__proto__` or by referring back to itself on the same value ([Refs #107](https://github.com/Wladefant/veyyon/issues/107)).
 - Isolate per-attempt credential identity callbacks across `resolveApiKeyOnce`, `seedApiKeyResolver`, `resolveRetryKey`, `resolveNextAuthRetryKey`, `withAuth`, and `withOAuthAccess` so aborted, empty, thrown, or rejected retry steps never leak stale credential identities into subsequent attempts ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Forward `onCredentialSelected` through `withAuth` and record failed-request credential identities without overwriting response-supplied identities so outer usage-limit parking attributes failures to the exact credential that failed ([Refs #1244](https://github.com/Wladefant/veyyon/issues/1244)).
 - Treat every effort-routed wire model ID on Cloud Code Assist as belonging to its logical canonical model ID during `modelVersion` verification while preserving the dedicated `gemini-4-hydrogen-xhigh` thinking-config omission ([Refs #1284](https://github.com/Wladefant/veyyon/issues/1284)).
