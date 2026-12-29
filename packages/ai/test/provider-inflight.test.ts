@@ -39,6 +39,18 @@ function limiterDir(provider: string): string {
 	return __providerInFlightForTesting.providerDir(provider);
 }
 
+async function raceWithTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+	const timeout = Promise.withResolvers<never>();
+	const timer = setTimeout(() => {
+		timeout.reject(new Error(message));
+	}, timeoutMs);
+	try {
+		return await Promise.race([promise, timeout.promise]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 describe("provider in-flight request limits", () => {
 	beforeEach(async () => {
 		await useIsolatedLimiterRoot();
@@ -241,12 +253,11 @@ describe("provider in-flight request limits", () => {
 		// waiting 30s for a recreated lease to go stale.
 		__providerInFlightForTesting.setTestHooks(undefined);
 		const second = streamSimple(mock.model, context(), { maxInFlightRequests: { tests: 1 } });
-		const secondMessage = await Promise.race([
+		const secondMessage = await raceWithTimeout(
 			second.result(),
-			delay(2_000).then(() => {
-				throw new Error("Timed out waiting for subsequent request to acquire permit");
-			}),
-		]);
+			2_000,
+			"Timed out waiting for subsequent request to acquire permit",
+		);
 		expect(secondMessage.content).toEqual([{ type: "text", text: "reply 2" }]);
 		expect(mock.calls).toHaveLength(2);
 	});
@@ -310,12 +321,11 @@ describe("provider in-flight request limits", () => {
 
 		__providerInFlightForTesting.setTestHooks(undefined);
 		const second = streamSimple(mock.model, context(), { maxInFlightRequests: { tests: 1 } });
-		const secondMessage = await Promise.race([
+		const secondMessage = await raceWithTimeout(
 			second.result(),
-			delay(2_000).then(() => {
-				throw new Error("Timed out waiting for subsequent request to acquire permit");
-			}),
-		]);
+			2_000,
+			"Timed out waiting for subsequent request to acquire permit",
+		);
 		expect(secondMessage.content).toEqual([{ type: "text", text: "reply 2" }]);
 		expect(mock.calls).toHaveLength(2);
 	});
