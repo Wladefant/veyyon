@@ -1332,7 +1332,8 @@ class SessionStartup {
 	 * inputs into the active set. `explicitToolNames` is the raw `options.toolNames`, not the list
 	 * `resolveRequestedToolNames` widened: the yield and auto-learn names it adds are activations, not
 	 * requests, and must not exempt a tool from discovery-all hiding. Custom and extension-registered
-	 * tools are always included whatever the `toolNames` filter.
+	 * tools are included whatever the `toolNames` filter, except a `hidden` or `defaultInactive` one,
+	 * which is active only when `toolNames` lists it.
 	 */
 	#resolveInitialTools(): void {
 		const options = this.#options;
@@ -1352,21 +1353,21 @@ class SessionStartup {
 		this.#discoveryDefaultServers = new Set(
 			settings.get("mcp.discoveryDefaultServers").flatMap(serverName => serverName.trim() || []),
 		);
-		const registered = this.#registeredTools.map(tool => tool.definition);
+		const registered = this.#sdkTools.concat(this.#registeredTools).map(tool => tool.definition);
+		const defaultInactiveToolNames = new Set(
+			registered.filter(tool => tool.defaultInactive || tool.hidden).map(tool => tool.name),
+		);
 		this.#initialTools = resolveInitialActiveToolNames({
 			explicitToolNames: options.toolNames ? normalizeToolNames(options.toolNames) : undefined,
 			requestedToolNames,
 			goalEnabled: settings.get("goal.enabled"),
-			defaultInactiveToolNames: new Set(registered.filter(tool => tool.defaultInactive).map(tool => tool.name)),
+			defaultInactiveToolNames,
 			hasRegistryTool,
 			mcpDiscoveryEnabled: toolDiscovery.enabled,
 			discoveryDefaultServerToolNames: toolDiscovery.defaultServerToolNames(this.#discoveryDefaultServers),
 			persistedSelectedMCPToolNames: this.#restoredContext.selectedMCPToolNames,
 			hasPersistedMCPToolSelection: this.#restoredContext.hasPersistedMCPToolSelection,
-			alwaysIncludeToolNames: [
-				...this.#sdkTools.map(tool => tool.definition.name),
-				...registered.filter(tool => !tool.defaultInactive).map(tool => tool.name),
-			],
+			alwaysIncludeToolNames: registered.map(tool => tool.name).filter(name => !defaultInactiveToolNames.has(name)),
 			effectiveDiscoveryMode: toolDiscovery.mode,
 			loadModeOf: name => toolRegistry.get(name)?.loadMode,
 			essentialToolNames: computeEssentialBuiltinNames(settings),

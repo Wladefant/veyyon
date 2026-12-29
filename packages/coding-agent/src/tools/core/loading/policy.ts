@@ -520,7 +520,7 @@ export interface InitialActiveToolNamesInputs {
 	requestedToolNames: readonly string[];
 	/** `goal.enabled`; appends the goal lifecycle tool when its registry entry exists. */
 	goalEnabled: boolean;
-	/** Extension tools whose definition sets `defaultInactive`. */
+	/** Custom and extension tools whose definition sets `hidden` or `defaultInactive`. */
 	defaultInactiveToolNames: ReadonlySet<string>;
 	/** Membership test against the COMPLETED registry (built-ins + MCP + custom + extension). */
 	hasRegistryTool: (name: string) => boolean;
@@ -532,7 +532,7 @@ export interface InitialActiveToolNamesInputs {
 	persistedSelectedMCPToolNames: readonly string[];
 	/** Whether the branch carries an explicit persisted selection entry. */
 	hasPersistedMCPToolSelection: boolean;
-	/** Custom + non-`defaultInactive` extension tool names, force-activated regardless of filters. */
+	/** Every other custom and extension tool name, force-activated regardless of filters. */
 	alwaysIncludeToolNames: readonly string[];
 	/** Effective mode over the COMPLETED registry. */
 	effectiveDiscoveryMode: EffectiveToolDiscoveryMode;
@@ -574,8 +574,8 @@ export function applyHarnessToolAllowlist(
  * against the set the previous one produced.
  *
  *   1. APPEND `goal` when goal support is enabled and the completed registry contains it.
- *   2. DROP `defaultInactive` extension tools — unless the caller passed an explicit whitelist,
- *      in which case naming one IS the opt-in.
+ *   2. DROP `hidden` and `defaultInactive` custom and extension tools — unless the caller passed
+ *      an explicit whitelist, in which case naming one IS the opt-in.
  *   3. MERGE the MCP selection (only when discovery is on): non-MCP requests keep their order,
  *      then the persisted selection, or persisted ∪ defaults for a branch that never recorded one.
  *   4. APPEND `alwaysInclude` — custom and extension tools that bypass the whitelist entirely.

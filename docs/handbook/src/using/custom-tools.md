@@ -19,7 +19,7 @@ There are two active integration styles:
 
 1. **SDK-provided custom tools** (`options.customTools`)
    - Wrapped into agent tools via `CustomToolAdapter` or extension wrappers.
-   - Always included in the initial active tool set in SDK bootstrap.
+   - Included in the initial active tool set in SDK bootstrap unless `hidden` or `defaultInactive`.
 
 2. **Filesystem-discovered modules via loader API** (`discoverAndLoadCustomTools` / `loadCustomTools`)
    - Exposed as library APIs in `src/extensibility/custom-tools/loader.ts`.
@@ -161,13 +161,13 @@ arguments still arrive, so `ctx` is the update callback and the first
 
 `CustomToolAdapter` bridges this to the agent tool interface and forwards calls in the correct argument order.
 
-Tool definitions may also declare `strict`, `hidden`, `deferrable`, `mcpServerName`, `mcpToolName`, `approval`, and `formatApprovalDetails`.
+Tool definitions may also declare `strict`, `hidden`, `defaultInactive`, `deferrable`, `mcpServerName`, `mcpToolName`, `approval`, and `formatApprovalDetails`.
 
 ## How tools are exposed to the model
 
 - Tools are wrapped into `AgentTool` instances (`CustomToolAdapter` or extension wrappers).
 - They are inserted into the session tool registry by name.
-- In SDK bootstrap, custom and extension-registered tools are force-included in the initial active set.
+- In SDK bootstrap, custom and extension-registered tools are force-included in the initial active set, except those that set `hidden` or `defaultInactive`, which are active only when the session's `toolNames` lists them.
 - CLI `--tools` currently validates only built-in tool names; custom tool inclusion is handled through discovery/registration paths and SDK options.
 
 ## Rendering hooks

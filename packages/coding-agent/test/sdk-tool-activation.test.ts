@@ -5,6 +5,8 @@ import * as path from "node:path";
 import { getBundledModel } from "@veyyon/catalog/models";
 import { ModelRegistry } from "@veyyon/coding-agent/config/model-registry";
 import { Settings } from "@veyyon/coding-agent/config/settings";
+import type { CustomTool } from "@veyyon/coding-agent/extensibility/custom-tools/types";
+import type { ToolDefinition } from "@veyyon/coding-agent/extensibility/extensions";
 import { createAgentSession, type ExtensionFactory } from "@veyyon/coding-agent/sdk";
 import type { CreateAgentSessionOptions } from "@veyyon/coding-agent/session/factory-options";
 import { VIBE_TOOL_NAMES } from "@veyyon/coding-agent/tools/agent/vibe";
@@ -33,6 +35,73 @@ const toolActivationExtension: ExtensionFactory = pi => {
 			return { content: [{ type: "text", text: "active" }] };
 		},
 	});
+};
+
+type ActivationFlags = Pick<CustomTool, "hidden" | "defaultInactive">;
+
+/** Every way a tool declares that it stays inactive until a session names it. */
+const INACTIVE_FLAGS: Record<string, ActivationFlags> = {
+	hidden_tool: { hidden: true },
+	inactive_tool: { defaultInactive: true },
+	hidden_not_inactive_tool: { hidden: true, defaultInactive: false },
+};
+/** Flags that leave a tool active by default. */
+const ACTIVE_FLAGS: Record<string, ActivationFlags> = {
+	plain_tool: {},
+	explicitly_shown_tool: { hidden: false, defaultInactive: false },
+};
+const FLAGGED_TOOLS = Object.entries({ ...INACTIVE_FLAGS, ...ACTIVE_FLAGS });
+const INACTIVE_TOOL_NAMES = Object.keys(INACTIVE_FLAGS);
+const ACTIVE_TOOL_NAMES = Object.keys(ACTIVE_FLAGS);
+
+const flaggedDefinition = (name: string, flags: ActivationFlags): ToolDefinition => ({
+	name,
+	label: name,
+	description: `Tool ${name}.`,
+	parameters: type({}),
+	...flags,
+	async execute() {
+		return { content: [{ type: "text", text: name }] };
+	},
+});
+
+const flaggedCustomTool = (name: string, flags: ActivationFlags): CustomTool => ({
+	name,
+	label: name,
+	description: `Tool ${name}.`,
+	parameters: type({}),
+	...flags,
+	async execute() {
+		return { content: [{ type: "text", text: name }] };
+	},
+});
+
+/** Each route a caller's tool takes into a session, registering all of {@link FLAGGED_TOOLS}. */
+const TOOL_ROUTES: Record<string, (tempDir: string) => Partial<CreateAgentSessionOptions>> = {
+	"SDK custom tools": () => ({ customTools: FLAGGED_TOOLS.map(([name, flags]) => flaggedCustomTool(name, flags)) }),
+	"extension tools": () => ({
+		extensions: [
+			pi => {
+				for (const [name, flags] of FLAGGED_TOOLS) pi.registerTool(flaggedDefinition(name, flags));
+			},
+		],
+	}),
+	"custom tool files": tempDir => ({
+		preloadedCustomToolPaths: FLAGGED_TOOLS.map(([name, flags]) => {
+			const file = path.join(tempDir, `${name}.ts`);
+			const fields = { name, label: name, description: `Tool ${name}.`, ...flags };
+			fs.writeFileSync(
+				file,
+				`export default pi => ({
+	...${JSON.stringify(fields)},
+	parameters: pi.zod.object({}),
+	execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
+});
+`,
+			);
+			return { path: file };
+		}),
+	}),
 };
 
 describe("createAgentSession defaultInactive tool activation", () => {
@@ -138,6 +207,45 @@ describe("createAgentSession defaultInactive tool activation", () => {
 			await session.dispose();
 		}
 	});
+
+	// WHY: `hidden: true` promises a tool stays out unless a session names it, but every SDK custom
+	// tool, and every hidden tool not also marked `defaultInactive`, was force-activated in the parent
+	// session. Each route is swept with each flag, so a route that ignores either flag fails here.
+	// Not covered: tools an RPC host or an MCP server adds after the session starts.
+	for (const [route, options] of Object.entries(TOOL_ROUTES)) {
+		it(`registers hidden and defaultInactive ${route} without activating them`, async () => {
+			const tempDir = makeTempDir();
+			const { session } = await createAgentSession({ ...baseOptions(tempDir), ...options(tempDir) });
+
+			try {
+				const active = session.getActiveToolNames();
+				expect(session.getAllToolNames()).toEqual(expect.arrayContaining(FLAGGED_TOOLS.map(([name]) => name)));
+				expect(active.filter(name => INACTIVE_TOOL_NAMES.includes(name))).toEqual([]);
+				expect(active).toEqual(expect.arrayContaining(ACTIVE_TOOL_NAMES));
+			} finally {
+				await session.dispose();
+			}
+		});
+
+		it(`activates only the hidden and defaultInactive ${route} that toolNames lists`, async () => {
+			for (const requested of INACTIVE_TOOL_NAMES) {
+				const tempDir = makeTempDir();
+				const { session } = await createAgentSession({
+					...baseOptions(tempDir),
+					...options(tempDir),
+					toolNames: ["read", requested],
+				});
+
+				try {
+					const active = session.getActiveToolNames();
+					expect(active.filter(name => INACTIVE_TOOL_NAMES.includes(name))).toEqual([requested]);
+					expect(active).toEqual(expect.arrayContaining(["read", ...ACTIVE_TOOL_NAMES]));
+				} finally {
+					await session.dispose();
+				}
+			}
+		});
+	}
 
 	it("activates the yield tool when requireYieldTool is set and toolNames is explicit", async () => {
 		// Regression for #1408: plan-mode agents pass an explicit `toolNames` list
