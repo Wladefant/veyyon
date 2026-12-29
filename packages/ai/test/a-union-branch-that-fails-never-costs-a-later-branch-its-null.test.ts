@@ -10,11 +10,13 @@
  * union sits (a property, an array element, a union inside a union), whichever repair the nullable
  * branch still needs (a number, a boolean, an enum trim, a JSON-encoded container, none because its
  * schema uses `$ref`), and whether the earlier branch leaves the key undeclared or declares it
- * optional. Every cell checks that the caller's arguments are untouched.
+ * optional. Every cell runs with and without a null no branch declares, because that null sends the
+ * repair down the path that deletes keys, and checks that the caller's arguments are untouched.
+ *
+ * It also pins the cost: nesting a union inside a union must not multiply the work.
  *
  * Not covered: a call only the in-band `</arg_value>` spill repair or the identifier trim can make
- * valid, and an earlier branch that accepts the call once its own optional null is omitted, which
- * is that branch's documented reading of null.
+ * valid.
  */
 import { describe, expect, it } from "bun:test";
 import type { Tool, ToolCall } from "@veyyon/ai/types";
@@ -51,6 +53,9 @@ const EARLIER_BRANCHES: Record<string, (value: Schema) => Schema> = {
 		closed({ value, keep: { type: "string" }, other: { type: "string" } }, ["value", "other"]),
 };
 
+/** Null keys no branch declares, which only a repair that deletes keys can accept. */
+const EXTRA_NULLS: Record<string, Schema> = { "": {}, " beside an undeclared null": { junk: null } };
+
 /** Where the union sits. */
 const PLACEMENTS: Record<string, { schema: (union: Schema) => Schema; place: (payload: unknown) => unknown }> = {
 	"a property": { schema: union => union, place: payload => payload },
@@ -70,19 +75,21 @@ for (const keyword of UNION_KEYWORDS) {
 		describe(`${keyword} as ${placement}`, () => {
 			for (const [earlier, earlierBranch] of Object.entries(EARLIER_BRANCHES)) {
 				for (const [repair, { schema: value, raw, repaired }] of Object.entries(REPAIRS)) {
-					it(`keeps the null when the earlier branch ${earlier} and the call holds ${repair}`, () => {
-						const nullable = closed({ value, keep: { type: ["string", "null"] } });
-						const parameters = {
-							type: "object",
-							$defs: { leaf: { type: "string" } },
-							properties: { payload: schema({ [keyword]: [earlierBranch(value), nullable] }) },
-							required: ["payload"],
-						};
-						const args = { payload: place({ value: raw, keep: null }) };
-						const before = structuredClone(args);
-						expect(call(parameters, args)).toEqual({ payload: place({ value: repaired, keep: null }) });
-						expect(args).toEqual(before);
-					});
+					for (const [extra, junk] of Object.entries(EXTRA_NULLS)) {
+						it(`keeps the null when the earlier branch ${earlier} and the call holds ${repair}${extra}`, () => {
+							const nullable = closed({ value, keep: { type: ["string", "null"] } });
+							const parameters = {
+								type: "object",
+								$defs: { leaf: { type: "string" } },
+								properties: { payload: schema({ [keyword]: [earlierBranch(value), nullable] }) },
+								required: ["payload"],
+							};
+							const args = { payload: place({ value: raw, keep: null, ...junk }) };
+							const before = structuredClone(args);
+							expect(call(parameters, args)).toEqual({ payload: place({ value: repaired, keep: null }) });
+							expect(args).toEqual(before);
+						});
+					}
 				}
 			}
 		});
@@ -121,6 +128,31 @@ describe("a union with nullable data", () => {
 		const args = { on: "true", keep: null };
 		expect(call(parameters, args)).toEqual({ on: true, keep: null });
 		expect(args).toEqual({ on: "true", keep: null });
+	});
+
+	for (const keyword of UNION_KEYWORDS) {
+		for (const [repair, { schema: value, raw, repaired }] of Object.entries(REPAIRS)) {
+			it(`keeps the null beside an undeclared one when the ${keyword} is the argument object and holds ${repair}`, () => {
+				const branches = [closed({ value }), closed({ value, keep: { type: ["string", "null"] } })];
+				const parameters = { [keyword]: branches, $defs: { leaf: { type: "string" } } };
+				const args = { value: raw, keep: null, junk: null };
+				expect(call(parameters, args)).toEqual({ value: repaired, keep: null });
+				expect(args).toEqual({ value: raw, keep: null, junk: null });
+			});
+		}
+	}
+
+	it("keeps the null when a strict Zod union is the argument object", () => {
+		const parameters = z.union([
+			z.object({ count: z.number() }).strict(),
+			z.object({ count: z.number(), keep: z.string().nullable() }).strict(),
+		]);
+		expect(call(parameters, { count: "1", keep: null, junk: null })).toEqual({ count: 1, keep: null });
+	});
+
+	it("still reports an undeclared root null when the Zod union accepts unknown keys", () => {
+		const parameters = z.union([z.object({ on: z.boolean() }), z.object({ on: z.boolean(), keep: z.null() })]);
+		expect(call(parameters, { on: "true", junk: null })).toEqual({ on: true, junk: null });
 	});
 
 	it("keeps the null through a strict Zod union", () => {
@@ -180,4 +212,115 @@ describe("a union with nullable data", () => {
 		expect(Object.getPrototypeOf(payload)).toBe(Object.prototype);
 		expect(Object.hasOwn(Object.prototype, "polluted")).toBe(false);
 	});
+
+	for (const keyword of UNION_KEYWORDS) {
+		it(`takes the ${keyword} branch that loses the fewest nulls, wherever it is listed`, () => {
+			const count = { type: "number" };
+			const keep = { type: ["string", "null"] };
+			const branches = [closed({ count }), closed({ count, keep }), closed({ count, keep, also: keep })];
+			const raw = { count: "1", keep: null, also: null, junk: null };
+			for (const order of [branches, branches.toReversed()]) {
+				const parameters = { type: "object", properties: { payload: { [keyword]: order } }, required: ["payload"] };
+				expect(call(parameters, { payload: raw })).toEqual({ payload: { count: 1, keep: null, also: null } });
+			}
+		});
+	}
+
+	it("keeps a required null over an earlier branch that would omit it as its own optional null", () => {
+		const count = { type: "number" };
+		const union = {
+			anyOf: [closed({ count, keep: { type: "string" } }, ["count"]), closed({ count, keep: { type: "null" } })],
+		};
+		const parameters = { type: "object", properties: { payload: union }, required: ["payload"] };
+		expect(call(parameters, { payload: { count: "1", keep: null } })).toEqual({ payload: { count: 1, keep: null } });
+	});
+
+	it("counts the nulls inside a JSON-encoded container", () => {
+		const n = { type: "number" };
+		const union = { anyOf: [closed({ v: closed({ n }) }), closed({ v: closed({ n, keep: { type: "null" } }) })] };
+		const parameters = { type: "object", properties: { payload: union }, required: ["payload"] };
+		expect(call(parameters, { payload: { v: '{"n":"2","keep":null,"junk":null}' } })).toEqual({
+			payload: { v: { n: 2, keep: null } },
+		});
+	});
+
+	it("takes the earlier branch when both lose the same nulls", () => {
+		const branch = (v: Schema, w: Schema): Schema => closed({ v, w });
+		const on = { type: "boolean" };
+		const text = { type: "string" };
+		const raw = { payload: { v: "true", w: "true", junk: null } };
+		const parse = (branches: Schema[]): unknown =>
+			call({ type: "object", properties: { payload: { anyOf: branches } }, required: ["payload"] }, raw);
+		expect(parse([branch(on, text), branch(text, on)])).toEqual({ payload: { v: true, w: "true" } });
+		expect(parse([branch(text, on), branch(on, text)])).toEqual({ payload: { v: "true", w: true } });
+	});
+});
+
+/** `schema` with a read counter on its `type` keyword. */
+function countingTypeReads(schema: Schema): { schema: Schema; reads: () => number } {
+	const { type } = schema;
+	let reads = 0;
+	const counted = Object.defineProperty({ ...schema }, "type", {
+		enumerable: true,
+		get: () => {
+			reads += 1;
+			return type;
+		},
+	});
+	return { schema: counted, reads: () => reads };
+}
+
+interface Nesting {
+	leaf: Schema;
+	value: unknown;
+	wrap: (inner: Schema, keyword: string) => Schema;
+	place: (value: unknown) => unknown;
+}
+
+/** Shapes whose innermost value no branch accepts, so every stage of the repair runs at every level. */
+const NESTINGS: Record<string, Nesting> = {
+	"a union directly in a union, around a number": {
+		leaf: { type: "number" },
+		value: "x",
+		wrap: (inner, keyword) => ({ [keyword]: [inner, { type: "null" }] }),
+		place: value => value,
+	},
+	"a union directly in a union, around a closed object": {
+		leaf: closed({ on: { type: "boolean" }, off: { type: "boolean" } }),
+		value: { on: "true", junk: null },
+		wrap: (inner, keyword) => ({ [keyword]: [inner, { type: "null" }] }),
+		place: value => value,
+	},
+	"a union in a property of a union branch": {
+		leaf: { type: "number" },
+		value: "x",
+		wrap: (inner, keyword) => ({ [keyword]: [closed({ on: { type: "boolean" }, inner }), { type: "null" }] }),
+		place: value => ({ on: "true", inner: value, junk: null }),
+	},
+};
+
+describe("the cost of nested unions", () => {
+	for (const keyword of UNION_KEYWORDS) {
+		for (const [nesting, { leaf, value, wrap, place }] of Object.entries(NESTINGS)) {
+			it(`stays bounded for ${nesting} under ${keyword}`, () => {
+				const readsAt = (depth: number): number => {
+					const { schema, reads } = countingTypeReads(leaf);
+					let union = schema;
+					let payload = value;
+					for (let level = 0; level < depth; level += 1) {
+						union = wrap(union, keyword);
+						payload = place(payload);
+					}
+					const parameters = { type: "object", properties: { payload: union }, required: ["payload"] };
+					expect(() => call(parameters, { payload })).toThrow("Validation failed");
+					return reads();
+				};
+				const shallow = readsAt(6);
+				const deep = readsAt(12);
+				// Twice the depth costs at most cubic growth; doubling per level would cost 64 times as much.
+				expect(deep).toBeLessThan(8 * shallow);
+				expect(deep).toBeLessThan(5_000);
+			});
+		}
+	}
 });
