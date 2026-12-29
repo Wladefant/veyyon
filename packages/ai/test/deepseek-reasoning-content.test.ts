@@ -69,9 +69,9 @@ describe("DeepSeek reasoning_content tool-call replay", () => {
 			expect(model.thinking?.effortMap).toBeUndefined();
 		});
 
-		it("mirrors the models.dev [high, max] declaration on the bundled NVIDIA row", () => {
+		it("offers low alongside the models.dev [high, max] declaration on the bundled NVIDIA V4 Flash row", () => {
 			const model = getBundledModel("nvidia", "deepseek-ai/deepseek-v4-flash");
-			expect(model.thinking?.efforts).toEqual([Effort.High, Effort.Max]);
+			expect(model.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.Max]);
 			expect(model.thinking?.effortMap).toBeUndefined();
 		});
 
