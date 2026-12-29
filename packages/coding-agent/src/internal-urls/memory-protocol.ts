@@ -159,10 +159,9 @@ function mnemopiSessionStatesFromRegistry(): MnemopiSessionState[] {
 }
 
 function memoryBackendFromContext(context?: ResolveContext): string | undefined {
-	if (!context?.settings || typeof context.settings !== "object") return undefined;
-	const get = Reflect.get(context.settings, "get");
-	if (typeof get !== "function") return undefined;
-	const backend = Reflect.apply(get, context.settings, ["memory.backend"]);
+	if (context?.settings == null) return undefined;
+	const settings = context.settings as Settings;
+	const backend = settings.get("memory.backend");
 	return typeof backend === "string" ? backend : undefined;
 }
 

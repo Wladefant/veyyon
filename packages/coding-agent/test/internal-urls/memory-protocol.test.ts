@@ -631,4 +631,16 @@ describe("MemoryProtocolHandler — hindsight (Refs #107)", () => {
 			).rejects.toThrow("Settings unavailable");
 		});
 	});
+
+	it("rejects malformed context.settings instead of falling back to another session's mnemopi memory", async () => {
+		await withMnemopiSession(async ({ state }) => {
+			const id = state.rememberInScope("Mnemopi secret that must not leak when context.settings is malformed.", {
+				importance: 0.9,
+			});
+			expect(id).toBeTruthy();
+
+			const router = InternalUrlRouter.instance();
+			await expect(router.resolve(`memory://${id}`, { settings: {} as never })).rejects.toThrow(TypeError);
+		});
+	});
 });
