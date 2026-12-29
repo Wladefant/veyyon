@@ -108,8 +108,10 @@ function messageImages(message: Pick<CustomMessage, "content">): ImageContent[] 
 }
 
 /**
- * Append vision-description text blocks to a queued skill message so `one-at-a-time` steer/follow-up
- * queues never dequeue a bare description notice without its skill prompt.
+ * Append vision-description text blocks to a skill message so `one-at-a-time` steer/follow-up
+ * queues never dequeue a bare description notice without its skill prompt, and idle `send()`
+ * with `triggerTurn: true` submits both atomically without persisting an orphan notice if turn
+ * setup aborts or throws.
  */
 function withEmbeddedDescription<T>(
 	message: CustomMessage<T>,
@@ -208,8 +210,7 @@ export class CustomMessages {
 					host.nextTurn.queue(normalizedAppMessage, false);
 					return false;
 				}
-				if (descriptionNotice) this.append(descriptionNotice);
-				await host.promptAgentInitiated(normalizedAppMessage, {
+				await host.promptAgentInitiated(withEmbeddedDescription(normalizedAppMessage, descriptionNotice), {
 					acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
 				});
 				return true;
@@ -225,8 +226,7 @@ export class CustomMessages {
 				host.nextTurn.queue(normalizedAppMessage, false);
 				return false;
 			}
-			if (descriptionNotice) this.append(descriptionNotice);
-			await host.promptAgentInitiated(normalizedAppMessage);
+			await host.promptAgentInitiated(withEmbeddedDescription(normalizedAppMessage, descriptionNotice));
 			return true;
 		}
 

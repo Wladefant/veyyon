@@ -55,6 +55,7 @@ interface HarnessOptions {
 	streaming?: boolean;
 	descriptionText?: string;
 	onVisionCall?: (info: { modelId: string; signal: AbortSignal | undefined }) => Promise<void> | void;
+	onPromptAgentInitiated?: (message: CustomMessage) => Promise<void> | void;
 }
 
 class RecordingSessionHost implements CustomMessagesHost {
@@ -62,9 +63,11 @@ class RecordingSessionHost implements CustomMessagesHost {
 	abortController = new AbortController();
 	drains = 0;
 	readonly deliveries: Delivery[] = [];
+	readonly sessionEntries: Array<{ customType: string | undefined }> = [];
 	readonly visionCalls: Array<{ modelId: string; signal: AbortSignal | undefined }> = [];
 	readonly normalizedMessages = new Set<AgentMessage>();
 	readonly images: Pick<ImageAttachments, "normalizeMessage" | "describeImages">;
+	readonly #onPromptAgentInitiated?: (message: CustomMessage) => Promise<void> | void;
 
 	readonly nextTurn = {
 		queue: (message: CustomMessage, startTurn: boolean): void => {
@@ -85,11 +88,15 @@ class RecordingSessionHost implements CustomMessagesHost {
 		},
 	};
 	readonly sessionStore = {
-		appendCustomMessageEntry: (): string => "entry-1",
+		appendCustomMessageEntry: (customType: string | undefined): string => {
+			this.sessionEntries.push({ customType });
+			return `entry-${this.sessionEntries.length}`;
+		},
 	};
 
 	constructor(options: HarnessOptions) {
 		this.streaming = options.streaming ?? false;
+		this.#onPromptAgentInitiated = options.onPromptAgentInitiated;
 		const descriptionText = options.descriptionText ?? "A solid red square.";
 		const completeImpl: typeof completeSimple = async (model, _context, streamOptions): Promise<AssistantMessage> => {
 			const call = { modelId: model.id, signal: streamOptions?.signal };
@@ -161,6 +168,9 @@ class RecordingSessionHost implements CustomMessagesHost {
 		return this.abortController.signal;
 	}
 	async promptAgentInitiated(message: CustomMessage): Promise<void> {
+		if (this.#onPromptAgentInitiated) {
+			await this.#onPromptAgentInitiated(message);
+		}
 		this.deliveries.push({ route: "turn", message });
 	}
 	async promptWithMessage(
@@ -473,21 +483,55 @@ describe("CustomMessages skill image description", () => {
 		expect(host.deliveries.map(d => d.route)).toEqual(["steer"]);
 		expectEmbeddedImageDescription(host.deliveries[0].message, "Direct send screenshot.");
 
-		// Idle with triggerTurn: hidden description appended, then turn started.
+		// Idle with triggerTurn: description embedded atomically into the single turn message (no separate context append).
 		host.deliveries.length = 0;
+		host.sessionEntries.length = 0;
 		host.streaming = false;
 		expect(await customMessages.send(makeSkillPrompt(), { triggerTurn: true })).toBe(true);
-		expect(host.deliveries.map(d => d.route)).toEqual(["context", "turn"]);
-		expectHiddenImageDescription(host.deliveries[0].message, "Direct send screenshot.");
-		expect(host.normalizedMessages.has(host.deliveries[1].message)).toBe(true);
+		expect(host.deliveries.map(d => d.route)).toEqual(["turn"]);
+		expect(host.sessionEntries).toEqual([]);
+		expectEmbeddedImageDescription(host.deliveries[0].message, "Direct send screenshot.");
+
+		// Idle with deliverAs: "nextTurn" and triggerTurn: same atomic single turn message.
+		host.deliveries.length = 0;
+		host.sessionEntries.length = 0;
+		expect(await customMessages.send(makeSkillPrompt(), { deliverAs: "nextTurn", triggerTurn: true })).toBe(true);
+		expect(host.deliveries.map(d => d.route)).toEqual(["turn"]);
+		expect(host.sessionEntries).toEqual([]);
+		expectEmbeddedImageDescription(host.deliveries[0].message, "Direct send screenshot.");
 
 		// Idle without triggerTurn: hidden description + skill message appended to context.
 		host.deliveries.length = 0;
+		host.sessionEntries.length = 0;
 		expect(await customMessages.send(makeSkillPrompt())).toBe(false);
 		expect(host.deliveries.map(d => d.route)).toEqual(["context", "context"]);
 		expectHiddenImageDescription(host.deliveries[0].message, "Direct send screenshot.");
 		expect(host.normalizedMessages.has(host.deliveries[1].message)).toBe(true);
 	});
+
+	it.each([undefined, "nextTurn"] as const)(
+		"leaves no orphan description in history when idle send(deliverAs=%s, triggerTurn=true) aborts during turn setup",
+		async deliverAs => {
+			const host = new RecordingSessionHost({
+				artifactsDir,
+				activeModel: TEXT_ONLY_MODEL,
+				streaming: false,
+				descriptionText: "Should not persist on aborted turn setup.",
+				onPromptAgentInitiated: async () => {
+					throw new DOMException("Aborted during turn setup", "AbortError");
+				},
+			});
+			const customMessages = new CustomMessages(host);
+
+			await expect(customMessages.send(makeSkillPrompt(), { deliverAs, triggerTurn: true })).rejects.toThrow(
+				"Aborted during turn setup",
+			);
+
+			expect(host.visionCalls.map(c => c.modelId)).toEqual([VISION_MODEL.id]);
+			expect(host.deliveries).toEqual([]);
+			expect(host.sessionEntries).toEqual([]);
+		},
+	);
 
 	it("emits no companion notice for non-skill custom messages or agent-attributed skill messages", async () => {
 		const host = new RecordingSessionHost({
