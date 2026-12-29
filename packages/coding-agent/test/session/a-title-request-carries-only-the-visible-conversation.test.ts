@@ -70,7 +70,7 @@ async function titleRequestFor(messages: AgentMessage[]): Promise<string | undef
 	settings.set("title.refreshOnReplan", true);
 	const refresh = new ReplanTitleRefresh(
 		{
-			agent: { state: { messages }, metadataForProvider: () => undefined },
+			agent: { state: { messages } },
 			sessionStore: store,
 			settings,
 			modelRegistry: {} as ModelRegistry,
