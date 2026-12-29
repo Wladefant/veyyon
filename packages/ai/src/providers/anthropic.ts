@@ -17,7 +17,7 @@ import {
 import { parseGitHubCopilotApiKey } from "@veyyon/catalog/wire/github-copilot";
 import { getInstallId } from "@veyyon/utils/dirs";
 import { $env } from "@veyyon/utils/env";
-import { DEFAULT_MAX_DELAY_MS } from "@veyyon/utils/fetch-retry";
+import { resolveMaxRetryDelayMs } from "@veyyon/utils/fetch-retry";
 import { isEnoent } from "@veyyon/utils/fs-error";
 import { parseJsonWithRepair, parseStreamingJsonThrottled } from "@veyyon/utils/json-parse";
 import * as logger from "@veyyon/utils/logger";
@@ -2670,7 +2670,7 @@ async function handleAnthropicTransientRetry(
 		streamFailure instanceof Error && streamFailure instanceof AnthropicApiError
 			? retryDelayFromHeaders(streamFailure.headers)
 			: undefined;
-	const maxRetryDelayMs = options?.maxRetryDelayMs ?? DEFAULT_MAX_DELAY_MS;
+	const maxRetryDelayMs = resolveMaxRetryDelayMs(options?.maxRetryDelayMs);
 	if (headerDelayMs !== undefined && headerDelayMs > maxRetryDelayMs) throw streamFailure;
 	const delayMs = headerDelayMs !== undefined ? Math.max(headerDelayMs, backoffDelayMs) : backoffDelayMs;
 	if (options?.providerRetryWait) {

@@ -1,17 +1,18 @@
 /**
  * WHY: `maxRetryDelayMs` documents a non-positive value as "no cap", and every retry ladder compared a
  * server hint with it directly, so `0` refused each wait a provider stated. The ladders are driven for
- * real: the Anthropic client's own loop, the stream-level retry behind the provider entry point, and
- * the shared fetch loop the OpenAI-family providers send through.
+ * real: the Anthropic client's own loop, the Anthropic stream-level retry (both direct and registered
+ * provider entry points), and the shared fetch loop the OpenAI-family providers send through.
  *
  * Not caught: an extension-registered API, which receives the raw option and owns its reading of it.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
 import * as AIError from "@veyyon/ai/error";
+import { streamAnthropic as streamAnthropicDirect } from "@veyyon/ai/providers/anthropic";
 import { AnthropicMessagesClient } from "@veyyon/ai/providers/anthropic-client";
 import type { MessageCreateParamsStreaming } from "@veyyon/ai/providers/anthropic-wire";
-import { streamAnthropic } from "@veyyon/ai/providers/register-builtins";
+import { streamAnthropic as streamAnthropicRegistered } from "@veyyon/ai/providers/register-builtins";
 import type { Context, FetchImpl, Model } from "@veyyon/ai/types";
 import { postOpenAIStream } from "@veyyon/ai/utils/openai-http";
 import { buildModel } from "@veyyon/catalog/build";
@@ -117,11 +118,16 @@ describe("the Anthropic client retry cap", () => {
 	});
 });
 
-describe("the Anthropic stream retry cap", () => {
-	async function streamThroughOverload(maxRetryDelayMs: number | undefined) {
-		const { fetch, sent } = overloadedThenReply(LONG_WAIT_MS);
+const OVERFLOW_WAIT_MS = 2_147_483_648;
+
+describe.each([
+	["direct streamAnthropic", streamAnthropicDirect],
+	["registered streamAnthropic", streamAnthropicRegistered],
+] as const)("the Anthropic stream retry cap (%s)", (_label, streamFn) => {
+	async function streamThroughOverload(maxRetryDelayMs: number | undefined, waitMs = LONG_WAIT_MS) {
+		const { fetch, sent } = overloadedThenReply(waitMs);
 		const waits: number[] = [];
-		const result = await streamAnthropic(model, context, {
+		const result = await streamFn(model, context, {
 			apiKey: "sk-test",
 			fetch,
 			maxRetryDelayMs,
@@ -132,15 +138,29 @@ describe("the Anthropic stream retry cap", () => {
 		return { waits, sent: sent(), stopReason: result.stopReason };
 	}
 
-	for (const cap of [0, -1]) {
+	for (const cap of [0, -1, Number.POSITIVE_INFINITY]) {
 		it(`waits out the stated window when maxRetryDelayMs is ${cap}`, async () => {
 			expect(await streamThroughOverload(cap)).toEqual({ waits: [LONG_WAIT_MS], sent: 2, stopReason: "stop" });
 		});
+
+		it(`surfaces an overflowing timer window when maxRetryDelayMs is ${cap}`, async () => {
+			expect(await streamThroughOverload(cap, OVERFLOW_WAIT_MS)).toEqual({
+				waits: [],
+				sent: 1,
+				stopReason: "error",
+			});
+		});
 	}
 
-	it("surfaces a window past the default cap when maxRetryDelayMs is absent", async () => {
-		expect(await streamThroughOverload(undefined)).toEqual({ waits: [], sent: 1, stopReason: "error" });
-	});
+	for (const cap of [undefined, Number.NaN]) {
+		it(`surfaces a window past the default cap when maxRetryDelayMs is ${cap}`, async () => {
+			expect(await streamThroughOverload(cap, 60_001)).toEqual({ waits: [], sent: 1, stopReason: "error" });
+		});
+
+		it(`waits out a 60-second window when maxRetryDelayMs is ${cap}`, async () => {
+			expect(await streamThroughOverload(cap, 60_000)).toEqual({ waits: [60_000], sent: 2, stopReason: "stop" });
+		});
+	}
 });
 
 describe("the shared provider fetch retry cap", () => {
