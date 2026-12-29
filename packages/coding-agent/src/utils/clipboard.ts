@@ -329,8 +329,8 @@ export async function readImageFromClipboard(): Promise<ClipboardImage | null> {
 		try {
 			const image = await native.readImageFromClipboard();
 			if (image) return image;
-		} catch (err) {
-			logger.warn("clipboard: native Windows image read failed", { error: String(err) });
+		} catch {
+			logger.warn("clipboard: native Windows image read failed");
 		}
 		return await readImageViaPowerShell();
 	}
@@ -341,11 +341,11 @@ export async function readImageFromClipboard(): Promise<ClipboardImage | null> {
 
 	try {
 		return (await native.readImageFromClipboard()) ?? null;
-	} catch (err) {
+	} catch {
 		// Some selection owners make arboard throw instead of reporting no image:
 		// a text-only selection written by xclip fails with "incorrect type
 		// received from clipboard". Null lets the caller paste the text.
-		logger.warn("clipboard: native image read failed", { error: String(err) });
+		logger.warn("clipboard: native image read failed");
 		return null;
 	}
 }

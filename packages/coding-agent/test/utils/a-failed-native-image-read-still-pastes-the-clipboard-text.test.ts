@@ -82,6 +82,16 @@ const NATIVE_FAILURES: { name: string; read: () => Promise<never> }[] = [
 			throw new Error(X11_TEXT_ONLY_ERROR);
 		},
 	},
+	{ name: "rejects with a null-prototype object", read: () => Promise.reject(Object.create(null)) },
+	{
+		name: "rejects with an unstringifiable object",
+		read: () =>
+			Promise.reject({
+				toString() {
+					throw new Error("boom");
+				},
+			}),
+	},
 ];
 
 function enter(desktop: Desktop): void {
@@ -161,6 +171,7 @@ describe.each(DESKTOPS)("on $name", desktop => {
 		expect(statuses).toEqual([]);
 		expect(editor.pendingImages).toEqual([]);
 		expect(programs).toEqual(desktop.readers);
+		expect(await readImageFromClipboard()).toBeNull();
 	});
 
 	it("the image is attached and no text is pasted when the native image read succeeds", async () => {
