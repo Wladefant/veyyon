@@ -30,6 +30,8 @@ import { isUnexpectedStopCandidate } from "../unexpected-stop-classifier";
 
 /** Empty-stop retries a cycle makes before it gives up. */
 export const EMPTY_STOP_MAX_RETRIES = 3;
+/** Outcome of {@link StopRetries.onEmptyStop} for the settling assistant turn. */
+export type EmptyStopOutcome = "none" | "continue" | "terminal";
 /** Unexpected-stop continuations a cycle makes before it gives up. */
 export const UNEXPECTED_STOP_MAX_RETRIES = 3;
 /** How long the unexpected-stop classifier runs before its answer is ignored. */
@@ -98,11 +100,15 @@ export class StopRetries {
 		this.acceptTerminalEmptyStop = false;
 	}
 
-	/** Handle an empty assistant stop. Returns true when a retry was scheduled. */
-	async onEmptyStop(message: AssistantMessage): Promise<boolean> {
+	/**
+	 * Handle an empty assistant stop.
+	 * Returns `"continue"` when a retry was scheduled, `"terminal"` when the retry cap was reached,
+	 * and `"none"` for non-empty stops or accepted terminal empty stops.
+	 */
+	async onEmptyStop(message: AssistantMessage): Promise<EmptyStopOutcome> {
 		if (!isEmptyAssistantStop(message)) {
 			this.#emptyStops = 0;
-			return false;
+			return "none";
 		}
 		const host = this.#host;
 		if (this.acceptTerminalEmptyStop) {
@@ -112,7 +118,7 @@ export class StopRetries {
 			// This prompt is over, so a continuation's announced wait has no later turn to close it.
 			// Nothing recovered, which is what the end reports.
 			await host.endAnnouncedContinuationWait("Continued turn returned an empty completion");
-			return false;
+			return "none";
 		}
 
 		this.#emptyStops++;
@@ -133,7 +139,7 @@ export class StopRetries {
 			// describe the discarded turn.
 			await host.dropPersistedAssistantTurn(message);
 			this.#dropReminders();
-			return false;
+			return "terminal";
 		}
 		host.discardAssistantTurn(message);
 		this.#retryWith(
@@ -142,7 +148,7 @@ export class StopRetries {
 				maxRetries: EMPTY_STOP_MAX_RETRIES,
 			}),
 		);
-		return true;
+		return "continue";
 	}
 
 	/** Handle a reply that may have stopped short of an action it announced. Returns true when continued. */

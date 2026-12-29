@@ -28,7 +28,7 @@ import type { PlanModeRuntime } from "./plan-mode-runtime";
 import type { RetryRuntime } from "./retry-runtime";
 import type { SessionHandoff } from "./session-handoff";
 import type { SessionStopHook } from "./session-stop-hook";
-import type { StopRetries } from "./stop-retries";
+import type { EmptyStopOutcome, StopRetries } from "./stop-retries";
 import type { TodoRuntime } from "./todo-runtime";
 import type { TurnContextCheck } from "./turn-context-check";
 import type { YieldTracker } from "./yield-tracker";
@@ -178,9 +178,13 @@ export class StopSettlement {
 		// otherwise the next Anthropic turn carries a tool_use block with no matching tool_result and
 		// corrupts message history. The handler also schedules its own retry, so a real empty stop
 		// never needs the active-goal threshold pre-empt below.
-		if (await host.stopRetries.onEmptyStop(msg)) {
+		const emptyStopOutcome = await host.stopRetries.onEmptyStop(msg);
+		if (emptyStopOutcome === "continue") {
 			route("empty-stop-handled");
 			return;
+		}
+		if (emptyStopOutcome === "terminal") {
+			route("empty-stop-retry-cap");
 		}
 
 		let compactionResult: CompactionCheckResult | undefined;
@@ -214,7 +218,7 @@ export class StopSettlement {
 			route("bottom-checkCompaction");
 			compactionResult = await host.contextCheck.check(msg);
 		}
-		if (await this.#continueAtSettle(msg, settleState, compactionResult)) return;
+		if (await this.#continueAtSettle(msg, settleState, compactionResult, emptyStopOutcome)) return;
 		await host.stopHook.run(settledMessages, msg);
 	}
 
@@ -226,6 +230,7 @@ export class StopSettlement {
 		msg: AssistantMessage,
 		settleState: SettleContinuationState,
 		compactionResult: CompactionCheckResult,
+		emptyStopOutcome: EmptyStopOutcome,
 	): Promise<boolean> {
 		const host = this.#host;
 		// Stop-time todo reconciliation only fires at a text-only final stop. A run that ends still
@@ -236,7 +241,10 @@ export class StopSettlement {
 		// session_stop passes: a reminder or hook continuation appended here would race the retry,
 		// auto-continue prompt, queued-message drain, or the pause preventing a compaction loop.
 		if (compactionResult.continuationScheduled || compactionResult.automaticContinuationBlocked) return true;
-		const stopped = msg.stopReason !== "error";
+		// A capped empty stop still has stopReason "stop" (or "toolUse" without tool calls);
+		// rewind, plan-mode, and todo reminders must not restart it after recovery has declared
+		// the turn terminal.
+		const stopped = msg.stopReason !== "error" && emptyStopOutcome !== "terminal";
 		if (stopped && mayContinueAtSettle("rewind-checkpoint", settleState) && host.finalize.rewindBeforeYield()) {
 			return true;
 		}
