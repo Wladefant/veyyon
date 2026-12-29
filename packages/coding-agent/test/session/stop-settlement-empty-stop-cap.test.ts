@@ -719,6 +719,45 @@ describe("StopSettlement empty-stop cap gating", () => {
 			expect(h.toolChoices.consumeLastServedLabel()).toBeUndefined();
 		},
 	);
+
+	it.each([
+		["active-goal", activeGoalState()],
+		["bottom", undefined],
+	] as const)(
+		"consumes a served user-force label before %s compaction dead-end early-return on an overflow error stop so the next ordinary turn still emits its todo reminder",
+		async (_path, goalMode) => {
+			const h = createCompactionLabelHarness({
+				compactionResult: { continuationScheduled: false, automaticContinuationBlocked: true },
+				goalMode,
+			});
+			h.toolChoices.pushOnce("required", { label: "user-force" });
+			expect(h.toolChoices.nextToolChoice()).toBe("required");
+			h.toolChoices.resolve();
+
+			const overflowError: AssistantMessage = {
+				...assistant([], "error"),
+				errorMessage: "prompt is too long: maximum context length exceeded",
+			};
+			h.agent.appendMessage(overflowError);
+			await h.settlement.run([overflowError]);
+
+			expect(h.caps).toEqual([]);
+			expect(h.compactionChecks).toBe(1);
+			expect(h.sessionStops).toBe(0);
+			expect(h.todoReminders).toEqual([]);
+			expect(h.todoContinuations).toBe(0);
+
+			h.goalMode = undefined;
+			h.compactionResult = { continuationScheduled: false };
+			const ordinaryStop = assistant([{ type: "text", text: "Stopped before finishing the task." }], "stop");
+			h.agent.appendMessage(ordinaryStop);
+			await h.settlement.run([ordinaryStop]);
+
+			expect(h.todoReminders).toHaveLength(1);
+			expect(h.todoContinuations).toBe(1);
+			expect(h.toolChoices.consumeLastServedLabel()).toBeUndefined();
+		},
+	);
 });
 
 describe("AgentSession empty-stop cap, finalization reminders, and forced-tool label cleanup", () => {

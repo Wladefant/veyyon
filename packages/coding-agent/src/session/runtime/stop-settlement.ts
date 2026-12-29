@@ -187,9 +187,11 @@ export class StopSettlement {
 		}
 		if (emptyStopOutcome === "terminal") {
 			route("empty-stop-retry-cap");
-			// Consume any served tool-choice label immediately, before compaction early-returns can
-			// bypass `#continueAtSettle`, so a `user-force` label from this capped empty stop cannot
-			// leak onto the next ordinary turn.
+		}
+		if (emptyStopOutcome === "terminal" || msg.stopReason === "error") {
+			// Consume any served tool-choice label immediately, before either compaction early-return
+			// can bypass `#continueAtSettle`, so a `user-force` label from a capped empty stop or
+			// error stop cannot leak onto the next ordinary turn.
 			host.toolChoices.consumeLastServedLabel();
 		}
 
@@ -250,14 +252,7 @@ export class StopSettlement {
 		// A capped empty stop still has stopReason "stop" (or "toolUse" without tool calls);
 		// stop-time reminders must not restart it after recovery has declared the turn terminal.
 		const stopped = msg.stopReason !== "error" && emptyStopOutcome !== "terminal";
-		if (!stopped) {
-			// Consume any served tool-choice label on error stops even though todo reconciliation is
-			// skipped, so a `user-force` label from this turn cannot leak onto the next ordinary turn.
-			// Terminal empty stops already consumed their label in `#settleStop` before compaction checks.
-			if (emptyStopOutcome !== "terminal") {
-				host.toolChoices.consumeLastServedLabel();
-			}
-		} else {
+		if (stopped) {
 			if (mayContinueAtSettle("rewind-checkpoint", settleState) && host.finalize.rewindBeforeYield()) {
 				return true;
 			}
