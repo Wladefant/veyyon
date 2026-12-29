@@ -157,12 +157,12 @@ const CYCLES: Record<Cycle, CycleSpec> = {
 		async trigger(h) {
 			const message = assistant([{ type: "thinking", thinking: "..." }]);
 			h.agent.appendMessage(message);
-			return h.retries.onEmptyStop(message);
+			return (await h.retries.onEmptyStop(message)) === "continue";
 		},
 		async settleWithoutRetry(h) {
 			const message = assistant([{ type: "text", text: "Done." }]);
 			h.agent.appendMessage(message);
-			return h.retries.onEmptyStop(message);
+			return (await h.retries.onEmptyStop(message)) === "continue";
 		},
 	},
 	unexpected: {
@@ -308,7 +308,7 @@ describe("the empty-stop cycle", () => {
 		h.agent.replaceMessages([user, capture, stop]);
 		h.retries.acceptTerminalEmptyStop = true;
 
-		expect(await h.retries.onEmptyStop(stop)).toBe(false);
+		expect(await h.retries.onEmptyStop(stop)).toBe("none");
 
 		expect(h.scheduled).toEqual([]);
 		expect(h.endedWaits).toEqual(["Continued turn returned an empty completion"]);

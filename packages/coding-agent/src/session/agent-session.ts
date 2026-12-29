@@ -2139,6 +2139,7 @@ export class AgentSession {
 			finalize: this.#finalize,
 			planMode: this.#planMode,
 			todo: this.#todo,
+			toolChoices: this.#toolChoiceQueue,
 			ownedJobs: this.#ownedJobs,
 			stopHook: this.#stopHook,
 			goalMode: () => this.#goalModeState,
