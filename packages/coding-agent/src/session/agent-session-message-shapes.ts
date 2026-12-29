@@ -48,6 +48,8 @@ const NON_WHITESPACE_RE = /\S/;
 
 /**
  * Signed and redacted thinking carry provider state across normal stops.
+ * A native image reply can arrive with no text and no tool call. Unsigned
+ * thinking and the `fallback` routing marker are not output.
  * A toolUse stop still needs a tool call to anchor a later tool result.
  */
 export function isEmptyAssistantStop(assistantMessage: AssistantMessage): boolean {
@@ -56,6 +58,7 @@ export function isEmptyAssistantStop(assistantMessage: AssistantMessage): boolea
 	for (const content of assistantMessage.content) {
 		if (content.type === "toolCall") return false;
 		if (stopReason === "toolUse") continue;
+		if (content.type === "image" && typeof content.data === "string" && content.data.trim().length > 0) return false;
 		if (content.type === "text" && NON_WHITESPACE_RE.test(content.text)) return false;
 		if (
 			content.type === "thinking" &&
