@@ -202,3 +202,70 @@ describe("both compat layers", () => {
 		);
 	});
 });
+
+describe("streamIdleTimeoutMs floor", () => {
+	function chatSpec(overrides: Partial<ModelSpec<"openai-completions">> = {}): ModelSpec<"openai-completions"> {
+		return {
+			api: "openai-completions",
+			id: "kimi-k2.7-code",
+			name: "",
+			provider: "moonshot",
+			baseUrl: "https://api.moonshot.ai/v1",
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			maxTokens: 32_000,
+			contextWindow: 256_000,
+			reasoning: true,
+			...overrides,
+		};
+	}
+
+	it("applies the 300s floor to reasoning Kimi K2.7 Code and K2.6 models", () => {
+		expect(buildOpenAICompat(chatSpec({ id: "kimi-k2.7-code", reasoning: true })).streamIdleTimeoutMs).toBe(300_000);
+		expect(buildOpenAICompat(chatSpec({ id: "kimi-k2.7-code-highspeed", reasoning: true })).streamIdleTimeoutMs).toBe(
+			300_000,
+		);
+		expect(buildOpenAICompat(chatSpec({ id: "kimi-k2.6", reasoning: true })).streamIdleTimeoutMs).toBe(300_000);
+		expect(
+			buildOpenAICompat(chatSpec({ id: "kimi-for-coding", name: "Kimi K2.7 Code", reasoning: true }))
+				.streamIdleTimeoutMs,
+		).toBe(300_000);
+	});
+
+	it("leaves non-reasoning Kimi K2.7 Code and K2.6 models on the runtime default", () => {
+		expect(
+			buildOpenAICompat(chatSpec({ id: "kimi-k2.7-code", reasoning: false })).streamIdleTimeoutMs,
+		).toBeUndefined();
+		expect(
+			buildOpenAICompat(chatSpec({ id: "kimi-k2.7-code-highspeed", reasoning: false })).streamIdleTimeoutMs,
+		).toBeUndefined();
+		expect(buildOpenAICompat(chatSpec({ id: "kimi-k2.6", reasoning: false })).streamIdleTimeoutMs).toBeUndefined();
+		expect(
+			buildOpenAICompat(chatSpec({ id: "kimi-for-coding", name: "Kimi K2.7 Code", reasoning: false }))
+				.streamIdleTimeoutMs,
+		).toBeUndefined();
+	});
+
+	it("leaves unrelated reasoning models on the runtime default", () => {
+		expect(
+			buildOpenAICompat(
+				chatSpec({
+					provider: "custom",
+					baseUrl: "https://api.example.com/v1",
+					id: "some-reasoner",
+					reasoning: true,
+				}),
+			).streamIdleTimeoutMs,
+		).toBeUndefined();
+		expect(
+			buildOpenAICompat(chatSpec({ id: "kimi-k2-instruct", reasoning: true })).streamIdleTimeoutMs,
+		).toBeUndefined();
+		expect(
+			buildOpenAICompat(chatSpec({ id: "kimi-k2.7-instruct", reasoning: true })).streamIdleTimeoutMs,
+		).toBeUndefined();
+		expect(
+			buildOpenAICompat(chatSpec({ id: "kimi-for-coding", name: "Kimi K2 Instruct", reasoning: true }))
+				.streamIdleTimeoutMs,
+		).toBeUndefined();
+	});
+});

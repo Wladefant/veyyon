@@ -33,7 +33,7 @@ import type {
 	ResolvedOpenRouterCompat,
 } from "../types";
 import { applyCompatOverrides } from "./apply";
-import { rejectsKimiThinkingOff } from "./kimi";
+import { matchesKimiK27CodeFamily, rejectsKimiThinkingOff } from "./kimi";
 import { leakedToolCallGrammar } from "./markup-leaks";
 
 /** GLM coding-plan SKUs idle for minutes mid-reasoning; see `streamIdleTimeoutMs`. */
@@ -41,8 +41,8 @@ const GLM_CODING_PLAN_MODEL_PATTERN = /(^|\/)glm-5(?:[.-]|$)/i;
 const GLM_CODING_PLAN_STREAM_IDLE_TIMEOUT_MS = 600_000;
 /** Direct DeepSeek reasoning models stall between thinking and answer phases. */
 const DEEPSEEK_REASONING_STREAM_IDLE_TIMEOUT_MS = 300_000;
-/** Kimi K2.6 can spend several minutes reasoning before the first visible token. */
-const KIMI_K26_REASONING_STREAM_IDLE_TIMEOUT_MS = 300_000;
+/** Kimi K2.6 and native K2.7 Code can spend several minutes reasoning before the first visible token. */
+const KIMI_REASONING_STREAM_IDLE_TIMEOUT_MS = 300_000;
 /** Xiaomi MiMo Pro on api.xiaomimimo.com can stall ~2min before the first event (issue #1770). */
 const XIAOMI_MIMO_STREAM_IDLE_TIMEOUT_MS = 300_000;
 /** Alibaba Coding Plan (coding-intl.dashscope) qwen models idle before the first event (issue #1770). */
@@ -358,16 +358,17 @@ function supportsMultipleSystemMessagesByDefault(t: ChatCompatTraits): boolean {
 }
 
 /**
- * Stream-watchdog floor: GLM coding-plan SKUs, Kimi K2.6, direct
- * DeepSeek reasoning models, and local OpenAI-compatible backends can idle
- * for minutes while reasoning or cold-loading weights; widen the idle
- * timeout so warm-ups stop aborting and retrying.
+ * Stream-watchdog floor: GLM coding-plan SKUs, Kimi K2.6 and native K2.7
+ * Code, direct DeepSeek reasoning models, and local OpenAI-compatible
+ * backends can idle for minutes while reasoning or cold-loading weights;
+ * widen the idle timeout so warm-ups stop aborting and retrying.
  */
 function chatStreamIdleTimeoutMs(spec: ModelSpec<"openai-completions">, t: ChatCompatTraits): number | undefined {
 	if (t.isZaiFamily && GLM_CODING_PLAN_MODEL_PATTERN.test(spec.id)) return GLM_CODING_PLAN_STREAM_IDLE_TIMEOUT_MS;
 	if (spec.provider === "alibaba-coding-plan") return ALIBABA_CODING_PLAN_STREAM_IDLE_TIMEOUT_MS;
 	if (t.isXiaomiMimo) return XIAOMI_MIMO_STREAM_IDLE_TIMEOUT_MS;
-	if (t.reasoning && isKimiK26ModelId(spec.id)) return KIMI_K26_REASONING_STREAM_IDLE_TIMEOUT_MS;
+	if (t.reasoning && (isKimiK26ModelId(spec.id) || matchesKimiK27CodeFamily(spec)))
+		return KIMI_REASONING_STREAM_IDLE_TIMEOUT_MS;
 	if (t.reasoning && t.isDirectDeepseekApi) return DEEPSEEK_REASONING_STREAM_IDLE_TIMEOUT_MS;
 	if (t.isLocalBackend) return LOCAL_OPENAI_COMPAT_STREAM_IDLE_TIMEOUT_MS;
 	return undefined;
