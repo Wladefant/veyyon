@@ -43,6 +43,48 @@ export interface JsonSchemaValidationResult {
 }
 
 /**
+ * Per-pass memo of boolean validation outcomes keyed by `(schemaNode, value)`.
+ * Callers must create a fresh cache for each top-level validation or repair pass so
+ * mutations between calls can never observe stale results.
+ */
+export interface JsonSchemaValidityCache {
+	objects: WeakMap<object, WeakMap<object, boolean>>;
+	primitives: WeakMap<object, Map<unknown, boolean>>;
+}
+
+export function createJsonSchemaValidityCache(): JsonSchemaValidityCache {
+	return {
+		objects: new WeakMap(),
+		primitives: new WeakMap(),
+	};
+}
+
+function getCachedValidity(cache: JsonSchemaValidityCache, schema: object, value: unknown): boolean | undefined {
+	if (value !== null && typeof value === "object") {
+		return cache.objects.get(schema)?.get(value);
+	}
+	return cache.primitives.get(schema)?.get(value);
+}
+
+function setCachedValidity(cache: JsonSchemaValidityCache, schema: object, value: unknown, valid: boolean): void {
+	if (value !== null && typeof value === "object") {
+		let byObject = cache.objects.get(schema);
+		if (!byObject) {
+			byObject = new WeakMap();
+			cache.objects.set(schema, byObject);
+		}
+		byObject.set(value, valid);
+		return;
+	}
+	let byPrimitive = cache.primitives.get(schema);
+	if (!byPrimitive) {
+		byPrimitive = new Map();
+		cache.primitives.set(schema, byPrimitive);
+	}
+	byPrimitive.set(value, valid);
+}
+
+/**
  * Cycle bookkeeping for recursive `$ref` schemas. We track pairs of (resolved
  * ref, value identity) rather than refs alone: returning `true` for every
  * nested occurrence of a ref previously allowed recursive schemas to silently
@@ -56,6 +98,7 @@ interface ValidationContext {
 	seenPairs: Set<string>;
 	objectIds: WeakMap<object, number>;
 	nextObjectId: number;
+	validityCache?: JsonSchemaValidityCache;
 }
 
 /** The instance path of the node being validated; a step pushes a key before descending and pops it after. */
@@ -236,6 +279,24 @@ function validateSchemaNode(
 		pushIssue(issues, path, "schema must be an object or boolean", { keyword: "schema" });
 		return false;
 	}
+	const cache = ctx.validityCache;
+	const canCache = cache !== undefined && ctx.activeRefs.size === 0 && ctx.seenPairs.size === 0;
+	if (canCache) {
+		const cached = getCachedValidity(cache, schema, value);
+		if (cached !== undefined) return cached;
+	}
+	const valid = validateSchemaRecord(schema, value, path, ctx, issues);
+	if (canCache) setCachedValidity(cache, schema, value, valid);
+	return valid;
+}
+
+function validateSchemaRecord(
+	schema: Record<string, unknown>,
+	value: unknown,
+	path: InstancePath,
+	ctx: ValidationContext,
+	issues: JsonSchemaValidationIssue[],
+): boolean {
 	if (typeof schema.$ref === "string") return validateRef(schema.$ref, value, path, ctx, issues);
 	if (value === null && schema.nullable === true) return true;
 	if (!validateType(schema, value, path, issues)) return false;
@@ -877,6 +938,19 @@ export function validateJsonSchemaValue(
 	return { success, issues };
 }
 
-export function isJsonSchemaValueValid(schema: unknown, value: unknown, root: unknown = schema): boolean {
-	return validateJsonSchemaValue(schema, value, root).success;
+export function isJsonSchemaValueValid(
+	schema: unknown,
+	value: unknown,
+	root: unknown = schema,
+	validityCache?: JsonSchemaValidityCache,
+): boolean {
+	const ctx: ValidationContext = {
+		root,
+		activeRefs: new Set(),
+		seenPairs: new Set(),
+		objectIds: new WeakMap(),
+		nextObjectId: 0,
+		validityCache,
+	};
+	return validateSchemaNode(schema, value, [], ctx, []);
 }

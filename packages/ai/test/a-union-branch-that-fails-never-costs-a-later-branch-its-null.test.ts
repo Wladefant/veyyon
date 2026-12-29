@@ -294,6 +294,23 @@ describe("a union with nullable data", () => {
 		expect(call(anyOfParams, args)).toEqual({ payload: { count: 1, keep: null } });
 		expect(args).toEqual(before);
 	});
+
+	it("skips an enum-only oneOf trim that matches multiple branches in favor of a unique branch in any order", () => {
+		const overlapA = closed({ v: { enum: ["fast", "a"] }, w: { type: "string" } });
+		const overlapB = closed({ v: { enum: ["fast", "b"] }, w: { type: "string" } });
+		const uniqueW = closed({ v: { type: "string" }, w: { enum: ["slow"] } });
+		const branches = [overlapA, overlapB, uniqueW];
+		const args = { payload: { v: " fast ", w: " slow " } };
+		const before = structuredClone(args);
+		for (const order of [branches, branches.toReversed()]) {
+			const oneOfParams = { type: "object", properties: { payload: { oneOf: order } }, required: ["payload"] };
+			expect(call(oneOfParams, args)).toEqual({ payload: { v: " fast ", w: "slow" } });
+			expect(args).toEqual(before);
+		}
+		const anyOfParams = { type: "object", properties: { payload: { anyOf: branches } }, required: ["payload"] };
+		expect(call(anyOfParams, args)).toEqual({ payload: { v: "fast", w: " slow " } });
+		expect(args).toEqual(before);
+	});
 });
 
 /** `schema` with a read counter on its `type` keyword. */
@@ -360,6 +377,37 @@ describe("the cost of nested unions", () => {
 				// Twice the depth costs at most cubic growth; doubling per level would cost 64 times as much.
 				expect(deep).toBeLessThan(8 * shallow);
 				expect(deep).toBeLessThan(5_000);
+			});
+		}
+
+		for (const [label, payload, expected] of [
+			["a coercible numeric string", "1", 1],
+			["an uncoercible string", "x", undefined],
+		] as const) {
+			it(`scales linearly across sibling and leaf type reads from depth 32 to 96 for ${label} under ${keyword}`, () => {
+				const totalReadsAt = (depth: number): number => {
+					const counters: Array<() => number> = [];
+					const leaf = countingTypeReads({ type: "number" });
+					counters.push(leaf.reads);
+					let union = leaf.schema;
+					for (let level = 0; level < depth; level += 1) {
+						const sibling = countingTypeReads({ type: "null" });
+						counters.push(sibling.reads);
+						union = { [keyword]: [union, sibling.schema] };
+					}
+					const parameters = { type: "object", properties: { payload: union }, required: ["payload"] };
+					if (expected !== undefined) {
+						expect(call(parameters, { payload })).toEqual({ payload: expected });
+					} else {
+						expect(() => call(parameters, { payload })).toThrow("Validation failed");
+					}
+					return counters.reduce((sum, read) => sum + read(), 0);
+				};
+				const reads32 = totalReadsAt(32);
+				const reads96 = totalReadsAt(96);
+				// 3x depth scales linearly (~3x), well below quadratic (9x).
+				expect(reads96 / reads32).toBeLessThanOrEqual(3.5);
+				expect(reads96).toBeLessThan(2_000);
 			});
 		}
 	}
