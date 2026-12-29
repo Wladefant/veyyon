@@ -8,6 +8,7 @@ import { createMockModel, type MockModel, type MockResponse } from "@veyyon/ai/p
 import { emptyUsage } from "@veyyon/catalog/models";
 import { ModelRegistry } from "@veyyon/coding-agent/config/model-registry";
 import { type SettingPath, Settings } from "@veyyon/coding-agent/config/settings";
+import type { GoalModeState } from "@veyyon/coding-agent/goals/state";
 import { AgentSession } from "@veyyon/coding-agent/session/agent-session";
 import type { AgentSessionEvent } from "@veyyon/coding-agent/session/agent-session-types";
 import { convertToLlm } from "@veyyon/coding-agent/session/messages";
@@ -18,11 +19,14 @@ import {
 	type StopRetriesAgent,
 } from "@veyyon/coding-agent/session/runtime/stop-retries";
 import { StopSettlement } from "@veyyon/coding-agent/session/runtime/stop-settlement";
+import { TodoRuntime } from "@veyyon/coding-agent/session/runtime/todo-runtime";
 import {
 	CODE_REVIEW_REMINDER_TYPE,
 	VERIFICATION_EVIDENCE_REMINDER_TYPE,
 } from "@veyyon/coding-agent/session/verification-evidence-ledger";
+import type { CompactionCheckResult } from "@veyyon/kernel/session/agent-session-compaction-policy";
 import { SessionManager } from "@veyyon/kernel/session/session-manager";
+import { ToolChoiceQueue } from "@veyyon/kernel/session/tool-choice-queue";
 import { TempDir } from "@veyyon/utils";
 import { type } from "arktype";
 
@@ -242,6 +246,156 @@ function createSettlementHarness(options?: {
 		},
 		set servedToolChoiceLabel(value: string | undefined) {
 			state.servedToolChoiceLabel = value;
+		},
+	};
+}
+
+function activeGoalState(): GoalModeState {
+	return {
+		enabled: true,
+		mode: "active",
+		goal: {
+			id: "goal-1",
+			objective: "Finish pending task",
+			status: "active",
+			tokensUsed: 0,
+			timeUsedSeconds: 0,
+			turnsCompleted: 0,
+			createdAt: 1,
+			updatedAt: 1,
+		},
+	};
+}
+
+function createCompactionLabelHarness(options: { compactionResult: CompactionCheckResult; goalMode?: GoalModeState }) {
+	const agent = new ContextAgent();
+	const store = SessionManager.inMemory("/repo");
+	const toolChoices = new ToolChoiceQueue();
+	const caps: { attempts: number; finalError: string }[] = [];
+	const todoReminders: Array<Extract<AgentSessionEvent, { type: "todo_reminder" }>> = [];
+	let todoContinuations = 0;
+	let sessionStops = 0;
+	let compactionChecks = 0;
+	let compactionResult = options.compactionResult;
+	let goalMode = options.goalMode;
+
+	const stopRetries = new StopRetries({
+		agent,
+		sessionStore: store,
+		unexpectedStopDetection: () => false,
+		classifyUnexpectedStop: async () => undefined,
+		promptGeneration: () => 1,
+		scheduleAgentContinue: () => {},
+		discardAssistantTurn: message => {
+			agent.drop(message);
+		},
+		dropPersistedAssistantTurn: async message => {
+			agent.drop(message);
+		},
+		removeAssistantFromActiveContext: message => {
+			agent.drop(message);
+		},
+		endAnnouncedContinuationWait: async () => {},
+		failAtEmptyStopCap: async (attempts, finalError) => {
+			caps.push({ attempts, finalError });
+		},
+	});
+
+	const todo = new TodoRuntime({
+		agent,
+		sessionStore: store,
+		todoSettings: () => ({
+			enabled: true,
+			reminders: true,
+			remindersMax: 3,
+			eager: "default",
+		}),
+		model: () => undefined,
+		planModeEnabled: () => false,
+		goalModeActive: () => goalMode?.enabled === true && goalMode.goal.status === "active",
+		activeToolNames: () => [],
+		eagerPreludeContext: () => ({ toolRefs: {}, taskBatch: false }),
+		consumeLastServedToolChoiceLabel: () => toolChoices.consumeLastServedLabel(),
+		hasPendingAsyncWake: () => false,
+		emitSessionEvent: async event => {
+			if (event.type === "todo_reminder") todoReminders.push(event);
+		},
+		scheduleAgentContinue: () => {
+			todoContinuations++;
+		},
+		promptGeneration: () => 1,
+	});
+	todo.setPhases([{ name: "Work", tasks: [{ content: "Finish the pending change", status: "in_progress" }] }]);
+
+	const settlement = new StopSettlement({
+		yields: {
+			clear: () => {},
+			endedWithYield: () => false,
+			findYieldMessage: () => undefined,
+			terminationPending: false,
+		},
+		persistence: {
+			waitFor: async () => {},
+		},
+		handoff: {
+			takeMaintenanceSkip: () => false,
+		},
+		contextCheck: {
+			check: async () => {
+				compactionChecks++;
+				return compactionResult;
+			},
+		},
+		stopRetries,
+		retry: {
+			recoverFailedTurn: async () => false,
+			resolve: () => {},
+		},
+		finalize: {
+			rewindBeforeYield: () => false,
+			verificationBeforeFinalize: () => false,
+			codeReviewBeforeFinalize: () => false,
+		},
+		planMode: {
+			enforceDecisionAtSettle: async () => false,
+		},
+		todo,
+		toolChoices,
+		ownedJobs: {
+			hasPendingWake: () => false,
+		},
+		stopHook: {
+			run: async () => {
+				sessionStops++;
+			},
+		},
+		goalMode: () => goalMode,
+		forgetCredentials: async () => {},
+		dropFromActiveContext: message => {
+			agent.drop(message);
+		},
+	});
+
+	return {
+		agent,
+		toolChoices,
+		settlement,
+		caps,
+		todoReminders,
+		get todoContinuations() {
+			return todoContinuations;
+		},
+		get sessionStops() {
+			return sessionStops;
+		},
+		get compactionChecks() {
+			return compactionChecks;
+		},
+		set compactionResult(value: CompactionCheckResult) {
+			compactionResult = value;
+		},
+		set goalMode(value: GoalModeState | undefined) {
+			goalMode = value;
 		},
 	};
 }
@@ -490,6 +644,81 @@ describe("StopSettlement empty-stop cap gating", () => {
 		await h.settlement.run([recoveredVerify]);
 		expect(h.calls).toEqual(["rewind", "plan-mode", "todo", "verification"]);
 	});
+
+	it.each([
+		["compaction dead-end", { continuationScheduled: false, automaticContinuationBlocked: true }],
+		["compaction continuation", { continuationScheduled: true }],
+	] as const)(
+		"consumes a served user-force label before active-goal %s early-return so the next ordinary turn still emits its todo reminder",
+		async (_label, compactionResult) => {
+			const h = createCompactionLabelHarness({
+				compactionResult,
+				goalMode: activeGoalState(),
+			});
+			h.toolChoices.pushOnce("required", { label: "user-force" });
+			expect(h.toolChoices.nextToolChoice()).toBe("required");
+			h.toolChoices.resolve();
+
+			for (let attempt = 0; attempt <= EMPTY_STOP_MAX_RETRIES; attempt++) {
+				const msg = assistant([], "stop");
+				h.agent.appendMessage(msg);
+				await h.settlement.run([msg]);
+			}
+
+			expect(h.caps).toHaveLength(1);
+			expect(h.compactionChecks).toBe(1);
+			expect(h.sessionStops).toBe(0);
+			expect(h.todoReminders).toEqual([]);
+			expect(h.todoContinuations).toBe(0);
+
+			h.goalMode = undefined;
+			h.compactionResult = { continuationScheduled: false };
+			const ordinaryStop = assistant([{ type: "text", text: "Stopped before finishing the task." }], "stop");
+			h.agent.appendMessage(ordinaryStop);
+			await h.settlement.run([ordinaryStop]);
+
+			expect(h.todoReminders).toHaveLength(1);
+			expect(h.todoContinuations).toBe(1);
+			expect(h.toolChoices.consumeLastServedLabel()).toBeUndefined();
+		},
+	);
+
+	it.each([
+		["compaction dead-end", { continuationScheduled: false, automaticContinuationBlocked: true }],
+		["compaction continuation", { continuationScheduled: true }],
+	] as const)(
+		"consumes a served user-force label before bottom %s early-return so the next ordinary turn still emits its todo reminder",
+		async (_label, compactionResult) => {
+			const h = createCompactionLabelHarness({
+				compactionResult,
+				goalMode: undefined,
+			});
+			h.toolChoices.pushOnce("required", { label: "user-force" });
+			expect(h.toolChoices.nextToolChoice()).toBe("required");
+			h.toolChoices.resolve();
+
+			for (let attempt = 0; attempt <= EMPTY_STOP_MAX_RETRIES; attempt++) {
+				const msg = assistant([], "stop");
+				h.agent.appendMessage(msg);
+				await h.settlement.run([msg]);
+			}
+
+			expect(h.caps).toHaveLength(1);
+			expect(h.compactionChecks).toBe(1);
+			expect(h.sessionStops).toBe(0);
+			expect(h.todoReminders).toEqual([]);
+			expect(h.todoContinuations).toBe(0);
+
+			h.compactionResult = { continuationScheduled: false };
+			const ordinaryStop = assistant([{ type: "text", text: "Stopped before finishing the task." }], "stop");
+			h.agent.appendMessage(ordinaryStop);
+			await h.settlement.run([ordinaryStop]);
+
+			expect(h.todoReminders).toHaveLength(1);
+			expect(h.todoContinuations).toBe(1);
+			expect(h.toolChoices.consumeLastServedLabel()).toBeUndefined();
+		},
+	);
 });
 
 describe("AgentSession empty-stop cap, finalization reminders, and forced-tool label cleanup", () => {
