@@ -63,12 +63,14 @@ export const isDeepseekModelIdOrName = (value: string): boolean => {
 	return value.toLowerCase().includes("deepseek");
 };
 
+const DEEPSEEK_V4_FLASH_ID_RE = /(?:^|[:_.-])deepseek-v4-flash(?:$|[-_:.])/i;
+
 /**
  * DeepSeek V4 Flash in any host or namespace form (`deepseek-v4-flash`, dated `deepseek-v4-flash-0731`,
  * `deepseek-ai/DeepSeek-V4-Flash`). V4 Pro and the separate V4.1 Flash generation do not match.
  */
 export const isDeepseekV4FlashModelId = (modelId: string): boolean => {
-	return bareModelId(modelId).toLowerCase().includes("deepseek-v4-flash");
+	return DEEPSEEK_V4_FLASH_ID_RE.test(bareModelId(modelId));
 };
 
 /** Xiaomi MiMo family by id or display name. */

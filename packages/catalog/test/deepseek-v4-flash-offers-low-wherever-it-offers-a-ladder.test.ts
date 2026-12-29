@@ -55,8 +55,18 @@ describe("DeepSeek V4 Flash offers low wherever it offers a ladder", () => {
 			"deepseek/deepseek-v4-flash-vision-exp",
 			"~deepseek/deepseek-v4-flash-latest",
 			"umans-deepseek-v4-flash-0731",
+			"e2ee-deepseek-v4-flash",
+			"hf:deepseek-v4-flash",
 		];
-		const siblings = ["deepseek-v4-pro", "deepseek/deepseek-v4.1-flash", "deepseek-v4-1-flash", "deepseek-reasoner"];
+		const siblings = [
+			"deepseek-v4-pro",
+			"deepseek/deepseek-v4.1-flash",
+			"deepseek-v4-1-flash",
+			"deepseek-reasoner",
+			"vendor/deepseek-v4-flashlight",
+			"other/notdeepseek-v4-flash",
+			"deepseek-v4-flash/other-model",
+		];
 		expect(flash.filter(id => !isDeepseekV4FlashModelId(id))).toEqual([]);
 		expect(siblings.filter(isDeepseekV4FlashModelId)).toEqual([]);
 	});
@@ -77,6 +87,8 @@ describe("DeepSeek V4 Flash offers low wherever it offers a ladder", () => {
 		["deepseek-v4-flash:0731", ["low", "high", "max"], [Effort.Low, Effort.High, Effort.Max]],
 		["deepseek-v4-pro", ["high", "max"], [Effort.High, Effort.Max]],
 		["deepseek/deepseek-v4.1-flash", ["high", "max"], [Effort.High, Effort.Max]],
+		["vendor/deepseek-v4-flashlight", ["high", "max"], [Effort.High, Effort.Max]],
+		["other/notdeepseek-v4-flash", ["high", "max"], [Effort.High, Effort.Max]],
 		["glm-5.2", ["high", "max"], [Effort.High, Effort.Max]],
 	])("maps the %s declaration %j to the ladder it accepts", (id, values, expected) => {
 		const reasoningOptions = mapModelsDevReasoningOptions([{ type: "effort", values }], id);
