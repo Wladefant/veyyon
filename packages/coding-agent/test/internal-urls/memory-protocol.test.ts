@@ -530,3 +530,85 @@ describe("MemoryProtocolHandler — basic-memory bridge (Refs #976)", () => {
 		});
 	});
 });
+
+/**
+ * Register a live session simulating memory.backend=hindsight: it exposes a
+ * Hindsight state but no mnemopi state, so the handler treats memory://<id>
+ * as unaddressable and returns a corrective pointer.
+ */
+function withHindsightSession(fn: () => Promise<void>): Promise<void> {
+	const session = {
+		getHindsightSessionState: () => ({ bankId: "test-bank" }),
+	} as unknown as AgentSession;
+	AgentRegistry.global().register({
+		id: "test-hindsight",
+		displayName: "test-hindsight",
+		kind: "main",
+		session,
+		sessionFile: null,
+	});
+	return fn();
+}
+
+describe("MemoryProtocolHandler — hindsight (Refs #107)", () => {
+	beforeEach(() => {
+		AgentRegistry.resetGlobalForTests();
+		InternalUrlRouter.resetForTests();
+	});
+
+	afterEach(() => {
+		AgentRegistry.resetGlobalForTests();
+		InternalUrlRouter.resetForTests();
+	});
+
+	it("returns a corrective error for memory://<id> when a contextless caller has an active hindsight session", async () => {
+		await withHindsightSession(async () => {
+			const router = InternalUrlRouter.instance();
+			await expect(router.resolve("memory://a1b2c3d4e5f6")).rejects.toThrow(
+				/Hindsight memories are not addressable via memory:\/\/.*use `recall`.*`reflect`/s,
+			);
+		});
+	});
+
+	it("uses the calling session backend when hindsight and mnemopi sessions coexist", async () => {
+		await withMnemopiSession(async ({ state }) => {
+			const id = state.rememberInScope("Mnemopi secret that must not leak to a hindsight caller.", {
+				importance: 0.9,
+			});
+			expect(id).toBeTruthy();
+
+			await withHindsightSession(async () => {
+				const router = InternalUrlRouter.instance();
+				const settings = Settings.isolated({ "memory.backend": "hindsight" });
+				await expect(router.resolve(`memory://${id}`, { settings })).rejects.toThrow(
+					/Hindsight memories are not addressable via memory:\/\//,
+				);
+			});
+		});
+	});
+
+	it("preserves mnemopi lookup and generic namespace errors for non-hindsight callers", async () => {
+		const router = InternalUrlRouter.instance();
+		await expect(router.resolve("memory://a1b2c3d4e5f6")).rejects.toThrow(
+			/Unknown memory namespace: a1b2c3d4e5f6\. Supported: root/,
+		);
+
+		await withHindsightSession(async () => {
+			const localSettings = Settings.isolated({ "memory.backend": "local" });
+			await expect(router.resolve("memory://a1b2c3d4e5f6", { settings: localSettings })).rejects.toThrow(
+				/Unknown memory namespace: a1b2c3d4e5f6\. Supported: root/,
+			);
+		});
+
+		await withMnemopiSession(async ({ state }) => {
+			const id = state.rememberInScope("Mnemopi entry still readable by mnemopi caller.", {
+				importance: 0.8,
+			});
+			expect(id).toBeTruthy();
+
+			const mnemopiSettings = Settings.isolated({ "memory.backend": "mnemopi" });
+			const resource = await router.resolve(`memory://${id}`, { settings: mnemopiSettings });
+			expect(resource.content).toContain("Mnemopi entry still readable by mnemopi caller.");
+		});
+	});
+});
