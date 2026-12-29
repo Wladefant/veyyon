@@ -276,6 +276,24 @@ describe("a union with nullable data", () => {
 		expect(parse([branch(on, text), branch(text, on)])).toEqual({ payload: { v: true, w: "true" } });
 		expect(parse([branch(text, on), branch(on, text)])).toEqual({ payload: { v: "true", w: true } });
 	});
+
+	it("skips a less-lossy candidate that matches multiple oneOf branches in favor of one that matches exactly one", () => {
+		const count = { type: "number" };
+		const branches = [
+			closed({ count }),
+			closed({ count, keep: { type: "null" } }),
+			closed({ count, keep: { type: ["string", "null"] } }),
+		];
+		const args = { payload: { count: "1", keep: null, junk: null } };
+		const before = structuredClone(args);
+		const oneOfParams = { type: "object", properties: { payload: { oneOf: branches } }, required: ["payload"] };
+		expect(call(oneOfParams, args)).toEqual({ payload: { count: 1 } });
+		expect(args).toEqual(before);
+
+		const anyOfParams = { type: "object", properties: { payload: { anyOf: branches } }, required: ["payload"] };
+		expect(call(anyOfParams, args)).toEqual({ payload: { count: 1, keep: null } });
+		expect(args).toEqual(before);
+	});
 });
 
 /** `schema` with a read counter on its `type` keyword. */

@@ -625,7 +625,9 @@ function deleteAtSegment(node: unknown, segments: string[], depth: number): unkn
  */
 type SchemaValueRewrite<C> = (schema: unknown, value: unknown, context: C) => unknown;
 
-type SchemaUnionRewrite<C> = (branches: unknown[], value: unknown, context: C) => unknown;
+type SchemaUnionKeyword = "anyOf" | "oneOf";
+
+type SchemaUnionRewrite<C> = (branches: unknown[], value: unknown, context: C, keyword: SchemaUnionKeyword) => unknown;
 
 const EMPTY_LIST: readonly unknown[] = [];
 
@@ -688,11 +690,11 @@ function rewriteThroughCombinators<C>(
 	context: C,
 ): unknown {
 	if (Array.isArray(schema.anyOf)) {
-		const rewritten = rewriteUnion(schema.anyOf, value, context);
+		const rewritten = rewriteUnion(schema.anyOf, value, context, "anyOf");
 		if (rewritten !== value) return rewritten;
 	}
 	if (Array.isArray(schema.oneOf)) {
-		const rewritten = rewriteUnion(schema.oneOf, value, context);
+		const rewritten = rewriteUnion(schema.oneOf, value, context, "oneOf");
 		if (rewritten !== value) return rewritten;
 	}
 	if (!Array.isArray(schema.allOf)) return value;
@@ -796,39 +798,85 @@ function normalizeOptionalNullsForSchema(schema: unknown, value: unknown, scope:
  * the first one that changed `value` stands, for the later passes and the error
  * echo.
  */
-function normalizeOptionalNullsInUnion(branches: unknown[], value: unknown, scope: PlaceholderScope): unknown {
-	const mode = `${scope.isRoot}:${scope.speculative}`;
+function normalizeOptionalNullsInUnion(
+	branches: unknown[],
+	value: unknown,
+	scope: PlaceholderScope,
+	keyword: SchemaUnionKeyword,
+): unknown {
+	const mode = `${keyword}:${scope.isRoot}:${scope.speculative}`;
 	const byBranches: Map<unknown[], Map<unknown, unknown>> = scope.unions.get(mode) ?? new Map();
 	scope.unions.set(mode, byBranches);
 	const byValue: Map<unknown, unknown> = byBranches.get(branches) ?? new Map();
 	byBranches.set(branches, byValue);
 	if (byValue.has(value)) return byValue.get(value);
-	const rewritten = rewriteUnionPlaceholders(branches, value, scope);
+	const rewritten = rewriteUnionPlaceholders(branches, value, scope, keyword);
 	byValue.set(value, rewritten);
 	return rewritten;
 }
 
-function rewriteUnionPlaceholders(branches: unknown[], value: unknown, scope: PlaceholderScope): unknown {
-	const { root } = scope;
+/** Whether `value` satisfies `branches` under `keyword`: at least one for `anyOf`, exactly one for `oneOf`. */
+function unionAcceptsValue(
+	branches: readonly unknown[],
+	value: unknown,
+	root: unknown,
+	keyword: SchemaUnionKeyword,
+): boolean {
+	let matches = 0;
 	for (const branch of branches) {
-		if (isJsonSchemaValueValid(branch, value, root)) return value;
+		if (!isJsonSchemaValueValid(branch, value, root)) continue;
+		if (keyword === "anyOf") return true;
+		matches += 1;
+		if (matches > 1) return false;
 	}
+	return matches === 1;
+}
+
+/**
+ * Whether `candidate`, already known to satisfy `branches[matchedIndex]`, satisfies the full union
+ * under `keyword`. For `anyOf` one match suffices; for `oneOf` no other branch may also accept it.
+ */
+function unionAcceptsMatchedBranch(
+	branches: readonly unknown[],
+	matchedIndex: number,
+	candidate: unknown,
+	root: unknown,
+	keyword: SchemaUnionKeyword,
+): boolean {
+	if (keyword === "anyOf") return true;
+	for (let i = 0; i < branches.length; i += 1) {
+		if (i !== matchedIndex && isJsonSchemaValueValid(branches[i], candidate, root)) return false;
+	}
+	return true;
+}
+
+function rewriteUnionPlaceholders(
+	branches: unknown[],
+	value: unknown,
+	scope: PlaceholderScope,
+	keyword: SchemaUnionKeyword,
+): unknown {
+	const { root } = scope;
+	if (unionAcceptsValue(branches, value, root, keyword)) return value;
 	const speculative: PlaceholderScope = { ...scope, speculative: true };
 	const candidates = branches.map(branch => normalizeOptionalNullsForSchema(branch, value, speculative));
 	const accepted = candidates.filter(
-		(candidate, i) => candidate !== value && isJsonSchemaValueValid(branches[i], candidate, root),
+		(candidate, i) =>
+			candidate !== value &&
+			isJsonSchemaValueValid(branches[i], candidate, root) &&
+			unionAcceptsMatchedBranch(branches, i, candidate, root, keyword),
 	);
 	if (accepted.length > 0) return leastLossyRewrite(value, accepted);
 
 	const cleanup: PlaceholderScope = { ...scope, isRoot: false, speculative: false };
 	if (branches.every(branch => normalizeOptionalNullsForSchema(branch, value, cleanup) === value)) return value;
-	const repaired = repairUnionCandidates(branches, candidates, speculative);
+	const repaired = repairUnionCandidates(branches, candidates, speculative, keyword);
 	if (repaired.length > 0) return leastLossyRewrite(value, repaired);
 
 	let rewrites = candidates;
 	if (!scope.speculative) {
 		rewrites = branches.map(branch => normalizeOptionalNullsForSchema(branch, value, scope));
-		const cleaned = repairUnionCandidates(branches, rewrites, scope);
+		const cleaned = repairUnionCandidates(branches, rewrites, scope, keyword);
 		if (cleaned.length > 0) return leastLossyRewrite(value, cleaned);
 	}
 	return rewrites.find(rewrite => rewrite !== value) ?? value;
@@ -886,15 +934,20 @@ function tryParseJsonContainer(text: string): object | undefined {
 	}
 }
 
-/** The candidates their own branch accepts once repaired, in branch order. */
+/** The candidates that satisfy their own branch and the enclosing union once repaired, in branch order. */
 function repairUnionCandidates(
 	branches: readonly unknown[],
 	candidates: readonly unknown[],
 	scope: PlaceholderScope,
+	keyword: SchemaUnionKeyword,
 ): unknown[] {
-	return candidates
-		.map((candidate, i) => repairUnionCandidate(branches[i], candidate, scope))
-		.filter(repaired => repaired !== undefined);
+	const accepted: unknown[] = [];
+	for (let i = 0; i < candidates.length; i += 1) {
+		const repaired = repairUnionCandidate(branches[i], candidates[i], scope);
+		if (repaired === undefined) continue;
+		if (unionAcceptsMatchedBranch(branches, i, repaired, scope.root, keyword)) accepted.push(repaired);
+	}
+	return accepted;
 }
 
 /**
