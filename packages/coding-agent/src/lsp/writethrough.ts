@@ -737,10 +737,14 @@ export function createLspWritethrough(cwd: string, options?: WritethroughOptions
 							getDeferred,
 						);
 					} catch (flushError) {
-						logger.warn("Failed to flush pending LSP batch after final write failure", {
-							batchId: batch.id,
-							error: errorMessage(flushError),
-						});
+						try {
+							logger.warn("Failed to flush pending LSP batch after final write failure", {
+								batchId: batch.id,
+								error: errorMessage(flushError),
+							});
+						} catch {
+							// Never mask the original write error
+						}
 					}
 				}
 			}

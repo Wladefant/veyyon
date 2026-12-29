@@ -266,6 +266,43 @@ describe("createLspWritethrough batching", () => {
 		expect(await fileExists(fileB)).toBe(false);
 	});
 
+	it("preserves the original write error when formatting a deferred flush error throws", async () => {
+		const fileA = path.join(tempDir.path(), "a.ts");
+		const fileB = path.join(tempDir.path(), "b.ts");
+		vi.spyOn(lspConfig, "loadConfig").mockReturnValue({
+			servers: {},
+			idleTimeoutMs: undefined,
+			missingServers: [],
+		});
+		vi.spyOn(lspConfig, "getServersForFile").mockImplementation(() => {
+			throw {
+				get [Symbol.toStringTag]() {
+					throw new Error("tag failure");
+				},
+			};
+		});
+		const { writtenPaths } = observeAtomicWrites({ failPath: fileB, error: new Error("ENOSPC") });
+		const writethrough = createLspWritethrough(tempDir.path(), { enableFormat: true, enableDiagnostics: true });
+		const batchId = `flush-error-unformattable-${Date.now()}`;
+
+		await writethrough(fileA, "const applied = true;\n", undefined, {
+			id: batchId,
+			flush: false,
+		});
+
+		const caught = await writethrough(fileB, "const failed = true;\n", undefined, {
+			id: batchId,
+			flush: true,
+		}).catch((error: unknown) => error);
+
+		expect(caught).toBeInstanceOf(Error);
+		expect((caught as Error).message).toContain("ENOSPC");
+		expect((caught as Error).message).not.toContain("tag failure");
+		expect(writtenPaths).toEqual([fileA]);
+		expect(await fs.readFile(fileA, "utf8")).toBe("const applied = true;\n");
+		expect(await fileExists(fileB)).toBe(false);
+	});
+
 	it("does not double-write already-written batch entries on a normal batch flush", async () => {
 		const fileA = path.join(tempDir.path(), "a.ts");
 		const fileB = path.join(tempDir.path(), "b.ts");
