@@ -2,11 +2,13 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { clearCustomApis } from "@veyyon/ai/api-registry";
 import { configureProviderMaxInFlightRequests } from "@veyyon/ai/provider-inflight-limits";
 import { createMockModel, registerMockApi } from "@veyyon/ai/providers/mock";
 import { __providerInFlightForTesting, streamSimple } from "@veyyon/ai/stream";
 import type { Context } from "@veyyon/ai/types";
+import * as logger from "@veyyon/utils/logger";
 
 function context(): Context {
 	return {
@@ -80,6 +82,132 @@ describe("provider in-flight request limits", () => {
 		expect(secondMessage.content).toEqual([{ type: "text", text: "reply 2" }]);
 		expect(maxActive).toBe(1);
 		expect(mock.calls).toHaveLength(2);
+	});
+
+	test("releases its provider lease before emitting terminal done event or resolving result", async () => {
+		registerMockApi();
+		const mock = createMockModel({ provider: "tests", responses: [{ content: ["reply"] }] });
+
+		const stream = streamSimple(mock.model, context(), { maxInFlightRequests: { tests: 1 } });
+		let sawDone = false;
+		let leaseDirsAtDone = -1;
+		for await (const event of stream) {
+			if (event.type === "done") {
+				sawDone = true;
+				const entries = await fs.readdir(limiterDir("tests"), { withFileTypes: true });
+				leaseDirsAtDone = entries.filter(entry => entry.isDirectory()).length;
+			}
+		}
+
+		const result = await stream.result();
+		expect(sawDone).toBe(true);
+		expect(leaseDirsAtDone).toBe(0);
+		expect(result.content).toEqual([{ type: "text", text: "reply" }]);
+		const entries = await fs.readdir(limiterDir("tests"), { withFileTypes: true });
+		expect(entries.filter(entry => entry.isDirectory())).toHaveLength(0);
+	});
+
+	test("releases its provider lease before emitting terminal error event or resolving result", async () => {
+		registerMockApi();
+		const mock = createMockModel({ provider: "tests", responses: [{ throw: "upstream failure" }] });
+
+		const stream = streamSimple(mock.model, context(), { maxInFlightRequests: { tests: 1 } });
+		let sawError = false;
+		let leaseDirsAtError = -1;
+		for await (const event of stream) {
+			if (event.type === "error") {
+				sawError = true;
+				const entries = await fs.readdir(limiterDir("tests"), { withFileTypes: true });
+				leaseDirsAtError = entries.filter(entry => entry.isDirectory()).length;
+			}
+		}
+
+		const result = await stream.result();
+		expect(sawError).toBe(true);
+		expect(leaseDirsAtError).toBe(0);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toBe("upstream failure");
+		const entries = await fs.readdir(limiterDir("tests"), { withFileTypes: true });
+		expect(entries.filter(entry => entry.isDirectory())).toHaveLength(0);
+	});
+
+	test("times out a stalled heartbeat flush and still removes the lease directory", async () => {
+		const providerDir = limiterDir("tests");
+		const leasePath = path.join(providerDir, "stalled-flush-lease");
+		await fs.mkdir(leasePath, { recursive: true });
+		await fs.writeFile(
+			path.join(leasePath, "info.json"),
+			JSON.stringify({ pid: process.pid, timestamp: Date.now(), token: "stalled-flush" }),
+		);
+
+		const stalledFlush = Promise.withResolvers<void>();
+		const logs: Array<Record<string, unknown>> = [];
+		await logger.withLogRedaction(
+			line => {
+				logs.push(JSON.parse(line) as Record<string, unknown>);
+				return line;
+			},
+			() =>
+				__providerInFlightForTesting.releaseLease(
+					{ path: leasePath, flushHeartbeat: () => stalledFlush.promise },
+					{ heartbeatFlushTimeoutMs: 25 },
+				),
+		);
+
+		const entries = await fs.readdir(providerDir, { withFileTypes: true });
+		expect(entries.filter(entry => entry.isDirectory())).toHaveLength(0);
+		const wakeupStat = await fs.stat(path.join(providerDir, ".wakeup"));
+		expect(wakeupStat.isFile()).toBe(true);
+		expect(
+			logs.some(
+				entry =>
+					entry.level === "warn" &&
+					entry.message === "Provider in-flight heartbeat flush timed out; forcing lease cleanup" &&
+					entry.path === leasePath,
+			),
+		).toBe(true);
+	});
+
+	test("times out a stalled lease removal, announces the leak, and still wakes waiters", async () => {
+		const providerDir = limiterDir("tests");
+		const leasePath = path.join(providerDir, "stalled-remove-lease");
+		await fs.mkdir(leasePath, { recursive: true });
+		await fs.writeFile(
+			path.join(leasePath, "info.json"),
+			JSON.stringify({ pid: process.pid, timestamp: Date.now(), token: "stalled-remove" }),
+		);
+
+		const stalledRemove = Promise.withResolvers<void>();
+		const logs: Array<Record<string, unknown>> = [];
+		await logger.withLogRedaction(
+			line => {
+				logs.push(JSON.parse(line) as Record<string, unknown>);
+				return line;
+			},
+			() =>
+				__providerInFlightForTesting.releaseLease(
+					{ path: leasePath },
+					{ releaseTimeoutMs: 25, removeLeaseDir: () => stalledRemove.promise },
+				),
+		);
+
+		// A late rejection from the abandoned removal must not become an unhandled rejection.
+		stalledRemove.reject(new Error("late removal failure"));
+		await delay(0);
+
+		const wakeupStat = await fs.stat(path.join(providerDir, ".wakeup"));
+		expect(wakeupStat.isFile()).toBe(true);
+		expect(
+			logs.some(
+				entry =>
+					entry.level === "warn" &&
+					entry.message ===
+						"Provider in-flight lease could not be removed; it will hold a slot for this provider" &&
+					entry.leasePath === leasePath &&
+					entry.lease === "own lease" &&
+					entry.error === "Provider in-flight lease cleanup timed out",
+			),
+		).toBe(true);
 	});
 
 	test("removes an aborted queued request without dispatching it", async () => {
