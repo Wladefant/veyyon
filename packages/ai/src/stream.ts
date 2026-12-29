@@ -197,8 +197,10 @@ type ProviderInFlightReleaseOptions = {
 
 type ProviderInFlightTestHooks = {
 	heartbeatFlushTimeoutMs?: number;
+	releaseTimeoutMs?: number;
 	onLeaseAcquired?: (lease: { path: string; beat: () => Promise<void> }) => void;
 	writeHeartbeatInfo?: (dir: string, token: string, defaultWrite: () => Promise<void>) => Promise<void>;
+	writeWakeup?: (dir: string, defaultWrite: () => Promise<void>) => Promise<void>;
 };
 
 const PROVIDER_INFLIGHT_LOCK_RETRIES = 3;
@@ -627,7 +629,15 @@ async function tryAcquireProviderInFlightLease(
 async function signalProviderInFlightWaitersInDir(dir: string): Promise<void> {
 	try {
 		await fs.mkdir(dir, { recursive: true });
-		await Bun.write(path.join(dir, ".wakeup"), String(Date.now()));
+		const defaultWrite = async (): Promise<void> => {
+			await Bun.write(path.join(dir, ".wakeup"), String(Date.now()));
+		};
+		const customWrite = providerInFlightTestHooks?.writeWakeup;
+		if (customWrite) {
+			await customWrite(dir, defaultWrite);
+		} else {
+			await defaultWrite();
+		}
 	} catch (error) {
 		// Waiters have a fallback timer, so a dropped wakeup is not fatal, but it is
 		// not free either: every queued request for this provider then waits out
@@ -725,7 +735,8 @@ async function releaseProviderInFlightLease(
 		options?.heartbeatFlushTimeoutMs ??
 		providerInFlightTestHooks?.heartbeatFlushTimeoutMs ??
 		PROVIDER_INFLIGHT_HEARTBEAT_FLUSH_TIMEOUT_MS;
-	const releaseTimeoutMs = options?.releaseTimeoutMs ?? PROVIDER_INFLIGHT_RELEASE_TIMEOUT_MS;
+	const releaseTimeoutMs =
+		options?.releaseTimeoutMs ?? providerInFlightTestHooks?.releaseTimeoutMs ?? PROVIDER_INFLIGHT_RELEASE_TIMEOUT_MS;
 	const removeLeaseDir = options?.removeLeaseDir ?? removeProviderInFlightLeaseDir;
 
 	const flushTimeout = Promise.withResolvers<"timeout">();

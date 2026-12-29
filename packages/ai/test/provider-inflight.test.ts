@@ -372,6 +372,90 @@ describe("provider in-flight request limits", () => {
 		).toBe(true);
 	});
 
+	test("times out a stalled wakeup write so stream completion does not hang and late rejection is handled", async () => {
+		registerMockApi();
+		const providerDir = limiterDir("tests");
+		const wakeupStarted = Promise.withResolvers<void>();
+		const stalledWakeup = Promise.withResolvers<void>();
+		let wakeupCalls = 0;
+		const unhandledRejections: unknown[] = [];
+		const onUnhandledRejection = (reason: unknown): void => {
+			unhandledRejections.push(reason);
+		};
+		process.on("unhandledRejection", onUnhandledRejection);
+
+		__providerInFlightForTesting.setTestHooks({
+			releaseTimeoutMs: 25,
+			async writeWakeup(_dir, defaultWrite) {
+				wakeupCalls++;
+				if (wakeupCalls === 1) {
+					wakeupStarted.resolve();
+					await stalledWakeup.promise;
+					return;
+				}
+				await defaultWrite();
+			},
+		});
+
+		try {
+			const mock = createMockModel({ provider: "tests", responses: [{ content: ["reply"] }] });
+			const logs: Array<Record<string, unknown>> = [];
+			const result = await logger.withLogRedaction(
+				line => {
+					logs.push(JSON.parse(line) as Record<string, unknown>);
+					return line;
+				},
+				async () => {
+					const stream = streamSimple(mock.model, context(), { maxInFlightRequests: { tests: 1 } });
+					const message = await raceWithTimeout(
+						stream.result(),
+						2_000,
+						"Timed out waiting for stream completion when wakeup write stalled",
+					);
+
+					await raceWithTimeout(wakeupStarted.promise, 1_000, "Expected wakeup write hook to be invoked");
+					expect(
+						logs.some(
+							entry =>
+								entry.level === "warn" &&
+								entry.message ===
+									"Provider in-flight wakeup signal timed out; queued requests will wait for the fallback timer" &&
+								entry.dir === providerDir,
+						),
+					).toBe(true);
+
+					// A late rejection from the abandoned .wakeup write must be caught cleanly with zero unhandled rejections.
+					stalledWakeup.reject(new Error("late wakeup write failure"));
+					await delay(0);
+
+					expect(
+						logs.some(
+							entry =>
+								entry.level === "warn" &&
+								entry.message ===
+									"Provider in-flight wakeup could not be written; queued requests will wait for the fallback timer" &&
+								entry.dir === providerDir &&
+								entry.error === "late wakeup write failure",
+						),
+					).toBe(true);
+
+					return message;
+				},
+			);
+
+			expect(result.content).toEqual([{ type: "text", text: "reply" }]);
+			expect(wakeupCalls).toBe(1);
+			expect(unhandledRejections).toEqual([]);
+			const entries = await fs.readdir(providerDir, { withFileTypes: true });
+			expect(entries.filter(entry => entry.isDirectory())).toHaveLength(0);
+			expect(entries.some(entry => entry.name === ".wakeup")).toBe(false);
+		} finally {
+			stalledWakeup.resolve();
+			process.off("unhandledRejection", onUnhandledRejection);
+			__providerInFlightForTesting.setTestHooks(undefined);
+		}
+	});
+
 	test("removes an aborted queued request without dispatching it", async () => {
 		registerMockApi();
 		const firstStarted = Promise.withResolvers<void>();
